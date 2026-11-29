@@ -7926,7 +7926,7 @@ pub fn op_decr_jump_zero(
 /// separate small "error" term (`state.r_err`) that captures the rounding
 /// lost on each addition, so the final total stays far more accurate. This
 /// matches how SQLite sums floating-point values.
-fn apply_kbn_step(acc: &mut Value, r: f64, state: &mut SumAggState) {
+pub(crate) fn apply_kbn_step(acc: &mut Value, r: f64, state: &mut SumAggState) {
     // NaN from Inf + (-Inf) is sticky: once acc is Null, it stays Null.
     // See https://sqlite.org/lang_aggfunc.html ("result is NULL").
     if matches!(acc, Value::Null) {
@@ -7956,10 +7956,10 @@ fn kbn_correction(s: f64, r: f64, t: f64) -> f64 {
 
 const KBN_EXACT_INTEGER_LIMIT: u64 = 1 << 52;
 
-// Add a (possibly large) integer to the running float sum. An integer big
-// enough to lose precision as a single f64 is split into a high and a low
-// part, each added separately, so no bits are dropped.
-fn apply_kbn_step_int(acc: &mut Value, i: i64, state: &mut SumAggState) {
+/// Add a (possibly large) integer to the running float sum. An integer big
+/// enough to lose precision as a single f64 is split into a high and a low
+/// part, each added separately, so no bits are dropped.
+pub(crate) fn apply_kbn_step_int(acc: &mut Value, i: i64, state: &mut SumAggState) {
     if i.unsigned_abs() >= KBN_EXACT_INTEGER_LIMIT {
         let i_sm = i % 16384;
         let i_big = i - i_sm;
@@ -7976,7 +7976,7 @@ fn apply_kbn_step_int(acc: &mut Value, i: i64, state: &mut SumAggState) {
 /// fit in a double exactly, so split it into a high part (the value) and
 /// a low part (the running error term) and lose no bits. Mirrors
 /// SQLite's `kahanBabuskaNeumaierInit` (func.c).
-fn kbn_init_from_int(acc: &mut Value, i: i64, state: &mut SumAggState) {
+pub(crate) fn kbn_init_from_int(acc: &mut Value, i: i64, state: &mut SumAggState) {
     if i.unsigned_abs() >= KBN_EXACT_INTEGER_LIMIT {
         let i_sm = i % 16384;
         *acc = Value::from_f64((i - i_sm) as f64);
@@ -7984,6 +7984,48 @@ fn kbn_init_from_int(acc: &mut Value, i: i64, state: &mut SumAggState) {
     } else {
         *acc = Value::from_f64(i as f64);
         state.r_err = 0.0;
+    }
+}
+
+/// Finalize a SQLite KBN `SUM` accumulator into its result value (or
+/// `LimboError::IntegerOverflow`), preserving SQLite's `sumFinalize` order:
+/// empty -> `NULL`, all-integer overflow before sticky-`NaN` (`Value::Null`),
+/// and the `r_err.is_finite()` overflow guard before adding compensation.
+pub(crate) fn finalize_kbn_sum(acc: &Value, state: &SumAggState, count: i64) -> Result<Value> {
+    if count == 0 {
+        return Ok(Value::Null);
+    }
+    // An all-integer sum that overflowed and was never cleared by
+    // a float is reported here, at the end — not when it happened.
+    // The frame may have shrunk back into range since, but SQLite
+    // still reports it (sumFinalize). This check comes before the
+    // NULL-accumulator (NaN) case below, matching SQLite's order.
+    if state.approx && state.ovrfl {
+        mark_unlikely();
+        return Err(LimboError::IntegerOverflow);
+    }
+    Ok(match acc {
+        Value::Null => Value::Null,
+        Value::Numeric(Numeric::Integer(i)) if !state.approx => Value::from_i64(*i),
+        // An infinite error term can't be added back meaningfully,
+        // so return the total alone (sumFinalize's overflow guard).
+        Value::Numeric(Numeric::Float(f)) if state.r_err.is_finite() => {
+            Value::from_f64(f64::from(*f) + state.r_err)
+        }
+        Value::Numeric(Numeric::Float(f)) => Value::from_f64(f64::from(*f)),
+        _ => Value::from_f64(acc.to_float_or_zero() + state.r_err),
+    })
+}
+
+/// Finalize a SQLite KBN `AVG` accumulator, returning `Value::Null` when
+/// empty (`count == 0`) or poisoned by sticky `NaN` (`acc` is `Value::Null`),
+/// and otherwise applying KBN compensation before dividing by `count`.
+pub(crate) fn finalize_kbn_avg(acc: &Value, state: &SumAggState, count: i64) -> Value {
+    if count == 0 || matches!(acc, Value::Null) {
+        Value::Null
+    } else {
+        let sum = acc.to_float_or_zero();
+        Value::from_f64((sum + state.r_err) / count as f64)
     }
 }
 
@@ -8769,46 +8811,22 @@ pub(crate) fn finalize_agg_payload(func: &AggFunc, payload: &[Value]) -> Result<
         AggFunc::Avg => {
             // Payload: [sum, r_err, count]
             let count = payload[2].as_int().unwrap_or(0);
-            if count == 0 || matches!(&payload[0], Value::Null) {
-                Value::Null
-            } else {
-                let sum = payload[0].to_float_or_zero();
-                let r_err = payload[1].to_float_or_zero();
-                // Apply KBN compensation before dividing
-                Value::from_f64((sum + r_err) / count as f64)
-            }
+            let state = SumAggState {
+                r_err: payload[1].to_float_or_zero(),
+                ..Default::default()
+            };
+            finalize_kbn_avg(&payload[0], &state, count)
         }
         AggFunc::Sum => {
             let Value::Numeric(Numeric::Integer(count)) = &payload[4] else {
                 unreachable!("Sum count slot is Integer per init_agg_payload");
             };
-            if *count == 0 {
-                return Ok(Value::Null);
-            }
-            let acc = &payload[0];
-            let approx = payload[2].as_int().unwrap_or(0) != 0;
-            let ovrfl = payload[3].as_int().unwrap_or(0) != 0;
-            let r_err = payload[1].to_float_or_zero();
-            // An all-integer sum that overflowed and was never cleared by
-            // a float is reported here, at the end — not when it happened.
-            // The frame may have shrunk back into range since, but SQLite
-            // still reports it (sumFinalize). This check comes before the
-            // NULL-accumulator (NaN) case below, matching SQLite's order.
-            if approx && ovrfl {
-                mark_unlikely();
-                return Err(LimboError::IntegerOverflow);
-            }
-            match acc {
-                Value::Null => Value::Null,
-                Value::Numeric(Numeric::Integer(i)) if !approx => Value::from_i64(*i),
-                // An infinite error term can't be added back meaningfully,
-                // so return the total alone (sumFinalize's overflow guard).
-                Value::Numeric(Numeric::Float(f)) if r_err.is_finite() => {
-                    Value::from_f64(f64::from(*f) + r_err)
-                }
-                Value::Numeric(Numeric::Float(f)) => Value::from_f64(f64::from(*f)),
-                _ => Value::from_f64(acc.to_float_or_zero() + r_err),
-            }
+            let state = SumAggState {
+                r_err: payload[1].to_float_or_zero(),
+                approx: payload[2].as_int().unwrap_or(0) != 0,
+                ovrfl: payload[3].as_int().unwrap_or(0) != 0,
+            };
+            finalize_kbn_sum(&payload[0], &state, *count)?
         }
         AggFunc::Total => {
             // Payload: [acc, r_err, approx, ovrfl, count]
