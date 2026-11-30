@@ -2472,6 +2472,16 @@ impl Versioned {
                     collected = collected.saturating_add(1);
                 }
             }
+            // A shard left under a quarter full gives back all but twice its heads' room: the
+            // dynamic table's contraction (Cormen et al., *Introduction to Algorithms*, 3rd ed.,
+            // §17.4.2), so the room a load grew it to goes with the load's versions.
+            for shard in &t.heads {
+                let mut heads = shard.lock();
+                let len = heads.len();
+                if len.saturating_mul(4) < heads.capacity() {
+                    heads.shrink_to(len.saturating_mul(2));
+                }
+            }
         }
         Ok(collected)
     }
@@ -2879,6 +2889,34 @@ mod tests {
         let cells = t.tree.scan(&v.pool, &mut d, None, 1000).unwrap();
         assert_eq!(cells.len(), 90, "removed rows' cells are gone");
         v.clock.close(now.start);
+    }
+
+    /// The entries the heads' maps of every tree have room for now.
+    fn head_room(v: &Versioned) -> usize {
+        v.live()
+            .iter()
+            .flat_map(|t| t.heads.iter().map(|s| s.lock().capacity()))
+            .sum()
+    }
+
+    /// CLAUDE.md §2, AC-G8.2.1: do commit 5,000 rows, then collect with no snapshot open. Expect:
+    /// no row keeps versions, and the heads' maps keep room for none of them (the room the load
+    /// grew them to goes back with its versions).
+    #[test]
+    fn collected_heads_give_back_the_room_they_grew_to() {
+        let v = db();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut w = v.clock.begin().unwrap();
+        for k in 0..5_000u32 {
+            t.put(&v.pool, &mut d, &v.clock, &mut w, &k.to_be_bytes(), &[1])
+                .unwrap();
+        }
+        v.commit(w, &mut d).unwrap();
+        assert!(head_room(&v) >= 5_000);
+        v.collect(&mut d).unwrap();
+        assert_eq!(v.versioned_rows(), 0);
+        assert_eq!(head_room(&v), 0);
     }
 
     /// Do: 16 threads move amounts between 50 accounts in transactions (read two, write both),
