@@ -43,6 +43,7 @@ pub(crate) mod subjournal;
 pub mod versioned;
 #[allow(clippy::arc_with_non_send_sync)]
 pub(crate) mod wal;
+pub(crate) mod write_back;
 
 /// Amphora: a new database file in WAL mode, its first page written and its log empty, made by the
 /// engine itself, as Turso's tests made it with SQLite through rusqlite (which compiles C; Amphora's

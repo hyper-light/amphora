@@ -2827,3 +2827,234 @@ reading (`memory::limit`: control-group files on Linux) off most misses.
 - A fallen limit whose pool still holds more than its quarter after 64 inserts.
 - Reads slower with the defaults than with `pool` and `today` set explicitly, or an
   `optimistic` front whose hit share at 32 clients shows its 4,096th share too small.
+
+## Finding (lane W2-write-pipeline): on macOS a flush of the log holds the writer's commit and every read of the log (2026-11-30, measured; what it asks for is decision 47)
+
+**What was measured.** K0 (`amphora-bench --target amphora --sessions 200 --writers 32 --readers 4 --seconds 4`)
+spent 2,558 ms of its 4 s mixed phase in the writer's applies (863 commits of 11.5 events, 490 flushes), against 74 ms
+for the preload's 10,000 events; its slowest commit statement took 14.7 ms, the statements before it 177 µs. A
+997 Hz profile of the run counted 4,445 samples in `pread`, 2,521 in `__fcntl` and 1,417 in `pwritev`. Write p50
+12.67 ms, p99 23.55 ms, 2,482 writes a second.
+
+**The cause.** APFS holds a file's writes, and its reads, while that file's `F_FULLFSYNC` runs. Apple's fcntl(2)
+says what `F_FULLFSYNC` does ("the same thing as fsync(2) then asks the drive to flush all buffered data to the
+permanent storage device"), not what it holds; a lab measured that (Mac Studio, APFS, 2026-11-30;
+`$ASTACK_HOME/amphora/repros/w2-write-pipeline-fullfsync-lab/vnode.c`). With one thread flushing a file with
+`F_FULLFSYNC` in a loop (8.3 ms a flush), another thread's 4 KiB `pwrite`s to the same file through its own
+descriptor made 10,146 in 3 s, p99 4.5 ms, max 12.6 ms; to a second file, while the first was kept written and
+flushed, 258,752, p99 14 µs. Its `pread`s of the flushed file waited up to 19.3 ms; of a second file, 113 µs at most. So
+the flusher (`Db::flusher`, decision 2) holds the writer's commit (its frames' `pwritev`, and its `pread`s of
+committed frames, decision 27) and every reader's `pread` of the log while each flush runs.
+
+**What it costs the writes, and what it doesn't.** A write is durable once a flush that began after its commit ends
+(decision 2); with one flusher it waits for the flush under way and then the next, 1.5 flushes on average. A commit
+held by the flush under way would have waited for that flush anyway: the hold is why `apply_ms` grew 35-fold, but
+the writes lose only the gap it leaves between flushes, 490 flushes in 4 s being 8.2 ms a cycle against 7.0 ms a
+flush (`flush_ms` 3,444). Write p50 is about 1.5 cycles (12.2 ms against 12.67 measured). What would cut it toward
+one flush is a second flush begun while
+the first runs. Decision 6 tried that and found fedora's flushes serialized; this disk overlaps them
+(`same.c`, `overlap.c`): two threads each writing and flushing the same file made 201 `F_FULLFSYNC`s a second
+against 125 for one (9.7 ms each), and two files 225 against 128. Two flushers still don't help here. K0 with
+`AMPHORA_FLUSHERS=2` against 1, three alternated rounds each on one release binary (load average 36-37, so the
+numbers are only relative), made 362-393 flushes against 399 and 2,332-2,437 writes a second against 2,205-2,515
+(`k0-ab.log`). The second flusher found nothing to flush, because the first flush holds the commit that would start
+it.
+
+**Tried and rejected.**
+- A plain `fsync` before the `F_FULLFSYNC`, to push the bytes before the drive's flush (`twophase.c`): the writer
+  spent 1.7-2.1 s of 4 s in `pwrite`s over 0.5 ms against 1.4-1.8 s, and its flushes were no shorter (18.6-19.3 ms
+  against 15.0-22.0 ms).
+- Another file's `F_FULLFSYNC` to flush the drive's cache for the log: on a file with nothing written since its
+  last flush APFS returns in 7 µs (442,884 calls, `vnode.c`), so whether one file's flush covers another's bytes is
+  APFS's choice and undocumented. The log's durability stays with its own `F_FULLFSYNC`.
+- Two flushers alone: above.
+- Every committed page published to the shared pages, so no one reads the log: decision 27's first version (log
+  versions filling the pool and dying at the restart) is the same risk, unmeasured here.
+
+**What would move it (not built).** A commit that never touches the log's file while a flush runs: the log's writes
+kept in memory, within a bound, until a flusher writes them and flushes them in one step, with the log's reads of
+those bytes served from there; then two flushers, so a commit landing during a flush starts the next one at once.
+From the lab, a write would then wait about one overlapped flush (9.7 ms) rather than 1.5 cycles (12.7 ms p50), about
+3,300 writes a second at 32 writers against 2,482 (inferred, not measured). It needs its own decision: the bound and
+what a write past it does (goes to the file and waits, as today), the crash rule (a sync of the log writes all it
+keeps before its `F_FULLFSYNC`, so decision 13's header-before-frames order holds), and the A/B on Linux, whose
+`fdatasync` this lab didn't measure.
+
+**Falsified by.** A trace of K0's writer (`sample`, `fs_usage`) showing little of its time in `pwritev` and `pread`
+of the log while flushes run, or the lab's same-file `pwrite` p99 falling to the second file's.
+
+## 47. A write to the log made while a flush of it runs is kept in memory until the next flush writes it (built 2026-11-30; not yet measured)
+
+**What.** A store's writer opens its log's segment files wrapped (`crates/engine/storage/write_back.rs`,
+`SharedLog::keep_writes`, `Database::keep_wal_writes`). A write to a segment's file made while a sync of
+that file runs, or while bytes it kept are still unwritten, is kept in memory by its offset instead of
+waiting on the file; any other write goes to the file as it did unwrapped. A read of the log is served from
+what is kept, the file read only for what isn't. A sync writes everything kept, each run of adjacent writes
+in one `pwritev` in the order of their offsets, then flushes the file; what it wrote stays readable from
+memory until its flush and every flush begun before it ended well. The flusher syncs through that file
+(`Database::flush_wal`, `Db::flusher`) instead of a descriptor of its own, which would flush the disk without
+the bytes still in memory. This is what the finding above asks for: a commit that lands while a flush runs no longer waits on
+that flush's `F_FULLFSYNC`, so a second flusher has a commit to flush while the first runs (decision 6). The
+second flusher's sync of the same segment's file then waits for the first's on the file's one sync at a time
+(`WriteBackFile::syncing`, Failures below): only syncs of the two segments' files (`-wal`, `-wal2`) overlap on
+the disk.
+
+**Why only while a flush runs.** The finding's cause is that APFS holds a file's writes and reads while that
+file's `F_FULLFSYNC` runs; a write with no flush under way waits for nothing, and kept in memory it would
+only reach the disk later, at the next flush, changing what a power cut finds without saving any wait.
+
+**The bound.** What the two segments' files keep together is bounded twice (`write_back::Room`, one for
+the log). By the bytes of the frames a restart keeps the log for (`log_room(Db::keep_log, page size)`:
+frames of a 24-byte header and a page of the database's own size, after the 32-byte log header, sqlite.org's
+WAL format), the most the log's file holds between restarts, so memory never holds more of the log than its
+file would; the first `Db::open` of a database sets it and `Db::keep_log` changes it, a later open leaves
+it. And by the process's memory budget: every kept byte is charged to it (`memory::StorageMemory`,
+`Use::Caches`, what keeps data to read again) until it is let go, so past the largest file the budget's
+room is the bound. A write neither has room for writes what is kept and then itself to the file, and waits,
+as every write did before; a flush under way keeps the rest of its bytes, those of the write's range giving
+way to the file's. A truncate writes what is kept first, then cuts the file; a flush under way keeps what
+lies before the cut, a write across it cut to its head. While a flush is under way, the kept bytes either
+wrote to the file stay kept, already charged, until a flush begun after them and every one begun before that
+ended well: the flush under way may yet fail and drop them from the system's cache (decision 9). A write's or truncate's completion runs once what is
+kept says what the file now holds. A write of no bytes keeps and writes nothing; one of more bytes than a
+completion counts (an `i32`) is refused before anything of it is kept, and kept writes reach the file in
+runs no larger.
+
+**Crash rule.** Nothing is acknowledged that wasn't written and flushed: a flush covers what the log held
+when it began (decision 15), and a sync writes all that was kept before its flush begins, so the header,
+written and synced before the first frame of its generation (decision 13), is in the file with or before
+every frame a flush makes durable. A power cut loses only what no flush covered, as before. When the last
+handle on a segment's file drops (`Drop for WriteBackFile`), what it keeps goes to the file unflushed, as
+each write was before, so a commit no flush covered still survives the process's exit, though not a power
+cut; a close that drops no handle writes nothing. An external restore drops what the replaced files kept
+unwritten (`SharedLog::abandon_kept`) and wraps the restored file again; the free second segment's state
+becomes a new one's, so nothing reports or reads a generation of the log before the restore in it
+(`Database::wal_before`), and the next switch into it opens its file again, wrapped. The log's flush order
+starts again with it. A restore is refused while the second segment is current or closing (a checkpoint
+frees it), since what it restores is the first's file.
+
+**Failures.** A failed flush of the file, a failed write of kept bytes, a write past the room that fails or
+reaches the file short, and a failed truncate each refuse every later write, truncate and sync of that file,
+a flush begun before the failure and ending after it included; every kept byte stays readable from memory
+until the file is abandoned or dropped, and none is let go. Linux marks the pages a failed `fsync` couldn't
+write clean (decision 9), and a later flush of the same file may end well without writing them, so no later
+sync can say what is on disk: the database must be opened again. One sync of a file runs at a time
+(`WriteBackFile::syncing`, held from taking a sync's batch to saying in what is kept how the file's sync
+ended): Linux reports a writeback error once to each open file (`errseq_t`; the kernel's
+Documentation/filesystems/vfs.rst, "Handling errors during writeback"), so of two `fdatasync`s of one
+descriptor at once the one that looks first takes the error and the other may end well on pages the system
+dropped (`rev-w2-wb-r5-agy` P0). A failed flush is said before the next sync of the file begins, which is
+then refused before it reaches the disk. Writes and reads never take that lock, so neither waits for a sync:
+a write while a flush runs is kept in memory, and a read of kept bytes is served from memory. A batch is let
+go only once a flush covering it and every flush begun before it ended well. A sync of the file (`File::sync`: a checkpoint's `SyncWal`, `WalFile::sync`) returns only once
+every flush of the file begun before it ended well too, refused once one fails, so a checkpoint never copies
+frames an older failing flush may have dropped. The log's flushes (`Database::flush_wal`) are ordered
+together for every caller of the database, a store's flushers, a backup's shipper and the engine's own
+(`Local::keep_holding`, replication, a switch's flush) alike (`write_back::Flushes`, one per database): a
+prefix is made durable (`Database::wal_prefix_durable`) only once its flush and every one begun before it
+ended well, and once one fails, or a file of the log refuses writes after a failed write, truncate or sync
+outside a flush, every flush not yet settled and every later one is refused, until an external restore.
+That refusal is looked for as a flush begins and again as it ends, on either segment's file
+(`Database::begin_wal_flush`, `Database::end_wal_flush`), so a flush whose own sync ended well beside a
+file that came to refuse while it ran is refused, and so is every flush waiting behind it. The kept files
+looked at are taken out from under their lock (`SharedLog::kept_in_use`) while the lock on the flushes is
+held, a beginning flush taking them after its prefix, so they hold the segment its prefix is of, and an
+ending one finding none an external restore replaced, so a flush begun before a restore refuses none after
+it (`rev-w2-wb-r5-agy` P2); they are dropped only once the lock on the flushes is let go, since the last
+handle on one writes what it kept as it drops.
+`Database::flush_wal` returns only once its flush settled, waiting for the older ones (a condition variable
+told as each ends), so its caller never counts as durable what an older failing flush dropped. A flush that
+finds its prefix durable already settles as the newest flush begun before it does while any has not settled
+(`Flushes::newest_unsettled`), with no sync of its own: a synchronous one waits for it, and one with a settle
+leaves it ahead of that flush (`Flushes::park`), told under the same lock if it settled meanwhile; only with
+none unsettled does it return at once. A store's
+flushers flush through `Database::flush_wal_settled` instead (`Db::settled_flusher`,
+`Engine::settled_flusher`): each returns once its own sync ended, so the next flush begins while an older one
+still runs (decision 6), and is told how it settled, on the thread that settles it, and the store's `Claims`
+acknowledge a batch only then. One such flush at a time waits ahead of an older one that way; another's
+caller waits for its own to settle, as a synchronous one does, so what waits is bounded by the flushes under
+way. A flush's own sync of a kept file carries its ticket in the database's order
+(`WriteBackFile::sync_ordered`): it waits for the file's syncs begun before it and for the log's flushes of
+newer tickets whose batches the file took before its own, which the database's order does not put ahead of it,
+but not for those of older tickets, which the database waits for. Two flushers that take their tickets in one
+order and their batches in the other would otherwise let the older ticket's flush, its own sync ended well,
+settle well, it being the oldest, while the newer ticket's earlier batch fails: a wait only ever runs from a
+newer batch to an older one of a newer ticket, so no two flushes wait for each other; flushes of one file
+take their batches and sync one at a time, and those of the two segments' files still overlap. A sync that
+unwinds mid-flush leaves its batch flushing for good, so the file refuses writes from then on, marked before
+the file's sync is let go (`Held`): no sync waiting for that one reaches the disk. The syncs waiting are
+told once it is let go. A write past the room or a truncate that unwinds mid-write is marked the same way
+before it lets go of the write lock (`Held`), so no flush waiting for that lock takes a batch or reaches the
+disk after it, and the syncs waiting are told once the lock is let go (`Outside`); a flush of
+the log that unwinds mid-sync fails its ticket, refusing every flush not settled, and tells the flushes
+waiting and its settle (`WalFlushing`), so none waits for it for good. The crash suite's two-flusher failure checks the
+store's side, and `db::tests` a shipper's failed flush ahead of a store's. A flush's prefix is read under the
+lock of the segment it is of, with that segment, so the file it syncs is the prefix's (decision 45).
+
+**Kept batches are bounded.** A write past the room or a truncate while a flush runs writes what was kept as a
+batch held until a covering flush ends well; a held batch right after another joins it, its bytes over the
+older's, and one emptied by a later write or a cut goes, so the batches kept are at most three a sync under
+way and one more, and none is charged twice.
+
+**Not for.** A multi-process log, whose other processes read its files (`keep_wal_writes` declines it).
+Code reading the log by its path sees only what a sync wrote or a write with no flush under way: the
+backup's shipping reads only durable frames (`ship.rs`, below `durable_frame`), which a sync wrote before
+its flush; `Db::log_frames` sizes the file by its path and so lags by the writes kept since the last flush.
+
+**Evidence.** `cargo test -p amphora --test crash --test store`: the power cuts at every change of a store's
+workload (whose flushers keep writes), the spill seeds of decision 30, a flush that succeeds beside a
+failed one (through a handle of the log opened after the failure, which Linux tells nothing of it), and a
+newer flush begun while an older one's sync of the same file is held, the disk failing the next flush to
+look (`a_newer_flush_failing_never_takes_the_failure_from_an_older_ones_sync_of_the_log`): through
+`Db::open_with`, the newer's commit stays off the log's file while the older's flush runs, so `Db` has the
+log keep its writes; both flushes are refused, one flush of the log's file is begun after the first batch's,
+and nothing acknowledged is missing after the power cut. The older is let go there as soon as the newer
+begins, so it does not show the newer waiting; `database::wal_flush_tests`'s test of the same name does (below).
+`storage::write_back`'s tests, each flush a real sync on its own thread held open by the disk: a
+write while a flush runs is read back from memory, absent from the file until the next flush, and in it,
+header first, when that flush begins; flushes begun while one runs wait for its sync of the file and let go
+of nothing once it fails, every one refused and none reaching the disk;
+after a failed flush every sync, write and truncate is refused, a held flush ending after it too, and every
+kept byte is read from memory; a write past the room that fails or ends short refuses later writes and keeps
+the older flush's bytes; kept bytes a write past the room wrote while a flush runs stay kept if that flush
+fails, and are let go once a later flush covers them; a write past the room keeps the older flush's other
+bytes, and its completion reads its own bytes; a truncate keeps the head of a flushing write it cuts into;
+writes of no bytes change nothing kept; a write past an `i32` is refused before it is kept, and kept writes
+reach the file in runs an `i32` counts; a read under kept bytes whose count is an error fails; a sync that
+unwinds leaves none counted and the file refusing every later sync, and a flush that unwinds holds the file's
+sync until it refused the file and refuses the flush waiting for that sync
+(`a_sync_that_unwinds_leaves_no_sync_counted`, `a_flush_unwinding_holds_the_files_sync_until_it_refused_the_file`,
+`a_flush_unwinding_refuses_the_flush_waiting_for_its_sync_of_the_file`), and a write past the room or a
+truncate that unwinds holds the write lock until it refused the file
+(`a_write_unwinding_holds_the_write_lock_until_it_refused_the_file`); the budget is charged and given back, one
+bound spans both segments' files, and a dropped file writes what it kept, unflushed; flushes make durable only
+in the order they began and refuse every one after a failure; a settle is told only once every older flush of
+any caller settled, and never well once one fails; a sync begun while an older flush of the file runs waits
+for it and is refused once it fails, never reaching the disk; a flush of an older ticket begun after a newer
+ticket's took its batch waits for that flush's sync of the file and is refused when it fails; writes past the room and truncates while a flush runs keep at most two
+batches, none empty, each byte charged once, and nothing once the flushes end. `database::wal_flush_tests`: a
+sync of `-wal` (current, or closing beside a current `-wal2`) or of `-wal2` failing outside a flush of the log
+refuses an older flush whose own sync ended well and the newer one kept behind it, and a flush of a log durable
+throughout, on `-wal` and on `-wal2`; a flush behind one that settles, well or failing, before its settle is
+kept is told at once; a flush of a frame made durable while a newer flush begun at it still runs, one with a
+settle and a synchronous one, settles with that one and is refused when it fails (driven a step at a time:
+through `Db` the newer waits for the older's sync of the file); a flush begun before an external restore and
+ending after it refuses no flush after it; and two flushes of `-wal` through `Database::flush_wal`, on a disk
+whose log keeps past a power cut only what its syncs made durable
+(`a_newer_flush_failing_never_takes_the_failure_from_an_older_ones_sync_of_the_log`): the older held in its
+sync of the file, the disk set to fail the next sync to look, and the newer counted under way on the file
+while the older holds the file's sync, one sync of the log on the disk; then the older takes the failure, the
+newer is refused without reaching the disk, and after the power cut and a restart the first batch is there,
+the older's is not, and nothing acknowledged is missing. With the file's syncs run at once (no
+`WriteBackFile::syncing`) it fails. `db::tests`: a shipper's flush returns only once an older flush of
+a store settled, refused when it fails; a store acknowledges nothing an older failed flush of a shipper
+dropped (`Refused::Disk`); a restore is refused while the second
+segment is current or closing,
+after one the second segment reports no generation before the restored one, and once the mark is back in
+the file (decision 45) a switch opens the second segment's file again and writes to it. Not measured yet: K0 and the suite's writes (`insert_one`, `update_plain`, on `amphora`
+and `amphora-pg`) before and after, then two flushers on top (decision 6 stays as it is until then), on a
+quiet host and on Linux.
+
+**Falsified by.** K0 with this change showing the writer's `apply_ms` and its slowest commit statement no
+lower than before on the same host, or a power cut, in the crash suite or the simulator, after which a batch
+acknowledged durable is missing.

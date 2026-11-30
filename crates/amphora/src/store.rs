@@ -39,6 +39,16 @@ pub use checkout::ReadCheckout;
 /// Flushes what an engine has committed to its disk, from the store's flusher thread.
 pub type Flush = Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
+/// What a flush begun by a [`SettledFlush`] is told once it settles: `Ok` once it and every flush
+/// of the same log begun before it, by any caller, ended well; `Err` once one of them failed.
+pub type Settle = Box<dyn FnOnce(std::io::Result<()>) + Send>;
+
+/// Flushes what its engine committed and returns once its own flush ended, rather than once it
+/// settled, so the store's flusher can begin the next while an older one still runs; its
+/// [`Settle`] is told how it settled (docs/design/store.md, decisions 9 and 47). An error is its
+/// own flush's, its `Settle` told the refusal too.
+pub type SettledFlush = Box<dyn Fn(Settle) -> std::io::Result<()> + Send + Sync>;
+
 /// Opens a connection for reading on an engine's database, from any thread.
 pub type Opener<R> = Arc<dyn Fn() -> anyhow::Result<R> + Send + Sync>;
 
@@ -87,6 +97,13 @@ pub trait Engine: Send + 'static {
 
     /// How what it committed is flushed beside its writer (None: a commit is durable as it ends).
     fn flusher(&self) -> Option<Flush> {
+        None
+    }
+
+    /// How what it committed is flushed beside its writer, each flush told how it settled apart
+    /// from its return ([`SettledFlush`]), so the store's flushers overlap (`Config::flushers`).
+    /// None: [`Engine::flusher`]'s, each settled as it returns.
+    fn settled_flusher(&self) -> Option<SettledFlush> {
         None
     }
 
@@ -813,6 +830,26 @@ impl Sends {
         self.ending.end(&Refused::Stopped.ended());
     }
 
+    /// The flush of `target` settled ([`flusher`]): made durable once every flush the store began
+    /// before it settled well too ([`Claims`]); failed, the store makes nothing more durable, as
+    /// after a failed flush the system may have dropped what it couldn't write (Linux marks those
+    /// pages clean), so a later flush that succeeds proves nothing (docs/design/store.md,
+    /// decision 9).
+    fn flush_settled(&self, target: Progress, settled: &std::io::Result<()>) {
+        match settled {
+            Ok(()) => {
+                let durable = locked(&self.claims).ended_well(target);
+                if let Some(through) = durable {
+                    self.made_durable(through);
+                }
+            }
+            Err(e) => {
+                tracing::error!(target: "amphora.store", event = "flush_failed", error = %e, "the log couldn't be flushed; the store makes nothing more durable until it is started again");
+                self.disk_failed();
+            }
+        }
+    }
+
     /// A flush failed: whoever waits for a commit or a flush is told.
     fn disk_failed(&self) {
         self.disk_failed.store(true, Ordering::SeqCst);
@@ -911,7 +948,7 @@ fn notifier(sends: &Sends) {
 /// Before it begins, it waits for the batches handed to the writer by the time it found something
 /// to flush to be committed or refused, each a commit of the writer away; what is handed after
 /// joins the next flush (docs/design/store.md, decision 14).
-fn flusher(sends: &Sends, flush: &Flush, meter: &Meter) {
+fn flusher(sends: &Arc<Sends>, flush: &Flusher, meter: &Meter) {
     loop {
         let target = {
             let mut committed = locked(&sends.committed);
@@ -945,24 +982,33 @@ fn flusher(sends: &Sends, flush: &Flush, meter: &Meter) {
             }
         };
         let began = Instant::now();
-        match flush() {
-            Ok(()) => {
-                meter.flushed(began.elapsed());
-                let durable = locked(&sends.claims).ended_well(target);
-                if let Some(through) = durable {
-                    sends.made_durable(through);
-                }
+        let flushed = match flush {
+            Flusher::Plain(flush) => {
+                let flushed = flush();
+                sends.flush_settled(target, &flushed);
+                flushed
             }
-            Err(e) => {
-                // The last: after a failed flush the system may have dropped what it couldn't
-                // write (Linux marks those pages clean), so a later flush that succeeds proves
-                // nothing (docs/design/store.md, decision 9).
-                tracing::error!(target: "amphora.store", event = "flush_failed", error = %e, "the log couldn't be flushed; the store makes nothing more durable until it is started again");
-                sends.disk_failed();
-                return;
+            Flusher::Settled(flush) => {
+                let told = Arc::clone(sends);
+                flush(Box::new(move |settled| {
+                    told.flush_settled(target, &settled)
+                }))
             }
+        };
+        // A flush that failed is the last.
+        if flushed.is_err() {
+            return;
         }
+        meter.flushed(began.elapsed());
     }
+}
+
+/// How a store's flushers flush ([`Engine::flusher`], [`Engine::settled_flusher`]).
+enum Flusher {
+    /// Each flush settled as it returns.
+    Plain(Flush),
+    /// Each flush returns once it ended, told apart how it settled.
+    Settled(SettledFlush),
 }
 
 /// How a store's checkpointer copies its engine's log into its file.
@@ -1291,7 +1337,14 @@ impl<E: Engine> Store<E> {
         if let Some(open) = engine.opener() {
             readers.start(open, Checkpointing::of::<E>(&config), sends.clone());
         }
-        match flush.or_else(|| engine.flusher()) {
+        let flushing = match flush {
+            Some(flush) => Some(Flusher::Plain(flush)),
+            None => engine
+                .settled_flusher()
+                .map(Flusher::Settled)
+                .or_else(|| engine.flusher().map(Flusher::Plain)),
+        };
+        match flushing {
             Some(flush) => {
                 let flush = Arc::new(flush);
                 for _ in 0..config.flushers.max(1) {

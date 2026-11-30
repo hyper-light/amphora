@@ -713,6 +713,9 @@ pub struct WalPrefix {
     generation: u32,
     frame: u64,
     already_durable: bool,
+    /// Amphora: the segment whose state it was read from, under that segment's lock: its file is
+    /// the one a flush of the prefix syncs (decision 45).
+    segment: storage::log_segments::SegmentId,
 }
 
 impl WalPrefix {
@@ -721,6 +724,66 @@ impl WalPrefix {
     #[must_use]
     pub fn is_durable(&self) -> bool {
         self.already_durable
+    }
+}
+
+/// Amphora: how a flush of the log begins ([`Database::flush_wal`]; docs/design/store.md,
+/// decision 9).
+enum WalFlush {
+    /// What it would make durable is, and every flush begun before it settled well.
+    Settled,
+    /// What it would make durable is, but a flush begun before it, of ticket `.0` the newest, has
+    /// not settled: it settles as that one does, with no sync of its own.
+    Behind(u64),
+    /// Its own flush, of its ticket and the prefix it makes durable.
+    Own(u64, WalPrefix),
+}
+
+/// Amphora: a flush of the log holding its ticket ([`WalFlush::Own`]) from its sync's start to its
+/// end ([`Database::end_wal_flush`]), with the settle it is to tell. One dropped before its end
+/// unwound mid-sync: its ticket fails, refusing every flush not settled and every later one, and the
+/// flushes waiting and its settle are told, holding no lock, so none waits for it for good.
+struct WalFlushing<'a> {
+    db: &'a Database,
+    ticket: u64,
+    settle: Option<storage::write_back::Settle>,
+    ended: bool,
+}
+
+impl<'a> WalFlushing<'a> {
+    fn began(db: &'a Database, ticket: u64, settle: Option<storage::write_back::Settle>) -> Self {
+        Self {
+            db,
+            ticket,
+            settle,
+            ended: false,
+        }
+    }
+
+    /// Its sync ended, well or not: the settle to hand to [`Database::end_wal_flush`].
+    fn end(mut self) -> Option<storage::write_back::Settle> {
+        self.ended = true;
+        self.settle.take()
+    }
+}
+
+impl Drop for WalFlushing<'_> {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        let told = {
+            let mut flushes = self.db.wal_flushes.lock();
+            flushes.failed(self.ticket);
+            flushes.told()
+        };
+        self.db.wal_flushes_moved.notify_all();
+        if let Some((settle, settled)) = told {
+            settle(settled);
+        }
+        if let Some(settle) = self.settle.take() {
+            settle(Err(storage::write_back::refused()));
+        }
     }
 }
 
@@ -795,6 +858,12 @@ pub struct Database<
     /// Amphora (G7 step 2, `AC-NS.2.1`): the versioned storage its connections' B-trees are on,
     /// once a connection has asked for it (`storage::versioned::switch`).
     versioned: Mutex<Option<Arc<crate::storage::versioned::switch::Storage>>>,
+    /// Amphora: the flushes of the log begun by every caller of [`Database::flush_wal`], in the
+    /// order they began (docs/design/store.md, decision 9).
+    wal_flushes: parking_lot::Mutex<storage::write_back::Flushes<WalPrefix>>,
+    /// Amphora: told each time a flush of the log ends, a file of it comes to refuse writes, or the
+    /// log starts again, for the flushes waiting to settle ([`Database::flush_wal`]).
+    wal_flushes_moved: parking_lot::Condvar,
     // Last: release this Database's I/O fields before its scoped registry entry.
     registry_registration: std::sync::OnceLock<ScopedRegistration>,
 }
@@ -978,6 +1047,8 @@ impl Database {
 
             durable_storage: None,
             versioned: Mutex::new(None),
+            wal_flushes: parking_lot::Mutex::new(storage::write_back::Flushes::default()),
+            wal_flushes_moved: parking_lot::Condvar::new(),
             registry_registration: std::sync::OnceLock::new(),
         };
 
@@ -2615,10 +2686,27 @@ impl Database {
     /// The caller must keep writers, flushers and checkpoints quiescent while replacing the files
     /// and rebuilding this view. Invalidating old durability proofs does not make concurrent
     /// external file replacement atomic with running operations.
+    ///
+    /// Amphora: what is restored is the database file and the log's first segment's file (`-wal`).
+    /// The caller removes or truncates the second segment's file (`-wal2`) on disk alongside them:
+    /// the next switch into the second segment opens it again, and stale frames of the replaced log
+    /// left in it would be read beside the restored one's (decision 45).
     pub fn reload_wal_after_external_restore(self: &Arc<Self>) -> Result<()> {
         if self.page_codec_id.is_some() {
             return Err(LimboError::InvalidArgument(
                 "reloading a WAL after external restore is not supported with an external page codec"
+                    .to_string(),
+            ));
+        }
+        // Amphora: what is restored is the first segment's file (`-wal`); with the second segment
+        // current or closing, the log is between its segments, and the restored one would take
+        // the second's place or be read beside its frames (decision 45).
+        if self.shared_wal.current_id() != storage::log_segments::SegmentId::First
+            || self.shared_wal.segments.load().closing().is_some()
+        {
+            return Err(LimboError::InvalidArgument(
+                "reloading a WAL after external restore needs the log's first segment current and \
+                 the second free: checkpoint it (TRUNCATE) first"
                     .to_string(),
             ));
         }
@@ -2657,14 +2745,46 @@ impl Database {
                 "new WAL state unexpectedly shared during external restore reload".to_string(),
             )
         })?;
+        let mut restored = new_shared_wal.into_inner();
+        let second = Arc::try_unwrap(WalFileShared::new_noop())
+            .map_err(|_| {
+                LimboError::InternalError(
+                    "a new free segment's state unexpectedly shared during external restore reload"
+                        .to_string(),
+                )
+            })?
+            .into_inner();
+        // What the replaced files kept would overwrite the restored bytes (decision 47): dropped,
+        // their files refusing writes from now on, and the restored file wrapped again. The free
+        // second segment holds nothing of the restored log: its state is a new one's, its file
+        // opened again, wrapped, by the next switch into it (`SharedLog::switch_to_free`).
+        self.shared_wal.abandon_kept();
+        restored.runtime.file = restored
+            .runtime
+            .file
+            .take()
+            .map(|file| self.shared_wal.kept_file(file));
         self.shared_wal
-            .current()
+            .segment(storage::log_segments::SegmentId::First)
             .write()
-            .replace_after_external_restore(new_shared_wal.into_inner());
+            .replace_after_external_restore(restored);
+        self.shared_wal
+            .segment(storage::log_segments::SegmentId::Second)
+            .write()
+            .replace_after_external_restore(second);
         // Amphora: images the shared pages kept from before the restore may hold the keys of the
         // restored file's pages and frames (decision 20).
         if let Some(shared) = self.db_file.shared_pages() {
             shared.forget_all();
+        }
+        let told = {
+            let mut flushes = self.wal_flushes.lock();
+            flushes.restart();
+            flushes.told()
+        };
+        self.wal_flushes_moved.notify_all();
+        if let Some((settle, settled)) = told {
+            settle(settled);
         }
         if self.shared_wal.mark() != storage::wal::Mark::NotKept {
             self.shared_wal.set_mark(storage::wal::Mark::Absent);
@@ -3434,8 +3554,13 @@ impl Database {
     /// Capture the committed WAL prefix and its existing durability proof in one generation.
     /// No I/O is performed. The shared log guard excludes restart, restore and commit publication
     /// while its header identity, committed end and completed-flush proof are read together.
+    ///
+    /// Amphora: the prefix is of the segment the writer appended to as this began, read under that
+    /// segment's lock, so its segment and its frames are one segment's. A switch after that leaves
+    /// it the closing segment's, every frame of which the switch flushed (decision 45).
     pub fn wal_prefix(&self) -> WalPrefix {
-        let shared = self.shared_wal.current().read();
+        let segment = self.shared_wal.current_id();
+        let shared = self.shared_wal.segment(segment).read();
         let generation = shared.metadata.wal_header.lock().checkpoint_seq;
         let frame = shared.metadata.max_frame.load(Ordering::Acquire);
         let durable = *shared.runtime.durable.lock();
@@ -3445,6 +3570,7 @@ impl Database {
             frame,
             already_durable: !self.opts.enable_multiprocess_wal
                 && durable.is_some_and(|(g, f)| g == generation && f >= frame),
+            segment,
         }
     }
 
@@ -3518,20 +3644,230 @@ impl Database {
         if self.shared_wal.segments.load().closing().is_some() {
             return Ok(None);
         }
-        let file = self.shared_wal.current().read().runtime.file.clone();
-        if let Some(file) = file {
-            let synced = file.sync(
-                crate::io::Completion::new_sync(|_| {}),
-                crate::io::FileSyncType::DataSync,
-            )?;
-            self.io.wait_for_completion(synced)?;
-        }
+        self.flush_wal()?;
         self.shared_wal.switch(self.io.as_ref(), cut_past)
     }
 
     /// Amphora: the segment of the log the writer appends to (decision 45).
     pub fn wal_segment(&self) -> storage::log_segments::SegmentId {
         self.shared_wal.current_id()
+    }
+
+    /// Amphora: a write to the log made while a flush of its file runs kept in memory until a sync
+    /// writes it, up to `bound` bytes across the log's files and within `memory`'s room, each kept
+    /// byte charged to it (docs/design/store.md, decision 47). The first call sets the bound and
+    /// the budget; a later one leaves them ([`Database::set_kept_wal_bound`]). Whether the log
+    /// keeps them: never a multi-process log's, whose other processes read its files.
+    pub fn keep_wal_writes(
+        &self,
+        bound: u64,
+        memory: Arc<dyn crate::storage::versioned::memory::Source>,
+    ) -> bool {
+        if self.opts.enable_multiprocess_wal {
+            return false;
+        }
+        self.shared_wal.keep_writes(&self.io, bound, memory);
+        true
+    }
+
+    /// Amphora: the most bytes the log's files keep from now on ([`Database::keep_wal_writes`]):
+    /// whether they keep any.
+    pub fn set_kept_wal_bound(&self, bound: u64) -> bool {
+        self.shared_wal.set_kept_bound(bound)
+    }
+
+    /// Amphora: flushes the log, its data only, and waits for it to settle: once it returns well,
+    /// every frame committed before this began is durable, and made so
+    /// ([`Database::wal_durable_frame`]), this flush and every one begun before it by any caller
+    /// having ended well (docs/design/store.md, decisions 9 and 47). The flushes of every caller of
+    /// this database are ordered together, a store's flushers and a shipper's alike. Once one
+    /// fails, or a file of the log refuses writes, this and every later one is refused, as the
+    /// log's files refuse them, until an external restore
+    /// ([`Database::reload_wal_after_external_restore`]). It waits no longer than the flushes begun
+    /// before it run.
+    pub fn flush_wal(&self) -> Result<()> {
+        let ticket = match self.begin_wal_flush()? {
+            WalFlush::Settled => return Ok(()),
+            WalFlush::Behind(ticket) => ticket,
+            WalFlush::Own(ticket, prefix) => {
+                let flushing = WalFlushing::began(self, ticket, None);
+                let synced = self.sync_wal(prefix.segment, ticket);
+                let settle = flushing.end();
+                self.end_wal_flush(ticket, prefix, synced, settle)?;
+                ticket
+            }
+        };
+        self.wait_wal_flush(ticket)
+    }
+
+    /// Amphora: [`Database::flush_wal`], returning once its own flush ended rather than once it
+    /// settled, so its caller can begin the next while one begun before it still runs; `settle` is
+    /// told how it settled, on the thread that settles it. One such flush at a time waits for an
+    /// older one this way; while it does, another's caller waits for its own to settle, as
+    /// [`Database::flush_wal`]'s does, and tells `settle` itself ([`Settle`]).
+    ///
+    /// [`Settle`]: storage::write_back::Settle
+    pub fn flush_wal_settled(&self, settle: storage::write_back::Settle) -> Result<()> {
+        let begun = match self.begin_wal_flush() {
+            Ok(begun) => begun,
+            Err(e) => {
+                settle(Err(e.clone()));
+                return Err(e);
+            }
+        };
+        let (ticket, unkept) = match begun {
+            WalFlush::Settled => {
+                settle(Ok(()));
+                return Ok(());
+            }
+            WalFlush::Behind(ticket) => (ticket, self.park_wal_settle(ticket, settle)),
+            WalFlush::Own(ticket, prefix) => {
+                let flushing = WalFlushing::began(self, ticket, Some(settle));
+                let synced = self.sync_wal(prefix.segment, ticket);
+                let settle = flushing.end();
+                (ticket, self.end_wal_flush(ticket, prefix, synced, settle)?)
+            }
+        };
+        let Some(settle) = unkept else {
+            return Ok(());
+        };
+        let settled = self.wait_wal_flush(ticket);
+        settle(settled.clone());
+        settled
+    }
+
+    /// Amphora: a flush of the log begins ([`WalFlush`]). Refused once a flush failed, and once a
+    /// file of the log refuses writes, a write, truncate or sync of it having failed outside a
+    /// flush of the log: that refusal is every later flush's too. The kept files it looks at are
+    /// taken under the lock on the flushes, after its prefix, so they hold the segment its prefix
+    /// is of, and dropped once that lock is let go.
+    fn begin_wal_flush(&self) -> Result<WalFlush> {
+        let kept;
+        let mut flushes = self.wal_flushes.lock();
+        flushes.check()?;
+        let prefix = self.wal_prefix();
+        kept = self.shared_wal.kept_in_use();
+        if kept.iter().any(|file| file.refuses()) {
+            flushes.refuse();
+            let told = flushes.told();
+            drop(flushes);
+            self.wal_flushes_moved.notify_all();
+            if let Some((settle, settled)) = told {
+                settle(settled);
+            }
+            return Err(storage::write_back::refused());
+        }
+        if !prefix.is_durable() {
+            return Ok(WalFlush::Own(flushes.begin()?, prefix));
+        }
+        Ok(match flushes.newest_unsettled() {
+            Some(ticket) => WalFlush::Behind(ticket),
+            None => WalFlush::Settled,
+        })
+    }
+
+    /// Amphora: `settle`, of a flush behind `ticket` with no sync of its own, kept to tell once
+    /// `ticket` settles, or given back when another is kept, for the caller to wait for `ticket` and
+    /// tell it then. Kept and looked at under one lock, so `ticket` settling since the flush began
+    /// tells it here, holding no lock.
+    fn park_wal_settle(
+        &self,
+        ticket: u64,
+        settle: storage::write_back::Settle,
+    ) -> Option<storage::write_back::Settle> {
+        let (unkept, told) = {
+            let mut flushes = self.wal_flushes.lock();
+            let unkept = flushes.park(ticket, settle);
+            (unkept, flushes.told())
+        };
+        if let Some((settle, settled)) = told {
+            settle(settled);
+        }
+        unkept
+    }
+
+    /// Amphora: the flush of `ticket` ended, `synced` how its own sync did: what it makes durable
+    /// is made so once it settles, what settled is told, holding no lock, and `settle` is given back
+    /// when another flush holds its place, for the caller to tell once its ticket settles. A failed
+    /// sync is its error, `settle` told it. A file of the log refusing writes as it ends, a write,
+    /// truncate or sync of either segment's file having failed outside a flush of the log, refuses
+    /// it and, as a failed flush does, every flush not settled (decision 9): what that file held
+    /// may not be on disk. The kept files are taken under the lock on the flushes, so none an
+    /// external restore replaced is among them once the log starts again, and a flush begun before
+    /// the restore refuses no flush after it.
+    fn end_wal_flush(
+        &self,
+        ticket: u64,
+        prefix: WalPrefix,
+        synced: Result<()>,
+        settle: Option<storage::write_back::Settle>,
+    ) -> Result<Option<storage::write_back::Settle>> {
+        let kept;
+        let mut flushes = self.wal_flushes.lock();
+        #[cfg(all(test, not(shuttle)))]
+        wal_flush_tests::flushes_held();
+        kept = self.shared_wal.kept_in_use();
+        let ended = match synced {
+            Ok(()) if kept.iter().any(|file| file.refuses()) => {
+                flushes.failed(ticket);
+                Err((storage::write_back::refused(), settle))
+            }
+            Ok(()) => {
+                let (durable, unkept) = flushes.ended_well(ticket, prefix, settle);
+                if let Some(durable) = durable {
+                    self.wal_prefix_durable(durable);
+                }
+                Ok(unkept)
+            }
+            Err(e) => {
+                flushes.failed(ticket);
+                Err((e, settle))
+            }
+        };
+        let told = flushes.told();
+        drop(flushes);
+        self.wal_flushes_moved.notify_all();
+        if let Some((settle, settled)) = told {
+            settle(settled);
+        }
+        ended.map_err(|(e, settle)| {
+            if let Some(settle) = settle {
+                settle(Err(e.clone()));
+            }
+            e
+        })
+    }
+
+    /// Amphora: waits until the flush of `ticket` settles: well once every flush begun before it
+    /// ended well, refused once one failed. It waits no longer than those flushes run.
+    fn wait_wal_flush(&self, ticket: u64) -> Result<()> {
+        let mut flushes = self.wal_flushes.lock();
+        loop {
+            if let Some(settled) = flushes.settled(ticket) {
+                return settled;
+            }
+            self.wal_flushes_moved.wait(&mut flushes);
+        }
+    }
+
+    /// Amphora: writes `segment`'s file of the log as its writes left it and flushes it, its data
+    /// only, as the flush of `ticket`: every write to it made before this began is on disk once it
+    /// returns, and every sync of the file and every flush of the log of a newer ticket begun before
+    /// it ended well; the log's flushes of older tickets are waited for by the caller
+    /// ([`Database::flush_wal`]). Nothing to do for a segment with no file.
+    fn sync_wal(&self, segment: storage::log_segments::SegmentId, ticket: u64) -> Result<()> {
+        let file = self.shared_wal.segment(segment).read().runtime.file.clone();
+        let Some(file) = file else {
+            return Ok(());
+        };
+        if let Some(kept) = self.shared_wal.kept_of(&file) {
+            return kept.sync_ordered(crate::io::FileSyncType::DataSync, ticket);
+        }
+        let synced = file.sync(
+            crate::io::Completion::new_sync(|_| {}),
+            crate::io::FileSyncType::DataSync,
+        )?;
+        self.io.wait_for_completion(synced)
     }
 
     pub fn wal_end(&self) -> (u32, u64) {
@@ -6554,5 +6890,734 @@ mod database_tests {
             .connect(ConnectOpts::new().with_page_codec(codec))
             .unwrap();
         assert_eq!(count_test_rows(&conn), 1);
+    }
+}
+
+/// Amphora (CP-T1.1; docs/design/store.md, decisions 9 and 47): the log's flushes against a file
+/// of the log coming to refuse writes outside a flush of the log, each flush driven a step at a
+/// time on one thread.
+#[cfg(all(test, not(shuttle)))]
+mod wal_flush_tests {
+    use super::{ConnectOpts, Database, WalFlush};
+    use crate::io::{File, FileSyncType, IO};
+    use crate::storage::log_segments::SegmentId;
+    use crate::storage::versioned::memory::Capped;
+    use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use crate::sync::{Arc, Mutex};
+    use crate::{
+        Buffer, Clock, Completion, CompletionError, LimboError, MemoryIO, MonotonicInstant,
+        OpenFlags, Result, SqliteDialect, WallClockInstant,
+    };
+    use std::sync::mpsc;
+
+    std::thread_local! {
+        /// Run once by the end of a flush on this thread as it holds the lock on the flushes,
+        /// before it looks at the log's kept files ([`Database::end_wal_flush`]).
+        static FLUSHES_HELD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn flushes_held() {
+        if let Some(held) = FLUSHES_HELD.with(|hook| hook.borrow_mut().take()) {
+            held();
+        }
+    }
+
+    /// Memory, the syncs of its log's files (`-wal`, `-wal2`) failing while `failing` is set.
+    struct FailingIo {
+        io: Arc<MemoryIO>,
+        failing: Arc<AtomicBool>,
+    }
+
+    struct FailingFile {
+        file: Arc<dyn File>,
+        failing: Arc<AtomicBool>,
+    }
+
+    impl Clock for FailingIo {
+        fn current_time_monotonic(&self) -> MonotonicInstant {
+            self.io.current_time_monotonic()
+        }
+        fn current_time_wall_clock(&self) -> WallClockInstant {
+            self.io.current_time_wall_clock()
+        }
+    }
+
+    impl IO for FailingIo {
+        fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
+            let file = self.io.open_file(path, flags, direct)?;
+            if !(path.ends_with("-wal") || path.ends_with("-wal2")) {
+                return Ok(file);
+            }
+            Ok(Arc::new(FailingFile {
+                file,
+                failing: Arc::clone(&self.failing),
+            }))
+        }
+        fn remove_file(&self, path: &str) -> Result<()> {
+            self.io.remove_file(path)
+        }
+    }
+
+    impl File for FailingFile {
+        fn lock_file(&self, exclusive: bool) -> Result<()> {
+            self.file.lock_file(exclusive)
+        }
+        fn unlock_file(&self) -> Result<()> {
+            self.file.unlock_file()
+        }
+        fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+            self.file.pread(pos, c)
+        }
+        fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
+            self.file.pwrite(pos, buffer, c)
+        }
+        fn pwritev(
+            &self,
+            pos: u64,
+            buffers: Vec<Arc<Buffer>>,
+            c: Completion,
+        ) -> Result<Completion> {
+            self.file.pwritev(pos, buffers, c)
+        }
+        fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
+            if self.failing.load(Ordering::Acquire) {
+                return Err(LimboError::CompletionError(CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "injected flush failure",
+                )));
+            }
+            self.file.sync(c, sync_type)
+        }
+        fn size(&self) -> Result<u64> {
+            self.file.size()
+        }
+        fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+            self.file.truncate(len, c)
+        }
+    }
+
+    /// A change made to a file of [`Dropping`].
+    enum Change {
+        Write(usize, Vec<u8>),
+        Truncate(usize),
+    }
+
+    fn apply(bytes: &mut Vec<u8>, change: &Change) {
+        match change {
+            Change::Write(at, data) => {
+                let end = at + data.len();
+                if bytes.len() < end {
+                    bytes.resize(end, 0);
+                }
+                bytes[*at..end].copy_from_slice(data);
+            }
+            Change::Truncate(len) => bytes.resize(*len, 0),
+        }
+    }
+
+    /// What a file of [`Dropping`] holds: what reads see, what the syncs of a log's file made
+    /// durable, and the changes to a log's file since, oldest first, `taken` of them taken by its
+    /// syncs in all.
+    #[derive(Default)]
+    struct Image {
+        seen: Vec<u8>,
+        durable: Vec<u8>,
+        since: Vec<Change>,
+        taken: usize,
+    }
+
+    /// The disk's hold on the syncs of the log's files, and its count of them.
+    #[derive(Default)]
+    struct LogDisk {
+        /// The syncs of the log's files that reached the disk.
+        syncs: AtomicU64,
+        /// The next sync of the log, once it knows what it makes durable, says so on the first and
+        /// waits until the second says to go on.
+        hold_next: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        /// The next sync of the log to look fails.
+        fail_next: AtomicBool,
+    }
+
+    /// Memory whose log's files (`-wal`, `-wal2`) keep past a power cut only what their syncs made
+    /// durable, as `crates/amphora/tests/crash.rs`'s disk does; every other file keeps every
+    /// write. A failing sync of the log drops what it was making durable: Linux marks the pages it
+    /// couldn't write clean, so no later sync writes them (decision 9).
+    struct Dropping {
+        io: Arc<MemoryIO>,
+        files: Mutex<Vec<(String, Arc<DroppingFile>)>>,
+        log: Arc<LogDisk>,
+    }
+
+    struct DroppingFile {
+        file: Arc<dyn File>,
+        image: Mutex<Image>,
+        log: Option<Arc<LogDisk>>,
+    }
+
+    impl Dropping {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                io: Arc::new(MemoryIO::new()),
+                files: Mutex::new(Vec::new()),
+                log: Arc::new(LogDisk::default()),
+            })
+        }
+
+        /// What survives a power cut now, file by file, each path's `from` replaced by `to`.
+        fn image(&self, from: &str, to: &str) -> Vec<(String, Vec<u8>)> {
+            self.files
+                .lock()
+                .iter()
+                .map(|(path, file)| {
+                    let image = file.image.lock();
+                    let bytes = if file.log.is_some() {
+                        image.durable.clone()
+                    } else {
+                        image.seen.clone()
+                    };
+                    (path.replacen(from, to, 1), bytes)
+                })
+                .collect()
+        }
+    }
+
+    impl Clock for Dropping {
+        fn current_time_monotonic(&self) -> MonotonicInstant {
+            self.io.current_time_monotonic()
+        }
+        fn current_time_wall_clock(&self) -> WallClockInstant {
+            self.io.current_time_wall_clock()
+        }
+    }
+
+    impl IO for Dropping {
+        fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
+            let mut files = self.files.lock();
+            if let Some((_, file)) = files.iter().find(|(p, _)| p == path) {
+                return Ok(file.clone());
+            }
+            let log = path.ends_with("-wal") || path.ends_with("-wal2");
+            let file = Arc::new(DroppingFile {
+                file: self.io.open_file(path, flags, direct)?,
+                image: Mutex::new(Image::default()),
+                log: log.then(|| Arc::clone(&self.log)),
+            });
+            files.push((path.to_owned(), file.clone()));
+            Ok(file)
+        }
+        fn remove_file(&self, path: &str) -> Result<()> {
+            self.files.lock().retain(|(p, _)| p != path);
+            self.io.remove_file(path)
+        }
+    }
+
+    impl DroppingFile {
+        fn change(&self, change: Change) {
+            let mut image = self.image.lock();
+            apply(&mut image.seen, &change);
+            if self.log.is_some() {
+                image.since.push(change);
+            }
+        }
+    }
+
+    impl File for DroppingFile {
+        fn lock_file(&self, exclusive: bool) -> Result<()> {
+            self.file.lock_file(exclusive)
+        }
+        fn unlock_file(&self) -> Result<()> {
+            self.file.unlock_file()
+        }
+        fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+            self.file.pread(pos, c)
+        }
+        fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
+            self.pwritev(pos, vec![buffer], c)
+        }
+        fn pwritev(
+            &self,
+            pos: u64,
+            buffers: Vec<Arc<Buffer>>,
+            c: Completion,
+        ) -> Result<Completion> {
+            let data = buffers
+                .iter()
+                .flat_map(|b| b.as_slice().iter().copied())
+                .collect();
+            self.change(Change::Write(usize::try_from(pos).unwrap(), data));
+            self.file.pwritev(pos, buffers, c)
+        }
+        fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
+            let Some(log) = &self.log else {
+                return self.file.sync(c, sync_type);
+            };
+            log.syncs.fetch_add(1, Ordering::AcqRel);
+            // What was written before the sync began is what it makes durable (a sync begun later
+            // may already have made it durable).
+            let target = {
+                let image = self.image.lock();
+                image.taken + image.since.len()
+            };
+            let next = log.hold_next.lock().take();
+            if let Some((held, go)) = next {
+                let _ = held.send(());
+                let _ = go.recv();
+            }
+            let fails = log.fail_next.swap(false, Ordering::AcqRel);
+            {
+                let mut image = self.image.lock();
+                let Image {
+                    durable,
+                    since,
+                    taken,
+                    ..
+                } = &mut *image;
+                let n = target.saturating_sub(*taken).min(since.len());
+                for change in since.drain(..n) {
+                    if !fails {
+                        apply(durable, &change);
+                    }
+                }
+                *taken += n;
+            }
+            if fails {
+                return Err(LimboError::CompletionError(CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "injected flush failure",
+                )));
+            }
+            self.file.sync(c, sync_type)
+        }
+        fn size(&self) -> Result<u64> {
+            self.file.size()
+        }
+        fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+            self.change(Change::Truncate(usize::try_from(len).unwrap()));
+            self.file.truncate(len, c)
+        }
+    }
+
+    /// A database named `name` on [`FailingIo`] whose log keeps its writes ([`open_on`]).
+    fn open(name: &str, switched: bool) -> (Arc<FailingIo>, Arc<Database>, Arc<crate::Connection>) {
+        let io = Arc::new(FailingIo {
+            io: Arc::new(MemoryIO::new()),
+            failing: Arc::new(AtomicBool::new(false)),
+        });
+        let (db, conn) = open_on(io.clone(), name, switched);
+        (io, db, conn)
+    }
+
+    /// A database named `name` on `io` whose log keeps its writes, a table made and flushed; with
+    /// `switched`, the table copied into the file and the log switched to its second segment
+    /// (`-wal2`), the first (`-wal`) closing.
+    fn open_on(
+        io: Arc<dyn IO>,
+        name: &str,
+        switched: bool,
+    ) -> (Arc<Database>, Arc<crate::Connection>) {
+        let db = Database::open_file(io, name, Arc::new(SqliteDialect)).unwrap();
+        assert!(db.keep_wal_writes(u64::MAX, Arc::new(Capped::new(u64::MAX))));
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        conn.execute("pragma synchronous=NORMAL").unwrap();
+        conn.execute("pragma wal_autocheckpoint=0").unwrap();
+        conn.execute("create table t(x)").unwrap();
+        db.flush_wal().unwrap();
+        if switched {
+            conn.checkpoint(crate::storage::wal::CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+            assert!(db.switch_log(None).unwrap(), "the log switched");
+            assert_eq!(db.wal_segment(), SegmentId::Second);
+        }
+        (db, conn)
+    }
+
+    /// A sync of `segment`'s file failing outside a flush of the log, as a checkpoint's
+    /// (`CheckpointState::SyncWal`) or `WalFile::sync` can: the file refuses writes from then on.
+    fn fail_a_sync_of(io: &FailingIo, db: &Database, segment: SegmentId) {
+        let file = db
+            .shared_wal
+            .segment(segment)
+            .read()
+            .runtime
+            .file
+            .clone()
+            .expect("the segment's file is open");
+        io.failing.store(true, Ordering::Release);
+        let synced = file
+            .sync(Completion::new_sync(|_| {}), FileSyncType::DataSync)
+            .and_then(|c| io.wait_for_completion(c));
+        io.failing.store(false, Ordering::Release);
+        assert!(synced.is_err(), "the sync failed");
+    }
+
+    /// `rev-w2-wb-r4-agy` P2 #3. Do: on each segment's file in turn (`-wal` current, `-wal` closing
+    /// beside a current `-wal2`, `-wal2` current), a commit and an older flush of it, its own sync
+    /// ended well; another commit and a newer flush ended well, its settle kept behind the older;
+    /// a sync of the file failing outside a flush of the log; the older flush ended. Expect: the
+    /// older flush refused, the newer's settle told the refusal, nothing made durable past what was;
+    /// every later flush refused, one of a frame durable already too.
+    #[test]
+    fn a_file_of_the_log_refusing_writes_refuses_every_flush_not_settled() {
+        for (name, switched, refused) in [
+            ("refused-wal.db", false, SegmentId::First),
+            ("refused-closing-wal.db", true, SegmentId::First),
+            ("refused-wal2.db", true, SegmentId::Second),
+        ] {
+            let (io, db, conn) = open(name, switched);
+            let durable = db.wal_durable_frame();
+            conn.execute("insert into t values (1)").unwrap();
+            let WalFlush::Own(older, older_prefix) = db.begin_wal_flush().unwrap() else {
+                panic!("{name}: a commit to flush");
+            };
+            let older_synced = db.sync_wal(older_prefix.segment, older);
+            assert!(older_synced.is_ok(), "{name}: the older flush's own sync");
+            conn.execute("insert into t values (2)").unwrap();
+            let WalFlush::Own(newer, newer_prefix) = db.begin_wal_flush().unwrap() else {
+                panic!("{name}: a commit to flush");
+            };
+            let newer_synced = db.sync_wal(newer_prefix.segment, newer);
+            let told = Arc::new(Mutex::new(None));
+            let settle = {
+                let told = Arc::clone(&told);
+                Box::new(move |settled: Result<()>| *told.lock() = Some(settled.is_ok()))
+            };
+            assert!(
+                db.end_wal_flush(newer, newer_prefix, newer_synced, Some(settle))
+                    .unwrap()
+                    .is_none(),
+                "{name}: the newer's settle kept behind the older"
+            );
+            fail_a_sync_of(&io, &db, refused);
+            assert!(
+                db.end_wal_flush(older, older_prefix, older_synced, None)
+                    .is_err(),
+                "{name}: the older flush, ending well after the file came to refuse, is refused"
+            );
+            assert_eq!(
+                *told.lock(),
+                Some(false),
+                "{name}: the newer flush is told the refusal, never well"
+            );
+            assert_eq!(
+                db.wal_durable_frame(),
+                durable,
+                "{name}: nothing made durable"
+            );
+            assert!(db.flush_wal().is_err(), "{name}: every later flush refused");
+        }
+    }
+
+    /// The refusal reaches a flush with nothing of its own to make durable. Do: a database whose
+    /// log is durable throughout, on `-wal` and on `-wal2`; a sync of the current file failing
+    /// outside a flush of the log; a flush, synchronous and with a settle. Expect: both refused,
+    /// the settle told so.
+    #[test]
+    fn a_flush_of_a_durable_log_is_refused_once_a_file_of_it_refuses_writes() {
+        for (name, switched, segment) in [
+            ("durable-wal.db", false, SegmentId::First),
+            ("durable-wal2.db", true, SegmentId::Second),
+        ] {
+            let (io, db, _conn) = open(name, switched);
+            db.flush_wal().unwrap();
+            assert!(db.wal_prefix().is_durable(), "{name}: durable throughout");
+            fail_a_sync_of(&io, &db, segment);
+            assert!(db.flush_wal().is_err(), "{name}");
+            let told = Arc::new(Mutex::new(None));
+            let settle = {
+                let told = Arc::clone(&told);
+                Box::new(move |settled: Result<()>| *told.lock() = Some(settled.is_ok()))
+            };
+            assert!(db.flush_wal_settled(settle).is_err(), "{name}");
+            assert_eq!(*told.lock(), Some(false), "{name}");
+        }
+    }
+
+    /// `rev-w2-wb-r4-agy` P1 #2: a flush finding its frame durable behind a flush still under way
+    /// settles with that one, which may settle between the flush's begin and its settle being kept.
+    /// Do: a commit; two flushes of its frame begun, each one's own sync ended well; the older
+    /// ended, making the frame durable; a third flush begun; the newer ended, well or failing; then
+    /// the third's settle kept. Expect: the third begins behind the newer, with no flush of its
+    /// own, and its settle is told as the newer settled at once, not left kept for a flush that
+    /// already ended.
+    #[test]
+    fn a_flush_behind_one_that_settles_before_its_settle_is_kept_is_told_at_once() {
+        for (name, newer_ends) in [("behind-well.db", true), ("behind-failed.db", false)] {
+            let (_io, db, conn) = open(name, false);
+            conn.execute("insert into t values (1)").unwrap();
+            let WalFlush::Own(older, older_prefix) = db.begin_wal_flush().unwrap() else {
+                panic!("{name}: a commit to flush");
+            };
+            let older_synced = db.sync_wal(older_prefix.segment, older);
+            let WalFlush::Own(newer, newer_prefix) = db.begin_wal_flush().unwrap() else {
+                panic!("{name}: the frame is not durable until the older ends");
+            };
+            let newer_synced = db.sync_wal(newer_prefix.segment, newer);
+            db.end_wal_flush(older, older_prefix, older_synced, None)
+                .unwrap();
+            assert!(
+                db.wal_prefix().is_durable(),
+                "{name}: the older made it durable"
+            );
+            let WalFlush::Behind(behind) = db.begin_wal_flush().unwrap() else {
+                panic!("{name}: the newer has not settled");
+            };
+            assert_eq!(behind, newer, "{name}: behind the newest under way");
+            let newer_synced = if newer_ends {
+                newer_synced
+            } else {
+                Err(crate::storage::write_back::refused())
+            };
+            let ended = db.end_wal_flush(newer, newer_prefix, newer_synced, None);
+            assert_eq!(ended.is_ok(), newer_ends, "{name}");
+            let told = Arc::new(Mutex::new(None));
+            let settle = {
+                let told = Arc::clone(&told);
+                Box::new(move |settled: Result<()>| *told.lock() = Some(settled.is_ok()))
+            };
+            assert!(
+                db.park_wal_settle(behind, settle).is_none(),
+                "{name}: no other settle is kept"
+            );
+            assert_eq!(
+                *told.lock(),
+                Some(newer_ends),
+                "{name}: told as the newer settled, at once"
+            );
+        }
+    }
+
+    /// `rev-w2-wb-r4-agy` P1 #2, driven a step at a time: a flush finding its frame durable settles
+    /// behind every flush begun before it still under way. (Reached through `Db`, the newer flush
+    /// would wait on the log's file for the older's sync, which decision 47 runs one at a time, so
+    /// no test there sees the newer under way as the older ends.) Do: two flushes begun at one
+    /// frame; the older's sync and end, making the frame durable; a flush of that frame begun, its
+    /// settle kept; the newer ended failing. Expect: the third behind the newer, its settle told
+    /// nothing while the newer runs, then its refusal; a synchronous wait behind it refused; the
+    /// frame durable still; every later flush refused.
+    #[test]
+    fn a_flush_of_a_durable_frame_settles_behind_every_older_flush_under_way() {
+        let (_io, db, conn) = open("behind-refused.db", false);
+        conn.execute("insert into t values (1)").unwrap();
+        let WalFlush::Own(older, older_prefix) = db.begin_wal_flush().unwrap() else {
+            panic!("a commit to flush");
+        };
+        let WalFlush::Own(newer, newer_prefix) = db.begin_wal_flush().unwrap() else {
+            panic!("the frame is not durable until the older ends");
+        };
+        let older_synced = db.sync_wal(older_prefix.segment, older);
+        db.end_wal_flush(older, older_prefix, older_synced, None)
+            .unwrap();
+        assert!(db.wal_prefix().is_durable(), "the older made it durable");
+        let WalFlush::Behind(behind) = db.begin_wal_flush().unwrap() else {
+            panic!("the newer has not settled");
+        };
+        assert_eq!(behind, newer, "behind the newest under way");
+        let told = Arc::new(Mutex::new(None));
+        let settle = {
+            let told = Arc::clone(&told);
+            Box::new(move |settled: Result<()>| *told.lock() = Some(settled.is_ok()))
+        };
+        assert!(db.park_wal_settle(behind, settle).is_none());
+        assert_eq!(
+            *told.lock(),
+            None,
+            "an older flush still runs: told nothing"
+        );
+        let failed = Err(crate::storage::write_back::refused());
+        assert!(db.end_wal_flush(newer, newer_prefix, failed, None).is_err());
+        assert_eq!(
+            *told.lock(),
+            Some(false),
+            "told the newer flush's refusal, never well"
+        );
+        assert!(
+            db.wait_wal_flush(behind).is_err(),
+            "a synchronous flush of a durable frame is refused once an older one fails"
+        );
+        assert!(
+            db.wal_prefix().is_durable(),
+            "the older's frame stays durable"
+        );
+        assert!(
+            db.begin_wal_flush().is_err(),
+            "every later flush is refused"
+        );
+    }
+
+    /// `rev-w2-wb-r5-agy` P2 (b): a flush begun before an external restore and ending across it
+    /// looks at the log's kept files under the lock on the flushes, so never at one the restore
+    /// abandoned. Do: a commit and its flush begun, its sync ended well; the flush ended on its own
+    /// thread, stopped as it holds the lock on the flushes; the kept files abandoned, as a restore
+    /// does; the end let go; the flushes started again, as the restore does once that lock is let
+    /// go. Expect: the end looked at no kept file before it held the lock; nothing it looked at
+    /// refuses; the flush settles as one of a restored log, and the next flush begins, not refused.
+    #[test]
+    fn a_flush_ending_across_a_restore_refuses_no_flush_after_it() {
+        let (_io, db, conn) = open("ends-across-restore.db", false);
+        conn.execute("insert into t values (1)").unwrap();
+        let WalFlush::Own(ticket, prefix) = db.begin_wal_flush().unwrap() else {
+            panic!("a commit to flush");
+        };
+        let synced = db.sync_wal(prefix.segment, ticket);
+        assert!(synced.is_ok(), "its own sync ended well");
+        let file = {
+            let kept = db.shared_wal.kept_in_use();
+            Arc::downgrade(kept.first().expect("the log's file is kept"))
+        };
+        let alone = file.strong_count();
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let ending = std::thread::spawn({
+            let db = Arc::clone(&db);
+            move || {
+                FLUSHES_HELD.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        let _ = held_tx.send(file.strong_count());
+                        let _ = go_rx.recv();
+                    }));
+                });
+                db.end_wal_flush(ticket, prefix, synced, None).map(|_| ())
+            }
+        });
+        // A hang guard only: the end holds the lock as soon as its thread runs.
+        let hang = std::time::Duration::from_secs(10);
+        assert_eq!(
+            held.recv_timeout(hang)
+                .expect("the end holds the lock on the flushes"),
+            alone,
+            "the end looks at no kept file before it holds the lock on the flushes"
+        );
+        db.shared_wal.abandon_kept();
+        go.send(()).unwrap();
+        let ended = ending.join().unwrap();
+        db.wal_flushes.lock().restart();
+        assert!(
+            db.begin_wal_flush().is_ok(),
+            "a flush begun before the restore refuses none after it"
+        );
+        assert!(ended.is_ok(), "nothing it looked at refuses");
+        assert!(
+            db.wait_wal_flush(ticket).is_err(),
+            "the flush settles as one of a restored log"
+        );
+    }
+
+    /// `rev-w2-wb-r7-agy` P2: decision 9 through the database's own flushes of one file of the log,
+    /// whose syncs run one at a time (decision 47; T-T1.1.1, AC-T1.1.1). Linux reports a writeback
+    /// error once to each open file: of two syncs of one handle at once, the one that looks first
+    /// takes it, and the other ends well on what the system dropped. Do: P put and flushed; A put,
+    /// its flush held on the disk once it knows what it makes durable; C put; the disk set to fail
+    /// the next sync to look, dropping what it was making durable; C's flush begun, and counted
+    /// under way on the log's file. Expect, before A's flush is let go: the file's sync held, and
+    /// one sync of the log on the disk since P. Then, A's flush let go: it takes the disk's
+    /// failure; C's is refused, no other sync of the log reaching the disk; the power cut and the
+    /// database opened again, P there, A not, and no flush acknowledged a batch it misses.
+    #[test]
+    fn a_newer_flush_failing_never_takes_the_failure_from_an_older_ones_sync_of_the_log() {
+        let disk = Dropping::new();
+        let (db, conn) = open_on(disk.clone(), "stolen.db", false);
+        conn.execute("insert into t values (0)").unwrap();
+        db.flush_wal().unwrap();
+        let synced_by_p = disk.log.syncs.load(Ordering::Acquire);
+        conn.execute("insert into t values (1)").unwrap();
+        let (held_tx, held) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        *disk.log.hold_next.lock() = Some((held_tx, go_rx));
+        let older = std::thread::spawn({
+            let db = Arc::clone(&db);
+            move || db.flush_wal()
+        });
+        // A hang guard only: each flush reaches the log's file as soon as its thread runs.
+        let hang = std::time::Duration::from_secs(10);
+        held.recv_timeout(hang)
+            .expect("A's flush is held on the disk");
+        conn.execute("insert into t values (2)").unwrap();
+        disk.log.fail_next.store(true, Ordering::Release);
+        let file = db
+            .shared_wal
+            .segment(SegmentId::First)
+            .read()
+            .runtime
+            .file
+            .clone()
+            .expect("the log's file is open");
+        let kept = db
+            .shared_wal
+            .kept_of(&file)
+            .expect("the log's file keeps its writes");
+        let newer = std::thread::spawn({
+            let db = Arc::clone(&db);
+            move || db.flush_wal()
+        });
+        let disk_syncs = || disk.log.syncs.load(Ordering::Acquire) - synced_by_p;
+        let until = std::time::Instant::now() + hang;
+        while kept.syncs_under_way() < 2 && disk_syncs() < 2 {
+            assert!(
+                std::time::Instant::now() < until,
+                "C's flush was never counted under way"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            kept.sync_held(),
+            "A's flush holds the file's sync while C's is under way"
+        );
+        assert_eq!(disk_syncs(), 1, "C's flush has not reached the disk");
+        drop((kept, file));
+        go.send(()).unwrap();
+        let older = older.join().unwrap();
+        let newer = newer.join().unwrap();
+        assert!(
+            matches!(older, Err(LimboError::CompletionError(_))),
+            "A's flush takes the disk's failure: {older:?}"
+        );
+        assert!(newer.is_err(), "C's flush is refused: {newer:?}");
+        assert_eq!(disk_syncs(), 1, "C's flush never reached the disk");
+        let image = disk.image("stolen.db", "stolen-restarted.db");
+        drop((conn, db));
+
+        let restarted = Arc::new(MemoryIO::new());
+        for (path, bytes) in image {
+            let file = restarted
+                .open_file(&path, OpenFlags::Create, false)
+                .unwrap();
+            if bytes.is_empty() {
+                continue;
+            }
+            let buffer = Buffer::new_temporary(bytes.len());
+            buffer.as_mut_slice().copy_from_slice(&bytes);
+            let c = file
+                .pwrite(0, Arc::new(buffer), Completion::new_write(|_| {}))
+                .unwrap();
+            restarted.wait_for_completion(c).unwrap();
+        }
+        let db =
+            Database::open_file(restarted, "stolen-restarted.db", Arc::new(SqliteDialect)).unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        let found: Vec<String> = conn
+            .prepare("select x from t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.iter().map(ToString::to_string))
+            .collect();
+        for (batch, flushed) in [("1", &older), ("2", &newer)] {
+            assert!(
+                flushed.is_err() || found.iter().any(|f| f == batch),
+                "batch {batch} was acknowledged durable and isn't on the disk after a restart (there: {found:?})"
+            );
+        }
+        assert!(
+            found.iter().any(|f| f == "0"),
+            "P is on the disk after a restart"
+        );
+        assert!(
+            !found.iter().any(|f| f == "1"),
+            "the failed flush dropped A"
+        );
     }
 }

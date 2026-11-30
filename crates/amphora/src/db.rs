@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 pub use amphora_engine::LogFormat;
 use amphora_engine::busy::BusyWake;
-use amphora_engine::io::FileSyncType;
 use amphora_engine::storage::log_segments::SegmentId;
 use amphora_engine::storage::optimistic_pages::SharedPageReads;
 use amphora_engine::{
@@ -334,6 +333,16 @@ fn log_kept() -> u64 {
     Config::default().log_frames.saturating_mul(2)
 }
 
+/// The bytes of a log's file holding `frames` frames of `page_bytes`-byte pages (sqlite.org's WAL
+/// format: a 32-byte header, then frames of a 24-byte header and a page): None past the largest
+/// file.
+fn log_room(frames: u64, page_bytes: u64) -> Option<u64> {
+    page_bytes
+        .checked_add(FRAME_HEADER_BYTES)
+        .and_then(|frame| frame.checked_mul(frames))
+        .and_then(|bytes| bytes.checked_add(LOG_HEADER_BYTES))
+}
+
 impl Db {
     /// Read-only source inspection. This opens no directories, creates no database, and executes
     /// no writable connection PRAGMAs. The caller owns the product's external lease.
@@ -484,6 +493,10 @@ impl Db {
             backup: None,
             lock: None,
         };
+        d.db.keep_wal_writes(
+            d.kept_log_bytes(),
+            Arc::new(crate::memory::StorageMemory(crate::memory::process())),
+        );
         d.exec("PRAGMA synchronous = NORMAL")?;
         d.exec("PRAGMA foreign_keys = ON")?;
         d.exec("PRAGMA wal_autocheckpoint = 0")?;
@@ -569,12 +582,14 @@ impl Db {
         })
     }
 
-    /// Flushes the log, through the database's own IO: what was committed before the flush began
-    /// is durable once it ends. Its data only (`fdatasync`; on macOS `F_FULLFSYNC`, its `fsync`
-    /// leaving the disk's cache): the log keeps its length across restarts (within
-    /// [`Db::keep_log`]), so once it has been as long as it gets, a flush writes no metadata.
+    /// Flushes the log, through the file its writes go to: what was committed before the flush
+    /// began is written from memory (decision 47) and made durable once this flush and every one
+    /// begun before it by any caller of the database ended well, and never after one failed, every
+    /// later flush then refused (decision 9, [`Database::flush_wal`]). Its data only (`fdatasync`;
+    /// on macOS `F_FULLFSYNC`, its `fsync` leaving the disk's cache): the log keeps its length
+    /// across restarts (within [`Db::keep_log`]), so once it has been as long as it gets, a flush
+    /// writes no metadata.
     pub fn flusher(&self) -> Flush {
-        let path = self.path.clone();
         let held = EngineHandles {
             io: self.io.clone(),
             db: self.db.clone(),
@@ -582,31 +597,29 @@ impl Db {
         };
         Box::new(move || {
             // The whole of `held` is captured, so its fields drop in their declared order.
-            let EngineHandles { io, db, .. } = &held;
-            // Where the log ends before the flush begins: every frame up to it is durable once
-            // the flush ends, and the checkpointer copies those without a flush of its own.
-            let prefix = db.wal_prefix();
-            if prefix.is_durable() {
-                return Ok(());
-            }
-            // Opened each time: a flush is a disk's round trip, an open a few microseconds, and the
-            // log may have been made again. No log: everything is in the file, which the checkpoint
-            // that emptied the log flushed.
-            // The segment the prefix is in: a switch flushes the one it closes (decision 45).
-            let wal = segment_path(&path, db.wal_segment());
-            let file = match io.open_file(&wal, OpenFlags::NoLock, false) {
-                Ok(file) => file,
-                Err(LimboError::CompletionError(CompletionError::IOError(
-                    std::io::ErrorKind::NotFound,
-                    _,
-                ))) => return Ok(()),
-                Err(e) => return Err(std::io::Error::other(e.to_string())),
-            };
-            file.sync(Completion::new_sync(|_| {}), FileSyncType::DataSync)
-                .and_then(|c| io.wait_for_completion(c))
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            db.wal_prefix_durable(prefix);
-            Ok(())
+            let EngineHandles { db, .. } = &held;
+            db.flush_wal()
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        })
+    }
+
+    /// [`Db::flusher`], each flush returning once its own flush of the log ended rather than once
+    /// it settled, its [`crate::store::Settle`] told how it settled
+    /// ([`Database::flush_wal_settled`]): a store's flushers begin the next flush while an older
+    /// one, of any caller of the database, still runs, and acknowledge nothing it doesn't settle.
+    pub fn settled_flusher(&self) -> crate::store::SettledFlush {
+        let held = EngineHandles {
+            io: self.io.clone(),
+            db: self.db.clone(),
+            owner: self.owner.clone(),
+        };
+        Box::new(move |settle: crate::store::Settle| {
+            // The whole of `held` is captured, so its fields drop in their declared order.
+            let EngineHandles { db, .. } = &held;
+            db.flush_wal_settled(Box::new(move |settled| {
+                settle(settled.map_err(|e| std::io::Error::other(e.to_string())))
+            }))
+            .map_err(|e| std::io::Error::other(e.to_string()))
         })
     }
 
@@ -669,7 +682,8 @@ impl Db {
 
     fn start_log_again(&mut self, copy: bool) -> anyhow::Result<bool> {
         self.ensure_unfenced()?;
-        let over = self.log_frames()? > self.log_kept;
+        // The frames in the file, and those its writes still keep in memory (decision 47).
+        let over = self.log_frames()?.max(self.db.wal_end().1) > self.log_kept;
         let (seq, frame) = self.db.wal_end();
         let shipped = match &self.backup {
             Some(hooks) => hooks.fence.holds(seq, frame)?,
@@ -680,10 +694,7 @@ impl Db {
         }
         // The segment switched to is cut to nothing if it holds room for more frames than a
         // restart keeps (decision 31, at each segment's reuse).
-        let cut_past = PAGE_BYTES
-            .checked_add(FRAME_HEADER_BYTES)
-            .and_then(|frame| frame.checked_mul(self.log_kept))
-            .and_then(|frames| frames.checked_add(LOG_HEADER_BYTES));
+        let cut_past = log_room(self.log_kept, self.page_bytes());
         // What the reads let a pass copy, the closing segment's and then the current one's: with
         // no read under way every frame is in the file, as before. The switch needs the closing
         // segment reset, which a read still on it holds off (the writer asks again at its next
@@ -970,6 +981,21 @@ impl Db {
     /// `Config::log_frames` may pass twice that bound here; changing Config alone does not set it.
     pub fn keep_log(&mut self, frames: u64) {
         self.log_kept = frames;
+        self.db.set_kept_wal_bound(self.kept_log_bytes());
+    }
+
+    /// The most bytes of writes to the log kept in memory until the next flush writes them
+    /// (decision 47): those of the frames a restart keeps the log for, of this database's pages,
+    /// never more than the log's file holds between restarts. Past the largest file, unbounded
+    /// here: every kept byte is charged to the process's memory budget ([`crate::memory::process`])
+    /// as well, whose room bounds them then.
+    fn kept_log_bytes(&self) -> u64 {
+        log_room(self.log_kept, self.page_bytes()).unwrap_or(u64::MAX)
+    }
+
+    /// The bytes of a page of this database.
+    fn page_bytes(&self) -> u64 {
+        u64::from(self.conn.get_page_size().get())
     }
 
     /// The last frame of the log a flush made durable in its current generation, if any: what a
@@ -989,7 +1015,8 @@ impl Db {
             ))) => 0,
             Err(e) => return Err(fail(e)),
         };
-        let frame = PAGE_BYTES
+        let frame = self
+            .page_bytes()
             .checked_add(FRAME_HEADER_BYTES)
             .ok_or_else(|| anyhow::anyhow!("a frame's bytes overflow"))?;
         // A file shorter than its header holds no frame.
@@ -2170,6 +2197,357 @@ mod tests {
             matches!(&refusal, amphora_api::Refusal::Fenced(reason) if reason == "a floor not proven by this group's members; raise it again once joins are tracked"),
             "{refusal:?}"
         );
+    }
+
+    /// CP-T1.1 (store.md, decision 47): a reload of the log after an external restore is refused
+    /// while the second segment is current, and otherwise drops what the replaced files kept and
+    /// wraps both segments' files again. Do: a write in each segment, then one back on the first;
+    /// a reload while the second is current, then one on the first; the mark put back, a switch
+    /// into the second segment, a write and a flush. Expect: the first reload refused typed, the
+    /// second done, the switch and the writes succeed, and every row is read back.
+    #[test]
+    fn a_restore_is_refused_while_the_second_segment_is_current_and_wraps_both_segments_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&dir.path().join("restored.db")).unwrap();
+        db.exec("CREATE TABLE t(x)").unwrap();
+        db.exec("INSERT INTO t VALUES (1)").unwrap();
+        db.flusher()().unwrap();
+        assert!(db.restart_log().unwrap(), "into the second segment");
+        assert_eq!(db.db.wal_segment(), SegmentId::Second);
+        db.exec("INSERT INTO t VALUES (2)").unwrap();
+        db.flusher()().unwrap();
+        assert!(
+            matches!(
+                db.db.reload_wal_after_external_restore(),
+                Err(LimboError::InvalidArgument(_))
+            ),
+            "refused while the second segment is current"
+        );
+        assert!(db.restart_log().unwrap(), "back into the first");
+        assert_eq!(db.db.wal_segment(), SegmentId::First);
+        db.exec("INSERT INTO t VALUES (3)").unwrap();
+        db.flusher()().unwrap();
+        // A pass frees the second segment the switch closed: a restore needs it free.
+        db.checkpoint().unwrap();
+        // The restore: the database's files as they are, the log's last frames in `-wal`.
+        db.db.reload_wal_after_external_restore().unwrap();
+        // A restore takes the mark that keeps plain SQLite out as absent (decision 45): a change
+        // to page 1, copied into the file, puts it back before the log may switch again.
+        db.exec("CREATE TABLE u(y)").unwrap();
+        db.exec("INSERT INTO t VALUES (4)").unwrap();
+        db.flusher()().unwrap();
+        assert!(db.restart_log().unwrap(), "into the second segment again");
+        assert_eq!(db.db.wal_segment(), SegmentId::Second);
+        db.exec("INSERT INTO t VALUES (5)").unwrap();
+        db.flusher()().unwrap();
+        let mut rows = Vec::new();
+        db.query("SELECT x FROM t ORDER BY x", [], |row| {
+            rows.push(row.get::<i64>(0).unwrap());
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(rows, vec![1, 2, 3, 4, 5]);
+    }
+
+    /// CP-T1.1 (store.md, decisions 45 and 47): a reload after an external restore is refused
+    /// while the second segment is closing, the first current. Do: a write in the second segment,
+    /// a read held on it, a switch back into the first. Expect: the reload refused typed.
+    #[test]
+    fn a_restore_is_refused_while_the_second_segment_is_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&dir.path().join("closing.db")).unwrap();
+        db.exec("CREATE TABLE t(x)").unwrap();
+        db.exec("INSERT INTO t VALUES (1)").unwrap();
+        db.flusher()().unwrap();
+        assert!(db.restart_log().unwrap(), "into the second segment");
+        db.exec("INSERT INTO t VALUES (2)").unwrap();
+        db.flusher()().unwrap();
+        // A pass frees the first segment the switch closed: the read counts on the second alone.
+        db.checkpoint().unwrap();
+        let reader = db.reader().unwrap();
+        reader.exec("BEGIN").unwrap();
+        reader
+            .query("SELECT count(*) FROM t", [], |_| Ok(true))
+            .unwrap();
+        assert!(db.restart_log().unwrap(), "back into the first");
+        assert_eq!(db.db.wal_segment(), SegmentId::First);
+        assert!(db.closing_reads() > 0, "the read holds the second closing");
+        assert!(
+            matches!(
+                db.db.reload_wal_after_external_restore(),
+                Err(LimboError::InvalidArgument(_))
+            ),
+            "refused while the second segment is closing"
+        );
+        reader.exec("COMMIT").unwrap();
+    }
+
+    /// CP-T1.1 (store.md, decisions 45 and 47): after an external restore the free second segment
+    /// holds nothing of the log before it. Do: a write in the second segment, a switch back into
+    /// the first and a write there, then a reload. Expect: before it, the second segment's
+    /// generation reported as the one before the current; after it, none.
+    #[test]
+    fn after_a_restore_the_second_segment_reports_no_generation_before_the_restored_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&dir.path().join("before.db")).unwrap();
+        db.exec("CREATE TABLE t(x)").unwrap();
+        db.exec("INSERT INTO t VALUES (1)").unwrap();
+        db.flusher()().unwrap();
+        assert!(db.restart_log().unwrap(), "into the second segment");
+        db.exec("INSERT INTO t VALUES (2)").unwrap();
+        db.flusher()().unwrap();
+        assert!(db.restart_log().unwrap(), "back into the first");
+        db.exec("INSERT INTO t VALUES (3)").unwrap();
+        db.flusher()().unwrap();
+        db.checkpoint().unwrap();
+        assert!(
+            db.db.wal_before().is_some(),
+            "the second segment holds the generation before"
+        );
+        db.db.reload_wal_after_external_restore().unwrap();
+        assert!(db.db.wal_before().is_none());
+    }
+
+    /// Flushes of a log's file by the order they began: held while their number is in `held`,
+    /// failed once let go if it is in `failing`.
+    #[derive(Default)]
+    struct Gate {
+        began: u64,
+        held: Vec<u64>,
+        failing: Vec<u64>,
+    }
+
+    /// Memory, its logs' files' flushes held and failed by the test ([`Gate`]).
+    struct GatedIo {
+        io: Arc<amphora_engine::MemoryIO>,
+        gate: Arc<(std::sync::Mutex<Gate>, std::sync::Condvar)>,
+    }
+
+    struct GatedFile {
+        file: Arc<dyn amphora_engine::File>,
+        gate: Arc<(std::sync::Mutex<Gate>, std::sync::Condvar)>,
+    }
+
+    impl GatedIo {
+        fn hold(&self, n: u64) {
+            self.gate.0.lock().unwrap().held.push(n);
+        }
+        fn fail(&self, n: u64) {
+            self.gate.0.lock().unwrap().failing.push(n);
+        }
+        fn let_go(&self, n: u64) {
+            self.gate.0.lock().unwrap().held.retain(|&h| h != n);
+            self.gate.1.notify_all();
+        }
+        fn began(&self) -> u64 {
+            self.gate.0.lock().unwrap().began
+        }
+        /// Waits for `n` flushes to have begun.
+        fn wait_began(&self, n: u64) {
+            let mut gate = self.gate.0.lock().unwrap();
+            while gate.began < n {
+                gate = self.gate.1.wait(gate).unwrap();
+            }
+        }
+    }
+
+    impl amphora_engine::Clock for GatedIo {
+        fn current_time_monotonic(&self) -> amphora_engine::MonotonicInstant {
+            amphora_engine::Clock::current_time_monotonic(&*self.io)
+        }
+        fn current_time_wall_clock(&self) -> amphora_engine::WallClockInstant {
+            amphora_engine::Clock::current_time_wall_clock(&*self.io)
+        }
+    }
+
+    impl IO for GatedIo {
+        fn open_file(
+            &self,
+            path: &str,
+            flags: OpenFlags,
+            direct: bool,
+        ) -> amphora_engine::Result<Arc<dyn amphora_engine::File>> {
+            let file = self.io.open_file(path, flags, direct)?;
+            if !path.ends_with("-wal") {
+                return Ok(file);
+            }
+            Ok(Arc::new(GatedFile {
+                file,
+                gate: Arc::clone(&self.gate),
+            }))
+        }
+        fn remove_file(&self, path: &str) -> amphora_engine::Result<()> {
+            self.io.remove_file(path)
+        }
+    }
+
+    impl amphora_engine::File for GatedFile {
+        fn lock_file(&self, exclusive: bool) -> amphora_engine::Result<()> {
+            self.file.lock_file(exclusive)
+        }
+        fn unlock_file(&self) -> amphora_engine::Result<()> {
+            self.file.unlock_file()
+        }
+        fn pread(&self, pos: u64, c: Completion) -> amphora_engine::Result<Completion> {
+            self.file.pread(pos, c)
+        }
+        fn pwrite(
+            &self,
+            pos: u64,
+            buffer: Arc<Buffer>,
+            c: Completion,
+        ) -> amphora_engine::Result<Completion> {
+            self.file.pwrite(pos, buffer, c)
+        }
+        fn pwritev(
+            &self,
+            pos: u64,
+            buffers: Vec<Arc<Buffer>>,
+            c: Completion,
+        ) -> amphora_engine::Result<Completion> {
+            self.file.pwritev(pos, buffers, c)
+        }
+        fn sync(
+            &self,
+            c: Completion,
+            sync_type: amphora_engine::io::FileSyncType,
+        ) -> amphora_engine::Result<Completion> {
+            let failing = {
+                let (lock, moved) = &*self.gate;
+                let mut gate = lock.lock().unwrap();
+                let n = gate.began;
+                gate.began += 1;
+                moved.notify_all();
+                while gate.held.contains(&n) {
+                    gate = moved.wait(gate).unwrap();
+                }
+                gate.failing.contains(&n)
+            };
+            if failing {
+                return Err(LimboError::CompletionError(CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "injected flush failure",
+                )));
+            }
+            self.file.sync(c, sync_type)
+        }
+        fn size(&self) -> amphora_engine::Result<u64> {
+            self.file.size()
+        }
+        fn truncate(&self, len: u64, c: Completion) -> amphora_engine::Result<Completion> {
+            self.file.truncate(len, c)
+        }
+    }
+
+    /// CP-T1.1 (store.md, decision 9; `rev-w2-wb-r3-agy` P0 #1): the flushes of one database by
+    /// different flushers (a store's, a shipper's) are ordered together, and a synchronous one
+    /// (`Local::keep_holding`'s, a shipper's) returns only once every older one settled. Do: a
+    /// store's flush held on the disk; a commit; a shipper's flush, waiting for the held one's sync
+    /// of the log's file (decision 47); the held flush failing; then another flush. Expect: nothing
+    /// made durable past the held flush while it runs or after it fails; the shipper's flush
+    /// refused once the held one fails, never well; the later flush refused.
+    #[test]
+    fn flushes_by_every_flusher_of_a_database_are_ordered_together() {
+        let io = Arc::new(GatedIo {
+            io: Arc::new(amphora_engine::MemoryIO::new()),
+            gate: Arc::default(),
+        });
+        let db = Db::open_with(Path::new("ordered.db"), io.clone()).unwrap();
+        db.exec("CREATE TABLE t(x)").unwrap();
+        db.flusher()().unwrap();
+        let durable = db.durable_frame();
+        assert!(durable.is_some());
+        db.exec("INSERT INTO t VALUES (1)").unwrap();
+        let held = io.began();
+        io.hold(held);
+        let store = db.flusher();
+        let store = std::thread::spawn(store);
+        io.wait_began(held + 1);
+        db.exec("INSERT INTO t VALUES (2)").unwrap();
+        let shipped = std::thread::spawn(db.flusher());
+        assert_eq!(
+            db.durable_frame(),
+            durable,
+            "the shipper's flush began behind the store's, still under way"
+        );
+        io.fail(held);
+        io.let_go(held);
+        assert!(store.join().unwrap().is_err());
+        assert!(
+            shipped.join().unwrap().is_err(),
+            "the shipper's flush settles behind the store's failed one: refused"
+        );
+        assert_eq!(
+            db.durable_frame(),
+            durable,
+            "nothing durable past the failed flush"
+        );
+        assert!(db.flusher()().is_err(), "every later flush is refused");
+    }
+
+    /// A store's engine over a [`Db`]: each row a value inserted, its flushes settled apart.
+    struct Values {
+        db: Db,
+    }
+
+    impl crate::store::Engine for Values {
+        type Row = String;
+        type Reader = ();
+        fn key(row: &String) -> &str {
+            row
+        }
+        fn row_bytes(_: &String) -> usize {
+            0
+        }
+        fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+            for row in rows {
+                self.db.exec(&format!("INSERT INTO t VALUES ('{row}')"))?;
+            }
+            Ok(rows.len())
+        }
+        fn settled_flusher(&self) -> Option<crate::store::SettledFlush> {
+            Some(self.db.settled_flusher())
+        }
+    }
+
+    /// CP-T1.1 (store.md, decision 9; `rev-w2-wb-r3-agy` P0 #1): a store's flush settles only
+    /// behind every older flush of its database, a shipper's too. Do: a shipper's flush held on
+    /// the disk, failing; a store on the same database, its flush of a put waiting for the
+    /// shipper's sync of the log's file (decision 47); the shipper's flush let go. Expect: the put
+    /// never acknowledged durable, refused (`Refused::Disk`) once the shipper's flush failed.
+    #[test]
+    fn a_store_acknowledges_nothing_an_older_failed_flush_of_a_shipper_dropped() {
+        let io = Arc::new(GatedIo {
+            io: Arc::new(amphora_engine::MemoryIO::new()),
+            gate: Arc::default(),
+        });
+        let db = Db::open_with(Path::new("shipped.db"), io.clone()).unwrap();
+        db.exec("CREATE TABLE t(x)").unwrap();
+        db.flusher()().unwrap();
+        db.exec("INSERT INTO t VALUES ('shipped')").unwrap();
+        let held = io.began();
+        io.hold(held);
+        io.fail(held);
+        let shipper = std::thread::spawn(db.flusher());
+        io.wait_began(held + 1);
+        let store =
+            crate::store::Store::start(Values { db }, crate::store::Config::default()).unwrap();
+        let put = store.put(vec!["stored".to_owned()]).unwrap();
+        // A hang guard only: the put commits while the shipper's flush is held.
+        store
+            .committed(Some("stored"), Instant::now() + Duration::from_secs(3600))
+            .unwrap();
+        let asked = std::thread::spawn({
+            let store = store.clone();
+            // A hang guard only: the answer comes once the shipper's flush fails.
+            move || store.durable(&put, Instant::now() + Duration::from_secs(3600))
+        });
+        io.let_go(held);
+        assert!(
+            shipper.join().unwrap().is_err(),
+            "the shipper's flush failed"
+        );
+        assert_eq!(asked.join().unwrap(), Err(crate::store::Refused::Disk));
     }
 
     /// AC-T1.8.D1, T-T1.10.L4 (store.md, decision 45): an image is the database as of when it is

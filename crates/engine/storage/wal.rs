@@ -4331,6 +4331,13 @@ pub struct SharedLog {
     /// Where the versions that keep plain SQLite out are. Changed under `write_lock`, or as the
     /// database is opened or its first page made.
     mark: Mutex<Mark>,
+    /// Amphora: where the log's writes are kept until a sync of its file, once its owner asks
+    /// ([`Self::keep_writes`]): the IO its files wait on and the room both segments' files share.
+    /// Set once.
+    write_back: OnceLock<(Arc<dyn crate::IO>, Arc<super::write_back::Room>)>,
+    /// The files [`Self::kept_file`] made, one a segment's file at most each, for an external
+    /// restore to let go of what they keep ([`Self::abandon_kept`]).
+    kept_files: Mutex<Vec<Weak<super::write_back::WriteBackFile>>>,
 }
 
 /// Where a database's mark is, page 1's versions 3 (decision 45, What plain SQLite sees): SQLite
@@ -4515,7 +4522,113 @@ impl SharedLog {
             released: Arc::default(),
             reads: Mutex::default(),
             mark: Mutex::new(Mark::NotKept),
+            write_back: OnceLock::new(),
+            kept_files: Mutex::default(),
         })
+    }
+
+    /// Amphora: every write the log's files keep dropped unwritten, their files refusing writes
+    /// from now on: the caller replaced the files under them (an external restore, whose bytes the
+    /// kept ones would overwrite) and opens new ones.
+    pub fn abandon_kept(&self) {
+        let files = std::mem::take(&mut *self.kept_files.lock());
+        for file in files.iter().filter_map(Weak::upgrade) {
+            file.abandon();
+        }
+    }
+
+    /// Amphora: the log's kept files still in use ([`Self::keep_writes`]), taken out from under the
+    /// lock on them: the caller may come to hold the last handle on one, whose drop writes what it
+    /// kept, so it drops them holding no lock of the log's.
+    pub(crate) fn kept_in_use(&self) -> Vec<Arc<super::write_back::WriteBackFile>> {
+        self.kept_files
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    /// Amphora: the log's kept file `file` is, if it is one ([`Self::keep_writes`]).
+    pub(crate) fn kept_of(
+        &self,
+        file: &Arc<dyn File>,
+    ) -> Option<Arc<super::write_back::WriteBackFile>> {
+        self.kept_in_use()
+            .into_iter()
+            .find(|kept| std::ptr::addr_eq(Arc::as_ptr(kept), Arc::as_ptr(file)))
+    }
+
+    /// Amphora: a write to the log made while a flush of its file runs kept in memory until a sync
+    /// writes it, up to `bound` bytes across its two segments' files together and within
+    /// `memory`'s room, each kept byte charged to it (docs/design/store.md, decision 47). Both
+    /// segments' files are wrapped before this returns, for every caller, and a file a switch
+    /// opens as it opens it. A later call leaves the first one's bound and budget as they are
+    /// ([`Self::set_kept_bound`] changes the bound). The caller owns the log in one process:
+    /// another reading its files would not see what is kept.
+    pub fn keep_writes(
+        &self,
+        io: &Arc<dyn crate::IO>,
+        bound: u64,
+        memory: Arc<dyn super::versioned::memory::Source>,
+    ) {
+        let (io, room) = self.write_back.get_or_init(|| {
+            (
+                Arc::clone(io),
+                Arc::new(super::write_back::Room::new(bound, memory)),
+            )
+        });
+        for id in [SegmentId::First, SegmentId::Second] {
+            let mut shared = self.segment(id).write();
+            if let Some(file) = shared.runtime.file.take() {
+                shared.runtime.file = Some(self.wrapped(file, io, room));
+            }
+        }
+    }
+
+    /// Amphora: the most bytes the log's files keep from now on ([`Self::keep_writes`]): whether
+    /// they keep any.
+    pub fn set_kept_bound(&self, bound: u64) -> bool {
+        match self.write_back.get() {
+            Some((_, room)) => {
+                room.set_bound(bound);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `file`, its writes kept when the owner asked for that ([`Self::keep_writes`]).
+    pub(crate) fn kept_file(&self, file: Arc<dyn File>) -> Arc<dyn File> {
+        match self.write_back.get() {
+            Some((io, room)) => self.wrapped(file, io, room),
+            None => file,
+        }
+    }
+
+    /// `file` wrapped to keep its writes in `room`, once: a file this log already wrapped, still in
+    /// use, is returned as it is.
+    fn wrapped(
+        &self,
+        file: Arc<dyn File>,
+        io: &Arc<dyn crate::IO>,
+        room: &Arc<super::write_back::Room>,
+    ) -> Arc<dyn File> {
+        let mut files = self.kept_files.lock();
+        files.retain(|f| f.strong_count() > 0);
+        // Each one left is alive, so an address it shares is the same file.
+        if files
+            .iter()
+            .any(|f| std::ptr::addr_eq(f.as_ptr(), Arc::as_ptr(&file)))
+        {
+            return file;
+        }
+        let kept = Arc::new(super::write_back::WriteBackFile::new(
+            file,
+            Arc::clone(io),
+            Arc::clone(room),
+        ));
+        files.push(Arc::downgrade(&kept));
+        kept
     }
 
     pub(crate) fn mark(&self) -> Mark {
@@ -4779,7 +4892,8 @@ impl SharedLog {
                         "the log's free segment has no file and no path to make one".into(),
                     )
                 })?;
-                free.runtime.file = Some(io.open_file(path, crate::OpenFlags::Create, false)?);
+                free.runtime.file =
+                    Some(self.kept_file(io.open_file(path, crate::OpenFlags::Create, false)?));
             }
             if let (Some(limit), Some(file)) = (cut_past, free.runtime.file.as_ref()) {
                 if file.size()? > limit {

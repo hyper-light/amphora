@@ -20,7 +20,7 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -70,8 +70,8 @@ fn apply(bytes: &mut Vec<u8>, change: &Change) {
 }
 
 /// What a file holds: what its flushes made durable, the changes not yet durable (in order), how
-/// many changes were made durable in all, what a reader sees (both), and how many writes went over
-/// bytes it already held and how many times it was cut.
+/// many changes were made durable in all, what a reader sees (both), how many writes went over
+/// bytes it already held, how many times it was cut, and how many flushes of it began.
 #[derive(Default)]
 struct Held {
     durable: Vec<u8>,
@@ -80,6 +80,7 @@ struct Held {
     seen: Vec<u8>,
     rewrites: u64,
     cuts: u64,
+    syncs: u64,
 }
 
 /// How long a flush takes. A change made while one runs isn't part of it, so a commit can land
@@ -123,8 +124,12 @@ struct Disk {
     /// number of flushes waiting.
     holding: (Mutex<(bool, u64)>, Condvar),
     /// The next flush fails, and what it was making durable is dropped: Linux marks the pages it
-    /// couldn't write clean, so no later flush writes them (docs/design/store.md, decision 9).
-    failing: AtomicBool,
+    /// couldn't write clean, so no later flush writes them (docs/design/store.md, decision 9). It
+    /// says on the first that it failed, and returns the failure once the second says to.
+    failing: Mutex<Option<(mpsc::Sender<bool>, mpsc::Receiver<()>)>>,
+    /// The next flush, once it knows what it makes durable, says so on the first and waits until
+    /// the second says to go on; the flushes after it are not held.
+    holding_next: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 fn power_out() -> LimboError {
@@ -162,7 +167,8 @@ impl Disk {
                 rng: Mutex::new(Rng(seed | 1)),
                 told: Mutex::new(Vec::new()),
                 holding: (Mutex::new((false, 0)), Condvar::new()),
-                failing: AtomicBool::new(false),
+                failing: Mutex::new(None),
+                holding_next: Mutex::new(None),
             }
         })
     }
@@ -276,6 +282,15 @@ impl Disk {
         *image = Some(survived);
     }
 
+    /// The changes made to the file at `path` in all and the flushes of it begun.
+    fn made(&self, path: &str) -> (u64, u64) {
+        let files = self.files.lock().unwrap();
+        files.get(path).map_or((0, 0), |file| {
+            let held = file.held.lock().unwrap();
+            (held.flushed + held.since.len() as u64, held.syncs)
+        })
+    }
+
     /// What survived: the power is cut now if it wasn't already.
     fn image(&self) -> HashMap<String, Vec<u8>> {
         self.cut();
@@ -356,29 +371,37 @@ impl File for SimFile {
         // What was written before the flush began is what it makes durable (a flush begun later
         // may already have made it durable).
         let target = {
-            let held = self.held.lock().unwrap();
+            let mut held = self.held.lock().unwrap();
+            held.syncs += 1;
             held.flushed + held.since.len() as u64
         };
         if let Some(disk) = self.disk.upgrade() {
             disk.flushing();
+            let next = disk.holding_next.lock().unwrap().take();
+            if let Some((held, go)) = next {
+                let _ = held.send(());
+                let _ = go.recv();
+            }
         }
         pause(FLUSH_TAKES);
         let fails = self
             .disk
             .upgrade()
-            .is_some_and(|d| d.failing.swap(false, Ordering::SeqCst));
+            .and_then(|d| d.failing.lock().unwrap().take());
         self.change(|held| {
             let n = usize::try_from(target.saturating_sub(held.flushed))
                 .unwrap()
                 .min(held.since.len());
             for change in held.since.drain(..n) {
-                if !fails {
+                if fails.is_none() {
                     apply(&mut held.durable, &change);
                 }
             }
             held.flushed += n as u64;
         })?;
-        if fails {
+        if let Some((failed, tell)) = fails {
+            let _ = failed.send(true);
+            let _ = tell.recv();
             return Err(LimboError::CompletionError(CompletionError::IOError(
                 std::io::ErrorKind::Other,
                 "the disk failed the flush",
@@ -2021,8 +2044,8 @@ fn t_t1_12_1_a_power_cut_at_every_step_of_an_online_drop_leaves_old_or_new() {
 /// What the test tells a held flush of the store to do.
 enum Go {
     Flush,
-    /// Fail on the disk, say on `failed` whether it did, and return the failure to the store only
-    /// once `tell` says to.
+    /// Fail on the disk, which says on `failed` that it did and returns the failure to the store
+    /// only once `tell` says to.
     Fail {
         failed: mpsc::Sender<bool>,
         tell: mpsc::Receiver<()>,
@@ -2032,8 +2055,9 @@ enum Go {
 /// Decision 9 of docs/design/store.md with two flushers (`Config::flushers`; T-T1.1.1, AC-T1.1.1).
 /// Do: P put and flushed; A put, its flush held on one flusher; C put, its flush held on the other;
 /// D put, with no flusher free. A's flush fails on the disk, which drops what it was making durable
-/// (as Linux marks the pages it couldn't write clean), and the store isn't told yet. C's flush, begun
-/// before the failure, succeeds, and its flusher begins D's. The store is asked whether A and C are
+/// (as Linux marks the pages it couldn't write clean), and the store isn't told yet. C's flush,
+/// through a handle of the log opened after the failure, which Linux tells nothing of it, succeeds,
+/// and its flusher begins D's. The store is asked whether A and C are
 /// durable; then A's failure reaches it; then the power is cut and the database opened again.
 /// Expect: P acknowledged and there; A and C refused (`Refused::Disk`); no batch acknowledged
 /// durable missing after the restart.
@@ -2045,7 +2069,10 @@ fn a_flush_that_succeeds_beside_a_failed_one_acknowledges_nothing_the_disk_dropp
     db.exec("CREATE TABLE events (key TEXT, seq INTEGER CHECK (seq >= 0), batch INTEGER)")
         .unwrap();
     db.flusher()().unwrap();
-    let real = db.flusher();
+    let real = {
+        let settled = db.settled_flusher();
+        move || settled(Box::new(|_| {}))
+    };
     let calls = AtomicUsize::new(0);
     let (began_tx, began) = mpsc::channel::<usize>();
     let began_tx = Mutex::new(began_tx);
@@ -2058,11 +2085,19 @@ fn a_flush_that_succeeds_beside_a_failed_one_acknowledges_nothing_the_disk_dropp
         let step = go_rx.get(n).map(|rx| rx.lock().unwrap().recv());
         match step {
             Some(Ok(Go::Fail { failed, tell })) => {
-                failing.failing.store(true, Ordering::SeqCst);
-                let flushed = real();
-                let _ = failed.send(flushed.is_err());
-                let _ = tell.recv();
-                flushed
+                *failing.failing.lock().unwrap() = Some((failed, tell));
+                real()
+            }
+            // C's flush, while A's fails: the database's own flushes of the log's file wait for
+            // A's, so C's flush syncs a handle of the log opened after the failure, which Linux
+            // tells nothing of it (`errseq_t`), and ends well.
+            Some(Ok(Go::Flush)) if n == 2 => {
+                let log = failing
+                    .open_file(&format!("{PATH}-wal"), OpenFlags::empty(), false)
+                    .map_err(std::io::Error::other)?;
+                log.sync(Completion::new_sync(|_| {}), FileSyncType::DataSync)
+                    .map(|_| ())
+                    .map_err(std::io::Error::other)
             }
             _ => real(),
         }
@@ -2144,4 +2179,93 @@ fn a_flush_that_succeeds_beside_a_failed_one_acknowledges_nothing_the_disk_dropp
     assert!(found.contains(&0), "P is on the disk after a restart");
     assert!(!found.contains(&1), "the failed flush dropped A");
     assert_eq!((told_a, told_c), (Err(Refused::Disk), Err(Refused::Disk)));
+}
+
+/// Decision 9 through `Db`'s own flushes of one file of the log, end to end from
+/// `Db::open_with` (decision 47; `rev-w2-wb-r5-agy` P0 #1, `rev-w2-wb-r7-agy` P2; T-T1.1.1,
+/// AC-T1.1.1). Linux reports a writeback error once to each open file: of two syncs of one handle
+/// at once, the one that looks first takes it, and the other ends well on what the system dropped.
+/// Do: P put and flushed; A put; the flush of A held on the disk once it knows what it makes
+/// durable; C put; the disk set to fail the next flush to look, dropping what it was making
+/// durable; the flush of C begun; A's flush let go; the failure returned once it is on the disk;
+/// the power cut and the database opened again. Expect: C's commit kept off the log's file while
+/// A's flush runs, as `Db` has the log keep its writes; no flush acknowledging a batch the restart
+/// finds missing; P there; both flushes refused; one flush of the log's file since P. A's flush is
+/// let go as soon as C's begins, so this does not show C's waiting for A's sync of the file:
+/// `database::wal_flush_tests`'s test of the same name holds C's flush under way behind it, and
+/// fails if the syncs of one file run at once.
+#[test]
+fn a_newer_flush_failing_never_takes_the_failure_from_an_older_ones_sync_of_the_log() {
+    let disk = Disk::new(1, HashMap::new());
+    let path = std::path::Path::new(PATH);
+    let wal = format!("{PATH}-wal");
+    let db = Db::open_with(path, disk.clone()).unwrap();
+    db.exec("CREATE TABLE events (key TEXT, seq INTEGER CHECK (seq >= 0), batch INTEGER)")
+        .unwrap();
+    db.exec("INSERT INTO events VALUES ('p', 0, 0)").unwrap();
+    db.flusher()().unwrap();
+    let (_, flushed_by_p) = disk.made(&wal);
+    db.exec("INSERT INTO events VALUES ('a', 0, 1)").unwrap();
+    let wait = Duration::from_secs(10);
+    let (held_tx, held) = mpsc::channel();
+    let (go, go_rx) = mpsc::channel();
+    *disk.holding_next.lock().unwrap() = Some((held_tx, go_rx));
+    let older = std::thread::spawn({
+        let flush = db.flusher();
+        move || flush()
+    });
+    held.recv_timeout(wait).unwrap();
+    let (changed_before_c, _) = disk.made(&wal);
+    db.exec("INSERT INTO events VALUES ('c', 0, 2)").unwrap();
+    assert_eq!(
+        disk.made(&wal).0,
+        changed_before_c,
+        "C's commit is kept off the log's file while A's flush runs"
+    );
+    let (failed_tx, failed) = mpsc::channel();
+    let (tell, tell_rx) = mpsc::channel();
+    *disk.failing.lock().unwrap() = Some((failed_tx, tell_rx));
+    let (begun_tx, begun) = mpsc::channel();
+    let newer = std::thread::spawn({
+        let flush = db.flusher();
+        move || {
+            let _ = begun_tx.send(());
+            flush()
+        }
+    });
+    begun.recv_timeout(wait).unwrap();
+    go.send(()).unwrap();
+    assert!(
+        failed.recv_timeout(wait).unwrap(),
+        "the disk failed a flush"
+    );
+    tell.send(()).unwrap();
+    let older = older.join().unwrap();
+    let newer = newer.join().unwrap();
+    assert_eq!(
+        disk.made(&wal).1 - flushed_by_p,
+        1,
+        "one flush of the log's file since P: C's never reached the disk"
+    );
+    let image = disk.image();
+    drop(db);
+
+    let db = Db::open_with(path, Disk::new(1, image)).unwrap();
+    let mut found = Vec::new();
+    db.query("SELECT batch FROM events", [], |r| {
+        found.push(r.get::<i64>(0).map_err(|e| anyhow::anyhow!("{e}"))?);
+        Ok(true)
+    })
+    .unwrap();
+    for (batch, flushed) in [(1, &older), (2, &newer)] {
+        assert!(
+            flushed.is_err() || found.contains(&batch),
+            "batch {batch} was acknowledged durable and isn't on the disk after a restart (there: {found:?})"
+        );
+    }
+    assert!(found.contains(&0), "P is on the disk after a restart");
+    assert!(
+        older.is_err() && newer.is_err(),
+        "the failure reached both flushes: {older:?}, {newer:?}"
+    );
 }

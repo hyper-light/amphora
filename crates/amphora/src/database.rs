@@ -3779,6 +3779,10 @@ impl Engine for Local {
     fn flusher(&self) -> Option<Flush> {
         Some(self.db.flusher())
     }
+
+    fn settled_flusher(&self) -> Option<crate::store::SettledFlush> {
+        Some(self.db.settled_flusher())
+    }
     fn opener(&self) -> Option<Opener<Db>> {
         Some(self.db.opener())
     }
