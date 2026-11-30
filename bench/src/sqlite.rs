@@ -1,9 +1,12 @@
-//! How the benches set up a SQLite connection, one place for K0 (`vanilla.rs`) and the suite
-//! (`suite_db.rs`), so each target is the same database in both:
+//! How the benches set up a SQLite connection, one place for K0 (`vanilla.rs`), the suite
+//! (`suite_db.rs`) and `--query` (`query.rs`), so each target is the same database in each:
 //! - `sqlite`: as durable as Amphora (below), its memory SQLite's defaults;
 //! - `sqlite-tuned`: as durable, its page cache and memory map given what Amphora's own process
 //!   pool takes of this machine's memory ([`Budget::amphoras`]), so neither side is held back by a
 //!   default the other doesn't have.
+
+use std::fmt;
+use std::time::Duration;
 
 /// Which memory settings a SQLite target runs with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,14 +17,89 @@ pub enum Memory {
     Amphoras,
 }
 
+/// A setting SQLite didn't take. A pragma that sets answers `SQLITE_OK` whether or not it took
+/// (an in-memory database keeps `journal_mode = memory`: sqlite.org/pragma.html#pragma_journal_mode),
+/// so each is read back and refused here rather than run without.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// A wait past `sqlite3_busy_timeout`'s argument, a C `int` of milliseconds.
+    BusyTimeout(Duration),
+    /// `journal_mode` answered with this mode, not WAL.
+    JournalMode(String),
+    /// `synchronous` read back as this level, not FULL ([`SYNCHRONOUS_FULL`]).
+    Synchronous(i64),
+    /// `fullfsync` read back as this, not ON (1).
+    #[cfg(target_os = "macos")]
+    FullFsync(i64),
+    /// `mmap_size` answered with more than was asked.
+    MmapSize { asked: i64, took: i64 },
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BusyTimeout(wait) => write!(
+                f,
+                "a busy timeout of {wait:?} is past SQLite's (a C int of milliseconds)"
+            ),
+            Self::JournalMode(mode) => write!(f, "SQLite kept journal_mode {mode}, not WAL"),
+            Self::Synchronous(level) => {
+                write!(
+                    f,
+                    "SQLite kept synchronous {level}, not FULL ({SYNCHRONOUS_FULL})"
+                )
+            }
+            #[cfg(target_os = "macos")]
+            Self::FullFsync(on) => write!(f, "SQLite kept fullfsync {on}, not ON (1)"),
+            Self::MmapSize { asked, took } => {
+                write!(f, "SQLite took mmap_size {took} for {asked} asked")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// `synchronous = FULL`'s level (sqlite.org/pragma.html#pragma_synchronous: "FULL (2)").
+const SYNCHRONOUS_FULL: i64 = 2;
+
 /// Sets up a connection: WAL with a sync at every commit (`synchronous = FULL`), on macOS through
 /// `F_FULLFSYNC` (`fullfsync`), as Amphora syncs (crates/engine/io/unix.rs): macOS's `fsync` leaves
 /// the data in the drive's cache (fsync(2): "use the F_FULLFSYNC fcntl"), and `fullfsync`, a
 /// connection's own flag, covers its checkpoints too (sqlite.org/pragma.html#pragma_fullfsync).
-pub fn configure(c: &rusqlite::Connection, memory: Memory) -> anyhow::Result<()> {
-    c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
+/// `busy_timeout` is armed before any pragma: the switch to WAL commits a write of the database's
+/// header (SQLite's `OP_JournalMode` calls `sqlite3BtreeSetVersion`), which takes the exclusive
+/// lock, so another connection's lock makes it wait as every later statement does, not fail at
+/// once with `SQLITE_BUSY` (`configure_waits_out_a_lock_held_across_its_pragmas`).
+pub fn configure(
+    c: &rusqlite::Connection,
+    memory: Memory,
+    busy_timeout: Duration,
+) -> anyhow::Result<()> {
+    // rusqlite's `busy_timeout` panics (`expect("too big")`, rusqlite 0.40 src/busy.rs) on a wait
+    // SQLite's `int` of milliseconds can't hold.
+    if i32::try_from(busy_timeout.as_millis()).is_err() {
+        anyhow::bail!(Refused::BusyTimeout(busy_timeout));
+    }
+    c.busy_timeout(busy_timeout)?;
+    // Before WAL, so the switch's own commit syncs through it.
     #[cfg(target_os = "macos")]
-    c.execute_batch("PRAGMA fullfsync = ON;")?;
+    {
+        c.pragma_update(None, "fullfsync", true)?;
+        let on: i64 = c.query_row("PRAGMA fullfsync", [], |r| r.get(0))?;
+        if on != 1 {
+            anyhow::bail!(Refused::FullFsync(on));
+        }
+    }
+    let mode: String = c.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        anyhow::bail!(Refused::JournalMode(mode));
+    }
+    c.pragma_update(None, "synchronous", SYNCHRONOUS_FULL)?;
+    let level: i64 = c.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+    if level != SYNCHRONOUS_FULL {
+        anyhow::bail!(Refused::Synchronous(level));
+    }
     if memory == Memory::Amphoras {
         let page_bytes: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         Budget::amphoras(page_bytes)?.apply(c)?;
@@ -52,7 +130,8 @@ impl Budget {
             .ok_or_else(|| {
                 anyhow::anyhow!("{pages} pages of {page_bytes} bytes isn't a SQLite budget")
             })?;
-        let kib = bytes.checked_div(KIB).unwrap_or(0);
+        // At least one KiB: `-0` is `0`, which counts pages (sqlite.org/pragma.html#pragma_cache_size).
+        let kib = (bytes / KIB).max(1);
         Ok(Self {
             cache_size: -i64::from(i32::try_from(kib).unwrap_or(i32::MAX)),
             mmap_bytes: bytes,
@@ -74,10 +153,10 @@ impl Budget {
         let mapped: i64 =
             c.pragma_update_and_check(None, "mmap_size", self.mmap_bytes, |r| r.get(0))?;
         if !(0..=self.mmap_bytes).contains(&mapped) {
-            anyhow::bail!(
-                "SQLite took mmap_size {mapped} for {} asked",
-                self.mmap_bytes
-            );
+            anyhow::bail!(Refused::MmapSize {
+                asked: self.mmap_bytes,
+                took: mapped
+            });
         }
         Ok(())
     }
@@ -95,8 +174,12 @@ mod tests {
     fn connection(memory: Memory) -> (tempfile::TempDir, rusqlite::Connection) {
         let dir = tempfile::tempdir().unwrap();
         let c = rusqlite::Connection::open(dir.path().join("db")).unwrap();
-        configure(&c, memory).unwrap();
+        configure(&c, memory, crate::suite_db::WAIT).unwrap();
         (dir, c)
+    }
+
+    fn refusal(result: anyhow::Result<()>) -> Refused {
+        result.unwrap_err().downcast::<Refused>().unwrap()
     }
 
     use rusqlite::types::Value::{Integer, Text};
@@ -138,6 +221,99 @@ mod tests {
         assert!(Budget::of_pages(usize::MAX, 4096).is_err());
     }
 
+    /// Hand-worked: one page of 512 bytes (SQLite's smallest) is under a KiB, still a size: -1 KiB,
+    /// never 0 (no size) nor positive (pages).
+    #[test]
+    fn a_budget_under_a_kib_is_still_a_size_in_kib() {
+        assert_eq!(
+            Budget::of_pages(1, 512).unwrap(),
+            Budget {
+                cache_size: -1,
+                mmap_bytes: 512
+            }
+        );
+    }
+
+    /// An in-memory database answers `journal_mode = WAL` with `memory` and `SQLITE_OK`: refused,
+    /// never run as if it were WAL.
+    #[test]
+    fn a_database_that_keeps_another_journal_mode_is_refused() {
+        for memory in [Memory::Defaults, Memory::Amphoras] {
+            let c = rusqlite::Connection::open_in_memory().unwrap();
+            assert_eq!(
+                refusal(configure(&c, memory, crate::suite_db::WAIT)),
+                Refused::JournalMode("memory".into())
+            );
+        }
+    }
+
+    /// A wait past `sqlite3_busy_timeout`'s `int` of milliseconds is refused, not handed to
+    /// rusqlite (which panics on it); the longest it holds is taken.
+    #[test]
+    fn a_busy_timeout_sqlite_cannot_hold_is_refused() {
+        let longest = Duration::from_millis(u64::try_from(i32::MAX).unwrap());
+        let (_dir, c) = connection(Memory::Defaults);
+        configure(&c, Memory::Defaults, longest).unwrap();
+        assert_eq!(pragma(&c, "busy_timeout"), Integer(i64::from(i32::MAX)));
+        for past in [longest + Duration::from_millis(1), Duration::MAX] {
+            assert_eq!(
+                refusal(configure(&c, Memory::Defaults, past)),
+                Refused::BusyTimeout(past)
+            );
+        }
+    }
+
+    /// `configure` waits out another connection's lock instead of failing at once with
+    /// `SQLITE_BUSY`: a reader holds its shared lock while `configure` switches a rollback-journal
+    /// database to WAL, whose commit takes the exclusive lock. The reader lets go only once
+    /// `configure` is seen waiting (holding `PENDING`, so a third connection's read is refused).
+    /// SQLite gives no event for a connection entering its busy wait, so the test checks for that
+    /// lock until it holds or `configure` returns, waiting on no clock.
+    #[test]
+    fn configure_waits_out_a_lock_held_across_its_pragmas() {
+        for memory in [Memory::Defaults, Memory::Amphoras] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let reader = rusqlite::Connection::open(&path).unwrap();
+            reader.execute_batch("CREATE TABLE t(x); BEGIN;").unwrap();
+            let _: i64 = reader
+                .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            let (done_tx, done) = std::sync::mpsc::channel();
+            let configuring = std::thread::spawn({
+                let path = path.clone();
+                move || {
+                    let c = rusqlite::Connection::open(&path).unwrap();
+                    done_tx
+                        .send(configure(&c, memory, crate::suite_db::WAIT))
+                        .unwrap();
+                    c
+                }
+            });
+            let probe = rusqlite::Connection::open(&path).unwrap();
+            loop {
+                if let Ok(result) = done.try_recv() {
+                    panic!("configure ended while the lock was held: {result:?}");
+                }
+                match probe.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                    r.get::<_, i64>(0)
+                }) {
+                    Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                        break;
+                    }
+                    other => {
+                        other.unwrap();
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            reader.execute_batch("COMMIT").unwrap();
+            done.recv().unwrap().unwrap();
+            let c = configuring.join().unwrap();
+            assert_eq!(pragma(&c, "journal_mode"), Text("wal".into()));
+        }
+    }
+
     /// `sqlite-tuned` takes Amphora's pool's bytes on this machine: its cache is within a page of
     /// `amphora::db::pool_bytes` (Amphora's own figure for the pool's bytes, apart from
     /// `default_pages`) wherever that pool is past its 16 MiB floor, and its map is no more than it.
@@ -155,7 +331,10 @@ mod tests {
         };
         assert!(cache_size < 0, "a size in KiB, not pages");
         let cache_bytes = -cache_size * 1024;
-        let pool = i64::try_from(amphora::db::pool_bytes(amphora::memory::limit())).unwrap();
+        // The cache holds at most a C int of KiB (`Budget::cache_size`).
+        let pool = i64::try_from(amphora::db::pool_bytes(amphora::memory::limit()))
+            .unwrap()
+            .min(i64::from(i32::MAX) * KIB);
         if pool >= 16 << 20 {
             assert!(
                 (pool - page_bytes..=pool).contains(&cache_bytes),

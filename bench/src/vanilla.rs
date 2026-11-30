@@ -276,8 +276,7 @@ impl Sqlite {
             return Ok(c);
         }
         let c = rusqlite::Connection::open(&self.path)?;
-        crate::sqlite::configure(&c, self.memory)?;
-        c.busy_timeout(BUSY_TIMEOUT)?;
+        crate::sqlite::configure(&c, self.memory, BUSY_TIMEOUT)?;
         Ok(c)
     }
 

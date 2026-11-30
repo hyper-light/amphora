@@ -16,7 +16,7 @@ import re
 import sys
 from decimal import Decimal, InvalidOperation
 
-SQLITE_DIALECT = {"amphora", "turso", "sqlite", "mvcc"}
+SQLITE_DIALECT = {"amphora", "turso", "sqlite", "sqlite-tuned", "mvcc"}
 
 
 def number(v):

@@ -173,7 +173,7 @@ fn suite_db(dir: &str, reuse: bool) -> anyhow::Result<PathBuf> {
 
 /// How long a statement waits for another writer before it fails: each engine's deadline and the
 /// busy timeout of SQLite and Turso, whose own busy handlers do the waiting.
-const WAIT: Duration = Duration::from_secs(120);
+pub(crate) const WAIT: Duration = Duration::from_secs(120);
 
 // ---------------------------------------------------------------------------------------------
 // Amphora
@@ -1208,8 +1208,7 @@ impl Sqlite {
 
     fn connect(&self) -> anyhow::Result<rusqlite::Connection> {
         let c = rusqlite::Connection::open(&self.path)?;
-        crate::sqlite::configure(&c, self.memory)?;
-        c.busy_timeout(WAIT)?;
+        crate::sqlite::configure(&c, self.memory, WAIT)?;
         Ok(c)
     }
 }
@@ -1901,35 +1900,61 @@ impl Session for ClickHouseSession {
 mod tests {
     use super::{Cell, Sqlite, numeric_text};
 
-    /// Fairness on durability: the suite's SQLite commits through WAL with a sync at every commit,
-    /// and on macOS that sync is `F_FULLFSYNC` as Amphora's is (crates/engine/io/unix.rs).
+    /// Fairness on durability: the suite's SQLite, both targets, commits through WAL with a sync at
+    /// every commit, and on macOS that sync is `F_FULLFSYNC` as Amphora's is
+    /// (crates/engine/io/unix.rs).
     #[test]
     fn suite_sqlite_connections_sync_every_commit_to_the_medium() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = Sqlite::open(
-            dir.path().to_str().unwrap(),
-            false,
+        for memory in [
             crate::sqlite::Memory::Defaults,
-        )
-        .unwrap()
-        .connect()
-        .unwrap();
-        let one = |pragma: &str| -> String {
-            c.query_row(&format!("PRAGMA {pragma}"), [], |r| {
-                r.get::<_, rusqlite::types::Value>(0)
-            })
-            .map(|v| match v {
-                rusqlite::types::Value::Integer(i) => i.to_string(),
-                rusqlite::types::Value::Text(t) => t,
-                other => format!("{other:?}"),
-            })
-            .unwrap()
-        };
-        assert_eq!(one("journal_mode"), "wal");
-        assert_eq!(one("synchronous"), "2", "FULL");
+            crate::sqlite::Memory::Amphoras,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let c = Sqlite::open(dir.path().to_str().unwrap(), false, memory)
+                .unwrap()
+                .connect()
+                .unwrap();
+            let one = |pragma: &str| -> String {
+                c.query_row(&format!("PRAGMA {pragma}"), [], |r| {
+                    r.get::<_, rusqlite::types::Value>(0)
+                })
+                .map(|v| match v {
+                    rusqlite::types::Value::Integer(i) => i.to_string(),
+                    rusqlite::types::Value::Text(t) => t,
+                    other => format!("{other:?}"),
+                })
+                .unwrap()
+            };
+            assert_eq!(one("journal_mode"), "wal", "{memory:?}");
+            assert_eq!(one("synchronous"), "2", "FULL, {memory:?}");
+            assert_eq!(
+                one("fullfsync"),
+                if cfg!(target_os = "macos") { "1" } else { "0" },
+                "{memory:?}"
+            );
+        }
+    }
+
+    /// `--target sqlite-tuned` runs the suite end to end: it sets up, and a client's session answers
+    /// a read on a connection carrying Amphora's budget (a cache past SQLite's default -2000 KiB).
+    #[test]
+    fn the_suite_runs_sqlite_tuned_end_to_end() {
+        use crate::suite::P;
+        let dir = tempfile::tempdir().unwrap();
+        let target =
+            super::open("sqlite-tuned", dir.path().to_str().unwrap(), None, 1, false).unwrap();
+        target
+            .setup(&[
+                ("CREATE TABLE t(x INTEGER)".to_owned(), vec![]),
+                ("INSERT INTO t VALUES (?)".to_owned(), vec![P::I(7)]),
+            ])
+            .unwrap();
+        let mut session = target.session().unwrap();
+        let mut answer = |sql: &str| session.answer(&[sql.to_owned()], &[vec![]]).unwrap();
+        assert_eq!(answer("SELECT x FROM t"), vec![vec![Some("7".to_owned())]]);
         assert_eq!(
-            one("fullfsync"),
-            if cfg!(target_os = "macos") { "1" } else { "0" }
+            answer("SELECT cache_size < -2000 FROM pragma_cache_size()"),
+            vec![vec![Some("1".to_owned())]]
         );
     }
 

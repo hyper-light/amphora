@@ -1,14 +1,16 @@
 //! A statement on a database the suite left behind (`--query`): its plans and how long each run
 //! took, without loading the data again. A diagnosis, not a record: nothing here is a measured run.
 //!
-//! `amphora-bench --query --target amphora|sqlite --dir <the suite's --dir> --sql <SQL> [--params
-//! 11,90] [--repeat 5] [--explain]`. Parameters are integers, or `f:<real>`, `t:<text>`, `null`.
-//! `AMPHORA_SHARED_PAGES` (`suite_db::amphora_sharing`) and `AMPHORA_READER_PAGES` set Amphora's
-//! pages as the suite's do.
+//! `amphora-bench --query --target amphora|sqlite|sqlite-tuned --dir <the suite's --dir> --sql
+//! <SQL> [--params 11,90] [--repeat 5] [--explain]`. Parameters are integers, or `f:<real>`,
+//! `t:<text>`, `null`. `AMPHORA_SHARED_PAGES` (`suite_db::amphora_sharing`) and
+//! `AMPHORA_READER_PAGES` set Amphora's pages as the suite's do; `sqlite` and `sqlite-tuned` read on
+//! a connection set up as the suite's (`sqlite::configure`).
 
 use std::path::Path;
 use std::time::Instant;
 
+use crate::sqlite::Memory;
 use crate::suite::P;
 
 /// One statement with its parameters, run on the target: its rows as text.
@@ -106,28 +108,9 @@ pub fn main() -> anyhow::Result<()> {
                 Ok(out)
             })
         }
-        "sqlite" => {
-            let c = rusqlite::Connection::open_with_flags(
-                &path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
-            Box::new(move |sql, ps| {
-                let mut stmt = c.prepare_cached(sql)?;
-                let columns = stmt.column_count();
-                let mut rows = stmt.query(rusqlite::params_from_iter(
-                    ps.iter().map(crate::suite_db::sqlite_value),
-                ))?;
-                let mut out = Vec::new();
-                while let Some(r) = rows.next()? {
-                    let cells: Vec<String> = (0..columns)
-                        .map(|i| r.get_ref(i).map(|v| format!("{v:?}")).unwrap_or_default())
-                        .collect();
-                    out.push(cells.join(" | "));
-                }
-                Ok(out)
-            })
-        }
-        t => anyhow::bail!("--query reads amphora or sqlite, not {t}"),
+        "sqlite" => sqlite(open_sqlite(&path, Memory::Defaults)?),
+        "sqlite-tuned" => sqlite(open_sqlite(&path, Memory::Amphoras)?),
+        t => anyhow::bail!("--query reads amphora, sqlite or sqlite-tuned, not {t}"),
     };
     println!("== {} {} {:?}", o.target, o.sql, o.params);
     for line in run(&format!("EXPLAIN QUERY PLAN {}", o.sql), &o.params)? {
@@ -154,8 +137,74 @@ pub fn main() -> anyhow::Result<()> {
     }
     println!(
         "rss {:?} MB, peak {:?} MB",
-        crate::rss_mb(),
+        crate::footprint::rss_now_mb(),
         crate::footprint::rss_max_mb()
     );
     Ok(())
+}
+
+/// The suite's SQLite database, read-only, on a connection set up as the suite's target's.
+fn open_sqlite(path: &Path, memory: Memory) -> anyhow::Result<rusqlite::Connection> {
+    let c =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    crate::sqlite::configure(&c, memory, crate::suite_db::WAIT)?;
+    Ok(c)
+}
+
+fn sqlite(c: rusqlite::Connection) -> Run {
+    Box::new(move |sql, ps| {
+        let mut stmt = c.prepare_cached(sql)?;
+        let columns = stmt.column_count();
+        let mut rows = stmt.query(rusqlite::params_from_iter(
+            ps.iter().map(crate::suite_db::sqlite_value),
+        ))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let cells: Vec<String> = (0..columns)
+                .map(|i| r.get_ref(i).map(|v| format!("{v:?}")).unwrap_or_default())
+                .collect();
+            out.push(cells.join(" | "));
+        }
+        Ok(out)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sqlite::Memory;
+
+    /// `--query` reads the suite's SQLite database read-only on either target's connection:
+    /// `sqlite-tuned`'s carries Amphora's budget (a cache past SQLite's default -2000 KiB),
+    /// `sqlite`'s SQLite's defaults, both WAL.
+    #[test]
+    fn query_reads_the_suites_database_as_either_sqlite_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suite.db");
+        {
+            let w = rusqlite::Connection::open(&path).unwrap();
+            crate::sqlite::configure(&w, Memory::Defaults, crate::suite_db::WAIT).unwrap();
+            w.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (7);")
+                .unwrap();
+        }
+        for memory in [Memory::Defaults, Memory::Amphoras] {
+            let c = super::open_sqlite(&path, memory).unwrap();
+            let cache_size: i64 = c.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+            assert_eq!(
+                cache_size == -2000,
+                memory == Memory::Defaults,
+                "{cache_size}"
+            );
+            assert_eq!(
+                cache_size < -2000,
+                memory == Memory::Amphoras,
+                "{cache_size}"
+            );
+            let journal_mode: String = c
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal_mode, "wal");
+            let mut run = super::sqlite(c);
+            assert_eq!(run("SELECT x FROM t", &[]).unwrap(), vec!["Integer(7)"]);
+        }
+    }
 }

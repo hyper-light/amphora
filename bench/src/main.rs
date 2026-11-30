@@ -378,20 +378,6 @@ fn written_and_cpu() -> (Option<u64>, Option<f64>) {
     (written, cpu)
 }
 
-/// This process's resident memory now, in MiB (Linux's `VmRSS`); none where the system doesn't say.
-fn rss_mb() -> Option<f64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let kb: f64 = status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    Some((kb / 1024.0 * 10.0).round() / 10.0)
-}
-
 /// Latencies (µs) counted in log-linear buckets: 64 to each power of two, so a value reads back within
 /// 1/64 of itself and a run's every sample fits in a few KB (keeping each sample, the harness held
 /// more memory than the databases it measured).

@@ -1187,7 +1187,7 @@ pub fn main() -> anyhow::Result<()> {
         load_all(&target, d, &shape, o.target == "cedardb", o.columnar)?
     };
     target.ready()?;
-    let rss_after_load_mb = crate::rss_mb();
+    let rss_after_load_mb = crate::footprint::rss_now_mb();
     forget_peaks();
 
     if o.explain {

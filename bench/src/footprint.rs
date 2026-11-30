@@ -4,7 +4,8 @@
 //!   `ru_maxrss`) and, on macOS, its lifetime peak physical footprint (`footprint_peak_mb`, `proc_pid_rusage`'s
 //!   `ri_lifetime_max_phys_footprint`: the memory charged to it, its compressed pages included,
 //!   which the resident set leaves out);
-//! - the same of the server processes a run measured (`--server-pids`), summed.
+//! - the same of the server processes a run measured (`--server-pids`), summed;
+//! - this process's resident set now (`rss_now_mb`: macOS's `ri_resident_size`, Linux's `VmRSS`).
 
 use std::fmt;
 
@@ -14,6 +15,7 @@ pub struct Pid(i32);
 
 impl Pid {
     /// This process.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn own() -> Option<Self> {
         i32::try_from(std::process::id()).ok().map(Self)
     }
@@ -96,6 +98,7 @@ impl Reading {
 #[derive(Debug)]
 pub enum ReadError {
     /// No such process: it never was, or it has ended.
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     NoProcess(Pid),
     /// The system refused the read (another user's process), failed it, gave an answer without the
     /// figure, or has no reading the bench knows (only macOS and Linux do).
@@ -105,6 +108,7 @@ pub enum ReadError {
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(any(target_os = "macos", target_os = "linux", test))]
             Self::NoProcess(pid) => write!(f, "no process {pid}"),
             Self::Refused { pid, why } => write!(f, "process {pid}'s memory: {why}"),
         }
@@ -119,6 +123,7 @@ fn mib(bytes: u64) -> f64 {
 }
 
 /// `count` of a unit of `unit_bytes` bytes, in bytes: a peak as each system gives it.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn to_bytes(count: u64, unit_bytes: u64) -> Option<u64> {
     count.checked_mul(unit_bytes)
 }
@@ -153,8 +158,37 @@ fn peak_rss_bytes() -> Option<u64> {
 
 /// This process's lifetime peak physical footprint in MiB (macOS's
 /// `ri_lifetime_max_phys_footprint`); none elsewhere.
+#[cfg(target_os = "macos")]
 pub fn footprint_peak_mb() -> Option<f64> {
     read(Pid::own()?).ok()?.footprint_peak_bytes.map(mib)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn footprint_peak_mb() -> Option<f64> {
+    None
+}
+
+/// This process's resident set now, in MiB (macOS's `ri_resident_size`, Linux's `VmRSS`); none
+/// where the system doesn't say.
+pub fn rss_now_mb() -> Option<f64> {
+    rss_now_bytes().map(mib)
+}
+
+#[cfg(target_os = "macos")]
+fn rss_now_bytes() -> Option<u64> {
+    read(Pid::own()?).ok().map(|r| r.rss_bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn rss_now_bytes() -> Option<u64> {
+    let pid = Pid::own()?;
+    let status = std::fs::read(format!("/proc/{pid}/status")).ok()?;
+    linux_status_bytes(&status, pid, "VmRSS:").ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn rss_now_bytes() -> Option<u64> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -233,8 +267,6 @@ mod platform {
 
     /// `RUSAGE_INFO_V4` (`<sys/resource.h>`).
     const RUSAGE_INFO_V4: c_int = 4;
-    /// `ESRCH` (`<sys/errno.h>`): no such process.
-    const ESRCH: i32 = 3;
 
     unsafe extern "C" {
         /// `<libproc.h>`: `int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer)`, the
@@ -257,7 +289,7 @@ mod platform {
         let done = unsafe { proc_pid_rusage(pid.0, RUSAGE_INFO_V4, &mut info) };
         if done != 0 {
             let error = std::io::Error::last_os_error();
-            return Err(if error.raw_os_error() == Some(ESRCH) {
+            return Err(if error.raw_os_error() == Some(super::ESRCH) {
                 ReadError::NoProcess(pid)
             } else {
                 ReadError::Refused {
@@ -273,47 +305,74 @@ mod platform {
     }
 }
 
+/// `ESRCH`, no such process: 3 on macOS (`<sys/errno.h>`) and Linux
+/// (`include/uapi/asm-generic/errno-base.h`).
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+const ESRCH: i32 = 3;
+
+/// The bytes of proc(5)'s "kB" (kibibytes: `fs/proc/task_mmu.c` shifts pages by
+/// `PAGE_SHIFT - 10`).
+#[cfg(any(target_os = "linux", test))]
+const KB_BYTES: u64 = 1024;
+
+/// Why `/proc/<pid>/status` couldn't be read: no process if there's no `/proc/<pid>` (`ENOENT`) or
+/// the process ended while it was read (`ESRCH`); any other failure is a refusal.
+#[cfg(any(target_os = "linux", test))]
+fn linux_read_error(error: std::io::Error, pid: Pid) -> ReadError {
+    if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH) {
+        ReadError::NoProcess(pid)
+    } else {
+        ReadError::Refused {
+            pid,
+            why: error.to_string(),
+        }
+    }
+}
+
+/// A process's memory from its `/proc/<pid>/status` (proc(5)): `VmHWM`, its resident set's peak.
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_status(bytes: &[u8], pid: Pid) -> Result<Reading, ReadError> {
+    Ok(Reading {
+        rss_bytes: linux_status_bytes(bytes, pid, "VmHWM:")?,
+        footprint_peak_bytes: None,
+    })
+}
+
+/// The figure on `key`'s line of `/proc/<pid>/status`, in bytes. The text is read lossily, a
+/// process's name being any bytes (prctl(2) `PR_SET_NAME`). `State:` Z (zombie) or X (dead) is a
+/// process that has ended; a live one without the line (a kernel thread has no `Vm` lines) is
+/// refused, as is a figure that isn't one count of "kB".
+#[cfg(any(target_os = "linux", test))]
+fn linux_status_bytes(bytes: &[u8], pid: Pid, key: &str) -> Result<u64, ReadError> {
+    let status = String::from_utf8_lossy(bytes);
+    let refused = |why: String| ReadError::Refused { pid, why };
+    let state = status
+        .lines()
+        .find_map(|l| l.strip_prefix("State:"))
+        .and_then(|s| s.trim_start().chars().next())
+        .ok_or_else(|| refused("no State: line".to_owned()))?;
+    if matches!(state, 'Z' | 'X') {
+        return Err(ReadError::NoProcess(pid));
+    }
+    let line = status
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .ok_or_else(|| refused(format!("no {key} line in state {state}")))?;
+    line.trim()
+        .strip_suffix("kB")
+        .and_then(|kb| kb.trim_end().parse::<u64>().ok())
+        .and_then(|kb| to_bytes(kb, KB_BYTES))
+        .ok_or_else(|| refused(format!("unreadable {key}{line}")))
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::{Pid, ReadError, Reading};
 
-    /// The bytes of proc(5)'s "kB" (kibibytes: `fs/proc/task_mmu.c` shifts pages by
-    /// `PAGE_SHIFT - 10`).
-    pub const KB_BYTES: u64 = 1024;
-
     pub fn read(pid: Pid) -> Result<Reading, ReadError> {
-        let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
-            Ok(status) => status,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ReadError::NoProcess(pid));
-            }
-            Err(error) => {
-                return Err(ReadError::Refused {
-                    pid,
-                    why: error.to_string(),
-                });
-            }
-        };
-        // proc(5): `VmHWM`, the peak resident set, in kB; a process that has ended (a zombie)
-        // has no memory lines.
-        let Some(line) = status.lines().find_map(|l| l.strip_prefix("VmHWM:")) else {
-            return Err(ReadError::NoProcess(pid));
-        };
-        let rss_bytes = line
-            .trim()
-            .trim_end_matches("kB")
-            .trim()
-            .parse()
-            .ok()
-            .and_then(|kb: u64| super::to_bytes(kb, KB_BYTES))
-            .ok_or_else(|| ReadError::Refused {
-                pid,
-                why: format!("unreadable VmHWM:{line}"),
-            })?;
-        Ok(Reading {
-            rss_bytes,
-            footprint_peak_bytes: None,
-        })
+        let status = std::fs::read(format!("/proc/{pid}/status"))
+            .map_err(|error| super::linux_read_error(error, pid))?;
+        super::parse_linux_status(&status, pid)
     }
 }
 
@@ -405,8 +464,7 @@ mod tests {
     fn peaks_read_bytes_on_darwin_and_kib_on_linux() {
         #[cfg(target_os = "macos")]
         assert_eq!(to_bytes(3_145_728, rusage::UNIT_BYTES), Some(3_145_728));
-        #[cfg(target_os = "linux")]
-        assert_eq!(to_bytes(3072, platform::KB_BYTES), Some(3_145_728));
+        assert_eq!(to_bytes(3072, KB_BYTES), Some(3_145_728));
         assert_eq!(to_bytes(3_145_728, 1), Some(3_145_728));
         assert_eq!(to_bytes(3072, 1024), Some(3_145_728));
         assert_eq!(mib(3_145_728), 3.0);
@@ -426,6 +484,138 @@ mod tests {
             );
         }
         assert_eq!(ServerPids::parse("8,9,8"), Err(PidsError::Repeated(Pid(8))));
+    }
+
+    /// Boundaries of `--server-pids`: one past `pid_t`'s largest value, an empty entry at either
+    /// end or between two, and an entry of blanks are each refused, never read as a pid.
+    #[test]
+    fn server_pids_refuse_out_of_range_empty_and_blank_entries() {
+        assert_eq!(
+            ServerPids::parse("2147483647"),
+            Ok(ServerPids(vec![Pid(i32::MAX)]))
+        );
+        for (bad, entry) in [
+            ("2147483648", "2147483648"),
+            (",12", ""),
+            ("12,,34", ""),
+            ("   ", "   "),
+        ] {
+            assert_eq!(
+                ServerPids::parse(bad),
+                Err(PidsError::NotAPid(entry.to_owned())),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// proc(5)'s `/proc/<pid>/status`, cut to the lines around the ones the bench reads.
+    fn linux_status(name: &[u8], state: &str, hwm: Option<&str>) -> Vec<u8> {
+        let mut text = b"Name:\t".to_vec();
+        text.extend_from_slice(name);
+        text.extend_from_slice(format!("\nUmask:\t0022\nState:\t{state}\nTgid:\t7\n").as_bytes());
+        if let Some(hwm) = hwm {
+            text.extend_from_slice(
+                format!("VmPeak:\t   10240 kB\nVmHWM:\t{hwm}\nVmRSS:\t    1024 kB\n").as_bytes(),
+            );
+        }
+        text.extend_from_slice(b"Threads:\t1\n");
+        text
+    }
+
+    /// A process names itself any bytes (prctl(2) `PR_SET_NAME`), so a `Name:` that isn't UTF-8
+    /// still reads: 2,048 kB is 2 MiB.
+    #[test]
+    fn a_linux_status_reads_vmhwm_in_kib_whatever_the_name() {
+        assert_eq!(
+            parse_linux_status(
+                &linux_status(b"\xff\xfe-odd", "S (sleeping)", Some("    2048 kB")),
+                Pid(7)
+            )
+            .unwrap(),
+            Reading {
+                rss_bytes: 2_097_152,
+                footprint_peak_bytes: None
+            }
+        );
+    }
+
+    /// A `VmHWM:` figure without its one "kB", with two, negative or past `u64` bytes is refused.
+    #[test]
+    fn a_linux_status_refuses_a_figure_that_is_not_kib() {
+        for bad in [
+            "    12",
+            "    12 kBkB",
+            "    kB",
+            "   -12 kB",
+            "    18446744073709551615 kB",
+        ] {
+            assert!(
+                matches!(
+                    parse_linux_status(&linux_status(b"x", "R (running)", Some(bad)), Pid(7)),
+                    Err(ReadError::Refused { pid: Pid(7), .. })
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// A zombie or a dead process has ended: no process. A kernel thread (kthreadd, pid 2) is alive
+    /// with no memory of its own, so no `Vm` lines: refused, not taken for an ended process.
+    #[test]
+    fn a_linux_status_tells_an_ended_process_from_a_kernel_thread() {
+        for ended in ["Z (zombie)", "X (dead)"] {
+            assert!(
+                matches!(
+                    parse_linux_status(&linux_status(b"x", ended, None), Pid(7)),
+                    Err(ReadError::NoProcess(Pid(7)))
+                ),
+                "{ended}"
+            );
+        }
+        assert!(matches!(
+            parse_linux_status(&linux_status(b"kthreadd", "S (sleeping)", None), Pid(2)),
+            Err(ReadError::Refused { pid: Pid(2), .. })
+        ));
+    }
+
+    /// A pid with no process fails the read with `ENOENT` (no `/proc/<pid>`) or, ending while it
+    /// is read, `ESRCH`; both are no process. Any other failure is refused.
+    #[test]
+    fn a_linux_status_read_failure_tells_a_gone_process_from_a_refusal() {
+        assert!(matches!(
+            linux_read_error(std::io::ErrorKind::NotFound.into(), Pid(7)),
+            ReadError::NoProcess(Pid(7))
+        ));
+        assert!(matches!(
+            linux_read_error(std::io::Error::from_raw_os_error(3), Pid(7)),
+            ReadError::NoProcess(Pid(7))
+        ));
+        assert!(matches!(
+            linux_read_error(std::io::ErrorKind::PermissionDenied.into(), Pid(7)),
+            ReadError::Refused { pid: Pid(7), .. }
+        ));
+    }
+
+    /// A server that ends during the run keeps its start's reading in the sums and is named under
+    /// `server_pids_unread_at_end`; the run isn't refused for it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_server_that_ends_during_the_run_is_named_and_keeps_its_start_reading() {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = Pid(i32::try_from(child.id()).unwrap());
+        let servers = Servers::start(&ServerPids(vec![pid])).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let report = servers.finish();
+        assert_eq!(report["server_pids_sampled"], serde_json::json!([pid.0]));
+        assert!(report["server_rss_max_mb"].as_f64().is_some());
+        assert_eq!(
+            report["server_pids_unread_at_end"],
+            serde_json::json!([{ "pid": pid.0, "error": ReadError::NoProcess(pid).to_string() }])
+        );
     }
 
     /// A live reading of this process rises when it touches a buffer bigger than its peak so far:
@@ -451,6 +641,23 @@ mod tests {
             assert!(after > before, "{after} > {before}");
             assert!(after >= mib(bytes as u64), "{after} >= buffer");
         }
+        drop(buffer);
+    }
+
+    /// This process's resident set now is a real figure: positive, no more than its peak, and
+    /// holding a buffer just touched that is bigger than the whole resident set was before it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn own_resident_set_now_holds_a_touched_buffer() {
+        let before = rss_now_mb().unwrap();
+        assert!(before > 0.0);
+        let bytes = (before as usize + 1) << 20;
+        let mut buffer = vec![0u8; bytes];
+        buffer.fill(1);
+        std::hint::black_box(&buffer);
+        let now = rss_now_mb().unwrap();
+        assert!(now >= mib(bytes as u64), "{now} >= buffer");
+        assert!(now <= rss_max_mb().unwrap(), "{now} <= peak");
         drop(buffer);
     }
 
