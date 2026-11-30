@@ -1,12 +1,11 @@
 //! The memory a run's processes held at most, so an embedded database and a server are charged
 //! alike (RULES 2026-11-30T19:39Z: total memory, against every competitor):
-//! - this process's peak resident set (`rss_max_mb`, `getrusage`'s `ru_maxrss`) and, on macOS, its
-//!   lifetime peak physical footprint (`footprint_peak_mb`, `proc_pid_rusage`'s
+//! - this process's peak resident set (`rss_max_mb`: Linux's `VmHWM`, macOS's `getrusage`
+//!   `ru_maxrss`) and, on macOS, its lifetime peak physical footprint (`footprint_peak_mb`, `proc_pid_rusage`'s
 //!   `ri_lifetime_max_phys_footprint`: the memory charged to it, its compressed pages included,
 //!   which the resident set leaves out);
 //! - the same of the server processes a run measured (`--server-pids`), summed.
 
-use std::ffi::c_long;
 use std::fmt;
 
 /// A process, by its id (`pid_t`, a 32-bit `int` on macOS and Linux).
@@ -119,17 +118,37 @@ fn mib(bytes: u64) -> f64 {
     (bytes as f64 / f64::from(1u32 << 20) * 10.0).round() / 10.0
 }
 
-fn max_rss_bytes(raw: c_long, unit_bytes: u64) -> Option<u64> {
-    u64::try_from(raw).ok()?.checked_mul(unit_bytes)
+/// `count` of a unit of `unit_bytes` bytes, in bytes: a peak as each system gives it.
+fn to_bytes(count: u64, unit_bytes: u64) -> Option<u64> {
+    count.checked_mul(unit_bytes)
 }
 
-/// The most memory this process held resident at once, in MiB (`getrusage`'s `ru_maxrss`, kept by
-/// the kernel, so no peak between samples is missed); none where the system doesn't say. On Linux
-/// the suite's `forget_peaks` resets the address space's high-water mark this reads (`clear_refs`
-/// 5); a thread that ended before keeps its own in the figure (the kernel records it at the
-/// thread's exit).
+/// The most memory this process held resident at once, in MiB, a high-water mark the kernel keeps
+/// (no peak between samples missed); none where the system doesn't say.
+/// - Linux: `VmHWM` (proc(5)), this program's image alone, which the suite's `forget_peaks` resets
+///   (`clear_refs` 5). Not `getrusage`'s `ru_maxrss`: exec carries the launching image's
+///   high-water mark into it (fs/exec.c, `exec_mmap`: `setmax_mm_hiwater_rss(&tsk->signal->maxrss,
+///   old_mm)`), so a bench started by `cargo run` or a vfork'ing driver would report its launcher's
+///   peak, and `clear_refs` doesn't reset it.
+/// - macOS: `getrusage`'s `ru_maxrss` (exec gives the program a new address map, so the launcher's
+///   isn't in it); it can't be reset, so it spans the process's life, load included.
 pub fn rss_max_mb() -> Option<f64> {
-    max_rss_bytes(rusage::max_rss()?, rusage::UNIT_BYTES).map(mib)
+    peak_rss_bytes().map(mib)
+}
+
+#[cfg(target_os = "linux")]
+fn peak_rss_bytes() -> Option<u64> {
+    read(Pid::own()?).ok().map(|r| r.rss_bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn peak_rss_bytes() -> Option<u64> {
+    to_bytes(u64::try_from(rusage::max_rss()?).ok()?, rusage::UNIT_BYTES)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn peak_rss_bytes() -> Option<u64> {
+    None
 }
 
 /// This process's lifetime peak physical footprint in MiB (macOS's
@@ -138,26 +157,19 @@ pub fn footprint_peak_mb() -> Option<f64> {
     read(Pid::own()?).ok()?.footprint_peak_bytes.map(mib)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod rusage {
     use std::ffi::{c_int, c_long};
 
-    /// The bytes of `ru_maxrss`'s unit: bytes on macOS (getrusage(2): "the maximum resident set
-    /// size utilized (in bytes)"), kilobytes on Linux (getrusage(2): "in kilobytes").
-    #[cfg(target_os = "macos")]
+    /// The bytes of `ru_maxrss`'s unit on macOS (getrusage(2): "the maximum resident set size
+    /// utilized (in bytes)"; Linux's counts kilobytes).
     pub const UNIT_BYTES: u64 = 1;
-    #[cfg(target_os = "linux")]
-    pub const UNIT_BYTES: u64 = 1024;
 
-    /// `struct timeval` (`<sys/_types/_timeval.h>` on macOS, whose `tv_usec` is an `int32_t`;
-    /// `<bits/types/struct_timeval.h>` on Linux, a `long`).
+    /// `struct timeval` (`<sys/_types/_timeval.h>`: a `long`, then an `int32_t`).
     #[repr(C)]
     pub struct Timeval {
         _sec: c_long,
-        #[cfg(target_os = "macos")]
         _usec: i32,
-        #[cfg(target_os = "linux")]
-        _usec: c_long,
     }
 
     /// `struct rusage` (`<sys/resource.h>`): two times, then fourteen `long`s, `ru_maxrss` first.
@@ -169,7 +181,7 @@ mod rusage {
         _rest: [c_long; 13],
     }
 
-    /// `RUSAGE_SELF` (`<sys/resource.h>`, 0 on macOS and Linux).
+    /// `RUSAGE_SELF` (`<sys/resource.h>`).
     const RUSAGE_SELF: c_int = 0;
 
     unsafe extern "C" {
@@ -191,15 +203,6 @@ mod rusage {
         } else {
             None
         }
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-mod rusage {
-    pub const UNIT_BYTES: u64 = 1;
-
-    pub fn max_rss() -> Option<std::ffi::c_long> {
-        None
     }
 }
 
@@ -274,6 +277,10 @@ mod platform {
 mod platform {
     use super::{Pid, ReadError, Reading};
 
+    /// The bytes of proc(5)'s "kB" (kibibytes: `fs/proc/task_mmu.c` shifts pages by
+    /// `PAGE_SHIFT - 10`).
+    pub const KB_BYTES: u64 = 1024;
+
     pub fn read(pid: Pid) -> Result<Reading, ReadError> {
         let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
             Ok(status) => status,
@@ -298,7 +305,7 @@ mod platform {
             .trim()
             .parse()
             .ok()
-            .and_then(|kib: u64| kib.checked_mul(1024))
+            .and_then(|kb: u64| super::to_bytes(kb, KB_BYTES))
             .ok_or_else(|| ReadError::Refused {
                 pid,
                 why: format!("unreadable VmHWM:{line}"),
@@ -393,19 +400,17 @@ impl Servers {
 mod tests {
     use super::*;
 
+    /// 3 MiB as each system writes its peak: Darwin's `ru_maxrss` in bytes, Linux's `VmHWM` in kB.
     #[test]
-    fn max_rss_reads_bytes_on_darwin_and_kib_on_linux() {
-        // 3 MiB as each system writes it: Darwin in bytes (a unit of 1), Linux in KiB (1024).
-        assert_eq!(max_rss_bytes(3_145_728, 1), Some(3_145_728));
-        assert_eq!(max_rss_bytes(3072, 1024), Some(3_145_728));
+    fn peaks_read_bytes_on_darwin_and_kib_on_linux() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(to_bytes(3_145_728, rusage::UNIT_BYTES), Some(3_145_728));
+        #[cfg(target_os = "linux")]
+        assert_eq!(to_bytes(3072, platform::KB_BYTES), Some(3_145_728));
+        assert_eq!(to_bytes(3_145_728, 1), Some(3_145_728));
+        assert_eq!(to_bytes(3072, 1024), Some(3_145_728));
         assert_eq!(mib(3_145_728), 3.0);
-        assert_eq!(max_rss_bytes(-1, 1), None);
-        assert_eq!(max_rss_bytes(c_long::MAX, 1024), None);
-        if cfg!(target_os = "macos") {
-            assert_eq!(rusage::UNIT_BYTES, 1);
-        } else if cfg!(target_os = "linux") {
-            assert_eq!(rusage::UNIT_BYTES, 1024);
-        }
+        assert_eq!(to_bytes(u64::MAX, 1024), None);
     }
 
     #[test]
