@@ -25,6 +25,19 @@ use amphora_engine_parser::ast::{ResolveType, SortOrder};
 use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
 
+/// How `Insn::ColumnLike` delivers its match result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnLikeOutcome {
+    /// Conditional branch (fused `Column` + `LIKE`/`NOT LIKE` + `If`/`IfNot`).
+    Jump {
+        target_pc: BranchOffset,
+        jump_if_match: bool,
+        jump_if_null: bool,
+    },
+    /// Materializes `0`, `1`, or `NULL` into `dest`.
+    Register { dest: usize, negated: bool },
+}
+
 /// What an error a Halt raises does beyond ABORT, which undoes its statement and nothing else
 /// (SQLite's OP_Halt P2; sqlite.org/lang_conflict.html). It's the instruction's, not its program's: a
 /// trigger's program holds several statements, each under a conflict clause of its own.
@@ -1194,6 +1207,18 @@ pub enum Insn {
         cursor_id: CursorID,
         column: usize,
         target_pc: BranchOffset,
+    },
+
+    /// Fused zero-copy `LIKE` evaluation directly against a cursor's record column bytes, using a
+    /// precompiled matcher cached on `ProgramState` at `matcher_slot`.
+    ColumnLike {
+        cursor_id: CursorID,
+        column: usize,
+        pattern_reg: usize,
+        escape_reg: Option<usize>,
+        outcome: ColumnLikeOutcome,
+        default: Option<Box<Value>>,
+        matcher_slot: u32,
     },
 
     /// Jump if the register is NULL or has type `value_type`.
@@ -2761,6 +2786,7 @@ impl InsnVariants {
             InsnVariants::Column => execute::op_column,
             InsnVariants::ColumnRange => execute::op_column_range,
             InsnVariants::ColumnHasField => execute::op_column_has_field,
+            InsnVariants::ColumnLike => execute::op_column_like,
             InsnVariants::IsType => execute::op_is_type,
             InsnVariants::TypeCheck => execute::op_type_check,
             InsnVariants::ArrayEncode => execute::op_array_encode,

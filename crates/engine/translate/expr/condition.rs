@@ -704,14 +704,59 @@ fn translate_leaf_condition_expr(
             }
         }
         ast::Expr::Like { not, .. } => {
-            let cur_reg = program.alloc_register();
-            translate_like_base(program, Some(referenced_tables), expr, cur_reg, resolver)?;
-            let condition_metadata = if *not {
+            let cond = if *not {
                 condition_metadata.negated()
             } else {
                 condition_metadata
             };
-            emit_cond_jump(program, condition_metadata, cur_reg);
+            let (target_pc, other_pc, jump_if_match) = if cond.jump_if_condition_is_true {
+                (
+                    cond.jump_target_when_true,
+                    cond.jump_target_when_false,
+                    true,
+                )
+            } else {
+                (
+                    cond.jump_target_when_false,
+                    cond.jump_target_when_true,
+                    false,
+                )
+            };
+            let null_with_target = cond.jump_target_when_null == target_pc;
+            let fused_outcome = if null_with_target || cond.jump_target_when_null == other_pc {
+                Some(crate::vdbe::insn::ColumnLikeOutcome::Jump {
+                    target_pc,
+                    jump_if_match,
+                    jump_if_null: null_with_target,
+                })
+            } else {
+                None
+            };
+            if let Some(outcome) = fused_outcome {
+                if try_translate_column_like(
+                    program,
+                    Some(referenced_tables),
+                    expr,
+                    outcome,
+                    resolver,
+                )? {
+                    return Ok(());
+                }
+            }
+            let cur_reg = program.alloc_register();
+            if !try_translate_column_like(
+                program,
+                Some(referenced_tables),
+                expr,
+                crate::vdbe::insn::ColumnLikeOutcome::Register {
+                    dest: cur_reg,
+                    negated: false,
+                },
+                resolver,
+            )? {
+                translate_like_base(program, Some(referenced_tables), expr, cur_reg, resolver)?;
+            }
+            emit_cond_jump(program, cond, cur_reg);
         }
         ast::Expr::Parenthesized(exprs) => {
             turso_assert!(exprs.len() != 1);

@@ -2928,6 +2928,712 @@ pub fn op_column_has_field(
     Ok(InsnFunctionStepResult::Step)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LikeEval {
+    False,
+    True,
+    Null,
+}
+
+#[inline]
+fn like_eval_jumps(eval: LikeEval, jump_if_match: bool, jump_if_null: bool) -> bool {
+    match eval {
+        LikeEval::True => jump_if_match,
+        LikeEval::False => !jump_if_match,
+        LikeEval::Null => jump_if_null,
+    }
+}
+
+#[inline]
+fn apply_column_like_outcome(
+    state: &mut ProgramState,
+    outcome: crate::vdbe::insn::ColumnLikeOutcome,
+    eval: LikeEval,
+) -> Result<(), LimboError> {
+    match outcome {
+        crate::vdbe::insn::ColumnLikeOutcome::Jump {
+            target_pc,
+            jump_if_match,
+            jump_if_null,
+        } => {
+            if like_eval_jumps(eval, jump_if_match, jump_if_null) {
+                state.pc = target_pc.as_offset_int();
+            } else {
+                state.pc = state
+                    .pc
+                    .checked_add(1)
+                    .ok_or_else(|| LimboError::InternalError("pc overflow".into()))?;
+            }
+        }
+        crate::vdbe::insn::ColumnLikeOutcome::Register { dest, negated } => {
+            let reg = state
+                .registers
+                .get_mut(dest)
+                .ok_or_else(|| register_out_of_range("ColumnLike", dest))?;
+            match eval {
+                LikeEval::Null => reg.set_null(),
+                LikeEval::True => reg.set_int(i64::from(!negated)),
+                LikeEval::False => reg.set_int(i64::from(negated)),
+            }
+            state.pc = state
+                .pc
+                .checked_add(1)
+                .ok_or_else(|| LimboError::InternalError("pc overflow".into()))?;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn eval_raw_column_with_compiled(
+    raw: super::row_header::RawColumn<'_>,
+    default: Option<&Value>,
+    compiled: &mut super::value::CompiledLike,
+    fp_digits: crate::numeric::fp::FpDigits,
+) -> Result<LikeEval, LimboError> {
+    use super::row_header::RawColumn;
+    match raw {
+        RawColumn::Text(bytes) => Ok(if compiled.matches_raw_text(bytes)? {
+            LikeEval::True
+        } else {
+            LikeEval::False
+        }),
+        RawColumn::Blob => Ok(LikeEval::False),
+        RawColumn::Null => Ok(LikeEval::Null),
+        RawColumn::PastEnd => match default {
+            None | Some(Value::Null) => Ok(LikeEval::Null),
+            Some(Value::Blob(_)) => Ok(LikeEval::False),
+            Some(Value::Text(t)) => Ok(if compiled.matches_str(t.as_str()) {
+                LikeEval::True
+            } else {
+                LikeEval::False
+            }),
+            Some(other) => eval_value_with_compiled(other, compiled, fp_digits),
+        },
+        RawColumn::Numeric { serial_type, data } => {
+            let mut slice = data;
+            let mut tmp = Register::Value(Value::Null);
+            super::decode_serial_type_into_register(serial_type, &mut slice, &mut tmp)?;
+            eval_value_with_compiled(tmp.get_value(), compiled, fp_digits)
+        }
+    }
+}
+
+#[inline]
+fn eval_value_with_compiled(
+    val: &Value,
+    compiled: &mut super::value::CompiledLike,
+    fp_digits: crate::numeric::fp::FpDigits,
+) -> Result<LikeEval, LimboError> {
+    match val {
+        Value::Blob(_) => Ok(LikeEval::False),
+        Value::Null => Ok(LikeEval::Null),
+        Value::Text(t) => Ok(if compiled.matches_str(t.as_str()) {
+            LikeEval::True
+        } else {
+            LikeEval::False
+        }),
+        other => match other.exec_cast("TEXT", fp_digits)? {
+            Value::Text(t) => Ok(if compiled.matches_str(t.as_str()) {
+                LikeEval::True
+            } else {
+                LikeEval::False
+            }),
+            Value::Null => Ok(LikeEval::Null),
+            _ => Ok(LikeEval::False),
+        },
+    }
+}
+
+#[inline]
+fn eval_raw_column_with_slot(
+    raw: super::row_header::RawColumn<'_>,
+    default: Option<&Value>,
+    pattern: &str,
+    escape: Option<char>,
+    slot: &mut super::value::LikeMatcherSlot,
+    fp_digits: crate::numeric::fp::FpDigits,
+) -> Result<LikeEval, LimboError> {
+    use super::row_header::RawColumn;
+    match raw {
+        RawColumn::Text(bytes) => Ok(if slot.matches_raw_text(pattern, escape, bytes)? {
+            LikeEval::True
+        } else {
+            LikeEval::False
+        }),
+        RawColumn::Blob => Ok(LikeEval::False),
+        RawColumn::Null => Ok(LikeEval::Null),
+        RawColumn::PastEnd => match default {
+            None | Some(Value::Null) => Ok(LikeEval::Null),
+            Some(Value::Blob(_)) => Ok(LikeEval::False),
+            Some(Value::Text(t)) => Ok(if slot.matches_str(pattern, escape, t.as_str())? {
+                LikeEval::True
+            } else {
+                LikeEval::False
+            }),
+            Some(other) => eval_value_with_slot(other, pattern, escape, slot, fp_digits),
+        },
+        RawColumn::Numeric { serial_type, data } => {
+            let mut slice = data;
+            let mut tmp = Register::Value(Value::Null);
+            super::decode_serial_type_into_register(serial_type, &mut slice, &mut tmp)?;
+            eval_value_with_slot(tmp.get_value(), pattern, escape, slot, fp_digits)
+        }
+    }
+}
+
+#[inline]
+fn eval_value_with_slot(
+    val: &Value,
+    pattern: &str,
+    escape: Option<char>,
+    slot: &mut super::value::LikeMatcherSlot,
+    fp_digits: crate::numeric::fp::FpDigits,
+) -> Result<LikeEval, LimboError> {
+    match val {
+        Value::Blob(_) => Ok(LikeEval::False),
+        Value::Null => Ok(LikeEval::Null),
+        Value::Text(t) => Ok(if slot.matches_str(pattern, escape, t.as_str())? {
+            LikeEval::True
+        } else {
+            LikeEval::False
+        }),
+        other => match other.exec_cast("TEXT", fp_digits)? {
+            Value::Text(t) => Ok(if slot.matches_str(pattern, escape, t.as_str())? {
+                LikeEval::True
+            } else {
+                LikeEval::False
+            }),
+            Value::Null => Ok(LikeEval::Null),
+            _ => Ok(LikeEval::False),
+        },
+    }
+}
+
+#[inline]
+fn resolve_escape_char(
+    escape_value: &Value,
+    fp_digits: crate::numeric::fp::FpDigits,
+) -> Result<Option<char>, LimboError> {
+    if matches!(escape_value, Value::Null) {
+        return Ok(None);
+    }
+    let escape_cow = match escape_value {
+        Value::Text(s) => std::borrow::Cow::Borrowed(s.as_str()),
+        v => match v.exec_cast("TEXT", fp_digits)? {
+            Value::Text(s) => std::borrow::Cow::Owned(s.to_string()),
+            _ => {
+                return Err(LimboError::InternalError(
+                    "Cast to TEXT did not yield Text".into(),
+                ))
+            }
+        },
+    };
+    let mut chars = escape_cow.chars();
+    let first = chars.next();
+    if first.is_none() || chars.next().is_some() {
+        return Err(LimboError::Constraint(
+            "ESCAPE expression must be a single character".to_string(),
+        ));
+    }
+    Ok(first)
+}
+
+#[inline]
+fn eval_raw_column_general(
+    raw: super::row_header::RawColumn<'_>,
+    default: Option<&Value>,
+    pattern_value: &Value,
+    escape_value: Option<&Value>,
+    matcher_slot: &mut super::value::LikeMatcherSlot,
+    fp_digits: crate::numeric::fp::FpDigits,
+) -> Result<LikeEval, LimboError> {
+    use super::row_header::RawColumn;
+    // SQLite BLOB-before-NULL rule (SQLITE_LIKE_DOESNT_MATCH_BLOBS): BLOB on either operand
+    // yields 0 regardless of NULLs or invalid ESCAPE.
+    if matches!(pattern_value, Value::Blob(_)) {
+        return Ok(LikeEval::False);
+    }
+    match raw {
+        RawColumn::Blob => return Ok(LikeEval::False),
+        RawColumn::PastEnd if matches!(default, Some(Value::Blob(_))) => {
+            return Ok(LikeEval::False);
+        }
+        _ => {}
+    }
+    if matches!(pattern_value, Value::Null) {
+        return Ok(LikeEval::Null);
+    }
+    match raw {
+        RawColumn::Null => return Ok(LikeEval::Null),
+        RawColumn::PastEnd if matches!(default, None | Some(Value::Null)) => {
+            return Ok(LikeEval::Null);
+        }
+        _ => {}
+    }
+    let escape_char = match escape_value {
+        None => None,
+        Some(ev) => match resolve_escape_char(ev, fp_digits)? {
+            None => return Ok(LikeEval::Null),
+            Some(c) => Some(c),
+        },
+    };
+    let pattern_cow = match pattern_value {
+        Value::Text(s) => std::borrow::Cow::Borrowed(s.as_str()),
+        v => match v.exec_cast("TEXT", fp_digits)? {
+            Value::Text(s) => std::borrow::Cow::Owned(s.to_string()),
+            _ => {
+                return Err(LimboError::InternalError(
+                    "Cast to TEXT did not yield Text".into(),
+                ))
+            }
+        },
+    };
+    eval_raw_column_with_slot(
+        raw,
+        default,
+        pattern_cow.as_ref(),
+        escape_char,
+        matcher_slot,
+        fp_digits,
+    )
+}
+
+#[inline]
+fn record_skipped_scan_rows(
+    state: &mut ProgramState,
+    skipped: u64,
+    fullscan: bool,
+    is_index: bool,
+) {
+    if skipped == 0 {
+        return;
+    }
+    state.record_rows_read(skipped);
+    state.metrics.btree_next = state.metrics.btree_next.wrapping_add(skipped);
+    state.metrics.search_count = state
+        .metrics
+        .search_count
+        .wrapping_add(i64::try_from(skipped).unwrap_or(i64::MAX));
+    if fullscan {
+        state.metrics.fullscan_steps = state.metrics.fullscan_steps.wrapping_add(skipped);
+    }
+    if is_index {
+        state.metrics.index_steps = state.metrics.index_steps.wrapping_add(skipped);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ColumnLikeArgs<'a> {
+    cursor_id: usize,
+    column: usize,
+    pattern_reg: usize,
+    escape_reg: Option<usize>,
+    outcome: crate::vdbe::insn::ColumnLikeOutcome,
+    default: Option<&'a Value>,
+    slot_idx: usize,
+}
+
+pub fn op_column_like(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    let Insn::ColumnLike {
+        cursor_id,
+        column,
+        pattern_reg,
+        escape_reg,
+        outcome,
+        default,
+        matcher_slot,
+    } = insn
+    else {
+        return Err(LimboError::InternalError("expected ColumnLike".into()).into());
+    };
+    let slot_idx = usize::try_from(*matcher_slot)
+        .map_err(|_| LimboError::InternalError("matcher slot overflows usize".into()))?;
+    if slot_idx >= program.insns.len() {
+        return Err(LimboError::InternalError("matcher slot out of program bounds".into()).into());
+    }
+    let args = ColumnLikeArgs {
+        cursor_id: *cursor_id,
+        column: *column,
+        pattern_reg: *pattern_reg,
+        escape_reg: *escape_reg,
+        outcome: *outcome,
+        default: default.as_deref(),
+        slot_idx,
+    };
+    if let crate::vdbe::insn::ColumnLikeOutcome::Jump { target_pc, .. } = args.outcome {
+        if !target_pc.is_offset() {
+            return Err(unresolved_branch_target(target_pc));
+        }
+    }
+    if state.like_matchers.len() <= args.slot_idx {
+        let new_len = args
+            .slot_idx
+            .checked_add(1)
+            .ok_or_else(|| LimboError::InternalError("matcher slot len overflow".into()))?;
+        state
+            .like_matchers
+            .resize_with(new_len, super::value::LikeMatcherSlot::default);
+    }
+
+    let has_deferred = state
+        .deferred_seeks
+        .get(args.cursor_id)
+        .is_some_and(Option::is_some);
+    if !state.active_op_state.is_idle() || has_deferred {
+        return op_column_like_deferred(program, state, args);
+    }
+
+    let fp_digits = program.connection.fp_digits();
+
+    // Fast in-leaf scan path: when ColumnLike jumps on non-match directly to a `Next` on the same
+    // cursor whose `pc_if_next` loops straight back here, scan remaining inline cells on the
+    // current TableLeaf page without exiting to the VDBE dispatch loop.
+    if let crate::vdbe::insn::ColumnLikeOutcome::Jump {
+        target_pc,
+        jump_if_match,
+        jump_if_null,
+    } = args.outcome
+    {
+        let next_pc = target_pc.as_offset_int();
+        let next_loop = usize::try_from(next_pc)
+            .ok()
+            .and_then(|idx| program.insns.get(idx).map(|pair| (idx, pair)))
+            .and_then(|(idx, (next_insn, _))| match next_insn {
+                Insn::Next {
+                    cursor_id: next_cid,
+                    pc_if_next,
+                    fullscan,
+                    is_index,
+                } if *next_cid == args.cursor_id
+                    && pc_if_next.as_offset_int() == state.pc
+                    && state.skip_walks.is_empty()
+                    && program
+                        .leaf_batch_plan
+                        .as_deref()
+                        .and_then(|plan| plan.fused_loop(idx))
+                        .is_none() =>
+                {
+                    Some((*fullscan, *is_index))
+                }
+                _ => None,
+            });
+        if let Some((fullscan, is_index)) = next_loop {
+            let fast_pattern_text = if args.escape_reg.is_none() {
+                state
+                    .registers
+                    .get(args.pattern_reg)
+                    .and_then(|reg| match reg.get_value() {
+                        Value::Text(t)
+                            if t.as_str().len() <= super::value::MAX_LIKE_PATTERN_LENGTH =>
+                        {
+                            Some(t.as_str())
+                        }
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            if let Some(pat_str) = fast_pattern_text {
+                let slot = state
+                    .like_matchers
+                    .get_mut(args.slot_idx)
+                    .ok_or_else(|| LimboError::InternalError("matcher slot missing".into()))?;
+                if let Some(Some(Cursor::BTree(btree, ..))) = state.cursors.get_mut(args.cursor_id)
+                {
+                    let worth_leaf_scan = btree.table_leaf_under_cursor().is_some_and(|leaf| {
+                        let remaining = leaf.contents.cell_count().saturating_sub(leaf.cell);
+                        (remaining > 1 || slot.is_compiled_for(pat_str, None))
+                            && btree.can_advance_within_leaf_to(leaf.cell)
+                    });
+                    if worth_leaf_scan {
+                        let compiled = slot.get_or_compile(pat_str, None)?;
+                        let leaf_outcome = if let Some(leaf) = btree.table_leaf_under_cursor() {
+                            let start_cell = leaf.cell;
+                            let cell_count = leaf.contents.cell_count();
+                            let mut found_cell: Option<usize> = None;
+                            let mut overflow_cell: Option<usize> = None;
+                            let mut cell = start_cell;
+                            while cell < cell_count {
+                                let Some((payload, _)) = leaf
+                                    .contents
+                                    .decode_leaf_cell_without_overflow(cell, leaf.limits)
+                                else {
+                                    overflow_cell = Some(cell);
+                                    break;
+                                };
+                                let raw =
+                                    super::row_header::locate_raw_column(payload, args.column)?;
+                                let eval = eval_raw_column_with_compiled(
+                                    raw,
+                                    args.default,
+                                    compiled,
+                                    fp_digits,
+                                )?;
+                                if !like_eval_jumps(eval, jump_if_match, jump_if_null) {
+                                    found_cell = Some(cell);
+                                    break;
+                                }
+                                cell = cell.checked_add(1).ok_or_else(|| {
+                                    LimboError::InternalError("cell index overflow".into())
+                                })?;
+                            }
+                            Some((start_cell, cell_count, found_cell, overflow_cell))
+                        } else {
+                            None
+                        };
+                        if let Some((start_cell, cell_count, found_cell, overflow_cell)) =
+                            leaf_outcome
+                        {
+                            if let Some(hit) = found_cell {
+                                let skipped = hit.saturating_sub(start_cell);
+                                if skipped > 0 {
+                                    if !btree.advance_within_leaf_to(hit) {
+                                        return Err(LimboError::InternalError(
+                                            "ColumnLike in-leaf advance to matched cell failed"
+                                                .into(),
+                                        )
+                                        .into());
+                                    }
+                                    record_skipped_scan_rows(
+                                        state,
+                                        u64::try_from(skipped).unwrap_or(u64::MAX),
+                                        fullscan,
+                                        is_index,
+                                    );
+                                }
+                                state.pc = state.pc.checked_add(1).ok_or_else(|| {
+                                    LimboError::InternalError("pc overflow".into())
+                                })?;
+                                return Ok(InsnFunctionStepResult::Step);
+                            }
+                            if let Some(ovf) = overflow_cell {
+                                let skipped = ovf.saturating_sub(start_cell);
+                                if skipped > 0 {
+                                    if !btree.advance_within_leaf_to(ovf) {
+                                        return Err(LimboError::InternalError(
+                                            "ColumnLike in-leaf advance to overflow cell failed"
+                                                .into(),
+                                        )
+                                        .into());
+                                    }
+                                    record_skipped_scan_rows(
+                                        state,
+                                        u64::try_from(skipped).unwrap_or(u64::MAX),
+                                        fullscan,
+                                        is_index,
+                                    );
+                                }
+                            } else {
+                                if let Some(last_cell) = cell_count.checked_sub(1) {
+                                    let skipped = last_cell.saturating_sub(start_cell);
+                                    if skipped > 0 {
+                                        if !btree.advance_within_leaf_to(last_cell) {
+                                            return Err(LimboError::InternalError(
+                                                "ColumnLike in-leaf advance to last cell failed"
+                                                    .into(),
+                                            )
+                                            .into());
+                                        }
+                                        record_skipped_scan_rows(
+                                            state,
+                                            u64::try_from(skipped).unwrap_or(u64::MAX),
+                                            fullscan,
+                                            is_index,
+                                        );
+                                    }
+                                }
+                                state.pc = next_pc;
+                                return Ok(InsnFunctionStepResult::Step);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(eval) = op_column_like_eval_single(program, state, args)? else {
+        return Ok(InsnFunctionStepResult::IO);
+    };
+    apply_column_like_outcome(state, args.outcome, eval)?;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+#[inline(never)]
+fn op_column_like_deferred(
+    program: &Program,
+    state: &mut ProgramState,
+    args: ColumnLikeArgs<'_>,
+) -> InsnResult {
+    let eval = 'outer: loop {
+        match *state.active_op_state.column() {
+            OpColumnState::Start => {
+                if state.get_cursor(args.cursor_id).get_null_flag() {
+                    let pattern_value = state
+                        .registers
+                        .get(args.pattern_reg)
+                        .ok_or_else(|| register_out_of_range("ColumnLike", args.pattern_reg))?
+                        .get_value();
+                    let eval = if matches!(pattern_value, Value::Blob(_)) {
+                        LikeEval::False
+                    } else {
+                        LikeEval::Null
+                    };
+                    break 'outer eval;
+                } else if let Some(deferred) = state
+                    .deferred_seeks
+                    .get_mut(args.cursor_id)
+                    .and_then(Option::take)
+                {
+                    *state.active_op_state.column() = OpColumnState::Seek {
+                        rowid: deferred.rowid,
+                        table_cursor_id: deferred.table_cursor_id,
+                    };
+                } else {
+                    *state.active_op_state.column() = OpColumnState::GetColumn;
+                }
+            }
+            OpColumnState::Seek {
+                rowid,
+                table_cursor_id,
+            } => {
+                return_if_io!(state, seek_deferred_row(state, table_cursor_id, rowid));
+                count_deferred_seek(state);
+                *state.active_op_state.column() = OpColumnState::GetColumn;
+            }
+            OpColumnState::GetColumn => {
+                let Some(eval) = op_column_like_eval_single(program, state, args)? else {
+                    return Ok(InsnFunctionStepResult::IO);
+                };
+                break 'outer eval;
+            }
+        }
+    };
+    state.active_op_state.clear();
+    apply_column_like_outcome(state, args.outcome, eval)?;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+fn op_column_like_eval_single(
+    program: &Program,
+    state: &mut ProgramState,
+    args: ColumnLikeArgs<'_>,
+) -> Result<Option<LikeEval>, LimboError> {
+    let fp_digits = program.connection.fp_digits();
+    let pattern_value = state
+        .registers
+        .get(args.pattern_reg)
+        .ok_or_else(|| register_out_of_range("ColumnLike", args.pattern_reg))?
+        .get_value();
+    let escape_value = match args.escape_reg {
+        Some(ereg) => Some(
+            state
+                .registers
+                .get(ereg)
+                .ok_or_else(|| register_out_of_range("ColumnLike", ereg))?
+                .get_value(),
+        ),
+        None => None,
+    };
+    let matcher_slot = state
+        .like_matchers
+        .get_mut(args.slot_idx)
+        .ok_or_else(|| LimboError::InternalError("matcher slot missing".into()))?;
+
+    let cursor_opt = state
+        .cursors
+        .get_mut(args.cursor_id)
+        .ok_or_else(|| cursor_out_of_range("ColumnLike", args.cursor_id))?;
+    let Some(cursor) = cursor_opt.as_mut() else {
+        return Err(cursor_out_of_range("ColumnLike", args.cursor_id));
+    };
+
+    let raw = match cursor {
+        Cursor::BTree(btree, ..) => match btree.record_payload_with_header()? {
+            IOResult::IO(io) => {
+                state.suspend_on_io(io);
+                return Ok(None);
+            }
+            IOResult::Done(None) => super::row_header::RawColumn::Null,
+            IOResult::Done(Some((payload, header))) => header.raw_column(payload, args.column)?,
+        },
+        Cursor::NullRow => super::row_header::RawColumn::Null,
+        Cursor::Dyn(dyn_cursor, ..) => {
+            if dyn_cursor.get_null_flag() {
+                super::row_header::RawColumn::Null
+            } else {
+                match dyn_cursor.record()? {
+                    IOResult::IO(io) => {
+                        state.suspend_on_io(io);
+                        return Ok(None);
+                    }
+                    IOResult::Done(None) => super::row_header::RawColumn::Null,
+                    IOResult::Done(Some(rec)) => {
+                        super::row_header::locate_raw_column(rec.get_payload(), args.column)?
+                    }
+                }
+            }
+        }
+        Cursor::Pseudo(pseudo) => {
+            let content_reg = pseudo.content_reg();
+            match state.registers.get(content_reg) {
+                Some(Register::Record(rec)) => {
+                    super::row_header::locate_raw_column(rec.get_payload(), args.column)?
+                }
+                _ => super::row_header::RawColumn::Null,
+            }
+        }
+        other => {
+            if other.get_null_flag() {
+                super::row_header::RawColumn::Null
+            } else {
+                match other.as_btree_mut().record()? {
+                    IOResult::IO(io) => {
+                        state.suspend_on_io(io);
+                        return Ok(None);
+                    }
+                    IOResult::Done(None) => super::row_header::RawColumn::Null,
+                    IOResult::Done(Some(rec)) => {
+                        super::row_header::locate_raw_column(rec.get_payload(), args.column)?
+                    }
+                }
+            }
+        }
+    };
+
+    if escape_value.is_none() {
+        if let Value::Text(pat) = pattern_value {
+            if pat.as_str().len() <= super::value::MAX_LIKE_PATTERN_LENGTH {
+                let eval = eval_raw_column_with_slot(
+                    raw,
+                    args.default,
+                    pat.as_str(),
+                    None,
+                    matcher_slot,
+                    fp_digits,
+                )?;
+                return Ok(Some(eval));
+            }
+        }
+    }
+
+    let eval = eval_raw_column_general(
+        raw,
+        args.default,
+        pattern_value,
+        escape_value,
+        matcher_slot,
+        fp_digits,
+    )?;
+    Ok(Some(eval))
+}
+
 pub fn op_type_check(
     program: &Program,
     state: &mut ProgramState,
@@ -11333,7 +12039,35 @@ pub fn op_function(
                         // 3. and 4. Prepare Pattern and Text, then execute Like.
                         let matches = match (pattern_value, match_value) {
                             (Value::Text(pattern), Value::Text(text)) => {
-                                Value::exec_like(pattern.as_str(), text.as_str(), escape_char)?
+                                let pc = usize::try_from(state.pc).map_err(|_| {
+                                    LimboError::InternalError("pc overflows usize".into())
+                                })?;
+                                if pc >= program.insns.len() {
+                                    return Err(LimboError::InternalError(
+                                        "pc out of program bounds".into(),
+                                    )
+                                    .into());
+                                }
+                                if state.func_like_matchers.len() <= pc {
+                                    let new_len = pc.checked_add(1).ok_or_else(|| {
+                                        LimboError::InternalError(
+                                            "func_like_matchers len overflow".into(),
+                                        )
+                                    })?;
+                                    state.func_like_matchers.resize_with(new_len, || None);
+                                }
+                                let slot = state
+                                    .func_like_matchers
+                                    .get_mut(pc)
+                                    .ok_or_else(|| {
+                                        LimboError::InternalError(
+                                            "func_like_matchers slot missing".into(),
+                                        )
+                                    })?
+                                    .get_or_insert_with(|| {
+                                        Box::new(super::value::LikeMatcherSlot::Empty)
+                                    });
+                                slot.matches_str(pattern.as_str(), escape_char, text.as_str())?
                             }
                             _ => exec_like_converted(
                                 pattern_value,
@@ -11342,7 +12076,13 @@ pub fn op_function(
                                 program.connection.fp_digits(),
                             )?,
                         };
-                        state.registers[*dest].set_int(matches as i64);
+                        let Some(result) = state.registers.get_mut(*dest) else {
+                            return Err(LimboError::InternalError(
+                                "LIKE's result register is missing".into(),
+                            )
+                            .into());
+                        };
+                        result.set_int(i64::from(matches));
                     }
                 }
             }

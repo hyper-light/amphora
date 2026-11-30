@@ -1,7 +1,159 @@
 use super::*;
 use crate::translate::sequence::emit_sequence_descriptor_literals;
 use crate::vdbe::builder::CursorType;
-use crate::vdbe::insn::{to_u32, InsertFlags, RegisterOrLiteral};
+use crate::vdbe::insn::{to_u32, ColumnLikeOutcome, InsertFlags, RegisterOrLiteral};
+
+/// Resolves a direct B-tree column LHS for `Insn::ColumnLike`, returning `(cursor_id, logical_col)`
+/// when zero-copy in-page evaluation has identical semantics to `Column` + `Function(Like)`.
+fn resolve_column_like_source(
+    program: &ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    resolver: &Resolver,
+) -> Option<(usize, usize)> {
+    let ast::Expr::Column {
+        table: table_ref_id,
+        column,
+        is_rowid_alias: false,
+        ..
+    } = lhs
+    else {
+        return None;
+    };
+    if *table_ref_id == ast::TableInternalId::SELF_TABLE
+        || program.has_table_cursor_override(*table_ref_id)
+        || resolver.resolve_cached_expr_reg(lhs).is_some()
+    {
+        return None;
+    }
+    let tables = referenced_tables?;
+    let (is_from_outer_query_scope, table) = tables.find_table_by_internal_id(*table_ref_id)?;
+    if is_from_outer_query_scope || !matches!(table, Table::BTree(_)) {
+        return None;
+    }
+    let table_reference = tables.find_joined_table_by_internal_id(*table_ref_id)?;
+    if matches!(table_reference.op, Operation::IndexMethodQuery(_)) {
+        return None;
+    }
+    if !program.flags.skip_expression_index_values()
+        && !table_reference.expression_index_usages.is_empty()
+    {
+        return None;
+    }
+    let table_column = table.get_column_at(*column)?;
+    // Preserve RealAffinity integer-to-real conversion (e.g. `1` -> `"1.0"`) and custom type decode.
+    if matches!(table_column.affinity(), Affinity::Real) {
+        return None;
+    }
+    if let Ok(Some(resolved)) = resolver
+        .schema()
+        .resolve_type(&table_column.ty_str, table.is_strict())
+    {
+        if resolved
+            .chain
+            .iter()
+            .any(|td| td.encode().is_some() || td.decode().is_some())
+        {
+            return None;
+        }
+    }
+
+    let index = table_reference
+        .op
+        .index()
+        .filter(|_| !table_reference.requires_table_cursor_for_unmatched_rows());
+    let use_covering_index = table_reference.utilizes_covering_index();
+    let table_cursor_id = program.resolve_cursor_id_safe(&CursorKey::table(*table_ref_id));
+    let index_cursor_id = index.and_then(|idx| {
+        let key = CursorKey::index(*table_ref_id, idx.clone());
+        match (program.resolve_cursor_id_safe(&key), table_cursor_id) {
+            (Some(cid), _) => Some(cid),
+            (None, Some(tcid))
+                if table
+                    .btree()
+                    .is_some_and(|btree| idx.is_without_rowid_primary_key(&btree)) =>
+            {
+                Some(tcid)
+            }
+            (None, _) => None,
+        }
+    });
+    let is_btree_index = index_cursor_id
+        .is_some_and(|cid| program.get_cursor_type(cid).is_some_and(|ct| ct.is_index()));
+    let read_from_index = if is_btree_index {
+        let column_is_in_index =
+            index.is_some_and(|idx| idx.column_table_pos_to_index_pos(*column).is_some());
+        let column_is_virtual = matches!(
+            table_column.generated_type(),
+            crate::schema::GeneratedType::Virtual { .. }
+        );
+        column_is_in_index && (!column_is_virtual || use_covering_index)
+    } else {
+        false
+    };
+    if matches!(
+        table_column.generated_type(),
+        crate::schema::GeneratedType::Virtual { .. }
+    ) && !read_from_index
+    {
+        return None;
+    }
+    let (read_cursor, read_column) = if read_from_index {
+        let idx_cid = index_cursor_id?;
+        let idx = program.resolve_index_for_cursor_id(idx_cid);
+        let idx_col = idx.column_table_pos_to_index_pos(*column)?;
+        (idx_cid, idx_col)
+    } else {
+        (table_cursor_id?, *column)
+    };
+    match program.get_cursor_type(read_cursor) {
+        Some(CursorType::BTreeTable(_) | CursorType::BTreeIndex(_)) => {
+            Some((read_cursor, read_column))
+        }
+        _ => None,
+    }
+}
+
+/// Attempts to emit a fused zero-copy `Insn::ColumnLike` for `ast::Expr::Like` when `lhs` is a
+/// qualifying B-tree column. Returns `Ok(true)` if emitted, `Ok(false)` to fall back to the
+/// general expression path.
+pub(super) fn try_translate_column_like(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    expr: &ast::Expr,
+    outcome: ColumnLikeOutcome,
+    resolver: &Resolver,
+) -> Result<bool> {
+    let ast::Expr::Like {
+        lhs,
+        op: ast::LikeOperator::Like,
+        rhs,
+        escape,
+        ..
+    } = expr
+    else {
+        return Ok(false);
+    };
+    let Some((cursor_id, column)) =
+        resolve_column_like_source(program, referenced_tables, lhs, resolver)
+    else {
+        return Ok(false);
+    };
+    let pattern_reg = program.alloc_register();
+    translate_expr(program, referenced_tables, rhs, pattern_reg, resolver)?;
+    if matches!(rhs.as_ref(), ast::Expr::Literal(_)) {
+        program.mark_last_insn_constant();
+    }
+    let escape_reg = if let Some(escape_expr) = escape {
+        let reg = program.alloc_register();
+        translate_expr(program, referenced_tables, escape_expr, reg, resolver)?;
+        Some(reg)
+    } else {
+        None
+    };
+    program.emit_column_like(cursor_id, column, pattern_reg, escape_reg, outcome)?;
+    Ok(true)
+}
 
 /// The base logic for translating LIKE and GLOB expressions.
 /// The logic for handling "NOT LIKE" is different depending on whether the expression

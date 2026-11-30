@@ -10,6 +10,87 @@ use crate::storage::sqlite3_ondisk::read_varint;
 use crate::types::get_serial_type_size;
 use crate::Result;
 
+/// Borrowed slice of a single column inside a SQLite record payload (zero-copy).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RawColumn<'a> {
+    /// Record holds fewer columns than requested (`ALTER TABLE ... ADD COLUMN` default applies).
+    PastEnd,
+    /// SQLite serial type 0.
+    Null,
+    /// SQLite serial type >= 12 and even (BLOB).
+    Blob,
+    /// SQLite serial type >= 13 and odd (raw TEXT bytes, not yet UTF-8 validated).
+    Text(&'a [u8]),
+    /// Integer (serial types 1..=6, 8, 9) or Float (serial type 7).
+    Numeric { serial_type: u64, data: &'a [u8] },
+}
+
+#[inline(always)]
+fn slice_raw_column(serial_type: u64, data: &[u8]) -> Result<RawColumn<'_>> {
+    match serial_type {
+        0 => Ok(RawColumn::Null),
+        10 | 11 => Err(LimboError::Corrupt(format!(
+            "Reserved serial type: {serial_type}"
+        ))),
+        n if n >= 13 && (n & 1) == 1 => {
+            let content_size =
+                usize::try_from(n.saturating_sub(13) >> 1).map_err(|_| too_small())?;
+            let slice = data.get(..content_size).ok_or_else(too_small)?;
+            Ok(RawColumn::Text(slice))
+        }
+        n if n >= 12 && (n & 1) == 0 => {
+            let content_size =
+                usize::try_from(n.saturating_sub(12) >> 1).map_err(|_| too_small())?;
+            if data.len() < content_size {
+                return Err(too_small());
+            }
+            Ok(RawColumn::Blob)
+        }
+        _ => {
+            let content_size = get_serial_type_size(serial_type)?;
+            let slice = data.get(..content_size).ok_or_else(too_small)?;
+            Ok(RawColumn::Numeric {
+                serial_type,
+                data: slice,
+            })
+        }
+    }
+}
+
+/// Locates column `column` directly inside a SQLite record `payload` without heap allocation or
+/// `RowHeader` mutation. Used by zero-copy in-leaf scans (`op_column_like`).
+#[inline]
+pub(crate) fn locate_raw_column(payload: &[u8], column: usize) -> Result<RawColumn<'_>> {
+    let (header_size, varint_len) = read_varint(payload)?;
+    let header_size = usize::try_from(header_size).map_err(|_| header_too_small())?;
+    if header_size > payload.len() || varint_len > payload.len() || varint_len > header_size {
+        return Err(header_too_small());
+    }
+    let mut header = payload
+        .get(varint_len..header_size)
+        .ok_or_else(header_too_small)?;
+    let data_section = payload.get(header_size..).ok_or_else(too_small)?;
+    let mut offset = 0usize;
+    let mut idx = 0usize;
+    loop {
+        if header.is_empty() {
+            if offset > data_section.len() {
+                return Err(too_small());
+            }
+            return Ok(RawColumn::PastEnd);
+        }
+        let serial_type = read_serial_type(&mut header)?;
+        if idx == column {
+            let data = data_section.get(offset..).ok_or_else(too_small)?;
+            return slice_raw_column(serial_type, data);
+        }
+        offset = offset
+            .checked_add(get_serial_type_size(serial_type)?)
+            .ok_or_else(too_small)?;
+        idx = idx.checked_add(1).ok_or_else(header_too_small)?;
+    }
+}
+
 /// One column's place in the record: its serial type and where its value starts in the data
 /// section.
 #[derive(Clone, Copy)]
@@ -59,6 +140,22 @@ impl RowHeader {
     pub fn forget(&mut self) {
         self.columns.clear();
         self.started = false;
+    }
+
+    /// Borrows column `column` of `payload` directly without decoding into a `Register`.
+    #[inline(always)]
+    pub(crate) fn raw_column<'a>(
+        &mut self,
+        payload: &'a [u8],
+        column: usize,
+    ) -> Result<RawColumn<'a>> {
+        match self.locate(payload, column)? {
+            Located::Column(parsed) => {
+                let data = self.data_at(payload, parsed.offset)?;
+                slice_raw_column(parsed.serial_type, data)
+            }
+            Located::PastEnd => Ok(RawColumn::PastEnd),
+        }
     }
 
     /// Decodes column `column` of `payload`, the record of the row under the cursor, into

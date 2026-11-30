@@ -732,6 +732,53 @@ pub fn insn_to_row(
                     cursor_id, column, target_pc.as_debug_int()
                 ),
             ),
+            Insn::ColumnLike {
+                cursor_id,
+                column,
+                pattern_reg,
+                outcome,
+                ..
+            } => {
+                let p1 = i64::try_from(*cursor_id).unwrap_or(i64::MAX);
+                let p2 = i64::try_from(*column).unwrap_or(i64::MAX);
+                let (p3, detail) = match outcome {
+                    crate::vdbe::insn::ColumnLikeOutcome::Jump {
+                        target_pc,
+                        jump_if_match,
+                        ..
+                    } => (
+                        i64::from(target_pc.as_debug_int()),
+                        format!(
+                            "if {}({}.col[{}] LIKE r[{}]) goto {}",
+                            if *jump_if_match { "" } else { "!" },
+                            get_table_or_index_name(*cursor_id),
+                            column,
+                            pattern_reg,
+                            target_pc.as_debug_int()
+                        ),
+                    ),
+                    crate::vdbe::insn::ColumnLikeOutcome::Register { dest, negated } => (
+                        i64::try_from(*dest).unwrap_or(i64::MAX),
+                        format!(
+                            "r[{}]={}.col[{}] {}LIKE r[{}]",
+                            dest,
+                            get_table_or_index_name(*cursor_id),
+                            column,
+                            if *negated { "NOT " } else { "" },
+                            pattern_reg
+                        ),
+                    ),
+                };
+                (
+                    "ColumnLike",
+                    p1,
+                    p2,
+                    p3,
+                    Value::build_text(""),
+                    0,
+                    detail,
+                )
+            }
             Insn::IsType { reg, target_pc, value_type } => (
                 "IsType",
                 *reg as i64,

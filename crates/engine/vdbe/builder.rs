@@ -363,6 +363,8 @@ pub struct ProgramBuilder {
     next_cte_id: usize,
     /// Counter for subquery numbering in EXPLAIN QUERY PLAN output.
     next_subquery_eqp_id: usize,
+    /// Counter for per-instruction compiled LIKE matcher slots.
+    next_like_matcher_slot: u32,
     /// Amphora: the program's row counters when the connection asked for them
     /// (`vdbe/row_counts.rs`), `None` when it did not.
     row_counters: Option<RowCounters>,
@@ -818,6 +820,7 @@ impl ProgramBuilder {
             recursive_arms_mistyped: false,
             views_being_expanded: Vec::new(),
             next_subquery_eqp_id: 1,
+            next_like_matcher_slot: 0,
             row_counters: None,
             target_union_type: None,
         }
@@ -1385,6 +1388,7 @@ impl ProgramBuilder {
         if matches!(
             insn,
             Insn::Function { .. }
+                | Insn::ColumnLike { .. }
                 | Insn::MustBeInt {
                     target_pc: None,
                     ..
@@ -1967,6 +1971,12 @@ impl ProgramBuilder {
                 Insn::ColumnHasField { target_pc, .. } => {
                     resolve(target_pc, "ColumnHasField")?;
                 }
+                Insn::ColumnLike {
+                    outcome: crate::vdbe::insn::ColumnLikeOutcome::Jump { target_pc, .. },
+                    ..
+                } => {
+                    resolve(target_pc, "ColumnLike")?;
+                }
                 Insn::IfPos { target_pc, .. } => {
                     resolve(target_pc, "IfPos")?;
                 }
@@ -2517,6 +2527,65 @@ impl ProgramBuilder {
             column: physical_column,
             target_pc,
         });
+    }
+
+    /// Emits a fused zero-copy `Insn::ColumnLike` for logical column `column` of `cursor_id`.
+    pub fn emit_column_like(
+        &mut self,
+        cursor_id: CursorID,
+        column: usize,
+        pattern_reg: usize,
+        escape_reg: Option<usize>,
+        outcome: crate::vdbe::insn::ColumnLikeOutcome,
+    ) -> crate::Result<()> {
+        let Some((_, cursor_type)) = self.cursor_ref.get(cursor_id) else {
+            return Err(crate::LimboError::InternalError(format!(
+                "emit_column_like: cursor id {cursor_id} out of bounds"
+            )));
+        };
+        let physical_column = match cursor_type {
+            CursorType::BTreeTable(btree) => btree.logical_to_physical_column(column),
+            _ => column,
+        };
+        let default = match cursor_type {
+            CursorType::BTreeTable(btree) => btree.columns().get(column).and_then(|col| {
+                col.default
+                    .as_ref()
+                    .and_then(|expr| folded_default(expr, col.affinity()))
+            }),
+            CursorType::BTreeIndex(index) => index
+                .columns
+                .get(column)
+                .and_then(|col| col.default.as_ref())
+                .and_then(|expr| folded_default(expr, Affinity::Blob)),
+            CursorType::MaterializedView(btree, _) => btree.columns().get(column).and_then(|col| {
+                col.default
+                    .as_ref()
+                    .and_then(|expr| folded_default(expr, col.affinity()))
+            }),
+            _ => None,
+        };
+        let default = if self.flags.suppress_column_default() {
+            self.flags.set_suppress_column_default(false);
+            None
+        } else {
+            default.map(Box::new)
+        };
+        let matcher_slot = self.next_like_matcher_slot;
+        self.next_like_matcher_slot = self
+            .next_like_matcher_slot
+            .checked_add(1)
+            .ok_or_else(|| crate::LimboError::InternalError("LIKE matcher slot overflow".into()))?;
+        self.emit_insn(Insn::ColumnLike {
+            cursor_id,
+            column: physical_column,
+            pattern_reg,
+            escape_reg,
+            outcome,
+            default,
+            matcher_slot,
+        });
+        Ok(())
     }
 
     /// Emit an Affinity instruction for a single register with the given column affinity.

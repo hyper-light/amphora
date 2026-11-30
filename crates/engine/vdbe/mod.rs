@@ -992,6 +992,14 @@ pub struct ProgramState {
     /// Amphora (QT.5, T-QT.5.11): each star probe's filters in their measured order, by the
     /// instruction's address (`Insn::StarProbes`); made at its first row, dropped with the run.
     star_orders: id_map::IdMap<star_order::StarOrder>,
+    /// Per-`ColumnLike` matcher slots, indexed by `matcher_slot` (bounded by the program's
+    /// `ColumnLike` instruction count; kept across same-program `reset()` and cleared on
+    /// re-prepare).
+    pub(crate) like_matchers: Vec<value::LikeMatcherSlot>,
+    /// Per-PC matcher slots for standalone `ScalarFunc::Like` calls (bounded by `program.insns.len()`,
+    /// preventing multi-LIKE thrashing; kept across same-program `reset()` and cleared on
+    /// re-prepare).
+    pub(crate) func_like_matchers: Vec<Option<Box<value::LikeMatcherSlot>>>,
     /// Amphora (PL.13, the in-run hand-off): this run may still be handed to a second prepare.
     /// `Statement` opens it as a read-only root statement's run starts and shuts it at the run's
     /// first row, so a run that has returned a row is never started again.
@@ -1170,6 +1178,8 @@ impl ProgramState {
             hash_tables: id_map::IdMap::default(),
             join_switches: HashMap::default(),
             star_orders: id_map::IdMap::default(),
+            like_matchers: Vec::new(),
+            func_like_matchers: Vec::new(),
             handoff_open: false,
             handoff_asked: false,
             group_tables: id_map::IdMap::default(),
@@ -1328,6 +1338,8 @@ impl ProgramState {
         // Amphora: a run counts from nothing; a program prepared again may have other counters.
         if max_cursors.is_some() {
             self.row_counts.clear();
+            self.like_matchers.clear();
+            self.func_like_matchers.clear();
         } else {
             self.row_counts.fill(0);
         }

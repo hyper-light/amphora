@@ -3376,6 +3376,18 @@ fn translate_like_expr(
     let ast::Expr::Like { not, .. } = expr else {
         unreachable!("translate_like_expr expects Expr::Like");
     };
+    if try_translate_column_like(
+        program,
+        referenced_tables,
+        expr,
+        crate::vdbe::insn::ColumnLikeOutcome::Register {
+            dest: target_register,
+            negated: *not,
+        },
+        resolver,
+    )? {
+        return Ok(target_register);
+    }
     let like_reg = if *not {
         program.alloc_register()
     } else {

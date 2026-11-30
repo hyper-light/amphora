@@ -1863,6 +1863,707 @@ fn like_literal_from(next: Option<&u8>, text: &[u8], from: usize) -> usize {
     }
 }
 
+/// Online-adaptive case-insensitive ASCII substring finder.
+///
+/// Tracks per-distinct-byte false positives strictly at runtime from the scanned haystacks and
+/// rotates the `memchr2` SIMD anchor to whichever byte in the needle produces the fewest false
+/// positives on the live workload — zero hardcoded language frequency tables or arbitrary cutoffs.
+#[derive(Debug)]
+struct AdaptiveCaselessNeedle {
+    lower: Box<[u8]>,
+    distinct_pos: Box<[usize]>,
+    false_positives: Box<[u32]>,
+    anchor_slot: usize,
+    anchor_pos: usize,
+    anchor_lo: u8,
+    anchor_hi: u8,
+    check_pos: usize,
+    check_lo: u8,
+    check_hi: u8,
+}
+
+impl AdaptiveCaselessNeedle {
+    fn new(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 2 {
+            return None;
+        }
+        let lower: Box<[u8]> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+        let mut distinct_pos = Vec::new();
+        let mut seen = [false; 128];
+        for (idx, &b) in lower.iter().enumerate() {
+            let slot = usize::from(b);
+            if let Some(flag) = seen.get_mut(slot) {
+                if !*flag {
+                    *flag = true;
+                    distinct_pos.push(idx);
+                }
+            }
+        }
+        let distinct_pos = distinct_pos.into_boxed_slice();
+        let false_positives = vec![0u32; distinct_pos.len()].into_boxed_slice();
+        let anchor_pos = *distinct_pos.first()?;
+        let check_pos = distinct_pos
+            .get(1)
+            .copied()
+            .unwrap_or_else(|| lower.len().saturating_sub(1));
+        let anchor_lo = *lower.get(anchor_pos)?;
+        let anchor_hi = anchor_lo.to_ascii_uppercase();
+        let check_lo = *lower.get(check_pos)?;
+        let check_hi = check_lo.to_ascii_uppercase();
+        Some(Self {
+            lower,
+            distinct_pos,
+            false_positives,
+            anchor_slot: 0,
+            anchor_pos,
+            anchor_lo,
+            anchor_hi,
+            check_pos,
+            check_lo,
+            check_hi,
+        })
+    }
+
+    #[inline]
+    fn find(&mut self, haystack: &[u8]) -> Option<usize> {
+        let needle_len = self.lower.len();
+        if haystack.len() < needle_len {
+            return None;
+        }
+        let max_start = haystack.len().checked_sub(needle_len)?;
+        let mut cursor = self.anchor_pos;
+        let mut end = max_start.checked_add(self.anchor_pos)?.checked_add(1)?;
+        while cursor < end {
+            let window = haystack.get(cursor..end)?;
+            let rel = if self.anchor_lo == self.anchor_hi {
+                memchr::memchr(self.anchor_lo, window)?
+            } else {
+                memchr::memchr2(self.anchor_lo, self.anchor_hi, window)?
+            };
+            let pos = cursor.checked_add(rel)?;
+            let start = pos.checked_sub(self.anchor_pos)?;
+            let check_idx = start.checked_add(self.check_pos)?;
+            if let Some(&cb) = haystack.get(check_idx) {
+                if (cb == self.check_lo || cb == self.check_hi)
+                    && haystack
+                        .get(start..start.checked_add(needle_len)?)
+                        .is_some_and(|slice| slice.eq_ignore_ascii_case(&self.lower))
+                {
+                    return Some(start);
+                }
+            }
+            let next_start = start.checked_add(1)?;
+            if next_start > max_start {
+                return None;
+            }
+            if self.record_false_positive() {
+                cursor = next_start.checked_add(self.anchor_pos)?;
+                end = max_start.checked_add(self.anchor_pos)?.checked_add(1)?;
+            } else {
+                cursor = pos.checked_add(1)?;
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_false_positive(&mut self) -> bool {
+        if let Some(count) = self.false_positives.get_mut(self.anchor_slot) {
+            if *count == u32::MAX {
+                for entry in self.false_positives.iter_mut() {
+                    *entry >>= 1;
+                }
+            }
+            if let Some(c) = self.false_positives.get_mut(self.anchor_slot) {
+                *c = c.saturating_add(1);
+            }
+        }
+        if self.distinct_pos.len() <= 1 {
+            return false;
+        }
+        let mut best_slot = self.anchor_slot;
+        let mut best_fp = self
+            .false_positives
+            .get(self.anchor_slot)
+            .copied()
+            .unwrap_or(u32::MAX);
+        for (slot, &fp) in self.false_positives.iter().enumerate() {
+            if fp < best_fp {
+                best_fp = fp;
+                best_slot = slot;
+            }
+        }
+        if best_slot == self.anchor_slot {
+            return false;
+        }
+        let mut second_slot = None;
+        let mut second_fp = u32::MAX;
+        for (slot, &fp) in self.false_positives.iter().enumerate() {
+            if slot != best_slot && (second_slot.is_none() || fp < second_fp) {
+                second_fp = fp;
+                second_slot = Some(slot);
+            }
+        }
+        if let Some(&new_anchor_pos) = self.distinct_pos.get(best_slot) {
+            if let Some(&new_lo) = self.lower.get(new_anchor_pos) {
+                self.anchor_slot = best_slot;
+                self.anchor_pos = new_anchor_pos;
+                self.anchor_lo = new_lo;
+                self.anchor_hi = new_lo.to_ascii_uppercase();
+            }
+        }
+        if let Some(sec_pos) = second_slot.and_then(|s| self.distinct_pos.get(s).copied()) {
+            if let Some(&sec_lo) = self.lower.get(sec_pos) {
+                self.check_pos = sec_pos;
+                self.check_lo = sec_lo;
+                self.check_hi = sec_lo.to_ascii_uppercase();
+            }
+        }
+        true
+    }
+}
+
+/// Precompiled ASCII substring needle for `%literal%` and multi-segment LIKE patterns.
+#[derive(Debug)]
+enum AsciiNeedle {
+    Exact {
+        finder: memchr::memmem::Finder<'static>,
+        len: usize,
+    },
+    SingleChar {
+        lo: u8,
+        hi: u8,
+    },
+    AdaptiveCaseless(AdaptiveCaselessNeedle),
+}
+
+impl AsciiNeedle {
+    fn new(bytes: &[u8]) -> Self {
+        let has_ascii_alpha = bytes.iter().any(u8::is_ascii_alphabetic);
+        if !has_ascii_alpha {
+            Self::Exact {
+                finder: memchr::memmem::Finder::new(bytes).into_owned(),
+                len: bytes.len(),
+            }
+        } else if let [b] = bytes {
+            Self::SingleChar {
+                lo: b.to_ascii_lowercase(),
+                hi: b.to_ascii_uppercase(),
+            }
+        } else if let Some(adaptive) = AdaptiveCaselessNeedle::new(bytes) {
+            Self::AdaptiveCaseless(adaptive)
+        } else {
+            Self::Exact {
+                finder: memchr::memmem::Finder::new(bytes).into_owned(),
+                len: bytes.len(),
+            }
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Exact { len, .. } => *len,
+            Self::SingleChar { .. } => 1,
+            Self::AdaptiveCaseless(n) => n.lower.len(),
+        }
+    }
+
+    #[inline]
+    fn find(&mut self, haystack: &[u8]) -> Option<usize> {
+        match self {
+            Self::Exact { finder, .. } => finder.find(haystack),
+            Self::SingleChar { lo, hi } => memchr::memchr2(*lo, *hi, haystack),
+            Self::AdaptiveCaseless(n) => n.find(haystack),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LikePlan {
+    MatchAll,
+    Exact(Box<[u8]>),
+    Prefix(Box<[u8]>),
+    Suffix(Box<[u8]>),
+    Contains(AsciiNeedle),
+    MultiSegment {
+        prefix: Box<[u8]>,
+        segments: Box<[AsciiNeedle]>,
+        suffix: Box<[u8]>,
+    },
+    GeneralAscii(Box<[u8]>),
+    UnicodeOrEscape {
+        pattern: Box<str>,
+        escape: Option<char>,
+    },
+}
+
+/// Precompiled `LIKE` matcher cached per VDBE instruction slot on `ProgramState`.
+#[derive(Debug)]
+pub(crate) struct CompiledLike {
+    raw_pattern: String,
+    escape: Option<char>,
+    plan: LikePlan,
+}
+
+impl CompiledLike {
+    #[cfg(test)]
+    pub(crate) fn compile(pattern: &str, escape: Option<char>) -> Result<Self, LimboError> {
+        if pattern.len() > MAX_LIKE_PATTERN_LENGTH {
+            return Err(LimboError::Constraint(
+                "LIKE or GLOB pattern too complex".to_string(),
+            ));
+        }
+        Self::compile_owned(pattern.to_owned(), escape)
+    }
+
+    pub(crate) fn compile_owned(
+        raw_pattern: String,
+        escape: Option<char>,
+    ) -> Result<Self, LimboError> {
+        if raw_pattern.len() > MAX_LIKE_PATTERN_LENGTH {
+            return Err(LimboError::Constraint(
+                "LIKE or GLOB pattern too complex".to_string(),
+            ));
+        }
+        let effective = sqlite_text_prefix(&raw_pattern);
+        let plan = if escape.is_some() || !effective.is_ascii() {
+            LikePlan::UnicodeOrEscape {
+                pattern: effective.to_owned().into_boxed_str(),
+                escape,
+            }
+        } else {
+            let bytes = effective.as_bytes();
+            if bytes.contains(&b'_') {
+                LikePlan::GeneralAscii(bytes.to_vec().into_boxed_slice())
+            } else if !bytes.contains(&b'%') {
+                LikePlan::Exact(bytes.to_vec().into_boxed_slice())
+            } else if bytes.iter().all(|&b| b == b'%') {
+                LikePlan::MatchAll
+            } else {
+                let starts_pct = bytes.first() == Some(&b'%');
+                let ends_pct = bytes.last() == Some(&b'%');
+                let parts: Vec<&[u8]> = bytes
+                    .split(|&b| b == b'%')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                match parts.as_slice() {
+                    [only] if !starts_pct && ends_pct => {
+                        LikePlan::Prefix((*only).to_vec().into_boxed_slice())
+                    }
+                    [only] if starts_pct && !ends_pct => {
+                        LikePlan::Suffix((*only).to_vec().into_boxed_slice())
+                    }
+                    [only] if starts_pct && ends_pct => LikePlan::Contains(AsciiNeedle::new(only)),
+                    slice => {
+                        let (prefix, rest) = if !starts_pct {
+                            match slice.split_first() {
+                                Some((first, tail)) => ((*first).to_vec().into_boxed_slice(), tail),
+                                None => (Box::new([]) as Box<[u8]>, slice),
+                            }
+                        } else {
+                            (Box::new([]) as Box<[u8]>, slice)
+                        };
+                        let (suffix, middle) = if !ends_pct {
+                            match rest.split_last() {
+                                Some((last, head)) => ((*last).to_vec().into_boxed_slice(), head),
+                                None => (Box::new([]) as Box<[u8]>, rest),
+                            }
+                        } else {
+                            (Box::new([]) as Box<[u8]>, rest)
+                        };
+                        let segments: Box<[AsciiNeedle]> =
+                            middle.iter().map(|seg| AsciiNeedle::new(seg)).collect();
+                        LikePlan::MultiSegment {
+                            prefix,
+                            segments,
+                            suffix,
+                        }
+                    }
+                }
+            }
+        };
+        Ok(Self {
+            raw_pattern,
+            escape,
+            plan,
+        })
+    }
+
+    pub(crate) fn into_raw_pattern(self) -> String {
+        self.raw_pattern
+    }
+
+    #[inline]
+    pub(crate) fn matches_key(&self, pattern: &str, escape: Option<char>) -> bool {
+        self.escape == escape && self.raw_pattern == pattern
+    }
+
+    /// Evaluates the compiled LIKE pattern against raw TEXT column bytes from a record payload.
+    ///
+    /// Validates UTF-8 before returning (preserving `LimboError::Corrupt` on malformed TEXT
+    /// records) without allocating or copying into a heap `String`.
+    #[inline]
+    pub(crate) fn matches_raw_text(&mut self, raw_bytes: &[u8]) -> Result<bool, LimboError> {
+        if raw_bytes.is_ascii() {
+            return Ok(self.matches_validated_bytes(raw_bytes, true));
+        }
+        let text = crate::storage::sqlite3_ondisk::read_text(raw_bytes)?;
+        Ok(self.matches_validated_str(text))
+    }
+
+    /// Evaluates the compiled LIKE pattern against an already-validated `&str`.
+    #[inline]
+    pub(crate) fn matches_str(&mut self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        if bytes.is_ascii() {
+            self.matches_validated_bytes(bytes, true)
+        } else {
+            self.matches_validated_str(text)
+        }
+    }
+
+    #[inline]
+    fn matches_validated_str(&mut self, text: &str) -> bool {
+        // RFC 3629: ASCII bytes (< 0x80) never appear inside a multi-byte UTF-8 sequence, and
+        // SQLite LIKE only folds ASCII letters (`compare_chars`). Thus `_`-free pure-ASCII plans
+        // remain exact over raw valid UTF-8 bytes.
+        match &self.plan {
+            LikePlan::MatchAll
+            | LikePlan::Exact(_)
+            | LikePlan::Prefix(_)
+            | LikePlan::Suffix(_)
+            | LikePlan::Contains(_)
+            | LikePlan::MultiSegment { .. } => self.matches_validated_bytes(text.as_bytes(), false),
+            LikePlan::GeneralAscii(pattern) => match std::str::from_utf8(pattern) {
+                Ok(pat_str) => {
+                    pattern_compare(pat_str, sqlite_text_prefix(text), &LIKE_INFO, None)
+                        == CompareResult::Match
+                }
+                Err(_) => false,
+            },
+            LikePlan::UnicodeOrEscape { pattern, escape } => {
+                pattern_compare(pattern, sqlite_text_prefix(text), &LIKE_INFO, *escape)
+                    == CompareResult::Match
+            }
+        }
+    }
+
+    #[inline]
+    fn matches_validated_bytes(&mut self, raw_bytes: &[u8], text_is_ascii: bool) -> bool {
+        match &mut self.plan {
+            LikePlan::MatchAll => true,
+            LikePlan::Exact(bytes) => {
+                if raw_bytes.len() == bytes.len() {
+                    raw_bytes.eq_ignore_ascii_case(bytes)
+                } else if raw_bytes.get(bytes.len()) == Some(&0) {
+                    raw_bytes
+                        .get(..bytes.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(bytes))
+                } else {
+                    false
+                }
+            }
+            LikePlan::Prefix(bytes) => raw_bytes
+                .get(..bytes.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(bytes)),
+            LikePlan::Suffix(bytes) => {
+                let text = trim_at_nul(raw_bytes);
+                text.len()
+                    .checked_sub(bytes.len())
+                    .and_then(|start| text.get(start..))
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(bytes))
+            }
+            LikePlan::Contains(needle) => match needle.find(raw_bytes) {
+                None => false,
+                Some(pos) => raw_bytes
+                    .get(..pos)
+                    .is_some_and(|before| memchr::memchr(0, before).is_none()),
+            },
+            LikePlan::MultiSegment {
+                prefix,
+                segments,
+                suffix,
+            } => {
+                if suffix.is_empty() {
+                    if !prefix.is_empty()
+                        && !raw_bytes
+                            .get(..prefix.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                    {
+                        return false;
+                    }
+                    let mut pos = prefix.len();
+                    for seg in segments.iter_mut() {
+                        let Some(rest) = raw_bytes.get(pos..) else {
+                            return false;
+                        };
+                        let Some(rel) = seg.find(rest) else {
+                            return false;
+                        };
+                        let Some(next_pos) =
+                            pos.checked_add(rel).and_then(|p| p.checked_add(seg.len()))
+                        else {
+                            return false;
+                        };
+                        pos = next_pos;
+                    }
+                    raw_bytes
+                        .get(..pos)
+                        .is_some_and(|used| memchr::memchr(0, used).is_none())
+                } else {
+                    let text = trim_at_nul(raw_bytes);
+                    let Some(min_len) = prefix.len().checked_add(suffix.len()) else {
+                        return false;
+                    };
+                    if text.len() < min_len {
+                        return false;
+                    }
+                    if !prefix.is_empty()
+                        && !text
+                            .get(..prefix.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                    {
+                        return false;
+                    }
+                    let Some(suffix_start) = text.len().checked_sub(suffix.len()) else {
+                        return false;
+                    };
+                    if !text
+                        .get(suffix_start..)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+                    {
+                        return false;
+                    }
+                    let mut pos = prefix.len();
+                    for seg in segments.iter_mut() {
+                        let Some(rest) = text.get(pos..suffix_start) else {
+                            return false;
+                        };
+                        let Some(rel) = seg.find(rest) else {
+                            return false;
+                        };
+                        let Some(next_pos) =
+                            pos.checked_add(rel).and_then(|p| p.checked_add(seg.len()))
+                        else {
+                            return false;
+                        };
+                        pos = next_pos;
+                    }
+                    true
+                }
+            }
+            LikePlan::GeneralAscii(pattern) => {
+                let text = trim_at_nul(raw_bytes);
+                if text_is_ascii {
+                    like_ascii(pattern, text)
+                } else {
+                    match (std::str::from_utf8(pattern), std::str::from_utf8(text)) {
+                        (Ok(p), Ok(t)) => {
+                            pattern_compare(p, t, &LIKE_INFO, None) == CompareResult::Match
+                        }
+                        _ => false,
+                    }
+                }
+            }
+            LikePlan::UnicodeOrEscape { pattern, escape } => {
+                match std::str::from_utf8(trim_at_nul(raw_bytes)) {
+                    Ok(t) => {
+                        pattern_compare(pattern, t, &LIKE_INFO, *escape) == CompareResult::Match
+                    }
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+}
+
+/// Per-instruction `LIKE` matcher cache slot.
+///
+/// Promotes to a `CompiledLike` only after seeing the same `(pattern, escape)` key on consecutive
+/// rows (or when an in-leaf scan has multiple rows under a loop-invariant pattern). Per-row
+/// dynamic patterns (`col1 LIKE col2`) reuse the `SeenOnce` string buffer (bounded by
+/// `MAX_LIKE_PATTERN_LENGTH`) and evaluate directly via zero-alloc `Value::exec_like`, avoiding
+/// per-row `CompiledLike` allocation and thrashing.
+#[derive(Debug, Default)]
+pub(crate) enum LikeMatcherSlot {
+    #[default]
+    Empty,
+    SeenOnce {
+        pattern: String,
+        escape: Option<char>,
+    },
+    Compiled(CompiledLike),
+}
+
+impl LikeMatcherSlot {
+    #[inline]
+    pub(crate) fn is_compiled_for(&self, pattern: &str, escape: Option<char>) -> bool {
+        matches!(self, Self::Compiled(c) if c.matches_key(pattern, escape))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_compiled(&self) -> bool {
+        matches!(self, Self::Compiled(_))
+    }
+
+    #[inline]
+    fn prepare(
+        &mut self,
+        pattern: &str,
+        escape: Option<char>,
+    ) -> Result<Option<&mut CompiledLike>, LimboError> {
+        if pattern.len() > MAX_LIKE_PATTERN_LENGTH {
+            return Err(LimboError::Constraint(
+                "LIKE or GLOB pattern too complex".to_string(),
+            ));
+        }
+        if matches!(self, Self::Compiled(c) if c.matches_key(pattern, escape)) {
+            if let Self::Compiled(c) = self {
+                return Ok(Some(c));
+            }
+        }
+        self.prepare_cold(pattern, escape)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_cold(
+        &mut self,
+        pattern: &str,
+        escape: Option<char>,
+    ) -> Result<Option<&mut CompiledLike>, LimboError> {
+        match std::mem::take(self) {
+            Self::Empty => {
+                *self = Self::SeenOnce {
+                    pattern: pattern.to_owned(),
+                    escape,
+                };
+                Ok(None)
+            }
+            Self::SeenOnce {
+                pattern: mut prev,
+                escape: prev_escape,
+            } => {
+                if prev_escape == escape && prev == pattern {
+                    let compiled = CompiledLike::compile_owned(prev, escape)?;
+                    *self = Self::Compiled(compiled);
+                    match self {
+                        Self::Compiled(c) => Ok(Some(c)),
+                        _ => Err(LimboError::InternalError(
+                            "compiled LIKE cache missing".into(),
+                        )),
+                    }
+                } else {
+                    prev.clear();
+                    prev.push_str(pattern);
+                    *self = Self::SeenOnce {
+                        pattern: prev,
+                        escape,
+                    };
+                    Ok(None)
+                }
+            }
+            Self::Compiled(compiled) => {
+                let mut prev = compiled.into_raw_pattern();
+                prev.clear();
+                prev.push_str(pattern);
+                *self = Self::SeenOnce {
+                    pattern: prev,
+                    escape,
+                };
+                Ok(None)
+            }
+        }
+    }
+
+    /// Ensures a compiled matcher is ready for `(pattern, escape)`. Used by the in-leaf fast scan
+    /// when multiple cells on the current leaf share a loop-invariant pattern register.
+    #[inline]
+    pub(crate) fn get_or_compile(
+        &mut self,
+        pattern: &str,
+        escape: Option<char>,
+    ) -> Result<&mut CompiledLike, LimboError> {
+        if matches!(self, Self::Compiled(c) if c.matches_key(pattern, escape)) {
+            if let Self::Compiled(c) = self {
+                return Ok(c);
+            }
+        }
+        self.compile_cold(pattern, escape)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compile_cold(
+        &mut self,
+        pattern: &str,
+        escape: Option<char>,
+    ) -> Result<&mut CompiledLike, LimboError> {
+        if pattern.len() > MAX_LIKE_PATTERN_LENGTH {
+            return Err(LimboError::Constraint(
+                "LIKE or GLOB pattern too complex".to_string(),
+            ));
+        }
+        let mut buf = match std::mem::take(self) {
+            Self::Empty => String::new(),
+            Self::SeenOnce { pattern: prev, .. } => prev,
+            Self::Compiled(compiled) => compiled.into_raw_pattern(),
+        };
+        buf.clear();
+        buf.push_str(pattern);
+        let compiled = CompiledLike::compile_owned(buf, escape)?;
+        *self = Self::Compiled(compiled);
+        match self {
+            Self::Compiled(c) => Ok(c),
+            _ => Err(LimboError::InternalError(
+                "compiled LIKE cache missing".into(),
+            )),
+        }
+    }
+
+    /// Evaluates `LIKE` against an already-validated `&str`, promoting to `CompiledLike` once the
+    /// key repeats on consecutive rows.
+    #[inline]
+    pub(crate) fn matches_str(
+        &mut self,
+        pattern: &str,
+        escape: Option<char>,
+        text: &str,
+    ) -> Result<bool, LimboError> {
+        match self.prepare(pattern, escape)? {
+            Some(compiled) => Ok(compiled.matches_str(text)),
+            None => Value::exec_like(pattern, text, escape),
+        }
+    }
+
+    /// Evaluates `LIKE` against raw TEXT column bytes without allocating a heap `String`.
+    #[inline]
+    pub(crate) fn matches_raw_text(
+        &mut self,
+        pattern: &str,
+        escape: Option<char>,
+        raw_bytes: &[u8],
+    ) -> Result<bool, LimboError> {
+        match self.prepare(pattern, escape)? {
+            Some(compiled) => compiled.matches_raw_text(raw_bytes),
+            None => {
+                let text = crate::storage::sqlite3_ondisk::read_text(raw_bytes)?;
+                Value::exec_like(pattern, text, escape)
+            }
+        }
+    }
+}
+
+#[inline]
+fn trim_at_nul(bytes: &[u8]) -> &[u8] {
+    match memchr::memchr(0, bytes) {
+        Some(pos) => bytes.get(..pos).unwrap_or(bytes),
+        None => bytes,
+    }
+}
+
 const GLOB_INFO: PatternInfo = PatternInfo {
     match_all: '*',
     match_one: '?',
@@ -3211,6 +3912,165 @@ mod tests {
         assert!(!Value::exec_like("abcXX", "abc5", Some('X')).unwrap());
         assert!(!Value::exec_like("abcXX", "abc", Some('X')).unwrap());
         assert!(!Value::exec_like("abcXX", "abcXX", Some('X')).unwrap());
+    }
+
+    #[test]
+    fn compiled_like_agrees_with_pattern_compare_and_nul() {
+        let patterns: &[(&str, Option<char>)] = &[
+            ("", None),
+            ("%", None),
+            ("%%", None),
+            ("a", None),
+            ("A", None),
+            ("abc", None),
+            ("abc%", None),
+            ("%abc", None),
+            ("%abc%", None),
+            ("a%a", None),
+            ("a%b%a", None),
+            ("%a%b%", None),
+            ("%a%a%", None),
+            ("%express%", None),
+            ("%aaaaz%", None),
+            ("%123%", None),
+            ("a_b%", None),
+            ("%_z", None),
+            ("café%", None),
+            ("%café%", None),
+            ("a\0ignored", None),
+            ("a!_b!%c", Some('!')),
+            ("%!%tail", Some('!')),
+        ];
+        let texts = [
+            "",
+            "a",
+            "A",
+            "aa",
+            "ab",
+            "aba",
+            "abc",
+            "ABC",
+            "xABCy",
+            "the agent ran cargo test express",
+            "the agent ran cargo test EXPRESS",
+            "aaaaaaaaaz",
+            "aaaaaaaaaa",
+            "prefix 123 suffix",
+            "aXb tail",
+            "a_b%c",
+            "prefix%tail",
+            "café naïve über 東京 express",
+            "abc\0zephyr",
+            "zephyr\0abc",
+            "\0abc",
+            "a\0b",
+            "foo\0bar",
+        ];
+        for &(pat, esc) in patterns {
+            let mut compiled = super::CompiledLike::compile(pat, esc).unwrap();
+            let pat_prefix = super::sqlite_text_prefix(pat);
+            for text in texts {
+                let expected = super::pattern_compare(
+                    pat_prefix,
+                    super::sqlite_text_prefix(text),
+                    &super::LIKE_INFO,
+                    esc,
+                ) == super::CompareResult::Match;
+                assert_eq!(
+                    Value::exec_like(pat, text, esc).unwrap(),
+                    expected,
+                    "exec_like mismatch pat={pat:?} esc={esc:?} text={text:?}"
+                );
+                assert_eq!(
+                    compiled.matches_raw_text(text.as_bytes()).unwrap(),
+                    expected,
+                    "raw mismatch pat={pat:?} esc={esc:?} text={text:?}"
+                );
+                assert_eq!(
+                    compiled.matches_str(text),
+                    expected,
+                    "str mismatch pat={pat:?} esc={esc:?} text={text:?}"
+                );
+            }
+        }
+
+        // Verify corrupt UTF-8 raises Corrupt rather than silently returning false.
+        let mut compiled = super::CompiledLike::compile("%zephyr%", None).unwrap();
+        assert!(compiled.matches_raw_text(&[0xff, 0xfe, b'z']).is_err());
+    }
+
+    #[test]
+    fn like_matcher_slot_compiles_on_repeat_and_skips_compile_on_dynamic_patterns() {
+        let mut slot = super::LikeMatcherSlot::default();
+        assert!(!slot.is_compiled());
+
+        // Distinct per-row patterns (e.g., `c LIKE d`) must evaluate accurately without ever
+        // compiling a `CompiledLike`.
+        for i in 0..64 {
+            let pat = format!("%tok{i}%");
+            let hit = format!("prefix TOK{i} suffix");
+            let miss = format!("prefix tok{} suffix", i + 1);
+            assert!(slot.matches_str(&pat, None, &hit).unwrap());
+            assert!(!slot.is_compiled(), "distinct pattern {i} must not compile");
+            let alt = format!("%other{i}%");
+            assert!(!slot.matches_raw_text(&alt, None, miss.as_bytes()).unwrap());
+            assert!(
+                !slot.is_compiled(),
+                "alternating pattern {i} must not compile"
+            );
+        }
+
+        // Repeating the same pattern on consecutive rows compiles once and stays compiled.
+        assert!(slot.matches_str("%zephyr%", None, "a ZEPHYR b").unwrap());
+        assert!(
+            !slot.is_compiled(),
+            "first observation stays uncompiled until repeated"
+        );
+        assert!(slot.matches_str("%zephyr%", None, "a zephyr b").unwrap());
+        assert!(
+            slot.is_compiled_for("%zephyr%", None),
+            "second consecutive observation promotes to CompiledLike"
+        );
+        assert!(!slot
+            .matches_raw_text("%zephyr%", None, b"no match")
+            .unwrap());
+        assert!(slot.is_compiled_for("%zephyr%", None));
+
+        // Changing pattern or escape demotes back to SeenOnce without stale hits.
+        assert!(slot.matches_str("%express%", None, "EXPRESS").unwrap());
+        assert!(!slot.is_compiled());
+        assert!(slot.matches_str("%express%", Some('!'), "EXPRESS").unwrap());
+        assert!(!slot.is_compiled());
+        assert!(slot.matches_str("%express%", Some('!'), "express").unwrap());
+        assert!(slot.is_compiled_for("%express%", Some('!')));
+
+        // Loop-invariant in-leaf scans promote directly via get_or_compile.
+        let compiled = slot.get_or_compile("%quorum%", None).unwrap();
+        assert!(compiled.matches_str("has QUORUM"));
+        assert!(slot.is_compiled_for("%quorum%", None));
+
+        // Overlong patterns return typed Constraint without growing the cached buffer.
+        let huge = "a".repeat(super::MAX_LIKE_PATTERN_LENGTH + 1);
+        assert!(matches!(
+            slot.matches_str(&huge, None, "a"),
+            Err(crate::LimboError::Constraint(_))
+        ));
+    }
+
+    #[test]
+    fn adaptive_caseless_needle_learns_rarest_byte_online() {
+        let mut needle = super::AdaptiveCaselessNeedle::new(b"express").unwrap();
+        assert_eq!(needle.anchor_lo, b'e');
+        let haystack = b"the agent ran cargo test and read file then wrote patch store writer";
+        assert_eq!(needle.find(haystack), None);
+        // After scanning English text full of 'e', 'p', 'r', 's', online adaptation must move the
+        // anchor off 'e' to 'x' (the only byte with zero false positives in `haystack`).
+        assert_eq!(needle.anchor_lo, b'x');
+        assert_eq!(
+            needle.find(b"before ExPrEsS after"),
+            Some(7),
+            "adapted anchor must find mixed-case matches accurately"
+        );
     }
 
     #[test]
