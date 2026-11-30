@@ -1,10 +1,12 @@
 //! Amphora: the versioned storage's buffer pool (Amphora's `docs/design/engine.md`, decisions 2
 //! and 15; G7 step 4).
 //!
-//! Frames made as pages need them, a run at a time, each run's bytes taken from the memory source
-//! the shell gives it ([`Room::Shared`], `super::memory`) or within a fixed count ([`Room::Frames`]); each
-//! holding one page behind a latch (shared to read, exclusive to write) and a version counter that
-//! every exclusive hold bumps as it ends. Readers that keep a copy of a page (the inner pages a
+//! Frames made as pages need them, a run at a time, within a fixed count ([`Room::Frames`]) or
+//! from the memory source the shell gives it ([`Room::Shared`], `super::memory`): a run's frames
+//! take their state from it, and each frame its page's bytes as it first holds a page (none for
+//! the frames of a run no page reached yet), given back as [`Pool::reclaim`] lets a clean page
+//! no one reads go. Each frame holds one page behind a latch (shared to read, exclusive to write)
+//! and a version counter that every exclusive hold bumps as it ends. Readers that keep a copy of a page (the inner pages a
 //! B-link descent reads, decision 3) know it is current while the version [`Pool::version`] gives
 //! for the page still matches the one they copied it under.
 //!
@@ -40,6 +42,8 @@ use std::time::Instant;
 
 /// A frame: one page's bytes behind its latch.
 struct Frame {
+    /// `PAGE_SIZE` bytes while it holds a page or is being loaded; empty (nothing allocated, nothing
+    /// taken from the source) until first used and after [`Pool::reclaim`] lets its page go.
     page: RwLock<Box<[u8]>>,
     /// Exclusive holds ended, from where it was loaded (see [`Pool::loaded_version`]).
     version: AtomicU64,
@@ -146,9 +150,31 @@ fn run_start(k: u32) -> usize {
         .map_or(usize::MAX, |n| n.saturating_sub(1))
 }
 
-/// The bytes one frame takes: its page and its state.
-fn frame_bytes() -> u64 {
-    u64::try_from(PAGE_SIZE.saturating_add(std::mem::size_of::<Frame>())).unwrap_or(u64::MAX)
+/// The bytes one frame's state takes, its page buffer apart: a run of frames takes these, each
+/// frame its page's [`page_bytes`] as it first holds one.
+fn state_bytes() -> u64 {
+    u64::try_from(std::mem::size_of::<Frame>()).unwrap_or(u64::MAX)
+}
+
+/// The bytes one frame's page buffer takes.
+fn page_bytes() -> u64 {
+    u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX)
+}
+
+/// What a pool holds now, by use (its memory meter).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The frames made, their state without their pages.
+    pub frames: u64,
+    /// The page buffers frames hold now.
+    pub pages: u64,
+}
+
+impl Held {
+    /// Both, in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.frames.saturating_add(self.pages)
+    }
 }
 
 /// How many frames a pool may make: a fixed count, or as many as a memory source grants it, a run
@@ -268,7 +294,10 @@ pub struct Pool {
     source: Option<Arc<dyn Source>>,
     /// Frames in runs made: runs are made in order, so frames `0..made`.
     made: AtomicUsize,
-    /// The bytes taken from `source`, given back when the pool drops.
+    /// Frames holding a page buffer now.
+    buffers: AtomicU64,
+    /// The bytes taken from `source` and not given back yet: given back as page buffers are let
+    /// go, and the rest when the pool drops.
     taken: AtomicU64,
     /// Held while a run is made: one maker takes its bytes once.
     growing: Mutex<()>,
@@ -452,6 +481,7 @@ impl Pool {
             capacity: frames,
             source,
             made: AtomicUsize::new(0),
+            buffers: AtomicU64::new(0),
             taken: AtomicU64::new(0),
             growing: Mutex::new(()),
             slots: Slots::new(),
@@ -492,6 +522,18 @@ impl Pool {
     /// The frames made so far.
     pub fn frames_made(&self) -> usize {
         self.made.load(Ordering::Acquire)
+    }
+
+    /// What it holds now: its frames' state and the page buffers they hold.
+    pub fn held(&self) -> Held {
+        let frames = u64::try_from(self.frames_made()).unwrap_or(u64::MAX);
+        Held {
+            frames: frames.saturating_mul(state_bytes()),
+            pages: self
+                .buffers
+                .load(Ordering::Acquire)
+                .saturating_mul(page_bytes()),
+        }
     }
 
     /// The pages handed out.
@@ -586,13 +628,13 @@ impl Pool {
             let end = run_start(k.saturating_add(1)).min(self.capacity);
             let count = end.checked_sub(start)?;
             if let Some(source) = &self.source {
-                let bytes = frame_bytes().saturating_mul(u64::try_from(count).ok()?);
+                let bytes = state_bytes().saturating_mul(u64::try_from(count).ok()?);
                 source.take("a page pool's run of frames", bytes).ok()?;
                 self.taken.fetch_add(bytes, Ordering::AcqRel);
             }
             let run: Box<[Frame]> = (start..end)
                 .map(|_| Frame {
-                    page: RwLock::new(vec![0u8; PAGE_SIZE].into_boxed_slice()),
+                    page: RwLock::new(Box::default()),
                     version: AtomicU64::new(0),
                     tag: AtomicU64::new(0),
                     referenced: AtomicBool::new(false),
@@ -608,16 +650,101 @@ impl Pool {
     /// The refusal of a page that left its frame as often as there are frames while it was asked
     /// for, or of a frame when every one is latched.
     fn refused(&self, what: &'static str) -> LimboError {
-        let each = u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX);
-        let all = u64::try_from(self.frames_made())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(each);
+        let all = self.held().pages;
         LimboError::MemoryBudget(Box::new(crate::BudgetFull {
             what,
-            asked: each,
+            asked: page_bytes(),
             held: all,
             limit: all,
         }))
+    }
+
+    /// The page buffer of a frame under its exclusive latch, made if it has none: taken from the
+    /// source first for a shared room, refused typed when the source or the allocator has no room.
+    fn make_page(&self, page: &mut Box<[u8]>) -> Result<()> {
+        if page.len() == PAGE_SIZE {
+            return Ok(());
+        }
+        if let Some(source) = &self.source {
+            source.take("a page pool's page", page_bytes())?;
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(PAGE_SIZE).is_err() {
+            if let Some(source) = &self.source {
+                source.give(page_bytes());
+            }
+            return Err(LimboError::OutOfMemory);
+        }
+        bytes.resize(PAGE_SIZE, 0);
+        *page = bytes.into_boxed_slice();
+        if self.source.is_some() {
+            self.taken.fetch_add(page_bytes(), Ordering::AcqRel);
+        }
+        self.buffers.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// The page buffer of a frame under its exclusive latch, which holds no page, let go: its
+    /// bytes back to the allocator and to the source.
+    fn let_page_go(&self, page: &mut Box<[u8]>) {
+        if page.is_empty() {
+            return;
+        }
+        *page = Box::default();
+        let _ = self
+            .buffers
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if let Some(source) = &self.source {
+            source.give(page_bytes());
+            let _ = self
+                .taken
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |t| {
+                    Some(t.saturating_sub(page_bytes()))
+                });
+        }
+    }
+
+    /// Never-used frame `u`, whose page the source refused, made never-used again unless a frame
+    /// past it was taken since; if one was, `u` stays empty among the used, for CLOCK to give a
+    /// page when the source has room.
+    fn hand_back(&self, u: usize) {
+        let _ = self.unused.compare_exchange(
+            u.saturating_add(1),
+            u,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// One CLOCK pass over the frames made, letting go of the page buffers of the frames no one
+    /// latches that hold no page, or hold a clean page not referenced since the last pass (whose
+    /// reference bit the pass clears as it goes by, CLOCK's second chance): their bytes go back to
+    /// the source, and a page let go is read in again, and checked, from where it was last written
+    /// out when it is next asked for. A dirty frame stays: it leaves only by eviction, written to
+    /// the spill file first. A pool without a disk keeps every page. The bytes let go.
+    pub fn reclaim(&self) -> Result<u64> {
+        if self.disk.is_none() {
+            return Ok(0);
+        }
+        let mut freed = 0u64;
+        for i in 0..self.frames_made() {
+            let fr = self.frame(i)?;
+            let Some(mut g) = fr.page.try_write() else {
+                continue;
+            };
+            if g.is_empty() || fr.dirty.load(Ordering::Relaxed) {
+                continue;
+            }
+            if fr.tag.load(Ordering::Acquire) != 0 {
+                if fr.referenced.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                self.evict(fr, &g)?;
+            }
+            self.let_page_go(&mut g);
+            freed = freed.saturating_add(page_bytes());
+        }
+        Ok(freed)
     }
 
     /// `page`, latched shared; read in first if it isn't resident.
@@ -920,7 +1047,14 @@ impl Pool {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Ok(Some((u, self.frame(u)?.page.write()))),
+                Ok(_) => {
+                    let mut g = self.frame(u)?.page.write();
+                    if self.make_page(&mut g).is_ok() {
+                        return Ok(Some((u, g)));
+                    }
+                    self.hand_back(u);
+                    break;
+                }
                 Err(now) => u = now,
             }
         }
@@ -933,10 +1067,10 @@ impl Pool {
             if fr.referenced.load(Ordering::Relaxed) {
                 continue;
             }
-            let Some(g) = fr.page.try_write() else {
+            let Some(mut g) = fr.page.try_write() else {
                 continue;
             };
-            if fr.referenced.load(Ordering::Relaxed) {
+            if fr.referenced.load(Ordering::Relaxed) || self.make_page(&mut g).is_err() {
                 continue;
             }
             return Ok(Some((i, g)));
@@ -970,9 +1104,10 @@ impl Pool {
     /// A frame to load into, under its exclusive latch: a never-used one, else CLOCK's next frame
     /// whose reference bit is clear and which no one latches. Two sweeps: the first clears every
     /// bit it passes, so the second finds a frame unless every one is latched, which is refused.
-    fn victim(&self) -> Result<(usize, RwLockWriteGuard<'_, Box<[u8]>>)> {
+    fn victim(&self) -> Result<Latched<'_>> {
         let mut u = self.unused.load(Ordering::Relaxed);
-        // A frame never used, while the room grants its run: frames are used in order.
+        // A frame never used, while the room grants its run and its page: frames are used in
+        // order. One whose page the source refuses is left to CLOCK, below, as a refused run is.
         while u < self.capacity && self.frame_at(u).is_some() {
             match self.unused.compare_exchange(
                 u,
@@ -980,7 +1115,19 @@ impl Pool {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Ok((u, self.frame(u)?.page.write())),
+                Ok(_) => {
+                    let mut g = self.frame(u)?.page.write();
+                    match self.make_page(&mut g) {
+                        Ok(()) => return Ok((u, g)),
+                        Err(short) => {
+                            self.hand_back(u);
+                            if self.disk.is_none() {
+                                return Err(short);
+                            }
+                            break;
+                        }
+                    }
+                }
                 Err(now) => u = now,
             }
         }
@@ -991,6 +1138,7 @@ impl Pool {
         if n == 0 {
             return Err(self.refused("a page pool's first frame"));
         }
+        let mut short = None;
         for _ in 0..n.saturating_mul(2) {
             let i = self
                 .hand
@@ -998,15 +1146,21 @@ impl Pool {
                 .checked_rem(n)
                 .unwrap_or(0);
             let fr = self.frame(i)?;
-            let Some(g) = fr.page.try_write() else {
+            let Some(mut g) = fr.page.try_write() else {
                 continue;
             };
             if fr.referenced.swap(false, Ordering::Relaxed) {
                 continue;
             }
+            // A frame whose page was let go ([`Pool::reclaim`]) is used again with a page the
+            // source grants it now.
+            if let Err(refused) = self.make_page(&mut g) {
+                short = Some(refused);
+                continue;
+            }
             return Ok((i, g));
         }
-        Err(self.refused("a page pool frame while every frame is latched"))
+        Err(short.unwrap_or_else(|| self.refused("a page pool frame while every frame is latched")))
     }
 
     /// A checkpoint's pause (call while no page can be written): ends the epoch writes fell in, and
@@ -1223,14 +1377,21 @@ mod tests {
 
     use crate::storage::versioned::memory::Capped;
 
-    /// T-NS.2.10: a pool over a disk whose frames come from a source with room for three (runs of
-    /// one and two; the next run, four, refused), handing out ten pages. Expect: three frames made,
-    /// their bytes held by the source, the other pages evicted and read back as written; a source
-    /// with no room for one frame refused typed; everything given back when the pool drops
-    /// (`AC-NS.2.1`: no share picked, the source decides).
+    /// The source's room for the state of runs of one, two and four frames (seven), and three
+    /// pages and a half.
+    fn room_for_three_pages() -> u64 {
+        state_bytes() * 7 + page_bytes() * 3 + page_bytes() / 2
+    }
+
+    /// T-NS.2.10: a pool over a disk whose frames come from a source with room for three pages
+    /// (the frames of runs of one, two and four; the fourth page refused), handing out ten pages.
+    /// Expect: three pages held, their bytes and the seven frames' state held by the source, the
+    /// other pages evicted and read back as written; a source with no room for one page refused
+    /// typed; everything given back when the pool drops (`AC-NS.2.1`: no share picked, the
+    /// source decides).
     #[test]
     fn ns2_a_shared_pools_frames_are_what_its_source_grants() {
-        let source = Arc::new(Capped::new(frame_bytes() * 3 + frame_bytes() / 2));
+        let source = Arc::new(Capped::new(room_for_three_pages()));
         let disk: Arc<dyn Disk> = Arc::new(Simulated::new(5, 1).unwrap());
         let pool = Pool::backed_in(Room::Shared(source.clone()), disk, 0).unwrap();
         let pages: Vec<u64> = (0..10).map(|_| pool.allocate().unwrap()).collect();
@@ -1240,15 +1401,123 @@ mod tests {
         for &p in &pages {
             assert!(holds(&pool.read(p).unwrap(), p, 1), "page {p}");
         }
-        assert_eq!(pool.frames_made(), 3);
-        assert_eq!(source.held(), frame_bytes() * 3);
+        assert_eq!(pool.frames_made(), 7);
+        let held = Held {
+            frames: state_bytes() * 7,
+            pages: 3 * 4096,
+        };
+        assert_eq!(pool.held(), held);
+        assert_eq!(source.held(), held.bytes());
         assert!(pool.counts().evictions > 0);
         drop(pool);
         assert_eq!(source.held(), 0);
-        let none = Arc::new(Capped::new(frame_bytes() - 1));
+        let none = Arc::new(Capped::new(state_bytes() + page_bytes() - 1));
         let disk: Arc<dyn Disk> = Arc::new(Simulated::new(6, 1).unwrap());
         let pool = Pool::backed_in(Room::Shared(none), disk, 0).unwrap();
         assert!(matches!(pool.allocate(), Err(LimboError::MemoryBudget(_))));
+    }
+
+    /// T-NS.2.10: a shared pool without a disk hands out five pages, its frames made in runs of
+    /// one, two and four. Expect: the source holds the seven frames' state and the five pages'
+    /// bytes, none for the two frames no page reached yet; each page as written; everything given
+    /// back when the pool drops (`AC-NS.2.1`).
+    #[test]
+    fn ns2_a_frame_takes_its_page_bytes_only_as_it_first_holds_a_page() {
+        let source = Arc::new(Capped::new(u64::MAX));
+        let pool = Pool::shared(source.clone());
+        for n in 1..=5u8 {
+            let page = pool.allocate().unwrap();
+            pool.write(page).unwrap()[0] = n;
+        }
+        assert_eq!(pool.frames_made(), 7);
+        let held = Held {
+            frames: state_bytes() * 7,
+            pages: 5 * 4096,
+        };
+        assert_eq!(pool.held(), held);
+        assert_eq!(source.held(), held.bytes());
+        for n in 1..=5u8 {
+            assert_eq!(pool.read(u64::from(n)).unwrap()[0], n);
+        }
+        drop(pool);
+        assert_eq!(source.held(), 0);
+    }
+
+    /// T-NS.2.10: read every page of a 16-page data file into a shared pool, write page 2 and keep
+    /// a read of page 1 latched, then reclaim twice (the first pass clears the bits the reads set,
+    /// the second lets go of what no one touched since). Expect: nothing let go by the first; by
+    /// the second every page but the latched and the dirty one, their bytes back to the source,
+    /// nothing spilled; then every page reads back as written, the reclaimed ones read in again
+    /// from the data file (`AC-NS.2.1`).
+    #[test]
+    fn ns2_reclaim_lets_go_of_clean_pages_no_one_touched_and_keeps_latched_and_dirty_ones() {
+        let source = Arc::new(Capped::new(u64::MAX));
+        let pool = Pool::backed_in(Room::Shared(source.clone()), data_disk(16), 16).unwrap();
+        for p in 1..=16 {
+            assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
+        }
+        assert_eq!(pool.held().pages, 16 * 4096);
+        fill(2, 1)(&mut pool.write(2).unwrap());
+        let latched = pool.read(1).unwrap();
+        assert_eq!(pool.reclaim().unwrap(), 0);
+        assert_eq!(pool.reclaim().unwrap(), 14 * 4096);
+        let frames = state_bytes() * u64::try_from(pool.frames_made()).unwrap();
+        assert_eq!(pool.held().pages, 2 * 4096);
+        assert_eq!(source.held(), frames + 2 * 4096);
+        assert_eq!(pool.counts().spilled, 0);
+        assert!(holds(&latched, 1, 0));
+        drop(latched);
+        let misses = pool.counts().misses;
+        for p in 1..=16 {
+            let round = if p == 2 { 1 } else { 0 };
+            assert!(holds(&pool.read(p).unwrap(), p, round), "page {p}");
+        }
+        assert_eq!(pool.counts().misses, misses + 14);
+        assert_eq!(source.held(), frames + 16 * 4096);
+    }
+
+    /// T-NS.2.10: four readers read every page of a 64-page data file over and over, checking each
+    /// page's bytes, while the pool reclaims its clean pages two hundred times. Expect: every read
+    /// returns its page's bytes exactly; once the readers end, two passes let go of every page
+    /// (none latched, none dirty), the source holding the frames' state alone, and every page
+    /// reads back as written (`AC-NS.2.1`).
+    #[test]
+    fn ns2_reclaim_beside_concurrent_readers_never_changes_what_they_read() {
+        let source = Arc::new(Capped::new(u64::MAX));
+        let pool =
+            Arc::new(Pool::backed_in(Room::Shared(source.clone()), data_disk(64), 64).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (pool, stop) = (pool.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut rounds = 0u64;
+                    while rounds == 0 || !stop.load(Ordering::Acquire) {
+                        for p in 1..=64 {
+                            assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
+                        }
+                        rounds += 1;
+                    }
+                    rounds
+                })
+            })
+            .collect();
+        for _ in 0..200 {
+            pool.reclaim().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        for r in readers {
+            assert!(r.join().unwrap() >= 1);
+        }
+        pool.reclaim().unwrap();
+        pool.reclaim().unwrap();
+        let frames = state_bytes() * u64::try_from(pool.frames_made()).unwrap();
+        assert_eq!(pool.held().pages, 0);
+        assert_eq!(source.held(), frames);
+        for p in 1..=64 {
+            assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
+        }
+        assert_eq!(pool.counts().spilled, 0);
     }
 
     /// Do: write 12 pages in a pool of 3 frames, end the epoch, write some again (some evicted,
@@ -1424,19 +1693,20 @@ mod tests {
     }
 
     /// Do: walk 40 pages with runs of 8 in a pool whose frames come from a source with room for
-    /// three (CP-T1.3's shared pool). Expect: every page as written, no read refused, no frame
-    /// made past the three the source grants (a refused run of frames ends a run, never a read).
+    /// three pages (CP-T1.3's shared pool). Expect: every page as written, no read refused, no
+    /// page held past the three the source grants (a refused page ends a run, never a read).
     #[test]
     fn qs2_read_ahead_takes_only_the_frames_a_shared_source_grants() {
-        let source = Arc::new(Capped::new(frame_bytes() * 3 + frame_bytes() / 2));
+        let source = Arc::new(Capped::new(room_for_three_pages()));
         let pool = Pool::backed_in(Room::Shared(source.clone()), data_disk(40), 40).unwrap();
         pool.set_read_ahead(true);
         pool.run_pages.store(8, Ordering::Relaxed);
         for p in 1..=40 {
             assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
         }
-        assert_eq!(pool.frames_made(), 3);
-        assert_eq!(source.held(), frame_bytes() * 3);
+        assert_eq!(pool.frames_made(), 7);
+        assert_eq!(pool.held().pages, 3 * 4096);
+        assert_eq!(source.held(), state_bytes() * 7 + 3 * 4096);
         let c = pool.counts();
         assert!(
             c.longest > 1 && c.longest <= 3 && c.reads < c.misses,
