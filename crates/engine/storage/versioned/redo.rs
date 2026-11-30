@@ -264,6 +264,9 @@ pub struct Redo {
     handed: AtomicUsize,
     flushes: AtomicU64,
     flushed: AtomicU64,
+    /// The bytes of the records a recovery would replay: those appended since the last switch,
+    /// with what the log held as it was recovered ([`Redo::logged`]).
+    logged: AtomicU64,
     /// A flush failed, of the log or a checkpoint: what it held may be lost, so nothing more is
     /// logged or made durable (as the store's flusher, store.md decision 9).
     failed: AtomicBool,
@@ -288,6 +291,11 @@ impl Redo {
                 "versioned storage: a redo log needs a lane".into(),
             ));
         }
+        let logged = ends
+            .iter()
+            .flatten()
+            .try_fold(0u64, |a, n| a.checked_add(*n))
+            .ok_or(LimboError::IntegerOverflow)?;
         Ok(Self {
             lanes: ends
                 .into_iter()
@@ -305,6 +313,7 @@ impl Redo {
             handed: AtomicUsize::new(0),
             flushes: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
+            logged: AtomicU64::new(logged),
             failed: AtomicBool::new(false),
         })
     }
@@ -344,6 +353,7 @@ impl Redo {
     /// Appends a record [`Redo::ready`] made (under the same publish lock).
     pub fn push(&self, ready: Ready) -> Result<()> {
         let Ready { lane, ts, record } = ready;
+        let n = u64::try_from(record.len()).map_err(|_| LimboError::IntegerOverflow)?;
         let turn = self.turn.load(Ordering::Acquire);
         {
             let mut p = self.get(lane.0)?.pending.lock();
@@ -355,6 +365,7 @@ impl Redo {
                 *n = n.saturating_add(1);
             }
         }
+        self.logged.fetch_add(n, Ordering::AcqRel);
         self.appended.store(ts, Ordering::Release);
         Ok(())
     }
@@ -362,6 +373,7 @@ impl Redo {
     /// Switches appends to the other turn (call under the clock's publish lock, at a checkpoint's
     /// timestamp): the turn switched from, which holds only commits up to now.
     pub fn switch(&self) -> usize {
+        self.logged.store(0, Ordering::Release);
         let from = self.turn.load(Ordering::Acquire);
         self.turn
             .store(1usize.saturating_sub(from), Ordering::Release);
@@ -440,6 +452,12 @@ impl Redo {
             flushes: self.flushes.load(Ordering::Relaxed),
             records: self.flushed.load(Ordering::Relaxed),
         }
+    }
+
+    /// The bytes of the records appended since the last switch (a checkpoint's), with what the
+    /// log held as it was recovered: what the next recovery replays if no checkpoint comes first.
+    pub fn logged(&self) -> u64 {
+        self.logged.load(Ordering::Acquire)
     }
 
     /// The newest commit through which every lane is durable.

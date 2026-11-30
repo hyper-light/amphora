@@ -1197,6 +1197,40 @@ impl Pool {
         Ok(())
     }
 
+    /// Call once the checkpoint that ended `epoch` has its copies of the first `pages` over the
+    /// data file, flushed: each resident page it copied that no write changed since its pause holds
+    /// the data file's bytes, so its frame is made clean, the page read from the data file when
+    /// next read in (checked against those bytes' checksum), and [`Pool::reclaim`] can let it go.
+    /// Each is judged under its shared latch, which a writer's exclusive one excludes: a page
+    /// written since the pause has its write's epoch, not `epoch`, and stays dirty. The pages
+    /// made clean.
+    pub fn settle(&self, epoch: u64, pages: u64) -> Result<u64> {
+        let mut clean = 0u64;
+        for page in 1..=pages {
+            let Some(slot) = self.slots.get(page) else {
+                continue;
+            };
+            if slot.copied.load(Ordering::Acquire) != low(epoch) {
+                continue;
+            }
+            let Some(i) = slot.frame() else {
+                continue;
+            };
+            let fr = self.frame(i)?;
+            let held = fr.page.read();
+            if fr.tag.load(Ordering::Acquire) != page
+                || slot.written.load(Ordering::Acquire) != low(epoch)
+            {
+                continue;
+            }
+            slot.sum.store(checksum(&held), Ordering::Relaxed);
+            slot.flags.fetch_and(!SPILLED, Ordering::Release);
+            fr.dirty.store(false, Ordering::Relaxed);
+            clean = clean.saturating_add(1);
+        }
+        Ok(clean)
+    }
+
     /// Page `page`'s bytes at the pause that ended `epoch`, if it was written in it.
     fn owed(&self, page: u64, slot: &Slot, epoch: u64) -> Result<Option<Vec<u8>>> {
         // Bounded by the frames made, read again at each try: a pool making its frames lazily has
@@ -1553,6 +1587,41 @@ mod tests {
         assert_eq!(pool.version(pages[0]).unwrap(), u64::MAX);
         assert!(holds(&pool.read(pages[0]).unwrap(), pages[0], 2));
         assert_ne!(pool.version(pages[0]).unwrap(), v1);
+    }
+
+    /// Do: write 8 pages, end the epoch, write two of them again after the pause, copy what's
+    /// owed over the data file, settle, then reclaim twice (the first pass clears the bits the
+    /// writes set). Expect: the six pages no one wrote since the pause made clean and let go,
+    /// nothing spilled, the two written since kept; every page reads back, the six read in again
+    /// from the data file as at the pause, the two as written after it (W3C-2a, `AC-NS.2.1`).
+    #[test]
+    fn ns2_a_checkpoint_makes_clean_only_the_pages_no_one_wrote_since_its_pause() {
+        let sim = Arc::new(Simulated::new(3, 1).unwrap());
+        let disk: Arc<dyn Disk> = sim.clone();
+        let pool = Pool::backed(8, disk, 0).unwrap();
+        let pages: Vec<u64> = (0..8).map(|_| pool.allocate().unwrap()).collect();
+        for &p in &pages {
+            fill(p, 1)(&mut pool.write(p).unwrap());
+        }
+        let epoch = pool.begin_copy().unwrap();
+        let later = [pages[1], pages[4]];
+        for &p in &later {
+            fill(p, 2)(&mut pool.write(p).unwrap());
+        }
+        pool.copy_owed(epoch, pool.allocated(), &mut |p, bytes| {
+            sim.write_at(File::Data, page_offset(p)?, bytes)
+        })
+        .unwrap();
+        assert_eq!(pool.settle(epoch, pool.allocated()).unwrap(), 6);
+        assert_eq!(pool.reclaim().unwrap(), 0);
+        assert_eq!(pool.reclaim().unwrap(), 6 * 4096);
+        assert_eq!(pool.held().pages, 2 * 4096);
+        assert_eq!(pool.counts().spilled, 0);
+        for &p in &pages {
+            let round = if later.contains(&p) { 2 } else { 1 };
+            assert!(holds(&pool.read(p).unwrap(), p, round), "page {p}");
+        }
+        assert_eq!(pool.counts().misses, 6);
     }
 
     /// A disk whose data file holds pages 1 to `pages`, page `n`'s bytes `fill(n, 0)`.

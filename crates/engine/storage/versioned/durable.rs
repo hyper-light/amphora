@@ -163,6 +163,13 @@ fn journal_file(seq: u64) -> File {
     }
 }
 
+/// The bytes `pages` pages take in the data file.
+fn data_bytes(pages: u64) -> Result<u64> {
+    to_u64(PAGE_SIZE)?
+        .checked_mul(pages)
+        .ok_or(LimboError::IntegerOverflow)
+}
+
 fn page_offset(page: u64) -> Result<u64> {
     let size = u64::try_from(PAGE_SIZE).map_err(|_| LimboError::IntegerOverflow)?;
     page.checked_mul(size).ok_or(LimboError::IntegerOverflow)
@@ -428,6 +435,9 @@ pub struct Database {
     /// a tree ordered, gone when the tree is dropped. Each checkpoint's list names them all.
     orders: Mutex<HashMap<u64, Vec<u8>>>,
     collection: Collection,
+    /// The data file's pages, in bytes, as the last checkpoint wrote it: the redo log bytes that
+    /// make the next one due ([`Database::checkpoint_when_due`]).
+    checkpointed: AtomicU64,
 }
 
 /// When commits collect the versions no snapshot sees (decision 10). A collection visits every
@@ -608,6 +618,7 @@ impl Database {
             overflow,
             orders: Mutex::new(orders),
             collection: Collection::default(),
+            checkpointed: AtomicU64::new(data_bytes(stamp.allocated)?),
         })
     }
 
@@ -720,6 +731,7 @@ impl Database {
             v.pool.copy_owed(epoch, allocated, each)
         })?;
         Journal::apply(&*disk, &stamp, &pages)?;
+        v.pool.settle(epoch, allocated)?;
         Ok(Self {
             disk,
             v,
@@ -730,6 +742,7 @@ impl Database {
             overflow: u64::try_from(trees).map_err(|_| LimboError::IntegerOverflow)?,
             orders: Mutex::new(HashMap::new()),
             collection: Collection::default(),
+            checkpointed: AtomicU64::new(data_bytes(allocated)?),
         })
     }
 
@@ -1079,7 +1092,47 @@ impl Database {
             self.redo.sync(&*self.disk, lane, ts)?;
         }
         self.owe(changes, d);
+        self.checkpoint_when_due();
         Ok(ts)
+    }
+
+    /// Checkpoints once the redo log a recovery would replay holds as many bytes as the data file
+    /// held at the last checkpoint (a page at least): a checkpoint writes at most the pages handed
+    /// out, twice (its journal, then the data file), so its work is at most twice the log bytes it
+    /// follows, a constant amount a logged byte, and the log on disk and the replay of a recovery
+    /// stay within the data file's size and a commit (the doubling argument for dynamic tables:
+    /// Cormen et al., *Introduction to Algorithms*, 3rd ed., §17.4). The pages it copied are clean
+    /// once it ends ([`Pool::settle`]), and one CLOCK pass ([`Pool::reclaim`]) lets go of the clean
+    /// pages no one touched since the pass the last checkpoint ran. A commit finding a checkpoint
+    /// under way leaves it to that one. The commit stands whatever the checkpoint does: a refused
+    /// one is reported; a failed one leaves the database making nothing more durable until it is
+    /// reopened, as [`Database::checkpoint`]'s does.
+    fn checkpoint_when_due(&self) {
+        let due = || {
+            let at_least = data_bytes(1).unwrap_or(u64::MAX);
+            self.redo.logged() >= self.checkpointed.load(Ordering::Acquire).max(at_least)
+        };
+        if !due() {
+            return;
+        }
+        let Some(mut last) = self.last.try_lock() else {
+            return;
+        };
+        // A checkpoint that ended since the look above made it due no more.
+        if !due() {
+            return;
+        }
+        if let Err(error) = self
+            .checkpoint_locked(&mut last)
+            .and_then(|_| self.v.pool.reclaim())
+        {
+            tracing::warn!(
+                target: "amphora.versioned",
+                event = "checkpoint_refused",
+                %error,
+                "a checkpoint the redo log made due was refused"
+            );
+        }
     }
 
     /// Counts a commit's `changes` and collects once they and those before reach the work the
@@ -1251,7 +1304,11 @@ impl Database {
     /// making nothing more durable until reopened. An oversized catalog recovered from an older
     /// journal is refused before the checkpoint changes anything.
     pub fn checkpoint(&self) -> Result<Ts> {
-        let mut last = self.last.lock();
+        self.checkpoint_locked(&mut self.last.lock())
+    }
+
+    /// [`Database::checkpoint`], its sequence number `last` held.
+    fn checkpoint_locked(&self, last: &mut u64) -> Result<Ts> {
         self.redo.usable()?;
         if self.v.root_slots() > HEADER_ROOT_SLOTS {
             return Err(LimboError::TooBig);
@@ -1298,8 +1355,11 @@ impl Database {
             self.v.pool.copy_owed(epoch, stamp.allocated, each)
         })?;
         Journal::apply(&*self.disk, &stamp, &pages)?;
+        self.v.pool.settle(epoch, stamp.allocated)?;
         // Commits up to T are in the file now; the redo file switched from holds no others.
         self.redo.cut(&*self.disk, from, stamp.ts)?;
+        self.checkpointed
+            .store(data_bytes(stamp.allocated)?, Ordering::Release);
         Ok(stamp.ts)
     }
 }
@@ -1395,6 +1455,74 @@ mod tests {
 
     fn row_key(i: usize) -> Vec<u8> {
         u32::try_from(i).unwrap().to_be_bytes().to_vec()
+    }
+
+    /// W3C-2a, `AC-NS.2.1`: do commit 2,000 rows, checkpoint, then reclaim twice (the first pass
+    /// clears the bits the writes set). Expect: the pages the checkpoint wrote are clean, so the
+    /// second pass lets every page buffer go; every row reads back, its pages read in again from
+    /// the data file and checked; after a power cut the reopened database holds every row.
+    #[test]
+    fn w3c2a_a_checkpoint_leaves_its_pages_clean_for_reclaim_to_let_go() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut want = BTreeMap::new();
+        let mut t = db.begin().unwrap();
+        for i in 0..2_000 {
+            db.put(&mut d, &mut t, 0, &row_key(i), &[7u8; 64]).unwrap();
+            want.insert(row_key(i), vec![7u8; 64]);
+        }
+        db.commit(t, &mut d, db.lane(), true).unwrap();
+        db.checkpoint().unwrap();
+        let before = db.v.pool.held().pages;
+        assert!(before > 0);
+        db.v.pool.reclaim().unwrap();
+        db.v.pool.reclaim().unwrap();
+        assert_eq!(db.v.pool.held().pages, 0, "of {before} bytes of pages");
+        let misses = db.v.pool.counts().misses;
+        assert_eq!(rows(&db), want);
+        assert!(db.v.pool.counts().misses > misses);
+        drop(db);
+        disk.power_cut().unwrap();
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        assert_eq!(rows(&db), want);
+    }
+
+    /// W3C-2a, CLAUDE.md §2: do commit 100 rows, then update them one a commit, durably, 30
+    /// times over (3,000 commits, the data file's size unchanged), measuring the redo files on
+    /// disk after each. Expect: the commits checkpoint by themselves, so the redo log never
+    /// holds as many bytes as the data file; after a power cut every row reads as last updated.
+    #[test]
+    fn w3c2a_commits_checkpoint_before_the_redo_log_outgrows_the_data_file() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let lane = db.lane();
+        let mut want = BTreeMap::new();
+        let mut most_log = 0u64;
+        for round in 0u8..=30 {
+            for i in 0..100 {
+                let mut t = db.begin().unwrap();
+                db.put(&mut d, &mut t, 0, &row_key(i), &[round; 64])
+                    .unwrap();
+                db.commit(t, &mut d, lane, true).unwrap();
+                want.insert(row_key(i), vec![round; 64]);
+                let log: u64 = (0..2)
+                    .map(|turn| disk.len(File::Redo { lane: 0, turn }).unwrap())
+                    .sum();
+                let data = disk.len(File::Data).unwrap();
+                assert!(
+                    log < data,
+                    "round {round} row {i}: {log} log bytes, {data} data"
+                );
+                most_log = most_log.max(log);
+            }
+        }
+        assert!(most_log > 0);
+        drop(db);
+        disk.power_cut().unwrap();
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        assert_eq!(rows(&db), want);
     }
 
     /// AC-G8.2.1, decision 10: commits collect the versions no snapshot sees. Do: with a reader's
@@ -1813,6 +1941,13 @@ mod tests {
                     .unwrap();
                 want.insert(k.to_be_bytes().to_vec(), vec![7; 40]);
             }
+            db.commit(t, &mut d, db.lane(), true).unwrap();
+            // That commit's log passed the data file's size, so it checkpointed those pages
+            // itself: a row after it gives the checkpoint below pages of its own to write.
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, &200u16.to_be_bytes(), &[7; 40])
+                .unwrap();
+            want.insert(200u16.to_be_bytes().to_vec(), vec![7; 40]);
             db.commit(t, &mut d, db.lane(), true).unwrap();
             db.checkpoint().unwrap();
         }
