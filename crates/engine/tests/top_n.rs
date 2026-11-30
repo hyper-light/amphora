@@ -5,7 +5,7 @@
 //! latency).
 
 use amphora_engine::{
-    ConnectOpts, Connection, Database, DatabaseOpts, Dialect, OpenOptions, PlatformIO,
+    ConnectOpts, Connection, Database, DatabaseOpts, Dialect, LimboError, OpenOptions, PlatformIO,
     PostgresDialect, SqliteDialect, Value,
 };
 use std::num::NonZero;
@@ -307,4 +307,214 @@ fn only_an_ordering_with_a_limit_tells_its_sorter_how_many_rows() {
         "SELECT g, COUNT(*) c FROM t GROUP BY g ORDER BY c DESC LIMIT 3 OFFSET 2"
     ));
     assert!(!told("SELECT id FROM t ORDER BY w"));
+}
+
+/// A SQLite-dialect connection with custom types and generated columns enabled.
+fn open_typed(dir: &std::path::Path) -> Arc<Connection> {
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let options = OpenOptions::new(Arc::new(SqliteDialect)).db_opts(
+        DatabaseOpts::new()
+            .with_custom_types(true)
+            .with_generated_columns(true),
+    );
+    let db = Database::open(io, dir.join("t.db").to_str().unwrap(), options).unwrap();
+    db.connect(ConnectOpts::new()).unwrap()
+}
+
+/// What `sql` answers, or the error it stops with.
+fn outcome(conn: &Arc<Connection>, sql: &str) -> Result<Vec<Vec<Value>>, LimboError> {
+    conn.prepare(sql)?.run_collect_rows()
+}
+
+/// Expects `whole_sql` with `LIMIT 1` never to ask the sorter to drop a row before its other
+/// columns are computed, and both it and `whole_sql` itself to stop with an error `expected`
+/// accepts: the error a row the LIMIT drops raises when every row is sorted.
+fn a_dropped_row_fails_as_in_the_whole_ordering(
+    conn: &Arc<Connection>,
+    whole_sql: &str,
+    expected: fn(&LimboError) -> bool,
+) {
+    let limited = format!("{whole_sql} LIMIT 1");
+    for sql in [whole_sql, limited.as_str()] {
+        match outcome(conn, sql) {
+            Err(e) if expected(&e) => {}
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    let program = opcodes(conn, &limited);
+    assert!(
+        !program.iter().any(|(op, _)| op == "SorterRejects"),
+        "{limited}: {program:?}"
+    );
+}
+
+/// Do: order a table by `p` with LIMIT 1, so its second row's key can't be kept, where that row's
+/// VIRTUAL generated column `bad = abs(k)` overflows (k is i64::MIN; the column added by ALTER
+/// TABLE after the rows, as an INSERT computes it); explain it, ask for it and for the whole
+/// ordering. Expect: no `SorterRejects` (each row computes `bad` before the sorter sees it), and
+/// both stop with IntegerOverflow, as the whole sort does (AC-T1.1.1).
+#[test]
+fn a_dropped_rows_virtual_generated_column_still_raises_its_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open_typed(dir.path());
+    conn.execute("CREATE TABLE g (p INTEGER, k INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO g VALUES (1, 1), (2, -9223372036854775807 - 1)")
+        .unwrap();
+    conn.execute("ALTER TABLE g ADD COLUMN bad INTEGER GENERATED ALWAYS AS (abs(k)) VIRTUAL")
+        .unwrap();
+    a_dropped_row_fails_as_in_the_whole_ordering(&conn, "SELECT p, bad FROM g ORDER BY p", |e| {
+        matches!(e, LimboError::IntegerOverflow)
+    });
+}
+
+/// Do: the same with the column of a custom type whose DECODE (`abs(value)`) overflows on the
+/// second row (the first row's is NULL, which isn't decoded), declared directly and through a
+/// DOMAIN over that type. Expect: no `SorterRejects`, and both stop with IntegerOverflow
+/// (AC-T1.1.1).
+#[test]
+fn a_dropped_rows_custom_type_decode_still_raises_its_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open_typed(dir.path());
+    conn.execute("CREATE TYPE boom(value integer) BASE integer ENCODE value DECODE abs(value)")
+        .unwrap();
+    conn.execute("CREATE DOMAIN dboom AS boom").unwrap();
+    for ty in ["boom", "dboom"] {
+        conn.execute(format!("CREATE TABLE c_{ty} (p INTEGER, b {ty}) STRICT"))
+            .unwrap();
+        conn.execute(format!("INSERT INTO c_{ty} VALUES (1, NULL)"))
+            .unwrap();
+        conn.execute(format!(
+            "INSERT INTO c_{ty} VALUES (2, -9223372036854775807 - 1)"
+        ))
+        .unwrap();
+        a_dropped_row_fails_as_in_the_whole_ordering(
+            &conn,
+            &format!("SELECT p, b FROM c_{ty} ORDER BY p"),
+            |e| matches!(e, LimboError::IntegerOverflow),
+        );
+    }
+}
+
+/// Do: add a column (ALTER TABLE ADD COLUMN) of a custom type with an ENCODE (`abs(value)`) and no
+/// DECODE, whose DEFAULT is i64::MIN, to a table holding one row, so reading that row's short record
+/// encodes the DEFAULT; then add a row whose key orders first; order by the key with LIMIT 1.
+/// Expect: no `SorterRejects`, and both stop with IntegerOverflow (AC-T1.1.1).
+#[test]
+fn a_dropped_rows_encoded_default_still_raises_its_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open_typed(dir.path());
+    conn.execute("CREATE TYPE absenc(value integer) BASE integer ENCODE abs(value)")
+        .unwrap();
+    conn.execute("CREATE TABLE e (p INTEGER) STRICT").unwrap();
+    conn.execute("INSERT INTO e(rowid, p) VALUES (10, 2)")
+        .unwrap();
+    conn.execute("ALTER TABLE e ADD COLUMN x absenc DEFAULT -9223372036854775808")
+        .unwrap();
+    conn.execute("INSERT INTO e(rowid, p, x) VALUES (1, 1, 5)")
+        .unwrap();
+    a_dropped_row_fails_as_in_the_whole_ordering(&conn, "SELECT p, x FROM e ORDER BY p", |e| {
+        matches!(e, LimboError::IntegerOverflow)
+    });
+}
+
+/// 120 rows: k in 0..17 with ties, body 40 bytes except row 60's, 2,000 bytes.
+fn wide_row(conn: &Arc<Connection>) {
+    conn.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, body TEXT)")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    for id in 1..=120i64 {
+        let body = if id == 60 {
+            "x".repeat(2_000)
+        } else {
+            format!("{id:0>40}")
+        };
+        conn.execute(format!(
+            "INSERT INTO b VALUES ({id}, {}, '{body}')",
+            (id * 37) % 17
+        ))
+        .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+}
+
+/// Do: under a sorter buffer of no bytes (`PRAGMA cache_size = 0`), which holds no row, and of
+/// 1 KiB (`PRAGMA cache_size = -1`), which one 2,000-byte row passes alone, ask for orderings with
+/// LIMITs and OFFSETs (one ordering puts the wide row first) and for each whole ordering. Expect:
+/// each limited answer is the whole ordering's rows at its OFFSET: a row the buffer can't hold ends
+/// the keeping and every row is sorted (docs/design/executor.md, decision 5; AC-T1.1.1).
+#[test]
+fn a_buffer_no_row_fits_still_answers_the_first_rows_of_the_whole_ordering() {
+    for cache_size in [0, -1] {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(dir.path());
+        wide_row(&conn);
+        conn.execute(format!("PRAGMA cache_size = {cache_size}"))
+            .unwrap();
+        for whole_sql in [
+            "SELECT id, k, body FROM b ORDER BY k, id",
+            "SELECT id, body FROM b ORDER BY length(body) DESC, id",
+            "SELECT body, id FROM b ORDER BY k DESC, id DESC",
+        ] {
+            let whole = rows(&conn, whole_sql);
+            assert_eq!(whole.len(), 120, "{whole_sql}");
+            for (limit, offset) in [(1, 0), (3, 0), (10, 5), (60, 0), (5, 100), (200, 0)] {
+                let got = rows(&conn, &format!("{whole_sql} LIMIT {limit} OFFSET {offset}"));
+                let from = offset.min(whole.len());
+                let to = (from + limit).min(whole.len());
+                assert_eq!(
+                    got,
+                    whole[from..to],
+                    "cache_size {cache_size}: {whole_sql} LIMIT {limit} OFFSET {offset}"
+                );
+            }
+        }
+    }
+}
+
+/// Do: a LIMIT of i64::MAX with an OFFSET of 10, whose sum passes i64::MAX, and the same LIMIT
+/// alone. Expect: every row of the whole ordering from the OFFSET on (AC-T1.1.1).
+#[test]
+fn a_limit_and_offset_past_i64_max_answer_every_row_from_the_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open(dir.path());
+    table(&conn);
+    let whole_sql = "SELECT id, w FROM t ORDER BY w DESC, id";
+    let whole = rows(&conn, whole_sql);
+    assert_eq!(
+        rows(
+            &conn,
+            &format!("{whole_sql} LIMIT 9223372036854775807 OFFSET 10")
+        ),
+        whole[10..]
+    );
+    assert_eq!(
+        rows(&conn, &format!("{whole_sql} LIMIT 9223372036854775807")),
+        whole
+    );
+}
+
+/// Do: prepare one ORDER BY with `LIMIT ?` under a 1 KiB sorter buffer and run it bound to 2,500
+/// rows (whose keeping outgrows the buffer), then 3, then 2,000, then 3, resetting between runs.
+/// Expect: each run answers the whole ordering's first rows, as many as bound: no run's bound or
+/// kept rows carry into the next (AC-T1.1.1).
+#[test]
+fn a_reused_statement_keeps_the_rows_each_bound_limit_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open(dir.path());
+    table(&conn);
+    conn.execute("PRAGMA cache_size = -1").unwrap();
+    let whole = rows(&conn, "SELECT id, w FROM t ORDER BY w DESC, id");
+    let mut stmt = conn
+        .prepare("SELECT id, w FROM t ORDER BY w DESC, id LIMIT ?")
+        .unwrap();
+    for limit in [2_500usize, 3, 2_000, 3] {
+        stmt.reset().unwrap();
+        stmt.bind_at(
+            NonZero::new(1).unwrap(),
+            Value::from_i64(i64::try_from(limit).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(stmt.run_collect_rows().unwrap(), whole[..limit], "{limit}");
+    }
 }

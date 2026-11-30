@@ -5,7 +5,7 @@ use amphora_engine_parser::ast::{self, SortOrder};
 
 use crate::{
     emit_explain,
-    schema::{Index, IndexColumn, PseudoCursorType, Schema, Table},
+    schema::{Column, Index, IndexColumn, PseudoCursorType, Schema, Table},
     translate::{
         collate::{resolve_comparison_collseq_with_symbols, CollationSeq},
         group_by::is_orderby_agg_or_const,
@@ -22,7 +22,7 @@ use crate::{
 use super::{
     emitter::TranslateCtx,
     expr::translate_expr,
-    plan::{Distinctness, ResultSetColumn, SelectPlan, TableReferences},
+    plan::{Distinctness, Operation, ResultSetColumn, SelectPlan, TableReferences},
     result_row::{emit_offset, emit_result_row_and_limit},
 };
 
@@ -128,6 +128,25 @@ fn is_custom_type_without_lt(
         }
     }
     false
+}
+
+/// Amphora: whether reading `column` of a b-tree table yields its stored value and computes
+/// nothing (docs/design/executor.md, decision 5). A VIRTUAL generated column computes its
+/// expression; a column of a custom type, or of a domain over one, computes its DECODE, and its
+/// ENCODE of the column's DEFAULT for a row written before the column was added. A type that
+/// doesn't resolve isn't known not to compute.
+fn reads_only_stored_value(column: &Column, is_strict: bool, schema: &Schema) -> bool {
+    if column.is_virtual_generated() {
+        return false;
+    }
+    match schema.resolve_type(&column.ty_str, is_strict) {
+        Ok(None) => true,
+        Ok(Some(resolved)) => !resolved
+            .chain
+            .iter()
+            .any(|td| td.decode().is_some() || (column.default.is_some() && td.encode().is_some())),
+        Err(_) => false,
+    }
 }
 
 // Metadata for handling ORDER BY operations
@@ -610,15 +629,36 @@ impl EmitOrderBy {
             .map(|limit| t_ctx.reg_limit_offset_sum.unwrap_or(limit.reg_limit));
         // A row whose key can't enter the kept rows is dropped before its other columns are read.
         // Only reads of a stored or a FROM subquery's column are passed over: what else the row's
-        // columns compute (a virtual table's column runs its module) may fail or have effects,
-        // which every row must show as it would without the LIMIT.
+        // columns compute may fail or have effects, which every row must show as it would without
+        // the LIMIT. A virtual table's column runs its module, an index method's covered column its
+        // method, and a stored column may compute (`reads_only_stored_value`).
         let plain_read = |expr: &ast::Expr| match expr {
-            ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } => plan
+            ast::Expr::RowId { table, .. } => plan
                 .table_references
                 .find_table_by_internal_id(*table)
                 .is_some_and(|(_, table)| {
                     matches!(table, Table::BTree(_) | Table::FromClauseSubquery(_))
                 }),
+            ast::Expr::Column { table, column, .. } => {
+                let by_index_method = plan
+                    .table_references
+                    .find_joined_table_by_internal_id(*table)
+                    .is_some_and(|joined| {
+                        matches!(&joined.op, Operation::IndexMethodQuery(method)
+                            if method.covered_columns.contains_key(column))
+                    });
+                !by_index_method
+                    && plan
+                        .table_references
+                        .find_table_by_internal_id(*table)
+                        .is_some_and(|(_, table)| match table {
+                            Table::BTree(_) => table.get_column_at(*column).is_some_and(|col| {
+                                reads_only_stored_value(col, table.is_strict(), resolver.schema())
+                            }),
+                            Table::FromClauseSubquery(_) => true,
+                            _ => false,
+                        })
+            }
             _ => false,
         };
         let rejected_label = match limit_reg {

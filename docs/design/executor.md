@@ -182,7 +182,9 @@ already had LIMIT rows ordered before it among those kept. So a LIMIT of any siz
 its rows fit the memory the sort was given, and one whose rows don't costs what the whole sort
 costs (`vdbe/sorter.rs`, `a_limit_whose_rows_fit_the_buffer_is_kept_whatever_its_count`,
 `a_limit_whose_rows_outgrow_the_buffer_sorts_every_row_with_the_same_answer`; `tests/top_n.rs`,
-`a_limit_past_the_sorters_buffer_still_answers_the_first_rows_of_the_whole_ordering`). It replaced
+`a_limit_past_the_sorters_buffer_still_answers_the_first_rows_of_the_whole_ordering`, and
+`a_buffer_no_row_fits_still_answers_the_first_rows_of_the_whole_ordering` for a buffer of no bytes
+and a row larger than the buffer). It replaced
 a count of 65,536 rows picked for every row size: a LIMIT of 100,000 five-byte rows sorted every
 row, while 65,536 rows of a wide payload could pass the buffer.
 
@@ -193,14 +195,22 @@ doesn't order before the worst of them, by the same comparison a kept row is off
 not it jumps past the row's other columns, its `MakeRecord` and its `SorterInsert`, the row counted
 as offered. So the suite's `sort_wide_unindexed` (`ORDER BY price DESC, name, id LIMIT 50` over
 `body`) reads `body`, builds a record and copies it only for the rows that enter the top 50. The
-jump is coded only where every other column of the row is a plain column read (`order_by.rs`):
-a row whose columns call a function (a volatile one such as `random()` or `nextval`, or one that
-can fail), and an ORDER BY under DISTINCT or with a sequence column (a GROUP BY's), computes them
-for every row as before, so what they do and the errors they raise stay what they were
-(`tests/top_n.rs`, `a_row_whose_key_cant_be_kept_is_dropped_before_its_other_columns_are_read`,
-`a_row_computing_more_than_column_reads_computes_them_before_the_sorter_decides`). Keys are still
-computed whole before the question; a leading key that already loses is not yet asked about before
-the later keys are computed.
+jump is coded only where every other column of the row is a read of a value as stored, a rowid,
+or a FROM subquery's column (`order_by.rs`, `reads_only_stored_value`). A row whose columns call a
+function (a volatile one such as `random()` or `nextval`, or one that can fail) or read a column
+that computes (a virtual table's column runs its module, an index method's covered column its
+method, a VIRTUAL generated column its expression, and a column of a custom type, or of a domain
+over one, its DECODE, and its ENCODE of the column's DEFAULT for a row written before the column
+was added), and an ORDER BY under DISTINCT or with a sequence column (such as a GROUP BY ordered
+by non-aggregates), computes them for every row as before, so what they do and the errors they
+raise stay what they were (`tests/top_n.rs`,
+`a_row_whose_key_cant_be_kept_is_dropped_before_its_other_columns_are_read`,
+`a_row_computing_more_than_column_reads_computes_them_before_the_sorter_decides`,
+`a_dropped_rows_virtual_generated_column_still_raises_its_error`,
+`a_dropped_rows_custom_type_decode_still_raises_its_error`,
+`a_dropped_rows_encoded_default_still_raises_its_error`). Keys are still computed whole before the
+question; a leading key that already loses is not yet asked about before the later keys are
+computed.
 
 **Why.** Every ordered row went into the sorter, sorted with every other (spilled to files past the
 sorter's memory), to emit a few. The engine had a heap for this (an ephemeral index the old row left

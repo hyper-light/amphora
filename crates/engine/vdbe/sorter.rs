@@ -207,7 +207,8 @@ enum Offered {
 impl Kept {
     /// Offers `record`: kept if fewer than `limit` are, or if it orders before the worst kept one,
     /// which then goes, unless the kept rows' payload would then pass `budget` bytes. A row that
-    /// can't be kept is dropped with no copy.
+    /// can't be kept is dropped with no copy. An error (no memory for the copy) leaves the kept
+    /// rows, their bytes and the arrival count as they were.
     fn offer(
         &mut self,
         record: &ImmutableRecord,
@@ -235,16 +236,13 @@ impl Kept {
                     )
                 })?;
         }
-        // Saturation is above every budget, so an overflowing sum is over budget.
-        let after = held.saturating_add(payload.len());
+        // A sum past usize::MAX bytes is past every budget.
+        let Some(after) = held.checked_add(payload.len()) else {
+            return Ok(Offered::OverBudget);
+        };
         if after > budget {
             return Ok(Offered::OverBudget);
         }
-        if full {
-            self.heap.pop();
-        }
-        let arrived = self.arrived;
-        self.arrived = self.arrived.saturating_add(1);
         let mut copy = ImmutableRecord::new(payload.len())?;
         copy.start_serialization(payload)?;
         let record = Box::new(BoxedSortableRecord::new(
@@ -253,6 +251,14 @@ impl Kept {
             index_key_info.clone(),
             comparators.clone(),
         )?);
+        // The heap's room is made before it changes: a full heap's pop frees a slot for the push.
+        if full {
+            self.heap.pop();
+        } else {
+            self.heap.try_reserve(1)?;
+        }
+        let arrived = self.arrived;
+        self.arrived = self.arrived.saturating_add(1);
         self.heap.try_push(KeptRecord { record, arrived })?;
         self.bytes = after;
         Ok(Offered::Done)
@@ -646,7 +652,12 @@ impl Sorter {
             match self.insert_state {
                 InsertState::Start => {
                     self.insert_state = InsertState::Insert;
-                    if self.current_buffer_size + payload_size > self.max_buffer_size {
+                    // A sum past usize::MAX bytes is past every buffer.
+                    if self
+                        .current_buffer_size
+                        .checked_add(payload_size)
+                        .is_none_or(|after| after > self.max_buffer_size)
+                    {
                         if let Some(c) = self.flush()? {
                             if !c.succeeded() {
                                 io_yield_one!(c);
@@ -1652,6 +1663,64 @@ mod tests {
         assert_eq!(sorter.inserted(), 5);
         assert!(!rejects(&mut sorter, 15));
         assert_eq!(sorter.inserted(), 5);
+    }
+
+    /// Do: a sorter told a limit of 2 over a buffer of usize::MAX bytes, keeping one row, its kept
+    /// bytes set to usize::MAX - 1 (no memory holds them), offered a row whose payload takes the sum
+    /// past usize::MAX. Expect: the offer is over budget and the kept rows, their bytes and the
+    /// arrival count are as they were (decision 5: keeping that would pass the buffer ends).
+    #[test]
+    fn an_offer_whose_bytes_would_pass_usize_max_is_over_budget_and_changes_nothing() {
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let mut sorter = desc_sorter(&io, usize::MAX);
+        sorter.limit_to(Some(2));
+        let record = |k: i64| {
+            let values = [Value::from_i64(k)];
+            ImmutableRecord::from_values(&values, values.len()).unwrap()
+        };
+        io.block(|| sorter.insert(&record(1))).unwrap();
+        let kept = sorter.kept.as_mut().unwrap();
+        kept.bytes = usize::MAX - 1;
+        let offered = kept
+            .offer(
+                &record(2),
+                usize::MAX,
+                1,
+                &sorter.index_key_info,
+                &sorter.comparators,
+            )
+            .unwrap();
+        assert_eq!(offered, Offered::OverBudget);
+        assert_eq!(
+            (kept.heap.len(), kept.bytes, kept.arrived),
+            (1, usize::MAX - 1, 1)
+        );
+    }
+
+    /// Do: an unbounded sorter over a 4,096-byte buffer, holding one row, its held bytes set to
+    /// usize::MAX - 1 (no memory holds them), given a row whose payload takes the sum past
+    /// usize::MAX, then sorted. Expect: the insert succeeds by moving the held row to a file
+    /// first, and both rows are served in order.
+    #[test]
+    fn an_insert_whose_buffer_bytes_would_pass_usize_max_spills_first() {
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let mut sorter = desc_sorter(&io, 4096);
+        sorter.limit_to(None);
+        let record = |k: i64| {
+            let values = [Value::from_i64(k)];
+            ImmutableRecord::from_values(&values, values.len()).unwrap()
+        };
+        io.block(|| sorter.insert(&record(1))).unwrap();
+        sorter.current_buffer_size = usize::MAX - 1;
+        io.block(|| sorter.insert(&record(2))).unwrap();
+        assert_eq!(sorter.chunks.len(), 1);
+        io.block(|| sorter.sort()).unwrap();
+        let want: Vec<Vec<Value>> = [2i64, 1]
+            .iter()
+            .map(|&k| Vec::from([Value::from_i64(k)]))
+            .collect();
+        assert_eq!(first_rows(&io, &mut sorter, 2), want);
+        assert!(!sorter.has_more());
     }
 
     #[test]
