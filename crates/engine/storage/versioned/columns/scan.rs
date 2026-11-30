@@ -36,7 +36,7 @@ use crate::storage::versioned::memory::Source;
 use crate::storage::versioned::version::Ts;
 use crate::sync::{Arc, Mutex};
 use crate::types::{ImmutableRecordRef, SumAggState, Value, ValueRef};
-use crate::vdbe::execute::{finalize_kbn_avg, finalize_kbn_sum};
+use crate::vdbe::execute::{finalize_kbn_avg, finalize_kbn_sum, KBN_EXACT_INTEGER_LIMIT};
 use crate::vdbe::morsel::{
     self, Arm, Case, CmpOp, ExactSum, MachineCosts, MemoryBudget, MorselError, ParallelMode,
     Pipeline, RunStats, When,
@@ -1057,11 +1057,10 @@ fn safe_two_arm_delta(
     h.checked_add(m)
 }
 
-/// IEEE 754 binary64 exact-integer split used by SQLite's `kahanBabuskaNeumaierInit` /
-/// `kahanBabuskaNeumaierStepInt` (`vdbe/execute.rs:7957`, SQLite `func.c`): an `i64` with
-/// `|i| >= 2^52` is split modulo `2^14` so both high and low parts fit in binary64's 53-bit
-/// significand without rounding.
-const KBN_EXACT_INT_LIMIT: u64 = 1 << 52;
+/// Divisor used by SQLite's `kahanBabuskaNeumaierInit` / `kahanBabuskaNeumaierStepInt`
+/// (`vdbe/execute.rs:7964`, SQLite `func.c`): an `i64` with `|i| >= KBN_EXACT_INTEGER_LIMIT`
+/// (`2^52`) is split modulo `2^14` so both parts fit in binary64's 53-bit significand without
+/// rounding.
 const KBN_INT_SPLIT: i64 = 1 << 14;
 
 /// One Kahan-Babuška-Neumaier floating-point addition step matching `vdbe::execute::apply_kbn_step`
@@ -1087,7 +1086,7 @@ fn kbn_step_f64(s: &mut f64, err: &mut f64, r: f64) -> bool {
 
 #[inline]
 fn kbn_split_int(i: i64) -> (f64, f64) {
-    if i.unsigned_abs() >= KBN_EXACT_INT_LIMIT {
+    if i.unsigned_abs() >= KBN_EXACT_INTEGER_LIMIT {
         let lo = i.checked_rem(KBN_INT_SPLIT).unwrap_or(0);
         let hi = i.wrapping_sub(lo);
         (hi as f64, lo as f64)
@@ -1098,7 +1097,7 @@ fn kbn_split_int(i: i64) -> (f64, f64) {
 
 #[inline]
 fn kbn_step_int_f64(s: &mut f64, err: &mut f64, i: i64) -> bool {
-    if i.unsigned_abs() >= KBN_EXACT_INT_LIMIT {
+    if i.unsigned_abs() >= KBN_EXACT_INTEGER_LIMIT {
         let lo = i.checked_rem(KBN_INT_SPLIT).unwrap_or(0);
         let hi = i.wrapping_sub(lo);
         kbn_step_f64(s, err, hi as f64) && kbn_step_f64(s, err, lo as f64)
@@ -1635,8 +1634,31 @@ fn direct_span(lo: i64, hi: i64, selected_rows: usize, remaining_budget: usize) 
 
 #[derive(Clone, Debug)]
 enum IntIndex {
-    Direct { min: i64, slots: Vec<u32> },
-    Hash(FxHashMap<i64, u32>),
+    Direct {
+        min: i64,
+        slots: Vec<u32>,
+        table_bytes: usize,
+    },
+    Hash {
+        map: FxHashMap<i64, u32>,
+        charged_bytes: usize,
+    },
+}
+
+impl IntIndex {
+    fn empty_hash() -> Self {
+        Self::Hash {
+            map: FxHashMap::default(),
+            charged_bytes: 0,
+        }
+    }
+
+    fn charged_bytes(&self) -> usize {
+        match self {
+            Self::Direct { table_bytes, .. } => *table_bytes,
+            Self::Hash { charged_bytes, .. } => *charged_bytes,
+        }
+    }
 }
 
 /// Structure-of-arrays accumulator column across all slots of an [`IntGroups`] table.
@@ -1854,18 +1876,45 @@ impl IntGroups {
         }
     }
 
-    fn promote_index_to_hash(&mut self) {
-        if matches!(self.index, IntIndex::Hash(_)) {
-            return;
+    fn promote_index_to_hash(
+        &mut self,
+        p_bytes: &mut usize,
+        charge: &mut Charge<'_>,
+    ) -> Result<()> {
+        if matches!(self.index, IntIndex::Hash { .. }) {
+            return Ok(());
+        }
+        let non_null = self
+            .keys
+            .len()
+            .saturating_sub(usize::from(self.null_slot.is_some()));
+        let hash_bytes = non_null
+            .checked_mul(std::mem::size_of::<(i64, u32)>())
+            .ok_or(LimboError::OutOfMemory)?;
+        let total = p_bytes
+            .checked_add(hash_bytes)
+            .ok_or(LimboError::OutOfMemory)?;
+        if hash_bytes > 0 {
+            charge(hash_bytes, total)?;
         }
         let mut map = FxHashMap::default();
-        map.reserve(self.keys.len());
+        map.try_reserve(non_null)
+            .map_err(|_| LimboError::OutOfMemory)?;
         for (slot, k) in self.keys.iter().enumerate() {
             if let (Some(key), Ok(s)) = (*k, u32::try_from(slot)) {
                 map.insert(key, s);
             }
         }
-        self.index = IntIndex::Hash(map);
+        let freed = std::mem::replace(
+            &mut self.index,
+            IntIndex::Hash {
+                map,
+                charged_bytes: hash_bytes,
+            },
+        )
+        .charged_bytes();
+        *p_bytes = total.saturating_sub(freed);
+        Ok(())
     }
 
     fn alloc_slot(
@@ -1923,7 +1972,7 @@ impl IntGroups {
         p_bytes: &mut usize,
         charge: &mut Charge<'_>,
     ) -> Result<u32> {
-        if let IntIndex::Direct { min, slots } = &self.index {
+        if let IntIndex::Direct { min, slots, .. } = &self.index {
             if let Some(off) = direct_offset(key, *min, slots.len()) {
                 let existing = slots.get(off).copied().unwrap_or(EMPTY_SLOT);
                 if existing != EMPTY_SLOT {
@@ -1945,9 +1994,9 @@ impl IntGroups {
                 }
                 return Ok(s);
             }
-            self.promote_index_to_hash();
+            self.promote_index_to_hash(p_bytes, charge)?;
         }
-        if let IntIndex::Hash(map) = &self.index {
+        if let IntIndex::Hash { map, .. } = &self.index {
             if let Some(&existing) = map.get(&key) {
                 if let Some(at) = usize::try_from(existing)
                     .ok()
@@ -1960,8 +2009,11 @@ impl IntGroups {
                 return Ok(existing);
             }
         }
+        if let IntIndex::Hash { map, .. } = &mut self.index {
+            map.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
+        }
         let s = self.alloc_slot(Some(key), pos, q, p_bytes, charge)?;
-        if let IntIndex::Hash(map) = &mut self.index {
+        if let IntIndex::Hash { map, .. } = &mut self.index {
             map.insert(key, s);
         }
         Ok(s)
@@ -2010,7 +2062,7 @@ impl IntGroups {
                     }
                 }
             }
-            IntIndex::Hash(_) => {
+            IntIndex::Hash { .. } => {
                 let mut pairs: Vec<(i64, usize)> = self
                     .keys
                     .iter()
@@ -2086,6 +2138,7 @@ fn promote_to_generic(p: &mut Partial) {
             map.insert(Key(Vec::new()), (pos, accs));
         }
         Groups::IntKeys(ig) => {
+            p.bytes = p.bytes.saturating_sub(ig.index.charged_bytes());
             ig.into_btree(&mut map);
         }
         Groups::Generic(existing) => {
@@ -2381,6 +2434,7 @@ impl Plan<'_> {
                         selected,
                         at,
                         remaining_budget,
+                        shared_budget,
                     };
                     fold_int_groups(q, g, &selection, ctx, p, &mut row_slots, charge)?;
                 } else {
@@ -2403,7 +2457,12 @@ impl Plan<'_> {
     /// Folds `later`, another partial's state, into `into`, new groups charged to
     /// [`Query::budget`]. Answers don't depend on which granules each partial ran.
     pub fn merge(&self, into: &mut Partial, later: Partial) -> Result<()> {
-        self.merge_with(into, later, &mut within(self.query))
+        self.merge_with(
+            into,
+            later,
+            &mut within(self.query),
+            &mut within(self.query),
+        )
     }
 
     fn merge_with(
@@ -2411,6 +2470,7 @@ impl Plan<'_> {
         into: &mut Partial,
         later: Partial,
         charge: &mut Charge<'_>,
+        index_charge: &mut Charge<'_>,
     ) -> Result<()> {
         into.counts.merge(&later.counts);
         if matches!(later.groups, Groups::Empty) {
@@ -2449,6 +2509,18 @@ impl Plan<'_> {
             }
             (Groups::IntKeys(dst), Groups::IntKeys(src)) => {
                 let p_bytes = &mut into.bytes;
+                if let IntIndex::Direct { min, slots, .. } = &dst.index {
+                    let min = *min;
+                    let len = slots.len();
+                    if src
+                        .keys
+                        .iter()
+                        .flatten()
+                        .any(|&k| direct_offset(k, min, len).is_none())
+                    {
+                        dst.promote_index_to_hash(p_bytes, index_charge)?;
+                    }
+                }
                 for (src_slot, (key_opt, pos)) in src.keys.iter().zip(&src.positions).enumerate() {
                     let dst_slot_u32 = match *key_opt {
                         None => dst.get_or_insert_null(*pos, self.query, p_bytes, charge)?,
@@ -2554,6 +2626,7 @@ impl Pipeline for Plan<'_> {
     ) -> std::result::Result<(), MorselError> {
         let mut refused = None;
         let done = self.fold(rows, partial, Some(budget), &mut |bytes, _| {
+            refused = None;
             budget.charge(bytes).map_err(|e| {
                 refused = Some(e);
                 LimboError::OutOfMemory
@@ -2566,29 +2639,41 @@ impl Pipeline for Plan<'_> {
         &self,
         into: &mut Partial,
         from: Partial,
-        _budget: &MemoryBudget,
+        budget: &MemoryBudget,
     ) -> std::result::Result<(), MorselError> {
-        // A group's bytes were charged by the worker that made it.
-        morsel_result(self.merge_with(into, from, &mut |_, _| Ok(())), None)
+        let mut refused = None;
+        let mut index_charge = |bytes: usize, _: usize| {
+            refused = None;
+            budget.charge(bytes).map_err(|e| {
+                refused = Some(e);
+                LimboError::OutOfMemory
+            })
+        };
+        // A group's bytes were charged by the worker that made it; any newly allocated hash index
+        // created by Direct -> Hash promotion during merge is charged to the statement budget.
+        let done = self.merge_with(into, from, &mut |_, _| Ok(()), &mut index_charge);
+        morsel_result(done, refused)
     }
 }
 
 /// A scan's error as the executor's: the budget's own refusal when it refused, an integer past
-/// its type as such, and a granule range past the scan (the only other) as an overflow of it.
+/// its type as such, an allocation refusal as `Alloc`, and a granule range past the scan as an
+/// overflow of it.
 fn morsel_result(
     done: Result<()>,
     refused: Option<MorselError>,
 ) -> std::result::Result<(), MorselError> {
     match (done, refused) {
         (Ok(()), _) => Ok(()),
-        (Err(_), Some(e)) => Err(e),
-        (Err(e), None) => Err(morsel_error(e)),
+        (Err(LimboError::OutOfMemory), Some(e)) => Err(e),
+        (Err(e), _) => Err(morsel_error(e)),
     }
 }
 
 fn morsel_error(e: LimboError) -> MorselError {
     match e {
         LimboError::IntegerOverflow => MorselError::IntegerOverflow,
+        LimboError::OutOfMemory => MorselError::Alloc,
         _ => MorselError::Overflow {
             what: "a column scan's granule range",
         },
@@ -2596,11 +2681,12 @@ fn morsel_error(e: LimboError) -> MorselError {
 }
 
 #[derive(Clone, Copy)]
-struct IntFoldCtx {
+struct IntFoldCtx<'a> {
     group_col: usize,
     selected: usize,
     at: u64,
     remaining_budget: usize,
+    shared_budget: Option<&'a MemoryBudget>,
 }
 
 #[inline(always)]
@@ -3376,7 +3462,7 @@ fn fold_int_groups(
     q: &Query,
     g: &Granule,
     sel: &Selection<'_>,
-    ctx: IntFoldCtx,
+    ctx: IntFoldCtx<'_>,
     p: &mut Partial,
     row_slots: &mut Vec<u32>,
     charge: &mut Charge<'_>,
@@ -3389,15 +3475,34 @@ fn fold_int_groups(
             _ => None,
         });
     if matches!(p.groups, Groups::Empty) {
-        let index = match summary_bounds.and_then(|(lo, hi)| {
-            direct_span(lo, hi, ctx.selected, ctx.remaining_budget).map(|span| (lo, span))
+        let table_budget = ctx
+            .remaining_budget
+            .saturating_sub(int_group_bytes(q.aggs.len()));
+        let mut index = IntIndex::empty_hash();
+        if let Some((min, span)) = summary_bounds.and_then(|(lo, hi)| {
+            direct_span(lo, hi, ctx.selected, table_budget).map(|span| (lo, span))
         }) {
-            Some((min, span)) => IntIndex::Direct {
-                min,
-                slots: vec![EMPTY_SLOT; span],
-            },
-            None => IntIndex::Hash(FxHashMap::default()),
-        };
+            if let Some(table_bytes) = span.checked_mul(std::mem::size_of::<u32>()) {
+                if let Some(total) = p.bytes.checked_add(table_bytes) {
+                    let charged = match ctx.shared_budget {
+                        Some(budget) => budget.charge(table_bytes).is_ok(),
+                        None => charge(table_bytes, total).is_ok(),
+                    };
+                    if charged {
+                        let mut slots = Vec::new();
+                        if slots.try_reserve_exact(span).is_ok() {
+                            slots.resize(span, EMPTY_SLOT);
+                            p.bytes = total;
+                            index = IntIndex::Direct {
+                                min,
+                                slots,
+                                table_bytes,
+                            };
+                        }
+                    }
+                }
+            }
+        }
         p.groups = Groups::IntKeys(IntGroups::new(index, &q.aggs));
     }
     let Groups::IntKeys(ig) = &mut p.groups else {
@@ -3433,7 +3538,7 @@ fn fold_int_groups(
     // Fast direct-indexed path (zero `row_slots` allocation): contiguous `Selection::Range`,
     // non-null `Int` group column, and `IntIndex::Direct` covers `[g_min, g_max]`.
     let direct_covers = match (&ig.index, summary_bounds, &group_vec.valid, sel) {
-        (IntIndex::Direct { min, slots }, Some((lo, hi)), None, Selection::Range(_)) => {
+        (IntIndex::Direct { min, slots, .. }, Some((lo, hi)), None, Selection::Range(_)) => {
             direct_offset(lo, *min, slots.len()).is_some()
                 && direct_offset(hi, *min, slots.len()).is_some()
         }
@@ -3445,15 +3550,17 @@ fn fold_int_groups(
 
     // General IntGroups path (Hash, nullable Int keys, filtered Mask, or widening Direct):
     // resolve each selected row's slot once into `row_slots`, then fold each aggregate column.
-    if let (IntIndex::Direct { min, slots }, Some((lo, hi))) = (&ig.index, summary_bounds) {
+    if let (IntIndex::Direct { min, slots, .. }, Some((lo, hi))) = (&ig.index, summary_bounds) {
         if direct_offset(lo, *min, slots.len()).is_none()
             || direct_offset(hi, *min, slots.len()).is_none()
         {
-            ig.promote_index_to_hash();
+            ig.promote_index_to_hash(&mut p.bytes, charge)?;
         }
     }
     row_slots.clear();
-    row_slots.reserve(gs.len());
+    row_slots
+        .try_reserve(gs.len())
+        .map_err(|_| LimboError::OutOfMemory)?;
     match (sel, &group_vec.valid) {
         (Selection::Range(_), None) => {
             for (off, &k) in gs.iter().enumerate() {
@@ -3621,7 +3728,7 @@ fn fold_int_groups_direct(
                     s
                 }
             }
-            IntIndex::Hash(_) => {
+            IntIndex::Hash { .. } => {
                 return Err(LimboError::InternalError(
                     "column scan: Direct index unexpectedly changed".into(),
                 ));
@@ -6123,8 +6230,11 @@ mod tests {
         }
     }
 
-    /// AC-T1.8 (W2): high-cardinality `Int` groups respect `Query::budget` and `MemoryBudget`
-    /// identically on both `Direct` and `Hash` paths, returning typed OOM refusals.
+    /// AC-T1.8 (W2): `IntGroups` respects `Query::budget` and `MemoryBudget` across `Direct`,
+    /// `Hash`, sparse-within-span `{0, R-1}` keys, and `Direct -> Hash` / `Generic` promotions:
+    /// `Direct` offset tables and promoted `FxHashMap` tables are charged before allocation,
+    /// tight budgets fall back cleanly from `Direct` to `Hash`, and insufficient budgets return
+    /// typed OOM / `MemoryBudget` refusals.
     #[test]
     fn w2_int_groups_memory_budget_refusal() {
         // Dense keys (eligible for Direct when budget permits) and sparse keys (Hash).
@@ -6172,6 +6282,352 @@ mod tests {
                 );
             }
         }
+
+        // Sparse-within-span `{0, R - 1}` repeated to `R` rows: only 2 distinct groups, yet
+        // `span == R == selected_rows`, so `Direct` allocates `R * size_of::<u32>()` bytes.
+        let r_rows: usize = 2_000;
+        let table_bytes = r_rows * std::mem::size_of::<u32>();
+        let two_group_bytes = int_group_bytes(2) * 2;
+        assert!(
+            table_bytes > two_group_bytes,
+            "Direct table must dwarf two groups so uncharged allocation is unmistakable"
+        );
+        let sparse_endpoints: Vec<Vec<Cell>> = (0..r_rows)
+            .map(|i| {
+                let k = if i % 2 == 0 {
+                    0
+                } else {
+                    i64::try_from(r_rows - 1).unwrap()
+                };
+                vec![Cell::Int(k), Cell::Real(1.5)]
+            })
+            .collect();
+        let flat_endpoints: Vec<(Vec<u8>, Vec<Cell>)> = sparse_endpoints
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (u32::try_from(i).unwrap().to_be_bytes().to_vec(), r.clone()))
+            .collect();
+
+        // 1. Generous budget: Direct table IS allocated and charged to both `MemoryBudget` and
+        // `Partial::bytes`.
+        let generous = table_bytes + int_group_bytes(2) * 16;
+        let q_gen_par = Query {
+            filters: vec![],
+            group: vec![0],
+            aggs: vec![Agg::Count, Agg::Sum(1)],
+            budget: generous,
+            keys: KeyRange::default(),
+        };
+        let want_endpoints = evaluate_rows(&q_gen_par, &flat_endpoints).unwrap();
+        let plan_gen_par = plan_of(std::slice::from_ref(&sparse_endpoints), &q_gen_par);
+        let mem_gen = MemoryBudget::new(generous);
+        let mut costs = MachineCosts::stated(NonZeroUsize::new(2).unwrap(), 1.0, 1.0);
+        let (got_gen, counts_gen, _) = plan_gen_par
+            .run_on_cores(
+                ParallelMode::Off,
+                crate::RealSums::Exact,
+                &mut costs,
+                &mem_gen,
+            )
+            .unwrap();
+        assert_eq!(got_gen, want_endpoints);
+        assert_eq!(counts_gen.granules, 1);
+        assert_eq!(counts_gen.selected, u64::try_from(r_rows).unwrap());
+        assert_eq!(
+            mem_gen.used(),
+            table_bytes + two_group_bytes,
+            "MemoryBudget::used() must include the Direct offset table bytes"
+        );
+
+        let q_gen_ser = Query {
+            aggs: vec![Agg::Count, Agg::SumInOrder(1)],
+            ..q_gen_par.clone()
+        };
+        let plan_gen_ser = plan_of(std::slice::from_ref(&sparse_endpoints), &q_gen_ser);
+        let mut p_ser = plan_gen_ser.empty();
+        plan_gen_ser
+            .run(0..plan_gen_ser.rows(), &mut p_ser)
+            .unwrap();
+        assert_eq!(
+            p_ser.bytes,
+            table_bytes + two_group_bytes,
+            "serial Partial::bytes must include the Direct offset table bytes"
+        );
+        assert_eq!(plan_gen_ser.finish(p_ser).unwrap(), want_endpoints);
+
+        // 2. Tight budget that fits the 2 groups in `Hash` but NOT the `Direct` offset table:
+        // must fall back cleanly to `Hash` on both serial and parallel paths (including when
+        // `Query::budget == usize::MAX` and only `MemoryBudget` is tight).
+        let q_tight_ser = Query {
+            budget: two_group_bytes,
+            ..q_gen_ser.clone()
+        };
+        let plan_tight_ser = plan_of(std::slice::from_ref(&sparse_endpoints), &q_tight_ser);
+        let mut p_tight = plan_tight_ser.empty();
+        plan_tight_ser
+            .run(0..plan_tight_ser.rows(), &mut p_tight)
+            .unwrap();
+        assert_eq!(p_tight.bytes, two_group_bytes);
+        assert_eq!(plan_tight_ser.finish(p_tight).unwrap(), want_endpoints);
+
+        for q_budget in [two_group_bytes, usize::MAX] {
+            let q_tight_par = Query {
+                budget: q_budget,
+                ..q_gen_par.clone()
+            };
+            let plan_tight_par = plan_of(std::slice::from_ref(&sparse_endpoints), &q_tight_par);
+            let mem_tight = MemoryBudget::new(two_group_bytes);
+            let (got_tight, _, _) = plan_tight_par
+                .run_on_cores(
+                    ParallelMode::Off,
+                    crate::RealSums::Exact,
+                    &mut costs,
+                    &mem_tight,
+                )
+                .unwrap();
+            assert_eq!(got_tight, want_endpoints);
+            assert_eq!(
+                mem_tight.used(),
+                two_group_bytes,
+                "fallback to Hash must stay within MemoryBudget (q_budget={q_budget})"
+            );
+        }
+
+        // 3. Budget smaller than the 2 groups must still refuse with OOM / MemoryBudget.
+        let one_group_bytes = int_group_bytes(2);
+        let q_refuse_ser = Query {
+            budget: one_group_bytes,
+            ..q_gen_ser.clone()
+        };
+        assert!(matches!(
+            plan_of(std::slice::from_ref(&sparse_endpoints), &q_refuse_ser).run_all(),
+            Err(LimboError::OutOfMemory)
+        ));
+        let q_refuse_par = Query {
+            budget: one_group_bytes,
+            ..q_gen_par.clone()
+        };
+        assert!(matches!(
+            plan_of(std::slice::from_ref(&sparse_endpoints), &q_refuse_par).run_on_cores(
+                ParallelMode::Off,
+                crate::RealSums::Exact,
+                &mut costs,
+                &MemoryBudget::new(one_group_bytes),
+            ),
+            Err(MorselError::MemoryBudget { .. })
+        ));
+
+        // 4. Multi-worker parallel scan with 4 sparse-endpoint granules and budget for only one
+        // Direct table + groups: workers whose Direct charge is refused fall back cleanly to Hash
+        // without exceeding `MemoryBudget`.
+        let four_chunks = vec![
+            sparse_endpoints.clone(),
+            sparse_endpoints.clone(),
+            sparse_endpoints.clone(),
+            sparse_endpoints.clone(),
+        ];
+        let mut flat_four = Vec::new();
+        for (idx, r) in four_chunks.iter().flatten().enumerate() {
+            flat_four.push((
+                u32::try_from(idx).unwrap().to_be_bytes().to_vec(),
+                r.clone(),
+            ));
+        }
+        let budget_one_direct = table_bytes + int_group_bytes(2) * 16;
+        let q_four = Query {
+            budget: budget_one_direct,
+            ..q_gen_par.clone()
+        };
+        let want_four = evaluate_rows(&q_four, &flat_four).unwrap();
+        let plan_four = plan_of(&four_chunks, &q_four);
+        let mem_four = MemoryBudget::new(budget_one_direct);
+        let mut costs_four = MachineCosts::stated(NonZeroUsize::new(4).unwrap(), 1.0, 1.0);
+        let (got_four, _, _) = plan_four
+            .run_on_cores(
+                ParallelMode::On,
+                crate::RealSums::Exact,
+                &mut costs_four,
+                &mem_four,
+            )
+            .unwrap();
+        assert_eq!(got_four, want_four);
+        assert!(
+            mem_four.used() >= table_bytes + two_group_bytes
+                && mem_four.used() <= budget_one_direct,
+            "multi-worker MemoryBudget used={} must include Direct charge and stay <= {budget_one_direct}",
+            mem_four.used()
+        );
+    }
+
+    /// AC-T1.8 (W2): `promote_index_to_hash` charges the `FxHashMap` entry table to both
+    /// `Query::budget` and `MemoryBudget` before reserving, refuses cleanly when the budget cannot
+    /// fit the promoted table, releases `Direct`'s freed bytes from `Partial::bytes` on promotion
+    /// to `Hash` or `Generic`, and never misreports a post-fallback error as `MemoryBudget`.
+    #[test]
+    fn w2_int_groups_promote_index_and_generic_budget_accounting() {
+        let g1: Vec<Vec<Cell>> = (0..500i64)
+            .map(|i| vec![Cell::Int(i), Cell::Real(i as f64)])
+            .collect();
+        let g2: Vec<Vec<Cell>> = (10_000..10_010i64)
+            .map(|i| vec![Cell::Int(i), Cell::Real(i as f64)])
+            .collect();
+        let chunks = vec![g1.clone(), g2];
+        let mut flat = Vec::new();
+        for (idx, r) in chunks.iter().flatten().enumerate() {
+            flat.push((
+                u32::try_from(idx).unwrap().to_be_bytes().to_vec(),
+                r.clone(),
+            ));
+        }
+        let table_bytes = 500 * std::mem::size_of::<u32>();
+        let hash_bytes = 500 * std::mem::size_of::<(i64, u32)>();
+        let group_bytes_510 = 510 * int_group_bytes(2);
+        let group_bytes_500 = 500 * int_group_bytes(2);
+
+        // 1. Spacious budget: Direct -> Hash promotion charges `hash_bytes` to `MemoryBudget` and
+        // releases `Direct`'s `table_bytes` from `Partial::bytes` once replaced.
+        let generous = table_bytes + hash_bytes + group_bytes_510 + 4_096;
+        let q_par = Query {
+            filters: vec![],
+            group: vec![0],
+            aggs: vec![Agg::Count, Agg::Sum(1)],
+            budget: generous,
+            keys: KeyRange::default(),
+        };
+        let want = evaluate_rows(&q_par, &flat).unwrap();
+        let plan_par = plan_of(&chunks, &q_par);
+        let mem = MemoryBudget::new(generous);
+        let mut costs = MachineCosts::stated(NonZeroUsize::new(2).unwrap(), 1.0, 1.0);
+        let (got, _, _) = plan_par
+            .run_on_cores(ParallelMode::Off, crate::RealSums::Exact, &mut costs, &mem)
+            .unwrap();
+        assert_eq!(got, want);
+        assert_eq!(
+            mem.used(),
+            table_bytes + hash_bytes + group_bytes_510,
+            "MemoryBudget must charge Direct table + promoted Hash table + all 510 groups"
+        );
+
+        let q_ser = Query {
+            aggs: vec![Agg::Count, Agg::SumInOrder(1)],
+            ..q_par.clone()
+        };
+        let plan_ser = plan_of(&chunks, &q_ser);
+        let mut p_ser = plan_ser.empty();
+        plan_ser.run(0..plan_ser.rows(), &mut p_ser).unwrap();
+        assert_eq!(
+            p_ser.bytes,
+            hash_bytes + group_bytes_510,
+            "serial Partial::bytes must drop freed Direct bytes and retain promoted Hash + groups"
+        );
+        assert_eq!(plan_ser.finish(p_ser).unwrap(), want);
+
+        // 2. Budget 1 byte shy of `Direct -> Hash` promotion peak must refuse cleanly BEFORE
+        // allocating the Hash map.
+        let shy = table_bytes + group_bytes_500 + hash_bytes - 1;
+        let q_shy_ser = Query {
+            budget: shy,
+            ..q_ser.clone()
+        };
+        assert!(
+            matches!(
+                plan_of(&chunks, &q_shy_ser).run_all(),
+                Err(LimboError::OutOfMemory)
+            ),
+            "serial promotion 1 byte shy of budget must refuse with OutOfMemory"
+        );
+        let q_shy_par = Query {
+            budget: shy,
+            ..q_par.clone()
+        };
+        assert!(
+            matches!(
+                plan_of(&chunks, &q_shy_par).run_on_cores(
+                    ParallelMode::Off,
+                    crate::RealSums::Exact,
+                    &mut costs,
+                    &MemoryBudget::new(shy),
+                ),
+                Err(MorselError::MemoryBudget { .. })
+            ),
+            "parallel promotion 1 byte shy of budget must refuse with MemoryBudget"
+        );
+
+        // 3. Parallel `Pipeline::merge` promoting `Direct -> Hash` charges `hash_bytes` to the
+        // shared `MemoryBudget` and refuses when 1 byte shy.
+        let table_bytes_g2 = 10 * std::mem::size_of::<u32>();
+        let merge_full = table_bytes + table_bytes_g2 + group_bytes_510 + hash_bytes;
+        let mem_merge_ok = MemoryBudget::new(merge_full);
+        let mut p1 = <Plan<'_> as Pipeline>::empty(&plan_par);
+        let mut p2 = <Plan<'_> as Pipeline>::empty(&plan_par);
+        <Plan<'_> as Pipeline>::run(&plan_par, 0..1, &mut p1, &mem_merge_ok).unwrap();
+        <Plan<'_> as Pipeline>::run(&plan_par, 1..2, &mut p2, &mem_merge_ok).unwrap();
+        <Plan<'_> as Pipeline>::merge(&plan_par, &mut p1, p2, &mem_merge_ok).unwrap();
+        assert_eq!(mem_merge_ok.used(), merge_full);
+        assert_eq!(plan_par.finish(p1).unwrap(), want);
+
+        let mem_merge_shy = MemoryBudget::new(merge_full - 1);
+        let mut p1_shy = <Plan<'_> as Pipeline>::empty(&plan_par);
+        let mut p2_shy = <Plan<'_> as Pipeline>::empty(&plan_par);
+        <Plan<'_> as Pipeline>::run(&plan_par, 0..1, &mut p1_shy, &mem_merge_shy).unwrap();
+        <Plan<'_> as Pipeline>::run(&plan_par, 1..2, &mut p2_shy, &mem_merge_shy).unwrap();
+        assert!(
+            matches!(
+                <Plan<'_> as Pipeline>::merge(&plan_par, &mut p1_shy, p2_shy, &mem_merge_shy),
+                Err(MorselError::MemoryBudget { .. })
+            ),
+            "Pipeline::merge Direct -> Hash promotion 1 byte shy must refuse with MemoryBudget"
+        );
+
+        // 4. Direct -> Generic promotion on a non-Int group key frees Direct's bytes from
+        // `Partial::bytes` so `Partial::bytes` matches `Generic`'s exact live group bytes.
+        let g_text = vec![vec![Cell::Text(b"z".to_vec()), Cell::Real(1.0)]];
+        let mixed_chunks = vec![g1, g_text];
+        let q_mixed = Query {
+            budget: usize::MAX,
+            ..q_ser.clone()
+        };
+        let plan_mixed = plan_of(&mixed_chunks, &q_mixed);
+        let mut p_mixed = plan_mixed.empty();
+        plan_mixed.run(0..plan_mixed.rows(), &mut p_mixed).unwrap();
+        let text_key_bytes = key_bytes(&Key(vec![Cell::Text(b"z".to_vec())]), 2);
+        assert_eq!(
+            p_mixed.bytes,
+            group_bytes_500 + text_key_bytes,
+            "Direct -> Generic promotion must release Direct table bytes from Partial::bytes"
+        );
+
+        // 5. Speculative Direct charge refusal falling back to Hash must NOT poison `refused` if a
+        // later non-budget error (`IntegerOverflow` / midway overflow) occurs in the same run.
+        let mut overflow_rows: Vec<Vec<Cell>> = (0..500usize)
+            .map(|i| {
+                let k = if i % 2 == 0 { 0 } else { 499 };
+                vec![Cell::Int(k), Cell::Int(0)]
+            })
+            .collect();
+        overflow_rows[0][1] = Cell::Int(i64::MAX);
+        overflow_rows[2][1] = Cell::Int(1);
+        let q_ovf = Query {
+            filters: vec![],
+            group: vec![0],
+            aggs: vec![Agg::Sum(1)],
+            budget: usize::MAX,
+            keys: KeyRange::default(),
+        };
+        let plan_ovf = plan_of(std::slice::from_ref(&overflow_rows), &q_ovf);
+        let tiny_mem = MemoryBudget::new(int_group_bytes(1) * 4);
+        let err = plan_ovf
+            .run_on_cores(
+                ParallelMode::Off,
+                crate::RealSums::Exact,
+                &mut costs,
+                &tiny_mem,
+            )
+            .unwrap_err();
+        assert!(
+            !matches!(err, MorselError::MemoryBudget { .. }),
+            "post-fallback overflow must never be misreported as MemoryBudget: got {err:?}"
+        );
     }
 
     /// AC-T1.8 (W2): binary-search granule range pruning and boundary-granule `KeyColumn` binary

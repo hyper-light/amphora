@@ -4080,6 +4080,114 @@ mod tests {
         }
     }
 
+    /// AC-T1.8 (W2): non-vacuity proof that all W2 columnar shapes — dense `Int` `GROUP BY`
+    /// (`Direct`), extreme `i64::MIN`/`i64::MAX` & `NULL` keys (`Hash`), mixed `Int`/`Real` equal
+    /// keys (`1` vs `1.0`), boundary-granule `BETWEEN` ranges, unfiltered `COUNT(*)`, and
+    /// `SUM(CASE ...)` — execute on the columnar copy with zero declines (`after.copy == before.copy + 1`,
+    /// `after.rows == before.rows`, `after.skipped() == before.skipped()`, nonzero `granules` and
+    /// `granule_rows`) and match the undeclared serial loop bit for bit under both `Serial` and
+    /// `Exact`.
+    #[test]
+    fn w2_typed_int_range_and_mixed_shapes_execute_on_copy_without_declines() {
+        let queries: [(&str, &str, Vec<Value>); 7] = [
+            ("unfiltered_count", "SELECT COUNT(*) FROM items", vec![]),
+            (
+                "dense_int_group_by",
+                "SELECT dense_grp, COUNT(*), AVG(price), MAX(qty) FROM items GROUP BY dense_grp ORDER BY dense_grp",
+                vec![],
+            ),
+            (
+                "mixed_extreme_null_group_by",
+                "SELECT grp, COUNT(*), AVG(price), MAX(qty) FROM items GROUP BY grp ORDER BY grp",
+                vec![],
+            ),
+            (
+                "boundary_range_group_by",
+                "SELECT grp, COUNT(*), SUM(price) FROM items WHERE id BETWEEN ? AND ? GROUP BY grp ORDER BY grp",
+                vec![Value::from_i64(1990), Value::from_i64(2007)],
+            ),
+            (
+                "boundary_range_ungrouped",
+                "SELECT SUM(price), AVG(qty), MIN(created), MAX(created) FROM items WHERE id BETWEEN ? AND ?",
+                vec![Value::from_i64(500), Value::from_i64(1499)],
+            ),
+            (
+                "boundary_range_case",
+                "SELECT SUM(CASE WHEN flag THEN price ELSE 0 END), SUM(CASE WHEN qty > 50 THEN 1 ELSE 0 END) \
+                 FROM items WHERE id BETWEEN ? AND ?",
+                vec![Value::from_i64(1995), Value::from_i64(2007)],
+            ),
+            (
+                "mixed_equal_int_real_keys",
+                "SELECT grp, COUNT(*), SUM(price) FROM items WHERE id BETWEEN ? AND ? GROUP BY grp ORDER BY grp",
+                vec![Value::from_i64(2006), Value::from_i64(2007)],
+            ),
+        ];
+
+        for mode in [crate::RealSums::Serial, crate::RealSums::Exact] {
+            let (_a, on) = connect();
+            let (_b, off) = connect();
+            for (c, declared) in [(&on, true), (&off, false)] {
+                c.set_real_sums(mode);
+                create(
+                    c,
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, dense_grp INTEGER, grp, \
+                     price REAL, qty INTEGER, flag INTEGER, created INTEGER)",
+                    declared,
+                );
+                c.execute(
+                    "INSERT INTO items SELECT value, value % 50, value % 50, \
+                     (value % 997) * 0.01 + 0.1, value % 100, value % 2, 1700000000 + value * 3 \
+                     FROM generate_series(1, 2000)",
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO items VALUES \
+                     (2001, 1, -9223372036854775808, 1.25, 10, 1, 1), \
+                     (2002, 2, 9223372036854775807, 2.5, 20, 0, 2), \
+                     (2003, 3, NULL, 3.75, 30, 1, 3), \
+                     (2004, 4, -9223372036854775808, -0.0, 40, 1, 4), \
+                     (2005, 5, 9223372036854775807, 0.1, 50, 1, 5), \
+                     (2006, 6, 1.0, 4.5, 60, 1, 6), \
+                     (2007, 7, 1, 5.5, 70, 0, 7)",
+                )
+                .unwrap();
+            }
+            slow_rows(&on);
+
+            // Rent and buy the copy before measuring every shape's non-vacuity.
+            for _ in 0..3 {
+                let _ = rows(&on, "SELECT COUNT(*) FROM items");
+            }
+            for (label, sql, params) in &queries {
+                let want = bound(&off, sql, params);
+                assert!(!want.is_empty(), "{mode:?} {label}");
+                let before = copies(&on).counts();
+                let got = bound(&on, sql, params);
+                let after = copies(&on).counts();
+                assert_eq!(
+                    after.copy,
+                    before.copy + 1,
+                    "{mode:?} {label} must execute on the columnar copy: before={before:?} after={after:?}"
+                );
+                assert_eq!(
+                    after.rows, before.rows,
+                    "{mode:?} {label} must not decline to rows: before={before:?} after={after:?}"
+                );
+                assert_eq!(
+                    after.skipped(),
+                    before.skipped(),
+                    "{mode:?} {label} must not skip: before={before:?} after={after:?}"
+                );
+                assert!(
+                    after.granules > before.granules && after.granule_rows > before.granule_rows,
+                    "{mode:?} {label} must scan nonzero granules/rows: before={before:?} after={after:?}"
+                );
+                assert_eq!(bits(&got), bits(&want), "{mode:?} {label}");
+            }
+        }
+    }
+
     fn root(conn: &Arc<crate::Connection>) -> i64 {
         match rows(conn, "SELECT rootpage FROM sqlite_schema WHERE name = 't'")
             .first()

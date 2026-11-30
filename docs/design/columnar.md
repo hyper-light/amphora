@@ -212,11 +212,14 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    with another's (`columns/scan.rs`, `Agg::SumInOrder`). Ungrouped queries resolve their single
    accumulator vector once per granule and fold typed column slices directly; single-column integer
    `GROUP BY` queries fold into a dense slot table backed by a direct offset array when the granule's
-   key span fits within both the scanned row count and the statement's remaining `MemoryBudget` (and
-   a hash map otherwise, promoting seamlessly to the generic `BTreeMap` if a mixed or non-integer
-   group key appears); key-range scans binary-search sorted blocks, granules, and boundary-granule
-   keys to skip selection masks whenever no column filter is present, letting unfiltered `COUNT(*)`
-   run in `O(granules)` time. What the copy can't answer exactly reads the rows, counted with its
+   key span fits within both the scanned row count and the statement's remaining `MemoryBudget`,
+   charging the offset table to `MemoryBudget` / `Query::budget` before fallible reservation and
+   falling back to a hash map if refused (charging the hash map before fallible reservation when a
+   wider granule promotes from direct indexing to hashing, and promoting seamlessly to the generic
+   `BTreeMap` if a mixed or non-integer group key appears); key-range scans binary-search sorted
+   blocks, granules, and boundary-granule keys to skip selection masks whenever no column filter is
+   present, letting unfiltered `COUNT(*)` run in `O(granules)` time. What the copy can't answer
+   exactly reads the rows, counted with its
    reason: text or a blob in a column it sums or tests for truth (SQLite takes their numeric prefix),
    a transaction that wrote, a snapshot no generation answers, groups past the statement's memory.
 

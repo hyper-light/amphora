@@ -7954,7 +7954,7 @@ fn kbn_correction(s: f64, r: f64, t: f64) -> f64 {
     }
 }
 
-const KBN_EXACT_INTEGER_LIMIT: u64 = 1 << 52;
+pub(crate) const KBN_EXACT_INTEGER_LIMIT: u64 = 1 << 52;
 
 /// Add a (possibly large) integer to the running float sum. An integer big
 /// enough to lose precision as a single f64 is split into a high and a low
