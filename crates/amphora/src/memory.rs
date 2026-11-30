@@ -9,8 +9,8 @@
 //! The parsers are pure, so tests give them each file's text; [`limit`] reads the files.
 
 use amphora_api::Refusal;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 mod wait;
@@ -436,6 +436,14 @@ impl Readings for System {
     }
 }
 
+type PressureHook = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct QueueHooks {
+    next_id: u64,
+    hooks: Vec<(u64, PressureHook)>,
+}
+
 /// The process's memory budget (MB.1): its limit, read where it runs, shared out to each [`Use`]
 /// as that use's measured bytes. Each use charges what it holds as it takes it ([`Budget::take`])
 /// and gives it back as it lets it go; a use's room is the limit less what everything else holds,
@@ -448,6 +456,52 @@ pub struct Budget {
     streams: [AtomicU64; 5],
     /// The holders waiting for room ([`Budget::take_until`]).
     waiters: Arc<Waiters>,
+    /// Callers currently blocked or trying past tight room in [`Budget::take_until`], so stores
+    /// holding uncommitted [`Use::Queues`] charges commit and release them promptly.
+    queue_waiters: AtomicU64,
+    /// Registered store callbacks woken outside every budget lock when room is tight.
+    queue_hooks: Mutex<QueueHooks>,
+}
+
+/// Deregisters a [`Budget::on_queue_pressure`] callback once, either explicitly or on drop.
+pub(crate) struct QueuePressureRegistration {
+    budget: Arc<Budget>,
+    id: u64,
+    active: AtomicBool,
+}
+
+impl QueuePressureRegistration {
+    pub(crate) fn unregister(&self) {
+        if self.active.swap(false, Ordering::AcqRel) {
+            self.budget.remove_queue_hook(self.id);
+        }
+    }
+}
+
+impl Drop for QueuePressureRegistration {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
+struct QueueWaitGuard<'a>(&'a Budget);
+
+impl<'a> QueueWaitGuard<'a> {
+    fn enter(budget: &'a Budget) -> Self {
+        budget.queue_waiters.fetch_add(1, Ordering::SeqCst);
+        Self(budget)
+    }
+}
+
+impl Drop for QueueWaitGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .queue_waiters
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
 }
 
 /// One stream of a use's that may hold a charge at any moment while it lives (a backup's base copy,
@@ -536,7 +590,75 @@ impl Budget {
             held: Default::default(),
             streams: Default::default(),
             waiters: Waiters::new(),
+            queue_waiters: AtomicU64::new(0),
+            queue_hooks: Mutex::default(),
         })
+    }
+
+    /// Registers `wake` to be invoked outside every budget lock whenever [`Budget::take_until`]
+    /// encounters tight room so uncommitted [`Use::Queues`] charges commit and release promptly.
+    pub(crate) fn on_queue_pressure(
+        self: &Arc<Self>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> QueuePressureRegistration {
+        let id = {
+            let mut state = self
+                .queue_hooks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            state.hooks.push((id, Arc::new(wake)));
+            id
+        };
+        QueuePressureRegistration {
+            budget: Arc::clone(self),
+            id,
+            active: AtomicBool::new(true),
+        }
+    }
+
+    fn remove_queue_hook(&self, id: u64) {
+        let mut state = self
+            .queue_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = state.hooks.iter().position(|(each, _)| *each == id) {
+            state.hooks.swap_remove(pos);
+        }
+    }
+
+    /// Callers currently blocked or trying past tight room in [`Budget::take_until`].
+    #[must_use]
+    pub(crate) fn queue_waiters(&self) -> u64 {
+        self.queue_waiters.load(Ordering::SeqCst)
+    }
+
+    /// Wakes every registered store outside all budget locks.
+    fn notify_queue_pressure(&self) {
+        let hooks: Vec<PressureHook> = {
+            let state = self
+                .queue_hooks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state
+                .hooks
+                .iter()
+                .map(|(_, hook)| Arc::clone(hook))
+                .collect()
+        };
+        for hook in hooks {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_hooks_len(&self) -> usize {
+        self.queue_hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hooks
+            .len()
     }
 
     /// The counter of what `used` holds.
@@ -609,7 +731,18 @@ impl Budget {
     /// `bytes` more held by `used`, refused typed (past its room, [`Refusal::TooLarge`] naming the
     /// use and the room) when they would pass it.
     pub fn take(self: &Arc<Self>, used: Use, bytes: u64) -> Result<Charge, Refusal> {
-        self.hold(used, bytes)?;
+        if let Err(refusal) = self.hold(used, bytes) {
+            if matches!(refusal, Refusal::TooLarge { .. })
+                && self
+                    .readings
+                    .read()
+                    .limit
+                    .is_some_and(|limit| bytes <= limit)
+            {
+                self.notify_queue_pressure();
+            }
+            return Err(refusal);
+        }
         Ok(Charge {
             budget: Arc::clone(self),
             used,
@@ -651,9 +784,25 @@ impl Budget {
     ) -> Result<Charge, Refusal> {
         // Room found takes no lock, as Linux's `wait_event` looks before it joins the queue
         // (include/linux/wait.h); the look under the lock below is the one a give can't slip past.
-        if let Ok(charge) = self.take(used, bytes) {
-            return Ok(charge);
+        if self.hold(used, bytes).is_ok() {
+            return Ok(Charge {
+                budget: Arc::clone(self),
+                used,
+                bytes,
+            });
         }
+        // Wake stores holding uncommitted `Use::Queues` charges before entering `Waiters::until`
+        // (holding no budget lock so `queue_hooks` and `waiters.told` never nest with store locks).
+        let can_fit = self
+            .readings
+            .read()
+            .limit
+            .is_some_and(|limit| bytes <= limit);
+        let _pressure = can_fit.then(|| {
+            let guard = QueueWaitGuard::enter(self);
+            self.notify_queue_pressure();
+            guard
+        });
         Waiters::until(
             &self.waiters,
             until,

@@ -969,3 +969,902 @@ fn a_sender_told_durable_that_sends_nothing_more_holds_no_flush() {
     });
     assert_eq!(held.began(), 2);
 }
+
+/// Multi-flush gate for concurrency tests: holds any chosen 1-based flush numbers until released
+/// individually, with `Condvar` barriers and zero sleeps.
+struct FlushGate {
+    state: std::sync::Mutex<FlushGateState>,
+    moved: std::sync::Condvar,
+}
+
+struct FlushGateState {
+    began: u64,
+    held: std::collections::HashSet<u64>,
+}
+
+impl FlushGate {
+    fn holding(flushes: impl IntoIterator<Item = u64>) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(FlushGateState {
+                began: 0,
+                held: flushes.into_iter().collect(),
+            }),
+            moved: std::sync::Condvar::new(),
+        })
+    }
+
+    fn plain_flush(self: &Arc<Self>) -> Flush {
+        let me = Arc::clone(self);
+        Box::new(move || {
+            me.enter();
+            Ok(())
+        })
+    }
+
+    fn settled_flush(self: &Arc<Self>) -> amphora::store::SettledFlush {
+        let me = Arc::clone(self);
+        Box::new(move |settle| {
+            me.enter();
+            settle(Ok(()));
+            Ok(())
+        })
+    }
+
+    fn enter(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.began += 1;
+        let id = s.began;
+        self.moved.notify_all();
+        while s.held.contains(&id) {
+            s = self.moved.wait(s).unwrap();
+        }
+    }
+
+    fn wait_began(&self, n: u64) {
+        let deadline = soon();
+        let mut s = self.state.lock().unwrap();
+        while s.began < n {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for flush {n} to begin (at {})",
+                s.began
+            );
+            s = self.moved.wait_timeout(s, left).unwrap().0;
+        }
+    }
+
+    fn release(&self, id: u64) {
+        self.state.lock().unwrap().held.remove(&id);
+        self.moved.notify_all();
+    }
+
+    fn release_all(&self) {
+        self.state.lock().unwrap().held.clear();
+        self.moved.notify_all();
+    }
+
+    fn hold(&self, id: u64) {
+        self.state.lock().unwrap().held.insert(id);
+    }
+
+    fn began(&self) -> u64 {
+        self.state.lock().unwrap().began
+    }
+}
+
+/// Commit watcher backed by a `Condvar` so tests can wait on exact commit counts without calling
+/// `read()` or `committed()` (which themselves wake the writer).
+struct CommitWatch {
+    count: std::sync::Mutex<usize>,
+    moved: std::sync::Condvar,
+}
+
+impl CommitWatch {
+    fn attach<E: Engine>(store: &Store<E>) -> Arc<Self> {
+        let watch = Arc::new(Self {
+            count: std::sync::Mutex::new(0),
+            moved: std::sync::Condvar::new(),
+        });
+        let told = Arc::clone(&watch);
+        store.on_commit(Box::new(move || {
+            let mut n = told.count.lock().unwrap();
+            *n += 1;
+            told.moved.notify_all();
+            true
+        }));
+        watch
+    }
+
+    fn wait_at_least(&self, target: usize) {
+        let deadline = soon();
+        let mut n = self.count.lock().unwrap();
+        while *n < target {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for commit count {target} (at {})",
+                *n
+            );
+            n = self.moved.wait_timeout(n, left).unwrap().0;
+        }
+    }
+}
+
+/// Lightweight in-memory engine supporting configurable `row_bytes` (including `0`, matching
+/// `Database`'s `Local`), `Flusher::Plain`, `Flusher::Settled`, or no flusher (`total_flushers = 0`),
+/// plus real reader connections so `read()` / `read_committed()` never fall back to `Msg::Run`.
+struct MemRow {
+    key: String,
+    val: i64,
+    bytes: usize,
+}
+
+type MemRows = Arc<std::sync::Mutex<Vec<(String, i64)>>>;
+
+struct MemEngine {
+    rows: MemRows,
+    plain: Option<Arc<FlushGate>>,
+    settled: Option<Arc<FlushGate>>,
+}
+
+impl MemEngine {
+    fn new(plain: Option<Arc<FlushGate>>, settled: Option<Arc<FlushGate>>) -> (Self, MemRows) {
+        let rows = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Self {
+                rows: Arc::clone(&rows),
+                plain,
+                settled,
+            },
+            rows,
+        )
+    }
+}
+
+impl Engine for MemEngine {
+    type Row = MemRow;
+    type Reader = MemRows;
+
+    fn key(row: &MemRow) -> &str {
+        &row.key
+    }
+
+    fn row_bytes(row: &MemRow) -> usize {
+        row.bytes
+    }
+
+    fn apply(&mut self, rows: &[MemRow]) -> anyhow::Result<usize> {
+        let mut guard = self.rows.lock().unwrap();
+        for r in rows {
+            guard.push((r.key.clone(), r.val));
+        }
+        Ok(rows.len())
+    }
+
+    fn flusher(&self) -> Option<Flush> {
+        self.plain.as_ref().map(FlushGate::plain_flush)
+    }
+
+    fn settled_flusher(&self) -> Option<amphora::store::SettledFlush> {
+        self.settled.as_ref().map(FlushGate::settled_flush)
+    }
+
+    fn opener(&self) -> Option<Opener<Self::Reader>> {
+        let rows = Arc::clone(&self.rows);
+        Some(Arc::new(move || Ok(Arc::clone(&rows))))
+    }
+}
+
+fn mem_row(key: &str, val: i64, bytes: usize) -> MemRow {
+    MemRow {
+        key: key.to_owned(),
+        val,
+        bytes,
+    }
+}
+
+fn mem_count(store: &Store<MemEngine>, key: Option<&str>) -> usize {
+    let owned = key.map(str::to_owned);
+    let owned_w = owned.clone();
+    store
+        .read(
+            key,
+            soon(),
+            move |r| {
+                let guard = r.lock().unwrap();
+                Ok(match &owned {
+                    Some(k) => guard.iter().filter(|(rk, _)| rk == k).count(),
+                    None => guard.len(),
+                })
+            },
+            move |e| {
+                let guard = e.rows.lock().unwrap();
+                Ok(match &owned_w {
+                    Some(k) => guard.iter().filter(|(rk, _)| rk == k).count(),
+                    None => guard.len(),
+                })
+            },
+        )
+        .unwrap()
+}
+
+/// Serializes the tight-`Use::Queues` tests inside this binary so they do not interfere with each
+/// other if `cargo test` runs tests in parallel, while leaving `1/3` of system memory untouched for
+/// every normal test.
+static BUDGET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn tight_queue_chunk() -> usize {
+    let room = amphora::memory::process()
+        .room(amphora::memory::Use::Queues)
+        .unwrap();
+    assert!(
+        room >= 1024,
+        "process queue room too small for test: {room}"
+    );
+    usize::try_from((room / 3) * 2).unwrap()
+}
+
+/// W3B Hazard 1 (AC-T1.1.1, T-T1.1.2): intra-flush writes coalesce into one commit per flush on
+/// both `flushers = 1` and `flushers = 2`, under both `Flusher::Plain` and `Flusher::Settled`.
+#[test]
+fn w3b_coalesces_intra_flush_writes_to_one_commit_per_flush_for_one_and_two_flushers() {
+    // 1. Flusher::Plain over real SQLite `Events`, flushers = 1 and flushers = 2.
+    for flushers in [1usize, 2usize] {
+        let held = FlushGate::holding(1..=u64::try_from(flushers).unwrap());
+        let lab = lab(
+            Config {
+                flushers,
+                ..Config::default()
+            },
+            Some(held.plain_flush()),
+        );
+        let store = &lab.store;
+        for f in 1..=u64::try_from(flushers).unwrap() {
+            store
+                .put(vec![row(&format!("seed{f}"), i64::try_from(f).unwrap())])
+                .unwrap();
+            held.wait_began(f);
+        }
+        assert_eq!(store.counters().commits, u64::try_from(flushers).unwrap());
+
+        let mut last = None;
+        for seq in 0..16 {
+            last = Some(store.put(vec![row("coal", seq)]).unwrap());
+            // Real reader SQLite work separates puts without sleeping and without waking writer.
+            let seen = store
+                .read_committed(
+                    soon(),
+                    |r| count_on(r, "seed1"),
+                    |e| count_on(&mut e.db, "seed1"),
+                )
+                .unwrap();
+            assert_eq!(seen, 1);
+        }
+        assert_eq!(
+            store.counters().commits,
+            u64::try_from(flushers).unwrap(),
+            "flushers={flushers}: writes arriving while all flushers are busy must stay coalesced"
+        );
+
+        held.release(1);
+        let expected_commits = u64::try_from(flushers).unwrap() + 1;
+        held.wait_began(expected_commits);
+        held.release_all();
+        store.durable(last.as_ref().unwrap(), soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        assert_eq!(store.counters().commits, expected_commits);
+        assert_eq!(held.began(), expected_commits);
+        assert_eq!(count(store, "coal"), 16);
+    }
+
+    // 2. Flusher::Settled on both flushers = 1 and flushers = 2.
+    for flushers in [1usize, 2usize] {
+        let held = FlushGate::holding(1..=u64::try_from(flushers).unwrap());
+        let (engine, rows) = MemEngine::new(None, Some(Arc::clone(&held)));
+        let store = Store::start(
+            engine,
+            Config {
+                flushers,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        for f in 1..=u64::try_from(flushers).unwrap() {
+            store
+                .put(vec![mem_row(
+                    &format!("s{f}"),
+                    i64::try_from(f).unwrap(),
+                    0,
+                )])
+                .unwrap();
+            held.wait_began(f);
+        }
+        let mut last = None;
+        for seq in 0..16 {
+            last = Some(store.put(vec![mem_row("k", seq, 0)]).unwrap());
+            let _ = store
+                .read_committed(
+                    soon(),
+                    |r| Ok(r.lock().unwrap().len()),
+                    |e| Ok(e.rows.lock().unwrap().len()),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.counters().commits,
+            u64::try_from(flushers).unwrap(),
+            "settled flushers={flushers}: writes must stay coalesced while all flushers run"
+        );
+        held.release(1);
+        let expected = u64::try_from(flushers).unwrap() + 1;
+        held.wait_began(expected);
+        held.release_all();
+        store.durable(last.as_ref().unwrap(), soon()).unwrap();
+        store.sync(soon()).unwrap();
+        assert_eq!(store.counters().commits, expected);
+        assert_eq!(held.began(), expected);
+        assert_eq!(rows.lock().unwrap().len(), flushers + 16);
+    }
+}
+
+/// W3B Hazard 2 (AC-T1.1.1): with `flushers = 2` and only 1 flusher busy, the writer must NOT
+/// coalesce or delay — it commits immediately so the idle flusher starts flush 2 right away.
+#[test]
+fn w3b_multi_flusher_idle_commits_and_flushes_without_delay() {
+    let held = FlushGate::holding([1]);
+    let lab = lab(
+        Config {
+            flushers: 2,
+            ..Config::default()
+        },
+        Some(held.plain_flush()),
+    );
+    let store = &lab.store;
+    store.put(vec![row("first", 1)]).unwrap();
+    held.wait_began(1);
+    assert_eq!(store.counters().commits, 1);
+
+    // Flusher 1 is held, Flusher 2 is idle: second put must commit and start flush 2 immediately
+    // without any read/committed wakeup and while flush 1 is still held.
+    let second = store.put(vec![row("second", 1)]).unwrap();
+    held.wait_began(2);
+    assert_eq!(store.counters().commits, 2);
+
+    held.release_all();
+    store.durable(&second, soon()).unwrap();
+    assert_eq!(count(store, "first"), 1);
+    assert_eq!(count(store, "second"), 1);
+}
+
+/// W3B Hazard 3 (AC-T1.1.1): key-scoped and global RYW reads (`read`, `committed`) arriving right
+/// after `Msg::Rows` parks in `pending` wake the writer immediately with zero lost wakeups, while
+/// reads of unrelated keys do not break coalescing.
+#[test]
+fn w3b_ryw_read_and_read_key_wake_parked_writes_with_zero_lost_wakeup() {
+    let held = FlushGate::holding([1]);
+    let lab = lab(Config::default(), Some(held.plain_flush()));
+    let store = &lab.store;
+    store.put(vec![row("seed", 0)]).unwrap();
+    held.wait_began(1);
+    assert_eq!(store.counters().commits, 1);
+
+    // Put key "a" while flush 1 is held; reading an unrelated key must return immediately and must
+    // not force "a" to commit.
+    store.put(vec![row("a", 1)]).unwrap();
+    assert_eq!(count(store, "unrelated"), 0);
+    assert_eq!(store.counters().commits, 1);
+
+    // Key-scoped RYW on "a" wakes writer immediately while flush 1 is still held.
+    assert_eq!(count(store, "a"), 1);
+    assert_eq!(store.counters().commits, 2);
+
+    // Global RYW (`read(None)`) wakes writer immediately while flush 1 is still held.
+    store.put(vec![row("b", 1)]).unwrap();
+    let seen_b = store
+        .read(
+            None,
+            soon(),
+            |r| count_on(r, "b"),
+            |e| count_on(&mut e.db, "b"),
+        )
+        .unwrap();
+    assert_eq!(seen_b, 1);
+    assert_eq!(store.counters().commits, 3);
+
+    // Stress 64 rapid put -> RYW read pairs while flush 1 stays held: zero lost wakeups.
+    for i in 0..64 {
+        let key = format!("ryw_{i}");
+        store.put(vec![row(&key, i)]).unwrap();
+        if i % 2 == 0 {
+            assert_eq!(count(store, &key), 1, "lost key-scoped RYW wakeup at {i}");
+        } else {
+            store.committed(None, soon()).unwrap();
+            let kw = key.clone();
+            let got = store
+                .read_committed(
+                    soon(),
+                    |r| count_on(r, &key),
+                    move |e| count_on(&mut e.db, &kw),
+                )
+                .unwrap();
+            assert_eq!(got, 1, "lost global RYW wakeup at {i}");
+        }
+    }
+
+    held.release_all();
+    store.sync(soon()).unwrap();
+}
+
+/// W3B Hazard 4 (AC-T1.1.1): `durable()` and `sync()` wait for durability without breaking
+/// intra-flush coalescing while all flushers are busy, whereas `read()` / `committed()` wake the
+/// writer immediately for committed visibility.
+#[test]
+fn w3b_durable_and_sync_preserve_coalescing_while_read_wakes_immediately() {
+    let held = FlushGate::holding([1]);
+    let lab = lab(Config::default(), Some(held.plain_flush()));
+    let store = &lab.store;
+    store.put(vec![row("p", 0)]).unwrap();
+    held.wait_began(1);
+    assert_eq!(store.counters().commits, 1);
+
+    let t1 = store.put(vec![row("d1", 1)]).unwrap();
+    let t2 = store.put(vec![row("d2", 1)]).unwrap();
+
+    std::thread::scope(|s| {
+        let s1 = store.clone();
+        let t1_c = t1.clone();
+        let wait_durable = s.spawn(move || s1.durable(&t1_c, soon()));
+        let s2 = store.clone();
+        let wait_sync = s.spawn(move || s2.sync(soon()));
+
+        // Put a third batch separated by real reader work while durable() and sync() are waiting:
+        // coalescing must remain intact (commits stays 1) until flush 1 finishes.
+        for _ in 0..4 {
+            let _ = store
+                .read_committed(soon(), |r| count_on(r, "p"), |e| count_on(&mut e.db, "p"))
+                .unwrap();
+        }
+        let t3 = store.put(vec![row("d3", 1)]).unwrap();
+        for _ in 0..4 {
+            let _ = store
+                .read_committed(soon(), |r| count_on(r, "p"), |e| count_on(&mut e.db, "p"))
+                .unwrap();
+        }
+        assert_eq!(
+            store.counters().commits,
+            1,
+            "durable() and sync() must not break intra-flush coalescing while flush 1 runs"
+        );
+
+        held.release(1);
+        wait_durable.join().unwrap().unwrap();
+        wait_sync.join().unwrap().unwrap();
+        store.durable(&t2, soon()).unwrap();
+        store.durable(&t3, soon()).unwrap();
+    });
+    assert_eq!(store.counters().commits, 2);
+    assert_eq!(held.began(), 2);
+
+    // Part B: while flush 3 is held and durable() is waiting on "d4", a key-scoped read of "d4"
+    // must commit and return immediately while durable() keeps waiting for flush 3 + flush 4.
+    held.hold(3);
+    store.put(vec![row("p2", 0)]).unwrap();
+    held.wait_began(3);
+    assert_eq!(store.counters().commits, 3);
+
+    let t4 = store.put(vec![row("d4", 1)]).unwrap();
+    std::thread::scope(|s| {
+        let sd = store.clone();
+        let t4_c = t4.clone();
+        let wait_durable = s.spawn(move || sd.durable(&t4_c, soon()));
+        let _ = store
+            .read_committed(soon(), |r| count_on(r, "p2"), |e| count_on(&mut e.db, "p2"))
+            .unwrap();
+        assert_eq!(store.counters().commits, 3);
+
+        // RYW read commits "d4" immediately while flush 3 is still held.
+        assert_eq!(count(store, "d4"), 1);
+        assert_eq!(store.counters().commits, 4);
+        assert!(
+            !wait_durable.is_finished(),
+            "durable() must still wait for flush 4 even after read() forced commit"
+        );
+
+        held.release(3);
+        wait_durable.join().unwrap().unwrap();
+    });
+}
+
+/// W3B Hazard 5 (AC-T1.1.1): concurrent writers, key-scoped readers, global readers, `Msg::Run`
+/// jobs, and multiple flushers complete with zero deadlocks and exact final state.
+#[test]
+fn w3b_lock_order_stress_concurrent_writers_readers_flushers_and_runs() {
+    let lab = lab(
+        Config {
+            flushers: 2,
+            ..Config::default()
+        },
+        None,
+    );
+    let store = &lab.store;
+    let writers = 6usize;
+    let per_writer = 25i64;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let mut readers = Vec::new();
+        for r in 0..4 {
+            let store = store.clone();
+            let stop = Arc::clone(&stop);
+            readers.push(s.spawn(move || {
+                let key = format!("s{}", r % writers);
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = count(&store, &key);
+                    store.committed(Some(&key), soon()).unwrap();
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let store = store.clone();
+            let stop = Arc::clone(&stop);
+            readers.push(s.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    store.committed(None, soon()).unwrap();
+                    let _ = store
+                        .read_committed(
+                            soon(),
+                            |r| count_on(r, "s0"),
+                            |e| count_on(&mut e.db, "s0"),
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+        let stop_run = Arc::clone(&stop);
+        let run_store = store.clone();
+        readers.push(s.spawn(move || {
+            while !stop_run.load(Ordering::Relaxed) {
+                let _ = run_store
+                    .run(soon(), |e| count_on(&mut e.db, "s0"))
+                    .unwrap();
+            }
+        }));
+
+        let mut writer_handles = Vec::new();
+        for w in 0..writers {
+            let store = store.clone();
+            writer_handles.push(s.spawn(move || {
+                let key = format!("s{w}");
+                for seq in 0..per_writer {
+                    let ticket = if seq % 3 == 0 {
+                        store.put_wait(vec![row(&key, seq)], soon()).unwrap()
+                    } else {
+                        store.put(vec![row(&key, seq)]).unwrap()
+                    };
+                    if seq % 4 == 0 {
+                        store.durable(&ticket, soon()).unwrap();
+                    }
+                }
+            }));
+        }
+        for handle in writer_handles {
+            handle.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for handle in readers {
+            handle.join().unwrap();
+        }
+    });
+
+    store.sync(soon()).unwrap();
+    for w in 0..writers {
+        assert_eq!(count(store, &format!("s{w}")), per_writer);
+    }
+    assert_eq!(store.counters().dropped, 0);
+}
+
+/// W3B Hazard 6 (MB.1, Race 1): non-waiting `Store::put()` hitting `Refused::Full` on tight
+/// `Use::Queues` wakes the writer so uncommitted `pending` charges commit and release promptly
+/// while flushers are still busy.
+#[test]
+fn w3b_non_waiting_put_under_tight_queues_wakes_writer_to_release_pending() {
+    let _budget_guard = BUDGET_LOCK.lock().unwrap();
+    let each = tight_queue_chunk();
+    let held = FlushGate::holding([1]);
+    let (engine, rows) = MemEngine::new(Some(Arc::clone(&held)), None);
+    let store = Store::start(engine, Config::default()).unwrap();
+    let watch = CommitWatch::attach(&store);
+
+    store.put(vec![mem_row("seed", 0, 0)]).unwrap();
+    held.wait_began(1);
+    watch.wait_at_least(1);
+
+    // Park a charged batch in `pending` while flush 1 is held.
+    let t1 = store.put(vec![mem_row("r1", 1, each)]).unwrap();
+    for _ in 0..4 {
+        let _ = store
+            .read_committed(
+                soon(),
+                |r| Ok(r.lock().unwrap().len()),
+                |e| Ok(e.rows.lock().unwrap().len()),
+            )
+            .unwrap();
+    }
+    assert_eq!(store.counters().commits, 1);
+    assert!(
+        amphora::memory::process().held(amphora::memory::Use::Queues)
+            >= u64::try_from(each).unwrap(),
+        "r1 charge must still be held while coalesced in pending"
+    );
+
+    // Non-waiting `put()` exceeds remaining `Use::Queues` room: it must wake the writer to commit
+    // `r1` and free its charge even though flush 1 is still held and no reader/run/put_wait ran.
+    let second = store.put(vec![mem_row("r2", 2, each)]);
+    watch.wait_at_least(2);
+    assert_eq!(
+        held.began(),
+        1,
+        "flush 1 must still be held when r1 commits"
+    );
+
+    let t2 = match second {
+        Ok(ticket) => ticket,
+        Err(Refused::Full) => {
+            // Wait for `r1`'s `Charge` to drop right after `on_commit` inside `commit()`.
+            let deadline = soon();
+            while amphora::memory::process().held(amphora::memory::Use::Queues)
+                >= u64::try_from(each).unwrap()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "r1 charge was not released after commit"
+                );
+                std::thread::yield_now();
+            }
+            store.put(vec![mem_row("r2", 2, each)]).unwrap()
+        }
+        Err(other) => panic!("unexpected refusal: {other:?}"),
+    };
+
+    held.release_all();
+    store.durable(&t1, soon()).unwrap();
+    store.durable(&t2, soon()).unwrap();
+    assert_eq!(rows.lock().unwrap().len(), 3);
+}
+
+/// W3B Hazard 7 (MB.1, Race 2): cross-store `Groups` `Use::Queues` fairness — Store B waiting in
+/// `put_wait()` wakes Store A holding uncommitted `pending_queue_bytes > 0` via the process-global
+/// `Budget` hook so Store B makes progress while Store A's flush is still held.
+#[test]
+fn w3b_cross_store_groups_queues_fairness_wakes_other_store() {
+    let _budget_guard = BUDGET_LOCK.lock().unwrap();
+    let each = tight_queue_chunk();
+
+    let held_a = FlushGate::holding([1]);
+    let (engine_a, rows_a) = MemEngine::new(Some(Arc::clone(&held_a)), None);
+    let store_a = Store::start(engine_a, Config::default()).unwrap();
+
+    let (engine_b, rows_b) = MemEngine::new(None, None);
+    let store_b = Store::start(engine_b, Config::default()).unwrap();
+
+    store_a.put(vec![mem_row("seed", 0, 0)]).unwrap();
+    held_a.wait_began(1);
+    assert_eq!(store_a.counters().commits, 1);
+
+    // Store A parks a charged batch in `pending` while its flush 1 is held.
+    let ta = store_a.put(vec![mem_row("a1", 1, each)]).unwrap();
+    for _ in 0..4 {
+        let _ = store_a
+            .read_committed(
+                soon(),
+                |r| Ok(r.lock().unwrap().len()),
+                |e| Ok(e.rows.lock().unwrap().len()),
+            )
+            .unwrap();
+    }
+    assert_eq!(store_a.counters().commits, 1);
+    assert!(
+        amphora::memory::process().held(amphora::memory::Use::Queues)
+            >= u64::try_from(each).unwrap(),
+        "a1 charge must still be held in Store A's pending before Store B waits"
+    );
+
+    // Store B waits for `Use::Queues` room: it must wake Store A to commit `a1` and release its
+    // charge while Store A's flush 1 is still held.
+    let tb = store_b
+        .put_wait(vec![mem_row("b1", 1, each)], soon())
+        .unwrap();
+    assert_eq!(held_a.began(), 1, "Store A's flush 1 must still be held");
+    assert_eq!(store_a.counters().commits, 2);
+
+    held_a.release_all();
+    store_a.durable(&ta, soon()).unwrap();
+    store_b.durable(&tb, soon()).unwrap();
+    assert_eq!(rows_a.lock().unwrap().len(), 2);
+    assert_eq!(rows_b.lock().unwrap().len(), 1);
+}
+
+/// W3B Hazard 8 (MB.1, Race 3): an engine with `row_bytes == 0` (such as `Database`'s `Local`, so
+/// `pending_queue_bytes == 0`) must NOT be spuriously woken out of intra-flush coalescing when
+/// unrelated callers wait on the shared `Budget`.
+#[test]
+fn w3b_zero_row_bytes_local_does_not_spuriously_wake_on_budget_wait() {
+    let _budget_guard = BUDGET_LOCK.lock().unwrap();
+    let each = u64::try_from(tight_queue_chunk()).unwrap();
+    let budget = amphora::memory::process();
+
+    let held = FlushGate::holding([1]);
+    let (engine, rows) = MemEngine::new(Some(Arc::clone(&held)), None);
+    let store = Store::start(engine, Config::default()).unwrap();
+
+    store.put(vec![mem_row("seed", 0, 0)]).unwrap();
+    held.wait_began(1);
+    assert_eq!(store.counters().commits, 1);
+
+    // Park a zero-charge batch in `pending` (`pending_queue_bytes == 0`).
+    let t1 = store.put(vec![mem_row("l1", 1, 0)]).unwrap();
+
+    // Hold `each` bytes in `Use::Images` and block an unrelated `Use::Queues` waiter on `budget`.
+    let images = budget.take(amphora::memory::Use::Images, each).unwrap();
+    let ending = amphora::memory::Ending::new();
+    let began = Instant::now();
+    std::thread::scope(|s| {
+        let b = Arc::clone(&budget);
+        let e = &ending;
+        let waiter =
+            s.spawn(move || b.take_until(amphora::memory::Use::Queues, each, soon(), e, || {}));
+        while budget.waiting() == 0 {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "budget waiter did not park"
+            );
+            std::thread::yield_now();
+        }
+
+        // Additional zero-charge writes must stay coalesced even while `budget.waiting() > 0`.
+        let mut last = t1.clone();
+        for seq in 2..=8 {
+            last = store.put(vec![mem_row("l", seq, 0)]).unwrap();
+            let _ = store
+                .read_committed(
+                    soon(),
+                    |r| Ok(r.lock().unwrap().len()),
+                    |e| Ok(e.rows.lock().unwrap().len()),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.counters().commits,
+            1,
+            "zero-row-bytes store must keep coalescing during unrelated budget wait"
+        );
+
+        drop(images);
+        let charge = waiter.join().unwrap().unwrap();
+        drop(charge);
+
+        held.release_all();
+        store.durable(&last, soon()).unwrap();
+        store.sync(soon()).unwrap();
+    });
+
+    assert_eq!(store.counters().commits, 2);
+    assert_eq!(held.began(), 2);
+    assert_eq!(rows.lock().unwrap().len(), 9);
+}
+
+/// W3B Hazard 9 (AC-T1.1.1): neither `total_flushers == 0` (no flusher), `Config { flushers: 0 }`,
+/// nor a panicking flusher thread wedges the writer (`FlusherExitGuard` decrements counters and
+/// wakes the writer cleanly on unwind).
+#[test]
+fn w3b_flusher_panic_and_no_flusher_never_wedge_writer() {
+    // Part A: engine with no flusher (`total_flushers == 0`, durable as committed).
+    let (engine, rows) = MemEngine::new(None, None);
+    let no_flush = Store::start(engine, Config::default()).unwrap();
+    for seq in 0..8 {
+        let t = no_flush.put(vec![mem_row("nf", seq, 0)]).unwrap();
+        no_flush.durable(&t, soon()).unwrap();
+    }
+    assert_eq!(rows.lock().unwrap().len(), 8);
+
+    // Part B: `Config { flushers: 0, .. }` with a real flusher still makes progress cleanly.
+    let lab0 = lab(
+        Config {
+            flushers: 0,
+            ..Config::default()
+        },
+        None,
+    );
+    let t0 = lab0.store.put(vec![row("z", 1)]).unwrap();
+    lab0.store.durable(&t0, soon()).unwrap();
+    assert_eq!(count(&lab0.store, "z"), 1);
+
+    // Part C: flusher panics while active with a batch parked in `pending`.
+    let gate = Arc::new((
+        std::sync::Mutex::new((false, false)),
+        std::sync::Condvar::new(),
+    ));
+    let gate_flush = Arc::clone(&gate);
+    let panicking: Flush = Box::new(move || {
+        let (m, cv) = &*gate_flush;
+        let mut s = m.lock().unwrap();
+        s.0 = true;
+        cv.notify_all();
+        while !s.1 {
+            s = cv.wait(s).unwrap();
+        }
+        panic!("simulated flusher panic");
+    });
+    let (engine, rows) = MemEngine::new(None, None);
+    let store = Store::start_with(engine, Config::default(), Some(panicking)).unwrap();
+    let watch = CommitWatch::attach(&store);
+
+    store.put(vec![mem_row("p", 0, 0)]).unwrap();
+    {
+        let (m, cv) = &*gate;
+        let mut s = m.lock().unwrap();
+        while !s.0 {
+            s = cv.wait(s).unwrap();
+        }
+    }
+    watch.wait_at_least(1);
+
+    // Park "x" in pending while the single flusher is active.
+    store.put(vec![mem_row("x", 1, 0)]).unwrap();
+
+    // Trigger the flusher panic: `FlusherExitGuard` must decrement `active_flushers` and
+    // `total_flushers` to 0 and wake the writer automatically (no read/committed call needed!).
+    {
+        let (m, cv) = &*gate;
+        m.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+    watch.wait_at_least(2);
+    assert_eq!(mem_count(&store, Some("x")), 1);
+
+    // Subsequent writes must commit immediately instead of wedging.
+    store.put(vec![mem_row("y", 2, 0)]).unwrap();
+    watch.wait_at_least(3);
+    assert_eq!(mem_count(&store, Some("y")), 1);
+    assert_eq!(rows.lock().unwrap().len(), 3);
+}
+
+/// W3B Hazard 10 (AC-T1.1.1): `Msg::Run` preserves strict FIFO causal commit-before-run — any
+/// parked `Msg::Rows` enqueued before `Msg::Run` commits before the job executes, while rows
+/// enqueued after `Msg::Run` stay coalesced until flush ends.
+#[test]
+fn w3b_msg_run_strict_fifo_causal_commit_before_run() {
+    let held = FlushGate::holding([1]);
+    let lab = lab(Config::default(), Some(held.plain_flush()));
+    let store = &lab.store;
+    store.put(vec![row("seed", 0)]).unwrap();
+    held.wait_began(1);
+    assert_eq!(store.counters().commits, 1);
+
+    // Park two batches while flush 1 is held, then run a job: it must commit both first and observe
+    // count == 2 while flush 1 is still held.
+    store.put(vec![row("fifo", 1)]).unwrap();
+    store.put(vec![row("fifo", 2)]).unwrap();
+    let seen = store.run(soon(), |e| count_on(&mut e.db, "fifo")).unwrap();
+    assert_eq!(seen, 2);
+    assert_eq!(store.counters().commits, 2);
+    assert_eq!(held.began(), 1);
+
+    // A write after `Msg::Run` parks in pending again while flush 1 is still held.
+    let t3 = store.put(vec![row("fifo", 3)]).unwrap();
+    let _ = store
+        .read_committed(
+            soon(),
+            |r| count_on(r, "seed"),
+            |e| count_on(&mut e.db, "seed"),
+        )
+        .unwrap();
+    assert_eq!(store.counters().commits, 2);
+
+    // Release flush 1: `t3` commits and flushes cleanly.
+    held.release_all();
+    store.durable(&t3, soon()).unwrap();
+    assert_eq!(store.counters().commits, 3);
+    assert_eq!(count(store, "fifo"), 3);
+}
