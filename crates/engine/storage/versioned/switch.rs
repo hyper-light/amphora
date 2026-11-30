@@ -180,11 +180,38 @@ impl Storage {
         &self.db
     }
 
+    /// What it holds in memory now, by use.
+    pub fn meter(&self) -> Meter {
+        let pool = self.db.v.pool.held();
+        Meter {
+            pool_frames: pool.frames,
+            pool_pages: pool.pages,
+            versions: self.db.v.budget_held(),
+            versioned_rows: u64::try_from(self.db.v.versioned_rows()).unwrap_or(u64::MAX),
+            copies: self.copies.held().0,
+        }
+    }
+
     /// The trees the storage holds now, dropped ones not counted.
     #[cfg(test)]
     pub fn live_trees(&self) -> usize {
         self.db.v.roots().iter().filter(|&&r| r != 0).count()
     }
+}
+
+/// A versioned storage's memory by use ([`Storage::meter`]), in bytes but for `versioned_rows`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Meter {
+    /// The pool's frames' state, their pages not counted.
+    pub pool_frames: u64,
+    /// The page buffers the pool's frames hold.
+    pub pool_pages: u64,
+    /// The row versions, transactions' records and commits kept for validation.
+    pub versions: u64,
+    /// The rows keeping versions beside their pages.
+    pub versioned_rows: u64,
+    /// The column copies' resident bytes.
+    pub copies: u64,
 }
 
 /// The encoding of an index's order the storage records (G7 step 2, `AC-NS.2.1`; a format of
@@ -1094,6 +1121,32 @@ mod tests {
     use crate::io::{MemoryIO, IO};
     use crate::sync::Arc;
     use crate::{ConnectOpts, Database, LimboError, SqliteDialect};
+
+    /// AC-G8.2.1, decision 10: do a SQL load of 1,000 rows and an index over them, no reader
+    /// open, then count them through the index. Expect: no row keeps versions once the index's
+    /// commit returns (the commits collected what no snapshot sees), and all 1,000 counted.
+    #[test]
+    fn g8_2_sql_commits_leave_no_versions_no_snapshot_sees() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY, y TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t SELECT value, 'row' FROM generate_series(1, 1000)")
+            .unwrap();
+        conn.execute("CREATE INDEX t_y ON t (y)").unwrap();
+        let switch = conn.versioned.as_ref().unwrap().clone();
+        assert_eq!(switch.storage.meter().versioned_rows, 0);
+        let mut stmt = conn
+            .prepare("SELECT count(*) FROM t WHERE y = 'row'")
+            .unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![crate::Value::from_i64(1000)]]
+        );
+    }
 
     /// AUDIT 2.4, AC-NS.2.1: do autocommit SELECTs, then an INSERT; expect the SELECTs to log
     /// no redo record and flush nothing (they wrote nothing), the INSERT to flush its record

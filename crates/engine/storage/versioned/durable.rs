@@ -36,6 +36,7 @@ use super::pool::{Pool, Room};
 use super::redo::{self, LaneId, Op, Redo};
 use super::version::{Locked, Savepoint, Snapshot, Ts, Txn, Versioned};
 use crate::error::LimboError;
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex, RwLock};
 use crate::Result;
 use std::collections::HashMap;
@@ -426,6 +427,34 @@ pub struct Database {
     /// Each tree's recorded order (G7 step 2, `AC-NS.2.1`), as its opener encoded it, by tree: one
     /// a tree ordered, gone when the tree is dropped. Each checkpoint's list names them all.
     orders: Mutex<HashMap<u64, Vec<u8>>>,
+    collection: Collection,
+}
+
+/// When commits collect the versions no snapshot sees (decision 10). A collection visits every
+/// tree's heads' shards and every row with versions, so a commit runs one once the row changes
+/// committed since the last reach that last one's work left over (the shards and the rows it
+/// kept): each one's work is then at most twice the changes it follows, a constant amount a
+/// change, and the versions held between two at most those it kept plus the changes since (the
+/// doubling argument for dynamic tables: Cormen et al., *Introduction to Algorithms*, 3rd ed.,
+/// §17.4).
+#[derive(Default)]
+struct Collection {
+    /// Row changes committed and not yet followed by a collection.
+    owed: AtomicU64,
+    /// The heads' shards the last collection visited plus the rows with versions it kept.
+    kept: AtomicU64,
+    /// A collection is under way: a commit owed one meanwhile leaves it to the next.
+    running: AtomicBool,
+    runs: AtomicU64,
+    refused: AtomicU64,
+}
+
+/// What [`Database::collections`] counts: collections run, and refused (a refused one's changes
+/// stay owed, so the next commit runs it again).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Collections {
+    pub runs: u64,
+    pub refused: u64,
 }
 
 /// Orders the overflow tree's keys: by bytes, whatever the database's comparison.
@@ -578,6 +607,7 @@ impl Database {
             columns: RwLock::new(Vec::new()),
             overflow,
             orders: Mutex::new(orders),
+            collection: Collection::default(),
         })
     }
 
@@ -699,6 +729,7 @@ impl Database {
             columns: RwLock::new(Vec::new()),
             overflow: u64::try_from(trees).map_err(|_| LimboError::IntegerOverflow)?,
             orders: Mutex::new(HashMap::new()),
+            collection: Collection::default(),
         })
     }
 
@@ -1022,9 +1053,11 @@ impl Database {
     ) -> Result<Ts> {
         // Shared for the publish, which a checkpoint's timestamp must not split, and for a
         // rollback a failed append makes, which changes pages.
+        let mut changes = 0usize;
         let ts = {
             let _changing = self.gate.read();
             self.v.commit_logged(txn, d, |ts, ops| {
+                changes = ops.len();
                 let ready = self.redo.ready(lane, ts, ops)?;
                 let feeds = self.columns.read();
                 let whole = if feeds.is_empty() {
@@ -1045,7 +1078,61 @@ impl Database {
         if durable {
             self.redo.sync(&*self.disk, lane, ts)?;
         }
+        self.owe(changes, d);
         Ok(ts)
+    }
+
+    /// Counts a commit's `changes` and collects once they and those before reach the work the
+    /// last collection left ([`Collection`]). The commit stands whatever the collection does, as
+    /// PostgreSQL's cleanup after a commit can't undo it: a refused collection is reported and its
+    /// changes stay owed, so the next commit runs it again.
+    fn owe(&self, changes: usize, d: &mut Descender) {
+        let c = &self.collection;
+        let changes = u64::try_from(changes).unwrap_or(u64::MAX);
+        let owed = c
+            .owed
+            .fetch_add(changes, Ordering::AcqRel)
+            .saturating_add(changes);
+        if owed == 0 || owed < c.kept.load(Ordering::Acquire) {
+            return;
+        }
+        if c.running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        // Changes committed while it runs are owed to the next one.
+        let _ = c.owed.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            Some(n.saturating_sub(owed))
+        });
+        match self.collect(d) {
+            Ok(_) => {
+                let kept = self.v.versioned_rows().saturating_add(self.v.head_shards());
+                c.kept
+                    .store(u64::try_from(kept).unwrap_or(u64::MAX), Ordering::Release);
+                c.runs.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error) => {
+                c.owed.fetch_add(owed, Ordering::AcqRel);
+                c.refused.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    target: "amphora.versioned",
+                    event = "collect_refused",
+                    %error,
+                    "versions no snapshot sees were not collected; the next commit runs it again"
+                );
+            }
+        }
+        c.running.store(false, Ordering::Release);
+    }
+
+    /// The collections commits ran so far ([`Collection`]).
+    pub fn collections(&self) -> Collections {
+        Collections {
+            runs: self.collection.runs.load(Ordering::Relaxed),
+            refused: self.collection.refused.load(Ordering::Relaxed),
+        }
     }
 
     /// Ends `txn` if it wrote nothing ([`Versioned::end_unwritten`], AUDIT 2.4, `AC-NS.2.1`).
@@ -1304,6 +1391,54 @@ mod tests {
             );
         }
         assert_eq!(flushed, 2, "only the writers logged records");
+    }
+
+    fn row_key(i: usize) -> Vec<u8> {
+        u32::try_from(i).unwrap().to_be_bytes().to_vec()
+    }
+
+    /// AC-G8.2.1, decision 10: commits collect the versions no snapshot sees. Do: with a reader's
+    /// snapshot open, commit 200 rows; close the reader, then commit as many new rows as the
+    /// rows with versions plus the heads' shards a collection visits. Expect: while the reader is
+    /// open it sees none of the rows and all 200 keep their versions; after the last commit no
+    /// row has versions, every row reads as committed, and the commits ran two collections, none
+    /// refused.
+    #[test]
+    fn g8_2_commits_collect_the_versions_no_snapshot_sees() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut want = BTreeMap::new();
+        let reader = db.snapshot().unwrap();
+        let mut t = db.begin().unwrap();
+        for i in 0..200 {
+            db.put(&mut d, &mut t, 0, &row_key(i), b"first").unwrap();
+            want.insert(row_key(i), b"first".to_vec());
+        }
+        db.commit(t, &mut d, db.lane(), true).unwrap();
+        assert!(db
+            .scan(&mut d, &reader, 0, None, usize::MAX)
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.v.versioned_rows(), 200);
+        db.close_snapshot(reader);
+
+        let more = db.v.versioned_rows() + db.v.head_shards();
+        let mut t = db.begin().unwrap();
+        for i in 200..200 + more {
+            db.put(&mut d, &mut t, 0, &row_key(i), b"second").unwrap();
+            want.insert(row_key(i), b"second".to_vec());
+        }
+        db.commit(t, &mut d, db.lane(), true).unwrap();
+        assert_eq!(db.v.versioned_rows(), 0);
+        assert_eq!(rows(&db), want);
+        assert_eq!(
+            db.collections(),
+            Collections {
+                runs: 2,
+                refused: 0
+            }
+        );
     }
 
     /// The rows of tree `tree`, as a snapshot begun now sees them.

@@ -3123,6 +3123,10 @@ mod tests {
                         step(q);
                     }
                     if let Some(w) = writes.get(round) {
+                        // The other use squeezes the copies, not the rows: the write's versions
+                        // take from the room the collections gave back.
+                        room.give(other);
+                        other = 0;
                         on.execute(w).unwrap();
                         off.execute(w).unwrap();
                         step(w);

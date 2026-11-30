@@ -2476,6 +2476,21 @@ impl Versioned {
         Ok(collected)
     }
 
+    /// The bytes its [`Budget`] holds now: versions, transactions' records and kept commits.
+    pub fn budget_held(&self) -> u64 {
+        self.clock.budget.held()
+    }
+
+    /// The heads' shards of every tree not dropped: what a collection visits besides its rows.
+    pub fn head_shards(&self) -> usize {
+        self.trees
+            .read()
+            .iter()
+            .flatten()
+            .count()
+            .saturating_mul(SHARDS)
+    }
+
     /// Rows with versions kept beside the pages, in every tree.
     pub fn versioned_rows(&self) -> usize {
         self.live()
