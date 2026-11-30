@@ -2028,7 +2028,7 @@ impl AdaptiveCaselessNeedle {
 #[derive(Debug)]
 enum AsciiNeedle {
     Exact {
-        finder: memchr::memmem::Finder<'static>,
+        finder: Box<memchr::memmem::Finder<'static>>,
         len: usize,
     },
     SingleChar {
@@ -2043,7 +2043,7 @@ impl AsciiNeedle {
         let has_ascii_alpha = bytes.iter().any(u8::is_ascii_alphabetic);
         if !has_ascii_alpha {
             Self::Exact {
-                finder: memchr::memmem::Finder::new(bytes).into_owned(),
+                finder: Box::new(memchr::memmem::Finder::new(bytes).into_owned()),
                 len: bytes.len(),
             }
         } else if let [b] = bytes {
@@ -2055,7 +2055,7 @@ impl AsciiNeedle {
             Self::AdaptiveCaseless(adaptive)
         } else {
             Self::Exact {
-                finder: memchr::memmem::Finder::new(bytes).into_owned(),
+                finder: Box::new(memchr::memmem::Finder::new(bytes).into_owned()),
                 len: bytes.len(),
             }
         }
@@ -3914,6 +3914,12 @@ mod tests {
         assert!(!Value::exec_like("abcXX", "abcXX", Some('X')).unwrap());
     }
 
+    /// LK.1 (AC-LK.1.1, T-LK.1.1; docs/design/executor.md, decision 3).
+    /// Do: compile exact, prefix, suffix, contains, multi-segment, wildcard, Unicode, escape
+    /// (including trailing unescaped escape), and embedded-NUL patterns and evaluate them via
+    /// `CompiledLike::matches_raw_text` and `CompiledLike::matches_str`, plus feed malformed UTF-8.
+    /// Expect: every answer matches `pattern_compare` and `Value::exec_like`, and malformed UTF-8
+    /// returns an error (`LimboError::Corrupt`).
     #[test]
     fn compiled_like_agrees_with_pattern_compare_and_nul() {
         let patterns: &[(&str, Option<char>)] = &[
@@ -3940,11 +3946,17 @@ mod tests {
             ("a\0ignored", None),
             ("a!_b!%c", Some('!')),
             ("%!%tail", Some('!')),
+            ("a!", Some('!')),
+            ("%!", Some('!')),
+            ("a!!", Some('!')),
+            ("!", Some('!')),
         ];
         let texts = [
             "",
             "a",
             "A",
+            "!",
+            "a!",
             "aa",
             "ab",
             "aba",
@@ -3999,6 +4011,12 @@ mod tests {
         assert!(compiled.matches_raw_text(&[0xff, 0xfe, b'z']).is_err());
     }
 
+    /// LK.1 (AC-LK.1.2, T-LK.1.2; docs/design/executor.md, decision 3).
+    /// Do: feed distinct per-row patterns, alternating patterns, consecutive repeated patterns,
+    /// pattern/escape changes, `get_or_compile`, and an overlong pattern through `LikeMatcherSlot`.
+    /// Expect: non-repeating patterns evaluate accurately without compiling, consecutive repeats
+    /// promote to `CompiledLike`, key/escape changes demote without stale hits, `get_or_compile`
+    /// promotes immediately, and overlong patterns return `LimboError::Constraint`.
     #[test]
     fn like_matcher_slot_compiles_on_repeat_and_skips_compile_on_dynamic_patterns() {
         let mut slot = super::LikeMatcherSlot::default();
@@ -4057,6 +4075,11 @@ mod tests {
         ));
     }
 
+    /// LK.1 (AC-LK.1.2, T-LK.1.3; docs/design/executor.md, decision 3).
+    /// Do: scan a haystack rich in `'e'`, `'p'`, `'r'`, `'s'` with `AdaptiveCaselessNeedle` for
+    /// `"express"`, then search a haystack containing mixed-case `"ExPrEsS"`.
+    /// Expect: online false-positive tracking rotates the SIMD anchor off `'e'` onto `'x'` and
+    /// finds the mixed-case match at its exact byte offset.
     #[test]
     fn adaptive_caseless_needle_learns_rarest_byte_online() {
         let mut needle = super::AdaptiveCaselessNeedle::new(b"express").unwrap();

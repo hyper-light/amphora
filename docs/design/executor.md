@@ -79,35 +79,145 @@ missed it: its left sides are parameters, computed once before the loop, so no f
 a NULL does not sort first (a descending or `NULLS LAST` index would make the first entry say
 nothing).
 
-## 3. LIKE jumps to where the literal after a `%` can match
+## 3. LIKE compiles online-adaptive SIMD matchers and fuses zero-copy in-leaf column scans
 
-**Decision.** Matching an ASCII pattern against ASCII text (`like_ascii`, the usual case), the
-bytes after each `%` start where the pattern's next byte, a literal, next appears in the text in
-either case (`like_literal_from`: `memchr2` on its lower and upper case), not at every position in
-turn; a wildcard after the `%`, or the pattern's end, searches as before.
+**Decision.** LIKE matching runs in two layers that share SQLite's exact semantics (`LK.1`,
+`AC-LK.1.1`, `AC-LK.1.2`):
+
+1. **Uncompiled ASCII wildcard fast path (`like_ascii`).** Matching an ASCII pattern against ASCII
+   text without a compiled matcher, the bytes after each `%` start where the pattern's next byte, a
+   literal, next appears in the text in either case (`like_literal_from`: `memchr2` on its lower
+   and upper case), not at every position in turn; a wildcard after the `%`, or the pattern's end,
+   searches as before.
+2. **Compiled pattern plans (`CompiledLike`, `crates/engine/vdbe/value.rs`).** Patterns within
+   SQLite's `MAX_LIKE_PATTERN_LENGTH` (50,000 bytes; longer patterns return `LimboError::Constraint`)
+   are truncated at their first embedded NUL (`sqlite_text_prefix`, matching SQLite C strings) and
+   classified once into a `LikePlan`:
+   - `UnicodeOrEscape` whenever an `ESCAPE` character is present or the effective pattern is
+     non-ASCII (delegating to `pattern_compare`).
+   - `GeneralAscii` for pure-ASCII patterns containing `_` (evaluating via `like_ascii` on ASCII
+     text, or `pattern_compare` on valid non-ASCII UTF-8 because `_` matches one Unicode scalar
+     value, not one byte).
+   - Pure-ASCII `_`-free plans: `MatchAll` (all `%`), `Exact`, `Prefix` (`lit%`), `Suffix`
+     (`%lit`), `Contains(AsciiNeedle)` (`%lit%`), and `MultiSegment { prefix, segments, suffix }`.
+     Because RFC 3629 forbids ASCII bytes (`< 0x80`) inside multi-byte UTF-8 sequences and SQLite
+     LIKE folds only ASCII letters, `_`-free pure-ASCII plans stay exact over raw valid UTF-8
+     bytes while trimming or guarding against embedded NUL bytes (`trim_at_nul` /
+     `memchr::memchr(0, ..)`). `CompiledLike::matches_raw_text` validates non-ASCII payloads via
+     `storage::sqlite3_ondisk::read_text` so malformed TEXT records still raise `LimboError::Corrupt`
+     without allocating a heap `String`.
+3. **Online-adaptive case-insensitive SIMD needles (`AsciiNeedle`, `AdaptiveCaselessNeedle`).**
+   Each literal segment compiles to:
+   - `AsciiNeedle::Exact { finder: Box<memchr::memmem::Finder<'static>>, len }` when it holds no
+     ASCII letters (`Finder` is boxed so `AsciiNeedle`, `LikePlan`, and `LikeMatcherSlot` remain
+     compact across x86_64 and aarch64, where `memmem::Finder` is 296 bytes on x86_64).
+   - `AsciiNeedle::SingleChar { lo, hi }` (`memchr::memchr2`) for a single ASCII letter.
+   - `AsciiNeedle::AdaptiveCaseless(AdaptiveCaselessNeedle)` for multi-byte segments containing an
+     ASCII letter: it records the needle's distinct lowercased ASCII byte positions (`distinct_pos`)
+     and a per-distinct-byte `false_positives: Box<[u32]>` counter (halved across all slots on
+     `u32::MAX` to avoid saturation). Scanning searches the haystack with SIMD `memchr` (for
+     non-letter anchors) or `memchr2` (lower/upper case pair) at `anchor_pos`, verifies a second
+     distinct byte (`check_pos`) before checking `eq_ignore_ascii_case`, and on each false positive
+     (`record_false_positive`, cold path) rotates `anchor_slot` to the byte with the fewest
+     observed false positives and `check_pos` to the second-fewest. No byte-frequency tables,
+     language assumptions, or magic thresholds are hardcoded (`no-picked-constants`).
+4. **Promote-on-repeat per-instruction caching (`LikeMatcherSlot`, `ProgramState`).** Every
+   `Insn::ColumnLike` owns a dense slot in `ProgramState::like_matchers` (`matcher_slot <
+   program.insns.len()`), and standalone `ScalarFunc::Like` calls own a per-PC slot in
+   `ProgramState::func_like_matchers` (bounded by `program.insns.len()`). Slots persist across
+   same-program `reset()` and clear on re-prepare. Each slot transitions `Empty` → `SeenOnce {
+   pattern, escape }` → `Compiled(CompiledLike)` only after observing the same `(pattern, escape)`
+   key on consecutive rows (or immediately via `get_or_compile` on multi-cell loop-invariant leaf
+   scans). A changing key or escape demotes `Compiled` back to `SeenOnce`, reusing its `String`
+   buffer (bounded by `MAX_LIKE_PATTERN_LENGTH`) and evaluating directly via zero-alloc
+   `Value::exec_like`, so per-row dynamic patterns (`a LIKE pat`) and alternating patterns never
+   thrash matcher allocations and multi-LIKE predicates never evict each other.
+5. **Fused zero-copy `Insn::ColumnLike` and in-leaf skip scanning (`vdbe/insn.rs`,
+   `vdbe/row_header.rs`, `vdbe/execute.rs`, `translate/expr/{condition,functions}.rs`).** When the
+   left-hand side of `LIKE` / `NOT LIKE` is a direct B-tree table or index column (excluding
+   `SELF_TABLE`, cursor overrides, cached expressions, outer-scope columns, non-B-tree tables,
+   `IndexMethodQuery`, active expression index values, `Affinity::Real` columns to preserve
+   integer-to-real `"1.0"` coercion, and custom-typed columns), translation emits one
+   `Insn::ColumnLike` with `ColumnLikeOutcome::Jump` (in condition position) or
+   `ColumnLikeOutcome::Register` (in value position). Single-row evaluation borrows the column
+   bytes directly from the record payload via `RowHeader::raw_column` / `locate_raw_column`
+   (`RawColumn::{PastEnd, Null, Blob, Text(&[u8]), Numeric}`) with zero `String` allocation while
+   preserving SQLite's BLOB-before-NULL rule (`SQLITE_LIKE_DOESNT_MATCH_BLOBS`), short-record
+   `ALTER TABLE ... ADD COLUMN` defaults, numeric-to-TEXT casts, `LEFT JOIN` cursor null flags,
+   deferred seeks, and overflow pages. When `ColumnLikeOutcome::Jump` targets a `Next` instruction
+   on the same B-tree cursor (outside a fused batch loop), with no `ESCAPE` and a valid text
+   pattern register, and the cursor stands on a table leaf with multiple cells remaining (or an
+   already-compiled matcher) where `btree.can_advance_within_leaf_to` holds, `op_column_like`
+   scans cells in place via `decode_leaf_cell_without_overflow` + `locate_raw_column`, advances
+   the cursor with checked `btree.advance_within_leaf_to` (returning `LimboError::InternalError` on
+   failure), accounts every skipped cell in `record_skipped_scan_rows` (`rows_read`, `btree_next`,
+   `search_count`, `fullscan_steps`, `index_steps`), and hands overflow cells back to the
+   single-row path.
 
 **Why.** The suite's `like_substring` (`body LIKE '%zephyr%' LIMIT 20` on 400 bytes of text, one
 row in a thousand matching, so about 20,000 rows read) ran at 68 statements a second
 (`bench/records/2026-10-21-fedora-suite-amphora-39549dc.jsonl`) against SQLite's 417 on the same
-rows (`2026-10-21-fedora-suite.jsonl`): some 730 ns a row against 120. Every position of every text
-was a try of the pattern's first literal, a compare and a branch a byte.
+rows (`2026-10-21-fedora-suite.jsonl`): some 730 ns a row against 120. First, every position of
+every text was a try of the pattern's first literal, a compare and a branch a byte (`like_ascii`
+lifted that to 222 statements/s). Second, even with `like_ascii`, every scanned row still ran
+separate `Column`, `Function(Like)`, branch, and `Next` opcodes, allocated a heap `Value::Text`
+copy of the column, re-parsed the pattern per row, and anchored `%literal%` on the needle's first
+byte even when that byte (`e`, `a`, `s`, ...) occurred constantly in the column. Compiling the plan
+once per repeated key, rotating the SIMD anchor online to the rarest observed byte in the needle,
+and scanning leaf cells zero-copy inside `ColumnLike` eliminates the per-row allocation, dispatch,
+and high-false-positive anchor overhead without losing any SQLite or PostgreSQL edge-case
+semantics.
 
-**Sources.** SQLite's `patternCompare` (`src/func.c`): past a `%` followed by an ASCII literal, it
-finds the next position holding that character in either case with `strcspn` and tries the rest of
-the pattern only there. `memchr2` (the `memchr` crate, already built for Amphora's parser) finds the
-first of two bytes with vector compares, as glibc's `strcspn` does.
+**Sources.**
+- SQLite `src/func.c` (`likeFunc`, `patternCompare`): NUL-terminated C-string prefix,
+  `SQLITE_MAX_LIKE_PATTERN_LENGTH` (50,000), `SQLITE_LIKE_DOESNT_MATCH_BLOBS` (BLOB yields 0 even
+  against NULL or invalid ESCAPE), single-character `ESCAPE` validation, unescaped trailing
+  `ESCAPE` returning `NOMATCH` (0), ASCII-only case folding, and `%` literal lookahead with
+  `strcspn`.
+- RFC 3629 §3 (UTF-8 encoding): ASCII bytes (`0x00..=0x7F`) never appear as continuation or
+  leading bytes of multi-byte UTF-8 sequences.
+- `memchr` crate documentation (`memchr::memchr`, `memchr::memchr2`, `memchr::memmem::Finder`):
+  portable SIMD byte and two-way substring search across x86_64 (SSE2/AVX2) and aarch64 (NEON).
 
-**Evidence.** `crates/engine/vdbe/value.rs`: `like_ascii` answers as `pattern_compare` (SQLite's
-algorithm) for every pattern of up to four of `a`, `B`, `%`, `_` against every text of up to five
-of `a`, `b`, `A`, `B`, and for thirteen patterns against texts of 0 to 1,000 bytes (the lengths
-around 16, 32 and 64 that vector searches handle apart) holding the word early, late, in the other
-case or not at all; with `memchr` searching the pattern's own case alone (a mutant), both fail. Release
-binaries on fedora (200,000 items, best of 3 in turns, each run started at load under 2; checks,
-not recorded runs): `like_substring` 67 → 222 statements a second at 1 client (p99 16.4 → 4.9 ms)
-and 867 → 2,556 at 32 (p99 70.7 → 15.1 ms); `filter_no_index` and `point_text` unchanged. What is
-left of SQLite's lead is mostly the table's pages read from the file, a few thousand a statement.
+**Evidence.**
+- `crates/engine/vdbe/value.rs` (`LK.1`, `T-LK.1.1` to `T-LK.1.3`):
+  - `like_ascii_agrees_with_pattern_compare` and `like_ascii_agrees_on_long_text`: exhaustive
+    agreement against `pattern_compare` for every pattern of up to four of `a`, `B`, `%`, `_`
+    against every text of up to five of `a`, `b`, `A`, `B`, and thirteen patterns against texts of
+    0 to 1,000 bytes around SIMD boundaries (16, 32, 64); a single-case `memchr` mutant fails both.
+  - `compiled_like_agrees_with_pattern_compare_and_nul` (`T-LK.1.1`): exact agreement of
+    `CompiledLike::matches_raw_text` and `matches_str` against `pattern_compare` and
+    `Value::exec_like` across all `LikePlan` shapes, embedded NULs, Unicode, `ESCAPE` (including
+    trailing unescaped escape), and `LimboError::Corrupt` on malformed UTF-8.
+  - `like_matcher_slot_compiles_on_repeat_and_skips_compile_on_dynamic_patterns` (`T-LK.1.2`):
+    verifies distinct and alternating per-row patterns stay uncompiled, consecutive repeats promote
+    to `CompiledLike`, key/escape changes demote without stale hits, `get_or_compile` compiles for
+    loop-invariant scans, and overlong patterns return `LimboError::Constraint`.
+  - `adaptive_caseless_needle_learns_rarest_byte_online` (`T-LK.1.3`): verifies online false-positive
+    tracking rotates the SIMD anchor for `"express"` off `'e'` onto `'x'` and locates mixed-case
+    `"ExPrEsS"` at its exact byte offset.
+- `crates/engine/tests/like_search_fast.rs` (`LK.1`, `T-LK.1.4`): differential tests cross-checking
+  both fused `Insn::ColumnLike` and unfused `ScalarFunc::Like` against an independent textbook DP
+  oracle and `Value::exec_like` across SQLite and PostgreSQL dialects (`WHERE` and `SELECT`
+  positions, `NOT LIKE`, `ESCAPE` including trailing unescaped escape, NULLs, BLOBs, numeric and
+  `REAL` affinity coercion, embedded NULs, multi-byte UTF-8, short `ALTER TABLE ADD COLUMN`
+  defaults, >4 KiB overflow pages, `LEFT JOIN` null rows, prepared statement pattern rebinds,
+  multi-LIKE predicates, per-row dynamic patterns/escapes, and `EXPLAIN`/`EXPLAIN QUERY PLAN`
+  checks on K0 search and PostgreSQL `like_substring`).
+- Earlier `like_ascii` check on fedora release binaries (200,000 items, best of 3 in turns, each
+  run started at load under 2; checks, not recorded runs): `like_substring` 67 → 222 statements a
+  second at 1 client (p99 16.4 → 4.9 ms) and 867 → 2,556 at 32 (p99 70.7 → 15.1 ms);
+  `filter_no_index` and `point_text` unchanged. Release benchmark numbers for `CompiledLike` +
+  `Insn::ColumnLike` are not yet recorded in `bench/records/`.
 
-**Falsified by.** A text and pattern where `like_ascii` and `pattern_compare` disagree.
+**Falsified by.** Any `(pattern, escape, text)` or SQL query where `like_ascii`, `CompiledLike`,
+`LikeMatcherSlot`, or `Insn::ColumnLike` (including in-leaf skip scanning, overflow pages, short
+records, `LEFT JOIN` null rows, BLOB/NULL/REAL operands, malformed UTF-8, or prepared rebinds)
+disagrees with SQLite's `likeFunc` / `patternCompare` result or error; a `LikeMatcherSlot` that
+compiles on non-repeating dynamic patterns or allocates past `program.insns.len()`;
+`AdaptiveCaselessNeedle` failing to rotate off a high-false-positive byte onto a rarer byte in the
+needle; or `like_substring` / K0 search running slower with `ColumnLike` + `CompiledLike` than with
+`Column` + `Function(Like)` + `like_ascii`.
 
 ## 4. GROUP BY aggregates each row into its group in a hash table
 

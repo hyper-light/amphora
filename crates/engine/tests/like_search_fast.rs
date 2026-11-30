@@ -1,5 +1,6 @@
 //! Fused zero-copy LIKE evaluation, online-adaptive compiled pattern matching, and per-instruction
-//! LIKE slot caching across SQLite and PostgreSQL dialects (AC-T1.10.4, T-T1.3.2).
+//! LIKE slot caching across SQLite and PostgreSQL dialects (LK.1: AC-LK.1.1, AC-LK.1.2, T-LK.1.4;
+//! docs/design/executor.md, decision 3).
 
 use amphora_engine::{
     ConnectOpts, Connection, Database, DatabaseOpts, Dialect, MemoryIO, OpenOptions,
@@ -57,7 +58,9 @@ fn ref_like_match(pattern: &str, text: &str, escape: Option<char>) -> bool {
             if let Some(escaped) = chars.next() {
                 tokens.push(Tok::Lit(escaped));
             } else {
-                tokens.push(Tok::Lit(c));
+                // SQLite's patternCompare (src/func.c) returns NOMATCH when a pattern ends in an
+                // unescaped ESCAPE character.
+                return false;
             }
         } else if c == '%' {
             tokens.push(Tok::AnySeq);
@@ -313,7 +316,7 @@ fn fused_column_like_matches_independent_oracle_across_dialects() {
                 Value::from_text("aaaaaaaaaa"),
                 Value::from_i64(13),
                 Value::from_i64(13),
-                Value::from_text("rep2"),
+                Value::from_text("a!"),
             ),
         ];
         for (id, body, num, real_col, tag) in seed_rows {
@@ -413,6 +416,34 @@ fn fused_column_like_matches_independent_oracle_across_dialects() {
                 oracle_like(
                     d.col(Col::Tag),
                     &Value::from_text("a!_b!%c"),
+                    Some(&Value::from_text("!")),
+                )
+            }),
+            ("tag LIKE 'a!' ESCAPE '!'", |d| {
+                oracle_like(
+                    d.col(Col::Tag),
+                    &Value::from_text("a!"),
+                    Some(&Value::from_text("!")),
+                )
+            }),
+            ("tag LIKE '%!' ESCAPE '!'", |d| {
+                oracle_like(
+                    d.col(Col::Tag),
+                    &Value::from_text("%!"),
+                    Some(&Value::from_text("!")),
+                )
+            }),
+            ("tag LIKE '!' ESCAPE '!'", |d| {
+                oracle_like(
+                    d.col(Col::Tag),
+                    &Value::from_text("!"),
+                    Some(&Value::from_text("!")),
+                )
+            }),
+            ("tag LIKE 'a!!' ESCAPE '!'", |d| {
+                oracle_like(
+                    d.col(Col::Tag),
+                    &Value::from_text("a!!"),
                     Some(&Value::from_text("!")),
                 )
             }),

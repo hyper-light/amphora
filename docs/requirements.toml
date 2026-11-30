@@ -1746,3 +1746,19 @@ tests = [
   { id = "T-PG.15.2", text = "amphora-engine storage::versioned::version t_pg_15_2_a_ring_of_waits_is_found_from_each_of_its_own — passes when a ring of waits is found from each transaction in it, the asker first, and from none that only waits for it, and not once one of them waits no more" },
   { id = "T-PG.15.3", text = "amphora tests/postgres_listener.rs t_pg_15_3_a_deadlock_and_a_lock_timeout_end_a_wait_by_themselves — passes when, over sockets, of two sessions that wait for each other the one whose deadlock_timeout passes is refused 40P01 and the other goes on at that, and a wait longer than its lock_timeout is refused 55P03; amphora postgres::settings t_pg_15_3_* — passes when a role that is no superuser may not set deadlock_timeout" },
 ]
+
+# lane W2-search-10x: compiled online-adaptive LIKE matching, per-slot promote-on-repeat caching,
+# and fused zero-copy Insn::ColumnLike with in-leaf skip scanning (docs/design/executor.md decision 3).
+[[own]]
+id = "LK.1"
+title = "LIKE execution: online-adaptive compiled matchers, per-slot promote-on-repeat caching, and zero-copy in-leaf ColumnLike scans (executor.md decision 3)"
+criteria = [
+  { id = "AC-LK.1.1", text = "CompiledLike, LikeMatcherSlot, and fused Insn::ColumnLike (including in-leaf skip scanning) return identical 3-valued SQL results and errors (Corrupt on invalid UTF-8, Constraint on overlong patterns or multi-char ESCAPE, BLOB-before-NULL, NUL termination, short-record defaults, overflow pages) as SQLite's likeFunc and patternCompare across SQLite and PostgreSQL dialects" },
+  { id = "AC-LK.1.2", text = "AdaptiveCaselessNeedle learns per-distinct-byte false positives strictly online from scanned haystacks with zero picked constants, and LikeMatcherSlot promotes to CompiledLike only on repeated consecutive (pattern, escape) keys (or multi-cell loop-invariant in-leaf scans), bounding matcher slots by program.insns.len()" },
+]
+tests = [
+  { id = "T-LK.1.1", text = "vdbe::value::tests::compiled_like_agrees_with_pattern_compare_and_nul — passes when CompiledLike::matches_raw_text and matches_str match pattern_compare and Value::exec_like across exact, prefix, suffix, contains, multi-segment, wildcard, Unicode, escape (including trailing unescaped escape), and embedded-NUL cases, and invalid UTF-8 raises Corrupt" },
+  { id = "T-LK.1.2", text = "vdbe::value::tests::like_matcher_slot_compiles_on_repeat_and_skips_compile_on_dynamic_patterns — passes when distinct and alternating per-row patterns stay uncompiled, consecutive repeated keys promote to CompiledLike, key or escape changes demote without stale hits, get_or_compile promotes loop-invariant scans, and overlong patterns return Constraint" },
+  { id = "T-LK.1.3", text = "vdbe::value::tests::adaptive_caseless_needle_learns_rarest_byte_online — passes when AdaptiveCaselessNeedle rotates its SIMD anchor off frequent bytes onto a zero-false-positive byte observed on the haystack and finds mixed-case matches at their exact offset" },
+  { id = "T-LK.1.4", text = "crates/engine/tests/like_search_fast.rs — passes when fused ColumnLike and unfused ScalarFunc::Like agree row-for-row with an independent pure-Rust DP + Value::exec_like oracle across SQLite and PostgreSQL dialects (WHERE and SELECT positions, NOT LIKE, ESCAPE including trailing escape, NULL, BLOB, numeric and REAL coercion, embedded NUL, UTF-8, short ALTER-added columns, overflow pages, LEFT JOIN NULL rows, prepared rebinds, multi-LIKE, dynamic per-row patterns, and EXPLAIN guards)" },
+]
