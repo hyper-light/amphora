@@ -231,14 +231,6 @@ pub trait Dialect: Send + Sync + 'static {
     fn new_table_pk_layout(&self, _tbl_name: &str) -> crate::schema::PrimaryKeyLayout {
         crate::schema::PrimaryKeyLayout::Sqlite
     }
-
-    /// Whether a `NULL` or omitted defaultless value for a rowid-alias primary
-    /// key column must fail with a `NOT NULL` constraint error rather than
-    /// auto-generating a rowid (INSERT) or raising `datatype mismatch`
-    /// (UPDATE / UPSERT).
-    fn forbids_null_rowid_alias(&self) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]

@@ -16,9 +16,10 @@ use crate::{
     error::SQLITE_CONSTRAINT_CHECK,
     function::{AlterTableFunc, Func},
     schema::{
-        collect_column_dependencies_of_expr, BTreeTable, CheckConstraint, Column, ColumnLayout,
-        ForeignKey, FromDefinitionFlags, Index, Schema, Table, EXPR_INDEX_SENTINEL,
-        RESERVED_TABLE_PREFIXES,
+        altered_column_for_table, collect_column_dependencies_of_expr, pg_column_type_key_from_ast,
+        pg_column_type_key_from_column, BTreeTable, CheckConstraint, Column, ColumnLayout,
+        ForeignKey, FromDefinitionFlags, Index, PrimaryKeyLayout, Schema, Table,
+        EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
     },
     translate::{
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
@@ -1894,16 +1895,6 @@ pub fn translate_alter_table(
             if definition
                 .constraints
                 .iter()
-                .any(|c| matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }))
-            {
-                return Err(LimboError::ParseError(
-                    "PRIMARY KEY constraint cannot be altered".to_string(),
-                ));
-            }
-
-            if definition
-                .constraints
-                .iter()
                 .any(|c| matches!(c.constraint, ast::ColumnConstraint::Unique { .. }))
             {
                 return Err(LimboError::ParseError(
@@ -1915,12 +1906,17 @@ pub fn translate_alter_table(
                 match rename {
                     true => (false, false, None),
                     false => {
-                        let replacement_column = Column::from_definition(
-                            &definition,
-                            FromDefinitionFlags::empty()
-                                .with(FromDefinitionFlags::InStrictTable, btree.is_strict),
-                        )?;
                         let old_column = &btree.columns()[column_index];
+                        let replacement_column =
+                            altered_column_for_table(&btree, old_column, &definition)?;
+                        validate_alter_column_primary_key(
+                            &btree,
+                            old_column,
+                            &definition,
+                            &replacement_column,
+                            from,
+                            resolver.schema(),
+                        )?;
                         let becomes_generated =
                             !old_column.is_generated() && replacement_column.is_generated();
                         // Toggling the virtual-generated bit changes whether the column
@@ -2010,6 +2006,14 @@ pub fn translate_alter_table(
 
             let altered_table = if let Some(replacement_column) = &replacement_column {
                 let mut table = btree.clone();
+                if !from.eq_ignore_ascii_case(col_name) {
+                    for (pk_name, _) in &mut table.primary_key_columns {
+                        if pk_name.eq_ignore_ascii_case(from) {
+                            pk_name.clear();
+                            pk_name.push_str(col_name);
+                        }
+                    }
+                }
                 table.columns_mut()[column_index] = replacement_column.clone();
                 table.resolve_custom_type_affinities(resolver.schema());
                 table.prepare_generated_columns()?;
@@ -2620,6 +2624,117 @@ fn strict_column_type_changed(old: &Column, new: &Column, schema: &Schema) -> bo
         }
         _ => true,
     }
+}
+
+/// Validate `ALTER TABLE ... ALTER COLUMN` against `PRIMARY KEY` invariants so
+/// a rewrite never silently drops `PRIMARY KEY`, breaks a `RowIdAlias` B-tree
+/// key, or flips rowid-aliasing across reopen.
+fn validate_alter_column_primary_key(
+    table: &BTreeTable,
+    old_column: &Column,
+    definition: &ast::ColumnDefinition,
+    replacement_column: &Column,
+    from: &str,
+    schema: &Schema,
+) -> Result<()> {
+    if definition
+        .constraints
+        .iter()
+        .any(|c| matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }))
+    {
+        return Err(LimboError::ParseError(
+            "PRIMARY KEY constraint cannot be altered".to_string(),
+        ));
+    }
+
+    if !old_column.primary_key() {
+        return Ok(());
+    }
+
+    if definition
+        .constraints
+        .iter()
+        .any(|c| matches!(c.constraint, ast::ColumnConstraint::Generated { .. }))
+    {
+        return Err(LimboError::ParseError(format!(
+            "PRIMARY KEY column \"{from}\" cannot be a generated column"
+        )));
+    }
+
+    let pk_implies_notnull = !table.has_rowid
+        || (table.is_strict && !old_column.is_rowid_alias())
+        || table.pk_layout.primary_key_implies_notnull();
+    if pk_implies_notnull
+        && definition.constraints.iter().any(|c| {
+            matches!(
+                c.constraint,
+                ast::ColumnConstraint::NotNull { nullable: true, .. }
+            )
+        })
+    {
+        return Err(LimboError::ParseError(format!(
+            "PRIMARY KEY column \"{from}\" cannot be NULL"
+        )));
+    }
+
+    let old_exact_integer = !old_column.is_array()
+        && old_column.ty_params.is_empty()
+        && crate::util::type_from_name(&old_column.ty_str).1;
+    let new_exact_integer = definition.col_type.as_ref().is_some_and(|t| {
+        !t.is_array() && t.size.is_none() && crate::util::type_from_name(&t.name).1
+    });
+
+    match table.pk_layout {
+        PrimaryKeyLayout::Postgres => {
+            let Some(new_type) = &definition.col_type else {
+                return Err(LimboError::ParseError(format!(
+                    "cannot alter type of PRIMARY KEY column \"{from}\""
+                )));
+            };
+            let old_key = pg_column_type_key_from_column(old_column)?;
+            let new_key = pg_column_type_key_from_ast(new_type)?;
+            if old_key != new_key {
+                return Err(LimboError::ParseError(format!(
+                    "cannot alter type of PRIMARY KEY column \"{from}\""
+                )));
+            }
+        }
+        PrimaryKeyLayout::PostgresLegacy => {
+            let Some(new_type) = &definition.col_type else {
+                return Err(LimboError::ParseError(format!(
+                    "cannot alter type of PRIMARY KEY column \"{from}\""
+                )));
+            };
+            let old_key = pg_column_type_key_from_column(old_column)?;
+            let new_key = pg_column_type_key_from_ast(new_type)?;
+            let single_rowid_pk = table.has_rowid && table.primary_key_columns.len() == 1;
+            if old_key != new_key || (single_rowid_pk && old_exact_integer != new_exact_integer) {
+                return Err(LimboError::ParseError(format!(
+                    "cannot alter type of PRIMARY KEY column \"{from}\""
+                )));
+            }
+        }
+        PrimaryKeyLayout::Sqlite => {
+            let single_rowid_pk = table.has_rowid && table.primary_key_columns.len() == 1;
+            if old_column.is_rowid_alias() {
+                if !new_exact_integer {
+                    return Err(LimboError::ParseError(format!(
+                        "cannot alter type of PRIMARY KEY column \"{from}\""
+                    )));
+                }
+            } else if old_column.affinity() != replacement_column.affinity()
+                || (table.is_strict
+                    && strict_column_type_changed(old_column, replacement_column, schema))
+                || (single_rowid_pk && old_exact_integer != new_exact_integer)
+            {
+                return Err(LimboError::ParseError(format!(
+                    "cannot alter type of PRIMARY KEY column \"{from}\""
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn emit_rewrite_table_indexes(

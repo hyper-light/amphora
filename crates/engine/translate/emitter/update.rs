@@ -872,6 +872,11 @@ fn emit_update_column_values<'a>(
     skip_row_label: BranchOffset,
     skip_notnull_checks: bool,
 ) -> crate::Result<bool> {
+    let forbids_null_rowid_alias = column_ctx
+        .target_table
+        .table
+        .btree()
+        .is_some_and(|bt| bt.pk_layout.forbids_null_rowid_alias());
     let mut table_column_was_read = false;
     if let Some(expr) = set_clauses
         .iter()
@@ -887,7 +892,7 @@ fn emit_update_column_values<'a>(
                 rowid_set_clause_reg,
                 &t_ctx.resolver,
             )?;
-            if t_ctx.resolver.dialect.forbids_null_rowid_alias() {
+            if forbids_null_rowid_alias {
                 if let Some(alias_col) = column_ctx
                     .target_table
                     .table
@@ -952,7 +957,7 @@ fn emit_update_column_values<'a>(
                         &t_ctx.resolver,
                     )?;
 
-                    if t_ctx.resolver.dialect.forbids_null_rowid_alias()
+                    if forbids_null_rowid_alias
                         && table_column.is_rowid_alias()
                         && table_column.notnull()
                     {
@@ -1159,10 +1164,13 @@ fn emit_deferred_notnull_checks<'a>(
             continue;
         }
         let target_reg = if table_column.is_rowid_alias() {
-            let Some(rowid_reg) = column_ctx.rowid_set_clause_reg else {
-                continue;
-            };
-            rowid_reg
+            column_ctx.rowid_set_clause_reg.ok_or_else(|| {
+                crate::LimboError::InternalError(format!(
+                    "missing rowid update register for deferred NOT NULL check on {}.{}",
+                    column_ctx.table_name(),
+                    table_column.name.as_deref().unwrap_or_default()
+                ))
+            })?
         } else {
             column_ctx.layout.to_register(column_ctx.start, idx)
         };

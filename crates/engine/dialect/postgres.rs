@@ -164,10 +164,11 @@ fn stored(oid: u32, pk_layout: PrimaryKeyLayout, definition: &str) -> String {
     )
 }
 
-/// Whether a newly created PostgreSQL table's on-disk PK layout differs from
-/// legacy SQLite layout (and therefore requires the `; pk=pg` header tag so
-/// reopen uses [`PrimaryKeyLayout::Postgres`] while untagged legacy tables
-/// keep [`PrimaryKeyLayout::PostgresLegacy`]).
+/// Whether a newly created PostgreSQL table requires the `; pk=pg` header tag
+/// so reopen loads under [`PrimaryKeyLayout::Postgres`] (preserving both
+/// signed-integer rowid aliasing and PostgreSQL's implied `PRIMARY KEY` ->
+/// `NOT NULL` semantics) while untagged pre-existing tables keep
+/// [`PrimaryKeyLayout::PostgresLegacy`].
 fn created_pk_layout(
     tbl_name: &ast::QualifiedName,
     body: &ast::CreateTableBody,
@@ -178,15 +179,7 @@ fn created_pk_layout(
         0,
         PrimaryKeyLayout::Postgres,
     )?;
-    let legacy = crate::schema::create_table_with_layout(
-        tbl_name.name.as_str(),
-        body,
-        0,
-        PrimaryKeyLayout::PostgresLegacy,
-    )?;
-    if pg.get_rowid_alias_column().map(|(i, _)| i)
-        != legacy.get_rowid_alias_column().map(|(i, _)| i)
-    {
+    if !pg.primary_key_columns.is_empty() {
         Ok(PrimaryKeyLayout::Postgres)
     } else {
         Ok(PrimaryKeyLayout::PostgresLegacy)
@@ -366,10 +359,32 @@ impl super::Dialect for PostgresDialect {
             ));
         };
         let definition = definition_sql(tbl_name, body)?;
-        Ok(match parse_stored(stored_sql)? {
-            Some(existing) => stored(existing.oid, existing.pk_layout, &definition),
-            None => definition,
-        })
+        match parse_stored(stored_sql)? {
+            Some(existing) => {
+                let before =
+                    BTreeTable::from_sql_with_layout(existing.definition, 0, existing.pk_layout)?;
+                let after = crate::schema::create_table_with_layout(
+                    tbl_name.name.as_str(),
+                    body,
+                    0,
+                    existing.pk_layout,
+                )?;
+                let before_pk_orders = before.primary_key_columns.iter().map(|(_, ord)| *ord);
+                let after_pk_orders = after.primary_key_columns.iter().map(|(_, ord)| *ord);
+                if before.get_rowid_alias_column().map(|(i, _)| i)
+                    != after.get_rowid_alias_column().map(|(i, _)| i)
+                    || !before_pk_orders.eq(after_pk_orders)
+                    || before.has_autoincrement != after.has_autoincrement
+                    || before.rowid_alias_conflict_clause != after.rowid_alias_conflict_clause
+                {
+                    return Err(LimboError::ParseError(
+                        "PRIMARY KEY constraint cannot be altered".to_string(),
+                    ));
+                }
+                Ok(stored(existing.oid, existing.pk_layout, &definition))
+            }
+            None => Ok(definition),
+        }
     }
 
     fn format_altered_table_sql(&self, _canonical: String) -> crate::Result<String> {
@@ -436,10 +451,6 @@ impl super::Dialect for PostgresDialect {
         } else {
             PrimaryKeyLayout::Postgres
         }
-    }
-
-    fn forbids_null_rowid_alias(&self) -> bool {
-        true
     }
 }
 
@@ -1007,7 +1018,10 @@ mod tests {
             );
         }
 
-        // Plain non-PK and INTEGER PRIMARY KEY tables keep the untagged header byte-identical.
+        // Plain non-PK tables keep the untagged header byte-identical; newly created
+        // PK tables (including INTEGER PRIMARY KEY) carry `; pk=pg` so reopen enforces
+        // PostgreSQL NOT NULL and rowid-alias layout while untagged legacy tables keep
+        // PrimaryKeyLayout::PostgresLegacy.
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("tags.db");
         let (_db, conn) = open(path.to_str().unwrap());
@@ -1027,7 +1041,7 @@ mod tests {
             )
         };
         assert!(!stored_sql("plain").contains(PG_PK_TAG));
-        assert!(!stored_sql("ipk").contains(PG_PK_TAG));
+        assert!(stored_sql("ipk").contains(PG_PK_TAG));
         assert!(stored_sql("bpk").contains(PG_PK_TAG));
     }
 }

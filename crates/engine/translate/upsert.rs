@@ -974,7 +974,11 @@ pub fn emit_upsert(
                     dst_reg: r,
                     extra_amount: 0,
                 });
-                if resolver.dialect.forbids_null_rowid_alias() && col.notnull() {
+                if table
+                    .btree()
+                    .is_some_and(|bt| bt.pk_layout.forbids_null_rowid_alias())
+                    && col.notnull()
+                {
                     program.emit_insn(Insn::HaltIfNull {
                         target_reg: r,
                         err_code: SQLITE_CONSTRAINT_NOTNULL,

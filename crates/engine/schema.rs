@@ -2208,6 +2208,7 @@ impl Schema {
                 is_strict: false,
                 columnar: false,
                 has_autoincrement: false,
+                pk_layout: PrimaryKeyLayout::Sqlite,
                 foreign_keys: vec![],
                 check_constraints: vec![],
                 rowid_alias_conflict_clause: None,
@@ -2974,6 +2975,7 @@ impl TryClone for BTreeTable {
             is_strict: self.is_strict,
             columnar: self.columnar,
             has_autoincrement: self.has_autoincrement,
+            pk_layout: self.pk_layout,
             unique_sets: self.unique_sets.try_clone()?,
             foreign_keys: self.foreign_keys.try_clone()?,
             check_constraints: self.check_constraints.try_clone()?,
@@ -3589,6 +3591,9 @@ pub struct BTreeTable {
     /// undeclared table keeps.
     pub columnar: bool,
     pub has_autoincrement: bool,
+    /// On-disk primary-key layout policy that governs rowid aliasing and
+    /// implied `NOT NULL` semantics for this table.
+    pub pk_layout: PrimaryKeyLayout,
     pub unique_sets: Vec<UniqueSet>,
     pub foreign_keys: Vec<Arc<ForeignKey>>,
     pub check_constraints: Vec<CheckConstraint>,
@@ -3656,6 +3661,7 @@ impl BTreeTable {
             is_strict: characteristics.contains(BTreeCharacteristics::STRICT),
             columnar: characteristics.contains(BTreeCharacteristics::COLUMNAR),
             has_autoincrement: characteristics.contains(BTreeCharacteristics::HAS_AUTOINCREMENT),
+            pk_layout: PrimaryKeyLayout::Sqlite,
             unique_sets,
             foreign_keys,
             check_constraints,
@@ -4941,17 +4947,35 @@ pub enum PrimaryKeyLayout {
     /// historical table-level `DESC` quirk) aliases `rowid`, and non-STRICT
     /// rowid tables allow `NULL` in `PRIMARY KEY` columns.
     Sqlite,
-    /// Legacy on-disk PostgreSQL tables created before signed integer PK
-    /// rowid-aliasing: preserve SQLite's `RowIdAlias` selection so existing
-    /// `sqlite_autoindex_<table>_1` B-trees stay attached, while enforcing
-    /// PostgreSQL's `PRIMARY KEY` -> `NOT NULL` rule.
+    /// Legacy on-disk PostgreSQL tables created before `; pk=pg`: preserve
+    /// SQLite's `RowIdAlias` selection and nullable `PRIMARY KEY` behavior so
+    /// existing `sqlite_autoindex_<table>_1` B-trees stay attached, legacy
+    /// `INTEGER PRIMARY KEY` auto-rowid keeps working, and restored backups
+    /// holding legacy `NULL` PKs pass `PRAGMA integrity_check`.
     PostgresLegacy,
-    /// PostgreSQL tables created with signed integer PK rowid-aliasing: any
-    /// single-column ascending `SMALLINT`/`INT2`, `INTEGER`/`INT`/`INT4`, or
-    /// `BIGINT`/`INT8` primary key (non-array, non-composite, non-`DESC`,
-    /// non-`WITHOUT ROWID`) aliases `rowid` with zero `sqlite_autoindex`, and
-    /// every `PRIMARY KEY` column is `NOT NULL`.
+    /// PostgreSQL tables created with `; pk=pg`: any single-column ascending
+    /// `SMALLINT`/`INT2`, `INTEGER`/`INT`/`INT4`, or `BIGINT`/`INT8` primary
+    /// key (non-array, non-composite, non-`DESC`, non-`WITHOUT ROWID`) aliases
+    /// `rowid` with zero `sqlite_autoindex`, and every `PRIMARY KEY` column
+    /// implies `NOT NULL` (PostgreSQL `CREATE TABLE`: PRIMARY KEY forces NOT NULL).
     Postgres,
+}
+
+impl PrimaryKeyLayout {
+    /// Whether `NULL` or omitted defaultless values for a rowid-alias primary
+    /// key column must fail with `NOT NULL` (`23502`) rather than auto-assigning
+    /// a rowid or raising `datatype mismatch`.
+    #[inline]
+    pub const fn forbids_null_rowid_alias(self) -> bool {
+        matches!(self, Self::Postgres)
+    }
+
+    /// Whether every `PRIMARY KEY` column implicitly carries `NOT NULL`
+    /// regardless of `WITHOUT ROWID` / `STRICT`.
+    #[inline]
+    pub const fn primary_key_implies_notnull(self) -> bool {
+        matches!(self, Self::Postgres)
+    }
 }
 
 /// Whether `col_type` is a non-array, unmodified PostgreSQL signed integer type
@@ -4970,6 +4994,91 @@ fn is_pg_rowid_alias_type(col_type: &ast::Type) -> bool {
                 | amphora_pg_catalog::data::type_oid::INT8
         )
     )
+}
+
+/// Canonical PostgreSQL type identity `(atttypid, atttypmod, array_dimensions)`
+/// for an AST column type, used to verify `ALTER COLUMN` does not alter the
+/// declared type of a PostgreSQL `PRIMARY KEY` column.
+pub(crate) fn pg_column_type_key_from_ast(
+    col_type: &ast::Type,
+) -> Result<(amphora_pg_catalog::ColumnType, u32)> {
+    let modifiers = match &col_type.size {
+        None => Vec::new(),
+        Some(ast::TypeSize::MaxSize(n)) => vec![crate::dialect::postgres::type_modifier(n)?],
+        Some(ast::TypeSize::TypeSize(p, s)) => vec![
+            crate::dialect::postgres::type_modifier(p)?,
+            crate::dialect::postgres::type_modifier(s)?,
+        ],
+    };
+    let ct = amphora_pg_catalog::column_type(&col_type.name, &modifiers)
+        .map_err(|e| LimboError::ParseError(e.to_string()))?;
+    Ok((ct, col_type.array_dimensions))
+}
+
+/// Canonical PostgreSQL type identity `(atttypid, atttypmod, array_dimensions)`
+/// for an existing schema [`Column`].
+pub(crate) fn pg_column_type_key_from_column(
+    col: &Column,
+) -> Result<(amphora_pg_catalog::ColumnType, u32)> {
+    let mut modifiers = Vec::with_capacity(col.ty_params.len());
+    for expr in &col.ty_params {
+        modifiers.push(crate::dialect::postgres::type_modifier(expr)?);
+    }
+    let ct = amphora_pg_catalog::column_type(&col.ty_str, &modifiers)
+        .map_err(|e| LimboError::ParseError(e.to_string()))?;
+    Ok((ct, col.array_dimensions()))
+}
+
+/// Build the replacement [`Column`] for `ALTER TABLE ... ALTER COLUMN`,
+/// preserving `PrimaryKey`, `RowIdAlias`, and implicit primary-key `NOT NULL`
+/// flags so `translate/alter.rs` and `op_alter_column` stay in lockstep.
+pub(crate) fn altered_column_for_table(
+    table: &BTreeTable,
+    old_column: &Column,
+    new_def: &ColumnDefinition,
+) -> Result<Column> {
+    let mut col = Column::from_definition(
+        new_def,
+        FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, table.is_strict),
+    )?;
+    if old_column.primary_key() {
+        col.set_primary_key(true);
+        col.set_rowid_alias(old_column.is_rowid_alias());
+        let pk_implies_notnull = !table.has_rowid
+            || (table.is_strict && !old_column.is_rowid_alias())
+            || table.pk_layout.primary_key_implies_notnull();
+        if pk_implies_notnull {
+            col.set_notnull(true);
+        }
+    }
+    Ok(col)
+}
+
+/// Merge `new` over `old` when rewriting persisted `CREATE TABLE` SQL for
+/// `ALTER TABLE ... ALTER COLUMN`: preserve an existing inline `PRIMARY KEY`
+/// verbatim when `new` omits it, and refuse any inline `PRIMARY KEY` in `new`.
+pub(crate) fn merge_altered_column_definition(
+    old: &ColumnDefinition,
+    new: &ColumnDefinition,
+) -> Result<ColumnDefinition> {
+    if new
+        .constraints
+        .iter()
+        .any(|c| matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }))
+    {
+        return Err(LimboError::ParseError(
+            "PRIMARY KEY constraint cannot be altered".to_string(),
+        ));
+    }
+    let mut merged = new.clone();
+    if let Some(orig_pk) = old
+        .constraints
+        .iter()
+        .find(|c| matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }))
+    {
+        merged.constraints.insert(0, orig_pk.clone());
+    }
+    Ok(merged)
 }
 
 pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> Result<BTreeTable> {
@@ -5534,6 +5643,7 @@ pub fn create_table_with_layout(
         has_rowid,
         primary_key_columns,
         has_autoincrement,
+        pk_layout,
         columns: cols,
         is_strict,
         columnar,
@@ -5616,10 +5726,7 @@ pub fn create_table_with_layout(
             }
         }
     }
-    if matches!(
-        pk_layout,
-        PrimaryKeyLayout::Postgres | PrimaryKeyLayout::PostgresLegacy
-    ) {
+    if pk_layout.primary_key_implies_notnull() {
         for column in table.columns.iter_mut() {
             if column.primary_key() {
                 column.set_notnull(true);
@@ -6173,6 +6280,10 @@ impl Column {
         self.info.primary_key()
     }
     #[inline]
+    pub fn set_primary_key(&mut self, v: bool) {
+        self.info.set_primary_key(v)
+    }
+    #[inline]
     pub fn is_rowid_alias(&self) -> bool {
         self.info.is_rowid_alias()
     }
@@ -6299,6 +6410,7 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
         is_strict: false,
         columnar: false,
         has_autoincrement: false,
+        pk_layout: PrimaryKeyLayout::Sqlite,
         primary_key_columns: try_vec![]?,
         columns,
         foreign_keys: try_vec![]?,
@@ -7203,12 +7315,16 @@ mod tests {
             assert_eq!(scol.is_rowid_alias(), expected_sqlite_alias, "{ty} SQLite");
             assert!(!scol.notnull(), "{ty} SQLite PK stays nullable");
 
-            // PostgresLegacy preserves legacy RowIdAlias selection while enforcing NOT NULL.
+            // PostgresLegacy preserves legacy RowIdAlias selection and nullable PKs so
+            // pre-existing untagged tables keep auto-rowid and pass PRAGMA integrity_check.
             let legacy =
                 BTreeTable::from_sql_with_layout(&inline_sql, 0, PrimaryKeyLayout::PostgresLegacy)?;
             let lcol = legacy.get_column("id").unwrap().1;
             assert_eq!(lcol.is_rowid_alias(), expected_sqlite_alias, "{ty} legacy");
-            assert!(lcol.notnull(), "{ty} legacy PG PK implies NOT NULL");
+            assert!(
+                !lcol.notnull(),
+                "{ty} legacy untagged PG PK stays nullable for backward compatibility"
+            );
         }
 
         // Non-qualifying PG PKs must not alias rowid.
@@ -7612,6 +7728,7 @@ mod tests {
             is_strict: false,
             columnar: false,
             has_autoincrement: false,
+            pk_layout: PrimaryKeyLayout::Sqlite,
             primary_key_columns: vec![("nonexistent".to_string(), SortOrder::Asc)],
             columns,
             unique_sets: vec![],
@@ -8505,6 +8622,11 @@ mod column_info {
         #[inline]
         pub fn primary_key(&self) -> bool {
             self.0 & F_PRIMARY_KEY != 0
+        }
+
+        #[inline]
+        pub fn set_primary_key(&mut self, v: bool) {
+            self.set_flag(F_PRIMARY_KEY, v);
         }
 
         #[inline]

@@ -1135,12 +1135,16 @@ impl Dialect for LegacyPostgresDialect {
 }
 
 /// Do: create an on-disk PostgreSQL database using the legacy pre-commit layout
-/// (`CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)` + `sqlite_autoindex_t_1`,
+/// (`CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)` + `sqlite_autoindex_t_1`
+/// holding a pre-existing NULL PK row, `CREATE TABLE li (id INTEGER PRIMARY KEY, name TEXT)`,
 /// plus a table with both legacy PK and UNIQUE autoindexes) with rows where `id != rowid`
 /// (`id = 1000, 5000`), then reopen with current `PostgresDialect`.
-/// Expect: reads return exact `1000, 5000` (not rowids `1, 2`); inserts, updates,
-/// NOT NULL checks, duplicate PK checks, deletes, and ALTER TABLE RENAME + reopen all
-/// preserve legacy data, while newly created tables in the same DB use `RowIdAlias`.
+/// Expect: `PRAGMA integrity_check` passes (`ok`) on the reopened DB (restored-backup contract);
+/// legacy untagged `li` preserves omitted-PK and NULL-PK auto-rowid; legacy untagged `t` reads
+/// exact stored PK values (`NULL, 1000, 5000`, not rowids), enforces duplicate PK checks, and
+/// survives `ALTER TABLE RENAME` + reopen without gaining `; pk=pg`; newly created tables in
+/// the same DB (`t_new`, `t_new_int`) get `; pk=pg`, use `RowIdAlias`, and enforce `NOT NULL`
+/// (`23502`) both in-session and after reopen.
 #[test]
 fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1153,12 +1157,15 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
         let conn = db.connect(ConnectOpts::new()).unwrap();
         conn.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)")
             .unwrap();
+        conn.execute("CREATE TABLE li (id INTEGER PRIMARY KEY, name TEXT)")
+            .unwrap();
         conn.execute("CREATE TABLE t_uniq (id BIGINT PRIMARY KEY, code TEXT UNIQUE, name TEXT)")
             .unwrap();
         assert_eq!(
             table_indexes(&conn, "t"),
             vec!["sqlite_autoindex_t_1".to_string()]
         );
+        assert_eq!(table_indexes(&conn, "li"), Vec::<String>::new());
         assert_eq!(
             table_indexes(&conn, "t_uniq"),
             vec![
@@ -1166,7 +1173,9 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
                 "sqlite_autoindex_t_uniq_2".to_string(),
             ]
         );
-        conn.execute("INSERT INTO t VALUES (1000, 'alice'), (5000, 'bob')")
+        conn.execute("INSERT INTO t VALUES (1000, 'alice'), (5000, 'bob'), (NULL, 'legacy-null')")
+            .unwrap();
+        conn.execute("INSERT INTO li VALUES (1, 'one'), (2, 'two')")
             .unwrap();
         conn.execute("INSERT INTO t_uniq VALUES (1000, 'k1', 'alice'), (5000, 'k2', 'bob')")
             .unwrap();
@@ -1177,6 +1186,14 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
     {
         let (_db, conn) = open_pg_file(path_str);
 
+        // Restored backups (crates/amphora/src/backup/check.rs) run PRAGMA integrity_check;
+        // legacy untagged tables with pre-existing NULL PK rows must pass cleanly.
+        assert_eq!(
+            query(&conn, "PRAGMA integrity_check"),
+            vec![vec![Value::build_text("ok".to_string())]],
+            "PRAGMA integrity_check must pass on legacy untagged PG tables"
+        );
+
         assert_eq!(
             table_indexes(&conn, "t"),
             vec!["sqlite_autoindex_t_1".to_string()]
@@ -1184,6 +1201,7 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
         assert_eq!(
             query(&conn, "SELECT id, name FROM t ORDER BY id"),
             vec![
+                vec![Value::Null, Value::build_text("legacy-null".to_string())],
                 vec![
                     Value::from_i64(1000),
                     Value::build_text("alice".to_string())
@@ -1214,7 +1232,22 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
             ]
         );
 
-        // Mutations on legacy table: insert, duplicate, NOT NULL, update, delete.
+        // Legacy untagged INTEGER PRIMARY KEY preserves omitted-PK and NULL-PK auto-rowid.
+        conn.execute("INSERT INTO li (name) VALUES ('auto3')")
+            .unwrap();
+        conn.execute("INSERT INTO li VALUES (NULL, 'auto4')")
+            .unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id, name FROM li ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1), Value::build_text("one".to_string())],
+                vec![Value::from_i64(2), Value::build_text("two".to_string())],
+                vec![Value::from_i64(3), Value::build_text("auto3".to_string())],
+                vec![Value::from_i64(4), Value::build_text("auto4".to_string())],
+            ]
+        );
+
+        // Mutations on legacy BIGINT PK table: insert, duplicate, update, delete.
         conn.execute("INSERT INTO t VALUES (3000, 'carol')")
             .unwrap();
         assert_unique_err(
@@ -1222,24 +1255,15 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
                 .unwrap_err(),
             "t.id",
         );
-        assert_not_null_err(
-            conn.execute("INSERT INTO t VALUES (NULL, 'null')")
-                .unwrap_err(),
-            "t.id",
-        );
         conn.execute("UPDATE t SET name = 'robert' WHERE id = 5000")
             .unwrap();
         conn.execute("UPDATE t SET id = 6000 WHERE id = 5000")
             .unwrap();
-        assert_not_null_err(
-            conn.execute("UPDATE t SET id = NULL WHERE id = 6000")
-                .unwrap_err(),
-            "t.id",
-        );
         conn.execute("DELETE FROM t WHERE id = 1000").unwrap();
         assert_eq!(
             query(&conn, "SELECT id, name FROM t ORDER BY id"),
             vec![
+                vec![Value::Null, Value::build_text("legacy-null".to_string())],
                 vec![
                     Value::from_i64(3000),
                     Value::build_text("carol".to_string())
@@ -1251,15 +1275,59 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
             ]
         );
 
+        // Legacy untagged INTEGER PRIMARY KEY: ALTER COLUMN changing away from exact INTEGER
+        // must be refused (PostgresLegacy would lose RowIdAlias on reopen), while keeping exact
+        // INTEGER preserves rowid values and legacy layout.
+        assert!(
+            matches!(
+                conn.execute("ALTER TABLE li ALTER COLUMN id TO id int4 NOT NULL"),
+                Err(LimboError::ParseError(_))
+            ),
+            "legacy untagged INTEGER PRIMARY KEY must refuse type change to int4"
+        );
+        conn.execute("ALTER TABLE li ALTER COLUMN id TO id INTEGER CHECK (id > 0)")
+            .unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id FROM li ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1)],
+                vec![Value::from_i64(2)],
+                vec![Value::from_i64(3)],
+                vec![Value::from_i64(4)],
+            ]
+        );
+        // Legacy untagged BIGINT PK refuses type change to INTEGER (would flip RowIdAlias on reopen).
+        assert!(
+            matches!(
+                conn.execute("ALTER TABLE t ALTER COLUMN id TO id INTEGER"),
+                Err(LimboError::ParseError(_))
+            ),
+            "legacy untagged BIGINT PRIMARY KEY must refuse type change to INTEGER"
+        );
+
         // Renaming a legacy table must preserve legacy layout across reopen.
         conn.execute("ALTER TABLE t RENAME TO t_legacy").unwrap();
 
-        // Newly created table in the same DB uses RowIdAlias with zero autoindex.
+        // Newly created tables in the same DB use PrimaryKeyLayout::Postgres (`; pk=pg`),
+        // alias rowid with zero autoindex, and enforce NOT NULL (`23502`).
         conn.execute("CREATE TABLE t_new (id BIGINT PRIMARY KEY, name TEXT)")
             .unwrap();
+        conn.execute("CREATE TABLE t_new_int (id INTEGER PRIMARY KEY, name TEXT)")
+            .unwrap();
         assert_eq!(table_indexes(&conn, "t_new"), Vec::<String>::new());
+        assert_eq!(table_indexes(&conn, "t_new_int"), Vec::<String>::new());
         conn.execute("INSERT INTO t_new VALUES (9000, 'new-row')")
             .unwrap();
+        assert_not_null_err(
+            conn.execute("INSERT INTO t_new VALUES (NULL, 'bad')")
+                .unwrap_err(),
+            "t_new.id",
+        );
+        assert_not_null_err(
+            conn.execute("INSERT INTO t_new_int (name) VALUES ('bad')")
+                .unwrap_err(),
+            "t_new_int.id",
+        );
         let new_plan = explain_plan_details(&conn, "SELECT id, name FROM t_new WHERE id = 9000");
         assert!(
             new_plan
@@ -1270,11 +1338,16 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
         conn.close().unwrap();
     }
 
-    // Reopen again after renaming legacy table + creating new table.
+    // Reopen again after renaming legacy table + creating new tables.
     let (_db, conn) = open_pg_file(path_str);
+    assert_eq!(
+        query(&conn, "PRAGMA integrity_check"),
+        vec![vec![Value::build_text("ok".to_string())]]
+    );
     assert_eq!(
         query(&conn, "SELECT id, name FROM t_legacy ORDER BY id"),
         vec![
+            vec![Value::Null, Value::build_text("legacy-null".to_string())],
             vec![
                 Value::from_i64(3000),
                 Value::build_text("carol".to_string())
@@ -1293,6 +1366,19 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
             Value::build_text("new-row".to_string())
         ]]
     );
+    // New INTEGER PRIMARY KEY table still enforces NOT NULL after reopen.
+    assert_not_null_err(
+        conn.execute("INSERT INTO t_new_int (name) VALUES ('still-bad')")
+            .unwrap_err(),
+        "t_new_int.id",
+    );
+    // Legacy INTEGER PRIMARY KEY table still auto-generates rowids after reopen.
+    conn.execute("INSERT INTO li (name) VALUES ('auto5')")
+        .unwrap();
+    assert_eq!(
+        query(&conn, "SELECT id FROM li WHERE name = 'auto5'"),
+        vec![vec![Value::from_i64(5)]]
+    );
     let legacy_sql = text_val(
         &query(
             &conn,
@@ -1303,4 +1389,342 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
         !legacy_sql.contains("pk=pg"),
         "renamed legacy table must not gain pk=pg tag: {legacy_sql}"
     );
+    let new_int_sql = text_val(
+        &query(
+            &conn,
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 't_new_int'",
+        )[0][0],
+    );
+    assert!(
+        new_int_sql.contains("pk=pg"),
+        "new INTEGER PRIMARY KEY table must carry pk=pg tag so reopen keeps NOT NULL: {new_int_sql}"
+    );
+}
+
+/// Do: run `ALTER TABLE ... ALTER COLUMN` on PostgreSQL signed-integer PK tables
+/// (repro shapes `g8 bigint CHECK (id > 0)`, `g4 int4 CHECK (id > 0)`, `g2 smallint CHECK (id > 0)`,
+/// `n4 int4 NOT NULL`, online-schema-change inline `PRIMARY KEY` + rollback, table-level
+/// `PRIMARY KEY (id)`, `DEFAULT`, synonym + rename, non-rowid-alias `TEXT PRIMARY KEY`,
+/// failing `CHECK` rollback, and incompatible type/PK refusals) across BOTH WAL and MVCC,
+/// verifying both in-session and after reopen from disk.
+/// Expect: compatible `ALTER COLUMN` preserves `PRIMARY KEY`, `RowIdAlias`, `NOT NULL` (`23502`),
+/// exact rowid PK values `[1, 2]` (never `NULL`), and `INTEGER PRIMARY KEY (rowid=?)` plans in
+/// session and after reopen; failing `CHECK` rolls back cleanly; incompatible type/PK rewrites
+/// fail with typed `ParseError` without corrupting data or schema.
+#[test]
+fn pg_alter_column_on_pk_preserves_rowid_alias_values_and_refuses_incompatible_changes() {
+    for use_mvcc in [false, true] {
+        let mode = if use_mvcc { "mvcc" } else { "wal" };
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(format!("pg_alter_pk_{mode}.db"));
+        let path_str = path.to_str().unwrap();
+
+        {
+            let (_db, conn) = open_pg_file(path_str);
+            if use_mvcc {
+                conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+            }
+
+            // Exact repro shapes: inline PK omitted from ALTER COLUMN definition.
+            for (tbl, ty, alter) in [
+                ("g8", "bigint", "CHECK (id > 0)"),
+                ("g4", "int4", "CHECK (id > 0)"),
+                ("g2", "smallint", "CHECK (id > 0)"),
+                ("n4", "int4", "NOT NULL"),
+            ] {
+                conn.execute(format!("CREATE TABLE {tbl} (id {ty} PRIMARY KEY, v text)"))
+                    .unwrap();
+                conn.execute(format!("INSERT INTO {tbl} VALUES (1, 'a'), (2, 'b')"))
+                    .unwrap();
+                conn.execute(format!(
+                    "ALTER TABLE {tbl} ALTER COLUMN id TO id {ty} {alter}"
+                ))
+                .unwrap();
+
+                assert_eq!(
+                    query(&conn, &format!("SELECT id FROM {tbl} ORDER BY v")),
+                    vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]],
+                    "{mode}/{tbl}: PK values must stay [1, 2] in session after ALTER COLUMN"
+                );
+                assert_eq!(
+                    table_indexes(&conn, tbl),
+                    Vec::<String>::new(),
+                    "{mode}/{tbl}: must keep zero sqlite_autoindex after ALTER COLUMN"
+                );
+                let plan =
+                    explain_plan_details(&conn, &format!("SELECT id FROM {tbl} WHERE id = 2"));
+                assert!(
+                    plan.iter().any(|l| l
+                        .contains(&format!("SEARCH {tbl} USING INTEGER PRIMARY KEY (rowid=?)"))),
+                    "{mode}/{tbl}: must keep INTEGER PRIMARY KEY plan in session: {plan:?}"
+                );
+                assert_not_null_err(
+                    conn.execute(format!("INSERT INTO {tbl} VALUES (NULL, 'null')"))
+                        .unwrap_err(),
+                    &format!("{tbl}.id"),
+                );
+                assert_not_null_err(
+                    conn.execute(format!("UPDATE {tbl} SET id = NULL WHERE id = 1"))
+                        .unwrap_err(),
+                    &format!("{tbl}.id"),
+                );
+                assert_unique_err(
+                    conn.execute(format!("INSERT INTO {tbl} VALUES (1, 'dup')"))
+                        .unwrap_err(),
+                    &format!("{tbl}.id"),
+                );
+                if alter.contains("CHECK") {
+                    assert!(
+                        conn.execute(format!("INSERT INTO {tbl} VALUES (0, 'zero')"))
+                            .unwrap_err()
+                            .to_string()
+                            .contains("CHECK constraint failed"),
+                        "{mode}/{tbl}: new CHECK must reject 0 in session"
+                    );
+                }
+            }
+
+            // Add CHECK constraint then remove it via ALTER COLUMN (rollback shape) on inline PK.
+            conn.execute("CREATE TABLE o4 (id int4 PRIMARY KEY, v text)")
+                .unwrap();
+            conn.execute("INSERT INTO o4 VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+            conn.execute("ALTER TABLE o4 ALTER COLUMN id TO id int4 CHECK (id > 0)")
+                .unwrap();
+            assert_eq!(
+                query(&conn, "SELECT id FROM o4 ORDER BY v"),
+                vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+            );
+            assert!(conn
+                .execute("INSERT INTO o4 VALUES (-1, 'neg')")
+                .unwrap_err()
+                .to_string()
+                .contains("CHECK constraint failed"));
+            conn.execute("ALTER TABLE o4 ALTER COLUMN id TO id int4")
+                .unwrap();
+            assert_eq!(
+                query(&conn, "SELECT id FROM o4 ORDER BY v"),
+                vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+            );
+            assert_not_null_err(
+                conn.execute("INSERT INTO o4 VALUES (NULL, 'bad')")
+                    .unwrap_err(),
+                "o4.id",
+            );
+
+            // Table-level PRIMARY KEY (id): must preserve PK without duplicating inline PRIMARY KEY.
+            conn.execute("CREATE TABLE gt8 (id bigint, v text, PRIMARY KEY (id))")
+                .unwrap();
+            conn.execute("INSERT INTO gt8 VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+            conn.execute("ALTER TABLE gt8 ALTER COLUMN id TO id bigint CHECK (id > 0)")
+                .unwrap();
+            assert_eq!(
+                query(&conn, "SELECT id FROM gt8 ORDER BY v"),
+                vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+            );
+            assert_not_null_err(
+                conn.execute("INSERT INTO gt8 VALUES (NULL, 'bad')")
+                    .unwrap_err(),
+                "gt8.id",
+            );
+            // Adding duplicate inline PRIMARY KEY on a table-level PK must be refused.
+            assert!(
+                matches!(
+                    conn.execute(
+                        "ALTER TABLE gt8 ALTER COLUMN id TO id bigint PRIMARY KEY CHECK (id > 0)"
+                    ),
+                    Err(LimboError::ParseError(_) | LimboError::LexerError(_))
+                ),
+                "{mode}: duplicate inline PRIMARY KEY on table-level PK must fail"
+            );
+
+            // Adding DEFAULT on PK column via ALTER COLUMN.
+            conn.execute("CREATE TABLE d8 (id bigint PRIMARY KEY, v text)")
+                .unwrap();
+            conn.execute("INSERT INTO d8 VALUES (1, 'a')").unwrap();
+            conn.execute("ALTER TABLE d8 ALTER COLUMN id TO id bigint DEFAULT 99")
+                .unwrap();
+            conn.execute("INSERT INTO d8 (v) VALUES ('def')").unwrap();
+            assert_eq!(
+                query(&conn, "SELECT id, v FROM d8 ORDER BY id"),
+                vec![
+                    vec![Value::from_i64(1), Value::build_text("a".to_string())],
+                    vec![Value::from_i64(99), Value::build_text("def".to_string())],
+                ]
+            );
+
+            // Same-OID synonym (bigint -> int8) + rename via ALTER COLUMN.
+            conn.execute("CREATE TABLE s8 (id bigint PRIMARY KEY, v text)")
+                .unwrap();
+            conn.execute("INSERT INTO s8 VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+            conn.execute("ALTER TABLE s8 ALTER COLUMN id TO pk_id int8 CHECK (pk_id > 0)")
+                .unwrap();
+            assert_eq!(
+                query(&conn, "SELECT pk_id FROM s8 ORDER BY v"),
+                vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+            );
+
+            // Non-rowid-alias PG PK (TEXT PRIMARY KEY) keeps PK & autoindex on compatible ALTER.
+            conn.execute("CREATE TABLE t_txt (id text PRIMARY KEY, v text)")
+                .unwrap();
+            conn.execute("INSERT INTO t_txt VALUES ('k1', 'a'), ('k2', 'b')")
+                .unwrap();
+            conn.execute("ALTER TABLE t_txt ALTER COLUMN id TO id text CHECK (length(id) > 0)")
+                .unwrap();
+            assert_eq!(
+                query(&conn, "SELECT id FROM t_txt ORDER BY id"),
+                vec![
+                    vec![Value::build_text("k1".to_string())],
+                    vec![Value::build_text("k2".to_string())],
+                ]
+            );
+            assert_not_null_err(
+                conn.execute("INSERT INTO t_txt VALUES (NULL, 'bad')")
+                    .unwrap_err(),
+                "t_txt.id",
+            );
+            assert_unique_err(
+                conn.execute("INSERT INTO t_txt VALUES ('k1', 'dup')")
+                    .unwrap_err(),
+                "t_txt.id",
+            );
+
+            // Existing row violating new CHECK must fail ALTER COLUMN and roll back cleanly.
+            conn.execute("CREATE TABLE bad_chk (id bigint PRIMARY KEY, v text)")
+                .unwrap();
+            conn.execute("INSERT INTO bad_chk VALUES (-5, 'neg'), (2, 'pos')")
+                .unwrap();
+            let chk_err = conn
+                .execute("ALTER TABLE bad_chk ALTER COLUMN id TO id bigint CHECK (id > 0)")
+                .unwrap_err();
+            assert!(
+                chk_err.to_string().contains("CHECK constraint failed"),
+                "{mode}: expected CHECK failure on existing row -5, got: {chk_err:?}"
+            );
+            assert_eq!(
+                query(&conn, "SELECT id FROM bad_chk ORDER BY id"),
+                vec![vec![Value::from_i64(-5)], vec![Value::from_i64(2)]]
+            );
+            conn.execute("INSERT INTO bad_chk VALUES (-1, 'still-ok')")
+                .unwrap();
+
+            // Incompatible type changes, NULL, generated, and changing non-rowid PK type must fail with ParseError.
+            for bad_sql in [
+                "ALTER TABLE g8 ALTER COLUMN id TO id text",
+                "ALTER TABLE g8 ALTER COLUMN id TO id numeric",
+                "ALTER TABLE g8 ALTER COLUMN id TO id float8",
+                "ALTER TABLE g8 ALTER COLUMN id TO id smallint",
+                "ALTER TABLE g8 ALTER COLUMN id TO id int4",
+                "ALTER TABLE g8 ALTER COLUMN id TO id bigint NULL",
+                "ALTER TABLE g8 ALTER COLUMN id TO id bigint GENERATED ALWAYS AS (1) VIRTUAL",
+                "ALTER TABLE t_txt ALTER COLUMN id TO id bigint",
+            ] {
+                let err = conn.execute(bad_sql).unwrap_err();
+                assert!(
+                    matches!(err, LimboError::ParseError(_)),
+                    "{mode}: `{bad_sql}` must fail with ParseError, got: {err:?}"
+                );
+            }
+            // PRIMARY KEY syntax in ALTER COLUMN is refused by the parser/translator.
+            for bad_pk_sql in [
+                "ALTER TABLE g8 ALTER COLUMN id TO id bigint PRIMARY KEY DESC",
+                "ALTER TABLE g8 ALTER COLUMN v TO v text PRIMARY KEY",
+            ] {
+                let err = conn.execute(bad_pk_sql).unwrap_err();
+                assert!(
+                    matches!(err, LimboError::ParseError(_) | LimboError::LexerError(_)),
+                    "{mode}: `{bad_pk_sql}` must be refused, got: {err:?}"
+                );
+            }
+
+            assert_eq!(
+                query(&conn, "SELECT id FROM g8 ORDER BY v"),
+                vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+            );
+            assert_eq!(
+                query(&conn, "PRAGMA integrity_check"),
+                vec![vec![Value::build_text("ok".to_string())]]
+            );
+            conn.close().unwrap();
+        }
+
+        // Reopen from disk and verify every altered table's PK values, plans, and constraints survive.
+        let (_db, conn) = open_pg_file(path_str);
+        assert_eq!(
+            query(&conn, "PRAGMA integrity_check"),
+            vec![vec![Value::build_text("ok".to_string())]],
+            "{mode}: PRAGMA integrity_check after reopen"
+        );
+        for tbl in ["g8", "g4", "g2", "n4", "o4", "gt8"] {
+            assert_eq!(
+                query(&conn, &format!("SELECT id FROM {tbl} ORDER BY v")),
+                vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]],
+                "{mode}/{tbl}: PK values must stay [1, 2] after reopen"
+            );
+            assert_eq!(
+                table_indexes(&conn, tbl),
+                Vec::<String>::new(),
+                "{mode}/{tbl}: must have zero autoindexes after reopen"
+            );
+            let plan = explain_plan_details(&conn, &format!("SELECT id FROM {tbl} WHERE id = 2"));
+            assert!(
+                plan.iter()
+                    .any(|l| l
+                        .contains(&format!("SEARCH {tbl} USING INTEGER PRIMARY KEY (rowid=?)"))),
+                "{mode}/{tbl}: must keep INTEGER PRIMARY KEY plan after reopen: {plan:?}"
+            );
+            assert_not_null_err(
+                conn.execute(format!("INSERT INTO {tbl} VALUES (NULL, 'after-reopen')"))
+                    .unwrap_err(),
+                &format!("{tbl}.id"),
+            );
+            assert_not_null_err(
+                conn.execute(format!("UPDATE {tbl} SET id = NULL WHERE id = 1"))
+                    .unwrap_err(),
+                &format!("{tbl}.id"),
+            );
+            assert_unique_err(
+                conn.execute(format!("INSERT INTO {tbl} VALUES (1, 'dup-after-reopen')"))
+                    .unwrap_err(),
+                &format!("{tbl}.id"),
+            );
+        }
+        for tbl in ["g8", "g4", "g2", "gt8"] {
+            assert!(
+                conn.execute(format!("INSERT INTO {tbl} VALUES (0, 'zero-reopen')"))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("CHECK constraint failed"),
+                "{mode}/{tbl}: CHECK must survive reopen"
+            );
+        }
+        assert_eq!(
+            query(&conn, "SELECT pk_id FROM s8 ORDER BY v"),
+            vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+        );
+        assert_eq!(
+            query(&conn, "SELECT id, v FROM d8 ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1), Value::build_text("a".to_string())],
+                vec![Value::from_i64(99), Value::build_text("def".to_string())],
+            ]
+        );
+        assert_eq!(
+            query(&conn, "SELECT id FROM t_txt ORDER BY id"),
+            vec![
+                vec![Value::build_text("k1".to_string())],
+                vec![Value::build_text("k2".to_string())],
+            ]
+        );
+        assert_eq!(
+            query(&conn, "SELECT id FROM bad_chk ORDER BY id"),
+            vec![
+                vec![Value::from_i64(-5)],
+                vec![Value::from_i64(-1)],
+                vec![Value::from_i64(2)],
+            ]
+        );
+    }
 }

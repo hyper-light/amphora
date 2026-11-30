@@ -13885,7 +13885,13 @@ pub fn op_function(
                                     };
 
                                     match alter_func {
-                                        AlterTableFunc::AlterColumn => *column = column_def.clone(),
+                                        AlterTableFunc::AlterColumn => {
+                                            *column =
+                                                crate::schema::merge_altered_column_definition(
+                                                    column,
+                                                    &column_def,
+                                                )?;
+                                        }
                                         AlterTableFunc::RenameColumn => {
                                             column.col_name = column_def.col_name.clone()
                                         }
@@ -19649,24 +19655,32 @@ pub fn op_alter_column(
     let conn = program.connection.clone();
 
     let normalized_table_name = normalize_ident(table_name.as_str());
-    let (old_column_name, is_strict) = conn.with_schema(*db, |schema| {
+    let (old_column_name, is_strict, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
             .tables
             .get(&normalized_table_name)
             .expect("table being ALTERed should be in schema");
-        let old_column_name = table
+        let old_column = table
             .get_column_at(*column_index)
-            .expect("column being ALTERed should be in schema")
+            .expect("column being ALTERed should be in schema");
+        let old_column_name = old_column
             .name
             .as_ref()
             .expect("column being ALTERed should be named")
             .clone();
-        (old_column_name, table.is_strict())
+        let is_strict = table.is_strict();
+        let new_column = match (table.btree(), *rename) {
+            (Some(btree), false) => {
+                crate::schema::altered_column_for_table(&btree, old_column, definition.as_ref())
+            }
+            _ => crate::schema::Column::from_definition(
+                definition.as_ref(),
+                FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, is_strict),
+            ),
+        };
+        (old_column_name, is_strict, new_column)
     });
-    let new_column = crate::schema::Column::from_definition(
-        definition.as_ref(),
-        FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, is_strict),
-    )?;
+    let new_column = new_column?;
     let new_name = definition.col_name.as_str().to_owned();
     let (domain_not_null, domain_checks) = if is_strict && !*rename {
         conn.with_schema(*db, |schema| schema.column_domain_constraints(&new_column))?
