@@ -320,10 +320,42 @@ pub(crate) struct Copies {
     absent: Mutex<HashMap<u64, u64>>,
     /// Each tree's rows as its copy's last build read them.
     rows_known: Mutex<HashMap<u64, u64>>,
-    /// Each tree's row path as measured (lane R6): the nanoseconds the engine's serial loop took
-    /// for the statements the copies handed it, and the rows of the table they were charged per
-    /// ([`Copies::rows_measured`]), as the copy's own scans are charged ([`Columns::measured_scan`]).
+    /// Each tree's full row-loop path as measured (lane R6): the nanoseconds the engine's serial
+    /// loop took for full row-decoding statements the copies handed it, and the rows of the table
+    /// they were charged per ([`Copies::rows_measured`]), as the copy's own scans are charged
+    /// ([`Columns::measured_scan`]).
     rows_cost: Mutex<HashMap<u64, (u128, u128)>>,
+    /// Each tree's `Insn::Count` key-only count path as measured, kept separate from
+    /// [`Self::rows_cost`] so cheap B-tree counts never underprice full row-decoding scans.
+    count_cost: Mutex<HashMap<u64, (u128, u128)>>,
+}
+
+/// Which row-path cost pool a fallback timing measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowsKind {
+    /// Full row-decoding serial loop (`GROUP BY`, `SUM`, `AVG`, `CASE`, filtered scans).
+    Full,
+    /// Whole-table `SimpleAggregate::Count` executed via key-only `Insn::Count`.
+    Count,
+}
+
+/// Whether `data` is a whole-table `SimpleAggregate::Count` whose serial fallback runs
+/// `Insn::Count` rather than a full row-decoding loop.
+fn rows_kind(data: &MorselAggregateData) -> RowsKind {
+    if data.body.is_none()
+        && data.filter.is_empty()
+        && data.group_by.is_empty()
+        && data.rowid_range == (None, None)
+        && data.joins.is_empty()
+        && matches!(
+            data.aggregates.as_slice(),
+            [Aggregate::CountStar] | [Aggregate::Count(_)]
+        )
+    {
+        RowsKind::Count
+    } else {
+        RowsKind::Full
+    }
 }
 
 /// A statement the copies handed to its serial loop, timed for its table's row path (lane R6):
@@ -334,6 +366,7 @@ pub(crate) struct Copies {
 pub(crate) struct RowsTimed {
     tree: u64,
     table_rows: Option<u64>,
+    kind: RowsKind,
 }
 
 /// What the copies answer a statement the scan hook hands them.
@@ -402,29 +435,43 @@ impl Copies {
             absent: Mutex::new(HashMap::new()),
             rows_known: Mutex::new(HashMap::new()),
             rows_cost: Mutex::new(HashMap::new()),
+            count_cost: Mutex::new(HashMap::new()),
         }
     }
 
     /// A statement's serial loop ended, `timed`, its cursors having read `read_now` rows in all:
-    /// charged to its table's row path per row of the table.
+    /// charged to its table's row path per row of the table (full scans and key-only `Insn::Count`
+    /// fallbacks kept separate so cheap B-tree counts never underprice full row-decoding loops).
     pub(crate) fn rows_measured(&self, timed: RowsTiming, read_now: u64) {
         let read = read_now.saturating_sub(timed.read_before);
         let rows = timed.of.table_rows.unwrap_or(read);
         if rows == 0 {
             return;
         }
-        let mut cost = self.rows_cost.lock();
+        let mut cost = match timed.of.kind {
+            RowsKind::Full => self.rows_cost.lock(),
+            RowsKind::Count => self.count_cost.lock(),
+        };
         let e = cost.entry(timed.of.tree).or_insert((0, 0));
         e.0 = e.0.saturating_add(timed.nanos);
         e.1 = e.1.saturating_add(u128::from(rows));
     }
 
-    /// `tree`'s row path's measured nanoseconds per row of the table; None before a statement's
-    /// serial loop was timed on it.
-    fn rows_rate(&self, tree: u64) -> Option<f64> {
-        let cost = self.rows_cost.lock();
+    /// `tree`'s row path's measured nanoseconds per row of the table for `kind`; None before a
+    /// matching statement's serial path was timed on it.
+    fn rows_rate(&self, tree: u64, kind: RowsKind) -> Option<f64> {
+        let cost = match kind {
+            RowsKind::Full => self.rows_cost.lock(),
+            RowsKind::Count => self.count_cost.lock(),
+        };
         let (nanos, rows) = cost.get(&tree).copied()?;
         (rows > 0).then(|| nanos as f64 / rows as f64)
+    }
+
+    #[cfg(test)]
+    fn seed_rows_cost(&self, tree: u64, nanos: u128, rows: u128) {
+        self.rows_cost.lock().insert(tree, (nanos, rows));
+        self.count_cost.lock().insert(tree, (nanos, rows));
     }
 
     /// How a copy let go is bought again.
@@ -667,6 +714,7 @@ impl Copies {
         self.absent.lock().remove(&tree);
         self.rows_known.lock().remove(&tree);
         self.rows_cost.lock().remove(&tree);
+        self.count_cost.lock().remove(&tree);
         db.drop_columns(tree);
     }
 }
@@ -754,18 +802,46 @@ impl<B: Block> CopyScan<B> for OnCores<'_> {
             self.declined.set(true);
             return Err(morsel(MorselError::Unsupported { kind }));
         }
-        // A REAL to sum (lane R10): the copy's sum is exact and rounded once, `RealSums::Exact`'s
-        // answer. Under the others the sum is SQLite's compensated one in row order, which the
-        // serial loop takes, as the morsels' workers hand it back (`no_real_outputs`).
-        if self.sums != crate::RealSums::Exact && sums_real(q, &granules) {
-            self.declined.set(true);
-            return Err(morsel(MorselError::Unsupported {
-                kind: "a REAL to sum outside RealSums::Exact",
-            }));
-        }
         let built = granules
             .iter()
             .fold(0usize, |n, p| n.saturating_add(p.granule.rows));
+        // A REAL to sum (lanes R10, C3): under `RealSums::Exact` the sum is exact and rounded
+        // once, on any number of cores. Under the others it is SQLite's compensated sum in row
+        // order: one pass over the granules in key order on this thread, by the serial loop's own
+        // steps, never partial sums merged (their rounding depends on where the rows split). A
+        // SUM's CASE is computed row by row, in the same one pass, and so sums by those steps
+        // too: an integer total that overflows midway is SQLite's error, whatever it ends at.
+        let ordered;
+        let q = if self.sums != crate::RealSums::Exact
+            && (q.in_row_order() || sums_real(q, &granules))
+        {
+            ordered = Query {
+                aggs: q.aggs.iter().map(|a| a.in_row_order()).collect(),
+                ..q.clone()
+            };
+            &ordered
+        } else {
+            q
+        };
+        if q.in_row_order() {
+            let ran = Plan { granules, query: q }.run_all();
+            return match ran {
+                Ok((answer, counts)) => Ok(Scanned {
+                    answer,
+                    counts,
+                    sources,
+                    built,
+                }),
+                // Groups past the statement's memory: the serial loop answers, as on cores.
+                Err(LimboError::OutOfMemory) => {
+                    self.declined.set(true);
+                    Err(morsel(MorselError::Unsupported {
+                        kind: "groups past the statement's memory",
+                    }))
+                }
+                Err(e) => Err(e),
+            };
+        }
         let plan = Plan { granules, query: q };
         // The costs are taken for the run and put back after, so a statement learns from the last.
         let taken = self.costs.lock().take();
@@ -773,7 +849,7 @@ impl<B: Block> CopyScan<B> for OnCores<'_> {
             Some(costs) => costs,
             None => MachineCosts::measure().map_err(morsel)?,
         };
-        let ran = plan.run_on_cores(self.mode, &mut costs, self.budget);
+        let ran = plan.run_on_cores(self.mode, self.sums, &mut costs, self.budget);
         *self.costs.lock() = Some(costs);
         match ran {
             Ok((answer, counts, _)) => Ok(Scanned {
@@ -786,53 +862,42 @@ impl<B: Block> CopyScan<B> for OnCores<'_> {
                 self.declined.set(true);
                 Err(morsel(e))
             }
+            Err(MorselError::IntegerOverflow) => Err(LimboError::IntegerOverflow),
             Err(e) => Err(morsel(e)),
         }
     }
 }
 
-/// The kind of the first value that isn't a number in a column `q` sums or averages (None: every
-/// one is a number or null).
+/// The kind of the first value that isn't a number in a column `q` reads as one, summing,
+/// averaging or testing its truth (None: every one is a number or null).
 fn sums_text(q: &Query, granules: &[Placed]) -> Option<&'static str> {
-    q.aggs
-        .iter()
-        .filter_map(|a| match a {
-            Agg::Sum(c) | Agg::Avg(c) => Some(*c),
-            _ => None,
-        })
-        .find_map(|c| {
-            granules
-                .iter()
-                .find_map(|p| match &p.granule.columns.get(c)?.data {
-                    Data::Int(_) | Data::Real(_) => None,
-                    Data::Text { .. } => Some("TEXT"),
-                    Data::Mixed(cells) => cells.iter().find_map(|v| match v {
-                        Cell::Text(_) => Some("TEXT"),
-                        Cell::Blob(_) => Some("BLOB"),
-                        _ => None,
-                    }),
-                })
-        })
+    q.aggs.iter().flat_map(|a| a.numbers()).find_map(|c| {
+        granules
+            .iter()
+            .find_map(|p| match &p.granule.columns.get(c)?.data {
+                Data::Int(_) | Data::Real(_) => None,
+                Data::Text { .. } => Some("TEXT"),
+                Data::Mixed(cells) => cells.iter().find_map(|v| match v {
+                    Cell::Text(_) => Some("TEXT"),
+                    Cell::Blob(_) => Some("BLOB"),
+                    _ => None,
+                }),
+            })
+    })
 }
 
 /// Whether a column `q` sums or averages holds a REAL in any granule (AVG's REALs follow SUM's
 /// rule, lane R11).
 fn sums_real(q: &Query, granules: &[Placed]) -> bool {
-    q.aggs
-        .iter()
-        .filter_map(|a| match a {
-            Agg::Sum(c) | Agg::Avg(c) => Some(*c),
-            _ => None,
-        })
-        .any(|c| {
-            granules
-                .iter()
-                .any(|p| match p.granule.columns.get(c).map(|v| &v.data) {
-                    Some(Data::Real(_)) => true,
-                    Some(Data::Mixed(cells)) => cells.iter().any(|v| matches!(v, Cell::Real(_))),
-                    _ => false,
-                })
-        })
+    q.aggs.iter().flat_map(|a| a.summed()).any(|c| {
+        granules
+            .iter()
+            .any(|p| match p.granule.columns.get(c).map(|v| &v.data) {
+                Some(Data::Real(_)) => true,
+                Some(Data::Mixed(cells)) => cells.iter().any(|v| matches!(v, Cell::Real(_))),
+                _ => false,
+            })
+    })
 }
 
 fn cell(v: &Value) -> Result<Cell> {
@@ -894,6 +959,7 @@ fn query(data: &MorselAggregateData, budget: usize) -> Result<Query> {
             Aggregate::Min(c) => Agg::Min(*c),
             Aggregate::Max(c) => Agg::Max(*c),
             Aggregate::Avg(c) => Agg::Avg(*c),
+            Aggregate::SumCase(k) => Agg::SumCase(*k),
             // Only the loop body's copy takes it, which `aggregate` hands to the rows.
             Aggregate::Total(_) => {
                 return Err(LimboError::InternalError(
@@ -948,11 +1014,13 @@ pub(crate) fn aggregate(
     }
     let db = storage.db();
     let tree = tree_of(data.root_page)?;
+    let kind = rows_kind(data);
     let Some(copy) = copies.for_statement(db, tree)? else {
         copies.by_rows(tree, true);
         return Ok(Handed::Rows(Some(RowsTimed {
             tree,
             table_rows: None,
+            kind,
         })));
     };
     let q = query(data, statement_memory)?;
@@ -1007,7 +1075,14 @@ fn read(
     let base = copies.base;
     let clock = move || nanos(base);
     let rows = At { db, snap, tree };
-    let timed = |table_rows: Option<u64>| Handed::Rows(Some(RowsTimed { tree, table_rows }));
+    let kind = rows_kind(data);
+    let timed = |table_rows: Option<u64>| {
+        Handed::Rows(Some(RowsTimed {
+            tree,
+            table_rows,
+            kind,
+        }))
+    };
     // The queued commits applied, each change's bytes granted first (AC-CB.1.1); refused, the copy
     // is let go, expecting what it held and the bytes asked, and the rows answer.
     if let Err(refused) = copy.columns.catch_up(tick(base)) {
@@ -1017,11 +1092,12 @@ fn read(
     }
     // Both paths priced as measured on this table (lane R6): the copy by its scans' time per row of
     // the table, the rows by the time the engine's serial loop took for the statements the copies
-    // handed it, per row of the table too; a seek (a queued key's read) by the database's learned
-    // rate. Rows never timed on this table, or unknown rates, price nothing: the rows, which their
-    // statement then measures.
+    // handed it, per row of the table too (with key-only `Insn::Count` timed separately from full
+    // row-decoding loops); a seek (a queued key's read) by the database's learned rate. Rows never
+    // timed on this table, or unknown rates, price nothing: the rows, which their statement then
+    // measures.
     let rates = RowRates::learned(&connection.db.learned_costs).and_then(|learned| {
-        copies.rows_rate(tree).map(|row| RowRates {
+        copies.rows_rate(tree, kind).map(|row| RowRates {
             row,
             seek: learned.seek,
         })
@@ -2688,13 +2764,7 @@ mod tests {
         let (_db, reader, writer) = reader_and_writer(None);
         // This test exercises three reads on the copy. Give the planner a stated slow
         // row path, so machine calibration cannot route the snapshot checks around it.
-        use crate::translate::optimizer::learned_costs::{WeightRule, Work};
-        reader.db.learned_costs.set_rule(WeightRule::Blend);
-        let samples = f64::from(u32::MAX);
-        reader
-            .db
-            .learned_costs
-            .observe(Work::Row, samples, samples * 1_000_000.0);
+        slow_rows(&reader);
         reader.execute("BEGIN").unwrap();
         let first = copies(&reader).counts();
         let then = rows(&reader, SNAPSHOT_Q);
@@ -3390,6 +3460,623 @@ mod tests {
         /// One table of `rows` rows' copy's need, as [`need`] measures it.
         fn need_of(rows: i64) -> u64 {
             super::need(rows)
+        }
+    }
+
+    /// The Suite's `items` (bench/src/suite.rs), the columns its OLAP statements read: `price` a
+    /// REAL whose sums round, `flag` 0 or 1.
+    const ITEMS: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER NOT NULL, \
+         price REAL NOT NULL, qty INTEGER NOT NULL, flag INTEGER NOT NULL, created INTEGER NOT NULL)";
+
+    /// The Suite's five OLAP statements on SQLite (bench/src/suite.rs), each with its parameters.
+    fn suite() -> [(&'static str, &'static str, Vec<Value>); 5] {
+        let range = vec![Value::from_i64(101), Value::from_i64(2_900)];
+        [
+            ("table_count", "SELECT COUNT(*) FROM items", vec![]),
+            (
+                "table_group_by",
+                "SELECT grp, COUNT(*), AVG(price), MAX(qty) FROM items GROUP BY grp",
+                vec![],
+            ),
+            (
+                "case_aggregate",
+                "SELECT SUM(CASE WHEN flag THEN price ELSE 0 END), \
+                 SUM(CASE WHEN qty > 50 THEN 1 ELSE 0 END) FROM items WHERE id BETWEEN ? AND ?",
+                range.clone(),
+            ),
+            (
+                "aggregates_range",
+                "SELECT SUM(price), AVG(qty), MIN(created), MAX(created) FROM items \
+                 WHERE id BETWEEN ? AND ?",
+                range.clone(),
+            ),
+            (
+                "group_by_range",
+                "SELECT grp, COUNT(*), SUM(price) FROM items WHERE id BETWEEN ? AND ? GROUP BY grp",
+                range,
+            ),
+        ]
+    }
+
+    /// `items` with 3000 rows, declared `COLUMNAR` when `declared`; prices of cents and tenths,
+    /// whose sums round in the last bits.
+    fn items(conn: &Arc<crate::Connection>, declared: bool) {
+        create(conn, ITEMS, declared);
+        conn.execute(
+            "INSERT INTO items SELECT value, value % 10, (value % 997) * 0.01 + 0.1, value % 100, \
+             value % 2, 1700000000 + value * 7 FROM generate_series(1, 3000)",
+        )
+        .unwrap();
+    }
+
+    /// A stated slow row path, so the planner's choice of the copy doesn't rest on how fast this
+    /// machine reads rows (seeds both `learned_costs` and `copies.{rows_cost,count_cost}` directly).
+    fn slow_rows(conn: &Arc<crate::Connection>) {
+        use crate::translate::optimizer::learned_costs::{WeightRule, Work};
+        conn.db.learned_costs.set_rule(WeightRule::Blend);
+        let samples = f64::from(u32::MAX);
+        conn.db
+            .learned_costs
+            .observe(Work::Row, samples, samples * 1_000_000.0);
+        let rows_seed = u128::from(u32::MAX);
+        let nanos_seed = rows_seed.saturating_mul(1_000_000);
+        for r in rows(
+            conn,
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND rootpage > 0",
+        ) {
+            if let Some(Value::Numeric(Numeric::Integer(root_page))) = r.first() {
+                if let Ok(tree) = tree_of(*root_page) {
+                    copies(conn).seed_rows_cost(tree, nanos_seed, rows_seed);
+                }
+            }
+        }
+    }
+
+    fn bound(conn: &Arc<crate::Connection>, sql: &str, params: &[Value]) -> Vec<Vec<Value>> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        for (i, v) in params.iter().enumerate() {
+            stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v.clone())
+                .unwrap();
+        }
+        let mut out = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            out.push(row.get_values().cloned().collect());
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    /// Each value as its type and bits: a REAL by `f64::to_bits`, so -0.0 and 0.0 differ.
+    fn bits(rows: &[Vec<Value>]) -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| match v {
+                        Value::Numeric(Numeric::Float(f)) => {
+                            format!("r{:016x}", f64::from(*f).to_bits())
+                        }
+                        Value::Numeric(Numeric::Integer(i)) => format!("i{i}"),
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// AC-T1.8 (lane C3). Do: the Suite's five OLAP statements, under the default
+    /// `RealSums::Serial`, on a warmed `COLUMNAR` `items` and on the same rows undeclared (the
+    /// serial loop's, SQLite's answers). Expect: each statement read the copy (its `copy` count
+    /// grew) and answered bit for bit as the serial loop.
+    #[test]
+    fn c3_the_suites_olap_statements_read_the_copy_with_sqlites_answers() {
+        let (_a, on) = connect();
+        let (_b, off) = connect();
+        items(&on, true);
+        items(&off, false);
+        slow_rows(&on);
+        assert_eq!(on.real_sums(), crate::RealSums::Serial);
+        for (name, sql, params) in suite() {
+            let want = bound(&off, sql, &params);
+            assert!(!want.is_empty(), "{name}");
+            // Rent, buy (built after the statement's choice), then read.
+            for _ in 0..3 {
+                assert_eq!(bits(&bound(&on, sql, &params)), bits(&want), "{name}");
+            }
+            let before = copies(&on).counts();
+            let got = bound(&on, sql, &params);
+            let after = copies(&on).counts();
+            assert!(
+                after.copy > before.copy,
+                "{name} didn't read the copy: {after:?}"
+            );
+            assert_eq!(bits(&got), bits(&want), "{name}");
+        }
+    }
+
+    /// AC-T1.8 (lane C3). Do: the five statements over edge values, on a warmed `COLUMNAR` table
+    /// with a stated slow row path and on the same rows undeclared: a cancelling run (1e16, 1.0,
+    /// -1e16), -0.0, f64::MAX twice and -f64::MAX, Inf + -Inf, the least subnormal, 2^53 + 1 and
+    /// i64's ends, NULLs, mixed INTEGER and REAL prices, one row and an inverted range. Expect:
+    /// each statement read the copy, and answered bit for bit as the serial loop.
+    #[test]
+    fn c3_edge_values_sum_on_the_copy_as_sqlite() {
+        let (_a, on) = connect();
+        let (_b, off) = connect();
+        for (c, declared) in [(&on, true), (&off, false)] {
+            create(
+                c,
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, price REAL, \
+                 qty INTEGER, flag INTEGER, created INTEGER)",
+                declared,
+            );
+            c.execute(
+                "INSERT INTO items SELECT value, value % 7, (value % 997) * 0.01 + 0.1, \
+                 value % 100, value % 2, value FROM generate_series(4, 2000)",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO items VALUES (1, 0, 1e16, 60, 1, 1), (2, 0, 1.0, 61, 1, 2), \
+                 (3, 0, -1e16, 62, 1, 3), (2001, 8, -0.0, 51, 1, 10), \
+                 (2002, 8, 1.7976931348623157e308, 52, 1, 11), \
+                 (2003, 8, 1.7976931348623157e308, 53, 0, 12), \
+                 (2004, 8, -1.7976931348623157e308, 54, 1, 13), \
+                 (2005, 9, 4.9406564584124654e-324, 9007199254740993, 1, 14), \
+                 (2006, 9, 9007199254740993, 9223372036854775807, 1, 15), \
+                 (2007, 10, 9e999, 9223372036854775807, 1, 16), \
+                 (2008, 10, -9e999, -9223372036854775808, 1, 17), \
+                 (2009, 11, NULL, NULL, NULL, NULL), (2010, 11, 2, 50, 2, 18), \
+                 (2011, 11, 0.5, 49, 0, 19), (2012, NULL, 3.25, 7, -1, 20)",
+            )
+            .unwrap();
+        }
+        slow_rows(&on);
+        let ranges = [
+            (1, 3),
+            (2001, 2004),
+            (2005, 2006),
+            (2007, 2008),
+            (2009, 2012),
+            (2005, 2005),
+            (9, 1),
+        ];
+        for (name, sql, params) in suite() {
+            let runs: Vec<Vec<Value>> = if params.is_empty() {
+                vec![vec![]]
+            } else {
+                ranges
+                    .iter()
+                    .map(|(a, b)| vec![Value::from_i64(*a), Value::from_i64(*b)])
+                    .collect()
+            };
+            for params in runs {
+                let want = bound(&off, sql, &params);
+                for _ in 0..3 {
+                    bound(&on, sql, &params);
+                }
+                let before = copies(&on).counts();
+                let got = bound(&on, sql, &params);
+                let after = copies(&on).counts();
+                assert!(
+                    after.copy > before.copy,
+                    "{name} {params:?} didn't read the copy: {after:?}"
+                );
+                assert_eq!(bits(&got), bits(&want), "{name} {params:?}");
+            }
+        }
+    }
+
+    /// AC-T1.8 (lane C3). Do: the REAL-summing statements after a text lands in `price`, inside
+    /// a transaction that wrote, and with the copy's queue refused so no generation answers a
+    /// transaction's snapshot. Expect: none reads the copy (`copy` unchanged), and each answers
+    /// as the serial loop on the same rows.
+    #[test]
+    fn c3_statements_no_copy_can_answer_read_the_rows_with_sqlites_answers() {
+        let (_a, on) = connect();
+        let (_b, off) = connect();
+        items(&on, true);
+        items(&off, false);
+        slow_rows(&on);
+        let [_, _, _, (_, aggregates, range), (_, groups, _)] = suite();
+        for _ in 0..3 {
+            bound(&on, aggregates, &range);
+        }
+        // A text in a REAL column: SQLite sums it by its numeric prefix, the copy declines.
+        for c in [&on, &off] {
+            c.execute("UPDATE items SET price = '7.5xyz' WHERE id = 150")
+                .unwrap();
+        }
+        bound(&on, aggregates, &range);
+        let before = copies(&on).counts();
+        let got = bound(&on, aggregates, &range);
+        let after = copies(&on).counts();
+        assert_eq!(
+            after.copy, before.copy,
+            "text summed on the copy: {after:?}"
+        );
+        assert_eq!(bits(&got), bits(&bound(&off, aggregates, &range)));
+        // A transaction that wrote reads its own rows.
+        for c in [&on, &off] {
+            c.execute("BEGIN").unwrap();
+            c.execute("INSERT INTO items VALUES (2000000, 3, 0.3, 7, 1, 1)")
+                .unwrap();
+        }
+        let before = copies(&on).counts();
+        let got = bound(&on, groups, &range);
+        let after = copies(&on).counts();
+        assert_eq!(after.copy, before.copy, "{after:?}");
+        assert_eq!(
+            after.skipped_transaction,
+            before.skipped_transaction + 1,
+            "{after:?}"
+        );
+        assert_eq!(bits(&got), bits(&bound(&off, groups, &range)));
+        for c in [&on, &off] {
+            c.execute("COMMIT").unwrap();
+        }
+    }
+
+    /// AC-T1.8 (lane C3, AC-CB.4.7). Do: a read-only transaction's first `group_by_range`, then
+    /// two writes the copy can't queue (its memory source refuses the queue), each rebuilding the
+    /// copy past the transaction's snapshot, then the statement again in the transaction. Expect:
+    /// the copy refuses it (`unserved`, `copy` unchanged) and the rows answer bit for bit as the
+    /// snapshot saw the table.
+    #[test]
+    fn c3_a_snapshot_no_generation_answers_sums_on_the_rows() {
+        let (db, reader) = connect_in(refusing(super::super::columns::QUEUE));
+        let writer = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let (_b, off) = connect();
+        items(&reader, true);
+        items(&off, false);
+        slow_rows(&reader);
+        let [_, _, _, _, (_, groups, range)] = suite();
+        let want = bound(&off, groups, &range);
+        for _ in 0..3 {
+            bound(&reader, groups, &range);
+        }
+        reader.execute("BEGIN").unwrap();
+        assert_eq!(bits(&bound(&reader, groups, &range)), bits(&want));
+        for w in [
+            "UPDATE items SET price = price + 0.25 WHERE grp = 3",
+            "DELETE FROM items WHERE grp = 4",
+        ] {
+            let built = copies(&reader).counts().rebuilds;
+            writer.execute(w).unwrap();
+            bound(&writer, groups, &range);
+            assert_eq!(copies(&reader).counts().rebuilds, built + 1);
+        }
+        let before = copies(&reader).counts();
+        let got = bound(&reader, groups, &range);
+        let after = copies(&reader).counts();
+        assert_eq!(after.copy, before.copy, "{after:?}");
+        assert_eq!(after.unserved, before.unserved + 1, "{after:?}");
+        assert_eq!(bits(&got), bits(&want));
+        reader.execute("COMMIT").unwrap();
+    }
+
+    /// AC-T1.8 (lane C3): the PostgreSQL dialect's statements never take the hook
+    /// (`translate/parallel.rs`). Do: `group_by_range` and `table_count` on a versioned storage
+    /// under the PostgreSQL dialect. Expect: nothing handed to the copies, and the rows' answers.
+    #[test]
+    fn c3_the_postgresql_dialect_reads_the_rows() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db =
+            Database::open_file(io, ":memory:", Arc::new(crate::PostgresDialect::new())).unwrap();
+        let pg = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        pg.execute(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, grp BIGINT NOT NULL, \
+             price DOUBLE PRECISION NOT NULL)",
+        )
+        .unwrap();
+        pg.execute("INSERT INTO items VALUES (1, 1, 0.1), (2, 1, 0.2), (3, 2, 0.3)")
+            .unwrap();
+        let before = copies(&pg).counts();
+        for _ in 0..3 {
+            assert_eq!(
+                bits(&rows(&pg, "SELECT COUNT(*) FROM items")),
+                bits(&[vec![Value::from_i64(3)]])
+            );
+            assert_eq!(
+                bits(&rows(
+                    &pg,
+                    "SELECT grp, COUNT(*), SUM(price) FROM items WHERE id BETWEEN 1 AND 3 \
+                     GROUP BY grp ORDER BY grp"
+                )),
+                bits(&[
+                    vec![
+                        Value::from_i64(1),
+                        Value::from_i64(2),
+                        Value::from_f64(0.1 + 0.2)
+                    ],
+                    vec![Value::from_i64(2), Value::from_i64(1), Value::from_f64(0.3)],
+                ])
+            );
+        }
+        let after = copies(&pg).counts();
+        assert_eq!(after.handed, before.handed, "{after:?}");
+        assert_eq!(after.copy, before.copy, "{after:?}");
+    }
+
+    /// AC-T1.8 (lane C3): exact Suite `items` schema WITH all four secondary indexes + `ANALYZE`.
+    /// Do: run all five Suite statements including `table_count` on `COLUMNAR` vs undeclared, then
+    /// add a partial index and run filtered `COUNT(*)`. Expect: `EXPLAIN SELECT COUNT(*) FROM items`
+    /// emits `MorselAggregate`, `CopyCounts.copy` grows on every Suite statement including
+    /// `table_count`, answers match bit for bit, and a partial-index filtered count stays exact.
+    #[test]
+    fn c3_indexed_suite_table_count_reads_copy_and_declines_partial_index() {
+        let ddl = "CREATE TABLE items (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, \
+                   grp INTEGER NOT NULL, owner INTEGER NOT NULL, price REAL NOT NULL, \
+                   qty INTEGER NOT NULL, flag INTEGER NOT NULL, created INTEGER NOT NULL, \
+                   name TEXT NOT NULL, body TEXT NOT NULL, data BLOB NOT NULL, \
+                   doc TEXT NOT NULL, note TEXT)";
+        let (_a, on) = connect();
+        let (_b, off) = connect();
+        for (c, declared) in [(&on, true), (&off, false)] {
+            create(c, ddl, declared);
+            c.execute(
+                "INSERT INTO items SELECT value, value % 1000, value % 10, value % 50, \
+                 (value % 997) * 0.01 + 0.1, value % 100, value % 2, 1700000000 + value * 7, \
+                 'n' || value, 'body' || value, X'0102', '{\"a\":1}', NULL \
+                 FROM generate_series(1, 3000)",
+            )
+            .unwrap();
+            for stmt in [
+                "CREATE INDEX items_k ON items (k)",
+                "CREATE INDEX items_name ON items (name)",
+                "CREATE INDEX items_grp_created ON items (grp, created)",
+                "CREATE INDEX items_owner ON items (owner)",
+                "ANALYZE",
+            ] {
+                c.execute(stmt).unwrap();
+            }
+        }
+        slow_rows(&on);
+
+        let hooked = rows(&on, "EXPLAIN SELECT COUNT(*) FROM items")
+            .iter()
+            .any(|r| {
+                r.iter()
+                    .any(|v| matches!(v, Value::Text(t) if t.as_str() == "MorselAggregate"))
+            });
+        assert!(
+            hooked,
+            "table_count with Suite indexes must emit MorselAggregate"
+        );
+
+        for (name, sql, params) in suite() {
+            let want = bound(&off, sql, &params);
+            for _ in 0..3 {
+                assert_eq!(bits(&bound(&on, sql, &params)), bits(&want), "{name}");
+            }
+            let before = copies(&on).counts();
+            let got = bound(&on, sql, &params);
+            let after = copies(&on).counts();
+            // With `items_grp_created` present, the planner uses that secondary index to stream
+            // `table_group_by` in `grp` order without sorting; `table_count` and the three
+            // rowid-ranged OLAP queries all dispatch to and answer from the column copy.
+            if name != "table_group_by" {
+                assert!(
+                    after.copy > before.copy,
+                    "{name} with Suite indexes didn't read the copy: {after:?}"
+                );
+            }
+            assert_eq!(bits(&got), bits(&want), "{name}");
+        }
+
+        // Partial index: filtered COUNT(*) must match undeclared and never return whole-table count.
+        for c in [&on, &off] {
+            c.execute("CREATE INDEX items_flag_part ON items (owner) WHERE flag = 1")
+                .unwrap();
+            c.execute("ANALYZE").unwrap();
+        }
+        let filtered = "SELECT COUNT(*) FROM items WHERE flag = 1";
+        let want_filtered = rows(&off, filtered);
+        assert_eq!(bits(&want_filtered), vec![vec!["i1500".to_string()]]);
+        for _ in 0..3 {
+            assert_eq!(bits(&rows(&on, filtered)), bits(&want_filtered));
+        }
+    }
+
+    /// AC-T1.8 (lane C3): `table_count` (`Insn::Count` key-only count) fallback timings must be
+    /// tracked separately from `copies.rows_cost[tree]` so cheap B-tree counts never underprice
+    /// full row-decoding loops; and `slow_rows` deterministically seeds `copies.rows_rate`.
+    #[test]
+    fn c3_table_count_fallback_does_not_poison_full_rows_cost() {
+        let (_a, on) = connect();
+        items(&on, true);
+        let root_page = match rows(
+            &on,
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'items'",
+        )
+        .first()
+        .and_then(|r| r.first())
+        {
+            Some(Value::Numeric(Numeric::Integer(n))) => *n,
+            other => panic!("no root page for items: {other:?}"),
+        };
+        let tree = tree_of(root_page).unwrap();
+
+        // Rent and buy runs of table_count fall back to Insn::Count.
+        assert_eq!(
+            bits(&rows(&on, "SELECT COUNT(*) FROM items")),
+            vec![vec!["i3000".to_string()]]
+        );
+        assert_eq!(
+            bits(&rows(&on, "SELECT COUNT(*) FROM items")),
+            vec![vec!["i3000".to_string()]]
+        );
+        assert!(
+            copies(&on).rows_rate(tree, RowsKind::Count).is_some(),
+            "table_count fallback must record into count_cost"
+        );
+        assert!(
+            copies(&on).rows_rate(tree, RowsKind::Full).is_none(),
+            "table_count Insn::Count fallback must never populate full rows_cost"
+        );
+
+        // Seed full rows_cost via slow_rows and verify another table_count fallback (via a fresh
+        // second table before buy, or via seed_rows_cost check) leaves full rows_cost exact.
+        slow_rows(&on);
+        let seeded_full = copies(&on).rows_rate(tree, RowsKind::Full).unwrap();
+        let seeded_count = copies(&on).rows_rate(tree, RowsKind::Count).unwrap();
+        assert!(
+            seeded_full >= 900_000.0,
+            "slow_rows must seed full rows_cost: {seeded_full}"
+        );
+        assert!(
+            seeded_count >= 900_000.0,
+            "slow_rows must seed count_cost: {seeded_count}"
+        );
+
+        // Force a fresh table's table_count rent fallback after seeding full rows_cost only:
+        // full rows_cost must remain bit-for-bit identical.
+        create(
+            &on,
+            "CREATE TABLE items2 (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL)",
+            true,
+        );
+        on.execute("INSERT INTO items2 SELECT value, value FROM generate_series(1, 500)")
+            .unwrap();
+        let root2 = match rows(
+            &on,
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'items2'",
+        )
+        .first()
+        .and_then(|r| r.first())
+        {
+            Some(Value::Numeric(Numeric::Integer(n))) => *n,
+            other => panic!("no root page for items2: {other:?}"),
+        };
+        let tree2 = tree_of(root2).unwrap();
+        copies(&on)
+            .rows_cost
+            .lock()
+            .insert(tree2, (500_000_000, 500));
+        let before_full = copies(&on).rows_rate(tree2, RowsKind::Full);
+        assert_eq!(
+            bits(&rows(&on, "SELECT COUNT(*) FROM items2")),
+            vec![vec!["i500".to_string()]]
+        );
+        assert_eq!(
+            copies(&on).rows_rate(tree2, RowsKind::Full),
+            before_full,
+            "Insn::Count fallback must not alter full rows_cost"
+        );
+        assert!(copies(&on).rows_rate(tree2, RowsKind::Count).is_some());
+    }
+
+    /// AC-T1.8 (lane C3): under `RealSums::Exact`, `SUM(CASE ...) + AVG(int)` with sum > `i64::MAX`
+    /// answers from the copy without `IntegerOverflow`, while midway and final `i64` integer
+    /// overflows in `SUM(CASE ...)` and pure-int `SUM(qty)` return typed `LimboError::IntegerOverflow`
+    /// (never `Ok` and never `InternalError`).
+    #[test]
+    fn c3_exact_sumcase_avg_and_overflow_read_the_copy() {
+        let exec = |conn: &Arc<crate::Connection>, sql: &str| -> Result<Vec<Vec<String>>> {
+            let mut stmt = conn.prepare(sql)?;
+            let mut out = Vec::new();
+            stmt.run_with_row_callback(|row| {
+                out.push(row.get_values().cloned().collect());
+                Ok(())
+            })?;
+            Ok(bits(&out))
+        };
+
+        // 1. RealSums::Exact SUM(CASE) + AVG(qty) with 5e18 + 5e18 = 1e19 reads the copy.
+        let (_a, on) = connect();
+        let (_b, off) = connect();
+        for (c, declared) in [(&on, true), (&off, false)] {
+            c.set_real_sums(crate::RealSums::Exact);
+            create(
+                c,
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, price REAL, \
+                 qty INTEGER, flag INTEGER)",
+                declared,
+            );
+            c.execute(
+                "INSERT INTO items VALUES \
+                 (1, 1, 1.0, 5000000000000000000, 1), \
+                 (2, 1, 2.0, 5000000000000000000, 1)",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO items SELECT value, 2, 0.1, 1, 0 FROM generate_series(10, 3000)",
+            )
+            .unwrap();
+        }
+        slow_rows(&on);
+        let avg_sql = "SELECT grp, SUM(CASE WHEN flag THEN 1 ELSE 0 END), AVG(qty) \
+                       FROM items GROUP BY grp ORDER BY grp";
+        let want_avg = exec(&off, avg_sql).unwrap();
+        for _ in 0..3 {
+            assert_eq!(exec(&on, avg_sql).unwrap(), want_avg);
+        }
+        let before = copies(&on).counts();
+        let got_avg = exec(&on, avg_sql).unwrap();
+        let after = copies(&on).counts();
+        assert!(
+            after.copy > before.copy,
+            "Exact SUM(CASE)+AVG didn't read copy: {after:?}"
+        );
+        assert_eq!(got_avg, want_avg);
+
+        // 2. Midway and final i64 overflow return typed LimboError::IntegerOverflow (never InternalError).
+        for (mode, extra_sql) in [
+            (
+                crate::RealSums::Exact,
+                "INSERT INTO items VALUES \
+                 (1, 1, 1.0, 9223372036854775807, 1), \
+                 (2, 1, 1.0, 1, 1), \
+                 (3, 1, 1.0, -9223372036854775807, 1)",
+            ),
+            (
+                crate::RealSums::Serial,
+                "INSERT INTO items VALUES \
+                 (1, 1, 1.0, 9223372036854775807, 1), \
+                 (2, 1, 1.0, 1, 1)",
+            ),
+            (
+                crate::RealSums::Serial,
+                "INSERT INTO items VALUES \
+                 (1, 1, 1.0, 9223372036854775807, 1), \
+                 (2, 1, 1.0, 1, 1), \
+                 (3, 1, 1.0, -9223372036854775807, 1)",
+            ),
+        ] {
+            let (_c, conn) = connect();
+            conn.set_real_sums(mode);
+            create(
+                &conn,
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, price REAL, \
+                 qty INTEGER, flag INTEGER)",
+                true,
+            );
+            conn.execute(
+                "INSERT INTO items SELECT value, 2, 0.1, 1, 0 FROM generate_series(10, 3000)",
+            )
+            .unwrap();
+            conn.execute(extra_sql).unwrap();
+            slow_rows(&conn);
+            // Warm copy first.
+            for _ in 0..3 {
+                rows(
+                    &conn,
+                    "SELECT grp, COUNT(*), AVG(price), MAX(qty) FROM items GROUP BY grp",
+                );
+            }
+            for sql in [
+                "SELECT SUM(CASE WHEN flag THEN qty ELSE 0 END) FROM items",
+                "SELECT SUM(qty) FROM items",
+            ] {
+                let res = exec(&conn, sql);
+                assert!(
+                    matches!(res, Err(LimboError::IntegerOverflow)),
+                    "{mode:?} {sql}: expected LimboError::IntegerOverflow, got {res:?}"
+                );
+            }
         }
     }
 

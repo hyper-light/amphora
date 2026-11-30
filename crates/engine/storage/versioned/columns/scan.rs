@@ -35,9 +35,13 @@ use crate::numeric::Numeric;
 use crate::storage::versioned::memory::Source;
 use crate::storage::versioned::version::Ts;
 use crate::sync::{Arc, Mutex};
-use crate::types::{ImmutableRecordRef, ValueRef};
+use crate::types::{ImmutableRecordRef, SumAggState, Value, ValueRef};
+use crate::vdbe::execute::{
+    apply_kbn_step, apply_kbn_step_int, finalize_kbn_avg, finalize_kbn_sum, kbn_init_from_int,
+};
 use crate::vdbe::morsel::{
-    self, ExactSum, MachineCosts, MemoryBudget, MorselError, ParallelMode, Pipeline, RunStats,
+    self, Arm, Case, CmpOp, ExactSum, MachineCosts, MemoryBudget, MorselError, ParallelMode,
+    Pipeline, RunStats, When,
 };
 use crate::Result;
 use std::cmp::Ordering;
@@ -648,13 +652,243 @@ pub enum Agg {
     /// AVG(col) over its numbers (lane R11): their sum, as SUM's, over how many there are, a
     /// real; NULL when it has none. Text and blobs are not summed.
     Avg(usize),
+    /// SUM(col) as SQLite's serial loop sums it (`RealSums::Serial`, lane C3): row by row in key
+    /// order, an exact integer total until the first REAL or overflow, then the compensated
+    /// (Kahan-Babuška-Neumaier) one, by `vdbe::execute`'s own steps. Its total depends on the
+    /// order its rows come in, so a query holding one is folded in key order on one thread
+    /// ([`Query::in_row_order`]) and its state never merges.
+    SumInOrder(usize),
+    /// AVG(col) as SQLite's serial loop averages it (avgStep): [`Agg::SumInOrder`]'s order, its
+    /// compensated sum over how many numbers there are.
+    AvgInOrder(usize),
+    /// SUM(CASE ..) (lane C3): each row's CASE value summed as [`Agg::Sum`] sums.
+    SumCase(Case),
+    /// SUM(CASE ..) summed as [`Agg::SumInOrder`] sums.
+    SumCaseInOrder(Case),
 }
 
 impl Agg {
     fn col(self) -> Option<usize> {
         match self {
-            Agg::Count => None,
-            Agg::CountOf(c) | Agg::Sum(c) | Agg::Min(c) | Agg::Max(c) | Agg::Avg(c) => Some(c),
+            Agg::Count | Agg::SumCase(_) | Agg::SumCaseInOrder(_) => None,
+            Agg::CountOf(c)
+            | Agg::Sum(c)
+            | Agg::Min(c)
+            | Agg::Max(c)
+            | Agg::Avg(c)
+            | Agg::SumInOrder(c)
+            | Agg::AvgInOrder(c) => Some(c),
+        }
+    }
+
+    /// The columns whose values a SUM or AVG adds up.
+    pub fn summed(self) -> impl Iterator<Item = usize> {
+        let arm = |a: Arm| match a {
+            Arm::Column(c) => Some(c),
+            Arm::Integer(_) => None,
+        };
+        match self {
+            Agg::Sum(c) | Agg::Avg(c) | Agg::SumInOrder(c) | Agg::AvgInOrder(c) => [Some(c), None],
+            Agg::SumCase(k) | Agg::SumCaseInOrder(k) => [arm(k.then), arm(k.otherwise)],
+            Agg::Count | Agg::CountOf(_) | Agg::Min(_) | Agg::Max(_) => [None, None],
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    /// The columns it reads as numbers: those it sums, and a CASE's column tested for its truth.
+    pub fn numbers(self) -> impl Iterator<Item = usize> {
+        let truth = match self {
+            Agg::SumCase(Case {
+                when: When::Truthy(c),
+                ..
+            })
+            | Agg::SumCaseInOrder(Case {
+                when: When::Truthy(c),
+                ..
+            }) => Some(c),
+            _ => None,
+        };
+        self.summed().chain(truth)
+    }
+
+    /// The aggregate as SQLite's serial loop computes it: a SUM or AVG in row order.
+    pub fn in_row_order(self) -> Self {
+        match self {
+            Agg::Sum(c) => Agg::SumInOrder(c),
+            Agg::Avg(c) => Agg::AvgInOrder(c),
+            Agg::SumCase(k) => Agg::SumCaseInOrder(k),
+            a => a,
+        }
+    }
+
+    /// The value it folds from a row whose column `c` is `cell(c)`: COUNT(*)'s a non-null cell, a
+    /// CASE's its result.
+    fn input(self, cell: impl Fn(usize) -> Cell) -> Result<Cell> {
+        match self {
+            Agg::SumCase(k) | Agg::SumCaseInOrder(k) => case_value(k, cell),
+            a => Ok(a.col().map_or(Cell::Int(1), cell)),
+        }
+    }
+}
+
+/// The value SQLite's `CASE WHEN .. THEN .. ELSE .. END` takes on a row whose column `c` is
+/// `cell(c)`. A column tested for its truth holding text or a blob (SQLite tests its numeric
+/// prefix) is refused: the copy's caller declines those first (`columns_sql::sums_text`).
+fn case_value(k: Case, cell: impl Fn(usize) -> Cell) -> Result<Cell> {
+    let holds = match k.when {
+        When::Truthy(c) => match cell(c) {
+            Cell::Null => false,
+            Cell::Int(x) => x != 0,
+            Cell::Real(r) => r != 0.0,
+            Cell::Text(_) | Cell::Blob(_) => return Err(not_summed()),
+        },
+        When::Compare { column, op, value } => {
+            let op = match op {
+                CmpOp::Lt => Op::Lt,
+                CmpOp::Le => Op::Le,
+                CmpOp::Eq => Op::Eq,
+                CmpOp::Ne => Op::Ne,
+                CmpOp::Gt => Op::Gt,
+                CmpOp::Ge => Op::Ge,
+            };
+            let v = cell(column);
+            v != Cell::Null && op.holds(order(&v, &Cell::Int(value)))
+        }
+    };
+    Ok(match if holds { k.then } else { k.otherwise } {
+        Arm::Column(c) => cell(c),
+        Arm::Integer(x) => Cell::Int(x),
+    })
+}
+
+/// Running exact `i64` integer-sum state while a `SUM` folds rows sequentially in key order.
+/// Cleared to `None` when out-of-order partials merge, falling back to exact prefix bounds
+/// (`pos_sum`, `neg_sum`) to detect any possible midway `i64` overflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExactInt {
+    Exact(i64),
+    Overflowed,
+}
+
+/// Running state of a `SUM` (also embedded inside `Acc::Avg`).
+#[derive(Clone, Debug, PartialEq)]
+struct SumState {
+    ints: i128,
+    reals: ExactSum,
+    any_real: bool,
+    numbers: u64,
+    pos_sum: u128,
+    neg_sum: u128,
+    in_order: Option<ExactInt>,
+}
+
+impl SumState {
+    fn new() -> Self {
+        Self {
+            ints: 0,
+            reals: ExactSum::default(),
+            any_real: false,
+            numbers: 0,
+            pos_sum: 0,
+            neg_sum: 0,
+            in_order: Some(ExactInt::Exact(0)),
+        }
+    }
+
+    fn fold_int(&mut self, x: i64) -> Result<()> {
+        self.ints = self.ints.checked_add(i128::from(x)).ok_or_else(overflow)?;
+        self.numbers = self.numbers.checked_add(1).ok_or_else(overflow)?;
+        let mag = u128::from(x.unsigned_abs());
+        if x >= 0 {
+            self.pos_sum = self.pos_sum.saturating_add(mag);
+        } else {
+            self.neg_sum = self.neg_sum.saturating_add(mag);
+        }
+        if !self.any_real {
+            if let Some(ExactInt::Exact(total)) = &mut self.in_order {
+                match total.checked_add(x) {
+                    Some(next) => *total = next,
+                    None => self.in_order = Some(ExactInt::Overflowed),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fold_real(&mut self, x: f64) -> Result<()> {
+        self.reals.add(x).map_err(exact)?;
+        self.any_real = true;
+        self.numbers = self.numbers.checked_add(1).ok_or_else(overflow)?;
+        if matches!(self.in_order, Some(ExactInt::Overflowed)) {
+            self.in_order = Some(ExactInt::Exact(0));
+        }
+        Ok(())
+    }
+
+    fn merge(&mut self, later: &Self) -> Result<()> {
+        let left_had = self.numbers > 0;
+        let right_had = later.numbers > 0;
+        self.ints = self.ints.checked_add(later.ints).ok_or_else(overflow)?;
+        self.reals.merge(&later.reals).map_err(exact)?;
+        self.any_real |= later.any_real;
+        self.numbers = self
+            .numbers
+            .checked_add(later.numbers)
+            .ok_or_else(overflow)?;
+        self.pos_sum = self.pos_sum.saturating_add(later.pos_sum);
+        self.neg_sum = self.neg_sum.saturating_add(later.neg_sum);
+        self.in_order = match (left_had, right_had) {
+            (false, _) => later.in_order,
+            (true, false) => self.in_order,
+            (true, true) => None,
+        };
+        Ok(())
+    }
+
+    fn may_overflow_midway(&self) -> bool {
+        !self.any_real
+            && self.in_order.is_none()
+            && i64::try_from(self.ints).is_ok()
+            && (self.pos_sum > u128::from(i64::MAX.unsigned_abs())
+                || self.neg_sum > u128::from(i64::MIN.unsigned_abs()))
+    }
+
+    fn exact_total(&self) -> Result<f64> {
+        let mut all = self.reals.clone();
+        // The integers' total joins the reals', in 32-bit parts, each exact as a double.
+        let magnitude = self.ints.unsigned_abs();
+        let mut scale = if self.ints < 0 { -1.0f64 } else { 1.0 };
+        for k in 0..4u32 {
+            let part = magnitude
+                .checked_shr(k.saturating_mul(32))
+                .map_or(0, |v| u32::try_from(v & 0xffff_ffff).unwrap_or(0));
+            all.add(f64::from(part) * scale).map_err(exact)?;
+            // 2^32: a format value, exact as a double.
+            scale *= 4_294_967_296.0;
+        }
+        // Adding +0.0 turns an all-zero -0.0 sum into +0.0, matching SQLite and `exact_rounded`.
+        all.add(0.0).map_err(exact)?;
+        Ok(all.value())
+    }
+
+    fn finish_sum(&self) -> Result<Cell> {
+        if self.numbers == 0 {
+            Ok(Cell::Null)
+        } else if self.any_real {
+            Ok(Cell::Real(self.exact_total()?))
+        } else if matches!(self.in_order, Some(ExactInt::Overflowed)) {
+            Err(overflow())
+        } else {
+            Ok(Cell::Int(i64::try_from(self.ints).map_err(|_| overflow())?))
+        }
+    }
+
+    fn finish_avg(&self) -> Result<Cell> {
+        if self.numbers == 0 {
+            Ok(Cell::Null)
+        } else {
+            Ok(Cell::Real(self.exact_total()? / self.numbers as f64))
         }
     }
 }
@@ -663,21 +897,29 @@ impl Agg {
 #[derive(Clone, Debug, PartialEq)]
 enum Acc {
     Count(u64),
-    Sum {
-        ints: i128,
-        reals: ExactSum,
-        any_real: bool,
-        numbers: u64,
-    },
+    Sum(SumState),
     /// The least value and its row's position: ties go to the earliest row, whatever order the
     /// partials merge in.
     Min(Option<(Cell, u64)>),
     Max(Option<(Cell, u64)>),
-    /// AVG: the numbers' sum as [`Acc::Sum`] keeps it, and the sum of the integers' magnitudes,
+    /// AVG: the numbers' sum as [`SumState`] keeps it, and the sum of the integers' magnitudes,
     /// the bound of every partial sum of them in any order (lane R11).
     Avg {
-        sum: Box<Acc>,
+        sum: Box<SumState>,
         magnitude: u128,
+    },
+    /// SQLite's sumStep state (func.c, as `vdbe::execute` keeps it): its total (NULL, then an
+    /// INTEGER, then a REAL), the compensation and flags, and the numbers folded.
+    SumInOrder {
+        total: Value,
+        state: SumAggState,
+        numbers: i64,
+    },
+    /// SQLite's avgStep state: its compensated sum (a REAL from the start), and the numbers folded.
+    AvgInOrder {
+        sum: Value,
+        state: SumAggState,
+        numbers: i64,
     },
 }
 
@@ -696,17 +938,22 @@ impl Acc {
     fn new(a: Agg) -> Self {
         match a {
             Agg::Count | Agg::CountOf(_) => Acc::Count(0),
-            Agg::Sum(_) => Acc::Sum {
-                ints: 0,
-                reals: ExactSum::default(),
-                any_real: false,
-                numbers: 0,
-            },
+            Agg::Sum(_) | Agg::SumCase(_) => Acc::Sum(SumState::new()),
             Agg::Min(_) => Acc::Min(None),
             Agg::Max(_) => Acc::Max(None),
-            Agg::Avg(c) => Acc::Avg {
-                sum: Box::new(Acc::new(Agg::Sum(c))),
+            Agg::Avg(_) => Acc::Avg {
+                sum: Box::new(SumState::new()),
                 magnitude: 0,
+            },
+            Agg::SumInOrder(_) | Agg::SumCaseInOrder(_) => Acc::SumInOrder {
+                total: Value::Null,
+                state: SumAggState::default(),
+                numbers: 0,
+            },
+            Agg::AvgInOrder(_) => Acc::AvgInOrder {
+                sum: Value::from_f64(0.0),
+                state: SumAggState::default(),
+                numbers: 0,
             },
         }
     }
@@ -718,6 +965,10 @@ impl Acc {
         matches!(self, Acc::Avg { magnitude, .. } if *magnitude >= crate::vdbe::morsel::DOUBLE_EXACT)
     }
 
+    fn may_overflow_midway(&self) -> bool {
+        matches!(self, Acc::Sum(sum) if sum.may_overflow_midway())
+    }
+
     /// Folds one value, of the row at position `pos` (for COUNT(*), any non-null cell).
     fn fold(&mut self, c: &Cell, pos: u64) -> Result<()> {
         if *c == Cell::Null {
@@ -725,21 +976,9 @@ impl Acc {
         }
         match self {
             Acc::Count(n) => *n = n.checked_add(1).ok_or_else(overflow)?,
-            Acc::Sum {
-                ints,
-                reals,
-                any_real,
-                numbers,
-            } => match c {
-                Cell::Int(x) => {
-                    *ints = ints.checked_add(i128::from(*x)).ok_or_else(overflow)?;
-                    *numbers = numbers.checked_add(1).ok_or_else(overflow)?;
-                }
-                Cell::Real(x) => {
-                    reals.add(*x).map_err(exact)?;
-                    *any_real = true;
-                    *numbers = numbers.checked_add(1).ok_or_else(overflow)?;
-                }
+            Acc::Sum(sum) => match c {
+                Cell::Int(x) => sum.fold_int(*x)?,
+                Cell::Real(x) => sum.fold_real(*x)?,
                 _ => {}
             },
             Acc::Min(m) => {
@@ -756,13 +995,73 @@ impl Acc {
                     *m = Some((c.clone(), pos));
                 }
             }
-            Acc::Avg { sum, magnitude } => {
-                if let Cell::Int(x) = c {
+            Acc::Avg { sum, magnitude } => match c {
+                Cell::Int(x) => {
                     *magnitude = magnitude
                         .checked_add(u128::from(x.unsigned_abs()))
                         .ok_or_else(overflow)?;
+                    sum.fold_int(*x)?;
                 }
-                sum.fold(c, pos)?;
+                Cell::Real(x) => sum.fold_real(*x)?,
+                _ => {}
+            },
+            Acc::SumInOrder {
+                total,
+                state,
+                numbers,
+            } => {
+                *numbers = numbers.checked_add(1).ok_or_else(overflow)?;
+                // Once a total is NULL (Inf + -Inf) it stays NULL.
+                if matches!(total, Value::Null) && state.approx {
+                    return Ok(());
+                }
+                match c {
+                    Cell::Int(i) => match total {
+                        Value::Null => *total = Value::from_i64(*i),
+                        Value::Numeric(Numeric::Integer(sum)) => match sum.checked_add(*i) {
+                            Some(next) => *sum = next,
+                            None => {
+                                // Reported at the end unless a REAL clears it (sumFinalize).
+                                let prev = *sum;
+                                state.approx = true;
+                                state.ovrfl = true;
+                                kbn_init_from_int(total, prev, state);
+                                apply_kbn_step_int(total, *i, state);
+                            }
+                        },
+                        _ => apply_kbn_step_int(total, *i, state),
+                    },
+                    Cell::Real(r) => {
+                        match total {
+                            Value::Null => kbn_init_from_int(total, 0, state),
+                            Value::Numeric(Numeric::Integer(sum)) => {
+                                let prev = *sum;
+                                kbn_init_from_int(total, prev, state);
+                            }
+                            _ => state.ovrfl = false,
+                        }
+                        state.approx = true;
+                        apply_kbn_step(total, *r, state);
+                    }
+                    Cell::Text(_) | Cell::Blob(_) => return Err(not_summed()),
+                    Cell::Null => {}
+                }
+            }
+            Acc::AvgInOrder {
+                sum,
+                state,
+                numbers,
+            } => {
+                if matches!(sum, Value::Null) {
+                    return Ok(());
+                }
+                match c {
+                    Cell::Int(i) => apply_kbn_step_int(sum, *i, state),
+                    Cell::Real(r) => apply_kbn_step(sum, *r, state),
+                    Cell::Text(_) | Cell::Blob(_) => return Err(not_summed()),
+                    Cell::Null => return Ok(()),
+                }
+                *numbers = numbers.checked_add(1).ok_or_else(overflow)?;
             }
         }
         Ok(())
@@ -773,25 +1072,7 @@ impl Acc {
         let later_kind = matches!(later, Acc::Min(_));
         match (self, later) {
             (Acc::Count(a), Acc::Count(b)) => *a = a.checked_add(*b).ok_or_else(overflow)?,
-            (
-                Acc::Sum {
-                    ints,
-                    reals,
-                    any_real,
-                    numbers,
-                },
-                Acc::Sum {
-                    ints: i2,
-                    reals: r2,
-                    any_real: a2,
-                    numbers: n2,
-                },
-            ) => {
-                *ints = ints.checked_add(*i2).ok_or_else(overflow)?;
-                reals.merge(r2).map_err(exact)?;
-                *any_real |= *a2;
-                *numbers = numbers.checked_add(*n2).ok_or_else(overflow)?;
-            }
+            (Acc::Sum(a), Acc::Sum(b)) => a.merge(b)?,
             (me, Acc::Min(later) | Acc::Max(later))
                 if matches!(
                     (&*me, later_kind),
@@ -812,6 +1093,11 @@ impl Acc {
                 sum.merge(s2)?;
                 *magnitude = magnitude.checked_add(*m2).ok_or_else(overflow)?;
             }
+            (Acc::SumInOrder { .. } | Acc::AvgInOrder { .. }, _) => {
+                return Err(LimboError::InternalError(
+                    "column scan: a sum in row order can't merge another's".into(),
+                ));
+            }
             _ => {
                 return Err(LimboError::InternalError(
                     "column scan: aggregates of different kinds merged".into(),
@@ -824,46 +1110,40 @@ impl Acc {
     fn finish(&self) -> Result<Cell> {
         Ok(match self {
             Acc::Count(n) => Cell::Int(i64::try_from(*n).map_err(|_| overflow())?),
-            Acc::Sum {
-                ints,
-                reals,
-                any_real,
-                numbers,
-            } => {
-                if *numbers == 0 {
-                    Cell::Null
-                } else if *any_real {
-                    let mut all = reals.clone();
-                    // The integers' total joins the reals', in 32-bit parts, each exact as a double.
-                    let magnitude = ints.unsigned_abs();
-                    let mut scale = if *ints < 0 { -1.0f64 } else { 1.0 };
-                    for k in 0..4u32 {
-                        let part = magnitude
-                            .checked_shr(k.saturating_mul(32))
-                            .map_or(0, |v| u32::try_from(v & 0xffff_ffff).unwrap_or(0));
-                        all.add(f64::from(part) * scale).map_err(exact)?;
-                        // 2^32: a format value, exact as a double.
-                        scale *= 4_294_967_296.0;
-                    }
-                    Cell::Real(all.value())
-                } else {
-                    Cell::Int(i64::try_from(*ints).map_err(|_| overflow())?)
-                }
-            }
+            Acc::Sum(sum) => sum.finish_sum()?,
             Acc::Min(m) | Acc::Max(m) => m.as_ref().map_or(Cell::Null, |(c, _)| c.clone()),
-            // SQLite's avgFinalize: the sum as a double over the count as one (func.c); below
-            // 2^53 in magnitude the integers' sum is exact as SQLite's 64-bit one is.
-            Acc::Avg { sum, .. } => match (sum.finish()?, &**sum) {
-                (Cell::Int(total), Acc::Sum { numbers, .. }) => {
-                    Cell::Real(total as f64 / *numbers as f64)
-                }
-                (Cell::Real(total), Acc::Sum { numbers, .. }) => {
-                    Cell::Real(total / *numbers as f64)
-                }
-                _ => Cell::Null,
-            },
+            // Under `RealSums::Exact`, folds integers into `ExactSum` without narrowing through
+            // `i64::try_from` (matching `vdbe::execute::exact_avg_final`); outside `Exact`,
+            // `Plan::run_on_cores` enforces `past_exact` (`< 2^53`), where the integer sum is exact.
+            Acc::Avg { sum, .. } => sum.finish_avg()?,
+            Acc::SumInOrder {
+                total,
+                state,
+                numbers,
+            } => summed(finalize_kbn_sum(total, state, *numbers)?)?,
+            Acc::AvgInOrder {
+                sum,
+                state,
+                numbers,
+            } => summed(finalize_kbn_avg(sum, state, *numbers))?,
         })
     }
+}
+
+/// A finished SUM or AVG's value as a cell.
+fn summed(v: Value) -> Result<Cell> {
+    match v {
+        Value::Null => Ok(Cell::Null),
+        Value::Numeric(Numeric::Integer(i)) => Ok(Cell::Int(i)),
+        Value::Numeric(Numeric::Float(f)) => Ok(Cell::Real(f64::from(f))),
+        Value::Text(_) | Value::Blob(_) => Err(not_summed()),
+    }
+}
+
+/// Text or a blob met by a sum in row order: the copy's caller declines those first
+/// (`columns_sql::sums_text`), as SQLite sums them by their numeric prefix.
+fn not_summed() -> LimboError {
+    LimboError::InternalError("column scan: text or a blob summed in row order".into())
 }
 
 /// A group's key: its cells, ordered as [`order`] orders them, column by column.
@@ -905,6 +1185,20 @@ pub struct Query {
     pub budget: usize,
     /// The keys it reads.
     pub keys: KeyRange,
+}
+
+impl Query {
+    /// Whether it is folded row by row in key order on one thread: a sum in row order's answer
+    /// depends on that order ([`Agg::SumInOrder`]), and a CASE's value is a row's
+    /// ([`Agg::SumCase`]).
+    pub fn in_row_order(&self) -> bool {
+        self.aggs.iter().any(|a| {
+            matches!(
+                a,
+                Agg::SumInOrder(_) | Agg::AvgInOrder(_) | Agg::SumCase(_) | Agg::SumCaseInOrder(_)
+            )
+        })
+    }
 }
 
 /// What a scan counted.
@@ -968,11 +1262,7 @@ pub fn evaluate_rows(q: &Query, rows: &[(Vec<u8>, Vec<Cell>)]) -> Result<Vec<Vec
             .collect());
         let accs = group(q, &mut p, key, pos, &mut charge)?;
         for (acc, a) in accs.iter_mut().zip(&q.aggs) {
-            let c = match a.col() {
-                None => Cell::Int(1),
-                Some(c) => r.get(c).cloned().unwrap_or(Cell::Null),
-            };
-            acc.fold(&c, pos)?;
+            acc.fold(&a.input(|c| r.get(c).cloned().unwrap_or(Cell::Null))?, pos)?;
         }
     }
     finish(q, p)
@@ -1099,7 +1389,9 @@ impl Plan<'_> {
                 .selected
                 .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
             let at = u64::try_from(placed.at).unwrap_or(u64::MAX);
-            if q.group.is_empty() {
+            if q.in_row_order() {
+                fold_in_order(q, g, &sel, at, p, charge)?;
+            } else if q.group.is_empty() {
                 let accs = group(q, p, Key(Vec::new()), at, charge)?;
                 for (acc, a) in accs.iter_mut().zip(&q.aggs) {
                     fold_vector(acc, *a, g, &sel, selected, at)?;
@@ -1143,16 +1435,31 @@ impl Plan<'_> {
     pub fn run_on_cores(
         &self,
         mode: ParallelMode,
+        sums: crate::RealSums,
         costs: &mut MachineCosts,
         budget: &MemoryBudget,
     ) -> std::result::Result<(Vec<Vec<Cell>>, Counts, RunStats), MorselError> {
+        if self.query.in_row_order() {
+            return Err(MorselError::Unsupported {
+                kind: "a sum in row order, which runs on one thread",
+            });
+        }
         let (p, stats) = morsel::execute(self, mode, costs, budget)?;
-        if p.groups
-            .values()
-            .any(|(_, accs)| accs.iter().any(Acc::past_exact))
+        if sums != crate::RealSums::Exact
+            && p.groups
+                .values()
+                .any(|(_, accs)| accs.iter().any(Acc::past_exact))
         {
             return Err(MorselError::Unsupported {
                 kind: "an average past a double's exact integers",
+            });
+        }
+        if p.groups
+            .values()
+            .any(|(_, accs)| accs.iter().any(Acc::may_overflow_midway))
+        {
+            return Err(MorselError::Unsupported {
+                kind: "an integer sum that may overflow midway",
             });
         }
         let counts = p.counts;
@@ -1289,6 +1596,31 @@ fn fold_groups(
     Ok(())
 }
 
+/// Folds a granule's selected rows into `p`'s groups one row at a time, in key order: the order
+/// SQLite's serial loop reads them in, which a sum in row order's total depends on. `at` is the
+/// position of the granule's first row.
+fn fold_in_order(
+    q: &Query,
+    g: &Granule,
+    sel: &[bool],
+    at: u64,
+    p: &mut Partial,
+    charge: &mut Charge<'_>,
+) -> Result<()> {
+    for (i, s) in sel.iter().enumerate() {
+        if !*s {
+            continue;
+        }
+        let pos = at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
+        let key = Key(q.group.iter().map(|c| g.cell(*c, i)).collect());
+        let accs = group(q, p, key, pos, charge)?;
+        for (acc, a) in accs.iter_mut().zip(&q.aggs) {
+            acc.fold(&a.input(|c| g.cell(c, i))?, pos)?;
+        }
+    }
+    Ok(())
+}
+
 /// Each slot's first row holding its least (or greatest) value, over a typed vector, compared in
 /// its own type; None for a vector whose values mix types (those are compared one by one).
 /// `rows` gives each selected row with a value, and its slot (below `slots`).
@@ -1403,29 +1735,15 @@ fn fold_slots(
         }
         (Agg::Sum(_), Data::Int(xs)) => {
             for (i, s) in rows() {
-                if let (Some(Acc::Sum { ints, numbers, .. }), Some(x)) =
-                    (slot(accs, s, j), xs.get(i))
-                {
-                    *ints = ints.checked_add(i128::from(*x)).ok_or_else(overflow)?;
-                    count(numbers)?;
+                if let (Some(Acc::Sum(sum)), Some(x)) = (slot(accs, s, j), xs.get(i)) {
+                    sum.fold_int(*x)?;
                 }
             }
         }
         (Agg::Sum(_), Data::Real(xs)) => {
             for (i, s) in rows() {
-                if let (
-                    Some(Acc::Sum {
-                        reals,
-                        any_real,
-                        numbers,
-                        ..
-                    }),
-                    Some(x),
-                ) = (slot(accs, s, j), xs.get(i))
-                {
-                    reals.add(*x).map_err(exact)?;
-                    *any_real = true;
-                    count(numbers)?;
+                if let (Some(Acc::Sum(sum)), Some(x)) = (slot(accs, s, j), xs.get(i)) {
+                    sum.fold_real(*x)?;
                 }
             }
         }
@@ -1498,38 +1816,21 @@ fn fold_vector(
                 .checked_add(u64::try_from(k).map_err(|_| overflow())?)
                 .ok_or_else(overflow)?;
         }
-        (Acc::Sum { ints, numbers, .. }, Data::Int(xs)) => {
-            let mut total = 0i128;
-            let mut k = 0u64;
+        (Acc::Sum(sum), Data::Int(xs)) => {
             for (i, (x, s)) in xs.iter().zip(sel).enumerate() {
                 if *s && valid(i) {
-                    total = total.checked_add(i128::from(*x)).ok_or_else(overflow)?;
-                    k = k.saturating_add(1);
+                    sum.fold_int(*x)?;
                 }
             }
-            *ints = ints.checked_add(total).ok_or_else(overflow)?;
-            *numbers = numbers.checked_add(k).ok_or_else(overflow)?;
         }
-        (
-            Acc::Sum {
-                reals,
-                any_real,
-                numbers,
-                ..
-            },
-            Data::Real(xs),
-        ) => {
-            let mut k = 0u64;
+        (Acc::Sum(sum), Data::Real(xs)) => {
             for (i, (x, s)) in xs.iter().zip(sel).enumerate() {
                 if *s && valid(i) {
-                    reals.add(*x).map_err(exact)?;
-                    k = k.saturating_add(1);
+                    sum.fold_real(*x)?;
                 }
             }
-            *any_real |= k > 0;
-            *numbers = numbers.checked_add(k).ok_or_else(overflow)?;
         }
-        (Acc::Sum { .. }, Data::Text { .. }) => {}
+        (Acc::Sum(_), Data::Text { .. }) => {}
         (acc @ (Acc::Min(_) | Acc::Max(_)), _) => {
             let want_min = matches!(acc, Acc::Min(_));
             let rows = sel
@@ -2071,7 +2372,12 @@ mod tests {
             // And as the executor chooses, on a stated four-core machine.
             let mut costs = MachineCosts::stated(NonZeroUsize::new(4).unwrap(), 1.0, 1.0);
             let (got, counts, stats) = plan
-                .run_on_cores(ParallelMode::On, &mut costs, &MemoryBudget::new(usize::MAX))
+                .run_on_cores(
+                    ParallelMode::On,
+                    crate::RealSums::Serial,
+                    &mut costs,
+                    &MemoryBudget::new(usize::MAX),
+                )
                 .unwrap();
             assert_eq!(got, want, "{stats:?}, {q:?}");
             assert_eq!(counts, c);
@@ -2597,5 +2903,236 @@ mod tests {
         for cut in 0..r.len() {
             let _ = Granule::build(&[(vec![1], r[..cut].to_vec())], &Records);
         }
+    }
+
+    struct CellTable(Vec<Vec<Cell>>);
+    impl Decode for CellTable {
+        fn decode(&self, _key: &[u8], row: &[u8], out: &mut Vec<Cell>) -> Result<()> {
+            let i = row
+                .get(..2)
+                .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                .map(u16::from_be_bytes)
+                .ok_or_else(|| LimboError::InternalError("short row".into()))?;
+            out.extend(
+                self.0
+                    .get(usize::from(i))
+                    .ok_or_else(|| LimboError::InternalError("no such row".into()))?
+                    .iter()
+                    .cloned(),
+            );
+            Ok(())
+        }
+    }
+
+    fn plan_of<'a>(chunks: &[Vec<Vec<Cell>>], q: &'a Query) -> Plan<'a> {
+        let mut all_cells = Vec::new();
+        let mut granules = Vec::new();
+        let mut row_idx = 0u16;
+        for chunk in chunks {
+            let start = usize::from(row_idx);
+            let mut raw = Vec::new();
+            for cells in chunk {
+                all_cells.push(cells.clone());
+                raw.push((
+                    u32::from(row_idx).to_be_bytes().to_vec(),
+                    row_idx.to_be_bytes().to_vec(),
+                ));
+                row_idx += 1;
+            }
+            let table = CellTable(all_cells.clone());
+            granules.push(Placed {
+                at: start,
+                block: None,
+                granule: Arc::new(Granule::build(&raw, &table).unwrap()),
+            });
+        }
+        Plan { granules, query: q }
+    }
+
+    /// AC-T1.8 (lane C3): `Acc::Avg::finish()` folds integers into `ExactSum` without narrowing
+    /// through `i64::try_from`, while `Plan::run_on_cores` enforces `Acc::past_exact` outside
+    /// `RealSums::Exact`.
+    #[test]
+    fn c3_exact_avg_large_int_and_past_exact_guard() {
+        let big = 5_000_000_000_000_000_000i64;
+        let q = Query {
+            filters: vec![],
+            group: vec![],
+            aggs: vec![Agg::Avg(0)],
+            budget: usize::MAX,
+            keys: KeyRange::default(),
+        };
+        let plan = plan_of(
+            &[vec![vec![Cell::Int(big)]], vec![vec![Cell::Int(big)]]],
+            &q,
+        );
+        let want = vec![vec![Cell::Real(5_000_000_000_000_000_000.0)]];
+        assert_eq!(plan.run_all().unwrap().0, want);
+
+        let mut costs = MachineCosts::stated(NonZeroUsize::new(2).unwrap(), 1.0, 1.0);
+        let (got, _, _) = plan
+            .run_on_cores(
+                ParallelMode::On,
+                crate::RealSums::Exact,
+                &mut costs,
+                &MemoryBudget::new(usize::MAX),
+            )
+            .unwrap();
+        assert_eq!(got, want);
+
+        for mode in [crate::RealSums::Serial, crate::RealSums::RowOrder] {
+            let err = plan
+                .run_on_cores(
+                    ParallelMode::On,
+                    mode,
+                    &mut costs,
+                    &MemoryBudget::new(usize::MAX),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, MorselError::Unsupported { .. }),
+                "{mode:?}: expected Unsupported for past_exact AVG, got {err:?}"
+            );
+        }
+    }
+
+    /// AC-T1.8 (lane C3): `Acc::Sum` catches midway `i64` overflow in row order, clears overflow
+    /// on a `REAL`, never false-positives on safe row order, reports final overflow as
+    /// `MorselError::IntegerOverflow`, and declines merged parallel sums whose prefix could have
+    /// overflowed midway.
+    #[test]
+    fn c3_sum_midway_overflow_in_order_and_parallel_merge() {
+        let q_case = Query {
+            filters: vec![],
+            group: vec![],
+            aggs: vec![Agg::SumCase(Case {
+                when: When::Truthy(1),
+                then: Arm::Column(0),
+                otherwise: Arm::Integer(0),
+            })],
+            budget: usize::MAX,
+            keys: KeyRange::default(),
+        };
+        // Midway overflow in row order -> LimboError::IntegerOverflow.
+        let p_midway = plan_of(
+            &[vec![
+                vec![Cell::Int(i64::MAX), Cell::Int(1)],
+                vec![Cell::Int(1), Cell::Int(1)],
+                vec![Cell::Int(-i64::MAX), Cell::Int(1)],
+            ]],
+            &q_case,
+        );
+        assert!(matches!(
+            p_midway.run_all(),
+            Err(LimboError::IntegerOverflow)
+        ));
+
+        // Safe row order (-5 + i64::MAX + 1) -> exact i64::MAX - 4.
+        let p_safe = plan_of(
+            &[vec![
+                vec![Cell::Int(-5), Cell::Int(1)],
+                vec![Cell::Int(i64::MAX), Cell::Int(1)],
+                vec![Cell::Int(1), Cell::Int(1)],
+            ]],
+            &q_case,
+        );
+        assert_eq!(
+            p_safe.run_all().unwrap().0,
+            vec![vec![Cell::Int(i64::MAX - 4)]]
+        );
+
+        // Midway overflow cleared by REAL 0.0 -> Ok(Real(1.0)).
+        let p_cleared = plan_of(
+            &[vec![
+                vec![Cell::Int(i64::MAX), Cell::Int(1)],
+                vec![Cell::Int(1), Cell::Int(1)],
+                vec![Cell::Int(-i64::MAX), Cell::Int(1)],
+                vec![Cell::Real(0.0), Cell::Int(1)],
+            ]],
+            &q_case,
+        );
+        assert_eq!(p_cleared.run_all().unwrap().0, vec![vec![Cell::Real(1.0)]]);
+
+        // -0.0 alone normalizes to +0.0 (matching exact_rounded).
+        let mut neg_zero = Acc::new(Agg::Sum(0));
+        neg_zero.fold(&Cell::Real(-0.0), 0).unwrap();
+        match neg_zero.finish().unwrap() {
+            Cell::Real(r) => assert_eq!(r.to_bits(), 0.0f64.to_bits()),
+            other => panic!("expected Real(+0.0), got {other:?}"),
+        }
+
+        // Parallel grouped merge: midway-overflow candidate across 2 granules declines to serial.
+        let q_grouped = Query {
+            filters: vec![],
+            group: vec![1],
+            aggs: vec![Agg::Sum(0)],
+            budget: usize::MAX,
+            keys: KeyRange::default(),
+        };
+        let mut costs = MachineCosts::stated(NonZeroUsize::new(2).unwrap(), 1.0, 1.0);
+        let p_ambiguous = plan_of(
+            &[
+                vec![vec![Cell::Int(i64::MAX), Cell::Int(1)]],
+                vec![
+                    vec![Cell::Int(1), Cell::Int(1)],
+                    vec![Cell::Int(-i64::MAX), Cell::Int(1)],
+                ],
+            ],
+            &q_grouped,
+        );
+        assert!(matches!(
+            p_ambiguous.run_on_cores(
+                ParallelMode::On,
+                crate::RealSums::Serial,
+                &mut costs,
+                &MemoryBudget::new(usize::MAX),
+            ),
+            Err(MorselError::Unsupported { .. })
+        ));
+
+        // Parallel grouped merge: final overflow returns MorselError::IntegerOverflow directly.
+        let p_final = plan_of(
+            &[
+                vec![vec![Cell::Int(i64::MAX), Cell::Int(1)]],
+                vec![vec![Cell::Int(1), Cell::Int(1)]],
+            ],
+            &q_grouped,
+        );
+        assert!(matches!(
+            p_final.run_on_cores(
+                ParallelMode::On,
+                crate::RealSums::Serial,
+                &mut costs,
+                &MemoryBudget::new(usize::MAX),
+            ),
+            Err(MorselError::IntegerOverflow)
+        ));
+
+        // Parallel grouped merge: bounded integers succeed on cores without declining.
+        let p_normal = plan_of(
+            &[
+                vec![
+                    vec![Cell::Int(10), Cell::Int(1)],
+                    vec![Cell::Int(20), Cell::Int(1)],
+                ],
+                vec![
+                    vec![Cell::Int(30), Cell::Int(1)],
+                    vec![Cell::Int(40), Cell::Int(1)],
+                ],
+            ],
+            &q_grouped,
+        );
+        assert_eq!(
+            p_normal
+                .run_on_cores(
+                    ParallelMode::On,
+                    crate::RealSums::Serial,
+                    &mut costs,
+                    &MemoryBudget::new(usize::MAX),
+                )
+                .unwrap()
+                .0,
+            vec![vec![Cell::Int(1), Cell::Int(100)]]
+        );
     }
 }

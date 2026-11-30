@@ -35,7 +35,8 @@ use crate::translate::expr::{
 };
 use crate::translate::plan::{
     Distinctness, HashJoinType, IterationDirection, JoinType, JoinedTable, Operation,
-    QueryDestination, Scan, Search, SeekDef, SeekKeyComponent, SelectPlan, WhereTermOrigin,
+    QueryDestination, Scan, Search, SeekDef, SeekKeyComponent, SelectPlan, SimpleAggregate,
+    WhereTermOrigin,
 };
 use crate::types::{KeyInfo, SeekOp, Value};
 use crate::vdbe::affinity::Affinity;
@@ -43,7 +44,7 @@ use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{
     Insn, MorselAggregateData, MorselBody, MorselJoinData, MorselKeeps, MorselOuter, MorselRows,
 };
-use crate::vdbe::morsel::{Aggregate, CmpOp, Predicate};
+use crate::vdbe::morsel::{Aggregate, Arm, Case, CmpOp, Predicate, When};
 use amphora_engine_parser::ast::{
     Expr, Literal, Operator, SortOrder, TableInternalId, UnaryOperator,
 };
@@ -64,8 +65,9 @@ pub(crate) fn emit_morsel_hook(
     };
     // A one-table scan runs a copy of its loop body in the workers (lane qs6-7), and so does a
     // join, over each joined row (lane qs6-12); the simple shape's own filter and aggregates stay
-    // for the versioned storage's column copy.
-    let simple = shape(plan);
+    // for the versioned storage's column copy, which also counts a whole table's rows (lane C3).
+    let copies = resolver.morsel_hook() == crate::translate::emitter::MorselHookFor::Copies;
+    let simple = shape(plan, copies);
     let is_simple = simple.is_some();
     // Whether a table the planner reads by a seek may be a link; how it is read (a hash table,
     // or a seek per joined row) is the executor's (lane qs6-16).
@@ -107,9 +109,7 @@ pub(crate) fn emit_morsel_hook(
     };
     // On the versioned storage the hook is the column copy's, which only a table declared
     // COLUMNAR keeps (docs/design/columnar.md, decision 1, item 1).
-    if resolver.morsel_hook() == crate::translate::emitter::MorselHookFor::Copies
-        && !declared(plan, data.root_page)
-    {
+    if copies && !declared(plan, data.root_page) {
         return Ok(None);
     }
     let body = looped.as_ref().map(|looped| MorselBody {
@@ -527,7 +527,11 @@ fn body_plan(plan: &SelectPlan) -> Option<BodyPlan<'_>> {
     // in scan order, or in the ORDER BY's, which each worker sorts its morsels' rows by and a
     // stable merge joins (lane qs6-17, `scan_order`).
     let rows = plan.aggregates.is_empty();
-    if !(if rows { plain_rows(plan) } else { plain(plan) }) {
+    if !(if rows {
+        plain_rows(plan)
+    } else {
+        plain(plan, false)
+    }) {
         return None;
     }
     let [joined] = plan.table_references.joined_tables() else {
@@ -1035,8 +1039,10 @@ fn window(plan: &SelectPlan) -> Option<Window> {
     Some(Window { limit, offset })
 }
 
-fn shape(plan: &SelectPlan) -> Option<MorselAggregateData> {
-    if !plain(plan) {
+/// The simple shape: one table's filter, groups and aggregates. `count`: a whole table's
+/// COUNT(*) qualifies too ([`plain`]).
+fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
+    if !plain(plan, count) {
         return None;
     }
     let [joined] = plan.table_references.joined_tables() else {
@@ -1045,6 +1051,16 @@ fn shape(plan: &SelectPlan) -> Option<MorselAggregateData> {
     let table = stored(joined)?;
     let mut filter = match &joined.op {
         Operation::Scan(Scan::BTreeTable { index: None, .. }) => Vec::new(),
+        Operation::Scan(Scan::BTreeTable {
+            index: Some(idx), ..
+        }) if count
+            && matches!(plan.simple_aggregate, Some(SimpleAggregate::Count))
+            && idx.where_clause.is_none()
+            && idx.index_method.is_none()
+            && plan.where_clause.is_empty() =>
+        {
+            Vec::new()
+        }
         Operation::Search(Search::Seek {
             index: None,
             seek_def,
@@ -1120,7 +1136,43 @@ fn shape(plan: &SelectPlan) -> Option<MorselAggregateData> {
             None
         }
     };
-    let (group_by, aggregates, result_map) = outputs(plan, &column, &summed)?;
+    // A SUM's CASE (lane C3): one WHEN, either a column SUM could take, by its truth, or an
+    // INTEGER column against an integer literal; each result such a column or an integer literal.
+    let arm = |expr: &Expr| {
+        summed(expr)
+            .map(Arm::Column)
+            .or_else(|| integer(expr).map(Arm::Integer))
+    };
+    let case = |expr: &Expr| -> Option<Case> {
+        let Expr::Case {
+            base: None,
+            when_then_pairs,
+            else_expr: Some(otherwise),
+        } = expr
+        else {
+            return None;
+        };
+        let [(when, then)] = when_then_pairs.as_slice() else {
+            return None;
+        };
+        let when = match summed(when) {
+            Some(at) => When::Truthy(at),
+            None => match predicate(when, &column, table)? {
+                Predicate::Compare {
+                    column,
+                    op,
+                    value: Value::Numeric(crate::numeric::Numeric::Integer(value)),
+                } => When::Compare { column, op, value },
+                _ => return None,
+            },
+        };
+        Some(Case {
+            when,
+            then: arm(then)?,
+            otherwise: arm(otherwise)?,
+        })
+    };
+    let (group_by, aggregates, result_map) = outputs(plan, &column, &summed, &case)?;
     Some(MorselAggregateData {
         root_page: table.root_page,
         columns: columns.len(),
@@ -1300,12 +1352,15 @@ fn literal(expr: &Expr) -> Option<Value> {
 
 /// The checks every shape shares: a top-level SELECT whose rows are its aggregates' groups, with
 /// none of what the pipelines don't run (ORDER BY, LIMIT, DISTINCT, windows, subqueries).
-fn plain(plan: &SelectPlan) -> bool {
+/// `count`: a whole table's COUNT(*) (`SimpleAggregate::Count`) qualifies, for the column copies,
+/// which count it from their granules (lane C3); declined, its serial loop's `Insn::Count` counts
+/// the B-tree, as it does where the hook is the pager's morsels.
+fn plain(plan: &SelectPlan, count: bool) -> bool {
     !plan.aggregates.is_empty()
         && plan.order_by.is_empty()
         && plan.limit.is_none()
         && plan.offset.is_none()
-        && plain_any(plan)
+        && plain_any(plan, count)
 }
 
 /// The checks a join's rows take (QT.6): no aggregates and no GROUP BY, an ORDER BY allowed, a
@@ -1315,18 +1370,24 @@ fn plain_rows(plan: &SelectPlan) -> bool {
     plan.aggregates.is_empty()
         && plan.group_by.is_none()
         && plan.result_columns.iter().all(|r| !r.contains_aggregates)
-        && plain_any(plan)
+        && plain_any(plan, false)
 }
 
-/// What every shape refuses: DISTINCT, windows, subqueries, rows not returned.
-fn plain_any(plan: &SelectPlan) -> bool {
+/// What every shape refuses: DISTINCT, windows, subqueries, rows not returned, and a simple
+/// aggregate's own fast path, but for a COUNT(*) `count` takes.
+fn plain_any(plan: &SelectPlan, count: bool) -> bool {
+    let simple = match &plan.simple_aggregate {
+        None => false,
+        Some(SimpleAggregate::Count) => !count,
+        Some(SimpleAggregate::MinMax(_)) => true,
+    };
     !(plan.contains_constant_false_condition
         || !matches!(plan.query_destination, QueryDestination::ResultRows)
         || !matches!(plan.distinctness, Distinctness::NonDistinct)
         || !plan.values.is_empty()
         || plan.window.is_some()
         || !plan.non_from_clause_subqueries.is_empty()
-        || plan.simple_aggregate.is_some()
+        || simple
         || !plan.table_references.outer_query_refs().is_empty())
 }
 
@@ -1378,12 +1439,13 @@ fn defaults(table: &BTreeTable) -> Vec<Value> {
 }
 
 /// The GROUP BY keys, the aggregates and each result column's place in the pipeline's row (the
-/// keys, then the aggregates), the columns read through `column`, and those SUM and AVG take
-/// through `summed`.
+/// keys, then the aggregates), the columns read through `column`, those SUM and AVG take
+/// through `summed`, and a SUM's CASE through `case`.
 fn outputs(
     plan: &SelectPlan,
     column: &impl Fn(&Expr) -> Option<usize>,
     summed: &impl Fn(&Expr) -> Option<usize>,
+    case: &impl Fn(&Expr) -> Option<Case>,
 ) -> Option<(Vec<usize>, Vec<Aggregate>, Vec<usize>)> {
     let mut group_by = Vec::new();
     if let Some(group) = &plan.group_by {
@@ -1404,7 +1466,10 @@ fn outputs(
         aggregates.push(match (&aggregate.func, aggregate.args.as_slice()) {
             (AggFunc::Count0, []) => Aggregate::CountStar,
             (AggFunc::Count, [arg]) => Aggregate::Count(column(arg)?),
-            (AggFunc::Sum, [arg]) => Aggregate::Sum(summed(arg)?),
+            (AggFunc::Sum, [arg]) => match summed(arg) {
+                Some(at) => Aggregate::Sum(at),
+                None => Aggregate::SumCase(case(arg)?),
+            },
             (AggFunc::Avg, [arg]) => Aggregate::Avg(summed(arg)?),
             (AggFunc::Min, [arg]) => Aggregate::Min(column(arg)?),
             (AggFunc::Max, [arg]) => Aggregate::Max(column(arg)?),
@@ -1474,7 +1539,7 @@ fn shape_join(
     if !(if rows_mode {
         plain_rows(plan)
     } else {
-        plain(plan)
+        plain(plan, false)
     }) {
         return None;
     }
@@ -1930,7 +1995,7 @@ fn shape_chain(
     if !(if rows_mode {
         plain_rows(plan)
     } else {
-        plain(plan)
+        plain(plan, false)
     }) {
         return None;
     }
@@ -2168,4 +2233,101 @@ fn shape_chain(
         rows: rows_mode,
     };
     Some((data, looped))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sync::Arc;
+    use crate::{ConnectOpts, Database, MemoryIO, PostgresDialect, SqliteDialect, Value, IO};
+
+    fn explains_morsel(conn: &Arc<crate::Connection>, sql: &str) -> bool {
+        let mut stmt = conn.prepare(format!("EXPLAIN {sql}")).unwrap();
+        let mut found = false;
+        stmt.run_with_row_callback(|row| {
+            if row
+                .get_values()
+                .any(|v| matches!(v, Value::Text(t) if t.as_str() == "MorselAggregate"))
+            {
+                found = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        found
+    }
+
+    /// AC-T1.8 (lane C3): `shape()` accepts a non-partial covering secondary index for
+    /// `SimpleAggregate::Count` when `count == true` (versioned storage column copies), and
+    /// declines pager morsels (`count == false`), partial indexes, and PostgreSQL dialect.
+    #[test]
+    fn c3_shape_accepts_non_partial_covering_index_for_table_count_only_on_copies() {
+        let ddl = "CREATE TABLE items (id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, \
+                   flag INTEGER NOT NULL) COLUMNAR";
+        // Versioned storage (count == true): emits MorselAggregate with secondary index + ANALYZE.
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let versioned = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        versioned.execute(ddl).unwrap();
+        versioned
+            .execute("INSERT INTO items SELECT value, value % 10, value % 2 FROM generate_series(1, 500)")
+            .unwrap();
+        versioned
+            .execute("CREATE INDEX items_owner ON items (owner)")
+            .unwrap();
+        versioned.execute("ANALYZE").unwrap();
+        assert!(explains_morsel(&versioned, "SELECT COUNT(*) FROM items"));
+
+        // Pager storage (separate Database, count == false): Insn::Count stays unhooked even with
+        // ParallelMode::On and secondary indexes.
+        let pager_io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pager_db = Database::open_file(pager_io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let pager = pager_db.connect(ConnectOpts::new()).unwrap();
+        pager.set_parallel_mode(crate::vdbe::morsel::ParallelMode::On);
+        pager.execute(ddl).unwrap();
+        pager
+            .execute("INSERT INTO items SELECT value, value % 10, value % 2 FROM generate_series(1, 500)")
+            .unwrap();
+        pager
+            .execute("CREATE INDEX items_owner ON items (owner)")
+            .unwrap();
+        pager.execute("ANALYZE").unwrap();
+        assert!(!explains_morsel(&pager, "SELECT COUNT(*) FROM items"));
+
+        // Partial index: filtered COUNT(*) using a covering partial index must be declined by
+        // `shape()` (never miscounted as whole-table SimpleAggregate::Count) and answer exactly.
+        versioned
+            .execute("CREATE INDEX items_part ON items (owner) WHERE flag = 1")
+            .unwrap();
+        versioned.execute("ANALYZE").unwrap();
+        assert!(!explains_morsel(
+            &versioned,
+            "SELECT COUNT(*) FROM items WHERE flag = 1"
+        ));
+        let mut stmt = versioned
+            .prepare("SELECT COUNT(*) FROM items WHERE flag = 1")
+            .unwrap();
+        let mut out = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            out.push(row.get_values().cloned().collect::<Vec<_>>());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, vec![vec![Value::from_i64(250)]]);
+
+        // PostgreSQL dialect: always declined even with secondary indexes.
+        let pg_io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pg_db =
+            Database::open_file(pg_io, ":memory:", Arc::new(PostgresDialect::new())).unwrap();
+        let pg = pg_db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        pg.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, owner BIGINT NOT NULL)")
+            .unwrap();
+        pg.execute("CREATE INDEX items_owner ON items (owner)")
+            .unwrap();
+        pg.execute("ANALYZE").unwrap();
+        assert!(!explains_morsel(&pg, "SELECT COUNT(*) FROM items"));
+    }
 }

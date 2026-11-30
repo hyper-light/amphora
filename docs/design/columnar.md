@@ -184,6 +184,35 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    versioned storage's redo records [c1]; a replica can run the same core once the entries it
    applies carry rows, which today they don't [c6]. Whether copies live on replicas that don't vote,
    as TiFlash's do [c55][c56], is placement's choice (CP-T1.9).
+8. **SQLite's answers, bit for bit, or the rows answer** (lane C3, AC-T1.8). The translator hands
+   the copies a one-table statement's filter, GROUP BY and aggregates (`translate/parallel.rs`,
+   SQLite dialect only: a PostgreSQL statement never takes the hook). Beyond COUNT, MIN, MAX, SUM
+   and AVG of a column, it hands over:
+   - a whole table's `COUNT(*)` (whether the planner scans the table B-tree or a non-partial
+     covering secondary index), which the serial loop answers with `Insn::Count`. Only the copies
+     take it; where the copy declines, or the hook is the pager's morsels, `Insn::Count` counts the
+     B-tree as before, and its fallback timing is tracked separately from full row-decoding loops
+     (`Copies::count_cost` vs `Copies::rows_cost`) so cheap key-only B-tree counts never underprice
+     full row-decoding scans;
+   - `SUM(CASE WHEN w THEN a ELSE b END)`, `w` a column's truth (NULL and zero false, any other
+     number true) or an INTEGER column against an integer literal, `a` and `b` each a column or an
+     integer literal. The pager's morsels decline it to the serial loop.
+   SQLite sums REALs with Kahan-Babuška-Neumaier compensation in row order, and its sum depends on
+   that order: partial sums merged from workers round differently. Under `RealSums::Exact` the
+   copy sums exactly on any number of cores and rounds once, as every path does there: `AVG` folds
+   integers and REALs into `ExactSum` without narrowing through `i64`, while `SUM` and `SUM(CASE)`
+   still track midway integer overflow cleared only by a REAL (matching `vdbe::execute`'s
+   `exact_sum_step`); any parallel pure-integer `SUM` whose positive or negative totals could
+   overflow midway declines to the serial loop for exact row-order checking. Under the
+   default `RealSums::Serial` (and `RowOrder`), a statement that sums a REAL, or computes a CASE,
+   runs one pass over the granules in key order on the statement's thread and folds each row by
+   the serial loop's own steps (`vdbe::execute`'s `apply_kbn_step`, `apply_kbn_step_int`,
+   `kbn_init_from_int`, `finalize_kbn_sum`, `finalize_kbn_avg`): an exact integer total until the
+   first REAL or overflow, a total that overflowed midway reported as SQLite reports it, Inf +
+   -Inf a sticky NULL. Its state never merges with another's (`columns/scan.rs`, `Agg::SumInOrder`).
+   What the copy can't answer exactly reads the rows, counted with its reason: text or a blob in a
+   column it sums or tests for truth (SQLite takes their numeric prefix), a transaction that wrote,
+   a snapshot no generation answers, groups past the statement's memory.
 
 **Why.**
 - *Write cost.* Kept in the writer's transaction, columns cost SQL Server's writes 11.9% to 46.7%

@@ -1043,6 +1043,38 @@ pub enum Aggregate {
     /// exact while the sum of their magnitudes stays within a double's exact integers.
     Avg(usize),
     Total(usize),
+    /// SUM(CASE WHEN .. THEN .. ELSE .. END) (lane C3): the versioned storage's column copies
+    /// take it; the pager's morsels decline it to the serial loop.
+    SumCase(Case),
+}
+
+/// `CASE WHEN <when> THEN <then> ELSE <otherwise> END` over one table's row (lane C3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Case {
+    pub when: When,
+    pub then: Arm,
+    pub otherwise: Arm,
+}
+
+/// A CASE's condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    /// A column's own truth, as SQLite's: NULL and zero are false, any other number true.
+    Truthy(usize),
+    /// A column compared with an integer literal, its column INTEGER (the literal needs no
+    /// conversion); NULL holds for no row.
+    Compare {
+        column: usize,
+        op: CmpOp,
+        value: i64,
+    },
+}
+
+/// A CASE's result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arm {
+    Column(usize),
+    Integer(i64),
 }
 
 /// Integers a double holds exactly: below 2^53, its significand's 53 bits (IEEE 754 binary64).
@@ -1102,7 +1134,8 @@ impl Accumulator {
                 }
             }
             Aggregate::CountStar | Aggregate::Count(_) => Accumulator::Count(0),
-            Aggregate::Sum(_) => Accumulator::Sum {
+            // `step` declines it before folding a row.
+            Aggregate::Sum(_) | Aggregate::SumCase(_) => Accumulator::Sum {
                 integers: 0,
                 reals: ExactSum::default(),
                 any_real: false,
@@ -1135,6 +1168,11 @@ impl Accumulator {
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
         match (self, aggregate) {
+            (_, Aggregate::SumCase(_)) => {
+                return Err(MorselError::Unsupported {
+                    kind: "a conditional sum on the pager's morsels",
+                });
+            }
             (
                 Accumulator::Ordered { inputs, .. },
                 Aggregate::Sum(at) | Aggregate::Avg(at) | Aggregate::Total(at),

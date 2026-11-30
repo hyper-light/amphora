@@ -186,6 +186,17 @@ fn random_query(rng: &mut ChaCha8Rng) -> (Vec<Predicate>, Vec<usize>, Vec<Aggreg
     (filter, group_by, aggregates)
 }
 
+fn cmp_op_sql(op: CmpOp) -> &'static str {
+    match op {
+        CmpOp::Lt => "<",
+        CmpOp::Le => "<=",
+        CmpOp::Eq => "=",
+        CmpOp::Ne => "<>",
+        CmpOp::Gt => ">",
+        CmpOp::Ge => ">=",
+    }
+}
+
 fn to_sql(
     name: &str,
     filter: &[Predicate],
@@ -202,6 +213,24 @@ fn to_sql(
             Aggregate::Max(c) => format!("max({})", COLUMNS[*c]),
             Aggregate::Avg(c) => format!("avg({})", COLUMNS[*c]),
             Aggregate::Total(c) => format!("total({})", COLUMNS[*c]),
+            Aggregate::SumCase(k) => {
+                use crate::vdbe::morsel::{Arm, When};
+                let arm = |a: Arm| match a {
+                    Arm::Column(c) => COLUMNS[c].to_string(),
+                    Arm::Integer(v) => v.to_string(),
+                };
+                let when = match k.when {
+                    When::Truthy(c) => COLUMNS[c].to_string(),
+                    When::Compare { column, op, value } => {
+                        format!("{} {} {value}", COLUMNS[column], cmp_op_sql(op))
+                    }
+                };
+                format!(
+                    "sum(CASE WHEN {when} THEN {} ELSE {} END)",
+                    arm(k.then),
+                    arm(k.otherwise)
+                )
+            }
         });
     }
     let terms: Vec<String> = filter
@@ -210,15 +239,12 @@ fn to_sql(
             Predicate::IsNull { column } => format!("{} IS NULL", COLUMNS[*column]),
             Predicate::NotNull { column } => format!("{} IS NOT NULL", COLUMNS[*column]),
             Predicate::Compare { column, op, value } => {
-                let op = match op {
-                    CmpOp::Lt => "<",
-                    CmpOp::Le => "<=",
-                    CmpOp::Eq => "=",
-                    CmpOp::Ne => "<>",
-                    CmpOp::Gt => ">",
-                    CmpOp::Ge => ">=",
-                };
-                format!("{} {op} {}", COLUMNS[*column], literal(value))
+                format!(
+                    "{} {} {}",
+                    COLUMNS[*column],
+                    cmp_op_sql(*op),
+                    literal(value)
+                )
             }
             Predicate::Parameter { .. } => panic!("the fuzz shapes bind no parameter"),
         })
@@ -4470,4 +4496,51 @@ fn r5_constant_columns_in_insert_select_answer_as_sqlite() {
             0x4b0ee3eddba05fc1,
         ),
     ]);
+}
+
+/// AC-T1.8 (lane C3): `to_sql` emits SQL comparison operators (`<`, `<=`, `=`, `<>`, `>`, `>=`)
+/// for `When::Compare` (never Debug enum names like `Gt`) and every emitted statement parses and
+/// executes cleanly.
+#[test]
+fn sum_case_compare_to_sql_emits_valid_sql_operators() {
+    use crate::vdbe::morsel::{Arm, Case, When};
+    let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+    let db = crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+    let conn = db.connect(crate::ConnectOpts::new()).unwrap();
+    conn.execute("CREATE TABLE t (a INTEGER, b INTEGER, c TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 10, 'x'), (2, 50, 'y'), (3, 90, 'z')")
+        .unwrap();
+
+    for (op, expected_op, expected_sum) in [
+        (CmpOp::Lt, "<", 1i64),
+        (CmpOp::Le, "<=", 2),
+        (CmpOp::Eq, "=", 1),
+        (CmpOp::Ne, "<>", 2),
+        (CmpOp::Gt, ">", 1),
+        (CmpOp::Ge, ">=", 2),
+    ] {
+        let agg = Aggregate::SumCase(Case {
+            when: When::Compare {
+                column: 1,
+                op,
+                value: 50,
+            },
+            then: Arm::Integer(1),
+            otherwise: Arm::Integer(0),
+        });
+        let sql = to_sql("t", &[], &[], &[agg]);
+        assert_eq!(
+            sql,
+            format!("SELECT sum(CASE WHEN b {expected_op} 50 THEN 1 ELSE 0 END) FROM t")
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let mut out = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            out.push(row.get_values().cloned().collect::<Vec<_>>());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, vec![vec![Value::from_i64(expected_sum)]], "{sql}");
+    }
 }
