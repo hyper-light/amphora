@@ -49,6 +49,13 @@ fn open_sqlite_mem() -> (Arc<Database>, Arc<Connection>) {
     (db, conn)
 }
 
+fn open_sqlite_file(path: &str) -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    (db, conn)
+}
+
 fn query(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
     conn.prepare(sql).unwrap().run_collect_rows().unwrap()
 }
@@ -1725,6 +1732,606 @@ fn pg_alter_column_on_pk_preserves_rowid_alias_values_and_refuses_incompatible_c
                 vec![Value::from_i64(-1)],
                 vec![Value::from_i64(2)],
             ]
+        );
+    }
+}
+
+/// Do: attempt `ALTER TABLE ... ALTER COLUMN` that changes collation on `PRIMARY KEY` and
+/// `UNIQUE` columns (inline, table-level, composite, default vs explicit `BINARY`, and
+/// `COLLATE NOCASE` -> omitted/`BINARY`/`RTRIM`), and compatible `ALTER COLUMN` that preserves
+/// effective collation, across both PostgreSQL and SQLite dialects and WAL/MVCC modes, then
+/// reopen and run `PRAGMA integrity_check`.
+/// Expect: every collation-changing rewrite fails with `LimboError::ParseError` without leaving
+/// stale `sqlite_autoindex` entries; same-collation rewrites (including omitted vs `COLLATE BINARY`
+/// and matching `COLLATE NOCASE`) succeed and pass `PRAGMA integrity_check` across reopen.
+#[test]
+fn pg_and_sqlite_alter_column_refuses_pk_and_unique_collation_changes() {
+    for use_mvcc in [false, true] {
+        let mode = if use_mvcc { "mvcc" } else { "wal" };
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // PostgreSQL dialect
+        let pg_path = dir.path().join(format!("pg_collate_{mode}.db"));
+        let pg_path_str = pg_path.to_str().unwrap();
+        {
+            let (_db, conn) = open_pg_file(pg_path_str);
+            if use_mvcc {
+                conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+            }
+
+            conn.execute("CREATE TABLE tc (id text PRIMARY KEY, v text)")
+                .unwrap();
+            conn.execute("INSERT INTO tc VALUES ('a', '1'), ('A', '2'), ('b', '3')")
+                .unwrap();
+            let err = conn
+                .execute("ALTER TABLE tc ALTER COLUMN id TO id text COLLATE NOCASE")
+                .unwrap_err();
+            assert!(
+                matches!(err, LimboError::ParseError(_)),
+                "{mode}/pg: changing PG TEXT PK collation to NOCASE must fail with ParseError, got: {err:?}"
+            );
+            assert_eq!(
+                query(&conn, "SELECT v FROM tc WHERE id = 'a'"),
+                vec![vec![Value::build_text("1".to_string())]],
+                "{mode}/pg: BINARY PK lookup for 'a' must match only row 1"
+            );
+            // Equivalent BINARY collation (case-insensitive) stays allowed.
+            conn.execute(
+                "ALTER TABLE tc ALTER COLUMN id TO id text COLLATE BINARY CHECK (length(id) > 0)",
+            )
+            .unwrap();
+            conn.execute(
+                "ALTER TABLE tc ALTER COLUMN id TO id text COLLATE binary CHECK (length(id) > 0)",
+            )
+            .unwrap();
+            conn.execute("ALTER TABLE tc ALTER COLUMN id TO id text CHECK (length(id) > 0)")
+                .unwrap();
+
+            // Explicit COLLATE NOCASE PK: omitting or changing collation must fail; keeping it succeeds.
+            conn.execute("CREATE TABLE tc_nc (id text COLLATE NOCASE PRIMARY KEY, v text)")
+                .unwrap();
+            conn.execute("INSERT INTO tc_nc VALUES ('a', '1'), ('b', '2')")
+                .unwrap();
+            for bad_sql in [
+                "ALTER TABLE tc_nc ALTER COLUMN id TO id text COLLATE RTRIM",
+                "ALTER TABLE tc_nc ALTER COLUMN id TO id text COLLATE BINARY",
+                "ALTER TABLE tc_nc ALTER COLUMN id TO id text CHECK (length(id) > 0)",
+            ] {
+                let err = conn.execute(bad_sql).unwrap_err();
+                assert!(
+                    matches!(err, LimboError::ParseError(_)),
+                    "{mode}/pg: `{bad_sql}` must fail with ParseError, got: {err:?}"
+                );
+            }
+            conn.execute(
+                "ALTER TABLE tc_nc ALTER COLUMN id TO id text COLLATE NOCASE CHECK (length(id) > 0)",
+            )
+            .unwrap();
+            assert_unique_err(
+                conn.execute("INSERT INTO tc_nc VALUES ('A', 'dup')")
+                    .unwrap_err(),
+                "tc_nc.id",
+            );
+
+            // Table-level PK, inline UNIQUE, table-level UNIQUE, composite UNIQUE.
+            conn.execute("CREATE TABLE tc_tbl (id text, v text, PRIMARY KEY (id))")
+                .unwrap();
+            conn.execute("CREATE TABLE tu (id bigint PRIMARY KEY, code text UNIQUE)")
+                .unwrap();
+            conn.execute("INSERT INTO tu VALUES (1, 'a'), (2, 'A')")
+                .unwrap();
+            conn.execute("CREATE TABLE tu_tbl (id bigint PRIMARY KEY, code text, UNIQUE (code))")
+                .unwrap();
+            conn.execute("INSERT INTO tu_tbl VALUES (1, 'a'), (2, 'A')")
+                .unwrap();
+            conn.execute(
+                "CREATE TABLE tu_comp (id bigint PRIMARY KEY, a text, b text, UNIQUE (a, b))",
+            )
+            .unwrap();
+            for bad_sql in [
+                "ALTER TABLE tc_tbl ALTER COLUMN id TO id text COLLATE NOCASE",
+                "ALTER TABLE tu ALTER COLUMN code TO code text COLLATE NOCASE",
+                "ALTER TABLE tu_tbl ALTER COLUMN code TO code text COLLATE NOCASE",
+                "ALTER TABLE tu_comp ALTER COLUMN a TO a text COLLATE NOCASE",
+            ] {
+                let err = conn.execute(bad_sql).unwrap_err();
+                assert!(
+                    matches!(err, LimboError::ParseError(_)),
+                    "{mode}/pg: `{bad_sql}` must fail with ParseError, got: {err:?}"
+                );
+            }
+            assert_eq!(
+                query(&conn, "PRAGMA integrity_check"),
+                vec![vec![Value::build_text("ok".to_string())]]
+            );
+            conn.close().unwrap();
+        }
+        {
+            let (_db, conn) = open_pg_file(pg_path_str);
+            assert_eq!(
+                query(&conn, "PRAGMA integrity_check"),
+                vec![vec![Value::build_text("ok".to_string())]],
+                "{mode}/pg: PRAGMA integrity_check after reopen"
+            );
+            assert_eq!(
+                query(&conn, "SELECT v FROM tc WHERE id = 'a'"),
+                vec![vec![Value::build_text("1".to_string())]]
+            );
+            assert_unique_err(
+                conn.execute("INSERT INTO tc_nc VALUES ('A', 'dup-reopen')")
+                    .unwrap_err(),
+                "tc_nc.id",
+            );
+            conn.close().unwrap();
+        }
+
+        // SQLite dialect
+        let sq_path = dir.path().join(format!("sq_collate_{mode}.db"));
+        let sq_path_str = sq_path.to_str().unwrap();
+        {
+            let (_db, conn) = open_sqlite_file(sq_path_str);
+            if use_mvcc {
+                conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+            }
+            conn.execute("CREATE TABLE stc (id TEXT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            conn.execute("INSERT INTO stc VALUES ('a', '1'), ('A', '2'), ('b', '3')")
+                .unwrap();
+            let err = conn
+                .execute("ALTER TABLE stc ALTER COLUMN id TO id TEXT COLLATE NOCASE")
+                .unwrap_err();
+            assert!(
+                matches!(err, LimboError::ParseError(_)),
+                "{mode}/sqlite: changing SQLite TEXT PK collation must fail with ParseError, got: {err:?}"
+            );
+            conn.execute(
+                "ALTER TABLE stc ALTER COLUMN id TO id TEXT COLLATE BINARY CHECK (length(id) > 0)",
+            )
+            .unwrap();
+
+            conn.execute("CREATE TABLE stu (id INTEGER PRIMARY KEY, code TEXT UNIQUE)")
+                .unwrap();
+            conn.execute("INSERT INTO stu VALUES (1, 'a'), (2, 'A')")
+                .unwrap();
+            let err = conn
+                .execute("ALTER TABLE stu ALTER COLUMN code TO code TEXT COLLATE NOCASE")
+                .unwrap_err();
+            assert!(
+                matches!(err, LimboError::ParseError(_)),
+                "{mode}/sqlite: changing SQLite UNIQUE column collation must fail with ParseError, got: {err:?}"
+            );
+            conn.close().unwrap();
+        }
+        {
+            let (_db, conn) = open_sqlite_file(sq_path_str);
+            assert_eq!(
+                query(&conn, "PRAGMA integrity_check"),
+                vec![vec![Value::build_text("ok".to_string())]],
+                "{mode}/sqlite: PRAGMA integrity_check after reopen"
+            );
+            assert_eq!(
+                query(&conn, "SELECT v FROM stc WHERE id = 'a'"),
+                vec![vec![Value::build_text("1".to_string())]]
+            );
+        }
+    }
+}
+
+/// Do: run `ALTER TABLE ... ALTER COLUMN` on PostgreSQL `UNIQUE` columns (standalone inline
+/// `UNIQUE`, inline `UNIQUE` on PK-less table, combined inline `PRIMARY KEY UNIQUE`, table-level
+/// `UNIQUE (code)`, composite `UNIQUE (a, b)`, rename + `CHECK`, and adding `NOT NULL`) as well
+/// as incompatible type/generated/UNIQUE syntax changes across WAL and MVCC, then reopen and run
+/// `PRAGMA integrity_check`.
+/// Expect: inline `UNIQUE` constraints are preserved verbatim without duplicating table-level
+/// `UNIQUE` constraints, reopen never hits orphaned-autoindex assertion, `PRAGMA integrity_check`
+/// stays `"ok"`, uniqueness and new constraints hold in-session and after reopen, and incompatible
+/// rewrites fail with `LimboError::ParseError`.
+#[test]
+fn pg_alter_column_preserves_unique_and_refuses_incompatible_changes() {
+    for use_mvcc in [false, true] {
+        let mode = if use_mvcc { "mvcc" } else { "wal" };
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(format!("pg_alter_unique_{mode}.db"));
+        let path_str = path.to_str().unwrap();
+
+        {
+            let (_db, conn) = open_pg_file(path_str);
+            if use_mvcc {
+                conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+            }
+
+            // Standalone inline UNIQUE on a PK table.
+            conn.execute("CREATE TABLE u_inline (id bigint PRIMARY KEY, code text UNIQUE, v text)")
+                .unwrap();
+            conn.execute("INSERT INTO u_inline VALUES (1, 'k1', 'a'), (2, 'k2', 'b')")
+                .unwrap();
+            conn.execute(
+                "ALTER TABLE u_inline ALTER COLUMN code TO code text CHECK (length(code) > 0)",
+            )
+            .unwrap();
+            assert_unique_err(
+                conn.execute("INSERT INTO u_inline VALUES (3, 'k1', 'dup')")
+                    .unwrap_err(),
+                "u_inline.code",
+            );
+            assert!(conn
+                .execute("INSERT INTO u_inline VALUES (3, '', 'empty')")
+                .unwrap_err()
+                .to_string()
+                .contains("CHECK constraint failed"));
+            // Standalone UNIQUE allows NULLs.
+            conn.execute("INSERT INTO u_inline VALUES (3, NULL, 'null-ok')")
+                .unwrap();
+
+            // Adding NOT NULL on an inline UNIQUE column.
+            conn.execute("CREATE TABLE u_nn (id bigint PRIMARY KEY, code text UNIQUE)")
+                .unwrap();
+            conn.execute("INSERT INTO u_nn VALUES (1, 'k1')").unwrap();
+            conn.execute("ALTER TABLE u_nn ALTER COLUMN code TO code text NOT NULL")
+                .unwrap();
+            assert_not_null_err(
+                conn.execute("INSERT INTO u_nn VALUES (2, NULL)")
+                    .unwrap_err(),
+                "u_nn.code",
+            );
+            assert_unique_err(
+                conn.execute("INSERT INTO u_nn VALUES (2, 'k1')")
+                    .unwrap_err(),
+                "u_nn.code",
+            );
+
+            // Renaming an inline UNIQUE column with a CHECK.
+            conn.execute("CREATE TABLE u_ren (id bigint PRIMARY KEY, code text UNIQUE)")
+                .unwrap();
+            conn.execute("INSERT INTO u_ren VALUES (1, 'k1')").unwrap();
+            conn.execute("ALTER TABLE u_ren ALTER COLUMN code TO sku text CHECK (length(sku) > 0)")
+                .unwrap();
+            assert_unique_err(
+                conn.execute("INSERT INTO u_ren VALUES (2, 'k1')")
+                    .unwrap_err(),
+                "u_ren.sku",
+            );
+
+            // Standalone inline UNIQUE on a table without a PRIMARY KEY (PostgresLegacy layout).
+            conn.execute("CREATE TABLE u_nopk (code text UNIQUE, v text)")
+                .unwrap();
+            conn.execute("INSERT INTO u_nopk VALUES ('k1', 'a'), ('k2', 'b')")
+                .unwrap();
+            conn.execute(
+                "ALTER TABLE u_nopk ALTER COLUMN code TO code text CHECK (length(code) > 0)",
+            )
+            .unwrap();
+            assert_unique_err(
+                conn.execute("INSERT INTO u_nopk VALUES ('k1', 'dup')")
+                    .unwrap_err(),
+                "u_nopk.code",
+            );
+            for bad_sql in [
+                "ALTER TABLE u_nopk ALTER COLUMN code TO code bigint",
+                "ALTER TABLE u_nopk ALTER COLUMN code TO code text COLLATE NOCASE",
+            ] {
+                assert!(
+                    matches!(conn.execute(bad_sql), Err(LimboError::ParseError(_))),
+                    "{mode}: `{bad_sql}` must fail with ParseError"
+                );
+            }
+
+            // Combined inline `PRIMARY KEY UNIQUE` on a rowid-alias PK keeps its UNIQUE autoindex.
+            conn.execute("CREATE TABLE u_pkuq (id bigint PRIMARY KEY UNIQUE, v text)")
+                .unwrap();
+            conn.execute("INSERT INTO u_pkuq VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+            assert_eq!(table_indexes(&conn, "u_pkuq").len(), 1);
+            conn.execute("ALTER TABLE u_pkuq ALTER COLUMN id TO id bigint CHECK (id > 0)")
+                .unwrap();
+            assert_eq!(
+                query(&conn, "SELECT id FROM u_pkuq ORDER BY v"),
+                vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+            );
+            assert_not_null_err(
+                conn.execute("INSERT INTO u_pkuq VALUES (NULL, 'null')")
+                    .unwrap_err(),
+                "u_pkuq.id",
+            );
+            assert_unique_err(
+                conn.execute("INSERT INTO u_pkuq VALUES (1, 'dup')")
+                    .unwrap_err(),
+                "u_pkuq.id",
+            );
+
+            // Table-level UNIQUE (code) must NOT duplicate an inline UNIQUE.
+            conn.execute("CREATE TABLE u_tbl (id bigint PRIMARY KEY, code text, UNIQUE (code))")
+                .unwrap();
+            conn.execute("INSERT INTO u_tbl VALUES (1, 'k1'), (2, 'k2')")
+                .unwrap();
+            conn.execute(
+                "ALTER TABLE u_tbl ALTER COLUMN code TO code text CHECK (length(code) > 0)",
+            )
+            .unwrap();
+            let u_tbl_sql = text_val(
+                &query(
+                    &conn,
+                    "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'u_tbl'",
+                )[0][0],
+            );
+            assert_eq!(
+                u_tbl_sql.to_ascii_uppercase().matches("UNIQUE").count(),
+                1,
+                "{mode}: table-level UNIQUE must not be duplicated inline: {u_tbl_sql}"
+            );
+            assert_unique_err(
+                conn.execute("INSERT INTO u_tbl VALUES (3, 'k1')")
+                    .unwrap_err(),
+                "u_tbl.code",
+            );
+
+            // Composite table-level UNIQUE (a, b).
+            conn.execute(
+                "CREATE TABLE u_comp (id bigint PRIMARY KEY, a text, b text, UNIQUE (a, b))",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO u_comp VALUES (1, 'x', '1')")
+                .unwrap();
+            conn.execute("ALTER TABLE u_comp ALTER COLUMN a TO a text CHECK (length(a) > 0)")
+                .unwrap();
+            assert_unique_err(
+                conn.execute("INSERT INTO u_comp VALUES (2, 'x', '1')")
+                    .unwrap_err(),
+                "u_comp.a, u_comp.b",
+            );
+
+            // Incompatible type, generated, and explicit UNIQUE syntax changes must be refused.
+            for bad_sql in [
+                "ALTER TABLE u_inline ALTER COLUMN code TO code bigint",
+                "ALTER TABLE u_inline ALTER COLUMN code TO code varchar(4)",
+                "ALTER TABLE u_inline ALTER COLUMN code TO code text GENERATED ALWAYS AS ('x') VIRTUAL",
+                "ALTER TABLE u_tbl ALTER COLUMN code TO code int4",
+                "ALTER TABLE u_comp ALTER COLUMN a TO a bigint",
+                "ALTER TABLE u_pkuq ALTER COLUMN id TO id int4",
+            ] {
+                let err = conn.execute(bad_sql).unwrap_err();
+                assert!(
+                    matches!(err, LimboError::ParseError(_)),
+                    "{mode}: `{bad_sql}` must fail with ParseError, got: {err:?}"
+                );
+            }
+            for bad_uq_sql in [
+                "ALTER TABLE u_inline ALTER COLUMN code TO code text UNIQUE",
+                "ALTER TABLE u_inline ALTER COLUMN v TO v text UNIQUE",
+                "ALTER TABLE u_tbl ALTER COLUMN code TO code text UNIQUE",
+            ] {
+                let err = conn.execute(bad_uq_sql).unwrap_err();
+                assert!(
+                    matches!(err, LimboError::ParseError(_) | LimboError::LexerError(_)),
+                    "{mode}: `{bad_uq_sql}` must be refused, got: {err:?}"
+                );
+            }
+
+            assert_eq!(
+                query(&conn, "PRAGMA integrity_check"),
+                vec![vec![Value::build_text("ok".to_string())]]
+            );
+            conn.close().unwrap();
+        }
+
+        // Reopen from disk: previously panicked at schema.rs:2136 on orphaned sqlite_autoindex.
+        let (_db, conn) = open_pg_file(path_str);
+        assert_eq!(
+            query(&conn, "PRAGMA integrity_check"),
+            vec![vec![Value::build_text("ok".to_string())]],
+            "{mode}: PRAGMA integrity_check after reopen"
+        );
+        assert_eq!(table_indexes(&conn, "u_inline").len(), 1);
+        assert_eq!(table_indexes(&conn, "u_nn").len(), 1);
+        assert_eq!(table_indexes(&conn, "u_ren").len(), 1);
+        assert_eq!(table_indexes(&conn, "u_nopk").len(), 1);
+        assert_eq!(table_indexes(&conn, "u_pkuq").len(), 1);
+        assert_eq!(table_indexes(&conn, "u_tbl").len(), 1);
+        assert_eq!(table_indexes(&conn, "u_comp").len(), 1);
+
+        assert_unique_err(
+            conn.execute("INSERT INTO u_inline VALUES (4, 'k1', 'dup-reopen')")
+                .unwrap_err(),
+            "u_inline.code",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO u_nn VALUES (3, 'k1')")
+                .unwrap_err(),
+            "u_nn.code",
+        );
+        assert_not_null_err(
+            conn.execute("INSERT INTO u_nn VALUES (3, NULL)")
+                .unwrap_err(),
+            "u_nn.code",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO u_ren VALUES (3, 'k1')")
+                .unwrap_err(),
+            "u_ren.sku",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO u_nopk VALUES ('k1', 'dup-reopen')")
+                .unwrap_err(),
+            "u_nopk.code",
+        );
+        assert_eq!(
+            query(&conn, "SELECT id FROM u_pkuq ORDER BY v"),
+            vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO u_pkuq VALUES (1, 'dup-reopen')")
+                .unwrap_err(),
+            "u_pkuq.id",
+        );
+        assert_not_null_err(
+            conn.execute("INSERT INTO u_pkuq VALUES (NULL, 'null-reopen')")
+                .unwrap_err(),
+            "u_pkuq.id",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO u_tbl VALUES (4, 'k1')")
+                .unwrap_err(),
+            "u_tbl.code",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO u_comp VALUES (3, 'x', '1')")
+                .unwrap_err(),
+            "u_comp.a, u_comp.b",
+        );
+    }
+}
+
+/// Do: run `ALTER TABLE ... ALTER COLUMN` on `SqliteDialect` tables with `INTEGER PRIMARY KEY`,
+/// `BIGINT PRIMARY KEY`, `TEXT PRIMARY KEY`, inline `UNIQUE`, combined `INTEGER PRIMARY KEY UNIQUE`,
+/// and table-level `UNIQUE (code)` across WAL and MVCC, then reopen and verify `PRAGMA integrity_check`.
+/// Expect: SQLite keeps `INTEGER PRIMARY KEY` auto-rowid (NULL assigns next rowid) and `BIGINT
+/// PRIMARY KEY` autoindex unchanged, while `ALTER COLUMN` preserves PK/UNIQUE constraints across
+/// reopen and refuses incompatible type, collation, and generated rewrites with `ParseError`.
+#[test]
+fn sqlite_alter_column_on_pk_and_unique_preserves_constraints_and_layout() {
+    for use_mvcc in [false, true] {
+        let mode = if use_mvcc { "mvcc" } else { "wal" };
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(format!("sqlite_alter_pk_uq_{mode}.db"));
+        let path_str = path.to_str().unwrap();
+
+        {
+            let (_db, conn) = open_sqlite_file(path_str);
+            if use_mvcc {
+                conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+            }
+
+            // INTEGER PRIMARY KEY keeps RowIdAlias, zero autoindex, and NULL auto-rowid.
+            conn.execute("CREATE TABLE si (id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            conn.execute("INSERT INTO si VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+            conn.execute("ALTER TABLE si ALTER COLUMN id TO id INTEGER CHECK (id > 0)")
+                .unwrap();
+            assert_eq!(table_indexes(&conn, "si"), Vec::<String>::new());
+            conn.execute("INSERT INTO si VALUES (NULL, 'auto')")
+                .unwrap();
+            assert_eq!(
+                query(&conn, "SELECT id, v FROM si ORDER BY id"),
+                vec![
+                    vec![Value::from_i64(1), Value::build_text("a".to_string())],
+                    vec![Value::from_i64(2), Value::build_text("b".to_string())],
+                    vec![Value::from_i64(3), Value::build_text("auto".to_string())],
+                ]
+            );
+
+            // BIGINT PRIMARY KEY keeps sqlite_autoindex in SQLite dialect.
+            conn.execute("CREATE TABLE sb (id BIGINT PRIMARY KEY, v TEXT)")
+                .unwrap();
+            conn.execute("INSERT INTO sb VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+            assert_eq!(table_indexes(&conn, "sb").len(), 1);
+            conn.execute("ALTER TABLE sb ALTER COLUMN id TO id BIGINT CHECK (id > 0)")
+                .unwrap();
+            assert_eq!(table_indexes(&conn, "sb").len(), 1);
+            assert_unique_err(
+                conn.execute("INSERT INTO sb VALUES (1, 'dup')")
+                    .unwrap_err(),
+                "sb.id",
+            );
+
+            // Inline UNIQUE, combined INTEGER PRIMARY KEY UNIQUE, and table-level UNIQUE.
+            conn.execute("CREATE TABLE su (id INTEGER PRIMARY KEY, code TEXT UNIQUE, v TEXT)")
+                .unwrap();
+            conn.execute("INSERT INTO su VALUES (1, 'k1', 'a')")
+                .unwrap();
+            conn.execute("ALTER TABLE su ALTER COLUMN code TO code TEXT CHECK (length(code) > 0)")
+                .unwrap();
+            assert_unique_err(
+                conn.execute("INSERT INTO su VALUES (2, 'k1', 'dup')")
+                    .unwrap_err(),
+                "su.code",
+            );
+
+            conn.execute("CREATE TABLE supk (id INTEGER PRIMARY KEY UNIQUE, v TEXT)")
+                .unwrap();
+            conn.execute("INSERT INTO supk VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+            assert_eq!(table_indexes(&conn, "supk").len(), 1);
+            conn.execute("ALTER TABLE supk ALTER COLUMN id TO id INTEGER CHECK (id > 0)")
+                .unwrap();
+
+            conn.execute("CREATE TABLE sut (id INTEGER PRIMARY KEY, code TEXT, UNIQUE (code))")
+                .unwrap();
+            conn.execute("INSERT INTO sut VALUES (1, 'k1')").unwrap();
+            conn.execute("ALTER TABLE sut ALTER COLUMN code TO code TEXT CHECK (length(code) > 0)")
+                .unwrap();
+            let sut_sql = text_val(
+                &query(
+                    &conn,
+                    "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'sut'",
+                )[0][0],
+            );
+            assert_eq!(
+                sut_sql.to_ascii_uppercase().matches("UNIQUE").count(),
+                1,
+                "{mode}/sqlite: table-level UNIQUE must not be duplicated inline: {sut_sql}"
+            );
+
+            // Incompatible rewrites refused in SQLite dialect too.
+            for bad_sql in [
+                "ALTER TABLE si ALTER COLUMN id TO id BIGINT",
+                "ALTER TABLE si ALTER COLUMN id TO id INT",
+                "ALTER TABLE si ALTER COLUMN id TO id TEXT",
+                "ALTER TABLE si ALTER COLUMN id TO id INTEGER COLLATE NOCASE",
+                "ALTER TABLE si ALTER COLUMN id TO id INTEGER GENERATED ALWAYS AS (1) VIRTUAL",
+                "ALTER TABLE sb ALTER COLUMN id TO id INTEGER",
+                "ALTER TABLE sb ALTER COLUMN id TO id TEXT",
+                "ALTER TABLE sb ALTER COLUMN id TO id BIGINT COLLATE NOCASE",
+                "ALTER TABLE su ALTER COLUMN code TO code INTEGER",
+                "ALTER TABLE su ALTER COLUMN code TO code TEXT COLLATE NOCASE",
+                "ALTER TABLE su ALTER COLUMN code TO code TEXT GENERATED ALWAYS AS ('x') VIRTUAL",
+            ] {
+                let err = conn.execute(bad_sql).unwrap_err();
+                assert!(
+                    matches!(err, LimboError::ParseError(_)),
+                    "{mode}/sqlite: `{bad_sql}` must fail with ParseError, got: {err:?}"
+                );
+            }
+
+            conn.close().unwrap();
+        }
+
+        let (_db, conn) = open_sqlite_file(path_str);
+        assert_eq!(
+            query(&conn, "PRAGMA integrity_check"),
+            vec![vec![Value::build_text("ok".to_string())]],
+            "{mode}/sqlite: PRAGMA integrity_check after reopen"
+        );
+        conn.execute("INSERT INTO si VALUES (NULL, 'auto-reopen')")
+            .unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id FROM si ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1)],
+                vec![Value::from_i64(2)],
+                vec![Value::from_i64(3)],
+                vec![Value::from_i64(4)],
+            ]
+        );
+        assert_eq!(table_indexes(&conn, "sb").len(), 1);
+        assert_eq!(table_indexes(&conn, "su").len(), 1);
+        assert_eq!(table_indexes(&conn, "supk").len(), 1);
+        assert_eq!(table_indexes(&conn, "sut").len(), 1);
+        assert_unique_err(
+            conn.execute("INSERT INTO sb VALUES (1, 'dup-reopen')")
+                .unwrap_err(),
+            "sb.id",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO su VALUES (3, 'k1', 'dup-reopen')")
+                .unwrap_err(),
+            "su.code",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO sut VALUES (2, 'k1')")
+                .unwrap_err(),
+            "sut.code",
         );
     }
 }

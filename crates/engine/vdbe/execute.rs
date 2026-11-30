@@ -19655,32 +19655,42 @@ pub fn op_alter_column(
     let conn = program.connection.clone();
 
     let normalized_table_name = normalize_ident(table_name.as_str());
-    let (old_column_name, is_strict, new_column) = conn.with_schema(*db, |schema| {
-        let table = schema
-            .tables
-            .get(&normalized_table_name)
-            .expect("table being ALTERed should be in schema");
-        let old_column = table
-            .get_column_at(*column_index)
-            .expect("column being ALTERed should be in schema");
-        let old_column_name = old_column
-            .name
-            .as_ref()
-            .expect("column being ALTERed should be named")
-            .clone();
-        let is_strict = table.is_strict();
-        let new_column = match (table.btree(), *rename) {
-            (Some(btree), false) => {
-                crate::schema::altered_column_for_table(&btree, old_column, definition.as_ref())
-            }
-            _ => crate::schema::Column::from_definition(
-                definition.as_ref(),
-                FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, is_strict),
-            ),
-        };
-        (old_column_name, is_strict, new_column)
-    });
-    let new_column = new_column?;
+    let (old_column_name, is_strict, new_column) =
+        conn.with_schema(*db, |schema| -> Result<_> {
+            let table = schema.tables.get(&normalized_table_name).ok_or_else(|| {
+                LimboError::InternalError(format!(
+                    "table \"{table_name}\" being ALTERed missing from schema"
+                ))
+            })?;
+            let old_column = table.get_column_at(*column_index).ok_or_else(|| {
+                LimboError::InternalError(format!(
+                    "column index {column_index} being ALTERed missing from table \"{table_name}\""
+                ))
+            })?;
+            let old_column_name = old_column
+                .name
+                .as_ref()
+                .ok_or_else(|| {
+                    LimboError::InternalError(format!(
+                    "column index {column_index} being ALTERed in table \"{table_name}\" is unnamed"
+                ))
+                })?
+                .clone();
+            let is_strict = table.is_strict();
+            let new_column = match (table.btree(), *rename) {
+                (Some(btree), false) => crate::schema::altered_column_for_table(
+                    &btree,
+                    old_column,
+                    definition.as_ref(),
+                )?,
+                _ => crate::schema::Column::from_definition(
+                    definition.as_ref(),
+                    FromDefinitionFlags::empty()
+                        .with(FromDefinitionFlags::InStrictTable, is_strict),
+                )?,
+            };
+            Ok((old_column_name, is_strict, new_column))
+        })?;
     let new_name = definition.col_name.as_str().to_owned();
     let (domain_not_null, domain_checks) = if is_strict && !*rename {
         conn.with_schema(*db, |schema| schema.column_domain_constraints(&new_column))?

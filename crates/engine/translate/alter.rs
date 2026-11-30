@@ -1892,16 +1892,6 @@ pub fn translate_alter_table(
                 )));
             };
 
-            if definition
-                .constraints
-                .iter()
-                .any(|c| matches!(c.constraint, ast::ColumnConstraint::Unique { .. }))
-            {
-                return Err(LimboError::ParseError(
-                    "UNIQUE constraint cannot be altered".to_string(),
-                ));
-            }
-
             let (rewrites_physical_layout, virtual_generated_values_may_change, replacement_column) =
                 match rename {
                     true => (false, false, None),
@@ -1909,7 +1899,7 @@ pub fn translate_alter_table(
                         let old_column = &btree.columns()[column_index];
                         let replacement_column =
                             altered_column_for_table(&btree, old_column, &definition)?;
-                        validate_alter_column_primary_key(
+                        validate_alter_column_key_constraints(
                             &btree,
                             old_column,
                             &definition,
@@ -2011,6 +2001,14 @@ pub fn translate_alter_table(
                         if pk_name.eq_ignore_ascii_case(from) {
                             pk_name.clear();
                             pk_name.push_str(col_name);
+                        }
+                    }
+                    for unique_set in &mut table.unique_sets {
+                        for unique_col in &mut unique_set.columns {
+                            if unique_col.name.eq_ignore_ascii_case(from) {
+                                unique_col.name.clear();
+                                unique_col.name.push_str(col_name);
+                            }
                         }
                     }
                 }
@@ -2626,10 +2624,25 @@ fn strict_column_type_changed(old: &Column, new: &Column, schema: &Schema) -> bo
     }
 }
 
-/// Validate `ALTER TABLE ... ALTER COLUMN` against `PRIMARY KEY` invariants so
-/// a rewrite never silently drops `PRIMARY KEY`, breaks a `RowIdAlias` B-tree
-/// key, or flips rowid-aliasing across reopen.
-fn validate_alter_column_primary_key(
+fn column_in_unique_constraint(table: &BTreeTable, old_column: &Column, from: &str) -> bool {
+    if old_column.unique() {
+        return true;
+    }
+    let col_name = old_column.name.as_deref().unwrap_or(from);
+    table.unique_sets.iter().any(|us| {
+        !us.is_primary_key
+            && us
+                .columns
+                .iter()
+                .any(|uc| uc.name.eq_ignore_ascii_case(col_name))
+    })
+}
+
+/// Validate `ALTER TABLE ... ALTER COLUMN` against `PRIMARY KEY` and `UNIQUE`
+/// invariants so a rewrite never silently drops key constraints, leaves a
+/// `sqlite_autoindex` stale under a new collation or type, breaks a
+/// `RowIdAlias` B-tree key, or flips rowid-aliasing across reopen.
+fn validate_alter_column_key_constraints(
     table: &BTreeTable,
     old_column: &Column,
     definition: &ast::ColumnDefinition,
@@ -2646,10 +2659,22 @@ fn validate_alter_column_primary_key(
             "PRIMARY KEY constraint cannot be altered".to_string(),
         ));
     }
+    if definition
+        .constraints
+        .iter()
+        .any(|c| matches!(c.constraint, ast::ColumnConstraint::Unique(..)))
+    {
+        return Err(LimboError::ParseError(
+            "UNIQUE constraint cannot be altered".to_string(),
+        ));
+    }
 
-    if !old_column.primary_key() {
+    let is_pk = old_column.primary_key();
+    let is_unique = column_in_unique_constraint(table, old_column, from);
+    if !is_pk && !is_unique {
         return Ok(());
     }
+    let kind = if is_pk { "PRIMARY KEY" } else { "UNIQUE" };
 
     if definition
         .constraints
@@ -2657,24 +2682,32 @@ fn validate_alter_column_primary_key(
         .any(|c| matches!(c.constraint, ast::ColumnConstraint::Generated { .. }))
     {
         return Err(LimboError::ParseError(format!(
-            "PRIMARY KEY column \"{from}\" cannot be a generated column"
+            "{kind} column \"{from}\" cannot be a generated column"
         )));
     }
 
-    let pk_implies_notnull = !table.has_rowid
-        || (table.is_strict && !old_column.is_rowid_alias())
-        || table.pk_layout.primary_key_implies_notnull();
-    if pk_implies_notnull
-        && definition.constraints.iter().any(|c| {
-            matches!(
-                c.constraint,
-                ast::ColumnConstraint::NotNull { nullable: true, .. }
-            )
-        })
-    {
+    if old_column.collation() != replacement_column.collation() {
         return Err(LimboError::ParseError(format!(
-            "PRIMARY KEY column \"{from}\" cannot be NULL"
+            "cannot alter collation of {kind} column \"{from}\""
         )));
+    }
+
+    if is_pk {
+        let pk_implies_notnull = !table.has_rowid
+            || (table.is_strict && !old_column.is_rowid_alias())
+            || table.pk_layout.primary_key_implies_notnull();
+        if pk_implies_notnull
+            && definition.constraints.iter().any(|c| {
+                matches!(
+                    c.constraint,
+                    ast::ColumnConstraint::NotNull { nullable: true, .. }
+                )
+            })
+        {
+            return Err(LimboError::ParseError(format!(
+                "PRIMARY KEY column \"{from}\" cannot be NULL"
+            )));
+        }
     }
 
     let old_exact_integer = !old_column.is_array()
@@ -2688,38 +2721,38 @@ fn validate_alter_column_primary_key(
         PrimaryKeyLayout::Postgres => {
             let Some(new_type) = &definition.col_type else {
                 return Err(LimboError::ParseError(format!(
-                    "cannot alter type of PRIMARY KEY column \"{from}\""
+                    "cannot alter type of {kind} column \"{from}\""
                 )));
             };
             let old_key = pg_column_type_key_from_column(old_column)?;
             let new_key = pg_column_type_key_from_ast(new_type)?;
             if old_key != new_key {
                 return Err(LimboError::ParseError(format!(
-                    "cannot alter type of PRIMARY KEY column \"{from}\""
+                    "cannot alter type of {kind} column \"{from}\""
                 )));
             }
         }
         PrimaryKeyLayout::PostgresLegacy => {
             let Some(new_type) = &definition.col_type else {
                 return Err(LimboError::ParseError(format!(
-                    "cannot alter type of PRIMARY KEY column \"{from}\""
+                    "cannot alter type of {kind} column \"{from}\""
                 )));
             };
             let old_key = pg_column_type_key_from_column(old_column)?;
             let new_key = pg_column_type_key_from_ast(new_type)?;
-            let single_rowid_pk = table.has_rowid && table.primary_key_columns.len() == 1;
+            let single_rowid_pk = is_pk && table.has_rowid && table.primary_key_columns.len() == 1;
             if old_key != new_key || (single_rowid_pk && old_exact_integer != new_exact_integer) {
                 return Err(LimboError::ParseError(format!(
-                    "cannot alter type of PRIMARY KEY column \"{from}\""
+                    "cannot alter type of {kind} column \"{from}\""
                 )));
             }
         }
         PrimaryKeyLayout::Sqlite => {
-            let single_rowid_pk = table.has_rowid && table.primary_key_columns.len() == 1;
-            if old_column.is_rowid_alias() {
+            let single_rowid_pk = is_pk && table.has_rowid && table.primary_key_columns.len() == 1;
+            if is_pk && old_column.is_rowid_alias() {
                 if !new_exact_integer {
                     return Err(LimboError::ParseError(format!(
-                        "cannot alter type of PRIMARY KEY column \"{from}\""
+                        "cannot alter type of {kind} column \"{from}\""
                     )));
                 }
             } else if old_column.affinity() != replacement_column.affinity()
@@ -2728,7 +2761,7 @@ fn validate_alter_column_primary_key(
                 || (single_rowid_pk && old_exact_integer != new_exact_integer)
             {
                 return Err(LimboError::ParseError(format!(
-                    "cannot alter type of PRIMARY KEY column \"{from}\""
+                    "cannot alter type of {kind} column \"{from}\""
                 )));
             }
         }

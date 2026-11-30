@@ -5030,8 +5030,9 @@ pub(crate) fn pg_column_type_key_from_column(
 }
 
 /// Build the replacement [`Column`] for `ALTER TABLE ... ALTER COLUMN`,
-/// preserving `PrimaryKey`, `RowIdAlias`, and implicit primary-key `NOT NULL`
-/// flags so `translate/alter.rs` and `op_alter_column` stay in lockstep.
+/// preserving `PrimaryKey`, `RowIdAlias`, implicit primary-key `NOT NULL`, and
+/// inline `Unique` flags so `translate/alter.rs` and `op_alter_column` stay in
+/// lockstep.
 pub(crate) fn altered_column_for_table(
     table: &BTreeTable,
     old_column: &Column,
@@ -5051,12 +5052,16 @@ pub(crate) fn altered_column_for_table(
             col.set_notnull(true);
         }
     }
+    if old_column.unique() {
+        col.set_unique(true);
+    }
     Ok(col)
 }
 
 /// Merge `new` over `old` when rewriting persisted `CREATE TABLE` SQL for
-/// `ALTER TABLE ... ALTER COLUMN`: preserve an existing inline `PRIMARY KEY`
-/// verbatim when `new` omits it, and refuse any inline `PRIMARY KEY` in `new`.
+/// `ALTER TABLE ... ALTER COLUMN`: preserve existing inline `PRIMARY KEY` and
+/// `UNIQUE` constraints verbatim in their original order when `new` omits
+/// them, and refuse any inline `PRIMARY KEY` or `UNIQUE` in `new`.
 pub(crate) fn merge_altered_column_definition(
     old: &ColumnDefinition,
     new: &ColumnDefinition,
@@ -5070,14 +5075,28 @@ pub(crate) fn merge_altered_column_definition(
             "PRIMARY KEY constraint cannot be altered".to_string(),
         ));
     }
-    let mut merged = new.clone();
-    if let Some(orig_pk) = old
+    if new
         .constraints
         .iter()
-        .find(|c| matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }))
+        .any(|c| matches!(c.constraint, ast::ColumnConstraint::Unique(..)))
     {
-        merged.constraints.insert(0, orig_pk.clone());
+        return Err(LimboError::ParseError(
+            "UNIQUE constraint cannot be altered".to_string(),
+        ));
     }
+    let mut merged = new.clone();
+    let mut constraints =
+        std::vec::Vec::with_capacity(old.constraints.len().saturating_add(new.constraints.len()));
+    for c in &old.constraints {
+        if matches!(
+            c.constraint,
+            ast::ColumnConstraint::PrimaryKey { .. } | ast::ColumnConstraint::Unique(..)
+        ) {
+            constraints.push(c.clone());
+        }
+    }
+    constraints.extend(merged.constraints);
+    merged.constraints = constraints;
     Ok(merged)
 }
 
@@ -7350,6 +7369,82 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    pub fn test_merge_altered_column_definition_preserves_pk_and_unique_order() -> Result<()> {
+        let parse_col = |sql: &str| {
+            let mut parser = Parser::new(sql.as_bytes());
+            parser.parse_column_definition(false).unwrap()
+        };
+
+        // Combined PRIMARY KEY UNIQUE keeps exact original order and prepends before new constraints.
+        let old_pkuq = parse_col("id BIGINT PRIMARY KEY UNIQUE");
+        let new_chk = parse_col("id BIGINT CHECK (id > 0)");
+        let merged = merge_altered_column_definition(&old_pkuq, &new_chk)?;
+        assert_eq!(merged.constraints.len(), 3);
+        assert!(matches!(
+            merged.constraints[0].constraint,
+            ast::ColumnConstraint::PrimaryKey { .. }
+        ));
+        assert!(matches!(
+            merged.constraints[1].constraint,
+            ast::ColumnConstraint::Unique(..)
+        ));
+        assert!(matches!(
+            merged.constraints[2].constraint,
+            ast::ColumnConstraint::Check { .. }
+        ));
+
+        // Reversed UNIQUE PRIMARY KEY preserves UNIQUE before PRIMARY KEY.
+        let old_uqpk =
+            parse_col("id BIGINT CONSTRAINT uq_id UNIQUE ON CONFLICT IGNORE PRIMARY KEY");
+        let merged_rev = merge_altered_column_definition(&old_uqpk, &new_chk)?;
+        assert_eq!(merged_rev.constraints.len(), 3);
+        assert_eq!(
+            merged_rev.constraints[0].name.as_ref().map(|n| n.as_str()),
+            Some("uq_id")
+        );
+        assert!(matches!(
+            merged_rev.constraints[0].constraint,
+            ast::ColumnConstraint::Unique(Some(ResolveType::Ignore))
+        ));
+        assert!(matches!(
+            merged_rev.constraints[1].constraint,
+            ast::ColumnConstraint::PrimaryKey { .. }
+        ));
+
+        // Inline PRIMARY KEY or UNIQUE in the replacement definition is refused.
+        assert!(matches!(
+            merge_altered_column_definition(&old_pkuq, &parse_col("id BIGINT PRIMARY KEY")),
+            Err(LimboError::ParseError(_))
+        ));
+        assert!(matches!(
+            merge_altered_column_definition(&old_pkuq, &parse_col("id BIGINT UNIQUE")),
+            Err(LimboError::ParseError(_))
+        ));
+
+        // altered_column_for_table preserves PrimaryKey, RowIdAlias, NotNull, and Unique.
+        let tbl = BTreeTable::from_sql_with_layout(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY UNIQUE, code TEXT UNIQUE)",
+            0,
+            PrimaryKeyLayout::Postgres,
+        )?;
+        let altered_id = altered_column_for_table(&tbl, &tbl.columns()[0], &new_chk)?;
+        assert!(altered_id.primary_key());
+        assert!(altered_id.is_rowid_alias());
+        assert!(altered_id.notnull());
+        assert!(altered_id.unique());
+
+        let altered_code = altered_column_for_table(
+            &tbl,
+            &tbl.columns()[1],
+            &parse_col("code TEXT CHECK (code <> '')"),
+        )?;
+        assert!(!altered_code.primary_key());
+        assert!(!altered_code.is_rowid_alias());
+        assert!(altered_code.unique());
         Ok(())
     }
 

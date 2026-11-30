@@ -794,30 +794,38 @@ walked `sqlite_autoindex_items_1` doing random table seeks.
   when omitted and raise `NOT NULL constraint failed: <table>.<col>` (`SQLITE_CONSTRAINT_NOTNULL`,
   mapped to SQLSTATE `23502` by `crates/amphora/src/postgres/execute.rs`). Tables without a PK keep
   internal rowid generation via `Dialect::next_rowid`.
-- **`ALTER TABLE ... ALTER COLUMN` on primary keys (`crates/engine/translate/alter.rs`,
+- **`ALTER TABLE ... ALTER COLUMN` on primary keys and `UNIQUE` columns (`crates/engine/translate/alter.rs`,
   `crates/engine/vdbe/execute.rs`, `crates/engine/schema.rs`).** Compatible `ALTER COLUMN` rewrites
-  that keep the column's declared type while adding or updating constraints or defaults (such as
-  online schema change's `ALTER COLUMN id TO id int4 NOT NULL` or `id bigint CHECK (id > 0)`) preserve
-  inline or table-level `PRIMARY KEY`, `RowIdAlias`, and implied `NOT NULL` in both `sqlite_schema`
-  and in-memory schema, validating new `NOT NULL`/`CHECK` constraints against the real `rowid` values.
-  Attempts to change a PK column's type, alter PK options, mark it `NULL`, make it generated, or
-  duplicate an inline `PRIMARY KEY` on a table-level PK fail closed with `LimboError::ParseError`,
+  that keep the column's declared type and effective collation while adding or updating constraints
+  or defaults (such as online schema change's `ALTER COLUMN id TO id int4 NOT NULL`,
+  `id bigint CHECK (id > 0)`, or `code text CHECK (length(code) > 0)`) preserve inline or
+  table-level `PRIMARY KEY` and `UNIQUE` constraints (without duplicating table-level constraints),
+  `RowIdAlias`, and implied `NOT NULL` in both `sqlite_schema` and in-memory schema across both
+  dialects, validating new `NOT NULL`/`CHECK` constraints against the real values. Attempts to
+  change a `PRIMARY KEY` or `UNIQUE` column's type or collation, alter `PRIMARY KEY`/`UNIQUE`
+  options, mark an implicitly non-null PK `NULL`, make a PK or `UNIQUE` column generated, or
+  duplicate an inline `PRIMARY KEY`/`UNIQUE` constraint fail closed with `LimboError::ParseError`,
   reinforced by `PostgresDialect::format_rewritten_table_sql`.
 - **Evidence.** Verified by `crates/engine/tests/pg_rowid_pk.rs` (`EXPLAIN QUERY PLAN` showing
   `SEARCH ... USING INTEGER PRIMARY KEY (rowid=?)` and sequential `SCAN` across all signed integer
   PK spellings, `NOT NULL` on INSERT/INSERT...SELECT/UPSERT/UPDATE/triggers, integer min/max
   boundaries, FK/RETURNING/RENAME/catalog parity, SQLite invariance, legacy untagged DB reopen with
-  `INTEGER PRIMARY KEY` auto-rowid and `PRAGMA integrity_check`, and `ALTER COLUMN` on PK columns
-  across WAL and MVCC including reopen, failing `CHECK` rollback, and incompatible-change refusals),
+  `INTEGER PRIMARY KEY` auto-rowid and `PRAGMA integrity_check`, `ALTER COLUMN` on PK and `UNIQUE`
+  columns across both PostgreSQL and SQLite dialects and WAL/MVCC modes including reopen, collation
+  change refusal, inline/table-level `UNIQUE` preservation, failing `CHECK` rollback, and
+  incompatible-change refusals),
   `dialect::postgres::tests::pg_stored_pk_tag_parses_and_fails_closed`, and
   `schema::tests::test_pg_primary_key_layout_rowid_alias_and_not_null`.
 - **Falsified by.** Any newly created PostgreSQL single-column ascending signed integer PK creating
   a `sqlite_autoindex`; any `NULL` or omitted defaultless `; pk=pg` PK write succeeding or raising
-  `datatype mismatch` instead of `NOT NULL` (`23502`); any `ALTER COLUMN` on a PK column dropping
-  `PRIMARY KEY`/`RowIdAlias`, returning `NULL` for existing PK rows in session or after reopen, or
-  accepting an incompatible type/PK change; any behavior change under `SqliteDialect`; or any legacy
-  untagged on-disk PostgreSQL table reading `rowid` instead of its stored PK column, losing
-  `INTEGER PRIMARY KEY` auto-rowid, or failing `PRAGMA integrity_check` on pre-existing `NULL` PKs.
+  `datatype mismatch` instead of `NOT NULL` (`23502`); any `ALTER COLUMN` on a PK or `UNIQUE`
+  column dropping `PRIMARY KEY`/`UNIQUE`/`RowIdAlias`, returning `NULL` for existing PK rows in
+  session or after reopen, leaving a stale or orphaned `sqlite_autoindex` across reopen, or
+  accepting an incompatible type/collation/generated/key-constraint change in either dialect; any
+  change to `SqliteDialect`'s `BIGINT PRIMARY KEY` autoindex or `INTEGER PRIMARY KEY` auto-rowid
+  behavior; or any legacy untagged on-disk PostgreSQL table reading `rowid` instead of its stored
+  PK column, losing `INTEGER PRIMARY KEY` auto-rowid, or failing `PRAGMA integrity_check` on
+  pre-existing `NULL` PKs.
 
 Served so far (`crates/engine/pg_catalog_vtab.rs`): `pg_namespace`, `pg_type`, `pg_class`,
 `pg_attribute`, `pg_partitioned_table` and `pg_inherits` (the last two empty), each scan reading
