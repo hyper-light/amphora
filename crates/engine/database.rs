@@ -2661,6 +2661,11 @@ impl Database {
             .current()
             .write()
             .replace_after_external_restore(new_shared_wal.into_inner());
+        // Amphora: images the shared pages kept from before the restore may hold the keys of the
+        // restored file's pages and frames (decision 20).
+        if let Some(shared) = self.db_file.shared_pages() {
+            shared.forget_all();
+        }
         if self.shared_wal.mark() != storage::wal::Mark::NotKept {
             self.shared_wal.set_mark(storage::wal::Mark::Absent);
         }
@@ -4349,6 +4354,55 @@ mod database_tests {
         DatabaseStorage, EncryptionOpts, IOResult, LimboError, OpenDbAsyncState, OpenFlags,
         OpenOptions, PlatformIO, SqliteDialect, IO,
     };
+
+    /// AC-T1.1.1, decision 20: the database's files restored under it keep none of the pages its
+    /// connections shared from before. Do: checkpoint a row's first value into the file and copy
+    /// the files; write a second value and checkpoint it; read it through the shared pages; put
+    /// the copies back and reload (`reload_wal_after_external_restore`); read through a fresh
+    /// connection. Expect: the first value, read from the restored file, not the second from the
+    /// shared pages' image of the file's page.
+    #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+    #[test]
+    fn an_external_restore_keeps_no_page_the_shared_pages_held_from_before() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restored.db");
+        let wal = dir.path().join("restored.db-wal");
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open_file_with_flags(
+            io,
+            path.to_str().unwrap(),
+            OpenFlags::default(),
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        db.share_pages(4096).unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        let value = |conn: &Arc<Connection>| {
+            conn.prepare("SELECT v FROM t")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string()
+        };
+        conn.execute("CREATE TABLE t (v TEXT NOT NULL)").unwrap();
+        conn.execute("INSERT INTO t VALUES ('first')").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let (file, log) = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+        conn.execute("UPDATE t SET v = 'second'").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        assert_eq!(value(&db.connect(ConnectOpts::new()).unwrap()), "second");
+        std::fs::write(&path, &file).unwrap();
+        std::fs::write(&wal, &log).unwrap();
+        conn.reload_wal_after_external_restore().unwrap();
+        assert_eq!(value(&db.connect(ConnectOpts::new()).unwrap()), "first");
+    }
 
     /// AC-T1.1.1: virtual files share within their backend, never across independent
     /// backends, and their registry ownership ends with the final Database alias.

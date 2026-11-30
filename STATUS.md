@@ -155,17 +155,20 @@ macOS and Windows lints) and the evidence its requirement names is recorded.
   1.9% at 128 against the others' 14-34% (bench/records/2026-11-24-adacachy2-perf-reads-q5.md).
   Tested by a model against the locked index, readers beside a writer, and crashes at every write
   of a checkpoint and restart.
-- **The page path SQLite takes** (G3 step 3, docs/design/store.md decision 42), a prototype behind
-  `AMPHORA_PAGE_PATH=plain`, off by default: plain pin counts on a connection's own pages, a shared
-  page's buffer counted once as it enters a connection, file misses read in line with no completion
-  (Unix), the checksum checked once as a page enters the process. Built and tested (the shared-pages
-  model on the plain path; each path reads today's rows; a flipped byte refused on each path); not
-  yet measured. The miss still allocates the page and its buffer's `Arc`.
+- **The page path SQLite takes** (G3 step 3, docs/design/store.md decision 42), the default since
+  decision 46 (`AMPHORA_PAGE_PATH=today` restores today's path): a shared page's buffer counted once
+  as it enters a connection, file misses read in line with no completion (Unix), counted as file
+  reads and timed for the planner as a completion's are, the checksum checked once as a page enters
+  the process, evicted pages recycled. Pins stay atomic on both paths: a parallel scan's workers
+  pin one pager's pages from several threads. Built and tested (the shared-pages model on the plain
+  path; each path reads today's rows; a flipped byte refused on each path; 8 workers' pins balance);
+  not yet measured. The miss still allocates the page and its buffer's `Arc`.
 - **Point readers that write no shared line** (G3 step 6, docs/design/store.md decision 43), two
-  prototypes, each behind its switch and off by default: `AMPHORA_READ_CHECKOUT=slots` takes a
-  store's reader from a slot of its own, with no pool mutex or shared gate per read;
-  `AMPHORA_SHARED_PAGE_READS=optimistic` reads shared pages from frames of atomic words under a
-  version check, without the shard's lock. Built and tested (slot readers, and 32 readers and a
+  prototypes, each behind its switch: `AMPHORA_READ_CHECKOUT=slots`, the default since decision 46
+  (`pool` restores the mutex pool), takes a store's reader from a slot of its own, with no pool
+  mutex or shared gate per read; `AMPHORA_SHARED_PAGE_READS=optimistic`, still off by default and
+  read only on today's page path (`AMPHORA_PAGE_PATH=today`), reads shared pages from frames of
+  atomic words under a version check, without the shard's lock. Built and tested (slot readers, and 32 readers and a
   writer under the model: no image past a reader's snapshot, none torn); not yet measured (60 s
   run, perf c2c and the 32-client suite are the coordinator's).
 - **The mixed log's commit costs** (docs/design/store.md, Decision (lane wal-read)): publishing a

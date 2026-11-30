@@ -1957,6 +1957,108 @@ mod tests {
         }
     }
 
+    /// CP-T1.8, decision 20: a replicated batch's pages are written into the log under the
+    /// writer's pager (`apply_pages`, `Pager::wal_insert_frame`) over the page its cache keeps,
+    /// which on the plain page path holds the very buffer the shared pages hold for every
+    /// connection (decision 42). Do: through one pool on the plain page path, a reader reads a
+    /// table in, a second reads it holding its snapshot open, a writer reads it; then the writer
+    /// applies a new image of the table's root page, refused (rolled back), then committed, reading
+    /// the table again between.
+    /// Expect: the held snapshot reads the first image throughout; a reader that begins after the
+    /// refused batch reads the first image; one that begins after the committed batch, the new.
+    #[test]
+    fn apply_pages_never_writes_over_a_page_the_shared_pages_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let sharing = Sharing::Pool(Arc::new(SharedPages::new(4096)));
+        let db = Db::open_sharing(&dir.path().join("applied.db"), &sharing).unwrap();
+        db.exec("CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('first-image')")
+            .unwrap();
+        let mut root = None;
+        db.query(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 't'",
+            [],
+            |row| {
+                root = Some(row.get::<i64>(0).map_err(fail)?);
+                Ok(false)
+            },
+        )
+        .unwrap();
+        let root = root.unwrap();
+        let plain = |db: &Db| {
+            db.conn
+                .get_pager()
+                .set_page_path(amphora_engine::PagePath::Plain)
+        };
+        let value = |db: &Db| {
+            let mut value = None;
+            db.query("SELECT v FROM t", [], |row| {
+                value = Some(row.get::<String>(0).map_err(fail)?);
+                Ok(false)
+            })
+            .unwrap();
+            value.unwrap()
+        };
+        plain(&db);
+        let seed = db.reader().unwrap();
+        plain(&seed);
+        assert_eq!(value(&seed), "first-image");
+        let pinned = db.reader().unwrap();
+        plain(&pinned);
+        pinned.exec("BEGIN").unwrap();
+        assert_eq!(value(&pinned), "first-image");
+        let first = pinned.page(root).unwrap();
+        // The new image is a database's own page, so its checks hold as a replicated one's do.
+        let source = Db::open(&dir.path().join("source.db")).unwrap();
+        source
+            .exec("CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('after-image')")
+            .unwrap();
+        source.exec("BEGIN").unwrap();
+        assert_eq!(value(&source), "after-image");
+        let second = source.page(root).unwrap();
+        source.exec("ROLLBACK").unwrap();
+        assert!(second != first);
+        let fresh = |db: &Db| {
+            let reader = db.reader().unwrap();
+            plain(&reader);
+            reader.exec("BEGIN").unwrap();
+            let read = (value(&reader), reader.page(root).unwrap());
+            reader.exec("ROLLBACK").unwrap();
+            read
+        };
+        let pages = [(u32::try_from(root).unwrap(), second.clone())];
+        // The batch's writer reads the table through the pool: its cache holds the pool's buffer
+        // (the connection that made the table holds an image of its own).
+        let mut writer = db.reader().unwrap();
+        plain(&writer);
+        assert_eq!(value(&writer), "first-image");
+        let refused: anyhow::Result<()> =
+            writer.apply_pages(&pages, |_| anyhow::bail!("refuse the batch"));
+        assert!(refused.is_err());
+        assert!(
+            pinned.page(root).unwrap() == first,
+            "the held snapshot's page changed under it"
+        );
+        let (late, late_page) = fresh(&db);
+        assert_eq!(
+            late, "first-image",
+            "a refused batch's image reached the pool"
+        );
+        assert!(late_page == first);
+        assert_eq!(value(&writer), "first-image");
+        writer
+            .apply_pages(&pages, |db| db.exec("CREATE TABLE applied(n)"))
+            .unwrap();
+        assert!(
+            pinned.page(root).unwrap() == first,
+            "the held snapshot's page changed under it"
+        );
+        assert_eq!(value(&pinned), "first-image");
+        let (later, later_page) = fresh(&db);
+        assert_eq!(later, "after-image");
+        assert!(later_page != first);
+        pinned.exec("ROLLBACK").unwrap();
+    }
+
     /// U15/CP-T1.8: failure after raw pages and schema refresh must expose neither the imported
     /// catalog nor its rows. A later successful apply persists both through the real flusher.
     #[test]

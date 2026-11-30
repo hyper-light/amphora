@@ -1065,14 +1065,15 @@ pub type PageRef = Arc<Page>;
 /// `Pager::set_page_path` sets one connection's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PagePath {
-    /// Today's: pins are atomic read-modify-writes; a page the pool shares is copied out
-    /// (decision 29); a miss reads through a completion and its callbacks.
+    /// Today's: a page the pool shares is copied out (decision 29); a miss reads through a
+    /// completion and its callbacks.
     Today,
-    /// SQLite's and PostgreSQL's: pins are plain counts on the connection's own page (SQLite's
-    /// `nRef`); a page the pool shares is taken once per connection, its later pins private
-    /// (PostgreSQL's private refcounts, `bufmgr.c`); a miss the file's backend completes in line
-    /// reads into a pooled buffer with no completion or callback (`pcache1`'s recycled pages),
-    /// its checksum checked there, once, as the page enters the process.
+    /// SQLite's and PostgreSQL's: a page the pool shares is taken once per connection, its later
+    /// pins the connection's (PostgreSQL's private refcounts, `bufmgr.c`); a miss the file's
+    /// backend completes in line reads into a pooled buffer with no completion or callback
+    /// (`pcache1`'s recycled pages), its checksum checked there, once, as the page enters the
+    /// process. Pins are atomic on both paths: one pager's pages are pinned from every thread of
+    /// a parallel scan (QT.6).
     Plain,
 }
 
@@ -1118,7 +1119,8 @@ const PAGE_SPILLED: usize = 0b100000;
 /// connection's, so written only as a copy (`Pager::add_dirty`).
 const PAGE_SHARED: usize = 0b1000000;
 /// Amphora (G3 step 3, decision 42): the page belongs to a pager on the plain page path, so its
-/// pins are plain counts (`Page::pin`). Set when the page is made, never after.
+/// cache keeps it as the spare its eviction leaves (`PageCache::take_spare`). Set when the page is
+/// made, never after.
 const PAGE_PLAIN: usize = 0b10000000;
 
 impl Page {
@@ -1129,9 +1131,9 @@ impl Page {
         }
     }
 
-    /// Amphora (G3 step 3, decision 42): a page whose pins are plain counts, as SQLite's `nRef`
-    /// (`pcache.c`, `sqlite3PcacheRef`: `p->nRef++`). Only the connection that made it ever pins
-    /// it, one thread at a time, so its count needs no read-modify-write.
+    /// Amphora (G3 step 3, decision 42): a page made on the plain page path, which its cache
+    /// recycles once evicted (`Page::recycle`). Its pins are atomic, as every page's are: QT.6's
+    /// morsel workers pin one pager's pages from several threads at once.
     pub fn new_plain(id: usize) -> Self {
         let inner = PageInner::unloaded(id);
         inner.flags.store(PAGE_PLAIN, Ordering::Relaxed);
@@ -1160,7 +1162,7 @@ impl Page {
         Some((page, buffer))
     }
 
-    /// Amphora: whether the page's pins are plain counts (decision 42).
+    /// Amphora: whether the page was made on the plain page path (decision 42).
     #[inline]
     pub fn is_plain(&self) -> bool {
         self.get().flags.load(Ordering::Relaxed) & PAGE_PLAIN != 0
@@ -1310,16 +1312,7 @@ impl Page {
     /// Increment the pin count by 1. A pin count >0 means the page is pinned and not eligible for eviction from the page cache.
     #[inline]
     pub fn pin(&self) {
-        let count = &self.get().pin_count;
-        if self.is_plain() {
-            // Amphora (decision 42): a load and a store, no read-modify-write.
-            count.store(
-                count.load(Ordering::Relaxed).saturating_add(1),
-                Ordering::Relaxed,
-            );
-            return;
-        }
-        count.fetch_add(1, Ordering::SeqCst);
+        self.get().pin_count.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Decrement the pin count by 1. If the count reaches 0, the page is no longer
@@ -1340,17 +1333,6 @@ impl Page {
     #[inline]
     #[allow(deprecated)] // kiln: `fetch_update`, kept for older Rust
     pub fn try_unpin(&self) -> bool {
-        if self.is_plain() {
-            // Amphora (decision 42): the plain count's unpin, as `sqlite3PcacheRelease`'s `nRef--`.
-            let count = &self.get().pin_count;
-            return match count.load(Ordering::Relaxed).checked_sub(1) {
-                Some(left) => {
-                    count.store(left, Ordering::Relaxed);
-                    true
-                }
-                None => false,
-            };
-        }
         self.get()
             .pin_count
             .fetch_update(Ordering::Release, Ordering::SeqCst, |current| {
@@ -4111,8 +4093,7 @@ impl Pager {
         }
     }
 
-    /// Amphora (decision 42): sets the page path this pager's reads take from now on. Pages
-    /// already cached keep the pins they were made with.
+    /// Amphora (decision 42): sets the page path this pager's reads take from now on.
     pub fn set_page_path(&self, path: PagePath) {
         self.page_path.store(path.to_u8(), Ordering::Relaxed);
     }
@@ -4123,7 +4104,7 @@ impl Pager {
         PagePath::from_u8(self.page_path.load(Ordering::Relaxed))
     }
 
-    /// Amphora (decision 42): a page this pager reads into: plain pins on the plain path.
+    /// Amphora (decision 42): a page this pager reads into, made on its page path.
     #[inline]
     fn new_read_page(&self, page_idx: i64) -> Result<PageRef> {
         Ok(Arc::new(match self.page_path() {
@@ -4155,11 +4136,13 @@ impl Pager {
             None => Arc::new(self.buffer_pool.get_page()),
         };
         let asked = self.asked();
+        let began = std::time::Instant::now();
         let read = {
             let io_ctx = self.io_ctx.read();
             self.db_file
                 .read_page_inline(page_idx, &io_ctx, buffer.as_mut_slice())
         };
+        let wall = began.elapsed();
         let read = match read {
             // A page written over as it was read fails its checksum (decision 45).
             Err(_) if asked.as_ref().is_some_and(Asked::is_ended) => {
@@ -4170,6 +4153,28 @@ impl Pager {
         let Some(read) = read else {
             return Ok(false);
         };
+        // Amphora (QT.5): a page read from the file, counted as `read_page` counts one read through
+        // a completion; a storage that answers `None` read nothing here, and its completion's read
+        // is counted there instead.
+        self.page_file_reads.fetch_add(1, Ordering::Relaxed);
+        // Amphora (QT.5, lane T15): the read's time, for the reads the estimator samples, as
+        // `sqlite3_ondisk::begin_read_page` times a completion's: a whole page's read only. It is
+        // asked once the storage has read, so a storage that reads only through a completion is
+        // sampled there, once a read. The wait for a CPU can't be read around a read already done,
+        // so the read counts its wall time, as a read whose waits can't be read does (macOS,
+        // Windows: `TimedRead::waited` None).
+        if read != 0 {
+            if let Some(learned) = self.learned_costs.get() {
+                if learned.start_page_read().is_some() {
+                    learned.observe_page_read(
+                        crate::translate::optimizer::learned_costs::TimedRead {
+                            wall: wall.as_nanos() as f64,
+                            waited: None,
+                        },
+                    );
+                }
+            }
+        }
         let expected = buffer.len();
         if (read == 0 && !allow_empty) || (read != 0 && read != expected) {
             if asked.as_ref().is_some_and(Asked::is_ended) {
@@ -4929,19 +4934,14 @@ impl Pager {
                 return Ok(Some((page, None)));
             }
         }
-        // A copy of its own: no count on a buffer every reader of the page shares (decision 29).
-        // Amphora (AUDIT 2.3): on the plain path `take_count` has just missed the shards, so only
-        // the frames read without a lock in front of them are left to look in, and only when the
-        // pool made them: a second look in the shards took the shard's lock again and a buffer
-        // for an image it couldn't find.
-        let front = shared.pages().front_made();
-        if !plain || front.is_some() {
+        // Today's path: a copy of its own, no count on a buffer every reader of the page shares
+        // (decision 29). Amphora (AUDIT 2.3): the plain path looks no further once `take_count`
+        // has missed the shards, neither in the shards again (their lock again, and a buffer for an
+        // image they don't hold) nor in the lock-free frames, which only today's path reads
+        // (`SharedPageReads::Optimistic` needs `AMPHORA_PAGE_PATH=today`; decision 46).
+        if !plain {
             let copy = self.buffer_pool.get_page();
-            let found = match front {
-                Some(front) if plain => front.read(&key, copy.as_mut_slice()),
-                _ => shared.pages().copy_into(&key, copy.as_mut_slice()),
-            };
-            if found {
+            if shared.pages().copy_into(&key, copy.as_mut_slice()) {
                 if self.read_ended() {
                     return Err(LimboError::SnapshotTooOld);
                 }
@@ -5947,6 +5947,11 @@ impl Pager {
             self.get_sync_type(),
         )?;
         if let Some(page) = self.cache_get(header.page_number as usize)? {
+            // Amphora: a buffer the shared pages hold is every connection's, and the version it
+            // holds every snapshot's: written only as this connection's own copy (decision 20).
+            if page.is_shared() {
+                self.unshare(&page)?;
+            }
             let content = page.get_contents();
             // Amphora: written over in place, never made dirty: its key heads go (PR.4).
             content.key_heads.changed();
@@ -8337,6 +8342,105 @@ mod ptrmap_tests {
         }
         assert!(Page::new_plain(7).is_plain());
         assert!(!Page::new(7).is_plain());
+    }
+
+    /// QT.6's morsel workers each open a cursor on one pager and pin its root and interior pages
+    /// from their own threads (decision 42). Do: pin and unpin a page made on each page path from
+    /// 8 threads at once, 100,000 times each. Expect: every unpin finds a pin, and the page ends
+    /// unpinned (evictable) on either path.
+    #[test]
+    fn pins_from_many_threads_balance_on_each_page_path() {
+        for page in [Page::new(7), Page::new_plain(7)] {
+            let refused = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        for _ in 0..100_000 {
+                            page.pin();
+                            if !page.try_unpin() {
+                                refused.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(
+                refused.load(Ordering::Relaxed),
+                0,
+                "plain {}: an unpin found no pin",
+                page.is_plain()
+            );
+            assert!(
+                !page.is_pinned(),
+                "plain {}: a pin was never let go",
+                page.is_plain()
+            );
+        }
+    }
+
+    /// Decision 42 reads a miss from the file in line, with no completion (`read_disk_inline`).
+    /// Do: on each page path, read a checkpointed table through a fresh connection, then read it
+    /// again through a second connection that finds every page in the shared pages. Expect: the
+    /// first counts a file read for every page it read in (`page_file_reads`, QT.5: the planner's
+    /// miss share), as today's path does; the second, served by the shared pages, counts none.
+    #[test]
+    fn plain_misses_read_in_line_count_as_file_reads_and_shared_hits_do_not() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's file reads and its shared pages; the versioned storage has neither",
+        ) {
+            return;
+        }
+        for path in [PagePath::Today, PagePath::Plain] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("reads.db");
+            let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+            let db = crate::Database::open_file_with_flags(
+                io,
+                db_path.to_str().unwrap(),
+                OpenFlags::default(),
+                crate::DatabaseOpts::new(),
+                None,
+                Arc::new(crate::SqliteDialect),
+            )
+            .unwrap();
+            db.share_pages(4096).unwrap();
+            let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+            writer
+                .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+                .unwrap();
+            writer
+                .execute(
+                    "INSERT INTO t SELECT value, hex(zeroblob(100)) FROM generate_series(1, 2000)",
+                )
+                .unwrap();
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let count = |conn: &Arc<crate::Connection>| {
+                let rows = conn
+                    .prepare("SELECT count(*), sum(length(v)) FROM t")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                format!("{rows:?}")
+            };
+            let first = db.connect(crate::ConnectOpts::new()).unwrap();
+            first.get_pager().set_page_path(path);
+            let before = first.get_pager().page_file_reads();
+            let want = count(&first);
+            let read = first.get_pager().page_file_reads() - before;
+            assert!(
+                read > 2000 * 200 / 4096,
+                "{path:?}: the first reader read the table's pages from the file, counting {read}"
+            );
+            let second = db.connect(crate::ConnectOpts::new()).unwrap();
+            second.get_pager().set_page_path(path);
+            let before = second.get_pager().page_file_reads();
+            assert_eq!(count(&second), want, "{path:?}");
+            assert_eq!(
+                second.get_pager().page_file_reads() - before,
+                0,
+                "{path:?}: the shared pages served the second reader, which read no file"
+            );
+        }
     }
 
     /// Cache-hit fast path: `read_page_nonblock` must return `Done` with no

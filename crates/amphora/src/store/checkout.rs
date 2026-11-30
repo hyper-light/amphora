@@ -11,8 +11,9 @@
 //! on the pool's condition variable, and a read that ends wakes it only when someone waits (a read
 //! of a counter only waiters write).
 //!
-//! Holding a slot is what holding the gate's read side was: the writer's restart of the log and
-//! the readers' release take every slot, so no read is under way meanwhile.
+//! Holding a slot is what holding the gate's read side was: the readers' release
+//! (`Readers::release`) takes every slot, so no read is under way meanwhile. The log's restart
+//! takes none: it waits for no read (docs/design/store.md, decision 45).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
@@ -195,7 +196,7 @@ impl<R> Slots<R> {
     }
 }
 
-/// Every slot held (`Slots::take_all`, by the log's restart and the readers' release). A read that
+/// Every slot held (`Slots::take_all`, by the readers' release). A read that
 /// found them all held waits on the condition variable, and no read ends to wake it while they
 /// are: giving them back wakes it.
 pub(super) struct All<'a, R> {
@@ -334,9 +335,9 @@ mod tests {
         assert_eq!(waiter.join().unwrap().unwrap().unwrap(), 7);
     }
 
-    /// T-G3.6.3. Do: hold every slot (as the log's restart does), read from another thread, then
-    /// give the slots back. Expect: the read answered once they are given back (the restart's end
-    /// wakes a waiting read; none is left to its deadline).
+    /// T-G3.6.3. Do: hold every slot (as the readers' release does), read from another thread,
+    /// then give the slots back. Expect: the read answered once they are given back (giving them
+    /// back wakes a waiting read; none is left to its deadline).
     #[test]
     fn g3_s6_a_read_held_back_by_a_restart_is_woken_when_it_ends() {
         let (readers, _, _) = readers(2);

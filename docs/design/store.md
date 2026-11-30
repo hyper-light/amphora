@@ -992,9 +992,11 @@ pool of shared pages (decision 20): one pool for every database the process open
 when the first opens, holding at most a quarter of the memory the process may use, in 4 KiB pages
 (`db::process_pages`, `db::default_pages`, `memory::limit`): on Linux the
 smallest memory limit of the control groups it runs in (cgroup v2, else v1, each group up to the
-root) and the machine's memory; where the system doesn't say (macOS, Windows: their interfaces need
-`unsafe`, which the crate denies), 65,536 pages (256 MiB, decision 20's measured size); never under
-4,096 pages. `Sharing::Pool` gives a database a pool of the caller's, `Sharing::Off` none (a packed
+root) and the machine's memory; on macOS and Windows the machine's physical memory, as the engine
+reads it (`io::system_memory::physical_memory`: macOS's `hw.memsize`, Windows'
+`GlobalMemoryStatusEx`; the crate denies `unsafe`, so the engine makes the call); on Unix also the
+process's own `getrlimit` limits; where nothing can be read, 65,536 pages (256 MiB, decision 20's
+measured size); never under 4,096 pages. `Sharing::Pool` gives a database a pool of the caller's, `Sharing::Off` none (a packed
 log, decision 16, needs `Off`). `Db::open` still shares nothing; the store's owned entry points
 (`database::open_db`) share the process's pool, its bytes bounded and following the limit
 (decision 46). A storage that refuses to
@@ -2033,10 +2035,16 @@ I/O completion 2.7-3.6%, together 23.0-30.3%; SQLite's page cache and pager are 
 (bench/records/2026-10-23-adacachy-read-path.md).
 
 - **What.** `PagePath::Plain` beside today's path (`crates/engine/storage/pager.rs`):
-  - *Plain pins.* A page a connection makes on this path is pinned with a load and a store, no
-    read-modify-write: SQLite's `nRef` (`pcache.c`, `sqlite3PcacheRef`, `sqlite3PcacheRelease`).
-    Only the connection that made a page pins it, one thread at a time; the flag is set when the
-    page is made, never after, so a page's pins are of one kind all its life.
+  - *Pins, atomic (plain pins withdrawn, 2026-11-30).* The prototype pinned a page made on this
+    path with a load and a store, SQLite's `nRef` (`pcache.c`, `sqlite3PcacheRef`), on the premise
+    that only one thread at a time pins a connection's pages. QT.6's morsel workers falsify it:
+    each opens a cursor on the same pager and pins its root and interior pages from its own
+    thread (`vdbe/morsel_scan.rs`, `TableSource::scan_while`). Eight threads pinning one plain page
+    100,000 times each lost 66 pins (`pins_from_many_threads_balance_on_each_page_path`): an
+    unpin that finds no pin ends a worker (`MorselError::WorkerLost`), a lost unpin leaves a page
+    pinned for good. So every page's pins are the atomic read-modify-writes today's path takes; the
+    flag a page made on this path carries (`PAGE_PLAIN`) now says only that its cache keeps it as
+    the spare its eviction leaves (below).
   - *Shared pages counted once.* A page the pool keeps is taken as the pool's own buffer, its
     count taken once as the page enters the connection's cache, its later pins the connection's
     own: PostgreSQL's private refcounts (`bufmgr.c`, `PrivateRefCountEntry`: a backend's first pin
@@ -2046,7 +2054,11 @@ I/O completion 2.7-3.6%, together 23.0-30.3%; SQLite's page cache and pager are 
   - *Misses read in line.* A page the log doesn't hold, from a backend that completes reads in line
     (`File::pread_inline`: one `pread(2)` on Unix), with no completion, closure or wrapper
     completion for the checksum; other backends (io_uring, Windows, a codec) answer `None` and read
-    as today. It reads into the page the cache's last eviction left, with its buffer, when no one
+    as today. A read in line is counted as a file read (`Pager::page_file_reads`, the planner's
+    miss share, QT.5) and, when the estimator samples it, timed as a completion's read is
+    (`Work::PageRead`, `sqlite3_ondisk::begin_read_page`), at its wall time: the wait for a CPU
+    can't be read around a read already done (`TimedRead::waited` None, as on macOS and
+    Windows). A backend that answers `None` is counted and sampled once, at its completion's read. It reads into the page the cache's last eviction left, with its buffer, when no one
     else holds them: `pcache1` recycles the page a fetch evicts (`pcache1FetchStage2`). The cache
     keeps at most that one spare, the page an eviction frees, taken by the read that follows it.
     The log's frames are read as today: the log's read path is G3 step 2's (decision 40).
@@ -2069,7 +2081,11 @@ I/O completion 2.7-3.6%, together 23.0-30.3%; SQLite's page cache and pager are 
   on the plain path (16 seeds, page and mixed logs); each path reads the rows today's reads, from
   the log, the file and memory, with and without shared pages; a byte flipped in the file is
   refused with a checksum error through a fresh connection on each path. T-G3.3.4
-  (`storage::pager::tests::g3s3_plain_pins_count_as_atomic_pins_do`). T-G3.3.5
+  (`storage::pager::tests::g3s3_plain_pins_count_as_atomic_pins_do`;
+  `pins_from_many_threads_balance_on_each_page_path` and
+  `vdbe::morsel_scan_tests::t_qt_6_7_workers_on_the_plain_page_path_leave_every_page_unpinned`: 8
+  threads' pins balance and leave every cached page unpinned;
+  `plain_misses_read_in_line_count_as_file_reads_and_shared_hits_do_not`). T-G3.3.5
   (`g3s3_plain_misses_read_into_the_pages_evictions_leave`): a table four times a 200-page cache
   read twice on each path: the same rows, the plain path's misses in recycled pages. T-G3.3.6
   (`crates/engine/tests/page_path_allocs.rs`, a counting allocator): allocations per point lookup
@@ -2093,9 +2109,9 @@ its own switch:
   number names (a number taken once per thread). With no more threads than slots, a read writes only
   its own slot's lock. A thread whose slot is busy tries the others, then waits on a condition
   variable; a read that ends wakes waiters only when its read of the waiters' count says there are
-  some. Holding a slot stands for holding the gate: the log's restart and the readers' release take
-  every slot, and giving them back wakes the reads that came meanwhile (no read ends to wake them
-  while every slot is held).
+  some. Holding a slot stands for holding the gate: the readers' release (`Readers::release`)
+  takes every slot, and giving them back wakes the reads that came meanwhile (no read ends to wake
+  them while every slot is held). The log's restart takes none: it waits for no read (decision 45).
 - **Shared page lookups** (`crates/engine/storage/optimistic_pages.rs`, `SharedPageReads`;
   `AMPHORA_SHARED_PAGE_READS` = `locked`, the default, or `optimistic`). A lookup took its shard's
   read lock, a write to the lock's word. With `optimistic`, frames sit in front of the shards, each
@@ -2740,7 +2756,9 @@ opt-in. Each keeps its explicit setting:
 | `AMPHORA_SHARED_PAGES` (the bench, `suite_db::amphora_sharing`) | `process` | `0` for none, a number for a pool of that many pages; `AMPHORA_PACK_LOG=1` still shares none |
 
 `optimistic` stays opt-in because the plain page path, now the default, never reads the front: it
-takes a count on the shard's image (`SharedPages::take_count`).
+takes a count on the shard's image (`SharedPages::take_count`) and, when that misses, reads the
+page from the log or the file, looking neither in the front nor in the shards again. So
+`AMPHORA_SHARED_PAGE_READS=optimistic` takes effect only with `AMPHORA_PAGE_PATH=today`.
 
 The store's owned entry points open with `Sharing::Process`: `database::open_db`, for guarded and
 unguarded owners alike. `Db::open` stays at `Sharing::Off`: `Db::open` then
@@ -2784,6 +2802,11 @@ reading (`memory::limit`: control-group files on Linux) off most misses.
 - The front's frames are made once, at their first image's page size, and can't shrink. A limit
   that later falls below their charge leaves the shards nothing while the frames keep their bytes
   (a 4,096th of the limit when they were made, or a frame a shard).
+- The front is made at most once a pool (`SharedPages::front`, a `OnceLock<Option<Frames>>`): a
+  making that finds no room (the charge refused, or no frame fits a shard's slice) stores `None`,
+  and that pool reads under its shards' locks for the rest of its life, even once the limit rises
+  or the charges are given back. Making it again needs a front that can be replaced under readers
+  (and its charge moved with it), not built here.
 
 **Falsified by.**
 

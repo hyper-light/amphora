@@ -341,6 +341,85 @@ fn t_qt_6_7_leaf_morsels_answer_as_the_serial_vdbe() {
     conn.execute("COMMIT").unwrap();
 }
 
+/// T-QT.6.7 on the plain page path (decision 42): every worker's cursor pins the pager's root and
+/// interior pages from its own thread. Do: run one aggregate 200 times at 8 workers over 1-leaf
+/// morsels on a pager on the plain page path. Expect: every run answers as the serial VDBE (no
+/// worker lost to an unpin that found no pin), and afterwards no page the pager caches is pinned,
+/// so each is evictable again.
+#[test]
+fn t_qt_6_7_workers_on_the_plain_page_path_leave_every_page_unpinned() {
+    if crate::storage::versioned::switch::pager_only(
+        "it reads the pager's leaf pages at the table's root page (TableSource::open), which on the versioned storage is a tree's id, not a page; there a parallel aggregate is answered by the table's column copy or the serial loop (G11 step 5, CS.5)",
+    ) {
+        return;
+    }
+    let writer = open(":memory:qt-6-7-pins");
+    let mut rng = ChaCha8Rng::seed_from_u64(671);
+    fill(&writer, &mut rng, "t", 3000);
+    // A connection of its own, so every page it caches is one it read in on the plain path (the
+    // writer's were made as it wrote them).
+    let conn = writer.db.connect(ConnectOpts::new()).unwrap();
+    conn.get_pager()
+        .set_page_path(crate::storage::pager::PagePath::Plain);
+    conn.execute("BEGIN").unwrap();
+    let (filter, group_by, aggregates) = random_query(&mut rng);
+    let sql = to_sql("t", &filter, &group_by, &aggregates);
+    let expected = canonical(&sql_rows(&conn, &sql));
+    let pages = match sql_rows(&conn, "PRAGMA page_count")
+        .first()
+        .and_then(|row| row.first())
+    {
+        Some(Value::Numeric(crate::Numeric::Integer(pages))) => usize::try_from(*pages).unwrap(),
+        other => panic!("page_count {other:?}"),
+    };
+    let table = source(&conn, "t");
+    assert!(
+        table.leaves() > 8,
+        "the table spans {} leaves",
+        table.leaves()
+    );
+    let shape = ScanAggregate {
+        rows: &[],
+        filter: &filter,
+        group_by: &group_by,
+        aggregates: &aggregates,
+        sums: crate::RealSums::Serial,
+    };
+    let pipeline = TableAggregate {
+        table: &table,
+        shape: &shape,
+    };
+    let degree = Degree::Parallel {
+        workers: NonZeroUsize::new(8).unwrap(),
+        morsel_rows: NonZeroUsize::new(1).unwrap(),
+    };
+    let mut parallel_runs = 0usize;
+    for run in 0..200 {
+        let budget = MemoryBudget::new(usize::MAX);
+        let (answer, stats) = pipeline.run_at(degree, &budget).unwrap();
+        assert_eq!(canonical(&answer), expected, "{sql}, run {run}");
+        if stats.workers > 1 {
+            parallel_runs += 1;
+        }
+    }
+    // Non-vacuity: the runs really took several workers.
+    assert!(parallel_runs > 0);
+    drop(table);
+    let pager = conn.get_pager();
+    let mut plain = 0usize;
+    for number in 1..=pages {
+        if let Some(page) = pager.cache_get(number).unwrap() {
+            assert!(!page.is_pinned(), "page {number} stays pinned");
+            if page.is_plain() {
+                plain += 1;
+            }
+        }
+    }
+    // Non-vacuity: the workers pinned pages made on the plain path.
+    assert!(plain > 0, "the pager caches pages read on the plain path");
+    conn.execute("COMMIT").unwrap();
+}
+
 /// T-QT.6.8: a hash join's probe side read by workers over the probe table's leaves equals the
 /// VDBE's join, match for match and in its order (probe rowid, then build rowid).
 #[test]

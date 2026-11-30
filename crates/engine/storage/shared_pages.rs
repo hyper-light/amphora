@@ -690,6 +690,13 @@ impl SharedFile {
     pub fn forget_file(&self) {
         self.member.pages.forget_file(self.member.file);
     }
+
+    /// Drops every image of this file's pages, at every version: done when the database's files
+    /// are replaced under it (`Database::reload_wal_after_external_restore`), whose pages and log
+    /// frames may take the keys of images kept from before.
+    pub fn forget_all(&self) {
+        self.member.pages.forget_all(self.member.file);
+    }
 }
 
 #[cfg(test)]
