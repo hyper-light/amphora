@@ -974,6 +974,18 @@ pub fn emit_upsert(
                     dst_reg: r,
                     extra_amount: 0,
                 });
+                if resolver.dialect.forbids_null_rowid_alias() && col.notnull() {
+                    program.emit_insn(Insn::HaltIfNull {
+                        target_reg: r,
+                        err_code: SQLITE_CONSTRAINT_NOTNULL,
+                        on_error: None,
+                        description: format!(
+                            "{}.{}",
+                            table.get_name(),
+                            col.name.as_deref().unwrap_or_default()
+                        ),
+                    });
+                }
                 program.emit_insn(Insn::MustBeInt {
                     reg: r,
                     target_pc: None,

@@ -3823,11 +3823,19 @@ impl BTreeTable {
     }
 
     pub fn from_sql(sql: &str, root_page: i64) -> Result<BTreeTable> {
+        Self::from_sql_with_layout(sql, root_page, PrimaryKeyLayout::Sqlite)
+    }
+
+    pub fn from_sql_with_layout(
+        sql: &str,
+        root_page: i64,
+        pk_layout: PrimaryKeyLayout,
+    ) -> Result<BTreeTable> {
         let mut parser = Parser::new(sql.as_bytes());
         let cmd = parser.next_cmd()?;
         match cmd {
             Some(Cmd::Stmt(Stmt::CreateTable { tbl_name, body, .. })) => {
-                Self::from_create_table_ast(&tbl_name, &body, root_page)
+                Self::from_create_table_ast_with_layout(&tbl_name, &body, root_page, pk_layout)
             }
             Some(Cmd::Stmt(Stmt::CreateVirtualTable(vtab))) => Err(LimboError::Corrupt(format!(
                 "sqlite_schema root_page must be 0 for virtual table {}, got {root_page}",
@@ -3847,7 +3855,16 @@ impl BTreeTable {
         body: &CreateTableBody,
         root_page: i64,
     ) -> Result<BTreeTable> {
-        create_table(tbl_name.name.as_str(), body, root_page)
+        Self::from_create_table_ast_with_layout(tbl_name, body, root_page, PrimaryKeyLayout::Sqlite)
+    }
+
+    pub fn from_create_table_ast_with_layout(
+        tbl_name: &ast::QualifiedName,
+        body: &CreateTableBody,
+        root_page: i64,
+        pk_layout: PrimaryKeyLayout,
+    ) -> Result<BTreeTable> {
+        create_table_with_layout(tbl_name.name.as_str(), body, root_page, pk_layout)
     }
 
     /// Reconstruct the SQL for the table.
@@ -4916,7 +4933,55 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<CollationSe
     }
 }
 
+/// Policy controlling which single-column `PRIMARY KEY` columns alias the
+/// B-tree `rowid` and whether `PRIMARY KEY` columns imply `NOT NULL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimaryKeyLayout {
+    /// SQLite rules: only literal `INTEGER PRIMARY KEY` (with SQLite's
+    /// historical table-level `DESC` quirk) aliases `rowid`, and non-STRICT
+    /// rowid tables allow `NULL` in `PRIMARY KEY` columns.
+    Sqlite,
+    /// Legacy on-disk PostgreSQL tables created before signed integer PK
+    /// rowid-aliasing: preserve SQLite's `RowIdAlias` selection so existing
+    /// `sqlite_autoindex_<table>_1` B-trees stay attached, while enforcing
+    /// PostgreSQL's `PRIMARY KEY` -> `NOT NULL` rule.
+    PostgresLegacy,
+    /// PostgreSQL tables created with signed integer PK rowid-aliasing: any
+    /// single-column ascending `SMALLINT`/`INT2`, `INTEGER`/`INT`/`INT4`, or
+    /// `BIGINT`/`INT8` primary key (non-array, non-composite, non-`DESC`,
+    /// non-`WITHOUT ROWID`) aliases `rowid` with zero `sqlite_autoindex`, and
+    /// every `PRIMARY KEY` column is `NOT NULL`.
+    Postgres,
+}
+
+/// Whether `col_type` is a non-array, unmodified PostgreSQL signed integer type
+/// (`SMALLINT`/`INT2`, `INTEGER`/`INT`/`INT4`, or `BIGINT`/`INT8`) whose value
+/// fits losslessly in the B-tree's signed 64-bit `rowid`.
+fn is_pg_rowid_alias_type(col_type: &ast::Type) -> bool {
+    if col_type.is_array() || col_type.size.is_some() {
+        return false;
+    }
+    matches!(
+        amphora_pg_catalog::column_type(&col_type.name, &[]),
+        Ok(ct) if matches!(
+            ct.oid,
+            amphora_pg_catalog::data::type_oid::INT2
+                | amphora_pg_catalog::data::type_oid::INT4
+                | amphora_pg_catalog::data::type_oid::INT8
+        )
+    )
+}
+
 pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> Result<BTreeTable> {
+    create_table_with_layout(tbl_name, body, root_page, PrimaryKeyLayout::Sqlite)
+}
+
+pub fn create_table_with_layout(
+    tbl_name: &str,
+    body: &CreateTableBody,
+    root_page: i64,
+    pk_layout: PrimaryKeyLayout,
+) -> Result<BTreeTable> {
     let table_name = normalize_ident(tbl_name);
     trace!("Creating table {}", table_name);
     let has_rowid;
@@ -5146,11 +5211,14 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                     _ => std::vec::Vec::new(),
                 };
 
-                let mut typename_exactly_integer = false;
+                let mut eligible_rowid_type = false;
                 let ty = match col_type {
                     Some(data_type) => {
                         let (ty, ei) = type_from_name(&data_type.name);
-                        typename_exactly_integer = ei;
+                        eligible_rowid_type = match pk_layout {
+                            PrimaryKeyLayout::Postgres => is_pg_rowid_alias_type(data_type),
+                            PrimaryKeyLayout::Sqlite | PrimaryKeyLayout::PostgresLegacy => ei,
+                        };
                         ty
                     }
                     None => Type::Null,
@@ -5356,9 +5424,7 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
                     .with(ColDefFlags::PrimaryKey, primary_key)
                     .with(
                         ColDefFlags::RowIdAlias,
-                        typename_exactly_integer
-                            && primary_key
-                            && !primary_key_desc_columns_constraint,
+                        eligible_rowid_type && primary_key && !primary_key_desc_columns_constraint,
                     )
                     .with(ColDefFlags::NotNull, notnull)
                     .with(ColDefFlags::ExplicitNotNull, explicit_notnull)
@@ -5399,9 +5465,13 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
         }
     };
 
-    // flip is_rowid_alias back to false if the table has multiple primary key columns
-    // or if the table has no rowid
-    if !has_rowid || primary_key_columns.len() > 1 {
+    // Clear RowIdAlias when the table has no rowid, has a composite primary key,
+    // or (under PostgreSQL layout) declares a DESC table-level primary key.
+    let pg_desc_pk = pk_layout == PrimaryKeyLayout::Postgres
+        && primary_key_columns
+            .iter()
+            .any(|(_, sort_order)| *sort_order == SortOrder::Desc);
+    if !has_rowid || primary_key_columns.len() > 1 || pg_desc_pk {
         for col in cols.iter_mut() {
             col.set_rowid_alias(false);
         }
@@ -5542,6 +5612,16 @@ pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> R
             let name = column.name.as_deref().unwrap_or_default();
             let keyed = keys.iter().any(|(key, _)| key.eq_ignore_ascii_case(name));
             if keyed && !column.is_rowid_alias() {
+                column.set_notnull(true);
+            }
+        }
+    }
+    if matches!(
+        pk_layout,
+        PrimaryKeyLayout::Postgres | PrimaryKeyLayout::PostgresLegacy
+    ) {
+        for column in table.columns.iter_mut() {
+            if column.primary_key() {
                 column.set_notnull(true);
             }
         }
@@ -7088,6 +7168,72 @@ mod tests {
             !column.is_rowid_alias(),
             "column 'a´ shouldn't be a rowid alias because table has no rowid"
         );
+        Ok(())
+    }
+
+    #[test]
+    pub fn test_pg_primary_key_layout_rowid_alias_and_not_null() -> Result<()> {
+        for ty in [
+            "BIGINT", "INT8", "INTEGER", "INT", "INT4", "SMALLINT", "INT2", "BigInt", "\"int8\"",
+            "\"int4\"", "\"int2\"",
+        ] {
+            let inline_sql = format!("CREATE TABLE t (id {ty} PRIMARY KEY, v TEXT);");
+            let pg = BTreeTable::from_sql_with_layout(&inline_sql, 0, PrimaryKeyLayout::Postgres)?;
+            let col = pg.get_column("id").unwrap().1;
+            assert!(col.is_rowid_alias(), "{ty} inline PK must alias rowid");
+            assert!(col.notnull(), "{ty} PG PK must imply NOT NULL");
+            assert!(
+                pg.unique_sets.is_empty(),
+                "{ty} PG PK must not retain a PK autoindex unique_set"
+            );
+
+            let table_sql = format!("CREATE TABLE t (id {ty}, v TEXT, PRIMARY KEY (id));");
+            let pg_tbl =
+                BTreeTable::from_sql_with_layout(&table_sql, 0, PrimaryKeyLayout::Postgres)?;
+            assert!(
+                pg_tbl.get_column("id").unwrap().1.is_rowid_alias(),
+                "{ty} table-level ASC PK must alias rowid"
+            );
+            assert!(pg_tbl.unique_sets.is_empty());
+
+            // SQLite layout keeps non-INTEGER types non-aliased and nullable.
+            let sqlite = BTreeTable::from_sql(&inline_sql, 0)?;
+            let scol = sqlite.get_column("id").unwrap().1;
+            let expected_sqlite_alias = ty.eq_ignore_ascii_case("INTEGER");
+            assert_eq!(scol.is_rowid_alias(), expected_sqlite_alias, "{ty} SQLite");
+            assert!(!scol.notnull(), "{ty} SQLite PK stays nullable");
+
+            // PostgresLegacy preserves legacy RowIdAlias selection while enforcing NOT NULL.
+            let legacy =
+                BTreeTable::from_sql_with_layout(&inline_sql, 0, PrimaryKeyLayout::PostgresLegacy)?;
+            let lcol = legacy.get_column("id").unwrap().1;
+            assert_eq!(lcol.is_rowid_alias(), expected_sqlite_alias, "{ty} legacy");
+            assert!(lcol.notnull(), "{ty} legacy PG PK implies NOT NULL");
+        }
+
+        // Non-qualifying PG PKs must not alias rowid.
+        for sql in [
+            "CREATE TABLE t (id BIGINT PRIMARY KEY DESC, v TEXT);",
+            "CREATE TABLE t (id BIGINT, v TEXT, PRIMARY KEY (id DESC));",
+            "CREATE TABLE t (id INTEGER, v TEXT, PRIMARY KEY (id DESC));",
+            "CREATE TABLE t (a BIGINT, b BIGINT, PRIMARY KEY (a, b));",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v TEXT) WITHOUT ROWID;",
+            "CREATE TABLE t (id BIGINT[] PRIMARY KEY, v TEXT);",
+            "CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT);",
+            "CREATE TABLE t (id OID PRIMARY KEY, v TEXT);",
+        ] {
+            let pg = BTreeTable::from_sql_with_layout(sql, 0, PrimaryKeyLayout::Postgres)?;
+            assert!(
+                pg.get_rowid_alias_column().is_none(),
+                "must not alias rowid: {sql}"
+            );
+            for (pk_name, _) in &pg.primary_key_columns {
+                assert!(
+                    pg.get_column(pk_name).unwrap().1.notnull(),
+                    "PG PK {pk_name} must be NOT NULL in {sql}"
+                );
+            }
+        }
         Ok(())
     }
 

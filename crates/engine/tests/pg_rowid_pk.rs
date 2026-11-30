@@ -1,0 +1,1306 @@
+//! PostgreSQL integer primary key `rowid` alias tests (`docs/design/postgres.md`,
+//! lane W2-pg-rowid-pk).
+//!
+//! Verifies that newly created PostgreSQL tables with a single-column ascending
+//! signed integer primary key (`BIGINT`/`INT8`, `INTEGER`/`INT`/`INT4`,
+//! `SMALLINT`/`INT2`) use `ColDefFlags::RowIdAlias` with zero `sqlite_autoindex`,
+//! while preserving 100% PostgreSQL `NOT NULL` semantics, 100% SQLite semantics,
+//! and 100% backward compatibility with legacy on-disk PostgreSQL databases.
+
+use amphora_engine::dialect::POSTGRES_TABLE_SQL_PREFIX;
+use amphora_engine::schema::BTreeTable;
+use amphora_engine::{
+    ConnectOpts, Connection, Database, DatabaseOpts, Dialect, LimboError, MemoryIO, Numeric,
+    OpenOptions, PlatformIO, PostgresDialect, SqliteDialect, Value, IO,
+};
+use std::sync::Arc;
+
+fn open_pg_mem() -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file(io, ":memory:", Arc::new(PostgresDialect::new())).unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    (db, conn)
+}
+
+fn open_pg_file(path: &str) -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open_file(io, path, Arc::new(PostgresDialect::new())).unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    (db, conn)
+}
+
+fn open_pg_file_with_without_rowid(path: &str) -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open(
+        io,
+        path,
+        OpenOptions::new(Arc::new(PostgresDialect::new()))
+            .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+    )
+    .unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    (db, conn)
+}
+
+fn open_sqlite_mem() -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    (db, conn)
+}
+
+fn query(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
+    conn.prepare(sql).unwrap().run_collect_rows().unwrap()
+}
+
+fn explain_plan_details(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
+    query(conn, &format!("EXPLAIN QUERY PLAN {sql}"))
+        .into_iter()
+        .map(|row| match row.last() {
+            Some(Value::Text(t)) => t.as_str().to_string(),
+            other => panic!("expected text detail in EXPLAIN QUERY PLAN, got {other:?}"),
+        })
+        .collect()
+}
+
+fn table_indexes(conn: &Arc<Connection>, tbl: &str) -> Vec<String> {
+    query(
+        conn,
+        &format!("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = '{tbl}'"),
+    )
+    .into_iter()
+    .map(|row| match &row[0] {
+        Value::Text(t) => t.as_str().to_string(),
+        other => panic!("expected text index name, got {other:?}"),
+    })
+    .collect()
+}
+
+fn int_val(v: &Value) -> i64 {
+    match v {
+        Value::Numeric(Numeric::Integer(i)) => *i,
+        other => panic!("expected integer, got {other:?}"),
+    }
+}
+
+fn text_val(v: &Value) -> String {
+    match v {
+        Value::Text(t) => t.as_str().to_string(),
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+fn assert_not_null_err(err: LimboError, expected_col: &str) {
+    match err {
+        LimboError::Constraint(msg) => {
+            assert_eq!(
+                msg,
+                format!("NOT NULL constraint failed: {expected_col}"),
+                "expected NOT NULL constraint on {expected_col}, got: {msg}"
+            );
+        }
+        other => panic!("expected LimboError::Constraint(NOT NULL ...), got {other:?}"),
+    }
+}
+
+fn assert_unique_err(err: LimboError, expected_col: &str) {
+    match err {
+        LimboError::Constraint(msg) => {
+            assert_eq!(
+                msg,
+                format!("UNIQUE constraint failed: {expected_col}"),
+                "expected UNIQUE constraint on {expected_col}, got: {msg}"
+            );
+        }
+        other => panic!("expected LimboError::Constraint(UNIQUE ...), got {other:?}"),
+    }
+}
+
+/// Do: create PG tables with every signed integer PK spelling (inline and table-level,
+/// plain and explicit ASC) in both WAL/pager and versioned storage, then check
+/// `sqlite_schema` and `EXPLAIN QUERY PLAN` for point lookup, LIKE+ORDER BY+LIMIT,
+/// BETWEEN+ORDER BY, and ORDER BY DESC LIMIT.
+/// Expect: zero `sqlite_autoindex`, `SEARCH ... USING INTEGER PRIMARY KEY (rowid=?)`,
+/// sequential `SCAN` without temp B-tree sort, and persistence across reopen.
+#[test]
+fn pg_integer_pk_types_use_rowid_alias_and_zero_autoindex() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("pg_pk_types.db");
+    let path_str = path.to_str().unwrap();
+
+    let cases = [
+        (
+            "t_bigint",
+            "id BIGINT PRIMARY KEY, price DOUBLE PRECISION NOT NULL, body TEXT NOT NULL",
+        ),
+        (
+            "t_int8",
+            "id INT8 PRIMARY KEY, price DOUBLE PRECISION NOT NULL, body TEXT NOT NULL",
+        ),
+        (
+            "t_int4",
+            "id INT4 PRIMARY KEY, price DOUBLE PRECISION NOT NULL, body TEXT NOT NULL",
+        ),
+        (
+            "t_int",
+            "id INT PRIMARY KEY, price DOUBLE PRECISION NOT NULL, body TEXT NOT NULL",
+        ),
+        (
+            "t_integer",
+            "id INTEGER PRIMARY KEY, price DOUBLE PRECISION NOT NULL, body TEXT NOT NULL",
+        ),
+        (
+            "t_int2",
+            "id INT2 PRIMARY KEY, price DOUBLE PRECISION NOT NULL, body TEXT NOT NULL",
+        ),
+        (
+            "t_smallint",
+            "id SMALLINT PRIMARY KEY, price DOUBLE PRECISION NOT NULL, body TEXT NOT NULL",
+        ),
+        (
+            "t_tbl_bigint",
+            "id BIGINT, price DOUBLE PRECISION NOT NULL, body TEXT NOT NULL, PRIMARY KEY (id)",
+        ),
+        (
+            "t_tbl_asc",
+            "id INT4, price DOUBLE PRECISION NOT NULL, body TEXT NOT NULL, PRIMARY KEY (id ASC)",
+        ),
+        (
+            "t_col_asc",
+            "id SMALLINT PRIMARY KEY ASC, price DOUBLE PRECISION NOT NULL, body TEXT NOT NULL",
+        ),
+    ];
+
+    {
+        let (_db, conn) = open_pg_file(path_str);
+        for (tbl, cols) in &cases {
+            conn.execute(format!("CREATE TABLE {tbl} ({cols})"))
+                .unwrap();
+            assert_eq!(
+                table_indexes(&conn, tbl),
+                Vec::<String>::new(),
+                "{tbl} must not create a redundant sqlite_autoindex"
+            );
+
+            for id in 1..=30 {
+                conn.execute(format!(
+                    "INSERT INTO {tbl} VALUES ({id}, {id}.5, 'row-{id}-alpha')"
+                ))
+                .unwrap();
+            }
+
+            let eq_plan =
+                explain_plan_details(&conn, &format!("SELECT id, price FROM {tbl} WHERE id = 15"));
+            assert!(
+                eq_plan.iter().any(|line| line
+                    .contains(&format!("SEARCH {tbl} USING INTEGER PRIMARY KEY (rowid=?)"))),
+                "{tbl} point lookup must use INTEGER PRIMARY KEY: {eq_plan:?}"
+            );
+
+            let like_order_plan = explain_plan_details(
+                &conn,
+                &format!("SELECT id FROM {tbl} WHERE body LIKE '%alpha%' ORDER BY id LIMIT 20"),
+            );
+            assert!(
+                like_order_plan
+                    .iter()
+                    .any(|line| line.contains(&format!("SCAN {tbl}"))),
+                "{tbl} LIKE+ORDER BY id LIMIT 20 must scan table directly: {like_order_plan:?}"
+            );
+            assert!(
+                like_order_plan
+                    .iter()
+                    .all(|line| !line.contains("sqlite_autoindex") && !line.contains("TEMP B-TREE")),
+                "{tbl} LIKE+ORDER BY id LIMIT 20 must not use autoindex or temp B-tree: {like_order_plan:?}"
+            );
+
+            let between_plan = explain_plan_details(
+                &conn,
+                &format!("SELECT id, price FROM {tbl} WHERE id BETWEEN 5 AND 10 ORDER BY id"),
+            );
+            assert!(
+                between_plan
+                    .iter()
+                    .any(|line| line.contains(&format!("SEARCH {tbl} USING INTEGER PRIMARY KEY"))),
+                "{tbl} BETWEEN must search INTEGER PRIMARY KEY: {between_plan:?}"
+            );
+            assert!(
+                between_plan
+                    .iter()
+                    .all(|line| !line.contains("TEMP B-TREE")),
+                "{tbl} BETWEEN ORDER BY id must not use temp B-tree: {between_plan:?}"
+            );
+
+            let desc_plan = explain_plan_details(
+                &conn,
+                &format!("SELECT id FROM {tbl} ORDER BY id DESC LIMIT 5"),
+            );
+            assert!(
+                desc_plan
+                    .iter()
+                    .any(|line| line.contains(&format!("SCAN {tbl}"))),
+                "{tbl} ORDER BY id DESC LIMIT 5 must scan table: {desc_plan:?}"
+            );
+            assert!(
+                desc_plan.iter().all(|line| !line.contains("TEMP B-TREE")),
+                "{tbl} ORDER BY id DESC LIMIT 5 must not use temp B-tree: {desc_plan:?}"
+            );
+
+            let top3: Vec<i64> = query(
+                &conn,
+                &format!("SELECT id FROM {tbl} WHERE body LIKE '%alpha%' ORDER BY id LIMIT 3"),
+            )
+            .into_iter()
+            .map(|r| int_val(&r[0]))
+            .collect();
+            assert_eq!(top3, vec![1, 2, 3], "{tbl} rows mismatch");
+        }
+        conn.close().unwrap();
+    }
+
+    // Reopen from disk and verify schema + plans + rows survive reopen identically.
+    let (db, conn) = open_pg_file(path_str);
+    for (tbl, _) in &cases {
+        assert_eq!(
+            table_indexes(&conn, tbl),
+            Vec::<String>::new(),
+            "{tbl} must still have zero autoindexes after reopen"
+        );
+        let eq_plan =
+            explain_plan_details(&conn, &format!("SELECT id, price FROM {tbl} WHERE id = 15"));
+        assert!(
+            eq_plan
+                .iter()
+                .any(|line| line
+                    .contains(&format!("SEARCH {tbl} USING INTEGER PRIMARY KEY (rowid=?)"))),
+            "{tbl} after reopen must use INTEGER PRIMARY KEY: {eq_plan:?}"
+        );
+        let got = query(&conn, &format!("SELECT id FROM {tbl} WHERE id = 15"));
+        assert_eq!(got, vec![vec![Value::from_i64(15)]]);
+    }
+    conn.close().unwrap();
+    drop(db);
+
+    // Also verify on versioned storage.
+    let vs_dir = tempfile::TempDir::new().unwrap();
+    let vs_path = vs_dir.path().join("pg_pk_vs.db");
+    let vs_io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let vs_db = Database::open_file(
+        vs_io,
+        vs_path.to_str().unwrap(),
+        Arc::new(PostgresDialect::new()),
+    )
+    .unwrap();
+    let vs_conn = vs_db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    vs_conn
+        .execute("CREATE TABLE items (id BIGINT PRIMARY KEY, body TEXT NOT NULL)")
+        .unwrap();
+    assert_eq!(table_indexes(&vs_conn, "items"), Vec::<String>::new());
+    vs_conn
+        .execute("INSERT INTO items VALUES (10, 'x'), (20, 'y'), (30, 'z')")
+        .unwrap();
+    let vs_plan = explain_plan_details(&vs_conn, "SELECT id, body FROM items WHERE id = 20");
+    assert!(
+        vs_plan
+            .iter()
+            .any(|l| l.contains("SEARCH items USING INTEGER PRIMARY KEY (rowid=?)")),
+        "versioned storage point lookup must use INTEGER PRIMARY KEY: {vs_plan:?}"
+    );
+    assert_eq!(
+        query(&vs_conn, "SELECT id, body FROM items WHERE id = 20"),
+        vec![vec![
+            Value::from_i64(20),
+            Value::build_text("y".to_string())
+        ]]
+    );
+}
+
+/// Do: create PG tables whose primary keys must NOT become rowid aliases (composite,
+/// column-level DESC, table-level DESC on BIGINT and INTEGER, TEXT PK, WITHOUT ROWID)
+/// plus a table with both integer PK and a separate UNIQUE column.
+/// Expect: composite, DESC, and TEXT PKs retain `sqlite_autoindex`; PK + separate UNIQUE
+/// creates only the UNIQUE autoindex while keeping PK as rowid alias.
+#[test]
+fn pg_non_qualifying_pks_keep_autoindex_and_separate_unique_works() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("pg_non_alias.db");
+    let path_str = path.to_str().unwrap();
+
+    {
+        let (_db, conn) = open_pg_file_with_without_rowid(path_str);
+        conn.execute("CREATE TABLE t_comp (a BIGINT, b BIGINT, v TEXT, PRIMARY KEY (a, b))")
+            .unwrap();
+        conn.execute("CREATE TABLE t_desc_col (id BIGINT PRIMARY KEY DESC, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE t_desc_tbl (id BIGINT, v TEXT, PRIMARY KEY (id DESC))")
+            .unwrap();
+        conn.execute("CREATE TABLE t_int_desc_tbl (id INTEGER, v TEXT, PRIMARY KEY (id DESC))")
+            .unwrap();
+        conn.execute("CREATE TABLE t_text (id TEXT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE t_wr (id BIGINT PRIMARY KEY, v TEXT) WITHOUT ROWID")
+            .unwrap();
+        conn.execute("CREATE TABLE t_pk_uniq (id BIGINT PRIMARY KEY, code TEXT UNIQUE, v TEXT)")
+            .unwrap();
+
+        for indexed_tbl in [
+            "t_comp",
+            "t_desc_col",
+            "t_desc_tbl",
+            "t_int_desc_tbl",
+            "t_text",
+        ] {
+            assert_eq!(
+                table_indexes(&conn, indexed_tbl),
+                vec![format!("sqlite_autoindex_{indexed_tbl}_1")],
+                "{indexed_tbl} must still have sqlite_autoindex"
+            );
+        }
+        assert_eq!(table_indexes(&conn, "t_wr"), Vec::<String>::new());
+        assert_eq!(
+            table_indexes(&conn, "t_pk_uniq"),
+            vec!["sqlite_autoindex_t_pk_uniq_1".to_string()],
+            "t_pk_uniq must have only the UNIQUE autoindex for code"
+        );
+
+        conn.execute("INSERT INTO t_pk_uniq VALUES (10, 'c1', 'a'), (20, 'c2', 'b')")
+            .unwrap();
+        assert_unique_err(
+            conn.execute("INSERT INTO t_pk_uniq VALUES (10, 'c3', 'c')")
+                .unwrap_err(),
+            "t_pk_uniq.id",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO t_pk_uniq VALUES (30, 'c1', 'c')")
+                .unwrap_err(),
+            "t_pk_uniq.code",
+        );
+        let pk_plan = explain_plan_details(&conn, "SELECT v FROM t_pk_uniq WHERE id = 10");
+        assert!(
+            pk_plan
+                .iter()
+                .any(|l| l.contains("SEARCH t_pk_uniq USING INTEGER PRIMARY KEY (rowid=?)")),
+            "t_pk_uniq PK lookup must use INTEGER PRIMARY KEY: {pk_plan:?}"
+        );
+        let uniq_plan = explain_plan_details(&conn, "SELECT v FROM t_pk_uniq WHERE code = 'c1'");
+        assert!(
+            uniq_plan
+                .iter()
+                .any(|l| l.contains("sqlite_autoindex_t_pk_uniq_1")),
+            "t_pk_uniq UNIQUE lookup must use sqlite_autoindex_t_pk_uniq_1: {uniq_plan:?}"
+        );
+
+        // Non-rowid-alias PG PKs must also enforce NOT NULL.
+        assert_not_null_err(
+            conn.execute("INSERT INTO t_text VALUES (NULL, 'x')")
+                .unwrap_err(),
+            "t_text.id",
+        );
+        assert_not_null_err(
+            conn.execute("INSERT INTO t_comp VALUES (1, NULL, 'x')")
+                .unwrap_err(),
+            "t_comp.b",
+        );
+        assert_not_null_err(
+            conn.execute("INSERT INTO t_desc_tbl VALUES (NULL, 'x')")
+                .unwrap_err(),
+            "t_desc_tbl.id",
+        );
+        conn.close().unwrap();
+    }
+
+    // Reopen from disk and verify t_int_desc_tbl and t_pk_uniq reload cleanly with identical plans.
+    let (_db, conn) = open_pg_file_with_without_rowid(path_str);
+    assert_eq!(
+        table_indexes(&conn, "t_int_desc_tbl"),
+        vec!["sqlite_autoindex_t_int_desc_tbl_1".to_string()]
+    );
+    assert_eq!(
+        table_indexes(&conn, "t_pk_uniq"),
+        vec!["sqlite_autoindex_t_pk_uniq_1".to_string()]
+    );
+    assert_eq!(
+        query(&conn, "SELECT id, code, v FROM t_pk_uniq ORDER BY id"),
+        vec![
+            vec![
+                Value::from_i64(10),
+                Value::build_text("c1".to_string()),
+                Value::build_text("a".to_string()),
+            ],
+            vec![
+                Value::from_i64(20),
+                Value::build_text("c2".to_string()),
+                Value::build_text("b".to_string()),
+            ],
+        ]
+    );
+}
+
+/// Do: attempt NULL inserts, omitted-PK inserts, DEFAULT VALUES, INSERT...SELECT with NULL,
+/// multi-row INSERT with NULL, UPSERT DO NOTHING/DO UPDATE with NULL, and UPDATE SET id = NULL
+/// across PG integer PK types (with and without triggers and DEFAULTs).
+/// Expect: every NULL PK write fails with `NOT NULL constraint failed: <table>.<col>`
+/// (never auto-assigning a rowid and never raising `datatype mismatch`), multi-row aborts
+/// roll back earlier rows atomically, DEFAULT on omitted PK works, and tables without a PK
+/// still auto-assign internal rowids.
+#[test]
+fn pg_rowid_pk_enforces_not_null_on_insert_upsert_and_update() {
+    let (_db, conn) = open_pg_mem();
+
+    for ty in [
+        "BIGINT", "INT8", "INTEGER", "INT", "INT4", "SMALLINT", "INT2",
+    ] {
+        let tbl = format!("nn_{}", ty.to_ascii_lowercase());
+        conn.execute(format!(
+            "CREATE TABLE {tbl} (id {ty} PRIMARY KEY, name TEXT)"
+        ))
+        .unwrap();
+
+        // Explicit NULL in single-row VALUES.
+        assert_not_null_err(
+            conn.execute(format!("INSERT INTO {tbl} VALUES (NULL, 'a')"))
+                .unwrap_err(),
+            &format!("{tbl}.id"),
+        );
+        assert_not_null_err(
+            conn.execute(format!("INSERT INTO {tbl} (id, name) VALUES (NULL, 'a')"))
+                .unwrap_err(),
+            &format!("{tbl}.id"),
+        );
+
+        // Omitted PK column without DEFAULT.
+        assert_not_null_err(
+            conn.execute(format!("INSERT INTO {tbl} (name) VALUES ('a')"))
+                .unwrap_err(),
+            &format!("{tbl}.id"),
+        );
+
+        // DEFAULT VALUES without DEFAULT.
+        assert_not_null_err(
+            conn.execute(format!("INSERT INTO {tbl} DEFAULT VALUES"))
+                .unwrap_err(),
+            &format!("{tbl}.id"),
+        );
+
+        // NULL with ON CONFLICT DO NOTHING must still fail with NOT NULL.
+        assert_not_null_err(
+            conn.execute(format!(
+                "INSERT INTO {tbl} VALUES (NULL, 'a') ON CONFLICT (id) DO NOTHING"
+            ))
+            .unwrap_err(),
+            &format!("{tbl}.id"),
+        );
+
+        // Multi-row VALUES with NULL on second row must fail AND roll back row 1.
+        assert_not_null_err(
+            conn.execute(format!("INSERT INTO {tbl} VALUES (1, 'ok'), (NULL, 'bad')"))
+                .unwrap_err(),
+            &format!("{tbl}.id"),
+        );
+        assert_eq!(
+            query(&conn, &format!("SELECT COUNT(*) FROM {tbl}")),
+            vec![vec![Value::from_i64(0)]],
+            "{tbl} multi-row NOT NULL failure must roll back earlier rows"
+        );
+
+        // INSERT ... SELECT with NULL in a later row must fail AND roll back earlier rows.
+        assert_not_null_err(
+            conn.execute(format!(
+                "INSERT INTO {tbl} (id, name) SELECT 1, 'ok' UNION ALL SELECT NULL, 'bad'"
+            ))
+            .unwrap_err(),
+            &format!("{tbl}.id"),
+        );
+        assert_eq!(
+            query(&conn, &format!("SELECT COUNT(*) FROM {tbl}")),
+            vec![vec![Value::from_i64(0)]],
+            "{tbl} INSERT...SELECT NOT NULL failure must roll back earlier rows"
+        );
+
+        // Insert a valid row, then test UPDATE SET id = NULL and UPSERT DO UPDATE SET id = NULL.
+        conn.execute(format!("INSERT INTO {tbl} VALUES (1, 'orig')"))
+            .unwrap();
+        assert_not_null_err(
+            conn.execute(format!("UPDATE {tbl} SET id = NULL WHERE id = 1"))
+                .unwrap_err(),
+            &format!("{tbl}.id"),
+        );
+        assert_not_null_err(
+            conn.execute(format!(
+                "INSERT INTO {tbl} VALUES (1, 'new') ON CONFLICT (id) DO UPDATE SET id = NULL"
+            ))
+            .unwrap_err(),
+            &format!("{tbl}.id"),
+        );
+        assert_eq!(
+            query(&conn, &format!("SELECT id, name FROM {tbl}")),
+            vec![vec![
+                Value::from_i64(1),
+                Value::build_text("orig".to_string())
+            ]]
+        );
+    }
+
+    // PK with DEFAULT: omitted PK evaluates DEFAULT; explicit NULL still fails NOT NULL;
+    // colliding DEFAULT fails UNIQUE.
+    conn.execute("CREATE TABLE t_def (id BIGINT PRIMARY KEY DEFAULT 42, name TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t_def (name) VALUES ('first')")
+        .unwrap();
+    assert_eq!(
+        query(&conn, "SELECT id, name FROM t_def"),
+        vec![vec![
+            Value::from_i64(42),
+            Value::build_text("first".to_string())
+        ]]
+    );
+    assert_unique_err(
+        conn.execute("INSERT INTO t_def (name) VALUES ('second')")
+            .unwrap_err(),
+        "t_def.id",
+    );
+    assert_not_null_err(
+        conn.execute("INSERT INTO t_def (id, name) VALUES (NULL, 'third')")
+            .unwrap_err(),
+        "t_def.id",
+    );
+
+    // PK with DEFAULT NULL: omitted PK and DEFAULT VALUES both fail NOT NULL.
+    conn.execute("CREATE TABLE t_def_null (id BIGINT PRIMARY KEY DEFAULT NULL, name TEXT)")
+        .unwrap();
+    assert_not_null_err(
+        conn.execute("INSERT INTO t_def_null (name) VALUES ('x')")
+            .unwrap_err(),
+        "t_def_null.id",
+    );
+    assert_not_null_err(
+        conn.execute("INSERT INTO t_def_null DEFAULT VALUES")
+            .unwrap_err(),
+        "t_def_null.id",
+    );
+
+    // BEFORE UPDATE trigger on a PG rowid-alias PK table: valid PK update succeeds,
+    // NULL PK update still fails with NOT NULL (not datatype mismatch).
+    conn.execute("CREATE TABLE t_trig_log (msg TEXT)").unwrap();
+    conn.execute("CREATE TABLE t_trig (id BIGINT PRIMARY KEY, name TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE TRIGGER tr_bu BEFORE UPDATE ON t_trig BEGIN \
+         INSERT INTO t_trig_log VALUES ('bu'); END",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO t_trig VALUES (1, 'a')").unwrap();
+    conn.execute("UPDATE t_trig SET id = 99 WHERE id = 1")
+        .unwrap();
+    assert_eq!(
+        query(&conn, "SELECT id, name FROM t_trig"),
+        vec![vec![
+            Value::from_i64(99),
+            Value::build_text("a".to_string())
+        ]]
+    );
+    assert_not_null_err(
+        conn.execute("UPDATE t_trig SET id = NULL WHERE id = 99")
+            .unwrap_err(),
+        "t_trig.id",
+    );
+
+    // Table without a PK still auto-generates internal rowids.
+    conn.execute("CREATE TABLE no_pk (x BIGINT)").unwrap();
+    conn.execute("INSERT INTO no_pk VALUES (10), (20)").unwrap();
+    assert_eq!(
+        query(&conn, "SELECT x FROM no_pk ORDER BY x"),
+        vec![vec![Value::from_i64(10)], vec![Value::from_i64(20)]]
+    );
+
+    // Explicit `rowid` alias writes, CHECK constraints, BEFORE INSERT triggers, and non-integer errors.
+    conn.execute("CREATE TABLE t_chk (id BIGINT PRIMARY KEY CHECK (id > 0), name TEXT)")
+        .unwrap();
+    assert_not_null_err(
+        conn.execute("INSERT INTO t_chk (rowid, name) VALUES (NULL, 'a')")
+            .unwrap_err(),
+        "t_chk.id",
+    );
+    assert!(
+        conn.execute("INSERT INTO t_chk VALUES (0, 'zero')")
+            .unwrap_err()
+            .to_string()
+            .contains("CHECK constraint failed"),
+        "CHECK (id > 0) must still reject 0"
+    );
+    assert!(
+        conn.execute("INSERT INTO t_chk VALUES ('not-int', 'bad')")
+            .unwrap_err()
+            .to_string()
+            .contains("datatype mismatch"),
+        "non-integer PK value must still raise datatype mismatch"
+    );
+    conn.execute("INSERT INTO t_chk VALUES (1, 'a'), (2, 'b')")
+        .unwrap();
+    assert_not_null_err(
+        conn.execute("UPDATE t_chk SET rowid = NULL WHERE id = 1")
+            .unwrap_err(),
+        "t_chk.id",
+    );
+    assert!(
+        conn.execute("UPDATE t_chk SET id = -5 WHERE id = 1")
+            .unwrap_err()
+            .to_string()
+            .contains("CHECK constraint failed"),
+        "CHECK (id > 0) must reject UPDATE id = -5"
+    );
+    assert!(
+        conn.execute("UPDATE t_chk SET id = 'not-int' WHERE id = 1")
+            .unwrap_err()
+            .to_string()
+            .contains("datatype mismatch"),
+        "non-integer UPDATE PK must raise datatype mismatch"
+    );
+    assert!(
+        conn.execute("INSERT INTO t_chk VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET id = -5")
+            .unwrap_err()
+            .to_string()
+            .contains("CHECK constraint failed"),
+        "CHECK (id > 0) must reject UPSERT id = -5"
+    );
+    assert!(
+        conn.execute(
+            "INSERT INTO t_chk VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET id = 'not-int'"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("datatype mismatch"),
+        "non-integer UPSERT PK must raise datatype mismatch"
+    );
+
+    // Multi-row PK shift preserves all rows cleanly.
+    conn.execute("UPDATE t_chk SET id = id + 10").unwrap();
+    assert_eq!(
+        query(&conn, "SELECT id, name FROM t_chk ORDER BY id"),
+        vec![
+            vec![Value::from_i64(11), Value::build_text("a".to_string())],
+            vec![Value::from_i64(12), Value::build_text("b".to_string())],
+        ]
+    );
+
+    // BEFORE INSERT trigger: NULL PK still fails NOT NULL and rolls back trigger side effects.
+    conn.execute("CREATE TABLE t_bi_log (seen BIGINT)").unwrap();
+    conn.execute("CREATE TABLE t_bi (id BIGINT PRIMARY KEY, name TEXT)")
+        .unwrap();
+    conn.execute(
+        "CREATE TRIGGER tr_bi BEFORE INSERT ON t_bi BEGIN \
+         INSERT INTO t_bi_log VALUES (NEW.id); END",
+    )
+    .unwrap();
+    assert_not_null_err(
+        conn.execute("INSERT INTO t_bi VALUES (NULL, 'bad')")
+            .unwrap_err(),
+        "t_bi.id",
+    );
+    assert_eq!(
+        query(&conn, "SELECT COUNT(*) FROM t_bi_log"),
+        vec![vec![Value::from_i64(0)]],
+        "aborted BEFORE INSERT must roll back trigger write"
+    );
+    conn.execute("INSERT INTO t_bi VALUES (7, 'good')").unwrap();
+    assert_eq!(
+        query(&conn, "SELECT seen FROM t_bi_log"),
+        vec![vec![Value::from_i64(7)]]
+    );
+
+    // Mixed-case / quoted PG integer spellings alias rowid; OID PK stays autoindexed.
+    conn.execute("CREATE TABLE t_quoted (id \"int8\" PRIMARY KEY, v TEXT)")
+        .unwrap();
+    assert_eq!(table_indexes(&conn, "t_quoted"), Vec::<String>::new());
+    conn.execute("CREATE TABLE t_oid (id OID PRIMARY KEY, v TEXT)")
+        .unwrap();
+    assert_eq!(
+        table_indexes(&conn, "t_oid"),
+        vec!["sqlite_autoindex_t_oid_1".to_string()]
+    );
+}
+
+/// Do: exercise full DML, integer boundaries (i16/i32/i64 extremes), duplicate PK errors,
+/// PK UPDATE (with secondary indexes, RETURNING, ON CONFLICT, and foreign keys), DELETE,
+/// CREATE INDEX + ANALYZE, ALTER TABLE RENAME/RENAME COLUMN + reopen, and pg_class/pg_attribute.
+/// Expect: exact PostgreSQL-compatible behavior across all operations.
+#[test]
+fn pg_rowid_pk_dml_boundaries_fk_rename_and_catalog_parity() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("pg_dml.db");
+    let path_str = path.to_str().unwrap();
+
+    let orig_oid = {
+        let (_db, conn) = open_pg_file(path_str);
+        conn.execute("PRAGMA foreign_keys = ON").unwrap();
+
+        // Integer boundaries: i16, i32, i64 extremes.
+        conn.execute("CREATE TABLE t2 (id SMALLINT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE t4 (id INT4 PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE t8 (id BIGINT PRIMARY KEY, v TEXT)")
+            .unwrap();
+
+        conn.execute(format!(
+            "INSERT INTO t2 VALUES ({}, 'min'), (0, 'zero'), ({}, 'max')",
+            i16::MIN,
+            i16::MAX
+        ))
+        .unwrap();
+        conn.execute(format!(
+            "INSERT INTO t4 VALUES ({}, 'min'), (0, 'zero'), ({}, 'max')",
+            i32::MIN,
+            i32::MAX
+        ))
+        .unwrap();
+        conn.execute(format!(
+            "INSERT INTO t8 VALUES ({}, 'min'), (0, 'zero'), ({}, 'max')",
+            i64::MIN,
+            i64::MAX
+        ))
+        .unwrap();
+
+        assert_eq!(
+            query(&conn, "SELECT id FROM t2 ORDER BY id"),
+            vec![
+                vec![Value::from_i64(i64::from(i16::MIN))],
+                vec![Value::from_i64(0)],
+                vec![Value::from_i64(i64::from(i16::MAX))],
+            ]
+        );
+        assert_eq!(
+            query(&conn, "SELECT id FROM t4 ORDER BY id"),
+            vec![
+                vec![Value::from_i64(i64::from(i32::MIN))],
+                vec![Value::from_i64(0)],
+                vec![Value::from_i64(i64::from(i32::MAX))],
+            ]
+        );
+        assert_eq!(
+            query(&conn, "SELECT id FROM t8 ORDER BY id"),
+            vec![
+                vec![Value::from_i64(i64::MIN)],
+                vec![Value::from_i64(0)],
+                vec![Value::from_i64(i64::MAX)],
+            ]
+        );
+
+        // Parent/child FK, secondary index, ANALYZE, UPDATE PK, RETURNING, ON CONFLICT, DELETE.
+        conn.execute("CREATE TABLE parents (id BIGINT PRIMARY KEY, name TEXT NOT NULL)")
+            .unwrap();
+        conn.execute("CREATE INDEX parents_name ON parents (name)")
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE children (cid INT4 PRIMARY KEY, pid BIGINT NOT NULL REFERENCES parents(id))",
+        )
+        .unwrap();
+
+        conn.execute("INSERT INTO parents VALUES (10, 'alice'), (20, 'bob')")
+            .unwrap();
+        conn.execute("ANALYZE").unwrap();
+
+        // Duplicate PK on INSERT.
+        assert_unique_err(
+            conn.execute("INSERT INTO parents VALUES (10, 'dup')")
+                .unwrap_err(),
+            "parents.id",
+        );
+
+        // FK check on child INSERT.
+        assert!(
+            conn.execute("INSERT INTO children VALUES (1, 999)")
+                .is_err(),
+            "FK must reject missing parent id"
+        );
+        conn.execute("INSERT INTO children VALUES (1, 10)").unwrap();
+
+        // FK check blocks deleting or moving referenced parent PK.
+        assert!(
+            conn.execute("DELETE FROM parents WHERE id = 10").is_err(),
+            "FK must block deleting referenced parent"
+        );
+        assert!(
+            conn.execute("UPDATE parents SET id = 11 WHERE id = 10")
+                .is_err(),
+            "FK must block moving referenced parent PK"
+        );
+
+        // UPDATE unreferenced parent PK with RETURNING + secondary index consistency.
+        let ret = query(
+            &conn,
+            "UPDATE parents SET id = 25, name = 'bobby' WHERE id = 20 RETURNING id, name",
+        );
+        assert_eq!(
+            ret,
+            vec![vec![
+                Value::from_i64(25),
+                Value::build_text("bobby".to_string())
+            ]]
+        );
+        assert_eq!(
+            query(&conn, "SELECT id FROM parents WHERE name = 'bobby'"),
+            vec![vec![Value::from_i64(25)]]
+        );
+        assert_eq!(
+            query(&conn, "SELECT id FROM parents WHERE name = 'bob'"),
+            Vec::<Vec<Value>>::new()
+        );
+
+        // UPDATE colliding with another PK fails UNIQUE.
+        assert_unique_err(
+            conn.execute("UPDATE parents SET id = 10 WHERE id = 25")
+                .unwrap_err(),
+            "parents.id",
+        );
+
+        // ON CONFLICT (id) DO UPDATE updating value and moving PK.
+        conn.execute(
+            "INSERT INTO parents VALUES (25, 'robert') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name",
+        )
+        .unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id, name FROM parents WHERE id = 25"),
+            vec![vec![
+                Value::from_i64(25),
+                Value::build_text("robert".to_string())
+            ]]
+        );
+        conn.execute(
+            "INSERT INTO parents VALUES (25, 'ignored') ON CONFLICT (id) DO UPDATE SET id = 30",
+        )
+        .unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id, name FROM parents WHERE id = 30"),
+            vec![vec![
+                Value::from_i64(30),
+                Value::build_text("robert".to_string())
+            ]]
+        );
+
+        // DELETE child then parent succeeds.
+        conn.execute("DELETE FROM children WHERE cid = 1").unwrap();
+        conn.execute("DELETE FROM parents WHERE id = 10").unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id, name FROM parents ORDER BY id"),
+            vec![vec![
+                Value::from_i64(30),
+                Value::build_text("robert".to_string())
+            ]]
+        );
+
+        // pg_class & pg_attribute catalog parity for BIGINT / INT4 / SMALLINT PKs.
+        let pg_class_row = query(
+            &conn,
+            "SELECT oid, relhasindex, relnatts FROM pg_class WHERE relname = 'parents'",
+        );
+        assert_eq!(pg_class_row.len(), 1);
+        let parents_oid = int_val(&pg_class_row[0][0]);
+        assert_eq!(
+            int_val(&pg_class_row[0][1]),
+            1,
+            "relhasindex must be 1 for PK table"
+        );
+        assert_eq!(int_val(&pg_class_row[0][2]), 2, "relnatts must be 2");
+
+        // Also check a PK table with ZERO secondary indexes still reports relhasindex = 1.
+        let t8_class = query(
+            &conn,
+            "SELECT oid, relhasindex FROM pg_class WHERE relname = 't8'",
+        );
+        assert_eq!(int_val(&t8_class[0][1]), 1, "t8 relhasindex must be 1");
+        let t8_oid = int_val(&t8_class[0][0]);
+        let t8_att = query(
+            &conn,
+            &format!(
+                "SELECT attname, atttypid, attnotnull, attlen FROM pg_attribute \
+                 WHERE attrelid = {t8_oid} AND attnum = 1"
+            ),
+        );
+        assert_eq!(
+            t8_att,
+            vec![vec![
+                Value::build_text("id".to_string()),
+                Value::from_i64(20),
+                Value::from_i64(1),
+                Value::from_i64(8),
+            ]]
+        );
+
+        // ALTER TABLE RENAME TABLE + RENAME COLUMN preserves rowid-alias layout and OID.
+        conn.execute("ALTER TABLE t8 RENAME TO t8_renamed").unwrap();
+        conn.execute("ALTER TABLE t8_renamed RENAME COLUMN id TO item_id")
+            .unwrap();
+        let renamed_oid = int_val(
+            &query(
+                &conn,
+                "SELECT oid FROM pg_class WHERE relname = 't8_renamed'",
+            )[0][0],
+        );
+        assert_eq!(renamed_oid, t8_oid);
+        conn.close().unwrap();
+        let _ = parents_oid;
+        t8_oid
+    };
+
+    // Reopen from disk after rename and verify layout, OID, and data.
+    let (_db, conn) = open_pg_file(path_str);
+    assert_eq!(table_indexes(&conn, "t8_renamed"), Vec::<String>::new());
+    let plan = explain_plan_details(&conn, "SELECT item_id, v FROM t8_renamed WHERE item_id = 0");
+    assert!(
+        plan.iter()
+            .any(|l| l.contains("SEARCH t8_renamed USING INTEGER PRIMARY KEY (rowid=?)")),
+        "renamed table after reopen must still use INTEGER PRIMARY KEY: {plan:?}"
+    );
+    assert_eq!(
+        query(&conn, "SELECT item_id, v FROM t8_renamed ORDER BY item_id"),
+        vec![
+            vec![
+                Value::from_i64(i64::MIN),
+                Value::build_text("min".to_string())
+            ],
+            vec![Value::from_i64(0), Value::build_text("zero".to_string())],
+            vec![
+                Value::from_i64(i64::MAX),
+                Value::build_text("max".to_string())
+            ],
+        ]
+    );
+    assert_eq!(
+        int_val(
+            &query(
+                &conn,
+                "SELECT oid FROM pg_class WHERE relname = 't8_renamed'",
+            )[0][0]
+        ),
+        orig_oid
+    );
+}
+
+/// Do: create `BIGINT PRIMARY KEY` and `INTEGER PRIMARY KEY` tables under `SqliteDialect`,
+/// and attempt to open a newly created PostgreSQL `BIGINT PRIMARY KEY` file under `SqliteDialect`.
+/// Expect: SQLite `BIGINT PRIMARY KEY` keeps `sqlite_autoindex` and accepts text/real/NULL;
+/// SQLite `INTEGER PRIMARY KEY` keeps NULL auto-rowid and `datatype mismatch` on UPDATE NULL;
+/// opening a PG DB under `SqliteDialect` fails closed.
+#[test]
+fn sqlite_dialect_semantics_stay_unchanged() {
+    let (_db, conn) = open_sqlite_mem();
+
+    conn.execute("CREATE TABLE s_big (id BIGINT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    assert_eq!(
+        table_indexes(&conn, "s_big"),
+        vec!["sqlite_autoindex_s_big_1".to_string()],
+        "SQLite BIGINT PRIMARY KEY must keep sqlite_autoindex"
+    );
+    conn.execute("INSERT INTO s_big VALUES ('text-pk', 'a'), (1.5, 'b'), (NULL, 'c')")
+        .unwrap();
+    assert_eq!(
+        query(&conn, "SELECT COUNT(*) FROM s_big"),
+        vec![vec![Value::from_i64(3)]]
+    );
+
+    conn.execute("CREATE TABLE s_int (id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO s_int VALUES (NULL, 'a')")
+        .unwrap();
+    conn.execute("INSERT INTO s_int (v) VALUES ('b')").unwrap();
+    assert_eq!(
+        query(&conn, "SELECT id, v FROM s_int ORDER BY id"),
+        vec![
+            vec![Value::from_i64(1), Value::build_text("a".to_string())],
+            vec![Value::from_i64(2), Value::build_text("b".to_string())],
+        ]
+    );
+    let upd_err = conn
+        .execute("UPDATE s_int SET id = NULL WHERE id = 1")
+        .unwrap_err();
+    assert!(
+        upd_err.to_string().contains("datatype mismatch"),
+        "SQLite UPDATE INTEGER PRIMARY KEY = NULL must still raise datatype mismatch, got: {upd_err}"
+    );
+
+    // Opening a new PG DB file under SqliteDialect must still fail closed.
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("pg_rejected_by_sqlite.db");
+    let path_str = path.to_str().unwrap();
+    {
+        let (_pg_db, pg_conn) = open_pg_file(path_str);
+        pg_conn
+            .execute("CREATE TABLE items (id BIGINT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        pg_conn.close().unwrap();
+    }
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let err = match Database::open_file(io, path_str, Arc::new(SqliteDialect)) {
+        Ok(_) => panic!("SqliteDialect must refuse a PostgresDialect database"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, LimboError::Corrupt(_)),
+        "expected Corrupt when opening PG DB with SqliteDialect, got: {err:?}"
+    );
+}
+
+/// A dialect that reproduces pre-commit `origin/main` (`4626d053e`) PostgreSQL table
+/// storage: `/* turso_frontend:postgres */ /* pg_class.oid <oid> */ CREATE TABLE ...`
+/// with SQLite-style `sqlite_autoindex_<table>_1` for `BIGINT PRIMARY KEY`.
+struct LegacyPostgresDialect {
+    inner: PostgresDialect,
+    next_oid: std::sync::atomic::AtomicU32,
+}
+
+impl LegacyPostgresDialect {
+    fn new() -> Self {
+        Self {
+            inner: PostgresDialect::new(),
+            next_oid: std::sync::atomic::AtomicU32::new(16384),
+        }
+    }
+}
+
+impl Dialect for LegacyPostgresDialect {
+    fn name(&self) -> &'static str {
+        "postgres"
+    }
+
+    fn parse(
+        &self,
+        sql: &str,
+    ) -> amphora_engine::Result<(Option<amphora_engine_parser::ast::Cmd>, usize)> {
+        self.inner.parse(sql)
+    }
+
+    fn parse_table_sql(&self, sql: &str, root_page: i64) -> amphora_engine::Result<BTreeTable> {
+        let def = sql
+            .strip_prefix(POSTGRES_TABLE_SQL_PREFIX)
+            .and_then(|rest| rest.split_once(" */ ").map(|(_, def)| def))
+            .unwrap_or(sql);
+        BTreeTable::from_sql(def, root_page)
+    }
+
+    fn parse_table_sql_ast(
+        &self,
+        sql: &str,
+    ) -> amphora_engine::Result<amphora_engine_parser::ast::Stmt> {
+        self.inner.parse_table_sql_ast(sql)
+    }
+
+    fn table_sql_for_replay(&self, sql: &str) -> amphora_engine::Result<String> {
+        self.inner.table_sql_for_replay(sql)
+    }
+
+    fn format_table_sql(
+        &self,
+        input: &str,
+        tbl_name: &amphora_engine_parser::ast::QualifiedName,
+        body: &amphora_engine_parser::ast::CreateTableBody,
+    ) -> amphora_engine::Result<String> {
+        self.inner.format_table_sql(input, tbl_name, body)
+    }
+
+    fn format_created_table_sql(
+        &self,
+        _conn: &Arc<Connection>,
+        _input: &str,
+        tbl_name: &amphora_engine_parser::ast::QualifiedName,
+        body: &amphora_engine_parser::ast::CreateTableBody,
+    ) -> amphora_engine::Result<String> {
+        let oid = self
+            .next_oid
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(format!(
+            "{POSTGRES_TABLE_SQL_PREFIX}/* pg_class.oid {oid} */ CREATE TABLE {} {body}",
+            tbl_name.name.as_ident()
+        ))
+    }
+
+    fn register_catalog(
+        &self,
+        schema: &mut amphora_engine::schema::Schema,
+        enable_custom_types: bool,
+    ) -> amphora_engine::Result<()> {
+        self.inner.register_catalog(schema, enable_custom_types)
+    }
+
+    fn resolve_function(
+        &self,
+        name: &str,
+        arg_count: usize,
+    ) -> amphora_engine::Result<Option<amphora_engine::Func>> {
+        self.inner.resolve_function(name, arg_count)
+    }
+}
+
+/// Do: create an on-disk PostgreSQL database using the legacy pre-commit layout
+/// (`CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)` + `sqlite_autoindex_t_1`,
+/// plus a table with both legacy PK and UNIQUE autoindexes) with rows where `id != rowid`
+/// (`id = 1000, 5000`), then reopen with current `PostgresDialect`.
+/// Expect: reads return exact `1000, 5000` (not rowids `1, 2`); inserts, updates,
+/// NOT NULL checks, duplicate PK checks, deletes, and ALTER TABLE RENAME + reopen all
+/// preserve legacy data, while newly created tables in the same DB use `RowIdAlias`.
+#[test]
+fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("legacy_pg.db");
+    let path_str = path.to_str().unwrap();
+
+    {
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open_file(io, path_str, Arc::new(LegacyPostgresDialect::new())).unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        conn.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE t_uniq (id BIGINT PRIMARY KEY, code TEXT UNIQUE, name TEXT)")
+            .unwrap();
+        assert_eq!(
+            table_indexes(&conn, "t"),
+            vec!["sqlite_autoindex_t_1".to_string()]
+        );
+        assert_eq!(
+            table_indexes(&conn, "t_uniq"),
+            vec![
+                "sqlite_autoindex_t_uniq_1".to_string(),
+                "sqlite_autoindex_t_uniq_2".to_string(),
+            ]
+        );
+        conn.execute("INSERT INTO t VALUES (1000, 'alice'), (5000, 'bob')")
+            .unwrap();
+        conn.execute("INSERT INTO t_uniq VALUES (1000, 'k1', 'alice'), (5000, 'k2', 'bob')")
+            .unwrap();
+        conn.close().unwrap();
+    }
+
+    // Reopen with current PostgresDialect.
+    {
+        let (_db, conn) = open_pg_file(path_str);
+
+        assert_eq!(
+            table_indexes(&conn, "t"),
+            vec!["sqlite_autoindex_t_1".to_string()]
+        );
+        assert_eq!(
+            query(&conn, "SELECT id, name FROM t ORDER BY id"),
+            vec![
+                vec![
+                    Value::from_i64(1000),
+                    Value::build_text("alice".to_string())
+                ],
+                vec![Value::from_i64(5000), Value::build_text("bob".to_string())],
+            ]
+        );
+        assert_eq!(
+            query(&conn, "SELECT id, name FROM t WHERE id = 5000"),
+            vec![vec![
+                Value::from_i64(5000),
+                Value::build_text("bob".to_string())
+            ]]
+        );
+        assert_eq!(
+            query(&conn, "SELECT id, code, name FROM t_uniq ORDER BY id"),
+            vec![
+                vec![
+                    Value::from_i64(1000),
+                    Value::build_text("k1".to_string()),
+                    Value::build_text("alice".to_string()),
+                ],
+                vec![
+                    Value::from_i64(5000),
+                    Value::build_text("k2".to_string()),
+                    Value::build_text("bob".to_string()),
+                ],
+            ]
+        );
+
+        // Mutations on legacy table: insert, duplicate, NOT NULL, update, delete.
+        conn.execute("INSERT INTO t VALUES (3000, 'carol')")
+            .unwrap();
+        assert_unique_err(
+            conn.execute("INSERT INTO t VALUES (1000, 'dup')")
+                .unwrap_err(),
+            "t.id",
+        );
+        assert_not_null_err(
+            conn.execute("INSERT INTO t VALUES (NULL, 'null')")
+                .unwrap_err(),
+            "t.id",
+        );
+        conn.execute("UPDATE t SET name = 'robert' WHERE id = 5000")
+            .unwrap();
+        conn.execute("UPDATE t SET id = 6000 WHERE id = 5000")
+            .unwrap();
+        assert_not_null_err(
+            conn.execute("UPDATE t SET id = NULL WHERE id = 6000")
+                .unwrap_err(),
+            "t.id",
+        );
+        conn.execute("DELETE FROM t WHERE id = 1000").unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id, name FROM t ORDER BY id"),
+            vec![
+                vec![
+                    Value::from_i64(3000),
+                    Value::build_text("carol".to_string())
+                ],
+                vec![
+                    Value::from_i64(6000),
+                    Value::build_text("robert".to_string())
+                ],
+            ]
+        );
+
+        // Renaming a legacy table must preserve legacy layout across reopen.
+        conn.execute("ALTER TABLE t RENAME TO t_legacy").unwrap();
+
+        // Newly created table in the same DB uses RowIdAlias with zero autoindex.
+        conn.execute("CREATE TABLE t_new (id BIGINT PRIMARY KEY, name TEXT)")
+            .unwrap();
+        assert_eq!(table_indexes(&conn, "t_new"), Vec::<String>::new());
+        conn.execute("INSERT INTO t_new VALUES (9000, 'new-row')")
+            .unwrap();
+        let new_plan = explain_plan_details(&conn, "SELECT id, name FROM t_new WHERE id = 9000");
+        assert!(
+            new_plan
+                .iter()
+                .any(|l| l.contains("SEARCH t_new USING INTEGER PRIMARY KEY (rowid=?)")),
+            "new table in reopened DB must use INTEGER PRIMARY KEY: {new_plan:?}"
+        );
+        conn.close().unwrap();
+    }
+
+    // Reopen again after renaming legacy table + creating new table.
+    let (_db, conn) = open_pg_file(path_str);
+    assert_eq!(
+        query(&conn, "SELECT id, name FROM t_legacy ORDER BY id"),
+        vec![
+            vec![
+                Value::from_i64(3000),
+                Value::build_text("carol".to_string())
+            ],
+            vec![
+                Value::from_i64(6000),
+                Value::build_text("robert".to_string())
+            ],
+        ]
+    );
+    assert_eq!(table_indexes(&conn, "t_new"), Vec::<String>::new());
+    assert_eq!(
+        query(&conn, "SELECT id, name FROM t_new WHERE id = 9000"),
+        vec![vec![
+            Value::from_i64(9000),
+            Value::build_text("new-row".to_string())
+        ]]
+    );
+    let legacy_sql = text_val(
+        &query(
+            &conn,
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 't_legacy'",
+        )[0][0],
+    );
+    assert!(
+        !legacy_sql.contains("pk=pg"),
+        "renamed legacy table must not gain pk=pg tag: {legacy_sql}"
+    );
+}

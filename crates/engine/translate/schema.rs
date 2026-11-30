@@ -891,7 +891,12 @@ fn validate(
             }
         }
 
-        let table = create_table(table_name, body, 0)?;
+        let table = crate::schema::create_table_with_layout(
+            table_name,
+            body,
+            0,
+            resolver.dialect.new_table_pk_layout(table_name),
+        )?;
         if !table.has_rowid {
             if table.has_autoincrement {
                 bail_parse_error!("AUTOINCREMENT is not allowed on WITHOUT ROWID tables");
@@ -1406,7 +1411,12 @@ pub fn translate_create_table(
     // https://github.com/sqlite/sqlite/blob/95f6df5b8d55e67d1e34d2bff217305a2f21b1fb/src/build.c#L2856-L2871
     // https://github.com/sqlite/sqlite/blob/95f6df5b8d55e67d1e34d2bff217305a2f21b1fb/src/build.c#L1334C5-L1336C65
 
-    let index_regs = collect_autoindexes(&body, program, &normalized_tbl_name)?;
+    let index_regs = collect_autoindexes(
+        &body,
+        program,
+        &normalized_tbl_name,
+        connection.dialect().as_ref(),
+    )?;
     if let Some(index_regs) = index_regs.as_ref() {
         for index_reg in index_regs.iter() {
             program.emit_insn(Insn::CreateBtree {
@@ -1658,8 +1668,14 @@ fn collect_autoindexes(
     body: &ast::CreateTableBody,
     program: &mut ProgramBuilder,
     tbl_name: &str,
+    dialect: &dyn crate::Dialect,
 ) -> Result<Option<Vec<usize>>> {
-    let table = create_table(tbl_name, body, 0)?;
+    let table = crate::schema::create_table_with_layout(
+        tbl_name,
+        body,
+        0,
+        dialect.new_table_pk_layout(tbl_name),
+    )?;
 
     let mut regs: Vec<usize> = Vec::new();
 

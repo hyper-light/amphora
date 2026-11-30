@@ -887,6 +887,25 @@ fn emit_update_column_values<'a>(
                 rowid_set_clause_reg,
                 &t_ctx.resolver,
             )?;
+            if t_ctx.resolver.dialect.forbids_null_rowid_alias() {
+                if let Some(alias_col) = column_ctx
+                    .target_table
+                    .table
+                    .columns()
+                    .iter()
+                    .find(|c| c.is_rowid_alias() && c.notnull())
+                {
+                    emit_notnull_constraint_check(
+                        program,
+                        table_references,
+                        rowid_set_clause_reg,
+                        alias_col,
+                        column_ctx.table_name(),
+                        skip_row_label,
+                        &t_ctx.resolver,
+                    )?;
+                }
+            }
             program.emit_insn(Insn::MustBeInt {
                 reg: rowid_set_clause_reg,
                 target_pc: None,
@@ -932,6 +951,21 @@ fn emit_update_column_values<'a>(
                         rowid_set_clause_reg,
                         &t_ctx.resolver,
                     )?;
+
+                    if t_ctx.resolver.dialect.forbids_null_rowid_alias()
+                        && table_column.is_rowid_alias()
+                        && table_column.notnull()
+                    {
+                        emit_notnull_constraint_check(
+                            program,
+                            table_references,
+                            rowid_set_clause_reg,
+                            table_column,
+                            column_ctx.table_name(),
+                            skip_row_label,
+                            &t_ctx.resolver,
+                        )?;
+                    }
 
                     program.emit_insn(Insn::MustBeInt {
                         reg: rowid_set_clause_reg,
@@ -1124,7 +1158,14 @@ fn emit_deferred_notnull_checks<'a>(
         if !updated_column_indices.get(idx) {
             continue;
         }
-        let target_reg = column_ctx.layout.to_register(column_ctx.start, idx);
+        let target_reg = if table_column.is_rowid_alias() {
+            let Some(rowid_reg) = column_ctx.rowid_set_clause_reg else {
+                continue;
+            };
+            rowid_reg
+        } else {
+            column_ctx.layout.to_register(column_ctx.start, idx)
+        };
         emit_notnull_constraint_check(
             program,
             table_references,

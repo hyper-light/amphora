@@ -225,6 +225,20 @@ pub trait Dialect: Send + Sync + 'static {
     fn qualified_column_uses_nearest_table_only(&self) -> bool {
         false
     }
+
+    /// Primary-key rowid-alias and `NOT NULL` layout rule used when creating a
+    /// new table named `tbl_name`.
+    fn new_table_pk_layout(&self, _tbl_name: &str) -> crate::schema::PrimaryKeyLayout {
+        crate::schema::PrimaryKeyLayout::Sqlite
+    }
+
+    /// Whether a `NULL` or omitted defaultless value for a rowid-alias primary
+    /// key column must fail with a `NOT NULL` constraint error rather than
+    /// auto-generating a rowid (INSERT) or raising `datatype mismatch`
+    /// (UPDATE / UPSERT).
+    fn forbids_null_rowid_alias(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

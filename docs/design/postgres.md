@@ -756,6 +756,47 @@ RENAME COLUMN, ALTER's rewrites); ADD COLUMN and DROP COLUMN (`Dialect::format_a
 and VACUUM's replay (`Dialect::table_sql_for_replay`) refuse a PostgreSQL table with a typed error
 until they carry it.
 
+**Signed integer primary keys alias `rowid` with zero `sqlite_autoindex`** (lane W2-pg-rowid-pk).
+SQLite only treats literal `INTEGER PRIMARY KEY` as a `rowid` alias, so `CREATE TABLE items (id BIGINT PRIMARY KEY, ...)`
+previously allocated a redundant `sqlite_autoindex_items_1` B-tree: every PK lookup paid two B-tree
+descents instead of one, every write maintained an extra index, and `SELECT id FROM items WHERE body LIKE ? ORDER BY id LIMIT 20`
+walked `sqlite_autoindex_items_1` doing random table seeks.
+
+- **Layout rule (`PrimaryKeyLayout::Postgres`, `crates/engine/schema.rs`).** Newly created PostgreSQL
+  tables with a single-column ascending `PRIMARY KEY` of a signed integer type (`SMALLINT`/`INT2`,
+  `INTEGER`/`INT`/`INT4`, `BIGINT`/`INT8`, non-array, non-composite, non-`DESC`, non-`WITHOUT ROWID`,
+  resolved through `amphora_pg_catalog::column_type`) set `ColDefFlags::RowIdAlias` and create no PK
+  `sqlite_autoindex` (`collect_autoindexes` in `crates/engine/translate/schema.rs`). `SqliteDialect`
+  keeps `PrimaryKeyLayout::Sqlite` unchanged.
+- **Stored tag and legacy compatibility (`crates/engine/dialect/postgres.rs`).** When
+  `PrimaryKeyLayout::Postgres` differs from legacy SQLite layout (such as `BIGINT`/`INT8`/`INT`/`INT4`/`SMALLINT`/`INT2`
+  single-column ASC PKs, or table-level `PRIMARY KEY (id DESC)` on `INTEGER`), `PostgresDialect`
+  writes `/* pg_class.oid <oid>; pk=pg */ ` in `sqlite_schema.sql` and preserves it across rewrites
+  (`format_rewritten_table_sql`). Pre-existing untagged tables load under
+  `PrimaryKeyLayout::PostgresLegacy` so existing `sqlite_autoindex_<table>_1` B-trees remain attached
+  and continue reading stored column values instead of `rowid`. Older binaries fail closed because
+  `"16384; pk=pg".parse::<u32>()` rejects the tag; unknown tags likewise fail closed with
+  `LimboError::Corrupt`.
+- **PostgreSQL `NOT NULL` semantics (`23502`).** Both `PrimaryKeyLayout::Postgres` and
+  `PrimaryKeyLayout::PostgresLegacy` mark every `PRIMARY KEY` column `NOT NULL`. With
+  `Dialect::forbids_null_rowid_alias() == true`, `INSERT` (`crates/engine/translate/insert.rs`),
+  `ON CONFLICT DO UPDATE` (`crates/engine/translate/upsert.rs`), and `UPDATE`
+  (`crates/engine/translate/emitter/update.rs`) never auto-generate a `rowid` on `NULL` or omitted
+  defaultless PKs and never raise `datatype mismatch` on `SET pk = NULL`: they evaluate a PK `DEFAULT`
+  when omitted and raise `NOT NULL constraint failed: <table>.<col>` (`SQLITE_CONSTRAINT_NOTNULL`,
+  mapped to SQLSTATE `23502` by `crates/amphora/src/postgres/execute.rs`). Tables without a PK keep
+  internal rowid generation via `Dialect::next_rowid`.
+- **Evidence.** Verified by `crates/engine/tests/pg_rowid_pk.rs` (`EXPLAIN QUERY PLAN` showing
+  `SEARCH ... USING INTEGER PRIMARY KEY (rowid=?)` and sequential `SCAN` across all signed integer
+  PK spellings, `NOT NULL` on INSERT/INSERT...SELECT/UPSERT/UPDATE/triggers, integer min/max
+  boundaries, FK/RETURNING/RENAME/catalog parity, SQLite invariance, and legacy on-disk DB reopen),
+  `dialect::postgres::tests::pg_stored_pk_tag_parses_and_fails_closed`, and
+  `schema::tests::test_pg_primary_key_layout_rowid_alias_and_not_null`.
+- **Falsified by.** Any newly created PostgreSQL single-column ascending signed integer PK creating
+  a `sqlite_autoindex`; any `NULL` or omitted defaultless PG PK write succeeding or raising
+  `datatype mismatch` instead of `NOT NULL` (`23502`); any behavior change under `SqliteDialect`; or
+  any legacy untagged on-disk PostgreSQL table reading `rowid` instead of its stored PK column.
+
 Served so far (`crates/engine/pg_catalog_vtab.rs`): `pg_namespace`, `pg_type`, `pg_class`,
 `pg_attribute`, `pg_partitioned_table` and `pg_inherits` (the last two empty), each scan reading
 `sqlite_schema` through the connection's transaction. A name in `pg_catalog` resolves against 19's own definitions of

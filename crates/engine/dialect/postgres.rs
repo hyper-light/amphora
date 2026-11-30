@@ -11,7 +11,7 @@
 
 use crate::function::Func;
 use crate::pg_catalog_vtab::{PgCatalog, PgCatalogTable};
-use crate::schema::{BTreeTable, Schema};
+use crate::schema::{BTreeTable, PrimaryKeyLayout, Schema};
 use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::{Arc, Mutex};
 use crate::{Connection, LimboError, Numeric, Value};
@@ -25,9 +25,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// What follows the prefix in a stored definition: `/* pg_class.oid <oid> */ `.
+/// What follows the prefix in a stored definition: `/* pg_class.oid <oid> */ ` or
+/// `/* pg_class.oid <oid>; pk=pg */ ` when the table's on-disk primary-key layout uses
+/// [`PrimaryKeyLayout::Postgres`] instead of legacy SQLite autoindex layout.
 const OID_OPEN: &str = "/* pg_class.oid ";
 const OID_CLOSE: &str = " */ ";
+const PG_PK_TAG: &str = "; pk=pg";
 
 /// The PostgreSQL dialect.
 pub struct PostgresDialect {
@@ -92,9 +95,14 @@ impl PostgresDialect {
     }
 }
 
-/// A stored definition's `pg_class` OID and the table definition after it, or `None` for text
-/// without the PostgreSQL prefix (the engine's own tables, which have no OID).
-pub(crate) fn split_stored(sql: &str) -> crate::Result<Option<(u32, &str)>> {
+/// Parsed header metadata and canonical `CREATE TABLE` body of a stored PostgreSQL table row.
+struct StoredTableSql<'a> {
+    oid: u32,
+    pk_layout: PrimaryKeyLayout,
+    definition: &'a str,
+}
+
+fn parse_stored(sql: &str) -> crate::Result<Option<StoredTableSql<'_>>> {
     let Some(rest) = sql.strip_prefix(super::POSTGRES_TABLE_SQL_PREFIX) else {
         return Ok(None);
     };
@@ -103,12 +111,26 @@ pub(crate) fn split_stored(sql: &str) -> crate::Result<Option<(u32, &str)>> {
             "malformed database schema: no pg_class OID in {sql}"
         ))
     };
-    let (oid, definition) = rest
+    let (header, definition) = rest
         .strip_prefix(OID_OPEN)
         .and_then(|r| r.split_once(OID_CLOSE))
         .ok_or_else(corrupt)?;
-    let oid = oid.parse::<u32>().map_err(|_| corrupt())?;
-    Ok(Some((oid, definition)))
+    let (oid_str, pk_layout) = match header.strip_suffix(PG_PK_TAG) {
+        Some(oid_str) => (oid_str, PrimaryKeyLayout::Postgres),
+        None => (header, PrimaryKeyLayout::PostgresLegacy),
+    };
+    let oid = oid_str.parse::<u32>().map_err(|_| corrupt())?;
+    Ok(Some(StoredTableSql {
+        oid,
+        pk_layout,
+        definition,
+    }))
+}
+
+/// A stored definition's `pg_class` OID and the table definition after it, or `None` for text
+/// without the PostgreSQL prefix (the engine's own tables, which have no OID).
+pub(crate) fn split_stored(sql: &str) -> crate::Result<Option<(u32, &str)>> {
+    Ok(parse_stored(sql)?.map(|stored| (stored.oid, stored.definition)))
 }
 
 /// The `pg_class` OIDs of the tables `conn`'s transaction sees, sorted: read from `sqlite_schema`,
@@ -130,12 +152,45 @@ fn live_oids(conn: &Arc<Connection>) -> crate::Result<Vec<u32>> {
     Ok(oids)
 }
 
-/// The stored definition of a table with `oid`.
-fn stored(oid: u32, definition: &str) -> String {
+/// The stored definition of a table with `oid` and primary-key layout tag.
+fn stored(oid: u32, pk_layout: PrimaryKeyLayout, definition: &str) -> String {
+    let tag = match pk_layout {
+        PrimaryKeyLayout::Postgres => PG_PK_TAG,
+        PrimaryKeyLayout::Sqlite | PrimaryKeyLayout::PostgresLegacy => "",
+    };
     format!(
-        "{}{OID_OPEN}{oid}{OID_CLOSE}{definition}",
+        "{}{OID_OPEN}{oid}{tag}{OID_CLOSE}{definition}",
         super::POSTGRES_TABLE_SQL_PREFIX
     )
+}
+
+/// Whether a newly created PostgreSQL table's on-disk PK layout differs from
+/// legacy SQLite layout (and therefore requires the `; pk=pg` header tag so
+/// reopen uses [`PrimaryKeyLayout::Postgres`] while untagged legacy tables
+/// keep [`PrimaryKeyLayout::PostgresLegacy`]).
+fn created_pk_layout(
+    tbl_name: &ast::QualifiedName,
+    body: &ast::CreateTableBody,
+) -> crate::Result<PrimaryKeyLayout> {
+    let pg = crate::schema::create_table_with_layout(
+        tbl_name.name.as_str(),
+        body,
+        0,
+        PrimaryKeyLayout::Postgres,
+    )?;
+    let legacy = crate::schema::create_table_with_layout(
+        tbl_name.name.as_str(),
+        body,
+        0,
+        PrimaryKeyLayout::PostgresLegacy,
+    )?;
+    if pg.get_rowid_alias_column().map(|(i, _)| i)
+        != legacy.get_rowid_alias_column().map(|(i, _)| i)
+    {
+        Ok(PrimaryKeyLayout::Postgres)
+    } else {
+        Ok(PrimaryKeyLayout::PostgresLegacy)
+    }
 }
 
 /// A table's definition in the engine's canonical text, its columns' types checked to be
@@ -216,7 +271,12 @@ impl super::Dialect for PostgresDialect {
     }
 
     fn parse_table_sql(&self, sql: &str, root_page: i64) -> crate::Result<BTreeTable> {
-        BTreeTable::from_sql(self.definition(sql)?, root_page)
+        match parse_stored(sql)? {
+            Some(stored) => {
+                BTreeTable::from_sql_with_layout(stored.definition, root_page, stored.pk_layout)
+            }
+            None => BTreeTable::from_sql(sql, root_page),
+        }
     }
 
     fn parse_table_sql_ast(&self, sql: &str) -> crate::Result<ast::Stmt> {
@@ -262,7 +322,12 @@ impl super::Dialect for PostgresDialect {
         if crate::schema::is_system_table(tbl_name.name.as_str()) {
             return Ok(definition);
         }
-        Ok(stored(self.allocate_oid(&live_oids(conn)?)?, &definition))
+        let pk_layout = created_pk_layout(tbl_name, body)?;
+        Ok(stored(
+            self.allocate_oid(&live_oids(conn)?)?,
+            pk_layout,
+            &definition,
+        ))
     }
 
     fn next_rowid(
@@ -301,8 +366,8 @@ impl super::Dialect for PostgresDialect {
             ));
         };
         let definition = definition_sql(tbl_name, body)?;
-        Ok(match split_stored(stored_sql)? {
-            Some((oid, _)) => stored(oid, &definition),
+        Ok(match parse_stored(stored_sql)? {
+            Some(existing) => stored(existing.oid, existing.pk_layout, &definition),
             None => definition,
         })
     }
@@ -363,6 +428,18 @@ impl super::Dialect for PostgresDialect {
             Some(value) => to_engine(function.result, &value),
             None => Ok(Value::Null),
         }
+    }
+
+    fn new_table_pk_layout(&self, tbl_name: &str) -> PrimaryKeyLayout {
+        if crate::schema::is_system_table(tbl_name) {
+            PrimaryKeyLayout::Sqlite
+        } else {
+            PrimaryKeyLayout::Postgres
+        }
+    }
+
+    fn forbids_null_rowid_alias(&self) -> bool {
+        true
     }
 }
 
@@ -883,5 +960,74 @@ mod tests {
             16387,
             "gone took 16385 and checkpointed 16386, so neither comes back"
         );
+    }
+
+    #[test]
+    fn pg_stored_pk_tag_parses_and_fails_closed() {
+        use super::{parse_stored, split_stored, PG_PK_TAG};
+        use crate::dialect::POSTGRES_TABLE_SQL_PREFIX;
+        use crate::schema::PrimaryKeyLayout;
+
+        // Pre-commit readers parse the header as u32 and therefore fail closed on `; pk=pg`.
+        assert!(format!("16384{PG_PK_TAG}").parse::<u32>().is_err());
+
+        let legacy_sql = format!(
+            "{POSTGRES_TABLE_SQL_PREFIX}/* pg_class.oid 16384 */ CREATE TABLE t (id BIGINT PRIMARY KEY)"
+        );
+        let legacy = parse_stored(&legacy_sql).unwrap().unwrap();
+        assert_eq!(legacy.oid, 16384);
+        assert_eq!(legacy.pk_layout, PrimaryKeyLayout::PostgresLegacy);
+        assert_eq!(legacy.definition, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+        assert_eq!(
+            split_stored(&legacy_sql).unwrap(),
+            Some((16384, "CREATE TABLE t (id BIGINT PRIMARY KEY)"))
+        );
+
+        let tagged_sql = format!(
+            "{POSTGRES_TABLE_SQL_PREFIX}/* pg_class.oid 16385{PG_PK_TAG} */ CREATE TABLE t (id BIGINT PRIMARY KEY)"
+        );
+        let tagged = parse_stored(&tagged_sql).unwrap().unwrap();
+        assert_eq!(tagged.oid, 16385);
+        assert_eq!(tagged.pk_layout, PrimaryKeyLayout::Postgres);
+        assert_eq!(tagged.definition, "CREATE TABLE t (id BIGINT PRIMARY KEY)");
+        assert_eq!(
+            split_stored(&tagged_sql).unwrap(),
+            Some((16385, "CREATE TABLE t (id BIGINT PRIMARY KEY)"))
+        );
+
+        // Unknown or duplicate tags must fail closed with Corrupt.
+        for bad in [
+            format!("{POSTGRES_TABLE_SQL_PREFIX}/* pg_class.oid 16384; unknown */ CREATE TABLE t (id BIGINT)"),
+            format!("{POSTGRES_TABLE_SQL_PREFIX}/* pg_class.oid 16384{PG_PK_TAG}; extra */ CREATE TABLE t (id BIGINT)"),
+            format!("{POSTGRES_TABLE_SQL_PREFIX}/* pg_class.oid bad{PG_PK_TAG} */ CREATE TABLE t (id BIGINT)"),
+        ] {
+            assert!(
+                matches!(parse_stored(&bad), Err(crate::LimboError::Corrupt(_))),
+                "must fail closed on malformed header: {bad}"
+            );
+        }
+
+        // Plain non-PK and INTEGER PRIMARY KEY tables keep the untagged header byte-identical.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tags.db");
+        let (_db, conn) = open(path.to_str().unwrap());
+        conn.execute("CREATE TABLE plain (a int4)").unwrap();
+        conn.execute("CREATE TABLE ipk (id integer PRIMARY KEY)")
+            .unwrap();
+        conn.execute("CREATE TABLE bpk (id bigint PRIMARY KEY)")
+            .unwrap();
+        let stored_sql = |name: &str| {
+            text(
+                &query(
+                    &conn,
+                    &format!(
+                        "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = '{name}'"
+                    ),
+                )[0][0],
+            )
+        };
+        assert!(!stored_sql("plain").contains(PG_PK_TAG));
+        assert!(!stored_sql("ipk").contains(PG_PK_TAG));
+        assert!(stored_sql("bpk").contains(PG_PK_TAG));
     }
 }
