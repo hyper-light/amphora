@@ -5,7 +5,7 @@ use amphora_engine_parser::ast::{self, SortOrder};
 
 use crate::{
     emit_explain,
-    schema::{Index, IndexColumn, PseudoCursorType, Schema},
+    schema::{Index, IndexColumn, PseudoCursorType, Schema, Table},
     translate::{
         collate::{resolve_comparison_collseq_with_symbols, CollationSeq},
         group_by::is_orderby_agg_or_const,
@@ -601,6 +601,49 @@ impl EmitOrderBy {
             None
         };
 
+        // Amphora: only the rows the LIMIT (and OFFSET) can return need keeping; the sorter
+        // reads how many at its first insert, after the LIMIT is evaluated
+        // (docs/design/executor.md, decision 5).
+        let limit_reg = t_ctx
+            .limit_ctx
+            .as_ref()
+            .map(|limit| t_ctx.reg_limit_offset_sum.unwrap_or(limit.reg_limit));
+        // A row whose key can't enter the kept rows is dropped before its other columns are read.
+        // Only reads of a stored or a FROM subquery's column are passed over: what else the row's
+        // columns compute (a virtual table's column runs its module) may fail or have effects,
+        // which every row must show as it would without the LIMIT.
+        let plain_read = |expr: &ast::Expr| match expr {
+            ast::Expr::Column { table, .. } | ast::Expr::RowId { table, .. } => plan
+                .table_references
+                .find_table_by_internal_id(*table)
+                .is_some_and(|(_, table)| {
+                    matches!(table, Table::BTree(_) | Table::FromClauseSubquery(_))
+                }),
+            _ => false,
+        };
+        let rejected_label = match limit_reg {
+            Some(_)
+                if !*use_heap_sort
+                    && !sort_metadata.has_sequence
+                    && matches!(plan.distinctness, Distinctness::NonDistinct)
+                    && result_columns
+                        .iter()
+                        .zip(sort_metadata.remappings.iter())
+                        .filter(|(_, remapping)| !remapping.deduplicated)
+                        .all(|(rc, _)| plain_read(&rc.expr)) =>
+            {
+                let label = program.allocate_label();
+                program.emit_insn(Insn::SorterRejects {
+                    cursor_id: *sort_cursor,
+                    key_reg: start_reg,
+                    key_count: order_by_len,
+                    target_pc: label,
+                });
+                Some(label)
+            }
+            _ => None,
+        };
+
         let mut cur_reg = start_reg + order_by_len;
         if sort_metadata.has_sequence {
             program.emit_insn(Insn::Sequence {
@@ -711,13 +754,6 @@ impl EmitOrderBy {
             });
             program.preassign_label_to_next_insn(skip_label.unwrap());
         } else {
-            // Amphora: only the rows the LIMIT (and OFFSET) can return need keeping; the sorter
-            // reads how many at its first insert, after the LIMIT is evaluated
-            // (docs/design/executor.md, decision 5).
-            let limit_reg = t_ctx
-                .limit_ctx
-                .as_ref()
-                .map(|limit| t_ctx.reg_limit_offset_sum.unwrap_or(limit.reg_limit));
             sorter_insert(
                 program,
                 start_reg,
@@ -726,6 +762,9 @@ impl EmitOrderBy {
                 *reg_sorter_data,
                 limit_reg,
             );
+            if let Some(label) = rejected_label {
+                program.preassign_label_to_next_insn(label);
+            }
         }
         Ok(())
     }

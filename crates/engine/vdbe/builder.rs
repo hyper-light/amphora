@@ -2041,6 +2041,7 @@ impl ProgramBuilder {
                 Insn::IdxLE { target_pc, .. } => resolve(target_pc, "IdxLE")?,
                 Insn::IdxGT { target_pc, .. } => resolve(target_pc, "IdxGT")?,
                 Insn::IdxLT { target_pc, .. } => resolve(target_pc, "IdxLT")?,
+                Insn::SorterRejects { target_pc, .. } => resolve(target_pc, "SorterRejects")?,
                 Insn::IndexMethodQuery { pc_if_empty, .. } => {
                     resolve(pc_if_empty, "IndexMethodQuery")?;
                 }

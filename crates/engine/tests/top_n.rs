@@ -5,7 +5,8 @@
 //! latency).
 
 use amphora_engine::{
-    ConnectOpts, Connection, Database, DatabaseOpts, OpenOptions, PlatformIO, SqliteDialect, Value,
+    ConnectOpts, Connection, Database, DatabaseOpts, Dialect, OpenOptions, PlatformIO,
+    PostgresDialect, SqliteDialect, Value,
 };
 use std::num::NonZero;
 use std::sync::Arc;
@@ -52,7 +53,7 @@ fn table(conn: &Arc<Connection>) {
 
 /// Do: for ORDER BYs ascending and descending, NULLs first and last, under NOCASE, on two keys and
 /// on an expression, with DISTINCT and over a GROUP BY, each with LIMITs and OFFSETs from 1 row to
-/// all of them (and past the most a sorter keeps): ask for the rows with the LIMIT, and for the
+/// all of them (and past every row): ask for the rows with the LIMIT, and for the
 /// whole ordering. Expect: the limited answer is the whole ordering's rows from the OFFSET on, as
 /// many as the LIMIT, ties in the same order.
 #[test]
@@ -102,6 +103,172 @@ fn rows_ordered_with_a_limit_are_the_first_rows_of_the_whole_ordering() {
             "{whole_sql} LIMIT 0"
         );
     }
+}
+
+/// Do: under the SQLite and the PostgreSQL dialect, shrink the sorter's buffer to 1 KiB
+/// (`PRAGMA cache_size = -1`), so the rows a LIMIT of 200 or 1,000 keeps (some 15 bytes each)
+/// outgrow it, and ask for total orderings (ties broken by `id`) with LIMITs and OFFSETs from 1 row
+/// to past every row, and for the whole ordering. Expect: each limited answer is the whole
+/// ordering's rows from the OFFSET on, as many as the LIMIT: a bound the buffer can't hold sorts
+/// every row, spilling, and loses none (docs/design/executor.md, decision 5).
+#[test]
+fn a_limit_past_the_sorters_buffer_still_answers_the_first_rows_of_the_whole_ordering() {
+    for dialect in ["sqlite", "postgres"] {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_with(dir.path(), dialect);
+        table(&conn);
+        conn.execute("PRAGMA cache_size = -1").unwrap();
+        for whole_sql in [
+            "SELECT id, w, h FROM t ORDER BY w DESC, h, id",
+            "SELECT id, v FROM t ORDER BY v DESC NULLS FIRST, id",
+            "SELECT id, h FROM t ORDER BY h COLLATE NOCASE, id DESC",
+        ] {
+            let whole = rows(&conn, whole_sql);
+            for (limit, offset) in [(1, 0), (50, 0), (200, 15), (1_000, 0), (1_000, 2_500)] {
+                let got = rows(&conn, &format!("{whole_sql} LIMIT {limit} OFFSET {offset}"));
+                let from = offset.min(whole.len());
+                let to = (from + limit).min(whole.len());
+                assert_eq!(
+                    got,
+                    whole[from..to],
+                    "{dialect}: {whole_sql} LIMIT {limit} OFFSET {offset}"
+                );
+            }
+        }
+    }
+}
+
+/// The opcodes of `sql`'s program, in order, with each one's p2.
+fn opcodes(conn: &Arc<Connection>, sql: &str) -> Vec<(String, i64)> {
+    rows(conn, &format!("EXPLAIN {sql}"))
+        .iter()
+        .map(|r| {
+            let name = match &r[1] {
+                Value::Text(t) => t.as_str().to_string(),
+                other => panic!("opcode {other:?}"),
+            };
+            let p2 = match &r[3] {
+                Value::Numeric(amphora_engine::Numeric::Integer(n)) => *n,
+                other => panic!("p2 {other:?}"),
+            };
+            (name, p2)
+        })
+        .collect()
+}
+
+/// 2,000 items: price in 0..25 with ties (and NULL one row in 40), name a word in either case,
+/// body 200 bytes.
+fn items(conn: &Arc<Connection>) {
+    conn.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, price REAL, name TEXT, body TEXT)",
+    )
+    .unwrap();
+    let words = ["ant", "Ant", "bee", "BEE", "cat"];
+    conn.execute("BEGIN").unwrap();
+    for id in 1..=2_000i64 {
+        let price = if id % 40 == 0 {
+            "NULL".to_string()
+        } else {
+            ((id * 7919) % 25).to_string()
+        };
+        let name = words[(id % 5) as usize];
+        let body = format!("{id:0>200}");
+        conn.execute(format!(
+            "INSERT INTO items VALUES ({id}, {}, {price}, '{name}', '{body}')",
+            id % 10
+        ))
+        .unwrap();
+    }
+    conn.execute("COMMIT").unwrap();
+}
+
+/// Do: under the SQLite and the PostgreSQL dialect, explain the suite's `sort_wide_unindexed`
+/// shape, an ORDER BY of three keys with a LIMIT whose other column is a wide `body`, and ask for
+/// it, with its ties on price and on (price, name), NULLs first and last and NOCASE, against the
+/// whole ordering. Expect: the program asks the sorter whether the row's key can be kept
+/// (`SorterRejects`) before it reads `body` (the table's column 4), jumping past `body`, the
+/// record and the insert; and every answer is the whole ordering's rows at its OFFSET.
+#[test]
+fn a_row_whose_key_cant_be_kept_is_dropped_before_its_other_columns_are_read() {
+    for dialect in ["sqlite", "postgres"] {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_with(dir.path(), dialect);
+        items(&conn);
+        let sql = "SELECT id, price, name, body FROM items ORDER BY price DESC, name, id LIMIT 50";
+        let program = opcodes(&conn, sql);
+        let rejects = program
+            .iter()
+            .position(|(op, _)| op == "SorterRejects")
+            .unwrap_or_else(|| panic!("{dialect}: no SorterRejects in {program:?}"));
+        let body = program
+            .iter()
+            .position(|(op, p2)| op == "Column" && *p2 == 4)
+            .unwrap_or_else(|| panic!("{dialect}: no read of body in {program:?}"));
+        assert!(rejects < body, "{dialect}: {program:?}");
+        let insert = program
+            .iter()
+            .position(|(op, _)| op == "SorterInsert")
+            .unwrap();
+        assert!(
+            usize::try_from(program[rejects].1).unwrap() > insert,
+            "{dialect}: SorterRejects jumps past the insert: {program:?}"
+        );
+        for whole_sql in [
+            "SELECT id, price, name, body FROM items ORDER BY price DESC, name, id",
+            "SELECT id, price, body FROM items ORDER BY price DESC NULLS FIRST, id",
+            "SELECT id, name, body FROM items ORDER BY price NULLS LAST, name COLLATE NOCASE, id DESC",
+            "SELECT body, id FROM items WHERE grp = 3 ORDER BY price DESC, id",
+        ] {
+            let whole = rows(&conn, whole_sql);
+            for (limit, offset) in [(1, 0), (20, 0), (50, 7), (300, 1_900), (5_000, 0)] {
+                let got = rows(&conn, &format!("{whole_sql} LIMIT {limit} OFFSET {offset}"));
+                let from = offset.min(whole.len());
+                let to = (from + limit).min(whole.len());
+                assert_eq!(
+                    got,
+                    whole[from..to],
+                    "{dialect}: {whole_sql} LIMIT {limit} OFFSET {offset}"
+                );
+            }
+        }
+    }
+}
+
+/// Do: explain ORDER BYs whose other columns call a function (one that changes between calls, one
+/// that can fail) or read a virtual table's column (its module's code), one with DISTINCT and one
+/// with no LIMIT. Expect: none asks the sorter to drop a row before its columns are computed, so
+/// every row computes them as it would without the LIMIT.
+#[test]
+fn a_row_computing_more_than_column_reads_computes_them_before_the_sorter_decides() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = open(dir.path());
+    items(&conn);
+    for sql in [
+        "SELECT id, random() FROM items ORDER BY price LIMIT 5",
+        "SELECT id, abs(grp - 3) FROM items ORDER BY price LIMIT 5",
+        "SELECT id, length(body) FROM items ORDER BY price LIMIT 5",
+        "SELECT DISTINCT grp, name FROM items ORDER BY grp LIMIT 5",
+        "SELECT id, body FROM items ORDER BY price",
+        "SELECT s.value, i.body FROM generate_series(1, 9) s JOIN items i ON i.id = s.value \
+         ORDER BY i.price LIMIT 3",
+    ] {
+        let program = opcodes(&conn, sql);
+        assert!(
+            !program.iter().any(|(op, _)| op == "SorterRejects"),
+            "{sql}: {program:?}"
+        );
+    }
+}
+
+fn open_with(dir: &std::path::Path, dialect: &str) -> Arc<Connection> {
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let dialect: Arc<dyn Dialect> = match dialect {
+        "postgres" => Arc::new(PostgresDialect::new()),
+        _ => Arc::new(SqliteDialect),
+    };
+    let options = OpenOptions::new(dialect).db_opts(DatabaseOpts::new());
+    let db = Database::open(io, dir.join("t.db").to_str().unwrap(), options).unwrap();
+    db.connect(ConnectOpts::new()).unwrap()
 }
 
 /// Do: a LIMIT and an OFFSET bound as parameters. Expect: the whole ordering's rows they name.

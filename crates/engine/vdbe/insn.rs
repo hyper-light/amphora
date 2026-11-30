@@ -1662,9 +1662,20 @@ pub enum Insn {
         cursor_id: CursorID,
         record_reg: usize,
         /// Amphora: a register holding the most rows the sorter's reader will take (an ORDER BY's
-        /// LIMIT plus its OFFSET), read at the first insert: within [`crate::vdbe::sorter::MAX_KEPT`]
-        /// the sorter keeps only that many (`docs/design/executor.md`, decision 5).
+        /// LIMIT plus its OFFSET), read at the first insert: the sorter keeps only that many while
+        /// their payload fits its buffer (`docs/design/executor.md`, decision 5).
         limit_reg: Option<usize>,
+    },
+
+    /// Amphora: jumps to `target_pc` if the sorter would drop a row whose sort key is in
+    /// `key_reg..key_reg + key_count`: it keeps only its limit's rows, holds that many, and the
+    /// key doesn't order before the worst of them. The jump passes over the row's other columns,
+    /// its record and its `SorterInsert` (`docs/design/executor.md`, decision 5).
+    SorterRejects {
+        cursor_id: CursorID,
+        key_reg: usize,
+        key_count: usize,
+        target_pc: BranchOffset,
     },
 
     /// `cursor_id` is a sorter cursor. This instruction compares a prefix of the record blob in register `sorted_record_reg`
@@ -2811,6 +2822,7 @@ impl InsnVariants {
             InsnVariants::AggFinal | InsnVariants::AggValue => execute::op_agg_final,
             InsnVariants::SorterOpen => execute::op_sorter_open,
             InsnVariants::SorterInsert => execute::op_sorter_insert,
+            InsnVariants::SorterRejects => execute::op_sorter_rejects,
             InsnVariants::SorterSort => execute::op_sorter_sort,
             InsnVariants::SorterData => execute::op_sorter_data,
             InsnVariants::SorterNext => execute::op_sorter_next,

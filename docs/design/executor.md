@@ -163,14 +163,44 @@ slower than the sorted one on the suite.
 
 **Decision.** An ORDER BY whose output a LIMIT cuts tells its sorter where the LIMIT (plus any
 OFFSET) is: the register that holds it once evaluated, before the first row arrives (`SorterInsert`'s
-`limit_reg`). At the first insert, a count from 1 to 65,536 (`MAX_KEPT`) makes the sorter keep only
-that many rows, in a max-heap: a row enters while fewer are kept, or when its key orders before the
-worst kept row's (compared from its decoded key, with no copy), which then leaves; the rest are
-dropped as they arrive. Each kept row carries its arrival number, so rows that tie keep arrival order,
-which is what the stable sort of every row gives them. The sort and the reads after it are the
-sorter's own, OFFSET and LIMIT applied as before. A larger count, none, or a negative one (no limit)
-sorts every row as before. DISTINCT deduplicates before the insert and a GROUP BY's groups arrive
-through its output subroutine, so both keep their top rows the same way.
+`limit_reg`). At the first insert, a positive count makes the sorter keep only that many rows, in a
+max-heap: a row enters while fewer are kept, or when its key orders before the worst kept row's
+(compared from its decoded key, with no copy), which then leaves; the rest are dropped as they
+arrive. Each kept row carries its arrival number, so rows that tie keep arrival order, which is what
+the stable sort of every row gives them. The sort and the reads after it are the sorter's own, OFFSET
+and LIMIT applied as before. None, or a negative count (no limit), sorts every row as before.
+DISTINCT deduplicates before the insert and a GROUP BY's groups arrive through its output
+subroutine, so both keep their top rows the same way.
+
+The heap's bound is bytes, not a count: the kept rows' payload is charged to the sorter's buffer,
+the memory the whole sort may hold before it spills (`PRAGMA cache_size`: its KiB when negative,
+its pages times the page size when positive; `op_sorter_open`). A row whose keeping would take the
+kept payload past the buffer ends the keeping (`Sorter::unbound`): the kept rows move into the
+buffer in the order they arrived, and they and every later row are sorted as they would have been
+without a limit, spilling to files past the buffer. No row is lost: every row the heap had dropped
+already had LIMIT rows ordered before it among those kept. So a LIMIT of any size keeps a heap when
+its rows fit the memory the sort was given, and one whose rows don't costs what the whole sort
+costs (`vdbe/sorter.rs`, `a_limit_whose_rows_fit_the_buffer_is_kept_whatever_its_count`,
+`a_limit_whose_rows_outgrow_the_buffer_sorts_every_row_with_the_same_answer`; `tests/top_n.rs`,
+`a_limit_past_the_sorters_buffer_still_answers_the_first_rows_of_the_whole_ordering`). It replaced
+a count of 65,536 rows picked for every row size: a LIMIT of 100,000 five-byte rows sorted every
+row, while 65,536 rows of a wide payload could pass the buffer.
+
+A row the heap would drop is dropped before the rest of it is computed. The ORDER BY's keys are
+computed first, into their registers; then `SorterRejects` asks the sorter whether a row with that
+key would be kept (`Sorter::rejects`: it keeps its limit's rows, holds that many, and the key
+doesn't order before the worst of them, by the same comparison a kept row is offered with), and if
+not it jumps past the row's other columns, its `MakeRecord` and its `SorterInsert`, the row counted
+as offered. So the suite's `sort_wide_unindexed` (`ORDER BY price DESC, name, id LIMIT 50` over
+`body`) reads `body`, builds a record and copies it only for the rows that enter the top 50. The
+jump is coded only where every other column of the row is a plain column read (`order_by.rs`):
+a row whose columns call a function (a volatile one such as `random()` or `nextval`, or one that
+can fail), and an ORDER BY under DISTINCT or with a sequence column (a GROUP BY's), computes them
+for every row as before, so what they do and the errors they raise stay what they were
+(`tests/top_n.rs`, `a_row_whose_key_cant_be_kept_is_dropped_before_its_other_columns_are_read`,
+`a_row_computing_more_than_column_reads_computes_them_before_the_sorter_decides`). Keys are still
+computed whole before the question; a leading key that already loses is not yet asked about before
+the later keys are computed.
 
 **Why.** Every ordered row went into the sorter, sorted with every other (spilled to files past the
 sorter's memory), to emit a few. The engine had a heap for this (an ephemeral index the old row left
@@ -183,10 +213,17 @@ top 10, 5 and 10.
 **Sources.** PostgreSQL's bounded heap sort (`src/backend/utils/sort/tuplesort.c`,
 `tuplesort_set_bound`; EXPLAIN's "Sort Method: top-N heapsort"), used for a sort a LIMIT bounds, over
 a scan's or an aggregate's output alike. SQLite's sorter limit (`src/select.c`, `pushOntoSorter`:
-with a LIMIT, past LIMIT+OFFSET rows it deletes the last before each insert).
+with a LIMIT, past LIMIT+OFFSET rows it deletes the last before each insert). For reading a row's
+other columns only once it is kept: SQLite's `SQLITE_ENABLE_SORTER_REFERENCES`
+(https://sqlite.org/compile.html: the sorter's records carry a rowid in place of large output
+columns, read after the sort), and PostgreSQL's `make_sort_input_target`
+(`src/backend/optimizer/plan/planner.c`: with a LIMIT, the target list's expensive and volatile
+expressions are computed above the Sort, for the rows it returns). Amphora keeps a volatile or
+fallible column computed for every row, as SQLite does without the option.
 
 **Falsified by.** An ordered, limited answer that differs from the whole ordering's rows at its OFFSET;
-a limited ORDER BY slower than the whole sort on the suite.
+a limited ORDER BY slower than the whole sort on the suite; a bounded sorter whose kept rows hold
+more payload bytes than its buffer.
 
 ## 6. A subquery runs where it is read
 

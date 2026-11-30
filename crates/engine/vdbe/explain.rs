@@ -1510,6 +1510,24 @@ pub fn insn_to_row(
                     None => format!("key=r[{record_reg}]"),
                 },
             ),
+            Insn::SorterRejects {
+                cursor_id,
+                key_reg,
+                key_count,
+                target_pc,
+            } => (
+                "SorterRejects",
+                i64::try_from(*cursor_id).unwrap_or(i64::MAX),
+                i64::from(target_pc.as_debug_int()),
+                i64::try_from(*key_reg).unwrap_or(i64::MAX),
+                Value::from_i64(i64::try_from(*key_count).unwrap_or(i64::MAX)),
+                0,
+                format!(
+                    "if key=r[{key_reg}..{}] can't be kept goto {}",
+                    key_reg.saturating_add(*key_count),
+                    target_pc.as_debug_int()
+                ),
+            ),
             Insn::SorterSort {
                 cursor_id,
                 pc_if_empty,

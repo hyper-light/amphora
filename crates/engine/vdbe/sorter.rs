@@ -152,12 +152,6 @@ enum InitChunkHeapState {
     PushChunk { chunk_idx: usize },
 }
 
-/// Amphora: the most rows a sorter keeps when its reader will take only some
-/// (`docs/design/executor.md`, decision 5): an ORDER BY's LIMIT plus OFFSET up to this keeps that
-/// many rows in a heap; a larger one sorts every row as before, spilling to files, rather than hold
-/// that many rows in memory.
-pub const MAX_KEPT: usize = 65_536;
-
 /// Amphora: a row a bounded sorter keeps, and when it arrived: rows that compare equal keep their
 /// arrival order, as the stable sort of every row keeps it.
 struct KeptRecord {
@@ -189,36 +183,68 @@ impl Eq for KeptRecord {}
 
 /// Amphora: the rows a bounded sorter keeps: the first `limit` in sort order of those offered, in a
 /// max-heap, so the worst of them is the one a new row must beat; then, sorted, in reverse output
-/// order (served from the end, as `Sorter::records` are).
+/// order (served from the end, as `Sorter::records` are). Their payload bytes are charged to the
+/// sorter's buffer (`Sorter::max_buffer_size`), the memory the whole sort may hold before it spills.
 struct Kept {
     limit: usize,
     heap: BinaryHeap<KeptRecord>,
     arrived: u64,
+    /// The payload bytes of the rows in `heap`.
+    bytes: usize,
     sorted: Vec<KeptRecord>,
+}
+
+/// Amphora: what a bounded sorter did with a row it was offered.
+#[derive(Debug, PartialEq, Eq)]
+enum Offered {
+    /// Kept, or dropped because `limit` kept rows order before it.
+    Done,
+    /// Keeping it would hold more payload bytes than the sorter's buffer may: nothing changed, and
+    /// the sorter sorts every row from here on.
+    OverBudget,
 }
 
 impl Kept {
     /// Offers `record`: kept if fewer than `limit` are, or if it orders before the worst kept one,
-    /// which then goes. A row that can't be kept is dropped with no copy.
+    /// which then goes, unless the kept rows' payload would then pass `budget` bytes. A row that
+    /// can't be kept is dropped with no copy.
     fn offer(
         &mut self,
         record: &ImmutableRecord,
+        budget: usize,
         key_len: usize,
         index_key_info: &Rc<Vec<KeyInfo>>,
         comparators: &Rc<Vec<Option<SortComparator>>>,
-    ) -> Result<()> {
-        let arrived = self.arrived;
-        self.arrived = self.arrived.saturating_add(1);
-        if self.heap.len() >= self.limit {
+    ) -> Result<Offered> {
+        let payload = record.get_payload();
+        let mut held = self.bytes;
+        let full = self.heap.len() >= self.limit;
+        if full {
             let Some(worst) = self.heap.peek() else {
-                return Ok(());
+                return Ok(Offered::Done);
             };
             if !orders_before(record, key_len, index_key_info, comparators, &worst.record)? {
-                return Ok(());
+                self.arrived = self.arrived.saturating_add(1);
+                return Ok(Offered::Done);
             }
+            held = held
+                .checked_sub(worst.record.record.get_payload().len())
+                .ok_or_else(|| {
+                    LimboError::InternalError(
+                        "a bounded sorter holds fewer bytes than its worst row".to_string(),
+                    )
+                })?;
+        }
+        // Saturation is above every budget, so an overflowing sum is over budget.
+        let after = held.saturating_add(payload.len());
+        if after > budget {
+            return Ok(Offered::OverBudget);
+        }
+        if full {
             self.heap.pop();
         }
-        let payload = record.get_payload();
+        let arrived = self.arrived;
+        self.arrived = self.arrived.saturating_add(1);
         let mut copy = ImmutableRecord::new(payload.len())?;
         copy.start_serialization(payload)?;
         let record = Box::new(BoxedSortableRecord::new(
@@ -228,7 +254,15 @@ impl Kept {
             comparators.clone(),
         )?);
         self.heap.try_push(KeptRecord { record, arrived })?;
-        Ok(())
+        self.bytes = after;
+        Ok(Offered::Done)
+    }
+
+    /// The kept rows in the order they arrived, for a sort of every row to take in.
+    fn into_arrival_order(self) -> Vec<KeptRecord> {
+        let mut rows = self.heap.into_vec();
+        rows.sort_unstable_by_key(|row| row.arrived);
+        rows
     }
 }
 
@@ -253,10 +287,24 @@ fn orders_before(
             None => crate::bail_corrupt_error!("Not enough columns in record"),
         }
     }
-    let (norm_key, norm_decisive) = normalized_first_key(&values, index_key_info, comparators);
+    key_orders_before(&values, index_key_info, comparators, kept)
+}
+
+/// Amphora: whether the sort key `values` orders strictly before `kept`'s, as the boxed records'
+/// comparison orders them.
+fn key_orders_before(
+    values: &[ValueRef],
+    index_key_info: &[KeyInfo],
+    comparators: &[Option<SortComparator>],
+    kept: &BoxedSortableRecord,
+) -> Result<bool> {
+    if kept.deserialization_error.is_some() {
+        return Ok(false);
+    }
+    let (norm_key, norm_decisive) = normalized_first_key(values, index_key_info, comparators);
     let ord = match norm_key.cmp(&kept.norm_key) {
         Ordering::Equal if norm_decisive && kept.norm_decisive => Ordering::Equal,
-        Ordering::Equal => boxed_full_cmp(&values, &kept.key_values, index_key_info, comparators),
+        Ordering::Equal => boxed_full_cmp(values, &kept.key_values, index_key_info, comparators),
         ord => ord,
     };
     Ok(ord == Ordering::Less)
@@ -381,23 +429,53 @@ impl Sorter {
     }
 
     /// Amphora: keeps only the first `limit` rows in sort order from here on (decision 5), if no
-    /// row is in yet and `limit` is within [`MAX_KEPT`]; asked before each insert, decided at the
-    /// first.
+    /// row is in yet; asked before each insert, decided at the first. The kept rows' payload is
+    /// charged to the sorter's buffer: a row that would take it past `max_buffer_size` ends the
+    /// keeping, and every row kept and to come is sorted as it would have been without a limit.
     pub fn limit_to(&mut self, limit: Option<usize>) {
         if self.limit_decided {
             return;
         }
         self.limit_decided = true;
-        if let Some(limit) = limit.filter(|&l| l > 0 && l <= MAX_KEPT) {
+        if let Some(limit) = limit.filter(|&l| l > 0) {
             if self.records.is_empty() && self.chunks.is_empty() {
                 self.kept = Some(Kept {
                     limit,
                     heap: BinaryHeap::new(),
                     arrived: 0,
+                    bytes: 0,
                     sorted: Vec::new(),
                 });
             }
         }
+    }
+
+    /// Amphora: whether a row whose sort key is `key` would be dropped (decision 5): the sorter
+    /// keeps only its limit's rows, holds that many, and `key` doesn't order before the worst of
+    /// them. A dropped row counts as offered, as `insert` counts one.
+    pub fn rejects(&mut self, key: &[ValueRef]) -> Result<bool> {
+        let Some(kept) = self.kept.as_mut() else {
+            return Ok(false);
+        };
+        if kept.heap.len() < kept.limit {
+            return Ok(false);
+        }
+        let Some(worst) = kept.heap.peek() else {
+            return Ok(false);
+        };
+        if key.len() != self.key_len {
+            return Err(LimboError::InternalError(format!(
+                "a sort key of {} values offered to a sorter of {}",
+                key.len(),
+                self.key_len
+            )));
+        }
+        if key_orders_before(key, &self.index_key_info, &self.comparators, &worst.record)? {
+            return Ok(false);
+        }
+        kept.arrived = kept.arrived.saturating_add(1);
+        self.inserted = self.inserted.saturating_add(1);
+        Ok(true)
     }
 
     pub const fn has_more(&self) -> bool {
@@ -546,15 +624,22 @@ impl Sorter {
     }
 
     pub fn insert(&mut self, record: &ImmutableRecord) -> IOResultOr<()> {
-        if let Some(kept) = self.kept.as_mut() {
-            kept.offer(
-                record,
-                self.key_len,
-                &self.index_key_info,
-                &self.comparators,
-            )?;
-            self.inserted = self.inserted.saturating_add(1);
-            return Ok(IOResult::Done(()));
+        if matches!(self.insert_state, InsertState::Start) {
+            if let Some(kept) = self.kept.as_mut() {
+                match kept.offer(
+                    record,
+                    self.max_buffer_size,
+                    self.key_len,
+                    &self.index_key_info,
+                    &self.comparators,
+                )? {
+                    Offered::Done => {
+                        self.inserted = self.inserted.saturating_add(1);
+                        return Ok(IOResult::Done(()));
+                    }
+                    Offered::OverBudget => self.unbound()?,
+                }
+            }
         }
         let payload_size = record.get_payload().len();
         loop {
@@ -580,25 +665,49 @@ impl Sorter {
                     }
                 }
                 InsertState::Insert => {
-                    let sortable_record = ArenaSortableRecord::new(
-                        &self.arena,
-                        record,
-                        self.key_len,
-                        &self.index_key_info,
-                        &self.comparators,
-                    )?;
-                    let record_ref = self.arena.try_alloc(sortable_record)?;
-                    // SAFETY: try_alloc returns a valid, aligned, non-null pointer.
-                    self.records.try_push(NonNull::from(record_ref))?;
-                    self.current_buffer_size += payload_size;
-                    self.max_payload_size_in_buffer =
-                        self.max_payload_size_in_buffer.max(payload_size);
+                    self.hold(record)?;
                     self.insert_state = InsertState::Start;
                     self.inserted = self.inserted.saturating_add(1);
                     return Ok(IOResult::Done(()));
                 }
             }
         }
+    }
+
+    /// Puts `record` in the in-memory buffer the whole sort orders.
+    fn hold(&mut self, record: &ImmutableRecord) -> Result<()> {
+        let payload_size = record.get_payload().len();
+        let sortable_record = ArenaSortableRecord::new(
+            &self.arena,
+            record,
+            self.key_len,
+            &self.index_key_info,
+            &self.comparators,
+        )?;
+        let record_ref = self.arena.try_alloc(sortable_record)?;
+        // SAFETY: try_alloc returns a valid, aligned, non-null pointer.
+        self.records.try_push(NonNull::from(record_ref))?;
+        self.current_buffer_size = self
+            .current_buffer_size
+            .checked_add(payload_size)
+            .ok_or_else(|| {
+                LimboError::InternalError("a sorter's buffer passed usize::MAX bytes".to_string())
+            })?;
+        self.max_payload_size_in_buffer = self.max_payload_size_in_buffer.max(payload_size);
+        Ok(())
+    }
+
+    /// Amphora: stops keeping only the limit's rows (decision 5): the kept rows, within the
+    /// buffer's bytes, move into it in the order they arrived, so the whole sort orders ties as it
+    /// would have, and every later row is sorted with them, spilling to files past the buffer.
+    fn unbound(&mut self) -> Result<()> {
+        let Some(kept) = self.kept.take() else {
+            return Ok(());
+        };
+        for row in kept.into_arrival_order() {
+            self.hold(&row.record.record)?;
+        }
+        Ok(())
     }
 
     fn init_chunk_heap(&mut self) -> IOResultOr<()> {
@@ -1417,6 +1526,132 @@ mod tests {
         }
         assert!(!bounded.has_more());
         assert!(full.has_more());
+    }
+
+    /// A sorter over one descending key, `budget` bytes of buffer, a 4096-byte chunk read buffer.
+    fn desc_sorter(io: &Arc<PlatformIO>, budget: usize) -> Sorter {
+        Sorter::new(
+            &[SortOrder::Desc],
+            try_vec![CollationSeq::Binary].unwrap(),
+            try_vec![None].unwrap(),
+            try_vec![None].unwrap(),
+            budget,
+            4096,
+            io.clone(),
+            crate::TempStore::Default,
+        )
+        .unwrap()
+    }
+
+    /// Reads `n` rows from a sorted sorter, as values.
+    fn first_rows(io: &Arc<PlatformIO>, sorter: &mut Sorter, n: usize) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        for _ in 0..n {
+            rows.push(sorter.record().unwrap().get_values_owned().unwrap());
+            io.block(|| sorter.next()).unwrap();
+        }
+        rows
+    }
+
+    /// Do: a sorter told a limit of 100,000 rows, over a buffer of 4 MiB its rows' 5-byte payloads
+    /// fit in many times over, offered 150,000 rows; an unbounded one offered the same. Expect: the
+    /// bounded one keeps at most 100,000 rows in memory, never spills to a file, and serves exactly
+    /// the unbounded one's first 100,000 rows (docs/design/executor.md, decision 5: the bound is the
+    /// buffer's bytes, not a count picked for every row size).
+    #[test]
+    fn a_limit_whose_rows_fit_the_buffer_is_kept_whatever_its_count() {
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let (limit, offered) = (100_000usize, 150_000i64);
+        let (mut bounded, mut full) = (desc_sorter(&io, 1 << 22), desc_sorter(&io, 1 << 22));
+        bounded.limit_to(Some(limit));
+        full.limit_to(None);
+        for i in 0..offered {
+            let values = [Value::from_i64((i * 7919) % offered)];
+            let record = ImmutableRecord::from_values(&values, values.len()).unwrap();
+            io.block(|| bounded.insert(&record)).unwrap();
+            io.block(|| full.insert(&record)).unwrap();
+        }
+        let kept = bounded
+            .kept
+            .as_ref()
+            .expect("the bounded sorter keeps a heap");
+        assert_eq!(kept.heap.len(), limit);
+        assert!(bounded.chunks.is_empty() && bounded.records.is_empty());
+        io.block(|| bounded.sort()).unwrap();
+        io.block(|| full.sort()).unwrap();
+        assert_eq!(
+            first_rows(&io, &mut bounded, limit),
+            first_rows(&io, &mut full, limit)
+        );
+        assert!(!bounded.has_more());
+    }
+
+    /// Do: a sorter told a limit of 200 rows of some 50 payload bytes each (10,000 bytes kept),
+    /// over a 4,096-byte buffer, offered 1,000 rows whose descending keys are a permutation of
+    /// 0..1000; an unbounded sorter over the same buffer offered the same. Expect: the bounded one
+    /// stops keeping once its rows would pass the buffer, sorts every later row with the kept
+    /// ones, spilling to files as the unbounded one does, and serves exactly the unbounded one's
+    /// first 200 rows: no row lost to the bound.
+    #[test]
+    fn a_limit_whose_rows_outgrow_the_buffer_sorts_every_row_with_the_same_answer() {
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let (limit, budget) = (200usize, 4096usize);
+        let (mut bounded, mut full) = (desc_sorter(&io, budget), desc_sorter(&io, budget));
+        bounded.limit_to(Some(limit));
+        full.limit_to(None);
+        for i in 0..1000i64 {
+            let values = [
+                Value::from_i64((i * 104_729) % 1000),
+                Value::from_i64(i),
+                Value::from_text("x".repeat(40)),
+            ];
+            let record = ImmutableRecord::from_values(&values, values.len()).unwrap();
+            io.block(|| bounded.insert(&record)).unwrap();
+            io.block(|| full.insert(&record)).unwrap();
+        }
+        assert!(bounded.kept.is_none(), "the kept rows outgrew the buffer");
+        assert!(!bounded.chunks.is_empty(), "the whole sort spilled");
+        io.block(|| bounded.sort()).unwrap();
+        io.block(|| full.sort()).unwrap();
+        let got = first_rows(&io, &mut bounded, limit);
+        assert_eq!(got, first_rows(&io, &mut full, limit));
+        let keys: Vec<i64> = got
+            .iter()
+            .map(|row| match row[0] {
+                Value::Numeric(crate::Numeric::Integer(k)) => k,
+                ref other => panic!("key {other:?}"),
+            })
+            .collect();
+        assert_eq!(keys, (800..1000).rev().collect::<Vec<i64>>());
+    }
+
+    /// Do: a sorter told a limit of 3 over a descending key, asked whether it would drop keys
+    /// before it holds 3 and after it holds 30, 20 and 10. Expect: nothing is dropped until 3 are
+    /// kept; then a key tying the worst kept one (10) or ordering after it (5) is dropped and
+    /// counted as offered, and one ordering before it (15) is not, and isn't counted.
+    #[test]
+    fn a_full_bounded_sorter_rejects_exactly_the_keys_it_would_drop() {
+        use crate::types::AsValueRef;
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let mut sorter = desc_sorter(&io, 1 << 20);
+        sorter.limit_to(Some(3));
+        let rejects = |sorter: &mut Sorter, k: i64| {
+            let key = [Value::from_i64(k)];
+            let key: Vec<ValueRef> = key.iter().map(|v| v.as_value_ref()).collect();
+            sorter.rejects(&key).unwrap()
+        };
+        assert!(!rejects(&mut sorter, 1));
+        for k in [30i64, 20, 10] {
+            let values = [Value::from_i64(k)];
+            let record = ImmutableRecord::from_values(&values, values.len()).unwrap();
+            io.block(|| sorter.insert(&record)).unwrap();
+        }
+        assert_eq!(sorter.inserted(), 3);
+        assert!(rejects(&mut sorter, 10));
+        assert!(rejects(&mut sorter, 5));
+        assert_eq!(sorter.inserted(), 5);
+        assert!(!rejects(&mut sorter, 15));
+        assert_eq!(sorter.inserted(), 5);
     }
 
     #[test]

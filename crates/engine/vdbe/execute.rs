@@ -10487,6 +10487,52 @@ pub fn op_sorter_insert(
     Ok(InsnFunctionStepResult::Step)
 }
 
+pub fn op_sorter_rejects(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        SorterRejects {
+            cursor_id,
+            key_reg,
+            key_count,
+            target_pc,
+        },
+        insn
+    );
+    let key = key_reg
+        .checked_add(*key_count)
+        .and_then(|end| state.registers.get(*key_reg..end))
+        .ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "SorterRejects reads {key_count} registers from r[{key_reg}], past the program's"
+            ))
+        })?;
+    let mut values = Vec::try_with_capacity_ext(*key_count)?;
+    for register in key {
+        values.try_push(register.get_value().as_value_ref())?;
+    }
+    let rejected = match state.cursors.get_mut(*cursor_id).and_then(Option::as_mut) {
+        Some(Cursor::Sorter(sorter)) => sorter.rejects(&values)?,
+        _ => {
+            return Err(LimboError::InternalError(format!(
+                "SorterRejects on cursor {cursor_id}, which is no open sorter"
+            ))
+            .into())
+        }
+    };
+    if rejected {
+        state.pc = target_pc.as_offset_int();
+    } else {
+        state.pc = state.pc.checked_add(1).ok_or_else(|| {
+            LimboError::InternalError("the program counter passed u32::MAX".to_string())
+        })?;
+    }
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub fn op_sorter_sort(
     program: &Program,
     state: &mut ProgramState,
