@@ -28,6 +28,7 @@
 //! The copy orders keys bytewise: it serves trees whose comparator is bytewise.
 
 use super::memory::Source;
+use super::page::PAGE_SIZE;
 use super::redo::Op;
 use super::version::Ts;
 use crate::error::LimboError;
@@ -353,6 +354,12 @@ fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
 /// Prototype B's block: the key column front-coded (each key the length it shares with the one
 /// before and the rest), then the row column, lengths as LEB128, in one buffer; its first and last
 /// keys whole, for finding a key's block.
+///
+/// A key whose entry starts a page or more past the last restart's is a restart: written whole
+/// (sharing nothing) and its place kept, so [`Block::rank`] bisects the restarts and reads at most
+/// a page of entries past the one it finds, as a B-tree's search reads one page ([`PAGE_SIZE`],
+/// the engine's page, a format value). The restarts follow from the key column alone, so a block
+/// read back finds the same ones; they cost 16 bytes a page of keys, as the pool's slots do.
 pub struct Packed {
     bytes: Vec<u8>,
     /// Where the row column starts.
@@ -360,6 +367,65 @@ pub struct Packed {
     n: usize,
     first: Vec<u8>,
     last: Vec<u8>,
+    /// Each restart's entry: where it starts in the key column and its key's position.
+    restarts: Vec<(usize, usize)>,
+}
+
+/// One restart's bytes in [`Packed::restarts`].
+const RESTART: usize = std::mem::size_of::<(usize, usize)>();
+
+/// Whether the key entry starting at `at` is a restart, the last one having started at `last`.
+fn is_restart(last: Option<usize>, at: usize) -> bool {
+    last.is_none_or(|r| at.saturating_sub(r) >= PAGE_SIZE)
+}
+
+/// The bytes the two leading keys share.
+fn common(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Each key's entry as the key column writes it, in order: the bytes it shares with the key before
+/// (none at a restart), the rest, and where the entry starts in the column if it is a restart.
+fn entries<'a>(
+    keys: impl Iterator<Item = &'a [u8]>,
+    mut f: impl FnMut(usize, &'a [u8], Option<usize>),
+) {
+    let mut prev: &[u8] = &[];
+    let mut at = 0usize;
+    let mut last: Option<usize> = None;
+    for k in keys {
+        let restart = is_restart(last, at);
+        let shared = if restart { 0 } else { common(prev, k) };
+        let rest = k.get(shared..).unwrap_or(&[]);
+        if restart {
+            last = Some(at);
+        }
+        f(shared, rest, restart.then_some(at));
+        at = at
+            .saturating_add(leb_len(shared))
+            .saturating_add(leb_len(rest.len()))
+            .saturating_add(rest.len());
+        prev = k;
+    }
+}
+
+/// The restarts of the `n`-key front-coded column `keys`, each handed to `f` with its key's
+/// position: every entry the rule of [`entries`] makes one that shares nothing. A column written
+/// before restarts were kept has none forced, and its entries that share nothing are restarts.
+fn restarts_of(keys: &[u8], n: usize, mut f: impl FnMut(usize, usize)) -> Result<()> {
+    let mut at = 0usize;
+    let mut last: Option<usize> = None;
+    for i in 0..n {
+        let start = at;
+        let shared = read_leb(keys, &mut at)?;
+        let rest = read_leb(keys, &mut at)?;
+        take(keys, &mut at, rest)?;
+        if shared == 0 && is_restart(last, start) {
+            last = Some(start);
+            f(start, i);
+        }
+    }
+    Ok(())
 }
 
 impl Packed {
@@ -390,22 +456,29 @@ impl Packed {
         out.extend_from_slice(&self.last);
     }
 
-    /// The bytes the block encoded at `at` keeps resident once decoded, read from its lengths
-    /// alone: what it is granted before it's decoded (AC-CB.1.1). `at` is left where it was.
+    /// The bytes the block encoded at `at` keeps resident once decoded, read from its lengths and
+    /// its key column alone: what it is granted before it's decoded (AC-CB.1.1). `at` is left
+    /// where it was.
     fn known_size(bytes: &[u8], at: usize) -> Result<usize> {
         let mut at = at;
-        let _n = read_leb(bytes, &mut at)?;
-        let _values_at = read_leb(bytes, &mut at)?;
+        let n = read_leb(bytes, &mut at)?;
+        let values_at = read_leb(bytes, &mut at)?;
         let len = read_leb(bytes, &mut at)?;
-        take(bytes, &mut at, len)?;
+        let body = take(bytes, &mut at, len)?;
         let fl = read_leb(bytes, &mut at)?;
         take(bytes, &mut at, fl)?;
         let ll = read_leb(bytes, &mut at)?;
         take(bytes, &mut at, ll)?;
+        let keys = body
+            .get(..values_at)
+            .ok_or_else(|| corrupt("a row column past the block's end"))?;
+        let mut restarts = 0usize;
+        restarts_of(keys, n, |_, _| restarts = restarts.saturating_add(1))?;
         Ok(len
             .saturating_add(fl)
             .saturating_add(ll)
-            .saturating_add(VEC_HEAD.saturating_mul(3)))
+            .saturating_add(restarts.saturating_mul(RESTART))
+            .saturating_add(VEC_HEAD.saturating_mul(4)))
     }
 
     fn decode(bytes: &[u8], at: &mut usize) -> Result<Self> {
@@ -417,32 +490,53 @@ impl Packed {
         let first = take(bytes, at, fl)?.to_vec();
         let ll = read_leb(bytes, at)?;
         let last = take(bytes, at, ll)?.to_vec();
-        if values_at > body.len() {
-            return Err(corrupt("a row column past the block's end"));
-        }
+        let keys = body
+            .get(..values_at)
+            .ok_or_else(|| corrupt("a row column past the block's end"))?;
+        let mut restarts = Vec::new();
+        restarts_of(keys, n, |at, i| restarts.push((at, i)))?;
+        restarts.shrink_to_fit();
         Ok(Self {
             bytes: body,
             values_at,
             n,
             first,
             last,
+            restarts,
         })
+    }
+
+    /// Restart `r`'s key, written whole.
+    fn restart_key(&self, r: usize) -> Result<(&[u8], usize, usize)> {
+        let &(start, i) = self
+            .restarts
+            .get(r)
+            .ok_or_else(|| corrupt("a restart past the block's"))?;
+        let mut at = start;
+        if read_leb(&self.bytes, &mut at)? != 0 {
+            return Err(corrupt("a restart that shares bytes"));
+        }
+        let rest = read_leb(&self.bytes, &mut at)?;
+        let key = take(&self.bytes, &mut at, rest)?;
+        Ok((key, i, at))
     }
 }
 
 impl Block for Packed {
     fn bytes(rows: &[(Vec<u8>, Vec<u8>)]) -> usize {
         let mut n = 0usize;
-        let mut prev: &[u8] = &[];
-        for (k, _) in rows {
-            let shared = prev.iter().zip(k).take_while(|(a, b)| a == b).count();
-            let rest = k.len().saturating_sub(shared);
-            n = n
-                .saturating_add(leb_len(shared))
-                .saturating_add(leb_len(rest))
-                .saturating_add(rest);
-            prev = k;
-        }
+        entries(
+            rows.iter().map(|(k, _)| k.as_slice()),
+            |shared, rest, at| {
+                n = n
+                    .saturating_add(leb_len(shared))
+                    .saturating_add(leb_len(rest.len()))
+                    .saturating_add(rest.len());
+                if at.is_some() {
+                    n = n.saturating_add(RESTART);
+                }
+            },
+        );
         for (_, v) in rows {
             n = n.saturating_add(leb_len(v.len())).saturating_add(v.len());
         }
@@ -451,31 +545,38 @@ impl Block for Packed {
             .map_or(0, |(k, _)| k.len())
             .saturating_add(rows.last().map_or(0, |(k, _)| k.len()));
         n.saturating_add(ends)
-            .saturating_add(VEC_HEAD.saturating_mul(3))
+            .saturating_add(VEC_HEAD.saturating_mul(4))
     }
     fn make(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<Self> {
         let mut bytes = Vec::new();
-        let mut prev: &[u8] = &[];
-        for (k, _) in rows {
-            let shared = prev.iter().zip(k).take_while(|(a, b)| a == b).count();
-            let rest = k.get(shared..).unwrap_or(&[]);
-            push_leb(&mut bytes, shared);
-            push_leb(&mut bytes, rest.len());
-            bytes.extend_from_slice(rest);
-            prev = k;
-        }
+        let mut restarts = Vec::new();
+        let mut i = 0usize;
+        entries(
+            rows.iter().map(|(k, _)| k.as_slice()),
+            |shared, rest, at| {
+                if let Some(at) = at {
+                    restarts.push((at, i));
+                }
+                push_leb(&mut bytes, shared);
+                push_leb(&mut bytes, rest.len());
+                bytes.extend_from_slice(rest);
+                i = i.saturating_add(1);
+            },
+        );
         let values_at = bytes.len();
         for (_, v) in rows {
             push_leb(&mut bytes, v.len());
             bytes.extend_from_slice(v);
         }
         bytes.shrink_to_fit();
+        restarts.shrink_to_fit();
         Ok(Self {
             bytes,
             values_at,
             n: rows.len(),
             first: rows.first().map(|(k, _)| k.clone()).unwrap_or_default(),
             last: rows.last().map(|(k, _)| k.clone()).unwrap_or_default(),
+            restarts,
         })
     }
     fn first(&self) -> &[u8] {
@@ -487,16 +588,49 @@ impl Block for Packed {
     fn len(&self) -> usize {
         self.n
     }
+    /// The restarts bisected for the last whose key sorts before `key`, then the entries after
+    /// it, up to the next restart, compared in place: each entry against `key` by the bytes the
+    /// key before it matched, never a key rebuilt (no allocation; at most a page of entries).
     fn rank(&self, key: &[u8]) -> Result<usize> {
-        let mut rank = self.n;
-        self.keys(&mut |i, k| {
-            if k >= key {
-                rank = i;
-                return Ok(false);
+        let (mut lo, mut hi) = (0usize, self.restarts.len());
+        while lo < hi {
+            let mid = lo.saturating_add(hi.saturating_sub(lo).checked_shr(1).unwrap_or(0));
+            if self.restart_key(mid)?.0 < key {
+                lo = mid.saturating_add(1);
+            } else {
+                hi = mid;
             }
-            Ok(true)
-        })?;
-        Ok(rank)
+        }
+        let Some(from) = lo.checked_sub(1) else {
+            return Ok(0);
+        };
+        let end = self.restarts.get(lo).map_or(self.n, |&(_, i)| i);
+        let (first, mut i, mut at) = self.restart_key(from)?;
+        // `matched`: the bytes key `i` shares with `key`, which sorts after it.
+        let mut matched = common(first, key);
+        i = i.saturating_add(1);
+        while i < end {
+            let shared = read_leb(&self.bytes, &mut at)?;
+            let len = read_leb(&self.bytes, &mut at)?;
+            let rest = take(&self.bytes, &mut at, len)?;
+            // Keys ascend: one that leaves the key before it where that key still matched `key`
+            // has the greater byte there; one that keeps more than matched has the lesser.
+            if shared < matched {
+                return Ok(i);
+            }
+            if shared == matched {
+                let tail = key.get(matched..).unwrap_or(&[]);
+                let c = common(rest, tail);
+                match (rest.get(c), tail.get(c)) {
+                    (None, Some(_)) => {}
+                    (Some(a), Some(b)) if a < b => {}
+                    _ => return Ok(i),
+                }
+                matched = matched.saturating_add(c);
+            }
+            i = i.saturating_add(1);
+        }
+        Ok(end)
     }
     fn rows(&self, f: &mut RowVisit<'_>) -> Result<()> {
         let mut vat = self.values_at;
@@ -512,7 +646,8 @@ impl Block for Packed {
             .len()
             .saturating_add(self.first.len())
             .saturating_add(self.last.len())
-            .saturating_add(VEC_HEAD.saturating_mul(3))
+            .saturating_add(self.restarts.len().saturating_mul(RESTART))
+            .saturating_add(VEC_HEAD.saturating_mul(4))
     }
 }
 
@@ -1682,5 +1817,177 @@ mod tests {
         s.measure(2_000_000, 1_000);
         assert_eq!(s.size(1_000), 500);
         assert_eq!(s.size(1_000), 500);
+    }
+
+    /// Two key sets whose key columns span many pages: a table's 8-byte rowid keys (sign bit
+    /// flipped, so negatives sort first), and text keys of uneven length where each key is a
+    /// prefix of the next of its triple.
+    fn key_sets() -> [Vec<Vec<u8>>; 2] {
+        let rowids = (-5_000i64..5_000)
+            .map(|r| {
+                let mut k = r.to_be_bytes();
+                k[0] ^= 0x80;
+                k.to_vec()
+            })
+            .collect();
+        let texts = (0..9_000usize)
+            .map(|i| format!("user/{:06}/{}", i / 3, "x".repeat(i % 3)).into_bytes())
+            .collect();
+        [rowids, texts]
+    }
+
+    fn rows_of(keys: &[Vec<u8>]) -> Rowset {
+        keys.iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), vec![u8::try_from(i % 251).unwrap(); i % 7]))
+            .collect()
+    }
+
+    /// Every key, the keys just before and after each, the empty key and one past them all.
+    fn probes(keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut out = vec![Vec::new(), vec![0xff; 16]];
+        for k in keys {
+            out.push(k.clone());
+            let mut after = k.clone();
+            after.push(0);
+            out.push(after);
+            out.push(k[..k.len() - 1].to_vec());
+        }
+        out
+    }
+
+    /// Do: make a prototype-B block of each key set (many pages of keys), rank every probe, read
+    /// its rows, and write it out and back. Expect: several restarts; every rank the count of keys
+    /// sorting before the probe, as Plain's and a bisection of the keys give it; the rows as given;
+    /// the bytes granted before it was made the bytes it holds; read back, the same restarts,
+    /// ranks and bytes (decision 1 part 4, AC-CB.1.1).
+    #[test]
+    fn packed_rank_equals_plain_across_restarts() {
+        for keys in key_sets() {
+            let rows = rows_of(&keys);
+            let plain = Plain::make(&rows).unwrap();
+            let packed = Packed::make(&rows).unwrap();
+            assert!(packed.restarts.len() > 2, "{}", packed.restarts.len());
+            assert_eq!(Packed::bytes(&rows), packed.resident());
+            for p in probes(&keys) {
+                let want = keys.partition_point(|k| k < &p);
+                assert_eq!(packed.rank(&p).unwrap(), want, "{p:?}");
+                assert_eq!(plain.rank(&p).unwrap(), want, "{p:?}");
+            }
+            let mut read = Vec::new();
+            packed
+                .rows(&mut |_, k, v| {
+                    read.push((k.to_vec(), v.to_vec()));
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(read, rows);
+            let mut out = Vec::new();
+            packed.encode(&mut out);
+            let known = Packed::known_size(&out, 0).unwrap();
+            let mut at = 0;
+            let back = Packed::decode(&out, &mut at).unwrap();
+            assert_eq!(at, out.len());
+            assert_eq!(back.restarts, packed.restarts);
+            assert_eq!(known, back.resident());
+            assert_eq!(back.resident(), packed.resident());
+            for p in probes(&keys).iter().step_by(7) {
+                assert_eq!(back.rank(p).unwrap(), packed.rank(p).unwrap());
+            }
+        }
+    }
+
+    /// Do: decode a block whose key column was written with no restarts forced (every key the
+    /// bytes it shares with the one before, as blocks were written before restarts were kept),
+    /// then rank every probe. Expect: fewer restarts than a block made now, each the key at its
+    /// position, and every rank right.
+    #[test]
+    fn packed_reads_a_key_column_written_without_restarts() {
+        let keys = &key_sets()[0];
+        let rows = rows_of(keys);
+        let mut body = Vec::new();
+        let mut prev: &[u8] = &[];
+        for (k, _) in &rows {
+            let shared = common(prev, k);
+            push_leb(&mut body, shared);
+            push_leb(&mut body, k.len() - shared);
+            body.extend_from_slice(&k[shared..]);
+            prev = k;
+        }
+        let values_at = body.len();
+        for (_, v) in &rows {
+            push_leb(&mut body, v.len());
+            body.extend_from_slice(v);
+        }
+        let mut out = Vec::new();
+        push_leb(&mut out, rows.len());
+        push_leb(&mut out, values_at);
+        push_leb(&mut out, body.len());
+        out.extend_from_slice(&body);
+        for k in [&keys[0], &keys[keys.len() - 1]] {
+            push_leb(&mut out, k.len());
+            out.extend_from_slice(k);
+        }
+        let mut at = 0;
+        let old = Packed::decode(&out, &mut at).unwrap();
+        assert_eq!(old.restarts[0], (0, 0));
+        assert!(old.restarts.len() < Packed::make(&rows).unwrap().restarts.len());
+        for r in 0..old.restarts.len() {
+            let (key, i, _) = old.restart_key(r).unwrap();
+            assert_eq!(key, keys[i].as_slice());
+        }
+        assert_eq!(Packed::known_size(&out, 0).unwrap(), old.resident());
+        for p in probes(keys).iter().step_by(5) {
+            assert_eq!(old.rank(p).unwrap(), keys.partition_point(|k| k < p));
+        }
+    }
+
+    /// Do: make a generation of each key set in prototype A's blocks and in B's, at a block of all
+    /// the rows and at a few hundred, and apply the same puts (of keys there, keys between them,
+    /// keys past the ends) and removes to both, each commit a timestamp. Expect: at every
+    /// timestamp both scan to the rows a map applying the same changes holds (T-CS.2.1).
+    #[test]
+    fn packed_generation_applies_changes_as_plain_does() {
+        let room = crate::storage::versioned::memory::capped(u64::MAX);
+        for keys in key_sets() {
+            let rows = rows_of(&keys);
+            for size in [rows.len(), 300] {
+                let mut plain = Generation::<Plain>::new(1, &rows, size, &room).unwrap();
+                let mut packed = Generation::<Packed>::new(1, &rows, size, &room).unwrap();
+                let mut model: BTreeMap<Vec<u8>, Vec<u8>> = rows.iter().cloned().collect();
+                let mut states = vec![(1, model.clone())];
+                let mut x = 0x9e37_79b9_7f4a_7c15u64;
+                for ts in 2..200u64 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let i = usize::try_from(x % u64::try_from(keys.len()).unwrap()).unwrap();
+                    let mut key = keys[i].clone();
+                    if x % 5 == 1 {
+                        key.push(1);
+                    }
+                    if x % 11 == 2 {
+                        key = vec![0xff; 12];
+                    }
+                    let value = (!x.is_multiple_of(4)).then(|| x.to_le_bytes().to_vec());
+                    match &value {
+                        Some(v) => model.insert(key.clone(), v.clone()),
+                        None => model.remove(&key),
+                    };
+                    let c = Change { key, value };
+                    plain.apply(ts, c.clone()).unwrap();
+                    packed.apply(ts, c).unwrap();
+                    states.push((ts, model.clone()));
+                }
+                for (ts, want) in states.iter().step_by(13) {
+                    let want: Rowset = want.clone().into_iter().collect();
+                    let (mut a, mut b) = (Vec::new(), Vec::new());
+                    plain.scan(*ts, &BTreeSet::new(), &mut a).unwrap();
+                    packed.scan(*ts, &BTreeSet::new(), &mut b).unwrap();
+                    assert_eq!(a, want, "plain at {ts}");
+                    assert_eq!(b, want, "packed at {ts}");
+                }
+            }
+        }
     }
 }

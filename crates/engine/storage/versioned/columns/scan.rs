@@ -4783,17 +4783,30 @@ impl Cache {
             .and_then(|(_, gs)| gs.get(j).cloned().flatten())
     }
 
+    /// Drops the granules of every generation not `live`, their bytes given back.
+    fn retain(&self, slots: &mut Vec<Slot>, live: &[u64]) {
+        let before = resident(slots);
+        slots.retain(|(m, _)| live.contains(m));
+        let freed = before.saturating_sub(resident(slots));
+        if freed > 0 {
+            self.room.give(as_u64(freed));
+        }
+    }
+
+    /// Drops the granules of every generation `copy` no longer keeps, their bytes given back: run
+    /// as the copy lets a generation go ([`Columns::release`], a rebuild), so a retired
+    /// generation's decoded blocks go with it rather than at the next granule kept.
+    pub fn keep_live<B: Block>(&self, copy: &Columns<B>) {
+        let live = copy.live();
+        self.retain(&mut self.slots.lock(), &live);
+    }
+
     /// Keeps `g` as generation `made`'s block `j` (of `blocks`), dropping generations no longer
     /// `live` first (their bytes given back); false when its memory source refuses its bytes, and
     /// it isn't kept.
     fn put(&self, made: u64, live: &[u64], blocks: usize, j: usize, g: Arc<Granule>) -> bool {
         let mut slots = self.slots.lock();
-        let before = resident(&slots);
-        slots.retain(|(m, _)| live.contains(m));
-        let freed = before.saturating_sub(resident(&slots));
-        if freed > 0 {
-            self.room.give(as_u64(freed));
-        }
+        self.retain(&mut slots, live);
         let bytes = g.resident();
         if self.room.take(CACHE, as_u64(bytes)).is_err() {
             return false;
@@ -4859,7 +4872,21 @@ pub struct Sources {
     pub skipped: u64,
 }
 
+/// The ids of the generations `st` keeps: what a cache of their decoded blocks may hold.
+fn live<B>(st: &super::State<B>) -> Vec<u64> {
+    [st.current.as_ref(), st.previous.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|g| g.id)
+        .collect()
+}
+
 impl<B: Block> Columns<B> {
+    /// The ids of the generations it keeps, current and previous.
+    pub(crate) fn live(&self) -> Vec<u64> {
+        live(&self.state.read())
+    }
+
     /// The granules of the rows at snapshot `s`, in key order: one for each of the copy's blocks,
     /// its summaries with it; `rows` the row B-tree at `s`, read for what the copy hasn't applied.
     /// A scan no generation answers exactly reads the rows, cut at the current block size. Blocks
@@ -4897,11 +4924,7 @@ impl<B: Block> Columns<B> {
             let (j, _) = g.locate(key)?;
             queued.entry(j).or_default().insert(key.clone());
         }
-        let live: Vec<u64> = [st.current.as_ref(), st.previous.as_ref()]
-            .into_iter()
-            .flatten()
-            .map(|g| g.id)
-            .collect();
+        let live = live(&st);
         let (b_start, b_end) = if keys.is_full() || g.blocks.is_empty() {
             (0, g.blocks.len())
         } else {
@@ -5599,6 +5622,83 @@ mod tests {
             db.close_snapshot(snap);
         }
         assert_eq!(cache.resident(), 0);
+    }
+
+    /// Do: scan a copy into its cache, hold a snapshot, write and rebuild (the old generation now
+    /// the previous one), scan the new one into the cache, release at the low watermark with the
+    /// snapshot held, then close it and release again. Expect: while the snapshot is held, the
+    /// previous generation and its granules stay and still answer it; once it is closed, release
+    /// drops the previous generation, and [`Cache::keep_live`] gives every byte of its granules
+    /// back to the cache's source at once, the current generation's granules kept (CLAUDE.md §2).
+    #[test]
+    fn release_after_the_last_old_snapshot_closes_purges_the_previous_generations_granules() {
+        let db = Database::open(Arc::new(Simulated::new(31, 1).unwrap()), 2_000, 1, cmp).unwrap();
+        let feed = Arc::new(Feed::new(
+            0,
+            crate::storage::versioned::memory::capped(u64::MAX),
+            Box::new(|| 0),
+        ));
+        db.keep_columns(feed.clone()).unwrap();
+        let copy = Columns::<Packed>::new(feed, crate::storage::versioned::memory::machine());
+        let source = Arc::new(crate::storage::versioned::memory::Capped::new(u64::MAX));
+        let room: Arc<dyn Source> = source.clone();
+        let cache = Cache::new(room);
+        let mut x = 5u64;
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        for k in 0..200u32 {
+            db.put(&mut d, &mut t, 0, &k.to_be_bytes(), &record(k, &mut x))
+                .unwrap();
+        }
+        db.commit(t, &mut d, db.lane(), false).unwrap();
+        rebuild(&db, &copy);
+        let scan_into_cache = |snap: &Snapshot| {
+            let rows = At { db: &db, snap };
+            let (placed, _) = copy
+                .granules(snap.start, &rows, &Records, &cache, &KeyRange::default())
+                .unwrap();
+            let all = rows.all().unwrap();
+            let q = &queries()[1];
+            let (got, _) = Plan {
+                granules: placed,
+                query: q,
+            }
+            .run_all()
+            .unwrap();
+            assert_eq!(got, evaluate_rows(q, &decoded(&all)).unwrap());
+        };
+        let old = db.snapshot().unwrap();
+        scan_into_cache(&old);
+        let first = cache.resident();
+        assert!(first > 0);
+        assert_eq!(source.held(), as_u64(first));
+        let mut t = db.begin().unwrap();
+        for k in 200..260u32 {
+            db.put(&mut d, &mut t, 0, &k.to_be_bytes(), &record(k, &mut x))
+                .unwrap();
+        }
+        db.commit(t, &mut d, db.lane(), false).unwrap();
+        rebuild(&db, &copy);
+        let new = db.snapshot().unwrap();
+        scan_into_cache(&new);
+        db.close_snapshot(new);
+        let both = cache.resident();
+        assert!(both > first);
+        copy.release(db.v.clock.low_watermark());
+        cache.keep_live(&copy);
+        assert_eq!(
+            cache.resident(),
+            both,
+            "the held snapshot still reads the previous"
+        );
+        assert_eq!(copy.live().len(), 2);
+        scan_into_cache(&old);
+        db.close_snapshot(old);
+        copy.release(db.v.clock.low_watermark());
+        cache.keep_live(&copy);
+        assert_eq!(copy.live().len(), 1);
+        assert_eq!(cache.resident(), both - first);
+        assert_eq!(source.held(), as_u64(both - first));
     }
 
     /// Do: group 50 distinct keys under a budget that holds fewer. Expect: a typed refusal, no

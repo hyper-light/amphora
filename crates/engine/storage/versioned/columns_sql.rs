@@ -46,7 +46,7 @@ use super::columns::scan::{
     Agg, Cache, Cell, Counts, Data, Decode, Filter, KeyRange, Op, Placed, Plan, Query, Records,
     Sources,
 };
-use super::columns::{as_u64, Block, Columns, Feed, Plain, Rows, Rowset};
+use super::columns::{as_u64, Block, Columns, Feed, Packed, Rows, Rowset};
 use super::columns_path::{self, CopyScan, OnCopy, Scanned};
 use super::cursor::{key_rowid, rowid_key};
 use super::durable::Database as VDatabase;
@@ -293,7 +293,7 @@ pub use super::columns::BLOCKS;
 /// One table's copy: its columns, its decoded blocks kept between scans, and the lock its rebuilds
 /// take, so two statements don't rebuild it at once.
 pub(crate) struct TableCopy {
-    columns: Columns<Plain>,
+    columns: Columns<Packed>,
     cache: Cache,
     rebuilding: Mutex<()>,
 }
@@ -586,6 +586,14 @@ impl Copies {
 
     fn has(&self, tree: u64) -> bool {
         self.tables.lock().contains_key(&tree)
+    }
+
+    /// Whether `copy` is still the copy kept for `tree`.
+    fn keeps(&self, tree: u64, copy: &Arc<TableCopy>) -> bool {
+        self.tables
+            .lock()
+            .get(&tree)
+            .is_some_and(|kept| Arc::ptr_eq(kept, copy))
     }
 
     pub(crate) fn counts(&self) -> CopyCounts {
@@ -1051,6 +1059,11 @@ pub(crate) fn aggregate(
             answered
         }
     };
+    // The copy's upkeep runs once the statement's own snapshot is closed, so that snapshot pins
+    // no generation the copy could let go of. A copy let go while the statement ran is not kept up.
+    if answered.is_ok() && copies.keeps(tree, &copy) {
+        upkeep(copies, db, &copy, tree)?;
+    }
     if matches!(answered, Ok(Handed::Rows(_))) {
         copies.by_rows(tree, !copies.has(tree));
     }
@@ -1186,9 +1199,15 @@ fn read(
             timed(None)
         }
     };
-    // The copy's own upkeep, after the statement's choice: a copy behind its snapshot was not
-    // read, and is made current for the next statement.
-    copy.columns.release(db.v.clock.low_watermark());
+    Ok(answer)
+}
+
+/// The copy's own upkeep after a statement: a copy behind was not read, and is made current for
+/// the next statement; then the generation no open snapshot reads is let go, with its decoded
+/// blocks.
+fn upkeep(copies: &Copies, db: &VDatabase, copy: &TableCopy, tree: u64) -> Result<()> {
+    let base = copies.base;
+    let clock = move || nanos(base);
     if copy.columns.wants_rebuild() {
         let _one = copy.rebuilding.lock();
         if copy.columns.wants_rebuild() {
@@ -1201,7 +1220,9 @@ fn read(
             built?;
         }
     }
-    Ok(answer)
+    copy.columns.release(db.v.clock.low_watermark());
+    copy.cache.keep_live(&copy.columns);
+    Ok(())
 }
 
 /// Rebuilds `tree`'s copy from its rows at `snap`, under the copy's rebuild lock; let go if its
@@ -1227,7 +1248,7 @@ fn rebuild(
     // Each block's bytes granted before it is built (AC-CB.1.1); refused, the copy is let go,
     // expecting the generation these rows make.
     if let Err(refused) = copy.columns.rebuild(snap.start, &all, tick(base)) {
-        return copies.let_go(db, tree, refused, as_u64(Plain::bytes(&all)));
+        return copies.let_go(db, tree, refused, as_u64(Packed::bytes(&all)));
     }
     copy.columns.rebuilt(clock().saturating_sub(start));
     copies.built(tree, n);
@@ -2865,6 +2886,49 @@ mod tests {
         // Current again: read.
         assert_eq!(rows(&on, q), rows(&off, q));
         assert!(copies(&on).counts().copy > before.copy);
+    }
+
+    /// Do: read a copy into its decoded blocks, write a change its queue can't hold, then run an
+    /// autocommit statement (the copy behind: the rows answer, and the copy is rebuilt after),
+    /// with no other snapshot open. Expect: as that statement ends, the generation the rebuild
+    /// replaced is let go, its snapshot closed before the copy's upkeep so it pins nothing, and
+    /// its decoded blocks given back with it: one generation kept, no decoded block of the old
+    /// one, every answer the rows' (CLAUDE.md §2).
+    #[test]
+    fn a_statements_rebuild_lets_the_replaced_generation_and_its_granules_go_as_it_ends() {
+        let (_a, on) = connect_in(refusing(super::super::columns::QUEUE));
+        let (_b, off) = connect();
+        let q = "SELECT g, count(*), sum(v), max(s) FROM t GROUP BY g";
+        for (c, declared) in [(&on, true), (&off, false)] {
+            create(c, SCHEMA, declared);
+            fill(c, 1, 2000);
+        }
+        for _ in 0..3 {
+            assert_eq!(rows(&on, q), rows(&off, q));
+        }
+        let tree = tree_of(root(&on)).unwrap();
+        let copy = copies(&on).kept(tree).unwrap();
+        assert!(copies(&on).counts().copy >= 1);
+        assert!(copy.cache.resident() > 0);
+        let built = copy.columns.live();
+        assert_eq!(built.len(), 1);
+        for c in [&on, &off] {
+            c.execute("UPDATE t SET v = v + 1000, s = 'zzz' WHERE g = 2")
+                .unwrap();
+        }
+        let before = copies(&on).counts();
+        assert_eq!(rows(&on, q), rows(&off, q));
+        assert_eq!(copies(&on).counts().rebuilds, before.rebuilds + 1);
+        let live = copy.columns.live();
+        assert_eq!(live.len(), 1, "the replaced generation is still kept");
+        assert_ne!(live, built);
+        assert_eq!(
+            copy.cache.resident(),
+            0,
+            "the old generation's granules stay"
+        );
+        assert_eq!(rows(&on, q), rows(&off, q));
+        assert!(copy.cache.resident() > 0);
     }
 
     /// T-CS.5.10: a storage whose memory source refuses a copy's blocks (and grants the rest), the
