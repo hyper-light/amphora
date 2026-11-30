@@ -25,7 +25,8 @@
 //! One JSON line: each statement's throughput, latency percentiles, rows and errors at each client
 //! count, its longest run (`longest_ms`, warmup included: a statement that answers nothing within
 //! the window says how long it took), the process's user and system CPU seconds in the window
-//! (`cpu_user_s`, `cpu_sys_s`), and the memory the process held (servers' is added by `run.sh`).
+//! (`cpu_user_s`, `cpu_sys_s`), and the memory the process held (`footprint.rs`; servers' is added
+//! by `run.sh` from their containers, or by `--server-pids` from their processes: `server_memory`).
 //!
 //! Profiling: `--only name$` runs the one statement it names, `--reuse` runs on the database a run
 //! left in `--dir` instead of loading again, and AMPHORA_PERF_CTL turns perf's counting on and off
@@ -766,6 +767,8 @@ struct Opts {
     /// Amphora's tables declared `COLUMNAR`: on its versioned storage they keep column copies
     /// (docs/design/columnar.md, decision 1, item 1).
     columnar: bool,
+    /// `--server-pids`: the server processes whose memory the report adds (`server_memory`).
+    server_pids: Option<crate::footprint::ServerPids>,
 }
 
 fn opts() -> anyhow::Result<Opts> {
@@ -781,6 +784,7 @@ fn opts() -> anyhow::Result<Opts> {
         explain: false,
         reuse: false,
         columnar: false,
+        server_pids: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -801,8 +805,11 @@ fn opts() -> anyhow::Result<Opts> {
             "--explain" => o.explain = true,
             "--reuse" => o.reuse = true,
             "--columnar" => o.columnar = true,
+            "--server-pids" => {
+                o.server_pids = Some(crate::footprint::ServerPids::parse(&v()?)?);
+            }
             other => anyhow::bail!(
-                "unknown argument {other} (the suite takes --target, --dir, --dsn, --items, --clients, --seconds, --warmup, --only, --explain, --reuse, --columnar)"
+                "unknown argument {other} (the suite takes --target, --dir, --dsn, --items, --clients, --seconds, --warmup, --only, --explain, --reuse, --columnar, --server-pids)"
             ),
         }
     }
@@ -1162,6 +1169,11 @@ fn load_all(
 
 pub fn main() -> anyhow::Result<()> {
     let o = opts()?;
+    let servers = o
+        .server_pids
+        .as_ref()
+        .map(crate::footprint::Servers::start)
+        .transpose()?;
     let shape = Arc::new(Shape::new(o.items));
     let readers = o.clients.iter().copied().max().unwrap_or(1);
     let target: Arc<dyn Target> =
@@ -1269,7 +1281,9 @@ pub fn main() -> anyhow::Result<()> {
         "results": results,
         "answers": answers,
         "rss_after_load_mb": rss_after_load_mb,
-        "rss_max_mb": crate::rss_max_mb(),
+        "rss_max_mb": crate::footprint::rss_max_mb(),
+        "footprint_peak_mb": crate::footprint::footprint_peak_mb(),
+        "server_memory": servers.map(crate::footprint::Servers::finish),
         "heap_peak_mb": crate::heap_mb(&crate::HEAP_PEAK),
         "heap_end_mb": crate::heap_mb(&crate::HEAP),
         "stats": target.stats(),

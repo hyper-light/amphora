@@ -32,6 +32,7 @@ mod cluster;
 mod colcopy;
 mod columns;
 mod eqp;
+mod footprint;
 mod mysql;
 mod oracle;
 mod pg;
@@ -48,6 +49,7 @@ mod schema;
 mod serve;
 mod skipping;
 mod sqlapi;
+mod sqlite;
 mod store;
 mod suite;
 mod suite_db;
@@ -123,6 +125,8 @@ struct Opts {
     /// Seconds of the mixed phase before latencies count (the first writes of a million writers wait
     /// for every other's first).
     warmup: u64,
+    /// `--server-pids`: the server processes whose memory the report adds (`server_memory`).
+    server_pids: Option<footprint::ServerPids>,
 }
 
 fn opts() -> anyhow::Result<Opts> {
@@ -144,6 +148,7 @@ fn opts() -> anyhow::Result<Opts> {
         connections: 64,
         queue: 4096,
         warmup: 0,
+        server_pids: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -169,6 +174,7 @@ fn opts() -> anyhow::Result<Opts> {
             "--connections" => o.connections = v()?.parse()?,
             "--queue" => o.queue = v()?.parse()?,
             "--warmup" => o.warmup = v()?.parse()?,
+            "--server-pids" => o.server_pids = Some(footprint::ServerPids::parse(&v()?)?),
             other => anyhow::bail!("unknown argument {other}"),
         }
     }
@@ -378,21 +384,6 @@ fn rss_mb() -> Option<f64> {
     let kb: f64 = status
         .lines()
         .find_map(|l| l.strip_prefix("VmRSS:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    Some((kb / 1024.0 * 10.0).round() / 10.0)
-}
-
-/// The most memory this process held at once (its resident set's high-water mark), in MiB; none
-/// where the system doesn't say (it's Linux's `VmHWM`).
-fn rss_max_mb() -> Option<f64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let kb: f64 = status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmHWM:"))?
         .trim()
         .trim_end_matches("kB")
         .trim()
@@ -719,6 +710,11 @@ fn main() -> anyhow::Result<()> {
         return colcopy::main();
     }
     let o = opts()?;
+    let servers = o
+        .server_pids
+        .as_ref()
+        .map(footprint::Servers::start)
+        .transpose()?;
     let (k, q) = (o.connections, o.queue);
     // A server's own port on this machine (bench/servers/<engine>.sh) unless --dsn names another.
     let dsn = |local: &str| {
@@ -731,7 +727,16 @@ fn main() -> anyhow::Result<()> {
     let driver: Arc<dyn Driver> = match o.target.as_str() {
         "amphora" => Arc::new(store::Amphora::open(&o.dir)?),
         "turso" => Arc::new(pool::Pooled::new(vanilla::Turso::open(&o.dir)?, k, q)?),
-        "sqlite" => Arc::new(pool::Pooled::new(vanilla::Sqlite::open(&o.dir)?, k, q)?),
+        "sqlite" => Arc::new(pool::Pooled::new(
+            vanilla::Sqlite::open(&o.dir, sqlite::Memory::Defaults)?,
+            k,
+            q,
+        )?),
+        "sqlite-tuned" => Arc::new(pool::Pooled::new(
+            vanilla::Sqlite::open(&o.dir, sqlite::Memory::Amphoras)?,
+            k,
+            q,
+        )?),
         "null" => Arc::new(Null),
         "vitess" => Arc::new(pool::Pooled::new(
             vitess::Vitess::connect(&o.dsn, k + o.readers + 2)?,
@@ -794,7 +799,7 @@ fn main() -> anyhow::Result<()> {
             q,
         )?),
         t => anyhow::bail!(
-            "unknown target {t} (amphora, turso, sqlite, vitess, mysql, postgres, orioledb, cedardb, clickhouse, clickhouse-durable, amphora-serve, null)"
+            "unknown target {t} (amphora, turso, sqlite, sqlite-tuned, vitess, mysql, postgres, orioledb, cedardb, clickhouse, clickhouse-durable, amphora-serve, null)"
         ),
     };
 
@@ -1096,7 +1101,9 @@ fn main() -> anyhow::Result<()> {
         // files) and the CPU it used, warmup included.
         "mixed_written_mb": written_before.zip(written_after).map(|(b, a)| (a.saturating_sub(b) as f64 / 1048576.0 * 10.0).round() / 10.0),
         "mixed_cpu_s": cpu_before.zip(cpu_after).map(|(b, a)| ((a - b) * 100.0).round() / 100.0),
-        "rss_max_mb": rss_max_mb(),
+        "rss_max_mb": footprint::rss_max_mb(),
+        "footprint_peak_mb": footprint::footprint_peak_mb(),
+        "server_memory": servers.map(footprint::Servers::finish),
         "rss_anon_max_mb": anon_peak.load(Ordering::Relaxed) as f64 / 10.0,
         "heap_peak_mb": heap_mb(&HEAP_PEAK),
         "heap_end_mb": heap_mb(&HEAP),

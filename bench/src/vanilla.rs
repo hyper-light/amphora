@@ -242,16 +242,18 @@ impl Blocking for Turso {
 
 pub struct Sqlite {
     path: PathBuf,
+    memory: crate::sqlite::Memory,
     pool: Mutex<Vec<rusqlite::Connection>>,
     rev: AtomicU64,
     seen: Mutex<HashSet<String>>,
 }
 
 impl Sqlite {
-    pub fn open(dir: &str) -> anyhow::Result<Self> {
+    pub fn open(dir: &str, memory: crate::sqlite::Memory) -> anyhow::Result<Self> {
         let path = fresh(dir)?;
         let s = Self {
             path,
+            memory,
             pool: Mutex::new(Vec::new()),
             rev: AtomicU64::new(0),
             seen: Mutex::new(HashSet::new()),
@@ -274,7 +276,7 @@ impl Sqlite {
             return Ok(c);
         }
         let c = rusqlite::Connection::open(&self.path)?;
-        c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
+        crate::sqlite::configure(&c, self.memory)?;
         c.busy_timeout(BUSY_TIMEOUT)?;
         Ok(c)
     }
@@ -372,5 +374,35 @@ impl Blocking for Sqlite {
         };
         self.give(c);
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sqlite;
+    use crate::sqlite::Memory;
+
+    /// Fairness on durability: K0's SQLite, both targets, commits through WAL with a sync at every
+    /// commit, on macOS through `F_FULLFSYNC` as Amphora's is (crates/engine/io/unix.rs).
+    #[test]
+    fn k0_sqlite_connections_sync_every_commit_to_the_medium() {
+        for memory in [Memory::Defaults, Memory::Amphoras] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("k0");
+            let c = Sqlite::open(db.to_str().unwrap(), memory)
+                .unwrap()
+                .connection()
+                .unwrap();
+            let int = |pragma: &str| -> i64 {
+                c.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))
+                    .unwrap()
+            };
+            let mode: String = c
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
+            assert_eq!(int("synchronous"), 2, "FULL");
+            assert_eq!(int("fullfsync"), i64::from(cfg!(target_os = "macos")));
+        }
     }
 }

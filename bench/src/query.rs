@@ -155,7 +155,7 @@ pub fn main() -> anyhow::Result<()> {
     println!(
         "rss {:?} MB, peak {:?} MB",
         crate::rss_mb(),
-        crate::rss_max_mb()
+        crate::footprint::rss_max_mb()
     );
     Ok(())
 }

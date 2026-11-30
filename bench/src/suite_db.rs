@@ -11,7 +11,9 @@
 //!   `process` shares the process's pool among its connections, `0` none, `<pages>` a pool of its
 //!   own;
 //! - **turso**: upstream Turso at 3e09a82 with its defaults, a connection a client;
-//! - **sqlite**: SQLite in WAL with `synchronous = FULL`, a connection a client;
+//! - **sqlite**: SQLite in WAL with `synchronous = FULL` (on macOS through `F_FULLFSYNC`), a
+//!   connection a client; **sqlite-tuned** the same, its page cache and memory map given what
+//!   Amphora's process pool takes of this machine's memory (`sqlite.rs`);
 //! - **postgres**, **orioledb**, **cedardb**: a connection a client, as `pg.rs` sets each up;
 //! - **mysql**: InnoDB, a pooled connection a client;
 //! - **clickhouse**: over HTTP, as it ships; parameters inlined as literals (its HTTP interface's
@@ -117,14 +119,15 @@ pub fn open(
 ) -> anyhow::Result<Arc<dyn Target>> {
     let dsn = |local: &str| dsn.unwrap_or(local).to_owned();
     anyhow::ensure!(
-        !reuse || matches!(target, "amphora" | "turso" | "sqlite"),
-        "--reuse opens a file database a run left behind: amphora, turso or sqlite, not {target}"
+        !reuse || matches!(target, "amphora" | "turso" | "sqlite" | "sqlite-tuned"),
+        "--reuse opens a file database a run left behind: amphora, turso, sqlite or sqlite-tuned, not {target}"
     );
     Ok(match target {
         "amphora" => Arc::new(Amphora::open(dir, clients, reuse)?),
         "turso" => Arc::new(Turso::open(dir, reuse)?),
         "mvcc" => Arc::new(mvcc_target::Mvcc::open(dir)?),
-        "sqlite" => Arc::new(Sqlite::open(dir, reuse)?),
+        "sqlite" => Arc::new(Sqlite::open(dir, reuse, crate::sqlite::Memory::Defaults)?),
+        "sqlite-tuned" => Arc::new(Sqlite::open(dir, reuse, crate::sqlite::Memory::Amphoras)?),
         "postgres" => Arc::new(Pg::open(
             &dsn("postgres://postgres@127.0.0.1:55432/postgres"),
             PgKind::Postgres,
@@ -146,7 +149,7 @@ pub fn open(
             clients + 4,
         )?),
         t => anyhow::bail!(
-            "the suite has no target {t} (amphora, mvcc, turso, sqlite, postgres, orioledb, cedardb, mysql, clickhouse)"
+            "the suite has no target {t} (amphora, mvcc, turso, sqlite, sqlite-tuned, postgres, orioledb, cedardb, mysql, clickhouse)"
         ),
     })
 }
@@ -1192,18 +1195,20 @@ impl Session for TursoSession {
 
 struct Sqlite {
     path: PathBuf,
+    memory: crate::sqlite::Memory,
 }
 
 impl Sqlite {
-    fn open(dir: &str, reuse: bool) -> anyhow::Result<Self> {
+    fn open(dir: &str, reuse: bool, memory: crate::sqlite::Memory) -> anyhow::Result<Self> {
         Ok(Self {
             path: suite_db(dir, reuse)?,
+            memory,
         })
     }
 
     fn connect(&self) -> anyhow::Result<rusqlite::Connection> {
         let c = rusqlite::Connection::open(&self.path)?;
-        c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
+        crate::sqlite::configure(&c, self.memory)?;
         c.busy_timeout(WAIT)?;
         Ok(c)
     }
@@ -1894,7 +1899,39 @@ impl Session for ClickHouseSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cell, numeric_text};
+    use super::{Cell, Sqlite, numeric_text};
+
+    /// Fairness on durability: the suite's SQLite commits through WAL with a sync at every commit,
+    /// and on macOS that sync is `F_FULLFSYNC` as Amphora's is (crates/engine/io/unix.rs).
+    #[test]
+    fn suite_sqlite_connections_sync_every_commit_to_the_medium() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Sqlite::open(
+            dir.path().to_str().unwrap(),
+            false,
+            crate::sqlite::Memory::Defaults,
+        )
+        .unwrap()
+        .connect()
+        .unwrap();
+        let one = |pragma: &str| -> String {
+            c.query_row(&format!("PRAGMA {pragma}"), [], |r| {
+                r.get::<_, rusqlite::types::Value>(0)
+            })
+            .map(|v| match v {
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                rusqlite::types::Value::Text(t) => t,
+                other => format!("{other:?}"),
+            })
+            .unwrap()
+        };
+        assert_eq!(one("journal_mode"), "wal");
+        assert_eq!(one("synchronous"), "2", "FULL");
+        assert_eq!(
+            one("fullfsync"),
+            if cfg!(target_os = "macos") { "1" } else { "0" }
+        );
+    }
 
     #[test]
     fn answer_values_keep_reals_apart_from_integers() {
