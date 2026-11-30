@@ -5084,14 +5084,21 @@ pub(crate) fn merge_altered_column_definition(
             "UNIQUE constraint cannot be altered".to_string(),
         ));
     }
-    let mut merged = new.clone();
-    let mut constraints =
-        std::vec::Vec::with_capacity(old.constraints.len().saturating_add(new.constraints.len()));
-    for c in &old.constraints {
-        if matches!(
+    let is_preserved = |c: &ast::NamedColumnConstraint| {
+        matches!(
             c.constraint,
             ast::ColumnConstraint::PrimaryKey { .. } | ast::ColumnConstraint::Unique(..)
-        ) {
+        )
+    };
+    let preserved_count = old.constraints.iter().filter(|c| is_preserved(c)).count();
+    let total_constraints = preserved_count
+        .checked_add(new.constraints.len())
+        .ok_or(LimboError::OutOfMemory)?;
+    let mut constraints = std::vec::Vec::new();
+    constraints.try_reserve_exact(total_constraints)?;
+    let mut merged = new.clone();
+    for c in &old.constraints {
+        if is_preserved(c) {
             constraints.push(c.clone());
         }
     }

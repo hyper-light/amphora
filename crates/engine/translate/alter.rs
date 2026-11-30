@@ -1907,6 +1907,14 @@ pub fn translate_alter_table(
                             from,
                             resolver.schema(),
                         )?;
+                        validate_alter_column_collation_indexes(
+                            &btree,
+                            &table_indexes,
+                            column_index,
+                            old_column,
+                            &replacement_column,
+                            from,
+                        )?;
                         let becomes_generated =
                             !old_column.is_generated() && replacement_column.is_generated();
                         // Toggling the virtual-generated bit changes whether the column
@@ -2640,8 +2648,10 @@ fn column_in_unique_constraint(table: &BTreeTable, old_column: &Column, from: &s
 
 /// Validate `ALTER TABLE ... ALTER COLUMN` against `PRIMARY KEY` and `UNIQUE`
 /// invariants so a rewrite never silently drops key constraints, leaves a
-/// `sqlite_autoindex` stale under a new collation or type, breaks a
-/// `RowIdAlias` B-tree key, or flips rowid-aliasing across reopen.
+/// `sqlite_autoindex` stale under a new collation, breaks a `RowIdAlias` B-tree
+/// key, or flips rowid-aliasing across reopen. Non-PK `UNIQUE` columns still
+/// allow declared type changes because the physical-rewrite path rebuilds their
+/// autoindex and re-checks uniqueness.
 fn validate_alter_column_key_constraints(
     table: &BTreeTable,
     old_column: &Column,
@@ -2692,22 +2702,24 @@ fn validate_alter_column_key_constraints(
         )));
     }
 
-    if is_pk {
-        let pk_implies_notnull = !table.has_rowid
-            || (table.is_strict && !old_column.is_rowid_alias())
-            || table.pk_layout.primary_key_implies_notnull();
-        if pk_implies_notnull
-            && definition.constraints.iter().any(|c| {
-                matches!(
-                    c.constraint,
-                    ast::ColumnConstraint::NotNull { nullable: true, .. }
-                )
-            })
-        {
-            return Err(LimboError::ParseError(format!(
-                "PRIMARY KEY column \"{from}\" cannot be NULL"
-            )));
-        }
+    if !is_pk {
+        return Ok(());
+    }
+
+    let pk_implies_notnull = !table.has_rowid
+        || (table.is_strict && !old_column.is_rowid_alias())
+        || table.pk_layout.primary_key_implies_notnull();
+    if pk_implies_notnull
+        && definition.constraints.iter().any(|c| {
+            matches!(
+                c.constraint,
+                ast::ColumnConstraint::NotNull { nullable: true, .. }
+            )
+        })
+    {
+        return Err(LimboError::ParseError(format!(
+            "PRIMARY KEY column \"{from}\" cannot be NULL"
+        )));
     }
 
     let old_exact_integer = !old_column.is_array()
@@ -2721,38 +2733,38 @@ fn validate_alter_column_key_constraints(
         PrimaryKeyLayout::Postgres => {
             let Some(new_type) = &definition.col_type else {
                 return Err(LimboError::ParseError(format!(
-                    "cannot alter type of {kind} column \"{from}\""
+                    "cannot alter type of PRIMARY KEY column \"{from}\""
                 )));
             };
             let old_key = pg_column_type_key_from_column(old_column)?;
             let new_key = pg_column_type_key_from_ast(new_type)?;
             if old_key != new_key {
                 return Err(LimboError::ParseError(format!(
-                    "cannot alter type of {kind} column \"{from}\""
+                    "cannot alter type of PRIMARY KEY column \"{from}\""
                 )));
             }
         }
         PrimaryKeyLayout::PostgresLegacy => {
             let Some(new_type) = &definition.col_type else {
                 return Err(LimboError::ParseError(format!(
-                    "cannot alter type of {kind} column \"{from}\""
+                    "cannot alter type of PRIMARY KEY column \"{from}\""
                 )));
             };
             let old_key = pg_column_type_key_from_column(old_column)?;
             let new_key = pg_column_type_key_from_ast(new_type)?;
-            let single_rowid_pk = is_pk && table.has_rowid && table.primary_key_columns.len() == 1;
+            let single_rowid_pk = table.has_rowid && table.primary_key_columns.len() == 1;
             if old_key != new_key || (single_rowid_pk && old_exact_integer != new_exact_integer) {
                 return Err(LimboError::ParseError(format!(
-                    "cannot alter type of {kind} column \"{from}\""
+                    "cannot alter type of PRIMARY KEY column \"{from}\""
                 )));
             }
         }
         PrimaryKeyLayout::Sqlite => {
-            let single_rowid_pk = is_pk && table.has_rowid && table.primary_key_columns.len() == 1;
-            if is_pk && old_column.is_rowid_alias() {
+            let single_rowid_pk = table.has_rowid && table.primary_key_columns.len() == 1;
+            if old_column.is_rowid_alias() {
                 if !new_exact_integer {
                     return Err(LimboError::ParseError(format!(
-                        "cannot alter type of {kind} column \"{from}\""
+                        "cannot alter type of PRIMARY KEY column \"{from}\""
                     )));
                 }
             } else if old_column.affinity() != replacement_column.affinity()
@@ -2761,13 +2773,91 @@ fn validate_alter_column_key_constraints(
                 || (single_rowid_pk && old_exact_integer != new_exact_integer)
             {
                 return Err(LimboError::ParseError(format!(
-                    "cannot alter type of {kind} column \"{from}\""
+                    "cannot alter type of PRIMARY KEY column \"{from}\""
                 )));
             }
         }
     }
 
     Ok(())
+}
+
+/// Fail closed when `ALTER COLUMN` changes a column's effective collation and
+/// any index on `table` depends on that column's collation without a distinct
+/// explicit `COLLATE` override (including expression indexes, partial-index
+/// `WHERE` clauses, and indexes on dependent generated columns).
+fn validate_alter_column_collation_indexes(
+    table: &BTreeTable,
+    table_indexes: &[Arc<Index>],
+    column_index: usize,
+    old_column: &Column,
+    replacement_column: &Column,
+    from: &str,
+) -> Result<()> {
+    if old_column.collation() == replacement_column.collation() || table_indexes.is_empty() {
+        return Ok(());
+    }
+
+    let affected_columns = table.columns_affected_by_update([column_index])?;
+    let mut affected_names = HashSet::default();
+    affected_names.insert(normalize_ident(from));
+    for (idx, column) in table.columns().iter().enumerate() {
+        if affected_columns.get(idx) {
+            if let Some(name) = &column.name {
+                affected_names.insert(normalize_ident(name));
+            }
+        }
+    }
+
+    for index in table_indexes {
+        if index_affected_by_column_collation_change(
+            index.as_ref(),
+            table,
+            column_index,
+            old_column,
+            &affected_columns,
+            &affected_names,
+        ) {
+            return Err(LimboError::ParseError(format!(
+                "cannot alter collation of indexed column \"{from}\": referenced by index \"{}\"",
+                index.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn index_affected_by_column_collation_change(
+    index: &Index,
+    table: &BTreeTable,
+    column_index: usize,
+    old_column: &Column,
+    affected_columns: &ColumnMask,
+    affected_names: &HashSet<String>,
+) -> bool {
+    for idx_col in &index.columns {
+        if idx_col.pos_in_table == column_index {
+            // `resolve_sorted_columns` folds an omitted index `COLLATE` onto
+            // `column.collation_opt()`, so matching `old_column.collation_opt()`
+            // fails closed whenever an explicit override cannot be proven distinct.
+            if idx_col.collation.is_none() || idx_col.collation == old_column.collation_opt() {
+                return true;
+            }
+        } else if idx_col.pos_in_table != EXPR_INDEX_SENTINEL {
+            if affected_columns.get(idx_col.pos_in_table) {
+                return true;
+            }
+        } else if let Some(expr) = &idx_col.expr {
+            if expr_references_any_affected_column(expr, table, affected_names) {
+                return true;
+            }
+        }
+    }
+
+    index
+        .where_clause
+        .as_ref()
+        .is_some_and(|expr| expr_references_any_affected_column(expr, table, affected_names))
 }
 
 fn emit_rewrite_table_indexes(

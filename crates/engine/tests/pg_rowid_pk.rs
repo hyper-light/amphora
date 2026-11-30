@@ -1,11 +1,12 @@
 //! PostgreSQL integer primary key `rowid` alias tests (`docs/design/postgres.md`,
-//! lane W2-pg-rowid-pk).
+//! T-PG.9.3, CP-T1.12, AC-T1.12.1, T-T1.12.1, AC-T1.8.6, T-T1.7.1).
 //!
 //! Verifies that newly created PostgreSQL tables with a single-column ascending
 //! signed integer primary key (`BIGINT`/`INT8`, `INTEGER`/`INT`/`INT4`,
 //! `SMALLINT`/`INT2`) use `ColDefFlags::RowIdAlias` with zero `sqlite_autoindex`,
-//! while preserving 100% PostgreSQL `NOT NULL` semantics, 100% SQLite semantics,
-//! and 100% backward compatibility with legacy on-disk PostgreSQL databases.
+//! while preserving PostgreSQL `NOT NULL` semantics, SQLite dialect parity,
+//! `ALTER COLUMN` key/index integrity, and backward compatibility with legacy
+//! on-disk PostgreSQL databases.
 
 use amphora_engine::dialect::POSTGRES_TABLE_SQL_PREFIX;
 use amphora_engine::schema::BTreeTable;
@@ -123,10 +124,60 @@ fn assert_unique_err(err: LimboError, expected_col: &str) {
     }
 }
 
+fn assert_check_err(err: LimboError, expected_expr: &str) {
+    match err {
+        LimboError::Constraint(msg) => {
+            assert_eq!(
+                msg,
+                format!("CHECK constraint failed: {expected_expr}"),
+                "expected CHECK constraint on {expected_expr}, got: {msg}"
+            );
+        }
+        other => panic!("expected LimboError::Constraint(CHECK ...), got {other:?}"),
+    }
+}
+
+fn assert_datatype_mismatch_err(err: LimboError) {
+    match err {
+        LimboError::Constraint(msg) => {
+            assert_eq!(
+                msg, "datatype mismatch",
+                "expected Constraint(datatype mismatch), got: {msg}"
+            );
+        }
+        other => panic!("expected LimboError::Constraint(\"datatype mismatch\"), got {other:?}"),
+    }
+}
+
+fn assert_parse_err(err: LimboError, expected_msg: &str) {
+    match err {
+        LimboError::ParseError(msg) => {
+            assert_eq!(msg, expected_msg, "unexpected ParseError message");
+        }
+        other => panic!("expected LimboError::ParseError({expected_msg:?}), got {other:?}"),
+    }
+}
+
+fn assert_parser_custom_err(err: LimboError, expected_msg: &str) {
+    match err {
+        LimboError::LexerError(inner) => match *inner {
+            amphora_engine_parser::error::Error::Custom(msg) => {
+                assert_eq!(msg, expected_msg, "unexpected parser Custom error message");
+            }
+            other => {
+                panic!("expected parser Error::Custom({expected_msg:?}), got LexerError({other:?})")
+            }
+        },
+        other => {
+            panic!("expected LimboError::LexerError(Custom({expected_msg:?})), got {other:?}")
+        }
+    }
+}
+
 /// Do: create PG tables with every signed integer PK spelling (inline and table-level,
 /// plain and explicit ASC) in both WAL/pager and versioned storage, then check
 /// `sqlite_schema` and `EXPLAIN QUERY PLAN` for point lookup, LIKE+ORDER BY+LIMIT,
-/// BETWEEN+ORDER BY, and ORDER BY DESC LIMIT.
+/// BETWEEN+ORDER BY, and ORDER BY DESC LIMIT (T-PG.9.3, T-T1.7.1).
 /// Expect: zero `sqlite_autoindex`, `SEARCH ... USING INTEGER PRIMARY KEY (rowid=?)`,
 /// sequential `SCAN` without temp B-tree sort, and persistence across reopen.
 #[test]
@@ -326,7 +377,7 @@ fn pg_integer_pk_types_use_rowid_alias_and_zero_autoindex() {
 
 /// Do: create PG tables whose primary keys must NOT become rowid aliases (composite,
 /// column-level DESC, table-level DESC on BIGINT and INTEGER, TEXT PK, WITHOUT ROWID)
-/// plus a table with both integer PK and a separate UNIQUE column.
+/// plus a table with both integer PK and a separate UNIQUE column (T-PG.9.3, T-T1.7.1).
 /// Expect: composite, DESC, and TEXT PKs retain `sqlite_autoindex`; PK + separate UNIQUE
 /// creates only the UNIQUE autoindex while keeping PK as rowid alias.
 #[test]
@@ -447,7 +498,7 @@ fn pg_non_qualifying_pks_keep_autoindex_and_separate_unique_works() {
 
 /// Do: attempt NULL inserts, omitted-PK inserts, DEFAULT VALUES, INSERT...SELECT with NULL,
 /// multi-row INSERT with NULL, UPSERT DO NOTHING/DO UPDATE with NULL, and UPDATE SET id = NULL
-/// across PG integer PK types (with and without triggers and DEFAULTs).
+/// across PG integer PK types (with and without triggers and DEFAULTs) (T-PG.9.3, T-T1.7.1).
 /// Expect: every NULL PK write fails with `NOT NULL constraint failed: <table>.<col>`
 /// (never auto-assigning a rowid and never raising `datatype mismatch`), multi-row aborts
 /// roll back earlier rows atomically, DEFAULT on omitted PK works, and tables without a PK
@@ -630,19 +681,14 @@ fn pg_rowid_pk_enforces_not_null_on_insert_upsert_and_update() {
             .unwrap_err(),
         "t_chk.id",
     );
-    assert!(
+    assert_check_err(
         conn.execute("INSERT INTO t_chk VALUES (0, 'zero')")
-            .unwrap_err()
-            .to_string()
-            .contains("CHECK constraint failed"),
-        "CHECK (id > 0) must still reject 0"
+            .unwrap_err(),
+        "id > 0",
     );
-    assert!(
+    assert_datatype_mismatch_err(
         conn.execute("INSERT INTO t_chk VALUES ('not-int', 'bad')")
-            .unwrap_err()
-            .to_string()
-            .contains("datatype mismatch"),
-        "non-integer PK value must still raise datatype mismatch"
+            .unwrap_err(),
     );
     conn.execute("INSERT INTO t_chk VALUES (1, 'a'), (2, 'b')")
         .unwrap();
@@ -651,35 +697,25 @@ fn pg_rowid_pk_enforces_not_null_on_insert_upsert_and_update() {
             .unwrap_err(),
         "t_chk.id",
     );
-    assert!(
+    assert_check_err(
         conn.execute("UPDATE t_chk SET id = -5 WHERE id = 1")
-            .unwrap_err()
-            .to_string()
-            .contains("CHECK constraint failed"),
-        "CHECK (id > 0) must reject UPDATE id = -5"
+            .unwrap_err(),
+        "id > 0",
     );
-    assert!(
+    assert_datatype_mismatch_err(
         conn.execute("UPDATE t_chk SET id = 'not-int' WHERE id = 1")
-            .unwrap_err()
-            .to_string()
-            .contains("datatype mismatch"),
-        "non-integer UPDATE PK must raise datatype mismatch"
+            .unwrap_err(),
     );
-    assert!(
+    assert_check_err(
         conn.execute("INSERT INTO t_chk VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET id = -5")
-            .unwrap_err()
-            .to_string()
-            .contains("CHECK constraint failed"),
-        "CHECK (id > 0) must reject UPSERT id = -5"
+            .unwrap_err(),
+        "id > 0",
     );
-    assert!(
+    assert_datatype_mismatch_err(
         conn.execute(
-            "INSERT INTO t_chk VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET id = 'not-int'"
+            "INSERT INTO t_chk VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET id = 'not-int'",
         )
-        .unwrap_err()
-        .to_string()
-        .contains("datatype mismatch"),
-        "non-integer UPSERT PK must raise datatype mismatch"
+        .unwrap_err(),
     );
 
     // Multi-row PK shift preserves all rows cleanly.
@@ -731,7 +767,8 @@ fn pg_rowid_pk_enforces_not_null_on_insert_upsert_and_update() {
 
 /// Do: exercise full DML, integer boundaries (i16/i32/i64 extremes), duplicate PK errors,
 /// PK UPDATE (with secondary indexes, RETURNING, ON CONFLICT, and foreign keys), DELETE,
-/// CREATE INDEX + ANALYZE, ALTER TABLE RENAME/RENAME COLUMN + reopen, and pg_class/pg_attribute.
+/// CREATE INDEX + ANALYZE, ALTER TABLE RENAME/RENAME COLUMN + reopen, and pg_class/pg_attribute
+/// (T-PG.9.3, T-PG.12.1, T-T1.7.1).
 /// Expect: exact PostgreSQL-compatible behavior across all operations.
 #[test]
 fn pg_rowid_pk_dml_boundaries_fk_rename_and_catalog_parity() {
@@ -987,7 +1024,8 @@ fn pg_rowid_pk_dml_boundaries_fk_rename_and_catalog_parity() {
 }
 
 /// Do: create `BIGINT PRIMARY KEY` and `INTEGER PRIMARY KEY` tables under `SqliteDialect`,
-/// and attempt to open a newly created PostgreSQL `BIGINT PRIMARY KEY` file under `SqliteDialect`.
+/// and attempt to open a newly created PostgreSQL `BIGINT PRIMARY KEY` file under `SqliteDialect`
+/// (AC-T1.8.6, T-T1.7.1).
 /// Expect: SQLite `BIGINT PRIMARY KEY` keeps `sqlite_autoindex` and accepts text/real/NULL;
 /// SQLite `INTEGER PRIMARY KEY` keeps NULL auto-rowid and `datatype mismatch` on UPDATE NULL;
 /// opening a PG DB under `SqliteDialect` fails closed.
@@ -1024,10 +1062,7 @@ fn sqlite_dialect_semantics_stay_unchanged() {
     let upd_err = conn
         .execute("UPDATE s_int SET id = NULL WHERE id = 1")
         .unwrap_err();
-    assert!(
-        upd_err.to_string().contains("datatype mismatch"),
-        "SQLite UPDATE INTEGER PRIMARY KEY = NULL must still raise datatype mismatch, got: {upd_err}"
-    );
+    assert_datatype_mismatch_err(upd_err);
 
     // Opening a new PG DB file under SqliteDialect must still fail closed.
     let dir = tempfile::TempDir::new().unwrap();
@@ -1145,7 +1180,8 @@ impl Dialect for LegacyPostgresDialect {
 /// (`CREATE TABLE t (id BIGINT PRIMARY KEY, name TEXT)` + `sqlite_autoindex_t_1`
 /// holding a pre-existing NULL PK row, `CREATE TABLE li (id INTEGER PRIMARY KEY, name TEXT)`,
 /// plus a table with both legacy PK and UNIQUE autoindexes) with rows where `id != rowid`
-/// (`id = 1000, 5000`), then reopen with current `PostgresDialect`.
+/// (`id = 1000, 5000`), then reopen with current `PostgresDialect`
+/// (AC-T1.12.1, T-PG.9.3, T-T1.7.1).
 /// Expect: `PRAGMA integrity_check` passes (`ok`) on the reopened DB (restored-backup contract);
 /// legacy untagged `li` preserves omitted-PK and NULL-PK auto-rowid; legacy untagged `t` reads
 /// exact stored PK values (`NULL, 1000, 5000`, not rowids), enforces duplicate PK checks, and
@@ -1285,12 +1321,10 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
         // Legacy untagged INTEGER PRIMARY KEY: ALTER COLUMN changing away from exact INTEGER
         // must be refused (PostgresLegacy would lose RowIdAlias on reopen), while keeping exact
         // INTEGER preserves rowid values and legacy layout.
-        assert!(
-            matches!(
-                conn.execute("ALTER TABLE li ALTER COLUMN id TO id int4 NOT NULL"),
-                Err(LimboError::ParseError(_))
-            ),
-            "legacy untagged INTEGER PRIMARY KEY must refuse type change to int4"
+        assert_parse_err(
+            conn.execute("ALTER TABLE li ALTER COLUMN id TO id int4 NOT NULL")
+                .unwrap_err(),
+            "cannot alter type of PRIMARY KEY column \"id\"",
         );
         conn.execute("ALTER TABLE li ALTER COLUMN id TO id INTEGER CHECK (id > 0)")
             .unwrap();
@@ -1304,12 +1338,10 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
             ]
         );
         // Legacy untagged BIGINT PK refuses type change to INTEGER (would flip RowIdAlias on reopen).
-        assert!(
-            matches!(
-                conn.execute("ALTER TABLE t ALTER COLUMN id TO id INTEGER"),
-                Err(LimboError::ParseError(_))
-            ),
-            "legacy untagged BIGINT PRIMARY KEY must refuse type change to INTEGER"
+        assert_parse_err(
+            conn.execute("ALTER TABLE t ALTER COLUMN id TO id INTEGER")
+                .unwrap_err(),
+            "cannot alter type of PRIMARY KEY column \"id\"",
         );
 
         // Renaming a legacy table must preserve legacy layout across reopen.
@@ -1413,7 +1445,7 @@ fn pg_legacy_on_disk_bigint_pk_stays_backward_compatible() {
 /// `n4 int4 NOT NULL`, online-schema-change inline `PRIMARY KEY` + rollback, table-level
 /// `PRIMARY KEY (id)`, `DEFAULT`, synonym + rename, non-rowid-alias `TEXT PRIMARY KEY`,
 /// failing `CHECK` rollback, and incompatible type/PK refusals) across BOTH WAL and MVCC,
-/// verifying both in-session and after reopen from disk.
+/// verifying both in-session and after reopen from disk (AC-T1.12.1, T-T1.12.1, T-PG.9.3, T-T1.7.1).
 /// Expect: compatible `ALTER COLUMN` preserves `PRIMARY KEY`, `RowIdAlias`, `NOT NULL` (`23502`),
 /// exact rowid PK values `[1, 2]` (never `NULL`), and `INTEGER PRIMARY KEY (rowid=?)` plans in
 /// session and after reopen; failing `CHECK` rolls back cleanly; incompatible type/PK rewrites
@@ -1481,12 +1513,10 @@ fn pg_alter_column_on_pk_preserves_rowid_alias_values_and_refuses_incompatible_c
                     &format!("{tbl}.id"),
                 );
                 if alter.contains("CHECK") {
-                    assert!(
+                    assert_check_err(
                         conn.execute(format!("INSERT INTO {tbl} VALUES (0, 'zero')"))
-                            .unwrap_err()
-                            .to_string()
-                            .contains("CHECK constraint failed"),
-                        "{mode}/{tbl}: new CHECK must reject 0 in session"
+                            .unwrap_err(),
+                        "id > 0",
                     );
                 }
             }
@@ -1502,11 +1532,11 @@ fn pg_alter_column_on_pk_preserves_rowid_alias_values_and_refuses_incompatible_c
                 query(&conn, "SELECT id FROM o4 ORDER BY v"),
                 vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
             );
-            assert!(conn
-                .execute("INSERT INTO o4 VALUES (-1, 'neg')")
-                .unwrap_err()
-                .to_string()
-                .contains("CHECK constraint failed"));
+            assert_check_err(
+                conn.execute("INSERT INTO o4 VALUES (-1, 'neg')")
+                    .unwrap_err(),
+                "id > 0",
+            );
             conn.execute("ALTER TABLE o4 ALTER COLUMN id TO id int4")
                 .unwrap();
             assert_eq!(
@@ -1536,14 +1566,12 @@ fn pg_alter_column_on_pk_preserves_rowid_alias_values_and_refuses_incompatible_c
                 "gt8.id",
             );
             // Adding duplicate inline PRIMARY KEY on a table-level PK must be refused.
-            assert!(
-                matches!(
-                    conn.execute(
-                        "ALTER TABLE gt8 ALTER COLUMN id TO id bigint PRIMARY KEY CHECK (id > 0)"
-                    ),
-                    Err(LimboError::ParseError(_) | LimboError::LexerError(_))
-                ),
-                "{mode}: duplicate inline PRIMARY KEY on table-level PK must fail"
+            assert_parser_custom_err(
+                conn.execute(
+                    "ALTER TABLE gt8 ALTER COLUMN id TO id bigint PRIMARY KEY CHECK (id > 0)",
+                )
+                .unwrap_err(),
+                "Cannot add a PRIMARY KEY column in ALTER TABLE statement",
             );
 
             // Adding DEFAULT on PK column via ALTER COLUMN.
@@ -1606,10 +1634,7 @@ fn pg_alter_column_on_pk_preserves_rowid_alias_values_and_refuses_incompatible_c
             let chk_err = conn
                 .execute("ALTER TABLE bad_chk ALTER COLUMN id TO id bigint CHECK (id > 0)")
                 .unwrap_err();
-            assert!(
-                chk_err.to_string().contains("CHECK constraint failed"),
-                "{mode}: expected CHECK failure on existing row -5, got: {chk_err:?}"
-            );
+            assert_check_err(chk_err, "id > 0");
             assert_eq!(
                 query(&conn, "SELECT id FROM bad_chk ORDER BY id"),
                 vec![vec![Value::from_i64(-5)], vec![Value::from_i64(2)]]
@@ -1618,31 +1643,50 @@ fn pg_alter_column_on_pk_preserves_rowid_alias_values_and_refuses_incompatible_c
                 .unwrap();
 
             // Incompatible type changes, NULL, generated, and changing non-rowid PK type must fail with ParseError.
-            for bad_sql in [
-                "ALTER TABLE g8 ALTER COLUMN id TO id text",
-                "ALTER TABLE g8 ALTER COLUMN id TO id numeric",
-                "ALTER TABLE g8 ALTER COLUMN id TO id float8",
-                "ALTER TABLE g8 ALTER COLUMN id TO id smallint",
-                "ALTER TABLE g8 ALTER COLUMN id TO id int4",
-                "ALTER TABLE g8 ALTER COLUMN id TO id bigint NULL",
-                "ALTER TABLE g8 ALTER COLUMN id TO id bigint GENERATED ALWAYS AS (1) VIRTUAL",
-                "ALTER TABLE t_txt ALTER COLUMN id TO id bigint",
+            for (bad_sql, expected_msg) in [
+                (
+                    "ALTER TABLE g8 ALTER COLUMN id TO id text",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE g8 ALTER COLUMN id TO id numeric",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE g8 ALTER COLUMN id TO id float8",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE g8 ALTER COLUMN id TO id smallint",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE g8 ALTER COLUMN id TO id int4",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE g8 ALTER COLUMN id TO id bigint NULL",
+                    "PRIMARY KEY column \"id\" cannot be NULL",
+                ),
+                (
+                    "ALTER TABLE g8 ALTER COLUMN id TO id bigint GENERATED ALWAYS AS (1) VIRTUAL",
+                    "PRIMARY KEY column \"id\" cannot be a generated column",
+                ),
+                (
+                    "ALTER TABLE t_txt ALTER COLUMN id TO id bigint",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
             ] {
-                let err = conn.execute(bad_sql).unwrap_err();
-                assert!(
-                    matches!(err, LimboError::ParseError(_)),
-                    "{mode}: `{bad_sql}` must fail with ParseError, got: {err:?}"
-                );
+                assert_parse_err(conn.execute(bad_sql).unwrap_err(), expected_msg);
             }
-            // PRIMARY KEY syntax in ALTER COLUMN is refused by the parser/translator.
+            // PRIMARY KEY syntax in ALTER COLUMN is refused by the parser.
             for bad_pk_sql in [
                 "ALTER TABLE g8 ALTER COLUMN id TO id bigint PRIMARY KEY DESC",
                 "ALTER TABLE g8 ALTER COLUMN v TO v text PRIMARY KEY",
             ] {
-                let err = conn.execute(bad_pk_sql).unwrap_err();
-                assert!(
-                    matches!(err, LimboError::ParseError(_) | LimboError::LexerError(_)),
-                    "{mode}: `{bad_pk_sql}` must be refused, got: {err:?}"
+                assert_parser_custom_err(
+                    conn.execute(bad_pk_sql).unwrap_err(),
+                    "Cannot add a PRIMARY KEY column in ALTER TABLE statement",
                 );
             }
 
@@ -1699,12 +1743,10 @@ fn pg_alter_column_on_pk_preserves_rowid_alias_values_and_refuses_incompatible_c
             );
         }
         for tbl in ["g8", "g4", "g2", "gt8"] {
-            assert!(
+            assert_check_err(
                 conn.execute(format!("INSERT INTO {tbl} VALUES (0, 'zero-reopen')"))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("CHECK constraint failed"),
-                "{mode}/{tbl}: CHECK must survive reopen"
+                    .unwrap_err(),
+                "id > 0",
             );
         }
         assert_eq!(
@@ -1737,13 +1779,14 @@ fn pg_alter_column_on_pk_preserves_rowid_alias_values_and_refuses_incompatible_c
 }
 
 /// Do: attempt `ALTER TABLE ... ALTER COLUMN` that changes collation on `PRIMARY KEY` and
-/// `UNIQUE` columns (inline, table-level, composite, default vs explicit `BINARY`, and
-/// `COLLATE NOCASE` -> omitted/`BINARY`/`RTRIM`), and compatible `ALTER COLUMN` that preserves
+/// `UNIQUE` columns (inline, table-level, composite, post-rename, default vs explicit `BINARY`,
+/// and `COLLATE NOCASE` -> omitted/`BINARY`/`RTRIM`), and compatible `ALTER COLUMN` that preserves
 /// effective collation, across both PostgreSQL and SQLite dialects and WAL/MVCC modes, then
-/// reopen and run `PRAGMA integrity_check`.
-/// Expect: every collation-changing rewrite fails with `LimboError::ParseError` without leaving
-/// stale `sqlite_autoindex` entries; same-collation rewrites (including omitted vs `COLLATE BINARY`
-/// and matching `COLLATE NOCASE`) succeed and pass `PRAGMA integrity_check` across reopen.
+/// reopen and run `PRAGMA integrity_check` (AC-T1.12.1, T-T1.12.1, AC-T1.8.6, T-PG.9.3, T-T1.7.1).
+/// Expect: every collation-changing rewrite fails with exact `LimboError::ParseError` without
+/// leaving stale `sqlite_autoindex` entries; same-collation rewrites (including omitted vs
+/// `COLLATE BINARY` and matching `COLLATE NOCASE`) succeed and pass `PRAGMA integrity_check`
+/// across reopen.
 #[test]
 fn pg_and_sqlite_alter_column_refuses_pk_and_unique_collation_changes() {
     for use_mvcc in [false, true] {
@@ -1763,12 +1806,10 @@ fn pg_and_sqlite_alter_column_refuses_pk_and_unique_collation_changes() {
                 .unwrap();
             conn.execute("INSERT INTO tc VALUES ('a', '1'), ('A', '2'), ('b', '3')")
                 .unwrap();
-            let err = conn
-                .execute("ALTER TABLE tc ALTER COLUMN id TO id text COLLATE NOCASE")
-                .unwrap_err();
-            assert!(
-                matches!(err, LimboError::ParseError(_)),
-                "{mode}/pg: changing PG TEXT PK collation to NOCASE must fail with ParseError, got: {err:?}"
+            assert_parse_err(
+                conn.execute("ALTER TABLE tc ALTER COLUMN id TO id text COLLATE NOCASE")
+                    .unwrap_err(),
+                "cannot alter collation of PRIMARY KEY column \"id\"",
             );
             assert_eq!(
                 query(&conn, "SELECT v FROM tc WHERE id = 'a'"),
@@ -1797,10 +1838,9 @@ fn pg_and_sqlite_alter_column_refuses_pk_and_unique_collation_changes() {
                 "ALTER TABLE tc_nc ALTER COLUMN id TO id text COLLATE BINARY",
                 "ALTER TABLE tc_nc ALTER COLUMN id TO id text CHECK (length(id) > 0)",
             ] {
-                let err = conn.execute(bad_sql).unwrap_err();
-                assert!(
-                    matches!(err, LimboError::ParseError(_)),
-                    "{mode}/pg: `{bad_sql}` must fail with ParseError, got: {err:?}"
+                assert_parse_err(
+                    conn.execute(bad_sql).unwrap_err(),
+                    "cannot alter collation of PRIMARY KEY column \"id\"",
                 );
             }
             conn.execute(
@@ -1828,18 +1868,42 @@ fn pg_and_sqlite_alter_column_refuses_pk_and_unique_collation_changes() {
                 "CREATE TABLE tu_comp (id bigint PRIMARY KEY, a text, b text, UNIQUE (a, b))",
             )
             .unwrap();
-            for bad_sql in [
-                "ALTER TABLE tc_tbl ALTER COLUMN id TO id text COLLATE NOCASE",
-                "ALTER TABLE tu ALTER COLUMN code TO code text COLLATE NOCASE",
-                "ALTER TABLE tu_tbl ALTER COLUMN code TO code text COLLATE NOCASE",
-                "ALTER TABLE tu_comp ALTER COLUMN a TO a text COLLATE NOCASE",
+            for (bad_sql, expected_msg) in [
+                (
+                    "ALTER TABLE tc_tbl ALTER COLUMN id TO id text COLLATE NOCASE",
+                    "cannot alter collation of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE tu ALTER COLUMN code TO code text COLLATE NOCASE",
+                    "cannot alter collation of UNIQUE column \"code\"",
+                ),
+                (
+                    "ALTER TABLE tu_tbl ALTER COLUMN code TO code text COLLATE NOCASE",
+                    "cannot alter collation of UNIQUE column \"code\"",
+                ),
+                (
+                    "ALTER TABLE tu_comp ALTER COLUMN a TO a text COLLATE NOCASE",
+                    "cannot alter collation of UNIQUE column \"a\"",
+                ),
             ] {
-                let err = conn.execute(bad_sql).unwrap_err();
-                assert!(
-                    matches!(err, LimboError::ParseError(_)),
-                    "{mode}/pg: `{bad_sql}` must fail with ParseError, got: {err:?}"
-                );
+                assert_parse_err(conn.execute(bad_sql).unwrap_err(), expected_msg);
             }
+
+            // Renaming a key column must not defeat the collation guard.
+            conn.execute("ALTER TABLE tu_tbl RENAME COLUMN code TO code2")
+                .unwrap();
+            assert_parse_err(
+                conn.execute("ALTER TABLE tu_tbl ALTER COLUMN code2 TO code2 text COLLATE NOCASE")
+                    .unwrap_err(),
+                "cannot alter collation of UNIQUE column \"code2\"",
+            );
+            conn.execute("ALTER TABLE tu RENAME COLUMN code TO code2")
+                .unwrap();
+            assert_parse_err(
+                conn.execute("ALTER TABLE tu ALTER COLUMN code2 TO code2 text COLLATE NOCASE")
+                    .unwrap_err(),
+                "cannot alter collation of UNIQUE column \"code2\"",
+            );
             assert_eq!(
                 query(&conn, "PRAGMA integrity_check"),
                 vec![vec![Value::build_text("ok".to_string())]]
@@ -1877,12 +1941,10 @@ fn pg_and_sqlite_alter_column_refuses_pk_and_unique_collation_changes() {
                 .unwrap();
             conn.execute("INSERT INTO stc VALUES ('a', '1'), ('A', '2'), ('b', '3')")
                 .unwrap();
-            let err = conn
-                .execute("ALTER TABLE stc ALTER COLUMN id TO id TEXT COLLATE NOCASE")
-                .unwrap_err();
-            assert!(
-                matches!(err, LimboError::ParseError(_)),
-                "{mode}/sqlite: changing SQLite TEXT PK collation must fail with ParseError, got: {err:?}"
+            assert_parse_err(
+                conn.execute("ALTER TABLE stc ALTER COLUMN id TO id TEXT COLLATE NOCASE")
+                    .unwrap_err(),
+                "cannot alter collation of PRIMARY KEY column \"id\"",
             );
             conn.execute(
                 "ALTER TABLE stc ALTER COLUMN id TO id TEXT COLLATE BINARY CHECK (length(id) > 0)",
@@ -1893,12 +1955,10 @@ fn pg_and_sqlite_alter_column_refuses_pk_and_unique_collation_changes() {
                 .unwrap();
             conn.execute("INSERT INTO stu VALUES (1, 'a'), (2, 'A')")
                 .unwrap();
-            let err = conn
-                .execute("ALTER TABLE stu ALTER COLUMN code TO code TEXT COLLATE NOCASE")
-                .unwrap_err();
-            assert!(
-                matches!(err, LimboError::ParseError(_)),
-                "{mode}/sqlite: changing SQLite UNIQUE column collation must fail with ParseError, got: {err:?}"
+            assert_parse_err(
+                conn.execute("ALTER TABLE stu ALTER COLUMN code TO code TEXT COLLATE NOCASE")
+                    .unwrap_err(),
+                "cannot alter collation of UNIQUE column \"code\"",
             );
             conn.close().unwrap();
         }
@@ -1918,14 +1978,15 @@ fn pg_and_sqlite_alter_column_refuses_pk_and_unique_collation_changes() {
 }
 
 /// Do: run `ALTER TABLE ... ALTER COLUMN` on PostgreSQL `UNIQUE` columns (standalone inline
-/// `UNIQUE`, inline `UNIQUE` on PK-less table, combined inline `PRIMARY KEY UNIQUE`, table-level
-/// `UNIQUE (code)`, composite `UNIQUE (a, b)`, rename + `CHECK`, and adding `NOT NULL`) as well
-/// as incompatible type/generated/UNIQUE syntax changes across WAL and MVCC, then reopen and run
-/// `PRAGMA integrity_check`.
-/// Expect: inline `UNIQUE` constraints are preserved verbatim without duplicating table-level
-/// `UNIQUE` constraints, reopen never hits orphaned-autoindex assertion, `PRAGMA integrity_check`
-/// stays `"ok"`, uniqueness and new constraints hold in-session and after reopen, and incompatible
-/// rewrites fail with `LimboError::ParseError`.
+/// `UNIQUE`, `UNIQUE ON CONFLICT REPLACE`, inline `UNIQUE` on PK-less table, combined inline
+/// `PRIMARY KEY UNIQUE`, table-level `UNIQUE (code)`, composite `UNIQUE (a, b)`, rename + `CHECK`,
+/// and adding `NOT NULL`) as well as incompatible PK-type/generated/collation/UNIQUE-syntax
+/// refusals across WAL and MVCC, then reopen and run `PRAGMA integrity_check`
+/// (AC-T1.12.1, T-T1.12.1, T-PG.9.3, T-T1.7.1).
+/// Expect: inline `UNIQUE` constraints (including `ON CONFLICT REPLACE`) are preserved verbatim
+/// without duplicating table-level `UNIQUE` constraints, reopen never hits orphaned-autoindex
+/// assertion, `PRAGMA integrity_check` stays `"ok"`, uniqueness and new constraints hold
+/// in-session and after reopen, and incompatible rewrites fail with exact typed errors.
 #[test]
 fn pg_alter_column_preserves_unique_and_refuses_incompatible_changes() {
     for use_mvcc in [false, true] {
@@ -1954,14 +2015,34 @@ fn pg_alter_column_preserves_unique_and_refuses_incompatible_changes() {
                     .unwrap_err(),
                 "u_inline.code",
             );
-            assert!(conn
-                .execute("INSERT INTO u_inline VALUES (3, '', 'empty')")
-                .unwrap_err()
-                .to_string()
-                .contains("CHECK constraint failed"));
+            assert_check_err(
+                conn.execute("INSERT INTO u_inline VALUES (3, '', 'empty')")
+                    .unwrap_err(),
+                "length(code) > 0",
+            );
             // Standalone UNIQUE allows NULLs.
             conn.execute("INSERT INTO u_inline VALUES (3, NULL, 'null-ok')")
                 .unwrap();
+
+            // Inline UNIQUE ON CONFLICT REPLACE survives ALTER COLUMN verbatim.
+            conn.execute(
+                "CREATE TABLE u_rep (id bigint PRIMARY KEY, code text UNIQUE ON CONFLICT REPLACE)",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO u_rep VALUES (1, 'k1'), (2, 'k2')")
+                .unwrap();
+            conn.execute(
+                "ALTER TABLE u_rep ALTER COLUMN code TO code text CHECK (length(code) > 0)",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO u_rep VALUES (3, 'k1')").unwrap();
+            assert_eq!(
+                query(&conn, "SELECT id, code FROM u_rep ORDER BY id"),
+                vec![
+                    vec![Value::from_i64(2), Value::build_text("k2".to_string())],
+                    vec![Value::from_i64(3), Value::build_text("k1".to_string())],
+                ]
+            );
 
             // Adding NOT NULL on an inline UNIQUE column.
             conn.execute("CREATE TABLE u_nn (id bigint PRIMARY KEY, code text UNIQUE)")
@@ -2006,15 +2087,11 @@ fn pg_alter_column_preserves_unique_and_refuses_incompatible_changes() {
                     .unwrap_err(),
                 "u_nopk.code",
             );
-            for bad_sql in [
-                "ALTER TABLE u_nopk ALTER COLUMN code TO code bigint",
-                "ALTER TABLE u_nopk ALTER COLUMN code TO code text COLLATE NOCASE",
-            ] {
-                assert!(
-                    matches!(conn.execute(bad_sql), Err(LimboError::ParseError(_))),
-                    "{mode}: `{bad_sql}` must fail with ParseError"
-                );
-            }
+            assert_parse_err(
+                conn.execute("ALTER TABLE u_nopk ALTER COLUMN code TO code text COLLATE NOCASE")
+                    .unwrap_err(),
+                "cannot alter collation of UNIQUE column \"code\"",
+            );
 
             // Combined inline `PRIMARY KEY UNIQUE` on a rowid-alias PK keeps its UNIQUE autoindex.
             conn.execute("CREATE TABLE u_pkuq (id bigint PRIMARY KEY UNIQUE, v text)")
@@ -2080,30 +2157,27 @@ fn pg_alter_column_preserves_unique_and_refuses_incompatible_changes() {
                 "u_comp.a, u_comp.b",
             );
 
-            // Incompatible type, generated, and explicit UNIQUE syntax changes must be refused.
-            for bad_sql in [
-                "ALTER TABLE u_inline ALTER COLUMN code TO code bigint",
-                "ALTER TABLE u_inline ALTER COLUMN code TO code varchar(4)",
-                "ALTER TABLE u_inline ALTER COLUMN code TO code text GENERATED ALWAYS AS ('x') VIRTUAL",
-                "ALTER TABLE u_tbl ALTER COLUMN code TO code int4",
-                "ALTER TABLE u_comp ALTER COLUMN a TO a bigint",
-                "ALTER TABLE u_pkuq ALTER COLUMN id TO id int4",
+            // Incompatible generated, PK-type, and explicit UNIQUE syntax changes must be refused.
+            for (bad_sql, expected_msg) in [
+                (
+                    "ALTER TABLE u_inline ALTER COLUMN code TO code text GENERATED ALWAYS AS ('x') VIRTUAL",
+                    "UNIQUE column \"code\" cannot be a generated column",
+                ),
+                (
+                    "ALTER TABLE u_pkuq ALTER COLUMN id TO id int4",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
             ] {
-                let err = conn.execute(bad_sql).unwrap_err();
-                assert!(
-                    matches!(err, LimboError::ParseError(_)),
-                    "{mode}: `{bad_sql}` must fail with ParseError, got: {err:?}"
-                );
+                assert_parse_err(conn.execute(bad_sql).unwrap_err(), expected_msg);
             }
             for bad_uq_sql in [
                 "ALTER TABLE u_inline ALTER COLUMN code TO code text UNIQUE",
                 "ALTER TABLE u_inline ALTER COLUMN v TO v text UNIQUE",
                 "ALTER TABLE u_tbl ALTER COLUMN code TO code text UNIQUE",
             ] {
-                let err = conn.execute(bad_uq_sql).unwrap_err();
-                assert!(
-                    matches!(err, LimboError::ParseError(_) | LimboError::LexerError(_)),
-                    "{mode}: `{bad_uq_sql}` must be refused, got: {err:?}"
+                assert_parser_custom_err(
+                    conn.execute(bad_uq_sql).unwrap_err(),
+                    "Cannot add a UNIQUE column in ALTER TABLE statement",
                 );
             }
 
@@ -2122,12 +2196,21 @@ fn pg_alter_column_preserves_unique_and_refuses_incompatible_changes() {
             "{mode}: PRAGMA integrity_check after reopen"
         );
         assert_eq!(table_indexes(&conn, "u_inline").len(), 1);
+        assert_eq!(table_indexes(&conn, "u_rep").len(), 1);
         assert_eq!(table_indexes(&conn, "u_nn").len(), 1);
         assert_eq!(table_indexes(&conn, "u_ren").len(), 1);
         assert_eq!(table_indexes(&conn, "u_nopk").len(), 1);
         assert_eq!(table_indexes(&conn, "u_pkuq").len(), 1);
         assert_eq!(table_indexes(&conn, "u_tbl").len(), 1);
         assert_eq!(table_indexes(&conn, "u_comp").len(), 1);
+        conn.execute("INSERT INTO u_rep VALUES (4, 'k2')").unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id, code FROM u_rep ORDER BY id"),
+            vec![
+                vec![Value::from_i64(3), Value::build_text("k1".to_string())],
+                vec![Value::from_i64(4), Value::build_text("k2".to_string())],
+            ]
+        );
 
         assert_unique_err(
             conn.execute("INSERT INTO u_inline VALUES (4, 'k1', 'dup-reopen')")
@@ -2183,10 +2266,11 @@ fn pg_alter_column_preserves_unique_and_refuses_incompatible_changes() {
 
 /// Do: run `ALTER TABLE ... ALTER COLUMN` on `SqliteDialect` tables with `INTEGER PRIMARY KEY`,
 /// `BIGINT PRIMARY KEY`, `TEXT PRIMARY KEY`, inline `UNIQUE`, combined `INTEGER PRIMARY KEY UNIQUE`,
-/// and table-level `UNIQUE (code)` across WAL and MVCC, then reopen and verify `PRAGMA integrity_check`.
+/// and table-level `UNIQUE (code)` across WAL and MVCC, then reopen and verify `PRAGMA integrity_check`
+/// (AC-T1.12.1, T-T1.12.1, AC-T1.8.6, T-T1.7.1).
 /// Expect: SQLite keeps `INTEGER PRIMARY KEY` auto-rowid (NULL assigns next rowid) and `BIGINT
 /// PRIMARY KEY` autoindex unchanged, while `ALTER COLUMN` preserves PK/UNIQUE constraints across
-/// reopen and refuses incompatible type, collation, and generated rewrites with `ParseError`.
+/// reopen and refuses incompatible PK type, collation, and generated rewrites with exact `ParseError`s.
 #[test]
 fn sqlite_alter_column_on_pk_and_unique_preserves_constraints_and_layout() {
     for use_mvcc in [false, true] {
@@ -2273,25 +2357,50 @@ fn sqlite_alter_column_on_pk_and_unique_preserves_constraints_and_layout() {
                 "{mode}/sqlite: table-level UNIQUE must not be duplicated inline: {sut_sql}"
             );
 
-            // Incompatible rewrites refused in SQLite dialect too.
-            for bad_sql in [
-                "ALTER TABLE si ALTER COLUMN id TO id BIGINT",
-                "ALTER TABLE si ALTER COLUMN id TO id INT",
-                "ALTER TABLE si ALTER COLUMN id TO id TEXT",
-                "ALTER TABLE si ALTER COLUMN id TO id INTEGER COLLATE NOCASE",
-                "ALTER TABLE si ALTER COLUMN id TO id INTEGER GENERATED ALWAYS AS (1) VIRTUAL",
-                "ALTER TABLE sb ALTER COLUMN id TO id INTEGER",
-                "ALTER TABLE sb ALTER COLUMN id TO id TEXT",
-                "ALTER TABLE sb ALTER COLUMN id TO id BIGINT COLLATE NOCASE",
-                "ALTER TABLE su ALTER COLUMN code TO code INTEGER",
-                "ALTER TABLE su ALTER COLUMN code TO code TEXT COLLATE NOCASE",
-                "ALTER TABLE su ALTER COLUMN code TO code TEXT GENERATED ALWAYS AS ('x') VIRTUAL",
+            // Incompatible PK-type, collation, and generated rewrites refused in SQLite dialect too.
+            for (bad_sql, expected_msg) in [
+                (
+                    "ALTER TABLE si ALTER COLUMN id TO id BIGINT",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE si ALTER COLUMN id TO id INT",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE si ALTER COLUMN id TO id TEXT",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE si ALTER COLUMN id TO id INTEGER COLLATE NOCASE",
+                    "cannot alter collation of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE si ALTER COLUMN id TO id INTEGER GENERATED ALWAYS AS (1) VIRTUAL",
+                    "PRIMARY KEY column \"id\" cannot be a generated column",
+                ),
+                (
+                    "ALTER TABLE sb ALTER COLUMN id TO id INTEGER",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE sb ALTER COLUMN id TO id TEXT",
+                    "cannot alter type of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE sb ALTER COLUMN id TO id BIGINT COLLATE NOCASE",
+                    "cannot alter collation of PRIMARY KEY column \"id\"",
+                ),
+                (
+                    "ALTER TABLE su ALTER COLUMN code TO code TEXT COLLATE NOCASE",
+                    "cannot alter collation of UNIQUE column \"code\"",
+                ),
+                (
+                    "ALTER TABLE su ALTER COLUMN code TO code TEXT GENERATED ALWAYS AS ('x') VIRTUAL",
+                    "UNIQUE column \"code\" cannot be a generated column",
+                ),
             ] {
-                let err = conn.execute(bad_sql).unwrap_err();
-                assert!(
-                    matches!(err, LimboError::ParseError(_)),
-                    "{mode}/sqlite: `{bad_sql}` must fail with ParseError, got: {err:?}"
-                );
+                assert_parse_err(conn.execute(bad_sql).unwrap_err(), expected_msg);
             }
 
             conn.close().unwrap();
@@ -2333,5 +2442,654 @@ fn sqlite_alter_column_on_pk_and_unique_preserves_constraints_and_layout() {
                 .unwrap_err(),
             "sut.code",
         );
+    }
+}
+
+/// Do: alter the declared type of non-PK `UNIQUE` columns (table-level, inline, and composite)
+/// under both `SqliteDialect` (`TEXT -> INTEGER`) and `PostgresDialect` (`text -> bigint`,
+/// `text -> varchar(10)`), including post-conversion duplicate collisions (`'1'`/`'01'`) and
+/// MVCC index-rebuild refusal, then reopen from disk and run `PRAGMA integrity_check`
+/// (AC-T1.12.1, T-T1.12.1, AC-T1.8.6, T-PG.9.3, T-T1.7.1).
+/// Expect: WAL-mode type changes on non-PK `UNIQUE` columns coerce existing values, rebuild the
+/// `sqlite_autoindex`, enforce uniqueness (rejecting post-conversion collisions with rollback),
+/// preserve inline/table-level `UNIQUE` across reopen, and pass `PRAGMA integrity_check = ok`;
+/// affinity-preserving `text -> varchar(10)` succeeds in both WAL and MVCC, while MVCC
+/// index-rebuilding affinity changes fail closed with the typed MVCC `ParseError`.
+#[test]
+fn pg_and_sqlite_alter_column_type_change_on_non_pk_unique_rebuilds_index() {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // SQLite dialect (WAL): table-level UNIQUE, inline UNIQUE, and conversion collision rollback.
+    let sq_path = dir.path().join("sqlite_unique_type.db");
+    let sq_path_str = sq_path.to_str().unwrap();
+    {
+        let (_db, conn) = open_sqlite_file(sq_path_str);
+
+        conn.execute("CREATE TABLE ut (id INTEGER PRIMARY KEY, code TEXT, UNIQUE (code))")
+            .unwrap();
+        conn.execute("INSERT INTO ut VALUES (1, '10'), (2, '20')")
+            .unwrap();
+        conn.execute("ALTER TABLE ut ALTER COLUMN code TO code INTEGER")
+            .unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id, code, typeof(code) FROM ut ORDER BY id"),
+            vec![
+                vec![
+                    Value::from_i64(1),
+                    Value::from_i64(10),
+                    Value::build_text("integer".to_string()),
+                ],
+                vec![
+                    Value::from_i64(2),
+                    Value::from_i64(20),
+                    Value::build_text("integer".to_string()),
+                ],
+            ]
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO ut VALUES (3, 10)").unwrap_err(),
+            "ut.code",
+        );
+
+        conn.execute("CREATE TABLE ui (id INTEGER PRIMARY KEY, code TEXT UNIQUE)")
+            .unwrap();
+        conn.execute("INSERT INTO ui VALUES (1, '10'), (2, '20')")
+            .unwrap();
+        conn.execute("ALTER TABLE ui ALTER COLUMN code TO code INTEGER")
+            .unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id, code, typeof(code) FROM ui ORDER BY id"),
+            vec![
+                vec![
+                    Value::from_i64(1),
+                    Value::from_i64(10),
+                    Value::build_text("integer".to_string()),
+                ],
+                vec![
+                    Value::from_i64(2),
+                    Value::from_i64(20),
+                    Value::build_text("integer".to_string()),
+                ],
+            ]
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO ui VALUES (3, 10)").unwrap_err(),
+            "ui.code",
+        );
+
+        // Conversion collision: '1' and '01' both coerce to integer 1 -> UNIQUE failure + rollback.
+        conn.execute("CREATE TABLE uc (id INTEGER PRIMARY KEY, code TEXT, UNIQUE (code))")
+            .unwrap();
+        conn.execute("INSERT INTO uc VALUES (1, '1'), (2, '01')")
+            .unwrap();
+        assert_unique_err(
+            conn.execute("ALTER TABLE uc ALTER COLUMN code TO code INTEGER")
+                .unwrap_err(),
+            "uc.code",
+        );
+        assert_eq!(
+            query(&conn, "SELECT id, code, typeof(code) FROM uc ORDER BY id"),
+            vec![
+                vec![
+                    Value::from_i64(1),
+                    Value::build_text("1".to_string()),
+                    Value::build_text("text".to_string()),
+                ],
+                vec![
+                    Value::from_i64(2),
+                    Value::build_text("01".to_string()),
+                    Value::build_text("text".to_string()),
+                ],
+            ]
+        );
+        assert_eq!(
+            query(&conn, "PRAGMA integrity_check"),
+            vec![vec![Value::build_text("ok".to_string())]]
+        );
+        conn.close().unwrap();
+    }
+    {
+        let (_db, conn) = open_sqlite_file(sq_path_str);
+        assert_eq!(
+            query(&conn, "PRAGMA integrity_check"),
+            vec![vec![Value::build_text("ok".to_string())]]
+        );
+        assert_eq!(table_indexes(&conn, "ut").len(), 1);
+        assert_eq!(table_indexes(&conn, "ui").len(), 1);
+        assert_eq!(table_indexes(&conn, "uc").len(), 1);
+        assert_unique_err(
+            conn.execute("INSERT INTO ut VALUES (3, 10)").unwrap_err(),
+            "ut.code",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO ui VALUES (3, 20)").unwrap_err(),
+            "ui.code",
+        );
+        assert_eq!(
+            query(&conn, "SELECT id, code FROM uc ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1), Value::build_text("1".to_string())],
+                vec![Value::from_i64(2), Value::build_text("01".to_string())],
+            ]
+        );
+        conn.close().unwrap();
+    }
+
+    // PostgreSQL dialect (WAL): table-level UNIQUE, inline UNIQUE, composite UNIQUE,
+    // text -> bigint, text -> varchar(10), and conversion collision rollback.
+    let pg_path = dir.path().join("pg_unique_type.db");
+    let pg_path_str = pg_path.to_str().unwrap();
+    {
+        let (_db, conn) = open_pg_file(pg_path_str);
+
+        conn.execute("CREATE TABLE pt_int (id bigint PRIMARY KEY, code text, UNIQUE (code))")
+            .unwrap();
+        conn.execute("INSERT INTO pt_int VALUES (1, '10'), (2, '20')")
+            .unwrap();
+        conn.execute("ALTER TABLE pt_int ALTER COLUMN code TO code bigint")
+            .unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id, code FROM pt_int ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1), Value::from_i64(10)],
+                vec![Value::from_i64(2), Value::from_i64(20)],
+            ]
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO pt_int VALUES (3, 10)")
+                .unwrap_err(),
+            "pt_int.code",
+        );
+
+        conn.execute("CREATE TABLE pt_vc (id bigint PRIMARY KEY, code text, UNIQUE (code))")
+            .unwrap();
+        conn.execute("INSERT INTO pt_vc VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+        conn.execute("ALTER TABLE pt_vc ALTER COLUMN code TO code varchar(10)")
+            .unwrap();
+        assert_unique_err(
+            conn.execute("INSERT INTO pt_vc VALUES (3, 'a')")
+                .unwrap_err(),
+            "pt_vc.code",
+        );
+
+        conn.execute("CREATE TABLE pi_int (id bigint PRIMARY KEY, code text UNIQUE)")
+            .unwrap();
+        conn.execute("INSERT INTO pi_int VALUES (1, '10'), (2, '20')")
+            .unwrap();
+        conn.execute("ALTER TABLE pi_int ALTER COLUMN code TO code bigint")
+            .unwrap();
+        assert_eq!(
+            query(&conn, "SELECT id, code FROM pi_int ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1), Value::from_i64(10)],
+                vec![Value::from_i64(2), Value::from_i64(20)],
+            ]
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO pi_int VALUES (3, 10)")
+                .unwrap_err(),
+            "pi_int.code",
+        );
+
+        conn.execute("CREATE TABLE pi_vc (id bigint PRIMARY KEY, code text UNIQUE)")
+            .unwrap();
+        conn.execute("INSERT INTO pi_vc VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+        conn.execute("ALTER TABLE pi_vc ALTER COLUMN code TO code varchar(10)")
+            .unwrap();
+        assert_unique_err(
+            conn.execute("INSERT INTO pi_vc VALUES (3, 'a')")
+                .unwrap_err(),
+            "pi_vc.code",
+        );
+
+        conn.execute("CREATE TABLE pc_int (id bigint PRIMARY KEY, a text, b text, UNIQUE (a, b))")
+            .unwrap();
+        conn.execute("INSERT INTO pc_int VALUES (1, '10', 'x'), (2, '20', 'x')")
+            .unwrap();
+        conn.execute("ALTER TABLE pc_int ALTER COLUMN a TO a bigint")
+            .unwrap();
+        assert_unique_err(
+            conn.execute("INSERT INTO pc_int VALUES (3, 10, 'x')")
+                .unwrap_err(),
+            "pc_int.a, pc_int.b",
+        );
+
+        // Conversion collision on both table-level and inline UNIQUE.
+        conn.execute("CREATE TABLE pcoll_tbl (id bigint PRIMARY KEY, code text, UNIQUE (code))")
+            .unwrap();
+        conn.execute("INSERT INTO pcoll_tbl VALUES (1, '1'), (2, '01')")
+            .unwrap();
+        assert_unique_err(
+            conn.execute("ALTER TABLE pcoll_tbl ALTER COLUMN code TO code bigint")
+                .unwrap_err(),
+            "pcoll_tbl.code",
+        );
+        assert_eq!(
+            query(&conn, "SELECT id, code FROM pcoll_tbl ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1), Value::build_text("1".to_string())],
+                vec![Value::from_i64(2), Value::build_text("01".to_string())],
+            ]
+        );
+
+        conn.execute("CREATE TABLE pcoll_inl (id bigint PRIMARY KEY, code text UNIQUE)")
+            .unwrap();
+        conn.execute("INSERT INTO pcoll_inl VALUES (1, '1'), (2, '01')")
+            .unwrap();
+        assert_unique_err(
+            conn.execute("ALTER TABLE pcoll_inl ALTER COLUMN code TO code bigint")
+                .unwrap_err(),
+            "pcoll_inl.code",
+        );
+        assert_eq!(
+            query(&conn, "SELECT id, code FROM pcoll_inl ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1), Value::build_text("1".to_string())],
+                vec![Value::from_i64(2), Value::build_text("01".to_string())],
+            ]
+        );
+        assert_eq!(
+            query(&conn, "PRAGMA integrity_check"),
+            vec![vec![Value::build_text("ok".to_string())]]
+        );
+        conn.close().unwrap();
+    }
+    {
+        let (_db, conn) = open_pg_file(pg_path_str);
+        assert_eq!(
+            query(&conn, "PRAGMA integrity_check"),
+            vec![vec![Value::build_text("ok".to_string())]]
+        );
+        for tbl in [
+            "pt_int",
+            "pt_vc",
+            "pi_int",
+            "pi_vc",
+            "pc_int",
+            "pcoll_tbl",
+            "pcoll_inl",
+        ] {
+            assert_eq!(table_indexes(&conn, tbl).len(), 1, "{tbl} autoindex count");
+        }
+        assert_unique_err(
+            conn.execute("INSERT INTO pt_int VALUES (3, 10)")
+                .unwrap_err(),
+            "pt_int.code",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO pt_vc VALUES (3, 'a')")
+                .unwrap_err(),
+            "pt_vc.code",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO pi_int VALUES (3, 20)")
+                .unwrap_err(),
+            "pi_int.code",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO pi_vc VALUES (3, 'b')")
+                .unwrap_err(),
+            "pi_vc.code",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO pc_int VALUES (3, 20, 'x')")
+                .unwrap_err(),
+            "pc_int.a, pc_int.b",
+        );
+        conn.close().unwrap();
+    }
+
+    // PostgreSQL MVCC: affinity-preserving text -> varchar(10) succeeds; affinity-changing
+    // text -> bigint fails closed with the typed MVCC index-rebuild ParseError.
+    let mvcc_path = dir.path().join("pg_unique_type_mvcc.db");
+    let mvcc_path_str = mvcc_path.to_str().unwrap();
+    {
+        let (_db, conn) = open_pg_file(mvcc_path_str);
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        conn.execute("CREATE TABLE pm (id bigint PRIMARY KEY, code text UNIQUE)")
+            .unwrap();
+        conn.execute("INSERT INTO pm VALUES (1, '10'), (2, '20')")
+            .unwrap();
+        conn.execute("ALTER TABLE pm ALTER COLUMN code TO code varchar(10)")
+            .unwrap();
+        assert_parse_err(
+            conn.execute("ALTER TABLE pm ALTER COLUMN code TO code bigint")
+                .unwrap_err(),
+            "cannot ALTER COLUMN \"code\": rebuilding affected indexes is not supported in MVCC mode",
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO pm VALUES (3, '10')").unwrap_err(),
+            "pm.code",
+        );
+        conn.close().unwrap();
+    }
+    {
+        let (_db, conn) = open_pg_file(mvcc_path_str);
+        assert_eq!(
+            query(&conn, "PRAGMA integrity_check"),
+            vec![vec![Value::build_text("ok".to_string())]]
+        );
+        assert_unique_err(
+            conn.execute("INSERT INTO pm VALUES (3, '10')").unwrap_err(),
+            "pm.code",
+        );
+    }
+}
+
+/// Do: test `ALTER COLUMN` collation changes on columns covered by explicit `CREATE INDEX`,
+/// `CREATE UNIQUE INDEX`, explicit-`COLLATE` index overrides, expression indexes, partial-index
+/// `WHERE` clauses, indexes on dependent virtual generated columns, unrelated indexes, and
+/// post-rename indexed columns across both `PostgresDialect` and `SqliteDialect` and WAL/MVCC,
+/// then reopen and run `PRAGMA integrity_check`
+/// (AC-T1.12.1, T-T1.12.1, AC-T1.8.6, T-PG.9.3, T-T1.7.1).
+/// Expect: collation changes affecting any explicit index that inherits the column's collation
+/// (or any expression, partial-index `WHERE`, or dependent generated-column index) fail closed
+/// with `LimboError::ParseError` naming the column and index, leaving data and indexes intact
+/// (`PRAGMA integrity_check = ok`); restating the same effective collation, altering a column
+/// whose index overrides collation explicitly, or altering an unindexed column succeeds and
+/// passes `PRAGMA integrity_check = ok` across reopen.
+#[test]
+fn pg_and_sqlite_alter_column_collation_on_explicit_indexes() {
+    for use_mvcc in [false, true] {
+        let mode = if use_mvcc { "mvcc" } else { "wal" };
+        for is_pg in [true, false] {
+            let dialect_name = if is_pg { "pg" } else { "sqlite" };
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir
+                .path()
+                .join(format!("explicit_idx_collate_{dialect_name}_{mode}.db"));
+            let path_str = path.to_str().unwrap();
+
+            let open_conn = |p: &str| {
+                let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+                let dialect: Arc<dyn Dialect> = if is_pg {
+                    Arc::new(PostgresDialect::new())
+                } else {
+                    Arc::new(SqliteDialect)
+                };
+                let db = Database::open(
+                    io,
+                    p,
+                    OpenOptions::new(dialect)
+                        .db_opts(DatabaseOpts::new().with_generated_columns(true)),
+                )
+                .unwrap();
+                let conn = db.connect(ConnectOpts::new()).unwrap();
+                (db, conn)
+            };
+            let pk_type = if is_pg { "bigint" } else { "INTEGER" };
+
+            {
+                let (_db, conn) = open_conn(path_str);
+                if use_mvcc {
+                    conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+                }
+
+                // 1. Explicit CREATE INDEX and CREATE UNIQUE INDEX on implicit-BINARY column.
+                for (tbl, idx_sql) in [
+                    ("t_idx", "CREATE INDEX ic ON t_idx(c)"),
+                    ("t_uidx", "CREATE UNIQUE INDEX iuc ON t_uidx(c)"),
+                ] {
+                    let idx_name = if tbl == "t_idx" { "ic" } else { "iuc" };
+                    conn.execute(format!(
+                        "CREATE TABLE {tbl} (id {pk_type} PRIMARY KEY, c text)"
+                    ))
+                    .unwrap();
+                    conn.execute(idx_sql).unwrap();
+                    conn.execute(format!(
+                        "INSERT INTO {tbl} VALUES (1, 'a'), (2, 'B'), (3, 'A'), (4, 'b')"
+                    ))
+                    .unwrap();
+
+                    assert_parse_err(
+                        conn.execute(format!(
+                            "ALTER TABLE {tbl} ALTER COLUMN c TO c text COLLATE NOCASE"
+                        ))
+                        .unwrap_err(),
+                        &format!(
+                            "cannot alter collation of indexed column \"c\": referenced by index \"{idx_name}\""
+                        ),
+                    );
+                    // Combined affinity + collation change must also be refused.
+                    assert_parse_err(
+                        conn.execute(format!(
+                            "ALTER TABLE {tbl} ALTER COLUMN c TO c numeric COLLATE NOCASE"
+                        ))
+                        .unwrap_err(),
+                        &format!(
+                            "cannot alter collation of indexed column \"c\": referenced by index \"{idx_name}\""
+                        ),
+                    );
+                    assert_eq!(
+                        query(&conn, &format!("SELECT id FROM {tbl} WHERE c = 'a'")),
+                        vec![vec![Value::from_i64(1)]],
+                        "{dialect_name}/{mode}/{tbl}: BINARY index lookup stays intact"
+                    );
+                    // Restating the same effective collation (BINARY / binary / omitted) succeeds.
+                    conn.execute(format!(
+                        "ALTER TABLE {tbl} ALTER COLUMN c TO c text COLLATE BINARY"
+                    ))
+                    .unwrap();
+                    conn.execute(format!(
+                        "ALTER TABLE {tbl} ALTER COLUMN c TO c text COLLATE binary"
+                    ))
+                    .unwrap();
+                    conn.execute(format!(
+                        "ALTER TABLE {tbl} ALTER COLUMN c TO c text CHECK (length(c) > 0)"
+                    ))
+                    .unwrap();
+                }
+
+                // 2. Explicit COLLATE NOCASE column with inherited index: changing away fails;
+                // restating nocase succeeds.
+                conn.execute(format!(
+                    "CREATE TABLE t_nc (id {pk_type} PRIMARY KEY, c text COLLATE NOCASE)"
+                ))
+                .unwrap();
+                conn.execute("CREATE INDEX inc ON t_nc(c)").unwrap();
+                conn.execute("INSERT INTO t_nc VALUES (1, 'a'), (2, 'b')")
+                    .unwrap();
+                for bad_sql in [
+                    "ALTER TABLE t_nc ALTER COLUMN c TO c text",
+                    "ALTER TABLE t_nc ALTER COLUMN c TO c text COLLATE BINARY",
+                    "ALTER TABLE t_nc ALTER COLUMN c TO c text COLLATE RTRIM",
+                ] {
+                    assert_parse_err(
+                        conn.execute(bad_sql).unwrap_err(),
+                        "cannot alter collation of indexed column \"c\": referenced by index \"inc\"",
+                    );
+                }
+                conn.execute("ALTER TABLE t_nc ALTER COLUMN c TO c text COLLATE nocase")
+                    .unwrap();
+
+                // 3. Explicit COLLATE BINARY column with inherited index: changing to NOCASE fails.
+                conn.execute(format!(
+                    "CREATE TABLE t_bin (id {pk_type} PRIMARY KEY, c text COLLATE BINARY)"
+                ))
+                .unwrap();
+                conn.execute("CREATE UNIQUE INDEX ibin ON t_bin(c)")
+                    .unwrap();
+                conn.execute("INSERT INTO t_bin VALUES (1, 'a'), (2, 'A')")
+                    .unwrap();
+                assert_parse_err(
+                    conn.execute("ALTER TABLE t_bin ALTER COLUMN c TO c text COLLATE NOCASE")
+                        .unwrap_err(),
+                    "cannot alter collation of indexed column \"c\": referenced by index \"ibin\"",
+                );
+
+                // 4. Explicit COLLATE override on index column is unaffected by table column collation change.
+                conn.execute(format!(
+                    "CREATE TABLE t_ovr (id {pk_type} PRIMARY KEY, c text)"
+                ))
+                .unwrap();
+                conn.execute("CREATE UNIQUE INDEX ic_ovr ON t_ovr(c COLLATE BINARY)")
+                    .unwrap();
+                conn.execute("INSERT INTO t_ovr VALUES (1, 'a'), (2, 'B'), (3, 'A'), (4, 'b')")
+                    .unwrap();
+                conn.execute("ALTER TABLE t_ovr ALTER COLUMN c TO c text COLLATE NOCASE")
+                    .unwrap();
+                assert_eq!(
+                    query(&conn, "SELECT id FROM t_ovr WHERE c = 'a' ORDER BY id"),
+                    vec![vec![Value::from_i64(1)], vec![Value::from_i64(3)]],
+                    "{dialect_name}/{mode}: NOCASE column lookup after override-index ALTER"
+                );
+                assert_eq!(
+                    query(
+                        &conn,
+                        "SELECT id FROM t_ovr WHERE c COLLATE BINARY = 'a' ORDER BY id"
+                    ),
+                    vec![vec![Value::from_i64(1)]],
+                    "{dialect_name}/{mode}: explicit BINARY index still matches only 'a'"
+                );
+
+                conn.execute(format!(
+                    "CREATE TABLE t_ovr_nc (id {pk_type} PRIMARY KEY, c text COLLATE NOCASE)"
+                ))
+                .unwrap();
+                conn.execute("CREATE INDEX inc_ovr ON t_ovr_nc(c COLLATE BINARY)")
+                    .unwrap();
+                conn.execute("INSERT INTO t_ovr_nc VALUES (1, 'a'), (2, 'A')")
+                    .unwrap();
+                conn.execute("ALTER TABLE t_ovr_nc ALTER COLUMN c TO c text COLLATE RTRIM")
+                    .unwrap();
+
+                // Explicit COLLATE NOCASE override on implicit-BINARY column also stays unaffected.
+                conn.execute(format!(
+                    "CREATE TABLE t_ovr_to_nc (id {pk_type} PRIMARY KEY, c text)"
+                ))
+                .unwrap();
+                conn.execute("CREATE INDEX ic_ovr_nc ON t_ovr_to_nc(c COLLATE NOCASE)")
+                    .unwrap();
+                conn.execute("INSERT INTO t_ovr_to_nc VALUES (1, 'a'), (2, 'A')")
+                    .unwrap();
+                conn.execute("ALTER TABLE t_ovr_to_nc ALTER COLUMN c TO c text COLLATE NOCASE")
+                    .unwrap();
+
+                // Composite explicit index where c is a non-leading column fails closed.
+                conn.execute(format!(
+                    "CREATE TABLE t_comp_idx (id {pk_type} PRIMARY KEY, v text, c text)"
+                ))
+                .unwrap();
+                conn.execute("CREATE INDEX icomp ON t_comp_idx(v, c)")
+                    .unwrap();
+                conn.execute("INSERT INTO t_comp_idx VALUES (1, 'x', 'a'), (2, 'x', 'A')")
+                    .unwrap();
+                assert_parse_err(
+                    conn.execute("ALTER TABLE t_comp_idx ALTER COLUMN c TO c text COLLATE NOCASE")
+                        .unwrap_err(),
+                    "cannot alter collation of indexed column \"c\": referenced by index \"icomp\"",
+                );
+
+                // 5. Expression index referencing c fails closed.
+                conn.execute(format!(
+                    "CREATE TABLE t_expr (id {pk_type} PRIMARY KEY, c text)"
+                ))
+                .unwrap();
+                conn.execute("CREATE INDEX ie ON t_expr((c = 'a'))")
+                    .unwrap();
+                conn.execute("INSERT INTO t_expr VALUES (1, 'a'), (2, 'A')")
+                    .unwrap();
+                assert_parse_err(
+                    conn.execute("ALTER TABLE t_expr ALTER COLUMN c TO c text COLLATE NOCASE")
+                        .unwrap_err(),
+                    "cannot alter collation of indexed column \"c\": referenced by index \"ie\"",
+                );
+
+                // 6. Partial index WHERE clause referencing c fails closed.
+                conn.execute(format!(
+                    "CREATE TABLE t_part (id {pk_type} PRIMARY KEY, c text, v text)"
+                ))
+                .unwrap();
+                conn.execute("CREATE INDEX ip ON t_part(v) WHERE c = 'a'")
+                    .unwrap();
+                conn.execute("INSERT INTO t_part VALUES (1, 'a', 'x'), (2, 'A', 'y')")
+                    .unwrap();
+                assert_parse_err(
+                    conn.execute("ALTER TABLE t_part ALTER COLUMN c TO c text COLLATE NOCASE")
+                        .unwrap_err(),
+                    "cannot alter collation of indexed column \"c\": referenced by index \"ip\"",
+                );
+
+                // 7. Index on a dependent virtual generated column fails closed.
+                conn.execute(format!(
+                    "CREATE TABLE t_gen (id {pk_type} PRIMARY KEY, c text, g {pk_type} GENERATED ALWAYS AS (c = 'a') VIRTUAL)"
+                ))
+                .unwrap();
+                conn.execute("CREATE INDEX ig ON t_gen(g)").unwrap();
+                conn.execute("INSERT INTO t_gen (id, c) VALUES (1, 'a'), (2, 'A')")
+                    .unwrap();
+                assert_parse_err(
+                    conn.execute("ALTER TABLE t_gen ALTER COLUMN c TO c text COLLATE NOCASE")
+                        .unwrap_err(),
+                    "cannot alter collation of indexed column \"c\": referenced by index \"ig\"",
+                );
+
+                // 8. Unrelated index on another column does not block altering c's collation.
+                conn.execute(format!(
+                    "CREATE TABLE t_other (id {pk_type} PRIMARY KEY, c text, v text)"
+                ))
+                .unwrap();
+                conn.execute("CREATE INDEX iv ON t_other(v)").unwrap();
+                conn.execute("INSERT INTO t_other VALUES (1, 'a', 'x'), (2, 'A', 'y')")
+                    .unwrap();
+                conn.execute("ALTER TABLE t_other ALTER COLUMN c TO c text COLLATE NOCASE")
+                    .unwrap();
+
+                // 9. Renaming an explicitly indexed column preserves the collation guard.
+                conn.execute(format!(
+                    "CREATE TABLE t_ren (id {pk_type} PRIMARY KEY, c text)"
+                ))
+                .unwrap();
+                conn.execute("CREATE INDEX iren ON t_ren(c)").unwrap();
+                conn.execute("INSERT INTO t_ren VALUES (1, 'a'), (2, 'A')")
+                    .unwrap();
+                conn.execute("ALTER TABLE t_ren RENAME COLUMN c TO c2")
+                    .unwrap();
+                assert_parse_err(
+                    conn.execute("ALTER TABLE t_ren ALTER COLUMN c2 TO c2 text COLLATE NOCASE")
+                        .unwrap_err(),
+                    "cannot alter collation of indexed column \"c2\": referenced by index \"iren\"",
+                );
+
+                assert_eq!(
+                    query(&conn, "PRAGMA integrity_check"),
+                    vec![vec![Value::build_text("ok".to_string())]]
+                );
+                conn.close().unwrap();
+            }
+
+            // Reopen from disk and verify integrity and post-reopen behavior.
+            let (_db, conn) = open_conn(path_str);
+            assert_eq!(
+                query(&conn, "PRAGMA integrity_check"),
+                vec![vec![Value::build_text("ok".to_string())]],
+                "{dialect_name}/{mode}: PRAGMA integrity_check after reopen"
+            );
+            assert_eq!(
+                query(&conn, "SELECT id FROM t_idx WHERE c = 'a' ORDER BY id"),
+                vec![vec![Value::from_i64(1)]]
+            );
+            assert_eq!(
+                query(&conn, "SELECT id FROM t_uidx WHERE c = 'a' ORDER BY id"),
+                vec![vec![Value::from_i64(1)]]
+            );
+            assert_eq!(
+                query(&conn, "SELECT id FROM t_ovr WHERE c = 'a' ORDER BY id"),
+                vec![vec![Value::from_i64(1)], vec![Value::from_i64(3)]]
+            );
+            assert_eq!(
+                query(
+                    &conn,
+                    "SELECT id FROM t_ovr WHERE c COLLATE BINARY = 'a' ORDER BY id"
+                ),
+                vec![vec![Value::from_i64(1)]]
+            );
+            assert_eq!(
+                query(&conn, "SELECT id FROM t_other WHERE c = 'a' ORDER BY id"),
+                vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+            );
+        }
     }
 }
