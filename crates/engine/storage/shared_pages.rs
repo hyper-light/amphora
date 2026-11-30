@@ -29,8 +29,10 @@ use crate::io::Buffer;
 use crate::storage::buffer_pool::BufferPool;
 use crate::storage::optimistic_pages::{Frames, SharedPageReads};
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use crate::sync::{Arc, Mutex, RwLock};
+use crate::sync::{Arc, Mutex, RwLock, Weak};
 use rustc_hash::FxHashMap;
+use std::cell::Cell;
+use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
 /// Shards: a lock each, so readers of different pages seldom meet.
@@ -39,9 +41,47 @@ const SHARDS_U64: u64 = 64;
 /// A following pool reads its limit again when its count of inserts asked is a multiple of
 /// `SHARDS`: once for every image each shard may take.
 const FOLLOW_MASK: usize = SHARDS - 1;
+/// Half of the 32-bit WAL checkpoint-sequence space (RFC 1982 §3.2): generation `old` precedes
+/// `newer` when `0 < newer.wrapping_sub(old) < HALF_GENERATION`.
+const HALF_GENERATION: u32 = 0x8000_0000;
 /// The bytes of the page a pool's budget is counted in, its pages and its charges: the engine's
 /// default page size (SQLite's, <https://sqlite.org/pragma.html#pragma_page_size>).
 pub const PAGE_UNIT: usize = BufferPool::DEFAULT_PAGE_SIZE;
+
+/// Returns whether WAL generation `old` strictly precedes `newer` in 32-bit serial number
+/// arithmetic (RFC 1982 §3.2).
+#[inline]
+pub(crate) fn generation_is_older(old: u32, newer: u32) -> bool {
+    let diff = newer.wrapping_sub(old);
+    diff != 0 && diff < HALF_GENERATION
+}
+
+/// Returns whether WAL version `old` strictly precedes `newer` using RFC 1982 generation order.
+#[inline]
+fn frame_is_older(old: (u32, u64), newer: (u32, u64)) -> bool {
+    if old.0 == newer.0 {
+        old.1 < newer.1
+    } else {
+        generation_is_older(old.0, newer.0)
+    }
+}
+
+/// Thread-local index into [`SharedPages::counts`], assigned once per thread so lookups write
+/// no shared counter line.
+fn count_stripe_index() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static INDEX: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+    INDEX.with(|slot| match slot.get() {
+        Some(idx) => idx,
+        None => {
+            let idx = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            slot.set(Some(idx));
+            idx
+        }
+    })
+}
 
 /// Where a pool that follows the memory it is drawn from reads the bytes it may keep now
 /// ([`SharedPages::following`]; Amphora's `AC-MB.1.1`: the limit read again, never kept from when
@@ -77,30 +117,126 @@ struct Entry {
     at: usize,
 }
 
+/// Cached WAL `(generation, frame)` version(s) currently resident in `Shard::map` for a single
+/// `(file, page)`. Holds one version inline on the common path and promotes to a list only when
+/// multiple snapshot versions coexist concurrently.
+enum PageFrames {
+    One((u32, u64)),
+    Many(Vec<(u32, u64)>),
+}
+
+impl PageFrames {
+    fn insert(&mut self, version: (u32, u64)) {
+        match self {
+            Self::One(existing) => {
+                if *existing != version {
+                    let prev = *existing;
+                    *self = Self::Many(vec![prev, version]);
+                }
+            }
+            Self::Many(list) => {
+                if !list.contains(&version) {
+                    list.push(version);
+                }
+            }
+        }
+    }
+
+    /// Removes `version` and returns `true` when no versions remain.
+    fn remove(&mut self, version: (u32, u64)) -> bool {
+        match self {
+            Self::One(existing) => *existing == version,
+            Self::Many(list) => {
+                if let Some(pos) = list.iter().position(|v| *v == version) {
+                    list.swap_remove(pos);
+                }
+                if list.is_empty() {
+                    true
+                } else {
+                    if let [only] = list.as_slice() {
+                        *self = Self::One(*only);
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+    fn collect_older(&self, newer: (u32, u64), out: &mut Vec<(u32, u64)>) {
+        match self {
+            Self::One(v) => {
+                if frame_is_older(*v, newer) {
+                    out.push(*v);
+                }
+            }
+            Self::Many(list) => {
+                for &v in list {
+                    if frame_is_older(v, newer) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_where(&self, matches: impl Fn((u32, u64)) -> bool, out: &mut Vec<(u32, u64)>) {
+        match self {
+            Self::One(v) => {
+                if matches(*v) {
+                    out.push(*v);
+                }
+            }
+            Self::Many(list) => {
+                for &v in list {
+                    if matches(v) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(list) => list.len(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shard {
     /// Each image under its key, found by one lookup.
     map: FxHashMap<Key, Entry>,
+    /// Cached `Version::Frame` versions currently in `map`, indexed by `(file, page)` so commit
+    /// supersession and generation purges remove dead WAL frames without scanning `Version::File`
+    /// entries. Every `(generation, frame)` listed here corresponds 1-to-1 with a `Version::Frame`
+    /// key present in `map`.
+    latest_frame: FxHashMap<(u64, u64), PageFrames>,
     /// The keys in the order the hand passes them; `None` where an image was dropped.
     ring: Vec<Option<Key>>,
     /// The `None` slots of `ring`, each once, taken before the ring grows or the hand evicts:
-    /// `map.len() + free.len() == ring.len()`.
-    free: Vec<usize>,
+    /// `map.len() + free_slots.len() == ring.len()`.
+    free_slots: Vec<usize>,
     /// Bytes of the images in `map`, each its buffer's length.
     bytes: usize,
     hand: usize,
     added: u64,
 }
 
-/// A shard, and its lookups counted beside its lock (a lookup holds the lock to read, so it can't
-/// count under it): one count a shard, where one for the pool, written by every reader's every
-/// lookup, would move its line between their cores each time (decision 22). Alone on its
-/// cache-line pair (AUDIT 2.3): neighbouring shards' locks and counts shared lines, so readers of
-/// different shards still moved them between cores; 128 bytes as `optimistic_pages`' frames.
+/// A shard alone on its cache-line pair (AUDIT 2.3): lookup counters live in [`CountStripe`] so
+/// reader lookups never dirty a shard lock's cache line.
 #[derive(Default)]
 #[repr(align(128))]
 struct ShardCell {
     shard: RwLock<Shard>,
+}
+
+/// Cache-line-isolated per-thread lookup counters, sized dynamically from available parallelism.
+#[derive(Default)]
+#[repr(align(128))]
+struct CountStripe {
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -116,6 +252,13 @@ pub struct Counts {
 /// The pages a database's connections share.
 pub struct SharedPages {
     shards: Box<[ShardCell]>,
+    /// Per-thread lookup counters striped across cache lines to eliminate false sharing.
+    counts: Box<[CountStripe]>,
+    /// Bitmask for indexing `counts` (`counts.len() - 1`, power of two).
+    count_mask: usize,
+    /// Bit `i` is set while shard `i` holds at least one entry, letting purges and shrinks skip
+    /// empty shards without locking.
+    non_empty_shards: AtomicU64,
     /// Pages each shard keeps at most.
     per_shard: usize,
     /// Bytes of images the pool was made to keep at most: its pages at [`PAGE_UNIT`] each.
@@ -170,8 +313,17 @@ impl SharedPages {
     pub fn with_reads(pages: usize, reads: SharedPageReads) -> Self {
         let per_shard = pages.checked_div(SHARDS).unwrap_or(0).max(1);
         let budget_bytes = per_shard.saturating_mul(SHARDS).saturating_mul(PAGE_UNIT);
+        let stripes = std::thread::available_parallelism()
+            .map(NonZeroUsize::get)
+            .unwrap_or(1)
+            .checked_next_power_of_two()
+            .unwrap_or(1);
+        let count_mask = stripes.saturating_sub(1);
         Self {
             shards: (0..SHARDS).map(|_| ShardCell::default()).collect(),
+            counts: (0..stripes).map(|_| CountStripe::default()).collect(),
+            count_mask,
+            non_empty_shards: AtomicU64::new(0),
             per_shard,
             budget_bytes,
             limit_bytes: AtomicUsize::new(budget_bytes),
@@ -197,6 +349,42 @@ impl SharedPages {
         pool
     }
 
+    /// Returns the bit for shard `idx` in [`Self::non_empty_shards`].
+    #[inline]
+    fn shard_bit(idx: usize) -> u64 {
+        u32::try_from(idx)
+            .ok()
+            .and_then(|shift| 1u64.checked_shl(shift))
+            .unwrap_or(0)
+    }
+
+    /// Synchronizes shard `idx`'s bit in [`Self::non_empty_shards`] and clears empty ring state.
+    /// Must be called while holding shard `idx`'s write lock.
+    #[inline]
+    fn sync_non_empty(&self, idx: usize, shard: &mut Shard) {
+        let bit = Self::shard_bit(idx);
+        if shard.map.is_empty() {
+            shard.ring.clear();
+            shard.free_slots.clear();
+            shard.hand = 0;
+            if self.non_empty_shards.load(Ordering::Relaxed) & bit != 0 {
+                self.non_empty_shards.fetch_and(!bit, Ordering::Release);
+            }
+        } else if self.non_empty_shards.load(Ordering::Relaxed) & bit == 0 {
+            self.non_empty_shards.fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    /// Records a shard lookup hit or miss on the calling thread's isolated [`CountStripe`].
+    #[inline]
+    fn record_lookup(&self, hit: bool) {
+        let idx = count_stripe_index() & self.count_mask;
+        if let Some(stripe) = self.counts.get(idx) {
+            let counter = if hit { &stripe.hits } else { &stripe.misses };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Bytes of images it keeps at most now, the charges' among them.
     pub fn byte_limit(&self) -> usize {
         self.limit_bytes.load(Ordering::Acquire)
@@ -204,9 +392,15 @@ impl SharedPages {
 
     /// Bytes of the images its shards keep now (the lock-free front's frames are charged).
     pub fn bytes(&self) -> usize {
+        let mask = self.non_empty_shards.load(Ordering::Acquire);
+        if mask == 0 {
+            return 0;
+        }
         self.shards
             .iter()
-            .map(|cell| cell.shard.read().bytes)
+            .enumerate()
+            .filter(|(idx, _)| mask & Self::shard_bit(*idx) != 0)
+            .map(|(_, cell)| cell.shard.read().bytes)
             .fold(0usize, usize::saturating_add)
     }
 
@@ -245,10 +439,18 @@ impl SharedPages {
     /// front and the charges together hold no more than the byte limit while the charges fit it.
     /// Called holding no shard.
     fn shrink_shards(&self) {
-        for cell in self.shards.iter() {
+        let mask = self.non_empty_shards.load(Ordering::Acquire);
+        if mask == 0 {
+            return;
+        }
+        for (idx, cell) in self.shards.iter().enumerate() {
+            if mask & Self::shard_bit(idx) == 0 {
+                continue;
+            }
             let mut shard = cell.shard.write();
             let most = self.shard_byte_limit();
             Self::evict_to(&mut shard, 0, most);
+            self.sync_non_empty(idx, &mut shard);
         }
     }
 
@@ -347,9 +549,14 @@ impl SharedPages {
     /// files share fell on the same shards' locks; moved by the file's number (`join` hands them out
     /// in turn) the first pages of 64 files fall on 64 shards, while one file's run of pages still
     /// fills every shard evenly, as a hash wouldn't.
-    fn shard(&self, file: u64, page: u64) -> Option<&ShardCell> {
+    fn shard_with_index(&self, file: u64, page: u64) -> Option<(usize, &ShardCell)> {
         let at = page.wrapping_add(file).checked_rem(SHARDS_U64).unwrap_or(0);
-        self.shards.get(usize::try_from(at).ok()?)
+        let idx = usize::try_from(at).ok()?;
+        Some((idx, self.shards.get(idx)?))
+    }
+
+    fn shard(&self, file: u64, page: u64) -> Option<&ShardCell> {
+        self.shard_with_index(file, page).map(|(_, cell)| cell)
     }
 
     /// Copies the image of `key` into `dest`, if one is kept and is `dest`'s size: whether it was.
@@ -378,8 +585,7 @@ impl SharedPages {
                 _ => false,
             }
         };
-        let count = if found { &cell.hits } else { &cell.misses };
-        count.fetch_add(1, Ordering::Relaxed);
+        self.record_lookup(found);
         if found && self.front_made().is_none() {
             self.make_front_offering(cell, key, dest.len());
         }
@@ -413,12 +619,7 @@ impl SharedPages {
                 entry.buffer.clone()
             })
         };
-        let count = if found.is_some() {
-            &cell.hits
-        } else {
-            &cell.misses
-        };
-        count.fetch_add(1, Ordering::Relaxed);
+        self.record_lookup(found.is_some());
         found
     }
 
@@ -472,7 +673,7 @@ impl SharedPages {
     /// committed bytes); one larger than its shard's byte slice is not kept.
     pub fn insert(&self, key: Key, buffer: Arc<Buffer>) {
         self.follow_limit();
-        let Some(cell) = self.shard(key.file, key.page) else {
+        let Some((idx, cell)) = self.shard_with_index(key.file, key.page) else {
             return;
         };
         let need = buffer.len();
@@ -483,6 +684,7 @@ impl SharedPages {
         }
         let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
         if need > most || !Self::evict_to(&mut shard, need, most) {
+            self.sync_non_empty(idx, &mut shard);
             return;
         }
         if shard.map.len() >= limit {
@@ -490,19 +692,24 @@ impl SharedPages {
             // since it filled) evicts one and keeps nothing new, so it shrinks to the limit as
             // pages come.
             if !Self::victim(&mut shard) || shard.map.len() >= limit {
+                self.sync_non_empty(idx, &mut shard);
                 return;
             }
         }
-        let at = match shard.free.pop() {
+        let at = match shard.free_slots.pop() {
             Some(at) => at,
             None if shard.ring.len() < self.per_shard => {
                 shard.ring.push(None);
                 let Some(at) = shard.ring.len().checked_sub(1) else {
+                    self.sync_non_empty(idx, &mut shard);
                     return;
                 };
                 at
             }
-            None => return,
+            None => {
+                self.sync_non_empty(idx, &mut shard);
+                return;
+            }
         };
         if let Some(place) = shard.ring.get_mut(at) {
             *place = Some(key);
@@ -515,7 +722,15 @@ impl SharedPages {
                     at,
                 },
             );
+            if let Version::Frame { generation, frame } = key.version {
+                shard
+                    .latest_frame
+                    .entry((key.file, key.page))
+                    .and_modify(|frames| frames.insert((generation, frame)))
+                    .or_insert(PageFrames::One((generation, frame)));
+            }
             shard.added = shard.added.wrapping_add(1);
+            self.sync_non_empty(idx, &mut shard);
         }
     }
 
@@ -547,6 +762,157 @@ impl SharedPages {
         false
     }
 
+    /// Evicts every cached version of `(file, page)` strictly superseded by committed WAL version
+    /// `(generation, frame)` — older WAL frames (by RFC 1982 generation order and frame number)
+    /// and the database-file version — and clears any matching entries from the optimistic front.
+    /// Snapshot-safe unconditionally because `SharedPages` is a pure read-through cache and WAL
+    /// read-marks pin superseded versions on disk for any active older snapshot.
+    pub fn supersede_frame(&self, file: u64, page: u64, generation: u32, frame: u64) {
+        let Some((idx, cell)) = self.shard_with_index(file, page) else {
+            return;
+        };
+        if self.non_empty_shards.load(Ordering::Acquire) & Self::shard_bit(idx) == 0 {
+            return;
+        }
+        let target = (generation, frame);
+        let mut evicted_frames: Vec<(u32, u64)> = Vec::new();
+        let file_key = Key {
+            file,
+            page,
+            version: Version::File,
+        };
+        let mut shard = cell.shard.write();
+        if let Some(frames) = shard.latest_frame.get(&(file, page)) {
+            frames.collect_older(target, &mut evicted_frames);
+        }
+        for &(old_gen, old_frame) in &evicted_frames {
+            let old_key = Key {
+                file,
+                page,
+                version: Version::Frame {
+                    generation: old_gen,
+                    frame: old_frame,
+                },
+            };
+            Self::remove(&mut shard, &old_key);
+            if let Some(front) = self.front_made() {
+                front.forget(&old_key);
+            }
+        }
+        if Self::remove(&mut shard, &file_key) {
+            if let Some(front) = self.front_made() {
+                front.forget(&file_key);
+            }
+        }
+        self.sync_non_empty(idx, &mut shard);
+    }
+
+    /// Drops every cached WAL frame of `file` at or below `max_frame` in `generation` (plus any
+    /// frame from a strictly older generation): called once a checkpoint publishes backfill so
+    /// frames now served as [`Version::File`] do not remain pinned beside file images.
+    pub fn forget_frames_upto(&self, file: u64, generation: u32, max_frame: u64) {
+        let mask = self.non_empty_shards.load(Ordering::Acquire);
+        if mask == 0 {
+            return;
+        }
+        let mut gone: Vec<Key> = Vec::new();
+        let mut versions: Vec<(u32, u64)> = Vec::new();
+        for (idx, cell) in self.shards.iter().enumerate() {
+            if mask & Self::shard_bit(idx) == 0 {
+                continue;
+            }
+            let mut shard = cell.shard.write();
+            gone.clear();
+            for (&(f_id, page), frames) in &shard.latest_frame {
+                if f_id != file {
+                    continue;
+                }
+                versions.clear();
+                frames.collect_where(
+                    |(g, fr)| {
+                        (g == generation && fr <= max_frame) || generation_is_older(g, generation)
+                    },
+                    &mut versions,
+                );
+                for &(g, fr) in &versions {
+                    gone.push(Key {
+                        file,
+                        page,
+                        version: Version::Frame {
+                            generation: g,
+                            frame: fr,
+                        },
+                    });
+                }
+            }
+            for key in &gone {
+                Self::remove(&mut shard, key);
+            }
+            self.sync_non_empty(idx, &mut shard);
+        }
+        if let Some(front) = self.front_made() {
+            front.forget_where(|key| {
+                key.file == file
+                    && matches!(
+                        key.version,
+                        Version::Frame {
+                            generation: g,
+                            frame: fr,
+                        } if (g == generation && fr <= max_frame)
+                            || generation_is_older(g, generation)
+                    )
+            });
+        }
+    }
+
+    /// Drops every cached WAL frame of `file` whose generation strictly precedes `keep_from`
+    /// under RFC 1982 serial number arithmetic (`HALF_GENERATION = 0x8000_0000`).
+    pub fn forget_older_generations(&self, file: u64, keep_from: u32) {
+        let mask = self.non_empty_shards.load(Ordering::Acquire);
+        if mask == 0 {
+            return;
+        }
+        let mut gone: Vec<Key> = Vec::new();
+        let mut versions: Vec<(u32, u64)> = Vec::new();
+        for (idx, cell) in self.shards.iter().enumerate() {
+            if mask & Self::shard_bit(idx) == 0 {
+                continue;
+            }
+            let mut shard = cell.shard.write();
+            gone.clear();
+            for (&(f_id, page), frames) in &shard.latest_frame {
+                if f_id != file {
+                    continue;
+                }
+                versions.clear();
+                frames.collect_where(|(g, _)| generation_is_older(g, keep_from), &mut versions);
+                for &(g, fr) in &versions {
+                    gone.push(Key {
+                        file,
+                        page,
+                        version: Version::Frame {
+                            generation: g,
+                            frame: fr,
+                        },
+                    });
+                }
+            }
+            for key in &gone {
+                Self::remove(&mut shard, key);
+            }
+            self.sync_non_empty(idx, &mut shard);
+        }
+        if let Some(front) = self.front_made() {
+            front.forget_where(|key| {
+                key.file == file
+                    && matches!(
+                        key.version,
+                        Version::Frame { generation, .. } if generation_is_older(generation, keep_from)
+                    )
+            });
+        }
+    }
+
     /// Drops `file`'s database file version of `page`: done before the file's page is written.
     pub fn forget_file_page(&self, file: u64, page: u64) {
         let key = Key {
@@ -554,30 +920,45 @@ impl SharedPages {
             page,
             version: Version::File,
         };
-        if let Some(cell) = self.shard(file, page) {
-            let mut shard = cell.shard.write();
-            Self::remove(&mut shard, &key);
-            if let Some(front) = self.front_made() {
+        if let Some((idx, cell)) = self.shard_with_index(file, page) {
+            if self.non_empty_shards.load(Ordering::Acquire) & Self::shard_bit(idx) != 0 {
+                let mut shard = cell.shard.write();
+                Self::remove(&mut shard, &key);
+                if let Some(front) = self.front_made() {
+                    front.forget(&key);
+                }
+                self.sync_non_empty(idx, &mut shard);
+            } else if let Some(front) = self.front_made() {
                 front.forget(&key);
             }
         }
     }
 
-    /// Drops `key`'s image from `shard`, if kept: its bytes from the shard's count, and its ring
-    /// slot emptied and kept for the next image (`Shard::free`).
-    fn remove(shard: &mut Shard, key: &Key) {
+    /// Drops `key`'s image from `shard`, if kept: its bytes from the shard's count, its frame
+    /// tracking entry, and its ring slot emptied and kept for the next image (`Shard::free_slots`).
+    fn remove(shard: &mut Shard, key: &Key) -> bool {
         let Some(entry) = shard.map.remove(key) else {
-            return;
+            return false;
         };
         shard.bytes = shard.bytes.saturating_sub(entry.buffer.len());
+        if let Version::Frame { generation, frame } = key.version {
+            let empty = shard
+                .latest_frame
+                .get_mut(&(key.file, key.page))
+                .is_some_and(|frames| frames.remove((generation, frame)));
+            if empty {
+                shard.latest_frame.remove(&(key.file, key.page));
+            }
+        }
         if shard
             .ring
             .get_mut(entry.at)
             .and_then(Option::take)
             .is_some()
         {
-            shard.free.push(entry.at);
+            shard.free_slots.push(entry.at);
         }
+        true
     }
 
     /// Drops every database file version of `file`'s pages: done before the file is cut.
@@ -593,16 +974,23 @@ impl SharedPages {
 
     /// Drops every image whose key `matches`, a shard at a time.
     fn forget_where(&self, matches: impl Fn(&Key) -> bool) {
-        for cell in self.shards.iter() {
-            let mut shard = cell.shard.write();
-            let gone: Vec<Key> = shard
-                .map
-                .keys()
-                .filter(|key| matches(key))
-                .copied()
-                .collect();
-            for key in gone {
-                Self::remove(&mut shard, &key);
+        let mask = self.non_empty_shards.load(Ordering::Acquire);
+        if mask != 0 {
+            for (idx, cell) in self.shards.iter().enumerate() {
+                if mask & Self::shard_bit(idx) == 0 {
+                    continue;
+                }
+                let mut shard = cell.shard.write();
+                let gone: Vec<Key> = shard
+                    .map
+                    .keys()
+                    .filter(|key| matches(key))
+                    .copied()
+                    .collect();
+                for key in gone {
+                    Self::remove(&mut shard, &key);
+                }
+                self.sync_non_empty(idx, &mut shard);
             }
         }
         if let Some(front) = self.front_made() {
@@ -617,9 +1005,15 @@ impl SharedPages {
 
     /// Images kept now.
     pub fn len(&self) -> usize {
+        let mask = self.non_empty_shards.load(Ordering::Acquire);
+        if mask == 0 {
+            return 0;
+        }
         self.shards
             .iter()
-            .map(|cell| cell.shard.read().map.len())
+            .enumerate()
+            .filter(|(idx, _)| mask & Self::shard_bit(*idx) != 0)
+            .map(|(_, cell)| cell.shard.read().map.len())
             .fold(0usize, usize::saturating_add)
     }
 
@@ -627,17 +1021,27 @@ impl SharedPages {
         self.len() == 0
     }
 
-    /// Lookups and additions so far, the shards' summed.
+    /// Lookups and additions so far, summed across counter stripes and shards.
     pub fn counts(&self) -> Counts {
-        let front = Counts {
-            hits: self.front_made().map_or(0, Frames::hits),
-            ..Counts::default()
-        };
-        self.shards.iter().fold(front, |sum, cell| Counts {
-            hits: sum.hits.wrapping_add(cell.hits.load(Ordering::Relaxed)),
-            misses: sum.misses.wrapping_add(cell.misses.load(Ordering::Relaxed)),
-            added: sum.added.wrapping_add(cell.shard.read().added),
-        })
+        let front_hits = self.front_made().map_or(0, Frames::hits);
+        let (hits, misses) =
+            self.counts
+                .iter()
+                .fold((front_hits, 0u64), |(hits, misses), stripe| {
+                    (
+                        hits.wrapping_add(stripe.hits.load(Ordering::Relaxed)),
+                        misses.wrapping_add(stripe.misses.load(Ordering::Relaxed)),
+                    )
+                });
+        let added = self
+            .shards
+            .iter()
+            .fold(0u64, |sum, cell| sum.wrapping_add(cell.shard.read().added));
+        Counts {
+            hits,
+            misses,
+            added,
+        }
     }
 }
 
@@ -647,6 +1051,18 @@ impl SharedPages {
 #[derive(Clone)]
 pub struct SharedFile {
     member: Arc<Member>,
+}
+
+/// Non-owning handle to a [`SharedFile`] for WAL generation purges: never delays `Member::drop`.
+#[derive(Clone)]
+pub(crate) struct WeakSharedFile {
+    member: Weak<Member>,
+}
+
+impl WeakSharedFile {
+    pub(crate) fn upgrade(&self) -> Option<SharedFile> {
+        self.member.upgrade().map(|member| SharedFile { member })
+    }
 }
 
 /// A file's place in a pool, held while any handle on it is.
@@ -670,6 +1086,12 @@ impl SharedFile {
         }
     }
 
+    pub(crate) fn downgrade(&self) -> WeakSharedFile {
+        WeakSharedFile {
+            member: Arc::downgrade(&self.member),
+        }
+    }
+
     /// The pool.
     pub fn pages(&self) -> &Arc<SharedPages> {
         &self.member.pages
@@ -682,6 +1104,27 @@ impl SharedFile {
             page,
             version,
         }
+    }
+
+    /// Evicts cached versions of `page` superseded by committed WAL version `(generation, frame)`.
+    pub fn supersede_frame(&self, page: u64, generation: u32, frame: u64) {
+        self.member
+            .pages
+            .supersede_frame(self.member.file, page, generation, frame);
+    }
+
+    /// Drops cached WAL frames of this file backfilled up to `max_frame` in `generation`.
+    pub fn forget_frames_upto(&self, generation: u32, max_frame: u64) {
+        self.member
+            .pages
+            .forget_frames_upto(self.member.file, generation, max_frame);
+    }
+
+    /// Drops cached WAL frames of this file from generations strictly older than `keep_from`.
+    pub fn forget_older_generations(&self, keep_from: u32) {
+        self.member
+            .pages
+            .forget_older_generations(self.member.file, keep_from);
     }
 
     /// Drops this file's database file version of `page`.
@@ -941,20 +1384,37 @@ mod tests {
 
     /// Every shard's count of bytes is its images' bytes and within its byte slice, its ring's
     /// slots are its images' and its free list's (each free slot empty), no more than its share
-    /// of the pages, and every image sits in the ring slot it names.
+    /// of the pages, every image sits in the ring slot it names, `latest_frame` matches cached
+    /// `Version::Frame` keys 1-to-1, and `non_empty_shards` matches shard occupancy.
     fn assert_shard_invariants(pool: &SharedPages) {
         let most = pool.shard_byte_limit();
-        for cell in pool.shards.iter() {
+        let mask = pool.non_empty_shards.load(Ordering::Acquire);
+        for (idx, cell) in pool.shards.iter().enumerate() {
             let shard = cell.shard.read();
+            let bit_set = mask & SharedPages::shard_bit(idx) != 0;
+            assert_eq!(
+                bit_set,
+                !shard.map.is_empty(),
+                "non_empty_shards bit {idx} out of sync"
+            );
             let bytes: usize = shard.map.values().map(|entry| entry.buffer.len()).sum();
             assert_eq!(shard.bytes, bytes, "a shard's count of its bytes");
             assert!(shard.bytes <= most, "{} bytes over {most}", shard.bytes);
-            assert_eq!(shard.map.len() + shard.free.len(), shard.ring.len());
+            assert_eq!(shard.map.len() + shard.free_slots.len(), shard.ring.len());
             assert!(shard.ring.len() <= pool.per_shard);
+            let mut frame_keys = 0usize;
             for (key, entry) in &shard.map {
                 assert_eq!(shard.ring.get(entry.at), Some(&Some(*key)));
+                if let Version::Frame { .. } = key.version {
+                    frame_keys += 1;
+                }
             }
-            for at in &shard.free {
+            let tracked_frames: usize = shard.latest_frame.values().map(PageFrames::len).sum();
+            assert_eq!(
+                tracked_frames, frame_keys,
+                "latest_frame tracking must match cached Version::Frame keys 1-to-1"
+            );
+            for at in &shard.free_slots {
                 assert_eq!(shard.ring.get(*at), Some(&None), "a free slot holds no key");
             }
         }
@@ -1283,6 +1743,217 @@ mod tests {
         }
         assert_eq!(pool.byte_limit(), MIB);
         assert!(pool.bytes() <= MIB, "{} bytes kept", pool.bytes());
+        assert_shard_invariants(&pool);
+    }
+
+    #[test]
+    fn w3e_count_stripes_are_cache_line_isolated_and_sum_across_threads() {
+        assert_eq!(std::mem::align_of::<ShardCell>(), 128);
+        assert_eq!(std::mem::align_of::<CountStripe>(), 128);
+
+        let pool = Arc::new(SharedPages::with_reads(1024, SharedPageReads::Locked));
+        let expected_stripes = std::thread::available_parallelism()
+            .map(NonZeroUsize::get)
+            .unwrap_or(1)
+            .checked_next_power_of_two()
+            .unwrap_or(1);
+        assert_eq!(pool.counts.len(), expected_stripes);
+        assert_eq!(pool.count_mask, expected_stripes - 1);
+
+        let f = SharedFile::join(pool.clone());
+        let hit_key = f.key(1, Version::File);
+        let miss_key = f.key(2, Version::File);
+        pool.insert(hit_key, buffer(42));
+
+        let threads = 16u64;
+        let iters = 250u64;
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let pool = pool.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..iters {
+                        assert!(pool.take_count(&hit_key).is_some());
+                        assert!(pool.take_count(&miss_key).is_none());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let counts = pool.counts();
+        assert_eq!(counts.hits, threads * iters);
+        assert_eq!(counts.misses, threads * iters);
+        assert_eq!(counts.added, 1);
+    }
+
+    #[test]
+    fn w3e_rfc1982_generation_wraparound_and_old_generation_purge() {
+        assert!(generation_is_older(u32::MAX - 1, u32::MAX));
+        assert!(generation_is_older(u32::MAX, 0));
+        assert!(generation_is_older(u32::MAX, 10));
+        assert!(!generation_is_older(10, u32::MAX));
+        assert!(!generation_is_older(0, 0));
+        // Exact RFC 1982 antipode (0x8000_0000) is undefined and must never falsely evict.
+        assert!(!generation_is_older(0, HALF_GENERATION));
+        assert!(!generation_is_older(HALF_GENERATION, 0));
+        assert!(generation_is_older(0, HALF_GENERATION - 1));
+        assert!(!generation_is_older(0, HALF_GENERATION + 1));
+
+        let pool = Arc::new(SharedPages::with_reads(1024, SharedPageReads::Optimistic));
+        let f = SharedFile::join(pool.clone());
+        let k_old_1 = f.key(
+            7,
+            Version::Frame {
+                generation: u32::MAX - 1,
+                frame: 5,
+            },
+        );
+        let k_old_2 = f.key(
+            7,
+            Version::Frame {
+                generation: u32::MAX,
+                frame: 6,
+            },
+        );
+        let k_live_0 = f.key(
+            7,
+            Version::Frame {
+                generation: 0,
+                frame: 1,
+            },
+        );
+        let k_live_1 = f.key(
+            7,
+            Version::Frame {
+                generation: 1,
+                frame: 2,
+            },
+        );
+        let k_file = f.key(7, Version::File);
+
+        for (k, b) in [
+            (k_old_1, 1u8),
+            (k_old_2, 2),
+            (k_live_0, 3),
+            (k_live_1, 4),
+            (k_file, 5),
+        ] {
+            pool.insert(k, buffer(b));
+            let mut dest = vec![0u8; 4096];
+            assert!(pool.copy_into(&k, &mut dest));
+            assert_eq!(dest[0], b);
+        }
+
+        // Purge everything strictly older than generation 0 (wraps across u32::MAX).
+        f.forget_older_generations(0);
+        assert!(pool.get(&k_old_1).is_none());
+        assert!(pool.get(&k_old_2).is_none());
+        assert_eq!(pool.get(&k_live_0).unwrap().as_slice()[0], 3);
+        assert_eq!(pool.get(&k_live_1).unwrap().as_slice()[0], 4);
+        assert_eq!(pool.get(&k_file).unwrap().as_slice()[0], 5);
+        assert_eq!(pool.len(), 3);
+        assert_eq!(pool.bytes(), 3 * 4096);
+        assert_shard_invariants(&pool);
+
+        // Advance past generation 1: only Version::File remains.
+        f.forget_older_generations(2);
+        assert!(pool.get(&k_live_0).is_none());
+        assert!(pool.get(&k_live_1).is_none());
+        assert_eq!(pool.get(&k_file).unwrap().as_slice()[0], 5);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.bytes(), 4096);
+        assert_shard_invariants(&pool);
+    }
+
+    #[test]
+    fn w3e_supersede_frame_reclaims_bytes_slots_and_optimistic_front() {
+        let pool = Arc::new(SharedPages::with_reads(1024, SharedPageReads::Optimistic));
+        let f = SharedFile::join(pool.clone());
+        let file_key = f.key(11, Version::File);
+        pool.insert(file_key, buffer(1));
+        let mut dest = vec![0u8; 4096];
+        assert!(pool.copy_into(&file_key, &mut dest));
+
+        for frame_no in 1..=200u64 {
+            let key = f.key(
+                11,
+                Version::Frame {
+                    generation: 3,
+                    frame: frame_no,
+                },
+            );
+            f.supersede_frame(11, 3, frame_no);
+            pool.insert(key, buffer((frame_no % 251) as u8));
+            assert!(pool.copy_into(&key, &mut dest));
+            assert_eq!(pool.len(), 1);
+            assert_eq!(pool.bytes(), 4096);
+        }
+        // Old file version and all superseded frames are gone from both shards and optimistic front.
+        assert!(!pool.copy_into(&file_key, &mut dest));
+        assert!(!pool.copy_into(
+            &f.key(
+                11,
+                Version::Frame {
+                    generation: 3,
+                    frame: 1
+                }
+            ),
+            &mut dest
+        ));
+        assert!(pool.copy_into(
+            &f.key(
+                11,
+                Version::Frame {
+                    generation: 3,
+                    frame: 200
+                }
+            ),
+            &mut dest
+        ));
+        assert_shard_invariants(&pool);
+    }
+
+    #[test]
+    fn w3e_forget_frames_upto_and_file_drop_leave_zero_leaked_bytes() {
+        let pool = Arc::new(SharedPages::with_reads(1024, SharedPageReads::Optimistic));
+        let f = SharedFile::join(pool.clone());
+        let b1 = buffer(10);
+        let b2 = buffer(20);
+        let w1 = Arc::downgrade(&b1);
+        let w2 = Arc::downgrade(&b2);
+        let k1 = f.key(
+            3,
+            Version::Frame {
+                generation: 5,
+                frame: 10,
+            },
+        );
+        let k2 = f.key(
+            4,
+            Version::Frame {
+                generation: 5,
+                frame: 25,
+            },
+        );
+        pool.insert(k1, b1);
+        pool.insert(k2, b2);
+        assert_eq!(pool.bytes(), 2 * 4096);
+
+        // Backfill up to frame 15 drops k1 (frame 10) while retaining k2 (frame 25).
+        f.forget_frames_upto(5, 15);
+        assert!(w1.upgrade().is_none(), "backfilled frame buffer must drop");
+        assert!(w2.upgrade().is_some(), "unbackfilled frame must remain");
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.bytes(), 4096);
+        assert_shard_invariants(&pool);
+
+        // Dropping the SharedFile cleans every remaining byte and clears non_empty_shards.
+        drop(f);
+        assert!(w2.upgrade().is_none());
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.bytes(), 0);
+        assert_eq!(pool.non_empty_shards.load(Ordering::Acquire), 0);
         assert_shard_invariants(&pool);
     }
 }

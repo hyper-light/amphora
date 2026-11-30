@@ -1,7 +1,7 @@
 use crate::sync::atomic::{AtomicU8, Ordering};
 use crate::sync::{Arc, Weak};
 use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink};
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet};
 use tracing::trace;
 
 use crate::{
@@ -150,6 +150,10 @@ pub struct PageCache {
     spare: Option<PageRef>,
     /// Amphora: spare pages taken by misses so far.
     recycled: u64,
+    /// Amphora (W3E): clean cached pages loaded from WAL frames, bounded by `map.len()`.
+    /// Lets snapshot advance and idle-reader reclamation evict superseded/backfilled WAL-frame
+    /// `Arc<Buffer>` references in O(|wal_frames|) without scanning hot `Version::File` pages.
+    wal_frames: FxHashSet<PageCacheKey>,
 }
 
 unsafe impl Send for PageCache {}
@@ -221,6 +225,7 @@ impl PageCache {
             evictable_count: 0,
             spare: None,
             recycled: 0,
+            wal_frames: FxHashSet::default(),
         }
     }
 
@@ -380,7 +385,13 @@ impl PageCache {
                         self.evictable_count += 1;
                     }
                     slot.page = Arc::downgrade(&value);
+                    let tracks_wal = value.has_shared_wal_version() && !value.is_dirty();
                     entry.page = value;
+                    if tracks_wal {
+                        self.wal_frames.insert(key);
+                    } else {
+                        self.wal_frames.remove(&key);
+                    }
                     return Ok(());
                 } else {
                     // Amphora (QT.6): a typed refusal, not a panic: the first copy stays.
@@ -397,6 +408,7 @@ impl PageCache {
 
         // Track evictable count for the new page
         let is_evictable = Self::counted_as_evictable(&value);
+        let tracks_wal = value.has_shared_wal_version() && !value.is_dirty();
 
         let slot_page = Arc::downgrade(&value);
         let entry = PageCacheEntry::new(key, value);
@@ -432,6 +444,9 @@ impl PageCache {
         // Update evictable count after successful insertion
         if is_evictable {
             self.evictable_count += 1;
+        }
+        if tracks_wal {
+            self.wal_frames.insert(key);
         }
 
         Ok(())
@@ -471,6 +486,7 @@ impl PageCache {
 
         // Remove from map first
         self.map.remove(&key);
+        self.wal_frames.remove(&key);
 
         // If clock hand points to this entry, advance it before removing
         if self.clock_hand == entry_ptr {
@@ -679,6 +695,7 @@ impl PageCache {
     /// This should be called when a page transitions from clean/spilled to dirty.
     /// The page must already be in the cache.
     pub fn notify_page_dirty(&mut self, key: PageCacheKey) {
+        self.wal_frames.remove(&key);
         if let Some(entry_ptr) = self.map.get(&key).map(|slot| slot.entry) {
             let entry = unsafe { &*entry_ptr };
             let page = &entry.page;
@@ -836,6 +853,7 @@ impl PageCache {
                 }
 
                 self.map.remove(&key);
+                self.wal_frames.remove(&key);
                 // Clean the page
                 page.clear_loaded();
                 // Amphora (decision 42): a plain page no one else holds keeps its buffer, to be
@@ -894,10 +912,95 @@ impl PageCache {
         }
 
         self.map.clear();
+        self.wal_frames.clear();
         self.queue.clear();
         self.clock_hand = std::ptr::null_mut();
         self.evictable_count = 0;
+        self.spare = None;
         Ok(())
+    }
+
+    /// Amphora (W3E): whether this cache currently tracks any clean pages loaded from WAL frames.
+    #[inline]
+    pub fn has_wal_frames(&self) -> bool {
+        !self.wal_frames.is_empty()
+    }
+
+    /// Amphora (W3E): whether a cached clean page can be dropped safely right now (no active
+    /// cursor, pin, I/O lock, or dirty state). Note: `slot.page.upgrade()` temporarily holds a
+    /// second strong reference beside `entry.page`, so `strong_count == 2` means unreferenced
+    /// outside this cache.
+    #[inline]
+    fn clean_unheld_upgraded(page: &PageRef) -> bool {
+        !page.is_dirty() && !page.is_locked() && !page.is_pinned() && Arc::strong_count(page) == 2
+    }
+
+    /// Amphora (W3E): evicts clean, unheld WAL-frame pages matching `should_evict(pgno, gen, frame)`
+    /// in O(|wal_frames|), dropping superseded/backfilled WAL-frame `Arc<Buffer>` references while
+    /// retaining hot clean `Version::File` and live working pages.
+    pub fn evict_wal_frames_where(
+        &mut self,
+        mut should_evict: impl FnMut(usize, u32, u64) -> bool,
+    ) -> usize {
+        if self.wal_frames.is_empty() {
+            return 0;
+        }
+        let mut stale_tracking: Vec<PageCacheKey> = Vec::new();
+        let mut to_evict: Vec<PageCacheKey> = Vec::new();
+        for &key in &self.wal_frames {
+            let Some(page) = self.map.get(&key).and_then(|slot| slot.page.upgrade()) else {
+                stale_tracking.push(key);
+                continue;
+            };
+            let Some((generation, frame)) = page.shared_wal_version() else {
+                stale_tracking.push(key);
+                continue;
+            };
+            if Self::clean_unheld_upgraded(&page)
+                && should_evict(page.get().id(), generation, frame)
+            {
+                to_evict.push(key);
+            }
+        }
+        for key in stale_tracking {
+            self.wal_frames.remove(&key);
+        }
+        let mut evicted = 0usize;
+        for key in to_evict {
+            if self._delete(key, true).is_ok() {
+                evicted = evicted.saturating_add(1);
+            }
+        }
+        evicted
+    }
+
+    /// Amphora (W3E): evicts clean, unheld `is_shared()` pages whose `Arc<Buffer>` is no longer
+    /// held by `SharedPages` (`Arc::strong_count(buffer) == 1`), freeing orphaned buffers pinned
+    /// by idle readers while retaining hot pages still resident in `SharedPages`.
+    pub fn evict_orphaned_shared_pages(&mut self) -> usize {
+        let mut to_evict: Vec<PageCacheKey> = Vec::new();
+        for (&key, slot) in &self.map {
+            let Some(page) = slot.page.upgrade() else {
+                continue;
+            };
+            if !page.is_shared() || !Self::clean_unheld_upgraded(&page) {
+                continue;
+            }
+            if page
+                .get()
+                .buffer()
+                .is_some_and(|buf| Arc::strong_count(buf) == 1)
+            {
+                to_evict.push(key);
+            }
+        }
+        let mut evicted = 0usize;
+        for key in to_evict {
+            if self._delete(key, true).is_ok() {
+                evicted = evicted.saturating_add(1);
+            }
+        }
+        evicted
     }
 
     /// Removes all pages from the cache with pgno greater than max_page_num
@@ -1010,6 +1113,12 @@ impl PageCache {
         // Verify all map entries are in queue
         for &key in self.map.keys() {
             assert!(seen_keys.contains(&key), "map key not in queue");
+        }
+        for &key in &self.wal_frames {
+            assert!(
+                self.map.contains_key(&key),
+                "wal_frames key not present in map"
+            );
         }
 
         // Verify clock hand
@@ -2228,6 +2337,78 @@ mod tests {
         // Fast path: 9 >= 1, so no spill needed
         assert!(!cache.needs_spill());
 
+        cache.verify_cache_integrity();
+    }
+
+    #[test]
+    fn w3e_evict_wal_frames_and_orphaned_shared_drops_dead_buffers_preserving_live_pages() {
+        let mut cache = PageCache::new(32);
+
+        let shared_live_buf = Arc::new(crate::Buffer::new_temporary(4096));
+        let live_file_page = Arc::new(Page::new_plain(10));
+        live_file_page.get().set_buffer(shared_live_buf.clone());
+        live_file_page.set_loaded();
+        live_file_page.set_shared();
+        cache.insert(create_key(10), live_file_page).unwrap();
+
+        let orphaned_buf = Arc::new(crate::Buffer::new_temporary(4096));
+        let orphaned_weak = Arc::downgrade(&orphaned_buf);
+        let orphaned_page = Arc::new(Page::new_plain(11));
+        orphaned_page.get().set_buffer(orphaned_buf);
+        orphaned_page.set_loaded();
+        orphaned_page.set_shared();
+        cache.insert(create_key(11), orphaned_page).unwrap();
+
+        let wal_old_buf = Arc::new(crate::Buffer::new_temporary(4096));
+        let wal_old_weak = Arc::downgrade(&wal_old_buf);
+        let wal_old_page = Arc::new(Page::new_plain(12));
+        wal_old_page.get().set_buffer(wal_old_buf);
+        wal_old_page.set_loaded();
+        wal_old_page.set_shared();
+        wal_old_page.set_shared_wal_version(1, 5);
+        cache.insert(create_key(12), wal_old_page).unwrap();
+
+        let wal_live_buf = Arc::new(crate::Buffer::new_temporary(4096));
+        let wal_live_weak = Arc::downgrade(&wal_live_buf);
+        let wal_live_page = Arc::new(Page::new_plain(13));
+        wal_live_page.get().set_buffer(wal_live_buf);
+        wal_live_page.set_loaded();
+        wal_live_page.set_shared();
+        wal_live_page.set_shared_wal_version(1, 20);
+        cache.insert(create_key(13), wal_live_page).unwrap();
+
+        let pinned_wal_buf = Arc::new(crate::Buffer::new_temporary(4096));
+        let pinned_wal_page = Arc::new(Page::new_plain(14));
+        pinned_wal_page.get().set_buffer(pinned_wal_buf);
+        pinned_wal_page.set_loaded();
+        pinned_wal_page.set_shared();
+        pinned_wal_page.set_shared_wal_version(1, 5);
+        pinned_wal_page.pin();
+        cache
+            .insert(create_key(14), pinned_wal_page.clone())
+            .unwrap();
+
+        assert!(cache.has_wal_frames());
+        let evicted_wal = cache.evict_wal_frames_where(|_, gen, frame| gen == 1 && frame <= 10);
+        assert_eq!(evicted_wal, 1);
+        assert!(
+            wal_old_weak.upgrade().is_none(),
+            "superseded WAL frame Arc<Buffer> must drop to strong_count == 0"
+        );
+        assert!(wal_live_weak.upgrade().is_some());
+        assert!(cache.contains_key(&create_key(10)));
+        assert!(cache.contains_key(&create_key(13)));
+        assert!(cache.contains_key(&create_key(14)));
+
+        let evicted_orphans = cache.evict_orphaned_shared_pages();
+        assert_eq!(evicted_orphans, 2); // page 11 (orphaned file) + page 13 (sole-holder shared buf)
+        assert!(orphaned_weak.upgrade().is_none());
+        assert!(wal_live_weak.upgrade().is_none());
+        // Hot Version::File still shared with SharedPages (strong_count >= 2) stays resident.
+        assert!(cache.contains_key(&create_key(10)));
+        assert!(cache.contains_key(&create_key(14)));
+        assert_eq!(Arc::strong_count(&shared_live_buf), 2);
+        pinned_wal_page.unpin();
         cache.verify_cache_integrity();
     }
 }

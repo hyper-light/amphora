@@ -15,8 +15,8 @@ use amphora_engine::storage::log_segments::SegmentId;
 use amphora_engine::storage::optimistic_pages::SharedPageReads;
 use amphora_engine::{
     Buffer, CheckpointMode, Completion, CompletionError, ConnectOpts, Connection, Database,
-    DatabaseOpts, IO, IOExt, LimboError, LogBefore, OpenFlags, OpenOptions, PlatformIO, Row,
-    SqliteDialect, Statement, StepResult, Value,
+    DatabaseOpts, Dialect, IO, IOExt, LimboError, LogBefore, OpenFlags, OpenOptions, PlatformIO,
+    PostgresDialect, Row, SqliteDialect, Statement, StepResult, Value,
 };
 
 use crate::store::{Checkpointed, Config, Flush, Opener};
@@ -427,13 +427,35 @@ impl Db {
         Self::open_made(path, sharing)
     }
 
+    /// [`Db::open_sharing`] with the PostgreSQL SQL dialect (`PostgresDialect`), its connections
+    /// reading through `sharing`'s pages.
+    pub fn open_postgres_sharing(path: &Path, sharing: &Sharing) -> anyhow::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Self::open_made_with_dialect(path, sharing, Arc::new(PostgresDialect::new()))
+    }
+
     /// [`Db::open_sharing`] in a directory that exists: it makes none.
     pub(crate) fn open_made(path: &Path, sharing: &Sharing) -> anyhow::Result<Self> {
+        Self::open_made_with_dialect(path, sharing, Arc::new(SqliteDialect))
+    }
+
+    fn open_made_with_dialect(
+        path: &Path,
+        sharing: &Sharing,
+        dialect: Arc<dyn Dialect>,
+    ) -> anyhow::Result<Self> {
         ensure_restored(path)?;
         in_place(path);
         let [first, _] = log_paths(path);
         in_place(&first);
-        Self::open_any(path, Arc::new(PlatformIO::new().map_err(fail)?), sharing)
+        Self::open_any(
+            path,
+            Arc::new(PlatformIO::new().map_err(fail)?),
+            sharing,
+            dialect,
+        )
     }
 
     /// [`Db::open`] on `io`: the system's files, or a simulator's disk.
@@ -444,7 +466,7 @@ impl Db {
     /// The file a restore makes ([`restoring_path`]), opened by that restore to replay its log.
     pub(crate) fn open_restoring(path: &Path) -> anyhow::Result<Self> {
         let io = Arc::new(PlatformIO::new().map_err(fail)?);
-        Self::open_any(path, io, &Sharing::Off)
+        Self::open_any(path, io, &Sharing::Off, Arc::new(SqliteDialect))
     }
 
     /// [`Db::open_with`], its connections reading through `sharing`'s pages. A pool the caller
@@ -456,10 +478,15 @@ impl Db {
         sharing: &Sharing,
     ) -> anyhow::Result<Self> {
         ensure_restored(path)?;
-        Self::open_any(path, io, sharing)
+        Self::open_any(path, io, sharing, Arc::new(SqliteDialect))
     }
 
-    fn open_any(path: &Path, io: Arc<dyn IO>, sharing: &Sharing) -> anyhow::Result<Self> {
+    fn open_any(
+        path: &Path,
+        io: Arc<dyn IO>,
+        sharing: &Sharing,
+        dialect: Arc<dyn Dialect>,
+    ) -> anyhow::Result<Self> {
         let name = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("the path isn't UTF-8: {}", path.display()))?;
@@ -470,7 +497,7 @@ impl Db {
             match Database::open(
                 io.clone(),
                 name,
-                OpenOptions::new(Arc::new(SqliteDialect))
+                OpenOptions::new(Arc::clone(&dialect))
                     .db_opts(DatabaseOpts::new().with_without_rowid(true)),
             ) {
                 Err(LimboError::LockingError(_)) if Instant::now() < until => {
@@ -2819,5 +2846,271 @@ mod tests {
         assert_eq!(default_pages(Some(16 << 20)), MIN_PROCESS_PAGES);
         assert_eq!(default_pages(None), UNKNOWN_MEMORY_PAGES);
         assert!(default_pages(Some(u64::MAX)) >= MIN_PROCESS_PAGES);
+    }
+
+    /// W3E red-first: a long-lived snapshot reader held open across 1,000 single-row overwrites
+    /// and WAL restarts sees its original snapshot intact while `SharedPages` reclaims every
+    /// superseded WAL frame and retired generation (bounded resident bytes, never hoarding 1,000
+    /// dead frame versions for a 2-page table).
+    #[test]
+    fn w3e_snapshot_reader_vs_1000_overwrites_bounds_shared_pages_across_wal_restarts() {
+        let query_i64 = |conn: &Db, sql: &'static str| -> i64 {
+            let mut got = 0i64;
+            conn.query(sql, [], |row| {
+                got = row.get::<i64>(0).unwrap();
+                Ok(false)
+            })
+            .unwrap();
+            got
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedPages::new(16_384));
+        let sharing = Sharing::Pool(Arc::clone(&pool));
+        let mut writer = Db::open_sharing(&dir.path().join("overwrites.db"), &sharing).unwrap();
+        writer
+            .exec(
+                "CREATE TABLE kv(id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO kv VALUES (1, 0)",
+            )
+            .unwrap();
+        writer.flusher()().unwrap();
+        let _ = writer.checkpoint().unwrap();
+
+        // Snapshot reader pins v = 1 while the writer performs 1,000 overwrites.
+        writer.exec("UPDATE kv SET v = 1 WHERE id = 1").unwrap();
+        let snapshot_reader = writer.reader().unwrap();
+        snapshot_reader.exec("BEGIN").unwrap();
+        assert_eq!(
+            query_i64(&snapshot_reader, "SELECT v FROM kv WHERE id = 1"),
+            1
+        );
+
+        let live_reader = writer.reader().unwrap();
+        let mut checkpointer = writer.reader().unwrap();
+        for n in 2..=1000i64 {
+            writer
+                .exec(&format!("UPDATE kv SET v = {n} WHERE id = 1"))
+                .unwrap();
+            assert_eq!(query_i64(&live_reader, "SELECT v FROM kv WHERE id = 1"), n);
+            if n % 250 == 0 {
+                writer.flusher()().unwrap();
+                let _ = checkpointer.checkpoint().unwrap();
+                let _ = writer.restart_log().unwrap();
+            }
+        }
+
+        // Snapshot isolation: the long-lived reader still observes its pinned snapshot v = 1.
+        assert_eq!(
+            query_i64(&snapshot_reader, "SELECT v FROM kv WHERE id = 1"),
+            1
+        );
+        snapshot_reader.exec("COMMIT").unwrap();
+
+        // Now release the old generation via flush + checkpoint + restart.
+        writer.flusher()().unwrap();
+        let _ = checkpointer.checkpoint().unwrap();
+        let _ = writer.restart_log().unwrap();
+        let _ = checkpointer.checkpoint().unwrap();
+        assert_eq!(
+            query_i64(&live_reader, "SELECT v FROM kv WHERE id = 1"),
+            1000
+        );
+
+        // A 2-page table must not retain hundreds of dead superseded WAL frames in SharedPages.
+        let page_count = usize::try_from(query_i64(&live_reader, "PRAGMA page_count")).unwrap();
+        let max_expected_pages = page_count.saturating_mul(2).max(4);
+        assert!(
+            pool.len() <= max_expected_pages,
+            "SharedPages hoarded {} entries ({} bytes) for a {page_count}-page table",
+            pool.len(),
+            pool.bytes()
+        );
+        assert!(
+            pool.bytes() <= max_expected_pages * 4096,
+            "SharedPages retained {} bytes for a {page_count}-page table",
+            pool.bytes()
+        );
+    }
+
+    /// W3E: proves a reader's `PageCache` drops superseded WAL-frame `Arc<Buffer>` references on
+    /// snapshot advance (and idle-reader backfill/restart sweep) so strong count reaches 0, while
+    /// retaining hot clean `Version::File` pages across unrelated queries (Decision 42).
+    #[test]
+    fn w3e_reader_wal_frame_buffer_drops_on_snapshot_advance_preserving_clean_file_pages() {
+        let query_i64 = |conn: &Db, sql: &'static str| -> i64 {
+            let mut got = 0i64;
+            conn.query(sql, [], |row| {
+                got = row.get::<i64>(0).unwrap();
+                Ok(false)
+            })
+            .unwrap();
+            got
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedPages::new(16_384));
+        let sharing = Sharing::Pool(Arc::clone(&pool));
+        let mut writer = Db::open_sharing(&dir.path().join("buf_drop.db"), &sharing).unwrap();
+        writer
+            .exec(
+                "CREATE TABLE cold(id INTEGER PRIMARY KEY, v INTEGER); \
+                 INSERT INTO cold VALUES (1, 111); \
+                 CREATE TABLE hot(id INTEGER PRIMARY KEY, v INTEGER); \
+                 INSERT INTO hot VALUES (1, 1);",
+            )
+            .unwrap();
+        writer.flusher()().unwrap();
+        let _ = writer.checkpoint().unwrap();
+        let _ = writer.restart_log().unwrap();
+        let _ = writer.checkpoint().unwrap();
+
+        let cold_root = usize::try_from(query_i64(
+            &writer,
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'cold'",
+        ))
+        .unwrap();
+        let hot_root = usize::try_from(query_i64(
+            &writer,
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'hot'",
+        ))
+        .unwrap();
+
+        // Commit a WAL frame for `hot` so readers load `hot_root` as a WAL frame and `cold_root` as File.
+        writer.exec("UPDATE hot SET v = 2 WHERE id = 1").unwrap();
+
+        let active_reader = writer.reader().unwrap();
+        let idle_reader = writer.reader().unwrap();
+        assert_eq!(
+            query_i64(&active_reader, "SELECT v FROM cold WHERE id = 1"),
+            111
+        );
+        assert_eq!(
+            query_i64(&active_reader, "SELECT v FROM hot WHERE id = 1"),
+            2
+        );
+        assert_eq!(query_i64(&idle_reader, "SELECT v FROM hot WHERE id = 1"), 2);
+
+        // Capture a weak ref to the exact WAL-frame Arc<Buffer> cached in `active_reader` and `SharedPages`.
+        let old_wal_weak = {
+            let page = active_reader
+                .conn
+                .get_pager()
+                .cache_get(hot_root)
+                .unwrap()
+                .expect("hot root page should be cached in reader");
+            assert!(page.has_shared_wal_version());
+            Arc::downgrade(page.get().buffer().expect("loaded buffer"))
+        };
+        assert!(old_wal_weak.upgrade().is_some());
+
+        // Overwrite `hot`: `SharedPages` evicts the superseded WAL frame immediately.
+        writer.exec("UPDATE hot SET v = 3 WHERE id = 1").unwrap();
+
+        // Advance `active_reader`'s snapshot via a `cold` query: drops superseded `hot` WAL buffer
+        // while keeping `cold_root` cached in `active_reader`'s private PageCache.
+        assert_eq!(
+            query_i64(&active_reader, "SELECT v FROM cold WHERE id = 1"),
+            111
+        );
+        assert!(
+            active_reader
+                .conn
+                .get_pager()
+                .cache_get(cold_root)
+                .unwrap()
+                .is_some(),
+            "clean Version::File page must remain cached in reader PageCache"
+        );
+        assert!(
+            active_reader
+                .conn
+                .get_pager()
+                .cache_get(hot_root)
+                .unwrap()
+                .is_none(),
+            "superseded WAL page must be dropped from active reader PageCache"
+        );
+
+        // Flush + checkpoint backfill sweeps idle readers too -> old WAL Arc<Buffer> strong_count == 0.
+        writer.flusher()().unwrap();
+        let mut checkpointer = writer.reader().unwrap();
+        let _ = checkpointer.checkpoint().unwrap();
+        assert!(
+            old_wal_weak.upgrade().is_none(),
+            "superseded WAL-frame Arc<Buffer> must drop to strong_count == 0 after advance & backfill"
+        );
+        assert_eq!(query_i64(&idle_reader, "SELECT v FROM hot WHERE id = 1"), 3);
+    }
+
+    /// W3E: `Db::open_postgres_sharing` opens a PostgreSQL-dialect database with shared pages,
+    /// `keep_wal_writes`, concurrent readers, and clean reopen persistence.
+    #[test]
+    fn w3e_open_postgres_sharing_supports_dialect_shared_pool_wal_writes_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pg_shared.db");
+        let pool = Arc::new(SharedPages::new(4096));
+
+        {
+            let db = Db::open_postgres_sharing(&path, &Sharing::Pool(Arc::clone(&pool))).unwrap();
+            db.exec(
+                "CREATE TABLE pg_items (id int4 PRIMARY KEY, active boolean NOT NULL, name text NOT NULL)",
+            )
+            .unwrap();
+            db.exec("INSERT INTO pg_items VALUES (1, true, 'alpha'), (2, false, 'beta')")
+                .unwrap();
+
+            // Verify PostgreSQL catalog metadata and type validation are live under PostgresDialect.
+            let mut rel_count = 0i64;
+            db.query(
+                "SELECT count(*) FROM pg_class WHERE relname = 'pg_items'",
+                [],
+                |row| {
+                    rel_count = row.get::<i64>(0).unwrap();
+                    Ok(false)
+                },
+            )
+            .unwrap();
+            assert_eq!(rel_count, 1);
+            assert!(
+                db.exec("CREATE TABLE bad_pg_type (x nonexistent_pg_type_xyz)")
+                    .is_err(),
+                "PostgresDialect must reject unknown column types"
+            );
+
+            // Reader shares pages through the pool and sees committed rows.
+            let reader = db.reader().unwrap();
+            let mut rows = Vec::new();
+            reader
+                .query("SELECT id, name FROM pg_items ORDER BY id", [], |row| {
+                    rows.push((row.get::<i64>(0).unwrap(), row.get::<String>(1).unwrap()));
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![(1, "alpha".to_string()), (2, "beta".to_string())]
+            );
+            assert!(
+                pool.counts().added > 0,
+                "reader must share pages through the pool"
+            );
+
+            // Flush durable WAL writes (`keep_wal_writes`) before closing.
+            db.flusher()().unwrap();
+        }
+        assert_eq!(
+            pool.len(),
+            0,
+            "closing the PostgreSQL Db must release all its pages from the pool"
+        );
+
+        // Reopen with Sharing::Process and verify persisted PostgreSQL schema and rows.
+        let reopened = Db::open_postgres_sharing(&path, &Sharing::Process).unwrap();
+        let mut names = Vec::new();
+        reopened
+            .query("SELECT name FROM pg_items WHERE active = true", [], |row| {
+                names.push(row.get::<String>(0).unwrap());
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(names, vec!["alpha".to_string()]);
     }
 }

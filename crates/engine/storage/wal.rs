@@ -26,7 +26,9 @@ use super::checksum::CHECKSUM_REQUIRED_RESERVED_BYTES;
 use super::log_index::{Lookup, ReadIndex};
 use super::log_segments::{ReadSpan, Segment, SegmentId, Segments, SegmentsCell};
 use super::packed::{self, LogFormat, Record, Records};
+use super::page_cache::PageCache;
 use super::pager::{Logged, PageRef, Pager};
+use super::shared_pages::{generation_is_older, SharedFile, WeakSharedFile};
 use super::sqlite3_ondisk::{
     self, checksum_wal, DatabaseHeader, WalHeader, WAL_MAGIC_BE, WAL_MAGIC_LE,
 };
@@ -1167,6 +1169,10 @@ trait WalCoordination: Debug + Send + Sync {
         None
     }
 
+    /// Amphora (W3E): registers the single-process shared-page handle on `SharedLog` so log
+    /// switches, restarts, and backfills reclaim obsolete WAL frames and retired generations.
+    fn register_shared_pages(&self, _shared: &SharedFile) {}
+
     /// Whether a process-local "last connection" close may run shutdown checkpointing.
     fn should_checkpoint_on_close(&self) -> bool;
 
@@ -1453,6 +1459,44 @@ pub trait Wal: Debug + Send + Sync {
     /// Release the checkpoint serialization lock acquired by
     /// `try_begin_vacuum_checkpoint_lock`.
     fn release_vacuum_checkpoint_lock(&self);
+
+    /// Amphora (W3E): attaches the single-process `SharedFile` to `SharedLog` for WAL generation
+    /// and backfill reclamation.
+    fn register_shared_pages(&self, _shared: &SharedFile) {}
+
+    /// Amphora (W3E): attaches a connection's `PageCache` weakly to its `ReadHold` so idle
+    /// readers release superseded/backfilled WAL buffers on WAL switch and checkpoint backfill.
+    fn register_page_cache(&self, _cache: Weak<RwLock<PageCache>>) {}
+
+    /// Amphora (W3E): this connection's current snapshot `min_frame` (`nbackfills + 1` in active
+    /// snapshot, or `0` before the first read).
+    fn local_min_frame(&self) -> u64 {
+        0
+    }
+
+    /// Amphora (W3E): live committed `(checkpoint_seq, max_frame, nbackfills)` of the current
+    /// WAL segment.
+    fn live_wal_watermark(&self) -> (u32, u64, u64) {
+        (0, 0, 0)
+    }
+
+    /// Amphora (W3E): whether `frame` for `page_id` is already superseded by a newer committed
+    /// frame or already backfilled to the database file.
+    fn is_frame_superseded(&self, _page_id: u64, _frame: FrameRef) -> bool {
+        false
+    }
+
+    /// Amphora (W3E): whether WAL version `(generation, frame)` for `page_id` is superseded by
+    /// the live WAL state (older generation, backfilled, or overwritten by a newer committed frame).
+    fn is_version_superseded(&self, _page_id: u64, _generation: u32, _frame: u64) -> bool {
+        false
+    }
+
+    /// Amphora (W3E): whether the database-file version of `page_id` is already superseded by an
+    /// unbackfilled committed WAL frame in the live log.
+    fn is_file_page_superseded(&self, _page_id: u64) -> bool {
+        false
+    }
 
     /// Acquire exclusive WAL access. This will block all new readers and writers. Also,
     /// this routine succeeds only if no other transactions are active. This is used by
@@ -1747,12 +1791,15 @@ impl WalCoordination for InProcessWalCoordination {
     }
 
     fn publish_backfill(&self, max_frame: u64) {
-        self.log
-            .current()
-            .write()
-            .metadata
-            .nbackfills
-            .store(max_frame, Ordering::Release);
+        let generation = {
+            let shared = self.log.current().write();
+            shared
+                .metadata
+                .nbackfills
+                .store(max_frame, Ordering::Release);
+            shared.metadata.wal_header.checkpoint_seq()
+        };
+        self.log.purge_after_backfill(generation, max_frame);
     }
 
     fn install_durable_backfill_proof(
@@ -1809,16 +1856,36 @@ impl WalCoordination for InProcessWalCoordination {
     }
 
     fn publish_segment_backfill(&self, segment: SegmentId, max_frame: u64) {
-        self.log
-            .segment(segment)
-            .write()
-            .metadata
-            .nbackfills
-            .store(max_frame, Ordering::Release);
+        let generation = {
+            let shared = self.log.segment(segment).write();
+            shared
+                .metadata
+                .nbackfills
+                .store(max_frame, Ordering::Release);
+            shared.metadata.wal_header.checkpoint_seq()
+        };
+        self.log.purge_after_backfill(generation, max_frame);
     }
 
     fn closing_copied(&self) {
-        let _ = self.log.segments.update(Segments::copied);
+        let closing_gen = self.log.segments.load().closing().map(|id| {
+            (
+                id,
+                self.log
+                    .segment(id)
+                    .read()
+                    .metadata
+                    .wal_header
+                    .checkpoint_seq(),
+            )
+        });
+        if let Some(Some(reset)) = self.log.segments.update(Segments::copied) {
+            if let Some((_, gen)) = closing_gen.filter(|(id, _)| *id == reset) {
+                self.log.purge_generations_before(gen.wrapping_add(1));
+            } else {
+                self.log.purge_older_than_live();
+            }
+        }
     }
 
     fn iter_segment_frames(
@@ -2365,6 +2432,10 @@ impl WalCoordination for InProcessWalCoordination {
             .changes
             .lock()
             .pages(after, upto, most)
+    }
+
+    fn register_shared_pages(&self, shared: &SharedFile) {
+        self.log.register_shared_pages(shared);
     }
 
     #[cfg(test)]
@@ -4338,6 +4409,9 @@ pub struct SharedLog {
     /// The files [`Self::kept_file`] made, one a segment's file at most each, for an external
     /// restore to let go of what they keep ([`Self::abandon_kept`]).
     kept_files: Mutex<Vec<Weak<super::write_back::WriteBackFile>>>,
+    /// Amphora (W3E): non-owning handle to this database's `SharedFile` for purging retired WAL
+    /// generations and backfilled frames without delaying `Member::drop`.
+    shared_pages: OnceLock<WeakSharedFile>,
 }
 
 /// Where a database's mark is, page 1's versions 3 (decision 45, What plain SQLite sees): SQLite
@@ -4359,7 +4433,7 @@ pub(crate) enum Mark {
 /// the segments it counts on, given back once, by the read's own end or by
 /// [`SharedLog::end_closing_reads`]. One to a connection, empty between its reads. The numbers
 /// change under `held`'s lock alone.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ReadHold {
     held: Mutex<Option<(ReadGuardKind, ReadSpan)>>,
     /// The reads this connection has begun: the last one's number, the first's 1.
@@ -4368,9 +4442,34 @@ pub struct ReadHold {
     under_way: AtomicU64,
     /// The number of the last read the log's owner ended, 0 for none.
     ended: AtomicU64,
+    /// Amphora (W3E): non-owning link to this connection's private `PageCache`, swept only while
+    /// idle (`under_way == 0`) via non-blocking `try_write` on WAL generation switch / backfill.
+    page_cache: OnceLock<Weak<RwLock<PageCache>>>,
+}
+
+impl fmt::Debug for ReadHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadHold")
+            .field("begun", &self.begun.load(Ordering::Relaxed))
+            .field("under_way", &self.under_way.load(Ordering::Relaxed))
+            .field("ended", &self.ended.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl ReadHold {
+    fn register_page_cache(&self, cache: Weak<RwLock<PageCache>>) {
+        let _ = self.page_cache.set(cache);
+    }
+
+    fn is_active(&self) -> bool {
+        self.under_way.load(Ordering::Acquire) != 0
+    }
+
+    fn page_cache(&self) -> Option<Arc<RwLock<PageCache>>> {
+        self.page_cache.get().and_then(Weak::upgrade)
+    }
+
     fn begin(&self, guard: ReadGuardKind, span: ReadSpan) {
         let mut held = self.held.lock();
         let number = self.begun.load(Ordering::Relaxed).wrapping_add(1);
@@ -4524,7 +4623,93 @@ impl SharedLog {
             mark: Mutex::new(Mark::NotKept),
             write_back: OnceLock::new(),
             kept_files: Mutex::default(),
+            shared_pages: OnceLock::new(),
         })
+    }
+
+    /// Amphora (W3E): attaches this database's `SharedFile` weakly so WAL switches, restarts, and
+    /// backfills purge retired WAL frames without delaying `Member::drop`.
+    pub(crate) fn register_shared_pages(&self, shared: &SharedFile) {
+        if self.shared_pages.get().is_none() {
+            let _ = self.shared_pages.set(shared.downgrade());
+        }
+    }
+
+    /// Amphora (W3E): purges WAL frames strictly older than `keep_from` from `SharedPages` and
+    /// sweeps stale WAL/orphaned shared buffers from idle readers' private caches.
+    fn purge_generations_before(&self, keep_from: u32) {
+        if let Some(shared) = self.shared_pages.get().and_then(WeakSharedFile::upgrade) {
+            shared.forget_older_generations(keep_from);
+        }
+        self.prune_idle_reader_caches(|cache| {
+            cache.evict_wal_frames_where(|_, gen, _| generation_is_older(gen, keep_from));
+            cache.evict_orphaned_shared_pages();
+        });
+    }
+
+    /// Amphora (W3E): purges frames strictly older than all currently live segments (current and
+    /// closing, if any).
+    fn purge_older_than_live(&self) {
+        let segments = self.segments.load();
+        let current_gen = self
+            .segment(segments.current())
+            .read()
+            .metadata
+            .wal_header
+            .checkpoint_seq();
+        let min_live = match segments.closing() {
+            Some(closing) => {
+                let closing_gen = self
+                    .segment(closing)
+                    .read()
+                    .metadata
+                    .wal_header
+                    .checkpoint_seq();
+                if generation_is_older(closing_gen, current_gen) {
+                    closing_gen
+                } else {
+                    current_gen
+                }
+            }
+            None => current_gen,
+        };
+        self.purge_generations_before(min_live);
+    }
+
+    /// Amphora (W3E): purges WAL frames backfilled up to `max_frame` in `generation` from
+    /// `SharedPages` and sweeps backfilled/orphaned shared buffers from idle readers.
+    fn purge_after_backfill(&self, generation: u32, max_frame: u64) {
+        if let Some(shared) = self.shared_pages.get().and_then(WeakSharedFile::upgrade) {
+            shared.forget_frames_upto(generation, max_frame);
+        }
+        self.prune_idle_reader_caches(|cache| {
+            cache.evict_wal_frames_where(|_, gen, frame| {
+                (gen == generation && frame <= max_frame) || generation_is_older(gen, generation)
+            });
+            cache.evict_orphaned_shared_pages();
+        });
+    }
+
+    /// Amphora (W3E): non-blockingly sweeps idle connections' `PageCache`s without touching any
+    /// connection currently inside a read transaction or holding a cache lock.
+    fn prune_idle_reader_caches(&self, mut prune: impl FnMut(&mut PageCache)) {
+        let holds: Vec<Arc<ReadHold>> =
+            self.reads.lock().iter().filter_map(Weak::upgrade).collect();
+        for hold in holds {
+            if hold.is_active() {
+                continue;
+            }
+            let Some(page_cache) = hold.page_cache() else {
+                continue;
+            };
+            let Some(mut cache) = page_cache.try_write() else {
+                continue;
+            };
+            if hold.is_active() {
+                continue;
+            }
+            prune(&mut cache);
+        }
     }
 
     /// Amphora: every write the log's files keep dropped unwritten, their files refusing writes
@@ -4674,11 +4859,15 @@ impl SharedLog {
     /// ([`Self::file_is_marked`]): what SQLite's TRUNCATE does to its one log. The caller holds
     /// `write_lock` and every read mark of the segment, every frame of it in the synced file.
     fn restart_first(&self, io: &dyn IO) {
-        let mut first = self.segment(SegmentId::First).write();
-        let header = *first.metadata.wal_header.lock();
-        let epoch = first.runtime.epoch.load(Ordering::Acquire);
-        let transactions = first.metadata.transaction_count.load(Ordering::Acquire);
-        first.start_after(io, header, epoch, transactions);
+        let next_gen = {
+            let mut first = self.segment(SegmentId::First).write();
+            let header = *first.metadata.wal_header.lock();
+            let epoch = first.runtime.epoch.load(Ordering::Acquire);
+            let transactions = first.metadata.transaction_count.load(Ordering::Acquire);
+            first.start_after(io, header, epoch, transactions);
+            first.metadata.wal_header.checkpoint_seq()
+        };
+        self.purge_generations_before(next_gen);
     }
 
     /// A connection's hold, kept here while the connection is.
@@ -4793,7 +4982,19 @@ impl SharedLog {
     /// The read that began with `span` is done. A segment this resets needs no I/O: the writer's
     /// next switch writes its header over it.
     pub(crate) fn end_read(&self, span: ReadSpan) {
-        self.segments.end_read(span);
+        let closing_gen = self.segments.load().closing().map(|id| {
+            (
+                id,
+                self.segment(id).read().metadata.wal_header.checkpoint_seq(),
+            )
+        });
+        if let Some(reset) = self.segments.end_read(span) {
+            if let Some((_, gen)) = closing_gen.filter(|(id, _)| *id == reset) {
+                self.purge_generations_before(gen.wrapping_add(1));
+            } else {
+                self.purge_older_than_live();
+            }
+        }
     }
 
     /// The writer's switch (decision 45), made where a restart started the log again: the current
@@ -4884,7 +5085,7 @@ impl SharedLog {
                 closing.metadata.transaction_count.load(Ordering::Acquire),
             )
         };
-        {
+        let new_gen = {
             let mut free = self.segment(to).write();
             if free.runtime.file.is_none() {
                 let path = self.second_path.as_deref().ok_or_else(|| {
@@ -4920,25 +5121,33 @@ impl SharedLog {
                 return Ok(None);
             }
             free.start_after(io, header, epoch, transaction_count);
+            let gen = free.metadata.wal_header.checkpoint_seq();
             free.runtime
                 .read_locks
                 .iter()
                 .for_each(|lock| lock.unlock());
-        }
-        let switched = self.segments.update(|segments| {
+            gen
+        };
+        let switched_result = self.segments.update(|segments| {
             let switched = segments.switch(false);
-            if copied {
-                let _ = segments.copied();
-            }
-            switched
+            let reset = copied && segments.copied().is_some();
+            (switched, reset)
         });
-        if switched != Some(Some(to)) {
+        let Some((Some(switched_to), reset_now)) = switched_result.filter(|(s, _)| *s == Some(to))
+        else {
             return Err(LimboError::InternalError(format!(
-                "the log's switch to {to:?} found {switched:?}: only the writer switches"
+                "the log's switch to {to:?} found {switched_result:?}: only the writer switches"
             )));
-        }
+        };
+        let _ = switched_to;
         self.second_current
             .store(to == SegmentId::Second, Ordering::Release);
+        let min_live = if reset_now {
+            new_gen
+        } else {
+            header.checkpoint_seq
+        };
+        self.purge_generations_before(min_live);
         Ok(Some(to))
     }
 }
@@ -6693,11 +6902,13 @@ impl Wal for WalFile {
             label
         );
         let asked = Asked::now(&self.hold);
+        let publish_guard = frame.has_publish().then(|| Arc::clone(&self.coordination));
         let complete = Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
             let Ok((buf, bytes_read)) = res else {
                 tracing::debug!(err = ?res.unwrap_err());
                 page.clear_locked();
                 page.clear_wal_tag();
+                page.clear_shared_wal_version();
                 return None; // IO error already captured in completion
             };
             let buf_len = buf.len();
@@ -6707,6 +6918,7 @@ impl Wal for WalFile {
                 );
                 page.clear_locked();
                 page.clear_wal_tag();
+                page.clear_shared_wal_version();
                 return Some(asked.or_ended(CompletionError::ShortReadWalFrame {
                     offset,
                     expected: buf_len,
@@ -6715,6 +6927,13 @@ impl Wal for WalFile {
             }
             // The segment may have been given to another generation since (decision 45).
             let taken = asked.admit(|| {
+                if let (Some(coord), Ok(page_no)) =
+                    (publish_guard.as_ref(), u64::try_from(page_idx))
+                {
+                    if WalFile::is_frame_superseded_in(coord.as_ref(), page_no, at) {
+                        drop(frame.take_publish());
+                    }
+                }
                 finish_read_page(page.get().id(), buf, frame.clone());
                 match label {
                     Some(epoch) => frame.set_wal_tag(frame_id, epoch),
@@ -6724,6 +6943,7 @@ impl Wal for WalFile {
             if taken.is_none() {
                 page.clear_locked();
                 page.clear_wal_tag();
+                page.clear_shared_wal_version();
                 return Some(CompletionError::SnapshotTooOld);
             }
             None
@@ -8082,6 +8302,139 @@ impl Wal for WalFile {
         sync_type: FileSyncType,
     ) -> IOResultOr<()> {
         self.truncate_log(result, sync_type)
+    }
+
+    fn register_shared_pages(&self, shared: &SharedFile) {
+        self.coordination.register_shared_pages(shared);
+    }
+
+    fn register_page_cache(&self, cache: Weak<RwLock<PageCache>>) {
+        self.hold.register_page_cache(cache);
+    }
+
+    fn local_min_frame(&self) -> u64 {
+        self.min_frame.load(Ordering::Acquire)
+    }
+
+    fn live_wal_watermark(&self) -> (u32, u64, u64) {
+        let snap = self.load_coordination_snapshot();
+        (snap.checkpoint_seq, snap.max_frame, snap.nbackfills)
+    }
+
+    fn is_frame_superseded(&self, page_id: u64, frame: FrameRef) -> bool {
+        Self::is_frame_superseded_in(self.coordination.as_ref(), page_id, frame)
+    }
+
+    fn is_version_superseded(&self, page_id: u64, generation: u32, frame: u64) -> bool {
+        let current = self.coordination.current_segment();
+        let snap = self.coordination.segment_snapshot(current);
+        if generation != snap.checkpoint_seq {
+            return true;
+        }
+        if frame <= snap.nbackfills {
+            return true;
+        }
+        if frame >= snap.max_frame {
+            return false;
+        }
+        self.coordination
+            .find_frame(
+                current,
+                page_id,
+                frame.saturating_add(1),
+                snap.max_frame,
+                None,
+            )
+            .is_some()
+    }
+
+    fn is_file_page_superseded(&self, page_id: u64) -> bool {
+        let segments = self.coordination.segments();
+        let current = segments.current();
+        let current_snap = self.coordination.segment_snapshot(current);
+        if current_snap.max_frame > current_snap.nbackfills
+            && self
+                .coordination
+                .find_frame(
+                    current,
+                    page_id,
+                    current_snap.nbackfills.saturating_add(1),
+                    current_snap.max_frame,
+                    None,
+                )
+                .is_some()
+        {
+            return true;
+        }
+        if let Some(closing) = segments.closing() {
+            let closing_snap = self.coordination.segment_snapshot(closing);
+            if closing_snap.max_frame > closing_snap.nbackfills
+                && self
+                    .coordination
+                    .find_frame(
+                        closing,
+                        page_id,
+                        closing_snap.nbackfills.saturating_add(1),
+                        closing_snap.max_frame,
+                        None,
+                    )
+                    .is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl WalFile {
+    /// Checks whether committed frame `at` for `page_id` is already superseded by a newer
+    /// committed frame or already backfilled into the database file.
+    fn is_frame_superseded_in(
+        coordination: &dyn WalCoordination,
+        page_id: u64,
+        at: FrameRef,
+    ) -> bool {
+        let current = coordination.current_segment();
+        let current_snap = coordination.segment_snapshot(current);
+        if at.segment != current {
+            let closing_snap = coordination.segment_snapshot(at.segment);
+            if at.frame <= closing_snap.nbackfills {
+                return true;
+            }
+            if at.frame < closing_snap.max_frame
+                && coordination
+                    .find_frame(
+                        at.segment,
+                        page_id,
+                        at.frame.saturating_add(1),
+                        closing_snap.max_frame,
+                        None,
+                    )
+                    .is_some()
+            {
+                return true;
+            }
+            return current_snap.max_frame > 0
+                && coordination
+                    .find_frame(current, page_id, 1, current_snap.max_frame, None)
+                    .is_some();
+        }
+        if at.frame <= current_snap.nbackfills {
+            return true;
+        }
+        if at.frame >= current_snap.max_frame {
+            return false;
+        }
+        coordination
+            .find_frame(
+                current,
+                page_id,
+                at.frame.saturating_add(1),
+                current_snap.max_frame,
+                None,
+            )
+            .is_some()
     }
 }
 

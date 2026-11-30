@@ -173,6 +173,10 @@ mod page_inner {
         /// packed in `logged_as` ([`super::LOGGED_NONE`] when it holds none).
         pub logged_frame: AtomicU64,
         pub logged_as: AtomicU64,
+        /// Amphora (W3E): the committed WAL `(generation, frame)` this page's buffer came from
+        /// (`0` in `shared_wal_frame` means DB-file or dirty page; WAL frames are 1-based).
+        pub shared_wal_frame: AtomicU64,
+        pub shared_wal_gen: AtomicU32,
         /// Amphora: the version the page held when last made dirty, with its bytes: the base of
         /// its next delta (`Pager::add_dirty`, `Page::keep_log_base`).
         pub log_base: Option<Box<super::LogBase>>,
@@ -228,6 +232,8 @@ mod page_inner {
                 wal_tag: AtomicU64::new(TAG_UNSET),
                 logged_frame: AtomicU64::new(0),
                 logged_as: AtomicU64::new(super::LOGGED_NONE),
+                shared_wal_frame: AtomicU64::new(0),
+                shared_wal_gen: AtomicU32::new(0),
                 log_base: None,
                 buffer: None,
                 data_ptr: std::ptr::NonNull::dangling(),
@@ -259,6 +265,7 @@ mod page_inner {
             self.data_ptr = std::ptr::NonNull::dangling();
             self.data_len = 0;
             self.flags.fetch_and(!PAGE_SHARED, Ordering::AcqRel);
+            self.shared_wal_frame.store(0, Ordering::Release);
             self.key_heads.reset();
             self.buffer.take()
         }
@@ -1210,6 +1217,44 @@ impl Page {
         self.get().publish = Some(Box::new((shared, key)));
     }
 
+    /// Amphora: whether a read in flight plans to publish this page into `SharedPages`.
+    #[inline]
+    pub fn has_publish(&self) -> bool {
+        self.get().publish.is_some()
+    }
+
+    /// Amphora (W3E): records the WAL `(generation, frame)` this clean page's buffer came from.
+    #[inline]
+    pub fn set_shared_wal_version(&self, generation: u32, frame: u64) {
+        let inner = self.get();
+        inner.shared_wal_frame.store(0, Ordering::Release);
+        inner.shared_wal_gen.store(generation, Ordering::Release);
+        inner.shared_wal_frame.store(frame, Ordering::Release);
+    }
+
+    /// Amphora (W3E): clears the WAL version recorded on this page (DB-file, dirty, or unloaded).
+    #[inline]
+    pub fn clear_shared_wal_version(&self) {
+        self.get().shared_wal_frame.store(0, Ordering::Release);
+    }
+
+    /// Amphora (W3E): whether this page carries a WAL-frame provenance tag.
+    #[inline]
+    pub fn has_shared_wal_version(&self) -> bool {
+        self.get().shared_wal_frame.load(Ordering::Acquire) != 0
+    }
+
+    /// Amphora (W3E): returns the WAL `(generation, frame)` this page's buffer came from, if any.
+    #[inline]
+    pub fn shared_wal_version(&self) -> Option<(u32, u64)> {
+        let inner = self.get();
+        let frame = inner.shared_wal_frame.load(Ordering::Acquire);
+        if frame == 0 {
+            return None;
+        }
+        Some((inner.shared_wal_gen.load(Ordering::Acquire), frame))
+    }
+
     /// Amphora: where the page's read is to be shared, taken once.
     pub fn take_publish(
         &self,
@@ -1243,6 +1288,7 @@ impl Page {
         tracing::debug!("set_dirty(page={})", self.get().id());
         self.clear_wal_tag();
         self.clear_logged();
+        self.clear_shared_wal_version();
         // Amphora: the page's bytes are about to change, so its key heads go (PR.4).
         self.get().key_heads.changed();
         // Clear spilled flag since page is being modified again
@@ -1298,6 +1344,7 @@ impl Page {
     #[inline]
     pub fn clear_loaded(&self) {
         tracing::debug!("clear loaded {}", self.get().id());
+        self.clear_shared_wal_version();
         self.get().flags.fetch_and(!PAGE_LOADED, Ordering::Release);
     }
 
@@ -1911,6 +1958,11 @@ pub struct Pager {
     has_pending_reads: AtomicBool,
     /// Amphora (G3 step 3, decision 42): which page path this pager's reads take.
     page_path: AtomicU8,
+    /// Amphora (W3E): true while this pager's `page_cache` may hold clean WAL-frame pages, letting
+    /// pure `Version::File` readers skip WAL-frame pruning with a single relaxed load.
+    has_wal_frames: AtomicBool,
+    /// Amphora (W3E): true once this pager registered `db_file.shared_pages()` on `SharedLog`.
+    shared_registered: AtomicBool,
     #[cfg(test)]
     spill_yield: SpillYieldHook,
     /// Test-only: yields once in `cache_insert` for an armed page, as a spill in flight makes it.
@@ -2289,10 +2341,19 @@ impl Pager {
         } else {
             RwLock::new(AllocatePage1State::Done)
         };
+        let page_cache = Arc::new(RwLock::new(page_cache));
+        let mut shared_registered = false;
+        if let Some(wal_ref) = wal.as_ref() {
+            wal_ref.register_page_cache(Arc::downgrade(&page_cache));
+            if let Some(shared_pages) = db_file.shared_pages() {
+                wal_ref.register_shared_pages(shared_pages);
+                shared_registered = true;
+            }
+        }
         Ok(Self {
             db_file,
             wal,
-            page_cache: Arc::new(RwLock::new(page_cache)),
+            page_cache,
             io,
             learned_costs: std::sync::OnceLock::new(),
             page_fetches: AtomicU64::new(0),
@@ -2302,6 +2363,8 @@ impl Pager {
             pending_reads: RwLock::new(HashMap::new()),
             has_pending_reads: AtomicBool::new(false),
             page_path: AtomicU8::new(PagePath::switched().to_u8()),
+            has_wal_frames: AtomicBool::new(false),
+            shared_registered: AtomicBool::new(shared_registered),
             #[cfg(test)]
             spill_yield: SpillYieldHook::new(),
             #[cfg(test)]
@@ -3691,21 +3754,71 @@ impl Pager {
         self.wal.as_ref().map(|wal| wal.backfill_frame())
     }
 
+    /// Amphora (W3E): attaches `db_file.shared_pages()` to `SharedLog` once, covering pagers
+    /// created before `Database::share_pages_in` enabled page sharing.
+    #[inline]
+    fn try_register_shared_pages(&self) {
+        if self.shared_registered.load(Ordering::Relaxed) {
+            return;
+        }
+        if let (Some(shared), Some(wal)) = (self.db_file.shared_pages(), self.wal.as_ref()) {
+            wal.register_shared_pages(shared);
+            self.shared_registered.store(true, Ordering::Release);
+        }
+    }
+
+    /// Amphora (W3E): evicts clean, unheld WAL-frame pages from this pager's `page_cache` whose
+    /// frames are already backfilled into the database file or belong to an older WAL generation.
+    fn prune_backfilled_wal_pages(&self, wal: &dyn Wal) {
+        let cur_gen = wal.get_checkpoint_seq();
+        let backfilled = wal.local_min_frame().saturating_sub(1);
+        let mut cache = self.page_cache.write();
+        cache.evict_wal_frames_where(|_, gen, frame| {
+            gen != cur_gen || (backfilled > 0 && frame <= backfilled)
+        });
+        self.has_wal_frames
+            .store(cache.has_wal_frames(), Ordering::Release);
+    }
+
+    /// Amphora (W3E): evicts clean, unheld WAL-frame pages from this pager's `page_cache` that
+    /// were superseded by a newer commit, backfilled to the database file, or belong to an older
+    /// WAL generation, while retaining hot clean `Version::File` and still-live pages.
+    fn prune_superseded_wal_pages(&self, wal: &dyn Wal) {
+        let mut cache = self.page_cache.write();
+        cache.evict_wal_frames_where(|pgno, gen, frame| {
+            u64::try_from(pgno).map_or(true, |page_no| {
+                wal.is_version_superseded(page_no, gen, frame)
+            })
+        });
+        self.has_wal_frames
+            .store(cache.has_wal_frames(), Ordering::Release);
+    }
+
     #[inline(always)]
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     pub fn begin_read_tx(&self) -> Result<()> {
         let Some(wal) = self.wal.as_ref() else {
             return Ok(());
         };
+        self.try_register_shared_pages();
+        let had_wal = self.has_wal_frames.load(Ordering::Relaxed);
+        let prev_min_frame = if had_wal { wal.local_min_frame() } else { 0 };
         // Forgetting page by page costs less than clearing only while the pages to forget are
         // fewer than the cache holds.
         let most = self.page_cache.read().capacity();
         match wal.begin_read_tx(most)? {
-            ReadChange::Unchanged => {}
+            ReadChange::Unchanged => {
+                if had_wal && wal.local_min_frame() > prev_min_frame {
+                    self.prune_backfilled_wal_pages(wal.as_ref());
+                }
+            }
             // Amphora: only the pages written since this connection's last read transaction
             // (Amphora's `docs/design/store.md`, decision 18), where SQLite and Turso forget all.
             ReadChange::Pages(pages) => {
                 self.forget_pages(&pages)?;
+                if had_wal && wal.local_min_frame() > prev_min_frame {
+                    self.prune_backfilled_wal_pages(wal.as_ref());
+                }
                 self.set_schema_cookie(None);
             }
             ReadChange::Everything => {
@@ -3745,6 +3858,9 @@ impl Pager {
                 }
                 Err(e) => return Err(e.into()),
             }
+        }
+        if self.has_wal_frames.load(Ordering::Relaxed) && !cache.has_wal_frames() {
+            self.has_wal_frames.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -4047,7 +4163,24 @@ impl Pager {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
+        let local_watermark = if self.has_wal_frames.load(Ordering::Relaxed)
+            && self.db_file.shared_pages().is_some()
+            && !wal.holds_write_lock()
+        {
+            Some((
+                wal.get_checkpoint_seq(),
+                wal.get_max_frame(),
+                wal.local_min_frame().saturating_sub(1),
+            ))
+        } else {
+            None
+        };
         wal.end_read_tx();
+        if let Some(local) = local_watermark {
+            if wal.live_wal_watermark() != local {
+                self.prune_superseded_wal_pages(wal.as_ref());
+            }
+        }
     }
 
     /// End just the write transaction on the WAL, without affecting the read lock.
@@ -4927,6 +5060,7 @@ impl Pager {
         let (Some(shared), Some(wal)) = (self.db_file.shared_pages(), self.wal.as_ref()) else {
             return Ok(None);
         };
+        self.try_register_shared_pages();
         if !wal.holds_read_lock() {
             return Ok(None);
         }
@@ -4962,6 +5096,13 @@ impl Pager {
         } else {
             (Arc::new(Page::new(page_idx)), None)
         };
+        let tag_version = |page: &PageRef| match version {
+            Version::Frame { generation, frame } => {
+                page.set_shared_wal_version(generation, frame);
+                self.has_wal_frames.store(true, Ordering::Release);
+            }
+            Version::File => page.clear_shared_wal_version(),
+        };
         // Amphora (decision 42): on the plain path the pool's own buffer, its count taken once as
         // the page enters this connection's cache; the pins after are this connection's
         // (PostgreSQL's private refcounts). The image was checked as it entered the process and is
@@ -4976,6 +5117,7 @@ impl Pager {
                 page.get().set_buffer(buffer);
                 page.set_loaded();
                 page.set_shared();
+                tag_version(&page);
                 return Ok(Some((page, None)));
             }
         }
@@ -4993,14 +5135,30 @@ impl Pager {
                 #[allow(clippy::arc_with_non_send_sync)]
                 page.get().set_buffer(Arc::new(copy));
                 page.set_loaded();
+                tag_version(&page);
                 return Ok(Some((page, None)));
             }
         }
+        tag_version(&page);
         // Amphora: what a writer reads isn't kept: it reads the pages it is about to change, whose
         // committed images its commit supersedes (a 10M-row load kept 8 GiB of them, every one
-        // dead once its log restarted; decision 27).
+        // dead once its log restarted; decision 27). Nor is a WAL frame already superseded by a
+        // newer committed frame published back into `SharedPages`.
         if own_after.is_none() {
-            page.set_publish(shared.pages().clone(), key);
+            match (frame, version) {
+                (Some(frame_ref), Version::Frame { generation, frame }) => {
+                    if !wal.is_frame_superseded(page_no, frame_ref) {
+                        shared.supersede_frame(page_no, generation, frame);
+                        page.set_publish(shared.pages().clone(), key);
+                    }
+                }
+                (None, Version::File) => {
+                    if !wal.is_file_page_superseded(page_no) {
+                        page.set_publish(shared.pages().clone(), key);
+                    }
+                }
+                _ => page.set_publish(shared.pages().clone(), key),
+            }
         }
         let read = match frame {
             Some(frame) => wal.read_frame(frame, page.clone(), self.buffer_pool.clone(), group)?,
@@ -5897,6 +6055,16 @@ impl Pager {
                     wal.commit_prepared_frames(&commit_info.prepared_frames);
                     wal.finalize_committed_pages(&commit_info.prepared_frames);
                     wal.finish_append_frames_commit()?;
+                    if let Some(shared) = self.db_file.shared_pages() {
+                        self.try_register_shared_pages();
+                        for batch in &commit_info.prepared_frames {
+                            for (page, frame_id, _) in &batch.metadata {
+                                if let Ok(page_no) = u64::try_from(page.get().id()) {
+                                    shared.supersede_frame(page_no, batch.generation, *frame_id);
+                                }
+                            }
+                        }
+                    }
                     self.dirty_pages.write().clear();
                     commit_info.prepared_frames.clear();
 
@@ -5989,6 +6157,14 @@ impl Pager {
             raw_page,
             self.get_sync_type(),
         )?;
+        if let Some(shared) = self.db_file.shared_pages() {
+            self.try_register_shared_pages();
+            shared.supersede_frame(
+                u64::from(header.page_number),
+                wal.get_checkpoint_seq(),
+                frame_no,
+            );
+        }
         if let Some(page) = self.cache_get(header.page_number as usize)? {
             // Amphora: a buffer the shared pages hold is every connection's, and the version it
             // holds every snapshot's: written only as this connection's own copy (decision 20).
@@ -6168,6 +6344,7 @@ impl Pager {
             )
             .into());
         };
+        self.try_register_shared_pages();
         loop {
             // Clone the phase to check what state we're in, but keep result in place
             // This is important because we need to be careful not to e.g. clone and drop the checkpoint result which
@@ -6581,6 +6758,7 @@ impl Pager {
         cache
             .clear(clear_dirty)
             .expect("Failed to clear page cache");
+        self.has_wal_frames.store(false, Ordering::Release);
         if clear_dirty {
             drop(dirty_pages);
             self.dirty_pages.write().clear();
