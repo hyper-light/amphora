@@ -1788,6 +1788,49 @@ mod tests {
         }
     }
 
+    /// G3 step 6, graduated (docs/design/store.md, decision 46): stores start with
+    /// `ReadCheckout::Slots` unless `AMPHORA_READ_CHECKOUT` or `set_process_default` says
+    /// otherwise, and both checkouts answer alike. Do: read a table of 3 committed rows from 4
+    /// threads, 50 reads each, through 2 readers under `Pool`, then under `Slots`. Expect: every
+    /// read under each counts the 3 rows.
+    #[test]
+    fn g3_s6_both_read_checkouts_answer_committed_reads_and_slots_is_the_default() {
+        use crate::db::{Db, Sharing};
+
+        if std::env::var_os("AMPHORA_READ_CHECKOUT").is_none() {
+            assert_eq!(ReadCheckout::process_default(), ReadCheckout::Slots);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_sharing(&dir.path().join("checkouts.db"), &Sharing::Process).unwrap();
+        db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3)")
+            .unwrap();
+        db.flusher()().unwrap();
+        for checkout in [ReadCheckout::Pool, ReadCheckout::Slots] {
+            let readers = Readers::with_checkout(2, Arc::new(Meter::default()), checkout);
+            *locked(&readers.open) = Some(db.opener());
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        for _ in 0..50 {
+                            let rows = readers
+                                .with(Instant::now() + Duration::from_secs(30), |reader| {
+                                    let mut rows = 0i64;
+                                    reader.query("SELECT COUNT(*) FROM t", [], |row| {
+                                        rows = row.get::<i64>(0).unwrap();
+                                        Ok(false)
+                                    })?;
+                                    Ok(rows)
+                                })
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(rows, 3, "{checkout:?}");
+                        }
+                    });
+                }
+            });
+        }
+    }
+
     /// AUDIT 2026-11-23 §1, MB.1: a batch past the memory budget's room for queues is refused
     /// typed and counted, and a sender waiting for room is woken by the commit that gives a batch's
     /// bytes back, no timer. Do: with room for one row, hold the writer in a job, queue a row, put a

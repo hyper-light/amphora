@@ -36,14 +36,15 @@ const UNSET: u8 = u8::MAX;
 
 impl ReadCheckout {
     /// The way stores started from now on take: `set_process_default`'s if called, else
-    /// `AMPHORA_READ_CHECKOUT` (read once), else `Pool`.
+    /// `AMPHORA_READ_CHECKOUT` (read once: `pool` or `slots`), else `Slots` (G3 step 6, graduated:
+    /// docs/design/store.md, decision 46).
     pub fn process_default() -> Self {
         static FROM_ENV: std::sync::OnceLock<ReadCheckout> = std::sync::OnceLock::new();
         match PROCESS_DEFAULT.load(Ordering::Relaxed) {
             UNSET => {
                 *FROM_ENV.get_or_init(|| match std::env::var("AMPHORA_READ_CHECKOUT").as_deref() {
-                    Ok("slots") => Self::Slots,
-                    _ => Self::Pool,
+                    Ok("pool") => Self::Pool,
+                    _ => Self::Slots,
                 })
             }
             1 => Self::Slots,

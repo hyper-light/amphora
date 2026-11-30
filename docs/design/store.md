@@ -995,8 +995,9 @@ smallest memory limit of the control groups it runs in (cgroup v2, else v1, each
 root) and the machine's memory; where the system doesn't say (macOS, Windows: their interfaces need
 `unsafe`, which the crate denies), 65,536 pages (256 MiB, decision 20's measured size); never under
 4,096 pages. `Sharing::Pool` gives a database a pool of the caller's, `Sharing::Off` none (a packed
-log, decision 16, needs `Off`). `Db::open` still shares nothing: whether it should share the
-process's pool by default, and that budget, are the person's call (STATUS.md). A storage that refuses to
+log, decision 16, needs `Off`). `Db::open` still shares nothing; the store's owned entry points
+(`database::open_db`) share the process's pool, its bytes bounded and following the limit
+(decision 46). A storage that refuses to
 share (another process's authority over the file, MVCC, a packed log: one this process packs or,
 new with this decision, one whose generation on disk is packed, which recovery reads as written
 without anything asking for packing again) leaves each connection its own cache and says so
@@ -2053,8 +2054,9 @@ I/O completion 2.7-3.6%, together 23.0-30.3%; SQLite's page cache and pager are 
     PostgreSQL's rule: a page is verified as it is read into shared buffers, never while it stays
     there), then trusted while the pool or the connection's cache keeps it; a page that fails is
     neither cached nor shared.
-- **Switch.** `AMPHORA_PAGE_PATH=plain` in the environment for every pager the process opens;
-  `Pager::set_page_path` for one connection's.
+- **Switch.** The process's default since decision 46; `AMPHORA_PAGE_PATH=today` in the
+  environment restores today's path for every pager the process opens; `Pager::set_page_path` sets
+  one connection's.
 - **Not yet.** A miss with no spare (a cache not yet full) still allocates the page and its
   buffer's `Arc`; every miss still allocates the cache's entry (`Box<PageCacheEntry>`); a cache hit
   still clones the page's `Arc` (one read-modify-write). The plan's bars (at most 2 atomic
@@ -2084,9 +2086,9 @@ takes the log's locks out. Two shared writes per read are left that this step re
 its own switch:
 
 - **The reader checkout** (`crates/amphora/src/store/checkout.rs`, `ReadCheckout`;
-  `AMPHORA_READ_CHECKOUT` = `pool`, the default, or `slots`). The pool took its mutex to take a
-  reader and again to give it back, woke the waiters, and held the read side of one `RwLock` (the
-  gate) through the read: four writes to lines every reader writes. With `slots`, each reader
+  `AMPHORA_READ_CHECKOUT` = `pool`, or `slots`, the default since decision 46). The pool took its
+  mutex to take a reader and again to give it back, woke the waiters, and held the read side of one
+  `RwLock` (the gate) through the read: four writes to lines every reader writes. With `slots`, each reader
   lives in a slot of its own, on a 128-byte line pair of its own, and a thread takes the slot its
   number names (a number taken once per thread). With no more threads than slots, a read writes only
   its own slot's lock. A thread whose slot is busy tries the others, then waits on a condition
@@ -2111,12 +2113,14 @@ its own switch:
   writers of different frames share no line and no lock spans the frames; an offer that finds its
   frame taken leaves the image out, and a forget waits for the frame's writer (one image's stores). Lookups answered here are counted on a stripe per
   thread, so the count writes no shared line.
-- **The frames' budget.** The pool gives the frames one shard's share of its budget (`per_shard`
-  frames of a page each) and charges it, so the shards keep that many fewer pages: the memory stays
-  the pool's. The share is derived from the pool, not picked, but whether one shard's share is the
-  right split is for the 32-client runs to say: c2c's HITM records and the frames' hit share
-  against the shards' decide it (and a frame count learned from the lookups' spread, if they show
-  one share is wrong).
+- **The frames' budget** (as decision 46 bounds it). The frames are made after the first image a
+  lookup finds, holding no shard, and are to a shard what a shard is to the pool: a 64th of a
+  shard's slice of the pool's live byte limit, at least a frame a shard and never more than a
+  shard's slice. They are charged to the pool as their bytes in 4 KiB pages, so the shards keep that
+  much less: the memory stays the pool's. The share is derived from the pool, not picked, but
+  whether it is the right split is for the 32-client runs to say: c2c's HITM records and the
+  frames' hit share against the shards' decide it (and a frame count learned from the lookups'
+  spread, if they show the share is wrong).
 - Not taken: the plain page path's `take_count` (decision 42's, lane g3s3's) still looks up under
   the shard's lock; a lock-free form of it needs a counted buffer the frames don't hold.
 
@@ -2671,3 +2675,123 @@ or restarts counted. 5 alternated rounds, cpus=16, load and pressure recorded be
 deadline); SQLite reading an open or crashed Amphora database, or refusing a cleanly closed one; a closing segment
 never reset while reads come and go (the log growing without bound in the A/B); an
 acknowledged commit lost, or a database refused, after a crash in a switch.
+
+## 46. The shared pool counts bytes and follows the process's limit; the local read stack's defaults graduate (2026-11-30)
+
+**The fault (MB.1).** Decision 26 sized the process's pool once, in 4 KiB pages, and the pool
+(`crates/engine/storage/shared_pages.rs`) bounded each shard by its count of images. An image is a
+page of its own database's size, so a database of 64 KiB pages filled the same count with sixteen
+times the bytes: under a 64 MiB modeled process limit, whose quarter is 16 MiB, the pool kept 1,102
+images, 72,220,672 bytes, more than the whole limit. The limit was also read only when the pool was
+made, while `AC-MB.1.1` reads it again at every ask.
+
+**Decision.** The pool keeps two bounds, each split evenly over its 64 shards:
+
+- **Images.** `per_shard` slots, from the pages it was made for, as before (`SharedPages::capacity`
+  is still those pages: a `Sharing::Pool(128)` pool's capacity is 128).
+- **Bytes.** A shard counts the bytes of the images it keeps (`Shard::bytes`, each image its buffer's
+  length) and keeps at most its slice of the pool's byte limit less the charges
+  (`SharedPages::shard_byte_limit`). A pool's byte limit is its pages at `PAGE_UNIT` (4,096 bytes,
+  the engine's default page size), or less for a pool that follows a limit. A charge
+  (`SharedPages::charge`) and the lock-free front's frames (decision 43, charged as their bytes
+  rounded up to whole 4 KiB pages) count against the same bytes. The charges together may hold the
+  byte limit's pages less a page a shard, never more than the pages the pool was made for
+  (`SharedPages::chargeable`, the limit read again first); a charge past that is refused. A charge
+  taken, the front made, or a fallen limit stored evicts every shard by CLOCK down to its new
+  slice before it returns, each slice read under its shard's write lock, as an insert's is. So the
+  shards, the front and the charges together never hold more than the pool's byte limit once each
+  returns, while the charges alone fit it.
+
+An image that doesn't fit its shard's bytes evicts by CLOCK until it fits, at most once per image the
+shard keeps; an image larger than a shard's whole slice is refused and evicts nothing. A shard past
+its slots (a charge taken since it filled) evicts one image and keeps nothing new. The slots CLOCK
+or a forget empties are kept in a list (`Shard::free`) and taken before the ring grows, so a shard
+with room never evicts: CLOCK's hand now passes empty slots rather than handing them out, which
+evicted a kept image whenever the hand met one before a hole.
+
+The process's pool follows the limit (`db::process_pages`, `db::pool_following`,
+`SharedPages::following`). It is made with `default_pages` of the limit it reads when the first
+database opens (slots, unchanged, with decision 26's 4,096-page floor), and keeps at most
+`db::pool_bytes` of the limit: a quarter, however small the limit, so a 16 MiB limit keeps 4 MiB,
+never the floor's 16 MiB. It reads the limit again on every 64th insert (once for every image each
+shard may take), before every charge and before the front is made, never more than it was made
+for. A reading that differs from the stored limit is taken again under a lock (`Follow::storing`)
+and stored, so readings are stored in the order they were taken and one taken before a fall never
+replaces it. When the limit falls, every shard evicts down to its new slice before the insert or
+charge that read it returns. A rise takes effect as images arrive.
+
+**The front's size, derived.** The frames (`SharedPageReads::Optimistic` only) are made after the
+first image a lookup finds, holding no shard, then offered that image if its shard still keeps it.
+They are to a shard what a shard is to the pool: a 64th of a shard's slice of the live byte limit,
+at least a frame a shard, never more than a shard's slice (`SharedPages::make_front`). A pool of
+1,024 pages keeps the 16 frames it made before; a 128 GiB machine's pool (32 GiB of images) makes
+8 MiB of frames, 2,048 of 4 KiB or 128 of 64 KiB, where a shard's slice would be 512 MiB made in
+one lookup (rev-c1 P1: 131,072 frames in 637 ms). No size is picked: the share follows from the
+shards' count and the live limit, and the frames are charged so the memory stays the pool's.
+
+**The local read stack's defaults.** Three switches graduate from opt-in to default, and one stays
+opt-in. Each keeps its explicit setting:
+
+| Switch | Default now | Explicit settings |
+|---|---|---|
+| `AMPHORA_READ_CHECKOUT` (`ReadCheckout`, decision 43) | `slots` | `pool` restores the mutex pool; `ReadCheckout::set_process_default` overrides both |
+| `AMPHORA_SHARED_PAGE_READS` (`SharedPageReads`, decision 43) | `locked` (unchanged) | `optimistic` turns on the lock-free front; `SharedPageReads::set_process_default` overrides both |
+| `AMPHORA_PAGE_PATH` (`PagePath`, decision 42) | `plain` | `today` restores today's path; `Pager::set_page_path` sets one connection's |
+| `AMPHORA_SHARED_PAGES` (the bench, `suite_db::amphora_sharing`) | `process` | `0` for none, a number for a pool of that many pages; `AMPHORA_PACK_LOG=1` still shares none |
+
+`optimistic` stays opt-in because the plain page path, now the default, never reads the front: it
+takes a count on the shard's image (`SharedPages::take_count`).
+
+The store's owned entry points open with `Sharing::Process`: `database::open_db`, for guarded and
+unguarded owners alike. `Db::open` stays at `Sharing::Off`: `Db::open` then
+`Db::share_pages(128)` and `Db::open` then `Db::log_format(LogFormat::Packed)` work as before. A
+database that can't share (a packed log, MVCC, another process's authority over the file) keeps
+each connection's cache its own and says so, as decision 26 has it.
+
+**Why.** A quarter of the limit is decision 26's share. Counting it in the bytes the images take is
+what makes it a bound on memory. Reading the limit again is `AC-MB.1.1`'s rule for every use of the
+process's memory. Reading it on every 64th insert, rather than every insert, keeps the platform
+reading (`memory::limit`: control-group files on Linux) off most misses.
+
+**Evidence.**
+
+- `storage::shared_pages::tests::mb_1_*` and `g3_s6_*` (engine): 4 KiB and 64 KiB images through a
+  4,096-page pool stay at or under 16 MiB, the pool's count equal to what lookups find; a charge of
+  2,048 pages takes 8 MiB of room and gives it back; a followed limit of 16 MiB, then 1 MiB, then
+  1 GiB keeps at most 16 MiB, then at most 1 MiB with no 64 KiB image kept, then the pool's 16 MiB
+  and no more; under a 1 MiB limit a reader's 2,000-page charge is refused and 192 pages shrink the
+  shards at once to a page each; the front takes 16 pages under 4 MiB and 8 under a fallen 2 MiB,
+  and 2,048 pages under 32 GiB at either page size; a 12-byte image charges nothing; a reading taken
+  before a fall never replaces it; eight threads inserting across a fall keep within it.
+- `a_charge_shrinks_what_the_pool_keeps`: the pool fills back to all 256 pages once its charges
+  are given back (192, a page a shard evicted for nothing, before `Shard::free`).
+- `db::tests::mb_1_*` (amphora): real 24 MB databases of 64 KiB and 4 KiB pages read whole through
+  a pool following a modeled 64 MiB limit keep at most 16 MiB, and at most 1 MiB once the limit
+  falls to 4 MiB, every answer whole; `db_open_still_shares_on_request_and_packs_its_log`;
+  `database::owner_table::decision_46_owned_opens_share_the_process_pool`.
+- The defaults follow the coordinator's M5 Max native 6-target suite ablation
+  (`baseline_suite_2026_11_29_19_50_06.jsonl`, RULES revision 2026-11-29T20:38Z): `sys` CPU 9.0 s to
+  0.0 s; at 16 clients `point_pk_one_column` 505k to 3.67M a second, `order_by_sort` 1.08k to 13.4k,
+  `case_aggregate` 7.66k to 48.5k.
+
+**Outstanding.**
+
+- `AC-G3.6.1`: `point_pk` at 32 clients at least 12x one client with `slots` on, and the 60 s
+  model run (`AMPHORA_G3S6_SECONDS=60`), measured on this tree before these defaults ship. If the
+  ratio falls below 12x, `slots` goes back to opt-in.
+- `AC-G3.6.2`: `perf c2c` at 32 clients, at most one contended line per million lookups. Linux
+  only.
+- The front's frames are made once, at their first image's page size, and can't shrink. A limit
+  that later falls below their charge leaves the shards nothing while the frames keep their bytes
+  (a 4,096th of the limit when they were made, or a frame a shard).
+
+**Falsified by.**
+
+- A pool whose shards, front and charges together hold more bytes than its byte limit once a
+  charge, the front's making or an insert has returned, while the charges alone fit it.
+- A reading of the limit stored over one taken after it.
+- A pool of 4 KiB pages keeping or evicting differently than before, other than shrinking when a
+  charge is taken and reusing emptied slots before evicting (its existing tests).
+- A fallen limit whose pool still holds more than its quarter after 64 inserts.
+- Reads slower with the defaults than with `pool` and `today` set explicitly, or an
+  `optimistic` front whose hit share at 32 clients shows its 4,096th share too small.

@@ -11,22 +11,39 @@
 //! here; decision 27), and a file version is dropped before the database file's page is written
 //! or the file cut. A connection that writes a shared buffer copies it first (`Pager::add_dirty`).
 //!
-//! Bounded: at most the pages it was made for, kept by CLOCK in shards by page number, each shard a
-//! slice of the bound; a page added to a full shard evicts the first page the hand finds not read
-//! since it last passed. One pool can serve many databases, a budget for them all: each file that
-//! joins it gets a number of its own, part of its pages' keys, so no two files' pages meet, and a
-//! file's pages leave with it when its database closes.
+//! Bounded twice, kept by CLOCK in shards by page number, each shard a slice of each bound: by
+//! images, at most the pages it was made for, and by bytes (Amphora's MB.1), at most those pages at
+//! [`PAGE_UNIT`] bytes each, or less where the pool follows a limit that has fallen
+//! ([`SharedPages::following`]). An image counts its own bytes, so a database of 64 KiB pages
+//! keeps a sixteenth of the images one of 4 KiB pages does, and pages charged to the budget
+//! ([`SharedPages::charge`], the lock-free front's frames among them) count at [`PAGE_UNIT`] each.
+//! An image added to a full shard evicts the first image the hand finds not read since it last
+//! passed, until the new one fits. One pool can serve many databases, a budget for them all: each
+//! file that joins it gets a number of its own, part of its pages' keys, so no two files' pages
+//! meet, and a file's pages leave with it when its database closes.
 
 use crate::io::Buffer;
+use crate::storage::buffer_pool::BufferPool;
 use crate::storage::optimistic_pages::{Frames, SharedPageReads};
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use crate::sync::{Arc, RwLock};
+use crate::sync::{Arc, Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use std::sync::OnceLock;
 
 /// Shards: a lock each, so readers of different pages seldom meet.
 const SHARDS: usize = 64;
 const SHARDS_U64: u64 = 64;
+/// A following pool reads its limit again when its count of inserts asked is a multiple of
+/// `SHARDS`: once for every image each shard may take.
+const FOLLOW_MASK: usize = SHARDS - 1;
+/// The bytes of the page a pool's budget is counted in, its pages and its charges: the engine's
+/// default page size (SQLite's, <https://sqlite.org/pragma.html#pragma_page_size>).
+pub const PAGE_UNIT: usize = BufferPool::DEFAULT_PAGE_SIZE;
+
+/// Where a pool that follows the memory it is drawn from reads the bytes it may keep now
+/// ([`SharedPages::following`]; Amphora's `AC-MB.1.1`: the limit read again, never kept from when
+/// the pool was made).
+pub type ByteLimit = std::sync::Arc<dyn Fn() -> usize + Send + Sync>;
 
 /// Which version of a page an image is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -63,6 +80,11 @@ struct Shard {
     map: FxHashMap<Key, Entry>,
     /// The keys in the order the hand passes them; `None` where an image was dropped.
     ring: Vec<Option<Key>>,
+    /// The `None` slots of `ring`, each once, taken before the ring grows or the hand evicts:
+    /// `map.len() + free.len() == ring.len()`.
+    free: Vec<usize>,
+    /// Bytes of the images in `map`, each its buffer's length.
+    bytes: usize,
     hand: usize,
     added: u64,
 }
@@ -93,14 +115,32 @@ pub struct SharedPages {
     shards: Box<[ShardCell]>,
     /// Pages each shard keeps at most.
     per_shard: usize,
+    /// Bytes of images the pool was made to keep at most: its pages at [`PAGE_UNIT`] each.
+    budget_bytes: usize,
+    /// Bytes of images, the charges' among them, it keeps at most now: `budget_bytes`, or less
+    /// where the limit followed last said less. Stored only under `Follow::storing`.
+    limit_bytes: AtomicUsize,
+    /// Where a following pool reads its bytes again ([`SharedPages::following`]); None for a pool
+    /// of a fixed size.
+    follow: Option<Follow>,
+    /// Inserts asked of a following pool: every `SHARDS`th reads `limit` again.
+    asked: AtomicUsize,
     /// The number the next file to join gets.
     files: AtomicU64,
     /// Pages charged to this pool's budget by memory kept outside it ([`SharedPages::charge`]).
     charged: AtomicUsize,
     /// G3 step 6 (prototype F, `SharedPageReads::Optimistic`): frames read without a lock, in
-    /// front of the shards (`optimistic_pages.rs`), made with the first image offered them; None
-    /// in it when their pages couldn't be charged to the budget. Unset under `Locked`.
+    /// front of the shards (`optimistic_pages.rs`), made after the first image found
+    /// (`make_front`); None in it when they couldn't be made or charged. Unset under `Locked`.
     front: Option<OnceLock<Option<Frames>>>,
+}
+
+/// The limit a following pool reads again, and the lock its readings are stored under: a reading
+/// is taken again holding `storing` before it is stored, so readings are stored in the order they
+/// were taken and an older one never replaces a newer.
+struct Follow {
+    limit: ByteLimit,
+    storing: Mutex<()>,
 }
 
 /// Pages charged to a pool's budget while it is held ([`SharedPages::charge`]), given back when
@@ -117,7 +157,8 @@ impl Drop for Charge {
 }
 
 impl SharedPages {
-    /// Shares at most `pages` pages (at least one a shard).
+    /// Shares at most `pages` pages, and at most their bytes at [`PAGE_UNIT`] each (at least one
+    /// page a shard).
     pub fn new(pages: usize) -> Self {
         Self::with_reads(pages, SharedPageReads::process_default())
     }
@@ -125,32 +166,123 @@ impl SharedPages {
     /// `new`, its lookups taken as `reads` says.
     pub fn with_reads(pages: usize, reads: SharedPageReads) -> Self {
         let per_shard = pages.checked_div(SHARDS).unwrap_or(0).max(1);
+        let budget_bytes = per_shard.saturating_mul(SHARDS).saturating_mul(PAGE_UNIT);
         Self {
             shards: (0..SHARDS).map(|_| ShardCell::default()).collect(),
             per_shard,
+            budget_bytes,
+            limit_bytes: AtomicUsize::new(budget_bytes),
+            follow: None,
+            asked: AtomicUsize::new(0),
             files: AtomicU64::new(0),
             charged: AtomicUsize::new(0),
             front: (reads == SharedPageReads::Optimistic).then(OnceLock::new),
         }
     }
 
-    /// The frames read without a lock, made for images of `page_bytes` with the first offered:
-    /// a shard's share of the budget (`per_shard` frames, a frame a page), charged to the budget
-    /// so the shards keep that many fewer. None under `Locked`, or when the charge is refused.
-    #[allow(deprecated)] // `fetch_update`: shuttle's atomics (`--cfg shuttle`) have no `try_update`
-    fn front(&self, page_bytes: usize) -> Option<&Frames> {
-        let front = self.front.as_ref()?.get_or_init(|| {
-            let most = self.capacity().saturating_sub(SHARDS);
-            self.charged
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |charged| {
-                    charged
-                        .checked_add(self.per_shard)
-                        .filter(|after| *after <= most)
-                })
-                .ok()?;
-            Frames::new(self.per_shard, page_bytes, SHARDS)
+    /// `with_reads`, keeping no more bytes of images than `limit` says, read when made, again
+    /// every `SHARDS`th insert and before each charge, and never more than `pages` at
+    /// [`PAGE_UNIT`] each. A fall evicts from every shard down to its slice of the new bytes
+    /// before the insert or charge that read it.
+    pub fn following(pages: usize, reads: SharedPageReads, limit: ByteLimit) -> Self {
+        let mut pool = Self::with_reads(pages, reads);
+        pool.limit_bytes = AtomicUsize::new(limit().min(pool.budget_bytes));
+        pool.follow = Some(Follow {
+            limit,
+            storing: Mutex::new(()),
         });
-        front.as_ref().filter(|f| f.page_bytes() == page_bytes)
+        pool
+    }
+
+    /// Bytes of images it keeps at most now, the charges' among them.
+    pub fn byte_limit(&self) -> usize {
+        self.limit_bytes.load(Ordering::Acquire)
+    }
+
+    /// Bytes of the images its shards keep now (the lock-free front's frames are charged).
+    pub fn bytes(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|cell| cell.shard.read().bytes)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// A following pool's limit read again, every `SHARDS`th insert asked. Called holding no
+    /// shard.
+    fn follow_limit(&self) {
+        if self.follow.is_some() && self.asked.fetch_add(1, Ordering::Relaxed) & FOLLOW_MASK == 0 {
+            self.refresh_limit();
+        }
+    }
+
+    /// A following pool's limit read now: when it has changed, read again under
+    /// `Follow::storing` and stored, so a reading taken before the one stored never replaces it;
+    /// when that has fallen, every shard shrinks to its slice of the new bytes. Called holding no
+    /// shard.
+    fn refresh_limit(&self) {
+        let Some(follow) = self.follow.as_ref() else {
+            return;
+        };
+        if (follow.limit)().min(self.budget_bytes) == self.byte_limit() {
+            return;
+        }
+        let (now, before) = {
+            let _storing = follow.storing.lock();
+            let now = (follow.limit)().min(self.budget_bytes);
+            (now, self.limit_bytes.swap(now, Ordering::AcqRel))
+        };
+        if now < before {
+            self.shrink_shards();
+        }
+    }
+
+    /// Evicts by CLOCK from every shard down to its byte slice, read under the shard's write lock
+    /// (so an insert waiting on the lock never admits under a slice from before a fall or a
+    /// charge): once a fall, a charge or the front's charge has been stored, the shards, the
+    /// front and the charges together hold no more than the byte limit while the charges fit it.
+    /// Called holding no shard.
+    fn shrink_shards(&self) {
+        for cell in self.shards.iter() {
+            let mut shard = cell.shard.write();
+            let most = self.shard_byte_limit();
+            Self::evict_to(&mut shard, 0, most);
+        }
+    }
+
+    /// The frames read without a lock, made for images of `page_bytes` with the first image found
+    /// (`make_front`). None under `Locked`, for another size, or when they couldn't be made. Called
+    /// holding no shard: making them shrinks every shard.
+    fn front(&self, page_bytes: usize) -> Option<&Frames> {
+        self.front
+            .as_ref()?
+            .get_or_init(|| self.make_front(page_bytes))
+            .as_ref()
+            .filter(|f| f.page_bytes() == page_bytes)
+    }
+
+    /// Frames for images of `page_bytes`: a frame a shard at least, and beyond that the front is to
+    /// a shard what a shard is to the pool, a `SHARDS`th of a shard's slice of the bytes the pool
+    /// keeps now; never more than a shard's slice. So its frames, made at once, are a fixed share
+    /// of the live byte limit however large the machine (32 GiB of images make 8 MiB of frames,
+    /// not a shard's 512 MiB). Made before their pages are charged at [`PAGE_UNIT`] a page (a size
+    /// the frames can't hold charges nothing), then every shard shrunk to what is left. None when
+    /// no frame fits a shard's slice or the charge is refused.
+    fn make_front(&self, page_bytes: usize) -> Option<Frames> {
+        self.refresh_limit();
+        let slice = self.byte_limit().checked_div(SHARDS)?;
+        let most = slice.checked_div(page_bytes)?;
+        let count = slice
+            .checked_div(SHARDS)?
+            .checked_div(page_bytes)?
+            .max(SHARDS)
+            .min(most);
+        if count == 0 {
+            return None;
+        }
+        let frames = Frames::new(count, page_bytes, SHARDS)?;
+        self.take_charge(count.checked_mul(page_bytes)?.div_ceil(PAGE_UNIT))?;
+        self.shrink_shards();
+        Some(frames)
     }
 
     /// The frames, if made.
@@ -160,20 +292,40 @@ impl SharedPages {
 
     /// Charges `pages` to this pool's budget, for memory kept beside it (Amphora's
     /// `docs/design/replication.md`, "A replica's local readers bounded by derivation": a reader's
-    /// own cache): the pool keeps that many fewer while the charge is held. None, charging nothing,
-    /// when the charges held and `pages` would leave it less than a page a shard.
-    #[allow(deprecated)] // `fetch_update`: shuttle's atomics (`--cfg shuttle`) have no `try_update`
+    /// own cache): the limit read again, then the pool keeps that many fewer while the charge is
+    /// held, every shard shrunk to its slice before this returns. None, charging nothing, when the
+    /// charges held and `pages` would leave less than a page a shard of the byte limit.
     pub fn charge(self: &Arc<Self>, pages: usize) -> Option<Charge> {
-        let most = self.capacity().saturating_sub(SHARDS);
-        self.charged
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |charged| {
-                charged.checked_add(pages).filter(|after| *after <= most)
-            })
-            .ok()?;
+        self.refresh_limit();
+        self.take_charge(pages)?;
+        self.shrink_shards();
         Some(Charge {
             pool: Arc::clone(self),
             pages,
         })
+    }
+
+    /// Adds `pages` to the charges, if they then fit [`SharedPages::chargeable`].
+    #[allow(deprecated)] // `fetch_update`: shuttle's atomics (`--cfg shuttle`) have no `try_update`
+    fn take_charge(&self, pages: usize) -> Option<()> {
+        self.charged
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |charged| {
+                charged
+                    .checked_add(pages)
+                    .filter(|after| *after <= self.chargeable())
+            })
+            .ok()
+            .map(drop)
+    }
+
+    /// Pages the charges may hold together: the byte limit's pages at [`PAGE_UNIT`] each, never
+    /// past the pages the pool was made for, less a page a shard.
+    fn chargeable(&self) -> usize {
+        self.byte_limit()
+            .checked_div(PAGE_UNIT)
+            .unwrap_or(0)
+            .min(self.capacity())
+            .saturating_sub(SHARDS)
     }
 
     /// Pages charged to this pool's budget now.
@@ -215,7 +367,7 @@ impl SharedPages {
                     dest.copy_from_slice(entry.buffer.as_slice());
                     // Offered under the shard's lock, while the pool keeps it (a forget clears
                     // the frame after taking the lock).
-                    if let Some(front) = self.front(dest.len()) {
+                    if let Some(front) = self.front_made() {
                         front.offer(key, entry.buffer.as_slice());
                     }
                     true
@@ -225,7 +377,22 @@ impl SharedPages {
         };
         let count = if found { &cell.hits } else { &cell.misses };
         count.fetch_add(1, Ordering::Relaxed);
+        if found && self.front_made().is_none() {
+            self.make_front_offering(cell, key, dest.len());
+        }
         found
+    }
+
+    /// Makes the front for images of `page_bytes` holding no shard, then offers it `key`'s image
+    /// if its shard, `cell`, keeps it still (making the front may have shrunk the shard).
+    fn make_front_offering(&self, cell: &ShardCell, key: &Key, page_bytes: usize) {
+        let Some(front) = self.front(page_bytes) else {
+            return;
+        };
+        let shard = cell.shard.read();
+        if let Some(entry) = shard.map.get(key) {
+            front.offer(key, entry.buffer.as_slice());
+        }
     }
 
     /// Amphora (G3 step 3, decision 42): the image of `key` itself, if one is kept, with a count
@@ -260,40 +427,83 @@ impl SharedPages {
             .then(|| Arc::new(Buffer::new(image)))
     }
 
-    /// Keeps `buffer` as the image of `key`, evicting by CLOCK if its shard is full. An image
-    /// already kept under `key` stays (both are the same committed bytes).
+    /// What a shard keeps while pages are charged: its slice of the bound less its slice of the
+    /// charge, never under one (a charge leaves a page a shard; `charge`).
+    fn shard_limit(&self) -> usize {
+        self.per_shard
+            .saturating_sub(self.charged().div_ceil(SHARDS))
+            .max(1)
+    }
+
+    /// The bytes a shard keeps: its slice of what the pool keeps now less the charges, each
+    /// charged page [`PAGE_UNIT`] bytes.
+    fn shard_byte_limit(&self) -> usize {
+        self.byte_limit()
+            .saturating_sub(self.charged().saturating_mul(PAGE_UNIT))
+            .checked_div(SHARDS)
+            .unwrap_or(0)
+    }
+
+    /// Evicts by CLOCK from `shard` until an image of `need` bytes fits under `most` beside what
+    /// it keeps, evicting at most every image it keeps: whether it fits.
+    fn evict_to(shard: &mut Shard, need: usize, most: usize) -> bool {
+        let fits = |shard: &Shard| {
+            shard
+                .bytes
+                .checked_add(need)
+                .is_some_and(|after| after <= most)
+        };
+        for _ in 0..shard.map.len() {
+            if fits(shard) {
+                return true;
+            }
+            if !Self::victim(shard) {
+                break;
+            }
+        }
+        fits(shard)
+    }
+
+    /// Keeps `buffer` as the image of `key`, evicting by CLOCK until it fits its shard's slice of
+    /// the pages and of the bytes. An image already kept under `key` stays (both are the same
+    /// committed bytes); one larger than its shard's byte slice is not kept.
     pub fn insert(&self, key: Key, buffer: Arc<Buffer>) {
+        self.follow_limit();
         let Some(cell) = self.shard(key.file, key.page) else {
             return;
         };
-        // What a shard keeps while pages are charged: its slice of the bound less its slice of
-        // the charge, never under one (a charge leaves a page a shard; `charge`).
-        let limit = self
-            .per_shard
-            .saturating_sub(self.charged().div_ceil(SHARDS))
-            .max(1);
+        let need = buffer.len();
         let mut shard = cell.shard.write();
         if let Some(entry) = shard.map.get(&key) {
             entry.visited.store(true, Ordering::Relaxed);
             return;
         }
-        let at = if shard.map.len() < limit && shard.ring.len() < self.per_shard {
-            shard.ring.push(None);
-            shard.ring.len().checked_sub(1)
-        } else {
-            let freed = Self::victim(&mut shard);
-            // A shard over its limit (a charge taken since it filled) evicts and keeps nothing
-            // new, so it shrinks to the limit as pages come.
-            if shard.map.len() >= limit {
+        let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
+        if need > most || !Self::evict_to(&mut shard, need, most) {
+            return;
+        }
+        if shard.map.len() >= limit {
+            // A full shard evicts one image for the new one; one over its limit (a charge taken
+            // since it filled) evicts one and keeps nothing new, so it shrinks to the limit as
+            // pages come.
+            if !Self::victim(&mut shard) || shard.map.len() >= limit {
                 return;
             }
-            freed
-        };
-        let Some(at) = at else {
-            return;
+        }
+        let at = match shard.free.pop() {
+            Some(at) => at,
+            None if shard.ring.len() < self.per_shard => {
+                shard.ring.push(None);
+                let Some(at) = shard.ring.len().checked_sub(1) else {
+                    return;
+                };
+                at
+            }
+            None => return,
         };
         if let Some(place) = shard.ring.get_mut(at) {
             *place = Some(key);
+            shard.bytes = shard.bytes.saturating_add(need);
             shard.map.insert(
                 key,
                 Entry {
@@ -306,9 +516,9 @@ impl SharedPages {
         }
     }
 
-    /// The slot CLOCK frees in a full shard: the first empty one the hand meets, or the first
-    /// not read since the hand last passed, its image dropped (two turns at most).
-    fn victim(shard: &mut Shard) -> Option<usize> {
+    /// Evicts by CLOCK the first image the hand meets not read since it last passed, its slot kept
+    /// for the next image (two turns at most; empty slots passed): whether one was evicted.
+    fn victim(shard: &mut Shard) -> bool {
         let len = shard.ring.len();
         for _ in 0..len.saturating_mul(2) {
             let at = shard.hand;
@@ -318,23 +528,20 @@ impl SharedPages {
             };
             let key = match shard.ring.get(at) {
                 Some(Some(key)) => *key,
-                Some(None) => return Some(at),
-                None => return None,
+                Some(None) => continue,
+                None => return false,
             };
             match shard.map.get(&key) {
                 Some(entry) if entry.visited.load(Ordering::Relaxed) => {
                     entry.visited.store(false, Ordering::Relaxed);
                 }
                 _ => {
-                    shard.map.remove(&key);
-                    if let Some(place) = shard.ring.get_mut(at) {
-                        *place = None;
-                    }
-                    return Some(at);
+                    Self::remove(shard, &key);
+                    return true;
                 }
             }
         }
-        None
+        false
     }
 
     /// Drops `file`'s database file version of `page`: done before the file's page is written.
@@ -346,14 +553,27 @@ impl SharedPages {
         };
         if let Some(cell) = self.shard(file, page) {
             let mut shard = cell.shard.write();
-            if let Some(entry) = shard.map.remove(&key) {
-                if let Some(place) = shard.ring.get_mut(entry.at) {
-                    *place = None;
-                }
-            }
+            Self::remove(&mut shard, &key);
             if let Some(front) = self.front_made() {
                 front.forget(&key);
             }
+        }
+    }
+
+    /// Drops `key`'s image from `shard`, if kept: its bytes from the shard's count, and its ring
+    /// slot emptied and kept for the next image (`Shard::free`).
+    fn remove(shard: &mut Shard, key: &Key) {
+        let Some(entry) = shard.map.remove(key) else {
+            return;
+        };
+        shard.bytes = shard.bytes.saturating_sub(entry.buffer.len());
+        if shard
+            .ring
+            .get_mut(entry.at)
+            .and_then(Option::take)
+            .is_some()
+        {
+            shard.free.push(entry.at);
         }
     }
 
@@ -372,17 +592,14 @@ impl SharedPages {
     fn forget_where(&self, matches: impl Fn(&Key) -> bool) {
         for cell in self.shards.iter() {
             let mut shard = cell.shard.write();
-            let gone: Vec<(Key, usize)> = shard
+            let gone: Vec<Key> = shard
                 .map
-                .iter()
-                .filter(|(key, _)| matches(key))
-                .map(|(key, entry)| (*key, entry.at))
+                .keys()
+                .filter(|key| matches(key))
+                .copied()
                 .collect();
-            for (key, at) in gone {
-                shard.map.remove(&key);
-                if let Some(place) = shard.ring.get_mut(at) {
-                    *place = None;
-                }
+            for key in gone {
+                Self::remove(&mut shard, &key);
             }
         }
         if let Some(front) = self.front_made() {
@@ -703,5 +920,359 @@ mod tests {
             pool.insert(file(page), buffer(2));
         }
         assert_eq!(pool.len(), 256);
+    }
+
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * KIB;
+
+    fn image(bytes: usize, byte: u8) -> Arc<Buffer> {
+        Arc::new(Buffer::new(vec![byte; bytes]))
+    }
+
+    /// Every shard's count of bytes is its images' bytes and within its byte slice, its ring's
+    /// slots are its images' and its free list's (each free slot empty), no more than its share
+    /// of the pages, and every image sits in the ring slot it names.
+    fn assert_shard_invariants(pool: &SharedPages) {
+        let most = pool.shard_byte_limit();
+        for cell in pool.shards.iter() {
+            let shard = cell.shard.read();
+            let bytes: usize = shard.map.values().map(|entry| entry.buffer.len()).sum();
+            assert_eq!(shard.bytes, bytes, "a shard's count of its bytes");
+            assert!(shard.bytes <= most, "{} bytes over {most}", shard.bytes);
+            assert_eq!(shard.map.len() + shard.free.len(), shard.ring.len());
+            assert!(shard.ring.len() <= pool.per_shard);
+            for (key, entry) in &shard.map {
+                assert_eq!(shard.ring.get(entry.at), Some(&Some(*key)));
+            }
+            for at in &shard.free {
+                assert_eq!(shard.ring.get(*at), Some(&None), "a free slot holds no key");
+            }
+        }
+    }
+
+    /// The bytes of the images `keys` name that the pool keeps, each found at its own length.
+    fn resident_bytes(pool: &SharedPages, keys: &[(Key, usize)]) -> usize {
+        keys.iter()
+            .filter_map(|(key, bytes)| pool.take_count(key).map(|b| (b.len(), *bytes)))
+            .map(|(found, made)| {
+                assert_eq!(found, made, "an image keeps its own length");
+                found
+            })
+            .sum()
+    }
+
+    /// MB.1 (`AC-MB.1.2`, store.md decision 26): a pool sized for a 64 MiB modeled process limit
+    /// (4,096 pages, a quarter) shared by a database of 4 KiB pages and one of 64 KiB pages. Do:
+    /// read 1,200 of the 64 KiB database's pages and 2,400 of the 4 KiB one's through it, in
+    /// turn. Expect: at most 16 MiB of images kept (by count, 1,102 64 KiB images, 72,220,672
+    /// bytes, were kept before), the pool's own count equal to what lookups find, and both
+    /// databases' pages among them.
+    #[test]
+    fn mb_1_mixed_page_sizes_stay_within_the_byte_budget() {
+        let pool = Arc::new(SharedPages::with_reads(4096, SharedPageReads::Locked));
+        let small = SharedFile::join(pool.clone());
+        let large = SharedFile::join(pool.clone());
+        let mut keys = Vec::new();
+        for page in 1..=2400u64 {
+            if page <= 1200 {
+                let key = large.key(page, Version::File);
+                pool.insert(key, image(64 * KIB, 2));
+                keys.push((key, 64 * KIB));
+            }
+            let key = small.key(page, Version::File);
+            pool.insert(key, image(4 * KIB, 1));
+            keys.push((key, 4 * KIB));
+            assert!(pool.bytes() <= 16 * MIB, "{} bytes kept", pool.bytes());
+        }
+        assert_eq!(pool.byte_limit(), 16 * MIB);
+        assert_shard_invariants(&pool);
+        let kept = resident_bytes(&pool, &keys);
+        assert_eq!(kept, pool.bytes());
+        assert!(kept <= 16 * MIB, "{kept} bytes kept");
+        assert!(kept > 8 * MIB, "the budget is used, {kept} bytes kept");
+        let large_kept = keys
+            .iter()
+            .filter(|(key, bytes)| *bytes == 64 * KIB && pool.take_count(key).is_some())
+            .count();
+        assert!(
+            large_kept > 0 && large_kept < 256,
+            "{large_kept} 64 KiB images kept"
+        );
+    }
+
+    /// MB.1: a charge's bytes come out of what the shards keep and go back when it drops. Do: fill
+    /// a 16 MiB pool with 64 KiB images, charge 2,048 pages (8 MiB), insert 64 KiB images again,
+    /// then drop the charge and insert again. Expect: at most 16 MiB kept, then at most 8 MiB
+    /// beside the charge, then more than 8 MiB once it is given back.
+    #[test]
+    fn mb_1_a_charge_takes_its_bytes_and_gives_them_back() {
+        let pool = Arc::new(SharedPages::with_reads(4096, SharedPageReads::Locked));
+        let f = SharedFile::join(pool.clone());
+        let fill = |from: u64| {
+            for page in from..from + 1024 {
+                pool.insert(f.key(page, Version::File), image(64 * KIB, 3));
+            }
+        };
+        fill(0);
+        assert!(pool.bytes() <= 16 * MIB && pool.bytes() > 8 * MIB);
+        let charge = pool.charge(2048).unwrap();
+        assert_eq!(pool.charged(), 2048);
+        fill(1024);
+        assert!(
+            pool.bytes() <= 8 * MIB,
+            "{} bytes beside 8 MiB charged",
+            pool.bytes()
+        );
+        assert_shard_invariants(&pool);
+        drop(charge);
+        assert_eq!(pool.charged(), 0);
+        fill(2048);
+        assert!(
+            pool.bytes() > 8 * MIB && pool.bytes() <= 16 * MIB,
+            "{} bytes once given back",
+            pool.bytes()
+        );
+        assert_shard_invariants(&pool);
+    }
+
+    /// MB.1 (`AC-MB.1.1`: the limit read again, a fall followed): a pool following a limit of
+    /// 16 MiB, then 1 MiB, then 1 GiB. Do: fill it with 4 KiB and 64 KiB images, lower the limit,
+    /// insert a shard's turn of images, then insert 64 KiB images past the new slice; raise the
+    /// limit past the pool's pages and fill again. Expect: at most 16 MiB, then at most 1 MiB with
+    /// no 64 KiB image kept (a 16 KiB slice a shard holds none), then the pool's 16 MiB, no more.
+    #[test]
+    fn mb_1_a_fallen_limit_shrinks_the_pool_and_a_risen_one_restores_it() {
+        let said = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(16 * MIB));
+        let reads = said.clone();
+        let pool = Arc::new(SharedPages::following(
+            4096,
+            SharedPageReads::Locked,
+            std::sync::Arc::new(move || reads.load(std::sync::atomic::Ordering::SeqCst)),
+        ));
+        let f = SharedFile::join(pool.clone());
+        let insert = |from: u64, bytes: usize, count: u64| {
+            for page in from..from + count {
+                pool.insert(f.key(page, Version::File), image(bytes, 4));
+            }
+            from + count
+        };
+        let next = insert(0, 64 * KIB, 512);
+        let next = insert(next, 4 * KIB, 512);
+        assert!(pool.bytes() <= 16 * MIB && pool.bytes() > MIB);
+        said.store(MIB, std::sync::atomic::Ordering::SeqCst);
+        let before = insert(next, 4 * KIB, SHARDS as u64);
+        assert_eq!(pool.byte_limit(), MIB);
+        assert!(pool.bytes() <= MIB, "{} bytes after the fall", pool.bytes());
+        assert_shard_invariants(&pool);
+        let next = insert(before, 64 * KIB, 256);
+        assert!(pool.bytes() <= MIB, "{} bytes", pool.bytes());
+        assert!((before..next).all(|page| pool.take_count(&f.key(page, Version::File)).is_none()));
+        said.store(1 << 30, std::sync::atomic::Ordering::SeqCst);
+        insert(next, 64 * KIB, 1024);
+        assert_eq!(pool.byte_limit(), 16 * MIB, "never past the pool's pages");
+        assert!(pool.bytes() > MIB && pool.bytes() <= 16 * MIB);
+        assert_shard_invariants(&pool);
+    }
+
+    /// A pool of `pages` following a fixed `limit` of bytes, its lookups taken as `reads` says.
+    fn fixed_limit(pages: usize, reads: SharedPageReads, limit: usize) -> Arc<SharedPages> {
+        Arc::new(SharedPages::following(
+            pages,
+            reads,
+            std::sync::Arc::new(move || limit),
+        ))
+    }
+
+    /// Bytes the shards keep and the charges hold together.
+    fn held(pool: &SharedPages) -> usize {
+        pool.bytes() + pool.charged() * PAGE_UNIT
+    }
+
+    /// MB.1 (`AC-MB.1.1`; store.md, "the shards, the front and the charges together never hold
+    /// more than the pool's byte limit"). Do: in a pool of 4,096 pages following a 1 MiB limit
+    /// (a 4 MiB process's quarter), fill the shards, charge a reader's 2,000 pages, then 192 and
+    /// one more. Expect: 2,000 refused; 192 (1 MiB's 256 pages less a page a shard) taken and the
+    /// shards shrunk at once, before any insert, to what is left; one more refused.
+    #[test]
+    fn mb_1_a_charge_never_takes_past_the_byte_limit_and_shrinks_the_shards_at_once() {
+        let pool = fixed_limit(4096, SharedPageReads::Locked, MIB);
+        let f = SharedFile::join(pool.clone());
+        for page in 0..512 {
+            pool.insert(f.key(page, Version::File), image(4 * KIB, 1));
+        }
+        assert_eq!(pool.bytes(), MIB);
+        assert!(pool.charge(2000).is_none());
+        assert_eq!(pool.charged(), 0);
+        let charge = pool.charge(192).unwrap();
+        assert_eq!(pool.charged(), 192);
+        assert!(held(&pool) <= MIB, "{} bytes held", held(&pool));
+        assert_eq!(pool.bytes(), 64 * 4 * KIB, "a page a shard left");
+        assert!(pool.charge(1).is_none());
+        assert_shard_invariants(&pool);
+        drop(charge);
+        assert_eq!(pool.charged(), 0);
+    }
+
+    /// MB.1 and G3 step 6 (`T-G3.6.2`). Do: in pools under `Optimistic`, look up an image so the
+    /// front is made: 64 KiB under a 4 MiB limit, 32 KiB and 4 KiB once a limit has fallen
+    /// (4 GiB's quarter to 16 MiB's), then fill the shards. Expect: the front a shard's slice (one
+    /// 64 KiB frame, 16 pages; one 32 KiB frame, 8 pages; sixteen 4 KiB frames, 16 pages), the
+    /// first lookup whole, and the shards and the front within the byte limit after it.
+    #[test]
+    fn mb_1_the_front_takes_a_shard_slice_of_the_live_byte_limit() {
+        for (pages, before, after, page_bytes, charged) in [
+            (4096, 4 * MIB, 4 * MIB, 64 * KIB, 16),
+            (16_384, 16 * MIB, 2 * MIB, 32 * KIB, 8),
+            (262_144, 1 << 30, 4 * MIB, 4 * KIB, 16),
+        ] {
+            let said = std::sync::Arc::new(AtomicUsize::new(before));
+            let reads = said.clone();
+            let pool = Arc::new(SharedPages::following(
+                pages,
+                SharedPageReads::Optimistic,
+                std::sync::Arc::new(move || reads.load(Ordering::SeqCst)),
+            ));
+            let f = SharedFile::join(pool.clone());
+            said.store(after, Ordering::SeqCst);
+            let key = f.key(1, Version::File);
+            pool.insert(key, image(page_bytes, 7));
+            let mut dest = vec![0u8; page_bytes];
+            assert!(pool.copy_into(&key, &mut dest));
+            assert_eq!(dest, vec![7u8; page_bytes]);
+            assert_eq!(pool.byte_limit(), after);
+            assert_eq!(pool.charged(), charged, "{page_bytes} B pages");
+            for page in 2..=512 {
+                pool.insert(f.key(page, Version::File), image(4 * KIB, 1));
+            }
+            assert!(
+                held(&pool) <= after,
+                "{} bytes held of {after}",
+                held(&pool)
+            );
+            assert_shard_invariants(&pool);
+        }
+    }
+
+    /// G3 step 6, bounded (rev-c1 P1: 512 MiB of frames made in one lookup on a 128 GiB machine).
+    /// Do: in a pool of 8,388,608 pages following 32 GiB (a 128 GiB machine's quarter) under
+    /// `Optimistic`, look up a 4 KiB image; in another, a 64 KiB image. Expect: the front a
+    /// shard's slice of a shard's slice, 8 MiB, whatever the page size: 2,048 frames of 4 KiB, or
+    /// 128 of 64 KiB, each charged as 2,048 pages, never a shard's 512 MiB; the second lookup
+    /// found without a lock.
+    #[test]
+    fn g3_s6_the_front_of_a_large_pool_is_a_shard_of_a_shard() {
+        for page_bytes in [4 * KIB, 64 * KIB] {
+            let pool = fixed_limit(8_388_608, SharedPageReads::Optimistic, 32 << 30);
+            let f = SharedFile::join(pool.clone());
+            let key = f.key(1, Version::File);
+            pool.insert(key, image(page_bytes, 9));
+            let mut dest = vec![0u8; page_bytes];
+            assert!(pool.copy_into(&key, &mut dest));
+            assert_eq!(pool.charged(), 2048, "{page_bytes} B pages");
+            assert_eq!(pool.charged() * PAGE_UNIT, 8 * MIB);
+            assert!(pool.copy_into(&key, &mut dest));
+            assert_eq!(pool.front_made().map(Frames::hits), Some(1));
+        }
+    }
+
+    /// rev-c1 P3. Do: under `Optimistic`, keep and look up a 12-byte image (not a whole number of
+    /// words). Expect: found, no front made and nothing charged.
+    #[test]
+    fn g3_s6_an_image_the_frames_cannot_hold_charges_nothing() {
+        let pool = SharedPages::with_reads(256, SharedPageReads::Optimistic);
+        pool.insert(file(1), Arc::new(Buffer::new(vec![1u8; 12])));
+        let mut dest = vec![0u8; 12];
+        assert!(pool.copy_into(&file(1), &mut dest));
+        assert!(pool.front_made().is_none());
+        assert_eq!(pool.charged(), 0);
+    }
+
+    /// MB.1 (`AC-MB.1.1`; rev-c1 P2, a stale reading stored over a newer one). Do: an insert reads
+    /// the 16 MiB limit and is held inside the read; the limit falls to 1 MiB and a shard's turn
+    /// of inserts reads it; the held insert goes on; then 64 KiB images are inserted. Expect: the
+    /// limit 1 MiB after the fall, still 1 MiB once the held insert has gone on, and at most 1 MiB
+    /// kept.
+    #[test]
+    fn mb_1_a_reading_taken_before_a_fall_never_replaces_it() {
+        let live = std::sync::Arc::new(AtomicUsize::new(16 * MIB));
+        let counted = AtomicUsize::new(0);
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (said, held_in, held_until) = (live.clone(), entered.clone(), release.clone());
+        let pool = Arc::new(SharedPages::following(
+            4096,
+            SharedPageReads::Locked,
+            std::sync::Arc::new(move || {
+                let call = counted.fetch_add(1, Ordering::SeqCst);
+                let bytes = said.load(Ordering::SeqCst);
+                if call == 1 {
+                    held_in.wait();
+                    held_until.wait();
+                }
+                bytes
+            }),
+        ));
+        let f = SharedFile::join(pool.clone());
+        let held_insert = {
+            let (pool, f) = (pool.clone(), f.clone());
+            std::thread::spawn(move || pool.insert(f.key(1, Version::File), image(64 * KIB, 1)))
+        };
+        entered.wait();
+        live.store(MIB, Ordering::SeqCst);
+        for page in 2..=65 {
+            pool.insert(f.key(page, Version::File), image(4 * KIB, 2));
+        }
+        assert_eq!(pool.byte_limit(), MIB, "the fall read");
+        release.wait();
+        held_insert.join().unwrap();
+        assert_eq!(
+            pool.byte_limit(),
+            MIB,
+            "the held reading stored over the fall"
+        );
+        for page in 100..160 {
+            pool.insert(f.key(page, Version::File), image(64 * KIB, 3));
+        }
+        assert!(pool.bytes() <= MIB, "{} bytes kept", pool.bytes());
+        assert_shard_invariants(&pool);
+    }
+
+    /// MB.1 (rev-c1 P2, a slice read before a shard's lock). Do: 8 threads insert 64 KiB images
+    /// into a pool following 16 MiB while the limit falls to 1 MiB, each until it has inserted
+    /// 2,000 after seeing the fall. Expect: the limit 1 MiB and at most 1 MiB kept.
+    #[test]
+    fn mb_1_inserts_racing_a_fall_keep_within_the_fallen_limit() {
+        let live = std::sync::Arc::new(AtomicUsize::new(16 * MIB));
+        let said = live.clone();
+        let pool = Arc::new(SharedPages::following(
+            4096,
+            SharedPageReads::Locked,
+            std::sync::Arc::new(move || said.load(Ordering::SeqCst)),
+        ));
+        let f = SharedFile::join(pool.clone());
+        let start = std::sync::Arc::new(std::sync::Barrier::new(9));
+        let inserters: Vec<_> = (0..8u64)
+            .map(|thread| {
+                let (pool, f, start, live) = (pool.clone(), f.clone(), start.clone(), live.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    let (mut page, mut after_fall) = (thread << 32, 0);
+                    while after_fall < 2000 {
+                        let fallen = live.load(Ordering::SeqCst) == MIB;
+                        pool.insert(f.key(page, Version::File), image(64 * KIB, 2));
+                        page += 1;
+                        after_fall += u32::from(fallen);
+                    }
+                })
+            })
+            .collect();
+        start.wait();
+        live.store(MIB, Ordering::SeqCst);
+        for inserter in inserters {
+            inserter.join().unwrap();
+        }
+        assert_eq!(pool.byte_limit(), MIB);
+        assert!(pool.bytes() <= MIB, "{} bytes kept", pool.bytes());
+        assert_shard_invariants(&pool);
     }
 }

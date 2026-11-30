@@ -7,8 +7,9 @@
 //!   answered once its flusher made them durable. AMPHORA_PACK_LOG=1 packs its log;
 //!   AMPHORA_PAGE_LOG=1 logs a page a frame (the log before decision 37, for comparing against the
 //!   mixed log Amphora ships in one binary); AMPHORA_READER_PAGES sets each reader's page budget, AMPHORA_WRITER_PAGES its writer's;
-//!   AMPHORA_COMMIT_ROWS the statements a commit takes at most; AMPHORA_SHARED_PAGES=<pages>
-//!   shares pages among its connections;
+//!   AMPHORA_COMMIT_ROWS the statements a commit takes at most; AMPHORA_SHARED_PAGES unset or
+//!   `process` shares the process's pool among its connections, `0` none, `<pages>` a pool of its
+//!   own;
 //! - **turso**: upstream Turso at 3e09a82 with its defaults, a connection a client;
 //! - **sqlite**: SQLite in WAL with `synchronous = FULL`, a connection a client;
 //! - **postgres**, **orioledb**, **cedardb**: a connection a client, as `pg.rs` sets each up;
@@ -654,9 +655,9 @@ pub use amphora_target::{
 };
 
 /// How the bench's Amphora databases share the pages their connections read (docs/design/store.md,
-/// decisions 20 and 26): `AMPHORA_SHARED_PAGES` unset or 0, none, as Amphora ships; `process`, the
-/// process's pool (a quarter of the memory it may use); a number, a pool of that many pages. A
-/// packed log (`AMPHORA_PACK_LOG=1`) shares none.
+/// decisions 20, 26 and 46): `AMPHORA_SHARED_PAGES` unset or `process`, the process's pool (a
+/// quarter of the memory it may use), as Amphora's owned entry points open; 0, none; a number, a
+/// pool of that many pages. A packed log (`AMPHORA_PACK_LOG=1`) shares none.
 pub fn amphora_sharing() -> anyhow::Result<amphora::db::Sharing> {
     use amphora::db::{SharedPages, Sharing};
     if std::env::var("AMPHORA_PACK_LOG").ok().as_deref() == Some("1") {
@@ -664,8 +665,8 @@ pub fn amphora_sharing() -> anyhow::Result<amphora::db::Sharing> {
     }
     Ok(
         match std::env::var("AMPHORA_SHARED_PAGES").ok().as_deref() {
-            None | Some("0") => Sharing::Off,
-            Some("process") => Sharing::Process,
+            None | Some("process") => Sharing::Process,
+            Some("0") => Sharing::Off,
             Some(pages) => {
                 let pages = pages.parse::<usize>().map_err(|e| {
                     anyhow::anyhow!(

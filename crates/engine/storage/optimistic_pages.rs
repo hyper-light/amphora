@@ -47,7 +47,9 @@ const UNSET: u8 = u8::MAX;
 
 impl SharedPageReads {
     /// The way pools made from now on take: `set_process_default`'s if called, else
-    /// `AMPHORA_SHARED_PAGE_READS` (read once), else `Locked`.
+    /// `AMPHORA_SHARED_PAGE_READS` (read once: `optimistic`), else `Locked`. The default page path,
+    /// `PagePath::Plain`, takes a count on the shard's image and never reads the frames, so
+    /// `Optimistic` stays a switch (Amphora's docs/design/store.md, decision 46).
     pub fn process_default() -> Self {
         static FROM_ENV: OnceLock<SharedPageReads> = OnceLock::new();
         match PROCESS_DEFAULT.load(std::sync::atomic::Ordering::Relaxed) {

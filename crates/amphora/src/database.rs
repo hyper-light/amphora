@@ -1071,13 +1071,15 @@ pub(crate) fn exclusive_file_of(path: &Path, owner: &Owned) -> Result<File, Refu
         .ok_or_else(|| unavailable("database ownership is held by another owner"))
 }
 
-/// The database at `path` for `owner`, as [`exclusive_file_of`] makes its directories.
+/// The database at `path` for `owner`, as [`exclusive_file_of`] makes its directories, its
+/// connections reading through the process's pool of shared pages (docs/design/store.md,
+/// decision 46; a database that can't share keeps each connection's cache its own).
 pub(crate) fn open_db(path: &Path, owner: &Owned) -> Result<Db, Refusal> {
     if !owner.guarded() {
-        return Db::open(path).map_err(unavailable);
+        return Db::open_sharing(path, &crate::db::Sharing::Process).map_err(unavailable);
     }
     let path = existing_path(path)?;
-    Db::open_made(&path, &crate::db::Sharing::Off).map_err(unavailable)
+    Db::open_made(&path, &crate::db::Sharing::Process).map_err(unavailable)
 }
 pub(crate) fn refused(error: &anyhow::Error) -> Refusal {
     if let Some(refusal) = error.downcast_ref::<Refusal>() {
@@ -4461,6 +4463,24 @@ pub(crate) fn in_child(test: &str) -> bool {
 #[cfg(test)]
 mod owner_table {
     use super::*;
+
+    /// docs/design/store.md decision 46: an owner's open shares the process's pages, while
+    /// `Db::open` shares none. Do: open a database through `open_db` for an unguarded owner and
+    /// ask it to share a pool of 128 pages; ask the same of one `Db::open` opened. Expect: the
+    /// owned one refuses, sharing already; the other shares.
+    #[test]
+    fn decision_46_owned_opens_share_the_process_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Owned::unbudgeted(
+            Arc::new(File::create(dir.path().join("lease")).unwrap()),
+            None,
+        );
+        assert!(!owner.guarded());
+        let owned = open_db(&dir.path().join("owned.db"), &owner).unwrap();
+        assert!(owned.share_pages(128).is_err());
+        let plain = Db::open(&dir.path().join("plain.db")).unwrap();
+        assert!(plain.share_pages(128).is_ok());
+    }
 
     /// The opens in flight that have reached their database's making, and the event of one more.
     #[derive(Default)]

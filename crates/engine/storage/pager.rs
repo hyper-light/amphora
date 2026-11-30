@@ -1059,10 +1059,10 @@ crate::assert::assert_send_sync!(Page);
 // because that is bad bad.
 pub type PageRef = Arc<Page>;
 
-/// Amphora (G3 step 3, `docs/design/store.md` decision 42): which path a pager's page reads take.
-/// A prototype behind a switch, against today's path: `AMPHORA_PAGE_PATH=plain` in the
-/// environment sets it for every pager the process opens; `Database::set_page_path` for the
-/// connections a database opens after.
+/// Amphora (G3 step 3, `docs/design/store.md` decisions 42 and 46): which path a pager's page
+/// reads take. `Plain` is the process's default ([`PagePath::switched`]): `AMPHORA_PAGE_PATH=today`
+/// in the environment takes today's path for every pager the process opens, and
+/// `Pager::set_page_path` sets one connection's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PagePath {
     /// Today's: pins are atomic read-modify-writes; a page the pool shares is copied out
@@ -1091,13 +1091,15 @@ impl PagePath {
         }
     }
 
-    /// The process's switch, read once: `AMPHORA_PAGE_PATH=plain`.
+    /// The process's switch, read once: `AMPHORA_PAGE_PATH=today` takes today's path, anything
+    /// else (`plain`, or unset) the plain one (G3 step 3, graduated: Amphora's
+    /// docs/design/store.md, decision 46).
     pub fn switched() -> Self {
         static PATH: crate::sync::LazyLock<PagePath> = crate::sync::LazyLock::new(|| {
-            if std::env::var_os("AMPHORA_PAGE_PATH").is_some_and(|value| value == "plain") {
-                PagePath::Plain
-            } else {
+            if std::env::var_os("AMPHORA_PAGE_PATH").is_some_and(|value| value == "today") {
                 PagePath::Today
+            } else {
+                PagePath::Plain
             }
         });
         *PATH

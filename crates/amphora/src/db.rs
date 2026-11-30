@@ -13,6 +13,7 @@ pub use amphora_engine::LogFormat;
 use amphora_engine::busy::BusyWake;
 use amphora_engine::io::FileSyncType;
 use amphora_engine::storage::log_segments::SegmentId;
+use amphora_engine::storage::optimistic_pages::SharedPageReads;
 use amphora_engine::{
     Buffer, CheckpointMode, Completion, CompletionError, ConnectOpts, Connection, Database,
     DatabaseOpts, IO, IOExt, LimboError, LogBefore, OpenFlags, OpenOptions, PlatformIO, Row,
@@ -52,10 +53,9 @@ const UNKNOWN_MEMORY_PAGES: usize = 65_536;
 /// The process's pool at least, whatever the memory (16 MiB).
 const MIN_PROCESS_PAGES: usize = 4096;
 
-/// Whose shared pages a database's connections read through (docs/design/store.md, decisions 20
-/// and 26): a page one connection read in, the others read from memory. [`Db::open`] shares none;
-/// whether it should share the process's pool by default, and its budget, are the person's call
-/// (STATUS.md).
+/// Whose shared pages a database's connections read through (docs/design/store.md, decisions 20,
+/// 26 and 46): a page one connection read in, the others read from memory. [`Db::open`] shares
+/// none; the store's owned entry points share the process's pool ([`process_pages`]).
 #[derive(Clone)]
 pub enum Sharing {
     /// The process's pool ([`process_pages`]), which every database opened so joins.
@@ -68,11 +68,40 @@ pub enum Sharing {
 }
 
 /// The pool every database opened with [`Sharing::Process`] shares: made when the first opens,
-/// with room for [`default_pages`] of the memory this process may use.
+/// with room for [`default_pages`] of the memory this process may use, and keeping no more bytes
+/// of images than [`pool_bytes`] of it as the limit is read again (MB.1, `AC-MB.1.1`).
 pub fn process_pages() -> Arc<SharedPages> {
     static POOL: OnceLock<Arc<SharedPages>> = OnceLock::new();
-    POOL.get_or_init(|| Arc::new(SharedPages::new(default_pages(crate::memory::limit()))))
+    POOL.get_or_init(|| pool_following(crate::memory::limit))
         .clone()
+}
+
+/// A pool sized by [`default_pages`] of the memory `limit` says the process may use when it is
+/// made, its bytes of images [`pool_bytes`] of what `limit` says each time the pool reads it again
+/// ([`SharedPages::following`]).
+fn pool_following(limit: impl Fn() -> Option<u64> + Send + Sync + 'static) -> Arc<SharedPages> {
+    let pages = default_pages(limit());
+    Arc::new(SharedPages::following(
+        pages,
+        SharedPageReads::process_default(),
+        Arc::new(move || pool_bytes(limit())),
+    ))
+}
+
+/// The bytes of images a process's pool keeps at most, given the bytes of memory the process may
+/// use: a [`MEMORY_SHARE_DIVISOR`]th of them however few (MB.1: a pool sized past its share of a
+/// small limit takes memory the limit gives the rest of the process; a 16 MiB limit keeps 4 MiB,
+/// never [`default_pages`]' 16 MiB floor); [`UNKNOWN_MEMORY_PAGES`] of [`PAGE_BYTES`] when the
+/// system doesn't say.
+#[must_use]
+pub fn pool_bytes(memory: Option<u64>) -> usize {
+    let bytes = match memory {
+        Some(bytes) => bytes.checked_div(MEMORY_SHARE_DIVISOR).unwrap_or(0),
+        None => u64::try_from(UNKNOWN_MEMORY_PAGES)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(PAGE_BYTES),
+    };
+    usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
 /// The settings every connection of a store is made with: the engine's versioned storage takes its
@@ -101,12 +130,9 @@ fn connect(db: &Arc<Database>) -> Result<Arc<Connection>, LimboError> {
 /// when the system doesn't say.
 #[must_use]
 pub fn default_pages(memory: Option<u64>) -> usize {
-    let Some(bytes) = memory else {
-        return UNKNOWN_MEMORY_PAGES;
-    };
-    let pages = bytes
-        .checked_div(MEMORY_SHARE_DIVISOR)
-        .and_then(|share| share.checked_div(PAGE_BYTES))
+    let pages = u64::try_from(pool_bytes(memory))
+        .unwrap_or(u64::MAX)
+        .checked_div(PAGE_BYTES)
         .unwrap_or(0);
     usize::try_from(pages)
         .unwrap_or(usize::MAX)
@@ -2201,6 +2227,107 @@ mod tests {
                 .is_err()
         );
         assert!(db.apply_pages(&[], |_| Ok(())).is_err());
+    }
+
+    /// MB.1 (decision 26): the bytes of images the process's pool keeps are a quarter of the limit
+    /// however small, while its pages keep `default_pages`' floor. Do: size for 64 MiB, 16 MiB,
+    /// 4 MiB, none said and `u64::MAX`. Expect: 16 MiB, 4 MiB, 1 MiB, 256 MiB, and no overflow.
+    #[test]
+    fn mb_1_the_process_pool_keeps_a_quarter_of_its_memory_in_bytes() {
+        assert_eq!(pool_bytes(Some(64 << 20)), 16 << 20);
+        assert_eq!(pool_bytes(Some(16 << 20)), 4 << 20);
+        assert_eq!(pool_bytes(Some(4 << 20)), 1 << 20);
+        assert_eq!(pool_bytes(None), 256 << 20);
+        assert!(pool_bytes(Some(u64::MAX)) > 0);
+    }
+
+    /// One integer `sql` answers through a fresh reader of `db`.
+    fn one(db: &Db, sql: &'static str) -> i64 {
+        let reader = db.reader().unwrap();
+        let mut got = 0i64;
+        reader
+            .query(sql, [], |row| {
+                got = row.get::<i64>(0).unwrap();
+                Ok(false)
+            })
+            .unwrap();
+        got
+    }
+
+    /// MB.1 (`AC-MB.1.1`, `AC-MB.1.2`): a database of 64 KiB pages and one of 4 KiB pages share
+    /// the pool a 64 MiB modeled process limit makes. Do: write 24 MB into each and read both
+    /// whole through fresh readers; lower the limit to 4 MiB and read both whole again. Expect:
+    /// whole answers, at most 16 MiB of images kept (by count, 1,102 64 KiB images, 72,220,672
+    /// bytes, were), then at most 1 MiB once the limit has fallen.
+    #[test]
+    fn mb_1_mixed_page_sizes_share_a_pool_within_a_quarter_of_a_modeled_limit() {
+        let modeled = Arc::new(std::sync::atomic::AtomicU64::new(64 << 20));
+        let said = modeled.clone();
+        let pool = pool_following(move || Some(said.load(Ordering::SeqCst)));
+        assert_eq!(pool.capacity(), 4096);
+        assert_eq!(pool.byte_limit(), 16 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let mut dbs = Vec::new();
+        for (name, page_size, rows, row_bytes) in [
+            ("large.db", 65_536i64, 400i64, 60_000i64),
+            ("small.db", 4096, 6000, 4000),
+        ] {
+            let path = dir.path().join(name);
+            {
+                let mut db = Db::open(&path).unwrap();
+                db.exec(&format!("PRAGMA page_size = {page_size}")).unwrap();
+                db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, v BLOB)")
+                    .unwrap();
+                db.exec(&format!(
+                    "INSERT INTO items(id, v) \
+                     WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < {rows}) \
+                     SELECT x, randomblob({row_bytes}) FROM n"
+                ))
+                .unwrap();
+                db.flusher()().unwrap();
+                let _ = db.checkpoint().unwrap();
+            }
+            let db = Db::open(&path).unwrap();
+            assert_eq!(one(&db, "PRAGMA page_size"), page_size);
+            db.share_pages_in(&pool).unwrap();
+            dbs.push((db, rows * row_bytes));
+        }
+        let scan = "SELECT SUM(length(v)) FROM items";
+        for (db, written) in &dbs {
+            assert_eq!(one(db, scan), *written);
+            assert!(pool.bytes() <= 16 << 20, "{} bytes kept", pool.bytes());
+        }
+        assert!(pool.counts().added > 0 && pool.bytes() > 1 << 20);
+        modeled.store(4 << 20, Ordering::SeqCst);
+        for (db, written) in &dbs {
+            assert_eq!(one(db, scan), *written);
+        }
+        assert_eq!(pool.byte_limit(), 1 << 20);
+        assert!(
+            pool.bytes() <= 1 << 20,
+            "{} bytes kept after the fall",
+            pool.bytes()
+        );
+    }
+
+    /// Decision 46: `Db::open` keeps its pages to itself while the process's entry points share.
+    /// Do: open two databases with `Db::open`; share one's pages in a pool of 128, pack the
+    /// other's log; write and read a row in each; share the first again. Expect: each reads its
+    /// row back, and the second share is refused.
+    #[test]
+    fn db_open_still_shares_on_request_and_packs_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Db::open(&dir.path().join("shared.db")).unwrap();
+        shared.share_pages(128).unwrap();
+        let packed = Db::open(&dir.path().join("packed.db")).unwrap();
+        packed.log_format(LogFormat::Packed).unwrap();
+        for db in [&shared, &packed] {
+            db.exec("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (7)")
+                .unwrap();
+            db.flusher()().unwrap();
+            assert_eq!(one(db, "SELECT x FROM t"), 7);
+        }
+        assert!(shared.share_pages(128).is_err());
     }
 
     /// Do: size the process's pool for 32 GiB, for 16 MiB, for none said and for more than a
