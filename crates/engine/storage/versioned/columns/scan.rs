@@ -36,14 +36,13 @@ use crate::storage::versioned::memory::Source;
 use crate::storage::versioned::version::Ts;
 use crate::sync::{Arc, Mutex};
 use crate::types::{ImmutableRecordRef, SumAggState, Value, ValueRef};
-use crate::vdbe::execute::{
-    apply_kbn_step, apply_kbn_step_int, finalize_kbn_avg, finalize_kbn_sum, kbn_init_from_int,
-};
+use crate::vdbe::execute::{finalize_kbn_avg, finalize_kbn_sum};
 use crate::vdbe::morsel::{
     self, Arm, Case, CmpOp, ExactSum, MachineCosts, MemoryBudget, MorselError, ParallelMode,
     Pipeline, RunStats, When,
 };
 use crate::Result;
+use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range};
@@ -385,6 +384,14 @@ impl KeyColumn {
         self.ends.push(self.bytes.len());
     }
 
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
     /// Key `i`, or None past the end.
     pub fn get(&self, i: usize) -> Option<&[u8]> {
         let start = match i.checked_sub(1) {
@@ -392,6 +399,23 @@ impl KeyColumn {
             Some(before) => *self.ends.get(before)?,
         };
         self.bytes.get(start..*self.ends.get(i)?)
+    }
+
+    /// Iterative binary search (CLAUDE.md §11): first index in `0..limit.min(self.len())` where
+    /// `pred` returns false, assuming keys are sorted so `pred` is true on a prefix.
+    fn partition_point(&self, limit: usize, mut pred: impl FnMut(&[u8]) -> bool) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.ends.len().min(limit);
+        while lo < hi {
+            let half = hi.saturating_sub(lo).checked_shr(1).unwrap_or(0);
+            let mid = lo.saturating_add(half);
+            if self.get(mid).is_some_and(&mut pred) {
+                lo = mid.saturating_add(1);
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     fn resident(&self) -> usize {
@@ -437,39 +461,57 @@ impl KeyRange {
         matches!((&self.lo, &self.hi), (Bound::Unbounded, Bound::Unbounded))
     }
 
-    /// Whether no key after `after` (None: from the start) and up to `upto` (None: to the end)
-    /// is in the range: a block whose keys all fall there is skipped before it is decoded.
-    fn misses(&self, after: Option<&[u8]>, upto: Option<&[u8]>) -> bool {
-        let below = match (&self.lo, upto) {
-            (Bound::Included(l), Some(u)) => u < l.as_slice(),
-            (Bound::Excluded(l), Some(u)) => u <= l.as_slice(),
-            _ => false,
-        };
-        let above = match (&self.hi, after) {
-            (Bound::Included(h) | Bound::Excluded(h), Some(a)) => a >= h.as_slice(),
-            _ => false,
-        };
-        below || above
+    fn below_lo(&self, k: &[u8]) -> bool {
+        match &self.lo {
+            Bound::Included(l) => k < l.as_slice(),
+            Bound::Excluded(l) => k <= l.as_slice(),
+            Bound::Unbounded => false,
+        }
+    }
+
+    fn above_hi(&self, k: &[u8]) -> bool {
+        match &self.hi {
+            Bound::Included(h) => k > h.as_slice(),
+            Bound::Excluded(h) => k >= h.as_slice(),
+            Bound::Unbounded => false,
+        }
     }
 
     /// Whether a granule from `first` to `last` holds no key in the range.
     fn excludes(&self, first: &[u8], last: &[u8]) -> bool {
-        let below = match &self.lo {
-            Bound::Included(l) => last < l.as_slice(),
-            Bound::Excluded(l) => last <= l.as_slice(),
-            Bound::Unbounded => false,
-        };
-        let above = match &self.hi {
-            Bound::Included(h) => first > h.as_slice(),
-            Bound::Excluded(h) => first >= h.as_slice(),
-            Bound::Unbounded => false,
-        };
-        below || above
+        self.below_lo(last) || self.above_hi(first)
     }
 
     /// Whether every key from `first` to `last` is in the range.
     fn covers(&self, first: &[u8], last: &[u8]) -> bool {
         self.contains(first) && self.contains(last)
+    }
+
+    /// Contiguous row range inside `g` whose keys fall in `self`: O(1) when covered, else
+    /// O(log rows) via binary search on `g.keys`.
+    fn row_range(&self, g: &Granule) -> Range<usize> {
+        if g.rows == 0 {
+            return 0..0;
+        }
+        if self.covers(&g.first, &g.last) {
+            return 0..g.rows;
+        }
+        let limit = g.rows.min(g.keys.len());
+        let start = match &self.lo {
+            Bound::Unbounded => 0,
+            Bound::Included(l) => g.keys.partition_point(limit, |k| k < l.as_slice()),
+            Bound::Excluded(l) => g.keys.partition_point(limit, |k| k <= l.as_slice()),
+        };
+        let end = match &self.hi {
+            Bound::Unbounded => limit,
+            Bound::Included(h) => g.keys.partition_point(limit, |k| k <= h.as_slice()),
+            Bound::Excluded(h) => g.keys.partition_point(limit, |k| k < h.as_slice()),
+        };
+        if start >= end {
+            0..0
+        } else {
+            start..end
+        }
     }
 }
 
@@ -560,79 +602,127 @@ impl Filter {
         }
     }
 
-    /// Clears `sel` where the filter fails, over the granule's whole column vector.
-    fn apply(&self, g: &Granule, sel: &mut [bool]) {
+    /// Clears `sel` where the filter fails over rows `range` (`sel.len() == range.len()`).
+    fn apply_range(&self, g: &Granule, range: Range<usize>, sel: &mut [bool]) {
         let (col, test): (usize, Option<(Op, &Cell)>) = match self {
             Filter::Cmp { col, op, lit } => (*col, Some((*op, lit))),
             Filter::IsNull(c) | Filter::NotNull(c) => (*c, None),
         };
         let Some(v) = g.columns.get(col) else {
-            // No row reaches the column: every value is NULL.
             let keep = matches!(self, Filter::IsNull(_));
-            sel.iter_mut().for_each(|s| *s &= keep);
+            if !keep {
+                sel.fill(false);
+            }
             return;
         };
         let Some((op, lit)) = test else {
             let want = matches!(self, Filter::IsNull(_));
             match &v.valid {
-                Some(valid) => sel
-                    .iter_mut()
-                    .zip(valid)
-                    .for_each(|(s, ok)| *s &= *ok != want),
-                None => sel.iter_mut().for_each(|s| *s &= !want),
+                Some(valid) => {
+                    if let Some(slice) = valid.get(range) {
+                        sel.iter_mut()
+                            .zip(slice)
+                            .for_each(|(s, ok)| *s &= *ok != want);
+                    }
+                }
+                None => {
+                    if want {
+                        sel.fill(false);
+                    }
+                }
             }
             return;
         };
         if *lit == Cell::Null {
-            sel.iter_mut().for_each(|s| *s = false);
+            sel.fill(false);
             return;
         }
         match (&v.data, lit) {
             (Data::Int(xs), Cell::Int(y)) => {
-                let y = *y;
-                sel.iter_mut()
-                    .zip(xs)
-                    .for_each(|(s, x)| *s &= op.holds(x.cmp(&y)));
+                if let Some(xs) = xs.get(range.clone()) {
+                    let y = *y;
+                    match op {
+                        Op::Eq => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x == y),
+                        Op::Ne => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x != y),
+                        Op::Lt => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x < y),
+                        Op::Le => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x <= y),
+                        Op::Gt => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x > y),
+                        Op::Ge => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x >= y),
+                    }
+                }
             }
             (Data::Real(xs), Cell::Real(y)) => {
-                let y = *y;
-                sel.iter_mut()
-                    .zip(xs)
-                    .for_each(|(s, x)| *s &= op.holds(reals(*x, y)));
+                if let Some(xs) = xs.get(range.clone()) {
+                    let y = *y;
+                    match op {
+                        Op::Eq => sel
+                            .iter_mut()
+                            .zip(xs)
+                            .for_each(|(s, &x)| *s &= reals(x, y) == Ordering::Equal),
+                        Op::Ne => sel
+                            .iter_mut()
+                            .zip(xs)
+                            .for_each(|(s, &x)| *s &= reals(x, y) != Ordering::Equal),
+                        Op::Lt => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x < y),
+                        Op::Le => sel
+                            .iter_mut()
+                            .zip(xs)
+                            .for_each(|(s, &x)| *s &= reals(x, y) != Ordering::Greater),
+                        Op::Gt => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x > y),
+                        Op::Ge => sel
+                            .iter_mut()
+                            .zip(xs)
+                            .for_each(|(s, &x)| *s &= reals(x, y) != Ordering::Less),
+                    }
+                }
             }
-            (Data::Int(xs), Cell::Real(y)) => sel
-                .iter_mut()
-                .zip(xs)
-                .for_each(|(s, x)| *s &= op.holds(int_real(*x, *y))),
-            (Data::Real(xs), Cell::Int(y)) => sel
-                .iter_mut()
-                .zip(xs)
-                .for_each(|(s, x)| *s &= op.holds(int_real(*y, *x).reverse())),
+            (Data::Int(xs), Cell::Real(y)) => {
+                if let Some(xs) = xs.get(range.clone()) {
+                    sel.iter_mut()
+                        .zip(xs)
+                        .for_each(|(s, x)| *s &= op.holds(int_real(*x, *y)));
+                }
+            }
+            (Data::Real(xs), Cell::Int(y)) => {
+                if let Some(xs) = xs.get(range.clone()) {
+                    sel.iter_mut()
+                        .zip(xs)
+                        .for_each(|(s, x)| *s &= op.holds(int_real(*y, *x).reverse()));
+                }
+            }
             (Data::Text { bytes, offsets }, Cell::Text(y)) => {
-                sel.iter_mut().zip(offsets.windows(2)).for_each(|(s, w)| {
-                    let x = match w {
-                        [a, b] => bytes.get(*a..*b).unwrap_or(&[]),
-                        _ => &[],
-                    };
-                    *s &= op.holds(x.cmp(y.as_slice()));
-                });
+                if let Some(offs) = offsets.get(range.start..range.end.saturating_add(1)) {
+                    sel.iter_mut().zip(offs.windows(2)).for_each(|(s, w)| {
+                        let x = match w {
+                            [a, b] => bytes.get(*a..*b).unwrap_or(&[]),
+                            _ => &[],
+                        };
+                        *s &= op.holds(x.cmp(y.as_slice()));
+                    });
+                }
             }
-            (Data::Mixed(xs), lit) => sel
-                .iter_mut()
-                .zip(xs)
-                .for_each(|(s, x)| *s &= *x != Cell::Null && op.holds(order(x, lit))),
+            (Data::Mixed(xs), lit) => {
+                if let Some(xs) = xs.get(range.clone()) {
+                    sel.iter_mut()
+                        .zip(xs)
+                        .for_each(|(s, x)| *s &= *x != Cell::Null && op.holds(order(x, lit)));
+                }
+            }
             // Typed values of another class than the literal's: one answer for all of them.
             (Data::Int(_) | Data::Real(_) | Data::Text { .. }, lit) => {
                 let one = match &v.data {
                     Data::Text { .. } => Cell::Text(Vec::new()),
                     _ => Cell::Int(0),
                 };
-                let holds = op.holds(class(&one).cmp(&class(lit)));
-                sel.iter_mut().for_each(|s| *s &= holds);
+                if !op.holds(class(&one).cmp(&class(lit))) {
+                    sel.fill(false);
+                }
             }
         }
         if let Some(valid) = &v.valid {
-            sel.iter_mut().zip(valid).for_each(|(s, ok)| *s &= *ok);
+            if let Some(slice) = valid.get(range) {
+                sel.iter_mut().zip(slice).for_each(|(s, ok)| *s &= *ok);
+            }
         }
     }
 }
@@ -891,6 +981,345 @@ impl SumState {
             Ok(Cell::Real(self.exact_total()? / self.numbers as f64))
         }
     }
+
+    /// Adds `hits` copies of `then_val` and `misses` copies of `else_val` in O(1) when `i64`
+    /// prefix bounds prove no row order can overflow `i64`; returns `Ok(false)` otherwise so the
+    /// caller falls back to row-by-row exact checking.
+    fn try_add_int_counts(
+        &mut self,
+        hits: usize,
+        misses: usize,
+        then_val: i64,
+        else_val: i64,
+    ) -> Result<bool> {
+        let Some(total_n) = hits.checked_add(misses) else {
+            return Ok(false);
+        };
+        if total_n == 0 {
+            return Ok(true);
+        }
+        let Some(ExactInt::Exact(cur)) = self.in_order else {
+            return Ok(false);
+        };
+        if self.any_real {
+            return Ok(false);
+        }
+        let Some(delta) = safe_two_arm_delta(cur, hits, misses, then_val, else_val) else {
+            return Ok(false);
+        };
+        let next_i64 = i64::try_from(i128::from(cur).checked_add(delta).ok_or_else(overflow)?)
+            .map_err(|_| overflow())?;
+        self.ints = self.ints.checked_add(delta).ok_or_else(overflow)?;
+        let n_u64 = u64::try_from(total_n).map_err(|_| overflow())?;
+        self.numbers = self.numbers.checked_add(n_u64).ok_or_else(overflow)?;
+        let add_mag = |count: usize, val: i64, pos: &mut u128, neg: &mut u128| {
+            let total_mag = u128::try_from(count).map_or(u128::MAX, |c| {
+                c.saturating_mul(u128::from(val.unsigned_abs()))
+            });
+            if val >= 0 {
+                *pos = pos.saturating_add(total_mag);
+            } else {
+                *neg = neg.saturating_add(total_mag);
+            }
+        };
+        add_mag(hits, then_val, &mut self.pos_sum, &mut self.neg_sum);
+        add_mag(misses, else_val, &mut self.pos_sum, &mut self.neg_sum);
+        self.in_order = Some(ExactInt::Exact(next_i64));
+        Ok(true)
+    }
+}
+
+/// Checks via `i128` prefix bounds whether adding `hits` copies of `then_val` and `misses` copies
+/// of `else_val` in ANY row order starting from `cur` stays strictly inside `[i64::MIN, i64::MAX]`.
+/// Returns `Some(delta)` when provably overflow-free, else `None`.
+fn safe_two_arm_delta(
+    cur: i64,
+    hits: usize,
+    misses: usize,
+    then_val: i64,
+    else_val: i64,
+) -> Option<i128> {
+    let total_n = i128::try_from(hits.checked_add(misses)?).ok()?;
+    let hi_step = i128::from(then_val.max(else_val).max(0));
+    let lo_step = i128::from(then_val.min(else_val).min(0));
+    let cur128 = i128::from(cur);
+    let max_reach = cur128.checked_add(hi_step.checked_mul(total_n)?)?;
+    let min_reach = cur128.checked_add(lo_step.checked_mul(total_n)?)?;
+    if max_reach > i128::from(i64::MAX) || min_reach < i128::from(i64::MIN) {
+        return None;
+    }
+    let h = i128::try_from(hits)
+        .ok()?
+        .checked_mul(i128::from(then_val))?;
+    let m = i128::try_from(misses)
+        .ok()?
+        .checked_mul(i128::from(else_val))?;
+    h.checked_add(m)
+}
+
+/// IEEE 754 binary64 exact-integer split used by SQLite's `kahanBabuskaNeumaierInit` /
+/// `kahanBabuskaNeumaierStepInt` (`vdbe/execute.rs:7957`, SQLite `func.c`): an `i64` with
+/// `|i| >= 2^52` is split modulo `2^14` so both high and low parts fit in binary64's 53-bit
+/// significand without rounding.
+const KBN_EXACT_INT_LIMIT: u64 = 1 << 52;
+const KBN_INT_SPLIT: i64 = 1 << 14;
+
+/// One Kahan-Babuška-Neumaier floating-point addition step matching `vdbe::execute::apply_kbn_step`
+/// bit for bit. Returns `false` when `s + r` is `NaN` (`Inf + (-Inf)` -> sticky NULL).
+#[inline(always)]
+fn kbn_step_f64(s: &mut f64, err: &mut f64, r: f64) -> bool {
+    let prev = *s;
+    let t = prev + r;
+    if t.is_nan() {
+        return false;
+    }
+    if t.is_finite() {
+        let corr = if prev.abs() > r.abs() {
+            (prev - t) + r
+        } else {
+            (r - t) + prev
+        };
+        *err += corr;
+    }
+    *s = t;
+    true
+}
+
+#[inline]
+fn kbn_split_int(i: i64) -> (f64, f64) {
+    if i.unsigned_abs() >= KBN_EXACT_INT_LIMIT {
+        let lo = i.checked_rem(KBN_INT_SPLIT).unwrap_or(0);
+        let hi = i.wrapping_sub(lo);
+        (hi as f64, lo as f64)
+    } else {
+        (i as f64, 0.0)
+    }
+}
+
+#[inline]
+fn kbn_step_int_f64(s: &mut f64, err: &mut f64, i: i64) -> bool {
+    if i.unsigned_abs() >= KBN_EXACT_INT_LIMIT {
+        let lo = i.checked_rem(KBN_INT_SPLIT).unwrap_or(0);
+        let hi = i.wrapping_sub(lo);
+        kbn_step_f64(s, err, hi as f64) && kbn_step_f64(s, err, lo as f64)
+    } else {
+        kbn_step_f64(s, err, i as f64)
+    }
+}
+
+/// Explicit state machine for SQLite's `sumStep` (`KbnSum`), avoiding per-row `Value` tagging
+/// while staying bit-for-bit identical to `vdbe::execute`'s KBN steps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KbnSumKind {
+    Empty,
+    Int(i64),
+    Float {
+        sum: f64,
+        err: f64,
+        ovrfl: bool,
+    },
+    /// Poisoned by `Inf + (-Inf)` (`NaN` -> sticky `NULL`), keeping `ovrfl` so an all-integer
+    /// overflow still reports `IntegerOverflow` ahead of `NULL` (`sumFinalize`).
+    Poisoned {
+        ovrfl: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KbnSum {
+    kind: KbnSumKind,
+    numbers: i64,
+}
+
+impl KbnSum {
+    fn new() -> Self {
+        Self {
+            kind: KbnSumKind::Empty,
+            numbers: 0,
+        }
+    }
+
+    #[inline]
+    fn step_int(&mut self, i: i64) -> Result<()> {
+        self.numbers = self.numbers.checked_add(1).ok_or_else(overflow)?;
+        match &mut self.kind {
+            KbnSumKind::Empty => self.kind = KbnSumKind::Int(i),
+            KbnSumKind::Int(sum) => match sum.checked_add(i) {
+                Some(next) => *sum = next,
+                None => {
+                    let (mut fsum, mut err) = kbn_split_int(*sum);
+                    if kbn_step_int_f64(&mut fsum, &mut err, i) {
+                        self.kind = KbnSumKind::Float {
+                            sum: fsum,
+                            err,
+                            ovrfl: true,
+                        };
+                    } else {
+                        self.kind = KbnSumKind::Poisoned { ovrfl: true };
+                    }
+                }
+            },
+            KbnSumKind::Float { sum, err, ovrfl } => {
+                let o = *ovrfl;
+                if !kbn_step_int_f64(sum, err, i) {
+                    self.kind = KbnSumKind::Poisoned { ovrfl: o };
+                }
+            }
+            KbnSumKind::Poisoned { .. } => {}
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn step_real(&mut self, r: f64) -> Result<()> {
+        self.numbers = self.numbers.checked_add(1).ok_or_else(overflow)?;
+        match &mut self.kind {
+            KbnSumKind::Empty => {
+                let mut sum = 0.0f64;
+                let mut err = 0.0f64;
+                if kbn_step_f64(&mut sum, &mut err, r) {
+                    self.kind = KbnSumKind::Float {
+                        sum,
+                        err,
+                        ovrfl: false,
+                    };
+                } else {
+                    self.kind = KbnSumKind::Poisoned { ovrfl: false };
+                }
+            }
+            KbnSumKind::Int(prev) => {
+                let (mut sum, mut err) = kbn_split_int(*prev);
+                if kbn_step_f64(&mut sum, &mut err, r) {
+                    self.kind = KbnSumKind::Float {
+                        sum,
+                        err,
+                        ovrfl: false,
+                    };
+                } else {
+                    self.kind = KbnSumKind::Poisoned { ovrfl: false };
+                }
+            }
+            KbnSumKind::Float { sum, err, ovrfl } => {
+                *ovrfl = false;
+                if !kbn_step_f64(sum, err, r) {
+                    self.kind = KbnSumKind::Poisoned { ovrfl: false };
+                }
+            }
+            KbnSumKind::Poisoned { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn try_add_int_counts(
+        &mut self,
+        hits: usize,
+        misses: usize,
+        then_val: i64,
+        else_val: i64,
+    ) -> Result<bool> {
+        let Some(total_n) = hits.checked_add(misses) else {
+            return Ok(false);
+        };
+        if total_n == 0 {
+            return Ok(true);
+        }
+        let cur = match self.kind {
+            KbnSumKind::Empty => 0,
+            KbnSumKind::Int(x) => x,
+            KbnSumKind::Float { .. } | KbnSumKind::Poisoned { .. } => return Ok(false),
+        };
+        let Some(delta) = safe_two_arm_delta(cur, hits, misses, then_val, else_val) else {
+            return Ok(false);
+        };
+        let next = i64::try_from(i128::from(cur).checked_add(delta).ok_or_else(overflow)?)
+            .map_err(|_| overflow())?;
+        let n_i64 = i64::try_from(total_n).map_err(|_| overflow())?;
+        self.numbers = self.numbers.checked_add(n_i64).ok_or_else(overflow)?;
+        self.kind = KbnSumKind::Int(next);
+        Ok(true)
+    }
+
+    fn finish(&self) -> Result<Cell> {
+        let (total, state) = match self.kind {
+            KbnSumKind::Empty => (Value::Null, SumAggState::default()),
+            KbnSumKind::Int(i) => (Value::from_i64(i), SumAggState::default()),
+            KbnSumKind::Float { sum, err, ovrfl } => (
+                Value::from_f64(sum),
+                SumAggState {
+                    r_err: err,
+                    approx: true,
+                    ovrfl,
+                },
+            ),
+            KbnSumKind::Poisoned { ovrfl } => (
+                Value::Null,
+                SumAggState {
+                    r_err: 0.0,
+                    approx: true,
+                    ovrfl,
+                },
+            ),
+        };
+        summed(finalize_kbn_sum(&total, &state, self.numbers)?)
+    }
+}
+
+/// Compact SQLite `avgStep` state (`KbnAvg`), bit-for-bit identical to `vdbe::execute`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KbnAvg {
+    sum: f64,
+    err: f64,
+    numbers: i64,
+    poisoned: bool,
+}
+
+impl KbnAvg {
+    fn new() -> Self {
+        Self {
+            sum: 0.0,
+            err: 0.0,
+            numbers: 0,
+            poisoned: false,
+        }
+    }
+
+    #[inline]
+    fn step_int(&mut self, i: i64) -> Result<()> {
+        if self.poisoned {
+            return Ok(());
+        }
+        if !kbn_step_int_f64(&mut self.sum, &mut self.err, i) {
+            self.poisoned = true;
+        }
+        self.numbers = self.numbers.checked_add(1).ok_or_else(overflow)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn step_real(&mut self, r: f64) -> Result<()> {
+        if self.poisoned {
+            return Ok(());
+        }
+        if !kbn_step_f64(&mut self.sum, &mut self.err, r) {
+            self.poisoned = true;
+        }
+        self.numbers = self.numbers.checked_add(1).ok_or_else(overflow)?;
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<Cell> {
+        let acc = if self.poisoned {
+            Value::Null
+        } else {
+            Value::from_f64(self.sum)
+        };
+        let state = SumAggState {
+            r_err: self.err,
+            approx: false,
+            ovrfl: false,
+        };
+        summed(finalize_kbn_avg(&acc, &state, self.numbers))
+    }
 }
 
 /// One aggregate's running state.
@@ -908,19 +1337,10 @@ enum Acc {
         sum: Box<SumState>,
         magnitude: u128,
     },
-    /// SQLite's sumStep state (func.c, as `vdbe::execute` keeps it): its total (NULL, then an
-    /// INTEGER, then a REAL), the compensation and flags, and the numbers folded.
-    SumInOrder {
-        total: Value,
-        state: SumAggState,
-        numbers: i64,
-    },
-    /// SQLite's avgStep state: its compensated sum (a REAL from the start), and the numbers folded.
-    AvgInOrder {
-        sum: Value,
-        state: SumAggState,
-        numbers: i64,
-    },
+    /// SQLite's sumStep state (func.c, as `vdbe::execute` keeps it).
+    SumInOrder(KbnSum),
+    /// SQLite's avgStep state: its compensated sum and the numbers folded.
+    AvgInOrder(KbnAvg),
 }
 
 fn overflow() -> LimboError {
@@ -945,16 +1365,8 @@ impl Acc {
                 sum: Box::new(SumState::new()),
                 magnitude: 0,
             },
-            Agg::SumInOrder(_) | Agg::SumCaseInOrder(_) => Acc::SumInOrder {
-                total: Value::Null,
-                state: SumAggState::default(),
-                numbers: 0,
-            },
-            Agg::AvgInOrder(_) => Acc::AvgInOrder {
-                sum: Value::from_f64(0.0),
-                state: SumAggState::default(),
-                numbers: 0,
-            },
+            Agg::SumInOrder(_) | Agg::SumCaseInOrder(_) => Acc::SumInOrder(KbnSum::new()),
+            Agg::AvgInOrder(_) => Acc::AvgInOrder(KbnAvg::new()),
         }
     }
 
@@ -1005,64 +1417,18 @@ impl Acc {
                 Cell::Real(x) => sum.fold_real(*x)?,
                 _ => {}
             },
-            Acc::SumInOrder {
-                total,
-                state,
-                numbers,
-            } => {
-                *numbers = numbers.checked_add(1).ok_or_else(overflow)?;
-                // Once a total is NULL (Inf + -Inf) it stays NULL.
-                if matches!(total, Value::Null) && state.approx {
-                    return Ok(());
-                }
-                match c {
-                    Cell::Int(i) => match total {
-                        Value::Null => *total = Value::from_i64(*i),
-                        Value::Numeric(Numeric::Integer(sum)) => match sum.checked_add(*i) {
-                            Some(next) => *sum = next,
-                            None => {
-                                // Reported at the end unless a REAL clears it (sumFinalize).
-                                let prev = *sum;
-                                state.approx = true;
-                                state.ovrfl = true;
-                                kbn_init_from_int(total, prev, state);
-                                apply_kbn_step_int(total, *i, state);
-                            }
-                        },
-                        _ => apply_kbn_step_int(total, *i, state),
-                    },
-                    Cell::Real(r) => {
-                        match total {
-                            Value::Null => kbn_init_from_int(total, 0, state),
-                            Value::Numeric(Numeric::Integer(sum)) => {
-                                let prev = *sum;
-                                kbn_init_from_int(total, prev, state);
-                            }
-                            _ => state.ovrfl = false,
-                        }
-                        state.approx = true;
-                        apply_kbn_step(total, *r, state);
-                    }
-                    Cell::Text(_) | Cell::Blob(_) => return Err(not_summed()),
-                    Cell::Null => {}
-                }
-            }
-            Acc::AvgInOrder {
-                sum,
-                state,
-                numbers,
-            } => {
-                if matches!(sum, Value::Null) {
-                    return Ok(());
-                }
-                match c {
-                    Cell::Int(i) => apply_kbn_step_int(sum, *i, state),
-                    Cell::Real(r) => apply_kbn_step(sum, *r, state),
-                    Cell::Text(_) | Cell::Blob(_) => return Err(not_summed()),
-                    Cell::Null => return Ok(()),
-                }
-                *numbers = numbers.checked_add(1).ok_or_else(overflow)?;
-            }
+            Acc::SumInOrder(kbn) => match c {
+                Cell::Int(i) => kbn.step_int(*i)?,
+                Cell::Real(r) => kbn.step_real(*r)?,
+                Cell::Text(_) | Cell::Blob(_) => return Err(not_summed()),
+                Cell::Null => {}
+            },
+            Acc::AvgInOrder(kbn) => match c {
+                Cell::Int(i) => kbn.step_int(*i)?,
+                Cell::Real(r) => kbn.step_real(*r)?,
+                Cell::Text(_) | Cell::Blob(_) => return Err(not_summed()),
+                Cell::Null => {}
+            },
         }
         Ok(())
     }
@@ -1093,7 +1459,7 @@ impl Acc {
                 sum.merge(s2)?;
                 *magnitude = magnitude.checked_add(*m2).ok_or_else(overflow)?;
             }
-            (Acc::SumInOrder { .. } | Acc::AvgInOrder { .. }, _) => {
+            (Acc::SumInOrder(_) | Acc::AvgInOrder(_), _) => {
                 return Err(LimboError::InternalError(
                     "column scan: a sum in row order can't merge another's".into(),
                 ));
@@ -1116,16 +1482,8 @@ impl Acc {
             // `i64::try_from` (matching `vdbe::execute::exact_avg_final`); outside `Exact`,
             // `Plan::run_on_cores` enforces `past_exact` (`< 2^53`), where the integer sum is exact.
             Acc::Avg { sum, .. } => sum.finish_avg()?,
-            Acc::SumInOrder {
-                total,
-                state,
-                numbers,
-            } => summed(finalize_kbn_sum(total, state, *numbers)?)?,
-            Acc::AvgInOrder {
-                sum,
-                state,
-                numbers,
-            } => summed(finalize_kbn_avg(sum, state, *numbers))?,
+            Acc::SumInOrder(kbn) => kbn.finish()?,
+            Acc::AvgInOrder(kbn) => kbn.finish()?,
         })
     }
 }
@@ -1223,14 +1581,518 @@ impl Counts {
     }
 }
 
+/// Sentinel for an unassigned slot in a direct-indexed integer group table (`u32::MAX` never
+/// aliases a valid slot because `direct_span` requires `span < u32::MAX`).
+const EMPTY_SLOT: u32 = u32::MAX;
+
+/// Byte footprint of one single-column integer or NULL group key plus `aggs` accumulators,
+/// matching [`key_bytes`] so budget accounting is identical across [`Groups`] representations.
+fn int_group_bytes(aggs: usize) -> usize {
+    aggs.saturating_mul(std::mem::size_of::<Acc>())
+        .saturating_add(std::mem::size_of::<Cell>())
+}
+
+/// Computes `key - min` as a table offset in `0..len` without overflow or sign casts.
+#[inline(always)]
+fn direct_offset(key: i64, min: i64, len: usize) -> Option<usize> {
+    if key < min {
+        return None;
+    }
+    let off = usize::try_from(key.abs_diff(min)).ok()?;
+    if off < len {
+        Some(off)
+    } else {
+        None
+    }
+}
+
+/// Decides whether a granule's integer key span `[lo, hi]` should use a direct-indexed offset
+/// table (`Vec<u32>`) instead of a hash map. Derived strictly from the granule's key span, the
+/// number of rows scanned (`selected_rows`), and the statement's live remaining memory budget —
+/// zero arbitrary constants (`no-picked-constants`):
+/// - `span < EMPTY_SLOT` (format sentinel bound of `u32`),
+/// - `span <= selected_rows` (initializing the table writes at most one slot per scanned row),
+/// - `span * size_of::<u32>() <= remaining_budget` (fits inside the live statement budget).
+fn direct_span(lo: i64, hi: i64, selected_rows: usize, remaining_budget: usize) -> Option<usize> {
+    if lo > hi || selected_rows == 0 {
+        return None;
+    }
+    let span = hi
+        .abs_diff(lo)
+        .checked_add(1)
+        .and_then(|n| usize::try_from(n).ok())?;
+    let max_slots = usize::try_from(EMPTY_SLOT).unwrap_or(usize::MAX);
+    if span >= max_slots || span > selected_rows {
+        return None;
+    }
+    let table_bytes = span.checked_mul(std::mem::size_of::<u32>())?;
+    if table_bytes <= remaining_budget {
+        Some(span)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+enum IntIndex {
+    Direct { min: i64, slots: Vec<u32> },
+    Hash(FxHashMap<i64, u32>),
+}
+
+/// Structure-of-arrays accumulator column across all slots of an [`IntGroups`] table.
+#[derive(Clone, Debug)]
+enum AccCol {
+    Count(Vec<u64>),
+    Sum(Vec<SumState>),
+    SumInOrder(Vec<KbnSum>),
+    AvgInOrder(Vec<KbnAvg>),
+    /// `MIN`/`MAX` specialized for `i64` values (tracks earliest row `pos` for tie-breaking and
+    /// promotes cleanly to [`AccCol::Generic`] if any non-`Int` value is ever seen).
+    IntExtreme {
+        want_min: bool,
+        best: Vec<Option<(i64, u64)>>,
+    },
+    Generic(Vec<Acc>),
+}
+
+impl AccCol {
+    fn new(a: Agg) -> Self {
+        match a {
+            Agg::Count | Agg::CountOf(_) => AccCol::Count(Vec::new()),
+            Agg::Sum(_) | Agg::SumCase(_) => AccCol::Sum(Vec::new()),
+            Agg::SumInOrder(_) | Agg::SumCaseInOrder(_) => AccCol::SumInOrder(Vec::new()),
+            Agg::AvgInOrder(_) => AccCol::AvgInOrder(Vec::new()),
+            Agg::Min(_) => AccCol::IntExtreme {
+                want_min: true,
+                best: Vec::new(),
+            },
+            Agg::Max(_) => AccCol::IntExtreme {
+                want_min: false,
+                best: Vec::new(),
+            },
+            Agg::Avg(_) => AccCol::Generic(Vec::new()),
+        }
+    }
+
+    fn push_empty(&mut self, a: Agg) {
+        match self {
+            AccCol::Count(v) => v.push(0),
+            AccCol::Sum(v) => v.push(SumState::new()),
+            AccCol::SumInOrder(v) => v.push(KbnSum::new()),
+            AccCol::AvgInOrder(v) => v.push(KbnAvg::new()),
+            AccCol::IntExtreme { best, .. } => best.push(None),
+            AccCol::Generic(v) => v.push(Acc::new(a)),
+        }
+    }
+
+    fn promote_to_generic(&mut self) {
+        let prev = std::mem::replace(self, AccCol::Generic(Vec::new()));
+        let accs = match prev {
+            AccCol::Count(v) => v.into_iter().map(Acc::Count).collect(),
+            AccCol::Sum(v) => v.into_iter().map(Acc::Sum).collect(),
+            AccCol::SumInOrder(v) => v.into_iter().map(Acc::SumInOrder).collect(),
+            AccCol::AvgInOrder(v) => v.into_iter().map(Acc::AvgInOrder).collect(),
+            AccCol::IntExtreme { want_min, best } => best
+                .into_iter()
+                .map(|b| {
+                    let cell = b.map(|(x, pos)| (Cell::Int(x), pos));
+                    if want_min {
+                        Acc::Min(cell)
+                    } else {
+                        Acc::Max(cell)
+                    }
+                })
+                .collect(),
+            AccCol::Generic(v) => v,
+        };
+        *self = AccCol::Generic(accs);
+    }
+
+    fn slot_to_acc(&self, slot: usize) -> Option<Acc> {
+        match self {
+            AccCol::Count(v) => v.get(slot).copied().map(Acc::Count),
+            AccCol::Sum(v) => v.get(slot).cloned().map(Acc::Sum),
+            AccCol::SumInOrder(v) => v.get(slot).copied().map(Acc::SumInOrder),
+            AccCol::AvgInOrder(v) => v.get(slot).copied().map(Acc::AvgInOrder),
+            AccCol::IntExtreme { want_min, best } => best.get(slot).copied().map(|b| {
+                let cell = b.map(|(x, pos)| (Cell::Int(x), pos));
+                if *want_min {
+                    Acc::Min(cell)
+                } else {
+                    Acc::Max(cell)
+                }
+            }),
+            AccCol::Generic(v) => v.get(slot).cloned(),
+        }
+    }
+
+    fn finish_slot(&self, slot: usize) -> Result<Cell> {
+        match self {
+            AccCol::Count(v) => {
+                let n = v.get(slot).copied().unwrap_or(0);
+                Ok(Cell::Int(i64::try_from(n).map_err(|_| overflow())?))
+            }
+            AccCol::Sum(v) => match v.get(slot) {
+                Some(s) => s.finish_sum(),
+                None => Ok(Cell::Null),
+            },
+            AccCol::SumInOrder(v) => match v.get(slot) {
+                Some(k) => k.finish(),
+                None => Ok(Cell::Null),
+            },
+            AccCol::AvgInOrder(v) => match v.get(slot) {
+                Some(k) => k.finish(),
+                None => Ok(Cell::Null),
+            },
+            AccCol::IntExtreme { best, .. } => Ok(best
+                .get(slot)
+                .and_then(|b| *b)
+                .map_or(Cell::Null, |(x, _)| Cell::Int(x))),
+            AccCol::Generic(v) => match v.get(slot) {
+                Some(a) => a.finish(),
+                None => Ok(Cell::Null),
+            },
+        }
+    }
+
+    fn merge_slot(&mut self, dst: usize, later: &AccCol, src: usize) -> Result<()> {
+        match (self, later) {
+            (AccCol::Count(a), AccCol::Count(b)) => {
+                if let (Some(x), Some(&y)) = (a.get_mut(dst), b.get(src)) {
+                    *x = x.checked_add(y).ok_or_else(overflow)?;
+                }
+                Ok(())
+            }
+            (AccCol::Sum(a), AccCol::Sum(b)) => {
+                if let (Some(x), Some(y)) = (a.get_mut(dst), b.get(src)) {
+                    x.merge(y)?;
+                }
+                Ok(())
+            }
+            (
+                AccCol::IntExtreme {
+                    want_min: wa,
+                    best: a,
+                },
+                AccCol::IntExtreme {
+                    want_min: wb,
+                    best: b,
+                },
+            ) if *wa == *wb => {
+                if let (Some(x), Some(&Some((val, pos)))) = (a.get_mut(dst), b.get(src)) {
+                    let take = match *x {
+                        None => true,
+                        Some((cur, at)) => {
+                            let o = val.cmp(&cur);
+                            if *wa {
+                                o.then(pos.cmp(&at)) == Ordering::Less
+                            } else {
+                                o.then(at.cmp(&pos)) == Ordering::Greater
+                            }
+                        }
+                    };
+                    if take {
+                        *x = Some((val, pos));
+                    }
+                }
+                Ok(())
+            }
+            (AccCol::Generic(a), AccCol::Generic(b)) => {
+                if let (Some(x), Some(y)) = (a.get_mut(dst), b.get(src)) {
+                    x.merge(y)?;
+                }
+                Ok(())
+            }
+            (me, other) => {
+                me.promote_to_generic();
+                let Some(later_acc) = other.slot_to_acc(src) else {
+                    return Ok(());
+                };
+                if let AccCol::Generic(a) = me {
+                    if let Some(x) = a.get_mut(dst) {
+                        x.merge(&later_acc)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn has_past_exact(&self) -> bool {
+        matches!(self, AccCol::Generic(v) if v.iter().any(Acc::past_exact))
+    }
+
+    fn has_midway_overflow(&self) -> bool {
+        match self {
+            AccCol::Sum(v) => v.iter().any(SumState::may_overflow_midway),
+            AccCol::Generic(v) => v.iter().any(Acc::may_overflow_midway),
+            AccCol::Count(_)
+            | AccCol::SumInOrder(_)
+            | AccCol::AvgInOrder(_)
+            | AccCol::IntExtreme { .. } => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IntGroups {
+    index: IntIndex,
+    null_slot: Option<u32>,
+    keys: Vec<Option<i64>>,
+    positions: Vec<u64>,
+    acc_cols: Vec<AccCol>,
+}
+
+impl IntGroups {
+    fn new(index: IntIndex, aggs: &[Agg]) -> Self {
+        Self {
+            index,
+            null_slot: None,
+            keys: Vec::new(),
+            positions: Vec::new(),
+            acc_cols: aggs.iter().map(|&a| AccCol::new(a)).collect(),
+        }
+    }
+
+    fn promote_index_to_hash(&mut self) {
+        if matches!(self.index, IntIndex::Hash(_)) {
+            return;
+        }
+        let mut map = FxHashMap::default();
+        map.reserve(self.keys.len());
+        for (slot, k) in self.keys.iter().enumerate() {
+            if let (Some(key), Ok(s)) = (*k, u32::try_from(slot)) {
+                map.insert(key, s);
+            }
+        }
+        self.index = IntIndex::Hash(map);
+    }
+
+    fn alloc_slot(
+        &mut self,
+        key: Option<i64>,
+        pos: u64,
+        q: &Query,
+        p_bytes: &mut usize,
+        charge: &mut Charge<'_>,
+    ) -> Result<u32> {
+        let slot = u32::try_from(self.keys.len()).map_err(|_| LimboError::OutOfMemory)?;
+        if slot == EMPTY_SLOT {
+            return Err(LimboError::OutOfMemory);
+        }
+        let bytes = int_group_bytes(q.aggs.len());
+        let total = p_bytes.checked_add(bytes).ok_or(LimboError::OutOfMemory)?;
+        charge(bytes, total)?;
+        *p_bytes = total;
+        self.keys.push(key);
+        self.positions.push(pos);
+        for (col, &a) in self.acc_cols.iter_mut().zip(&q.aggs) {
+            col.push_empty(a);
+        }
+        Ok(slot)
+    }
+
+    fn get_or_insert_null(
+        &mut self,
+        pos: u64,
+        q: &Query,
+        p_bytes: &mut usize,
+        charge: &mut Charge<'_>,
+    ) -> Result<u32> {
+        if let Some(s) = self.null_slot {
+            if let Some(at) = usize::try_from(s)
+                .ok()
+                .and_then(|i| self.positions.get_mut(i))
+            {
+                if pos < *at {
+                    *at = pos;
+                }
+            }
+            return Ok(s);
+        }
+        let s = self.alloc_slot(None, pos, q, p_bytes, charge)?;
+        self.null_slot = Some(s);
+        Ok(s)
+    }
+
+    fn get_or_insert_int(
+        &mut self,
+        key: i64,
+        pos: u64,
+        q: &Query,
+        p_bytes: &mut usize,
+        charge: &mut Charge<'_>,
+    ) -> Result<u32> {
+        if let IntIndex::Direct { min, slots } = &self.index {
+            if let Some(off) = direct_offset(key, *min, slots.len()) {
+                let existing = slots.get(off).copied().unwrap_or(EMPTY_SLOT);
+                if existing != EMPTY_SLOT {
+                    if let Some(at) = usize::try_from(existing)
+                        .ok()
+                        .and_then(|i| self.positions.get_mut(i))
+                    {
+                        if pos < *at {
+                            *at = pos;
+                        }
+                    }
+                    return Ok(existing);
+                }
+                let s = self.alloc_slot(Some(key), pos, q, p_bytes, charge)?;
+                if let IntIndex::Direct { slots, .. } = &mut self.index {
+                    if let Some(entry) = slots.get_mut(off) {
+                        *entry = s;
+                    }
+                }
+                return Ok(s);
+            }
+            self.promote_index_to_hash();
+        }
+        if let IntIndex::Hash(map) = &self.index {
+            if let Some(&existing) = map.get(&key) {
+                if let Some(at) = usize::try_from(existing)
+                    .ok()
+                    .and_then(|i| self.positions.get_mut(i))
+                {
+                    if pos < *at {
+                        *at = pos;
+                    }
+                }
+                return Ok(existing);
+            }
+        }
+        let s = self.alloc_slot(Some(key), pos, q, p_bytes, charge)?;
+        if let IntIndex::Hash(map) = &mut self.index {
+            map.insert(key, s);
+        }
+        Ok(s)
+    }
+
+    fn into_btree(self, map: &mut BTreeMap<Key, (u64, Vec<Acc>)>) {
+        for (slot, (k, pos)) in self.keys.into_iter().zip(self.positions).enumerate() {
+            let cell = k.map_or(Cell::Null, Cell::Int);
+            let mut accs = Vec::with_capacity(self.acc_cols.len());
+            for col in &self.acc_cols {
+                if let Some(acc) = col.slot_to_acc(slot) {
+                    accs.push(acc);
+                }
+            }
+            map.insert(Key(vec![cell]), (pos, accs));
+        }
+    }
+
+    fn finish_rows(self) -> Result<Vec<Vec<Cell>>> {
+        let mut out = Vec::with_capacity(self.keys.len());
+        let emit =
+            |slot: usize, key: Cell, cols: &[AccCol], out: &mut Vec<Vec<Cell>>| -> Result<()> {
+                let mut row = Vec::with_capacity(cols.len().saturating_add(1));
+                row.push(key);
+                for col in cols {
+                    row.push(col.finish_slot(slot)?);
+                }
+                out.push(row);
+                Ok(())
+            };
+        if let Some(s) = self.null_slot.and_then(|s| usize::try_from(s).ok()) {
+            emit(s, Cell::Null, &self.acc_cols, &mut out)?;
+        }
+        match self.index {
+            IntIndex::Direct { slots, .. } => {
+                // Direct table entries are already in strictly ascending `i64` key order.
+                for &s in &slots {
+                    if s == EMPTY_SLOT {
+                        continue;
+                    }
+                    if let (Ok(slot), Some(Some(k))) = (
+                        usize::try_from(s),
+                        usize::try_from(s).ok().and_then(|i| self.keys.get(i)),
+                    ) {
+                        emit(slot, Cell::Int(*k), &self.acc_cols, &mut out)?;
+                    }
+                }
+            }
+            IntIndex::Hash(_) => {
+                let mut pairs: Vec<(i64, usize)> = self
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, k)| k.map(|key| (key, slot)))
+                    .collect();
+                pairs.sort_unstable_by_key(|&(k, _)| k);
+                for (k, slot) in pairs {
+                    emit(slot, Cell::Int(k), &self.acc_cols, &mut out)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Explicit state machine for a [`Partial`]'s accumulated groups (`no-implicit-states`).
+#[derive(Clone, Debug, Default)]
+enum Groups {
+    #[default]
+    Empty,
+    Ungrouped {
+        pos: u64,
+        accs: Vec<Acc>,
+    },
+    IntKeys(IntGroups),
+    Generic(BTreeMap<Key, (u64, Vec<Acc>)>),
+}
+
 /// A worker's state: its groups, their bytes, and its counts.
 #[derive(Clone, Debug, Default)]
 pub struct Partial {
     /// Each group's accumulators and the position of the row its key came from: of keys equal
     /// under [`order`] (an integer and an equal real), the earliest row's is kept.
-    groups: BTreeMap<Key, (u64, Vec<Acc>)>,
+    groups: Groups,
     bytes: usize,
     pub counts: Counts,
+}
+
+impl Partial {
+    fn has_past_exact(&self) -> bool {
+        match &self.groups {
+            Groups::Empty => false,
+            Groups::Ungrouped { accs, .. } => accs.iter().any(Acc::past_exact),
+            Groups::IntKeys(ig) => ig.acc_cols.iter().any(AccCol::has_past_exact),
+            Groups::Generic(map) => map
+                .values()
+                .any(|(_, accs)| accs.iter().any(Acc::past_exact)),
+        }
+    }
+
+    fn has_midway_overflow(&self) -> bool {
+        match &self.groups {
+            Groups::Empty => false,
+            Groups::Ungrouped { accs, .. } => accs.iter().any(Acc::may_overflow_midway),
+            Groups::IntKeys(ig) => ig.acc_cols.iter().any(AccCol::has_midway_overflow),
+            Groups::Generic(map) => map
+                .values()
+                .any(|(_, accs)| accs.iter().any(Acc::may_overflow_midway)),
+        }
+    }
+}
+
+fn promote_to_generic(p: &mut Partial) {
+    if matches!(p.groups, Groups::Generic(_)) {
+        return;
+    }
+    let prev = std::mem::replace(&mut p.groups, Groups::Empty);
+    let mut map = BTreeMap::new();
+    match prev {
+        Groups::Empty => {}
+        Groups::Ungrouped { pos, accs } => {
+            map.insert(Key(Vec::new()), (pos, accs));
+        }
+        Groups::IntKeys(ig) => {
+            ig.into_btree(&mut map);
+        }
+        Groups::Generic(existing) => {
+            map = existing;
+        }
+    }
+    p.groups = Groups::Generic(map);
 }
 
 fn key_bytes(k: &Key, aggs: usize) -> usize {
@@ -1283,6 +2145,37 @@ fn within(q: &Query) -> impl FnMut(usize, usize) -> Result<()> + '_ {
     }
 }
 
+/// The single ungrouped accumulator vector, created and charged once per query.
+fn ungrouped<'p>(
+    q: &Query,
+    p: &'p mut Partial,
+    pos: u64,
+    charge: &mut Charge<'_>,
+) -> Result<&'p mut Vec<Acc>> {
+    if matches!(p.groups, Groups::Empty) {
+        let bytes = q.aggs.len().saturating_mul(std::mem::size_of::<Acc>());
+        let total = p.bytes.checked_add(bytes).ok_or(LimboError::OutOfMemory)?;
+        charge(bytes, total)?;
+        p.bytes = total;
+        let accs = q.aggs.iter().map(|a| Acc::new(*a)).collect();
+        p.groups = Groups::Ungrouped { pos, accs };
+    }
+    if !matches!(p.groups, Groups::Ungrouped { .. }) {
+        return group(q, p, Key(Vec::new()), pos, charge);
+    }
+    match &mut p.groups {
+        Groups::Ungrouped { pos: at, accs } => {
+            if pos < *at {
+                *at = pos;
+            }
+            Ok(accs)
+        }
+        _ => Err(LimboError::InternalError(
+            "column scan: ungrouped state expected".into(),
+        )),
+    }
+}
+
 /// The group `key`'s accumulators (its key from the row at `pos`), made and charged when new.
 fn group<'p>(
     q: &Query,
@@ -1291,12 +2184,18 @@ fn group<'p>(
     pos: u64,
     charge: &mut Charge<'_>,
 ) -> Result<&'p mut Vec<Acc>> {
-    match p.groups.get(&key).map(|(at, _)| *at) {
+    promote_to_generic(p);
+    let Groups::Generic(map) = &mut p.groups else {
+        return Err(LimboError::InternalError(
+            "column scan: generic groups expected".into(),
+        ));
+    };
+    match map.get(&key).map(|(at, _)| *at) {
         Some(at) if pos >= at => {}
         Some(_) => {
             // An earlier row's equal key: it becomes the group's key.
-            if let Some((_, (_, accs))) = p.groups.remove_entry(&key) {
-                p.groups.insert(key.clone(), (pos, accs));
+            if let Some((_, (_, accs))) = map.remove_entry(&key) {
+                map.insert(key.clone(), (pos, accs));
             }
         }
         None => {
@@ -1305,31 +2204,73 @@ fn group<'p>(
             charge(bytes, total)?;
             p.bytes = total;
             let accs = q.aggs.iter().map(|a| Acc::new(*a)).collect();
-            p.groups.insert(key.clone(), (pos, accs));
+            map.insert(key.clone(), (pos, accs));
         }
     }
-    p.groups
-        .get_mut(&key)
+    map.get_mut(&key)
         .map(|(_, accs)| accs)
         .ok_or_else(|| LimboError::InternalError("column scan: a group just made is gone".into()))
 }
 
-fn finish(q: &Query, mut p: Partial) -> Result<Vec<Vec<Cell>>> {
-    if q.group.is_empty() && p.groups.is_empty() {
-        p.groups.insert(
-            Key(Vec::new()),
-            (0, q.aggs.iter().map(|a| Acc::new(*a)).collect()),
-        );
-    }
-    let mut out = Vec::with_capacity(p.groups.len());
-    for (k, (_, accs)) in p.groups {
-        let mut row = k.0;
-        for a in &accs {
-            row.push(a.finish()?);
+fn finish(q: &Query, p: Partial) -> Result<Vec<Vec<Cell>>> {
+    match p.groups {
+        Groups::Empty => {
+            if q.group.is_empty() {
+                let mut row = Vec::with_capacity(q.aggs.len());
+                for a in &q.aggs {
+                    row.push(Acc::new(*a).finish()?);
+                }
+                Ok(vec![row])
+            } else {
+                Ok(Vec::new())
+            }
         }
-        out.push(row);
+        Groups::Ungrouped { accs, .. } => {
+            let mut row = Vec::with_capacity(accs.len());
+            for a in &accs {
+                row.push(a.finish()?);
+            }
+            Ok(vec![row])
+        }
+        Groups::IntKeys(ig) => ig.finish_rows(),
+        Groups::Generic(mut map) => {
+            if q.group.is_empty() && map.is_empty() {
+                map.insert(
+                    Key(Vec::new()),
+                    (0, q.aggs.iter().map(|a| Acc::new(*a)).collect()),
+                );
+            }
+            let mut out = Vec::with_capacity(map.len());
+            for (k, (_, accs)) in map {
+                let mut row = k.0;
+                for a in &accs {
+                    row.push(a.finish()?);
+                }
+                out.push(row);
+            }
+            Ok(out)
+        }
     }
-    Ok(out)
+}
+
+/// Which rows of a granule pass key bounds and filters.
+enum Selection<'a> {
+    /// Every row in `range` (`range.end <= g.rows`) is selected — zero mask allocation.
+    Range(Range<usize>),
+    /// Row `range.start + off` is selected iff `mask[off]` is true.
+    Mask {
+        range: Range<usize>,
+        mask: &'a [bool],
+    },
+}
+
+impl<'a> Selection<'a> {
+    fn range(&self) -> Range<usize> {
+        match self {
+            Selection::Range(r) => r.clone(),
+            Selection::Mask { range, .. } => range.clone(),
+        }
+    }
 }
 
 /// A statement over a scan's granules, run granule range by granule range into partial states
@@ -1351,17 +2292,37 @@ impl Plan<'_> {
 
     /// Folds granules `range` into `p`, its groups charged to [`Query::budget`].
     pub fn run(&self, range: Range<usize>, p: &mut Partial) -> Result<()> {
-        self.fold(range, p, &mut within(self.query))
+        self.fold(range, p, None, &mut within(self.query))
     }
 
-    fn fold(&self, range: Range<usize>, p: &mut Partial, charge: &mut Charge<'_>) -> Result<()> {
+    fn fold(
+        &self,
+        range: Range<usize>,
+        p: &mut Partial,
+        shared_budget: Option<&MemoryBudget>,
+        charge: &mut Charge<'_>,
+    ) -> Result<()> {
         let q = self.query;
         let Some(granules) = self.granules.get(range) else {
             return Err(LimboError::InternalError(
                 "column scan: a granule range past the scan".into(),
             ));
         };
+        let granules = if q.keys.is_full() || granules.is_empty() {
+            granules
+        } else {
+            let g_lo = granules.partition_point(|pl| q.keys.below_lo(&pl.granule.last));
+            let tail = granules.get(g_lo..).unwrap_or(&[]);
+            let g_hi = tail.partition_point(|pl| !q.keys.above_hi(&pl.granule.first));
+            let skipped = g_lo.saturating_add(tail.len().saturating_sub(g_hi));
+            p.counts.skipped = p
+                .counts
+                .skipped
+                .saturating_add(u64::try_from(skipped).unwrap_or(u64::MAX));
+            tail.get(..g_hi).unwrap_or(&[])
+        };
         let mut sel = Vec::new();
+        let mut row_slots = Vec::new();
         for placed in granules {
             let g = &*placed.granule;
             if q.keys.excludes(&g.first, &g.last) || q.filters.iter().any(|f| f.excludes(g)) {
@@ -1373,31 +2334,67 @@ impl Plan<'_> {
                 .counts
                 .rows
                 .saturating_add(u64::try_from(g.rows).unwrap_or(u64::MAX));
-            sel.clear();
-            sel.resize(g.rows, true);
-            if !q.keys.covers(&g.first, &g.last) {
-                for (i, s) in sel.iter_mut().enumerate() {
-                    *s = g.keys.get(i).is_some_and(|k| q.keys.contains(k));
+            let row_range = q.keys.row_range(g);
+            if row_range.is_empty() {
+                continue;
+            }
+            let (selection, selected) = if q.filters.is_empty() {
+                let n = row_range.len();
+                (Selection::Range(row_range), n)
+            } else {
+                sel.clear();
+                sel.resize(row_range.len(), true);
+                for f in &q.filters {
+                    f.apply_range(g, row_range.clone(), &mut sel);
                 }
-            }
-            for f in &q.filters {
-                f.apply(g, &mut sel);
-            }
-            let selected = sel.iter().filter(|s| **s).count();
+                let n = sel
+                    .iter()
+                    .fold(0usize, |acc, &b| acc.saturating_add(usize::from(b)));
+                (
+                    Selection::Mask {
+                        range: row_range,
+                        mask: &sel,
+                    },
+                    n,
+                )
+            };
             p.counts.selected = p
                 .counts
                 .selected
                 .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
+            if selected == 0 {
+                continue;
+            }
             let at = u64::try_from(placed.at).unwrap_or(u64::MAX);
-            if q.in_row_order() {
-                fold_in_order(q, g, &sel, at, p, charge)?;
-            } else if q.group.is_empty() {
-                let accs = group(q, p, Key(Vec::new()), at, charge)?;
-                for (acc, a) in accs.iter_mut().zip(&q.aggs) {
-                    fold_vector(acc, *a, g, &sel, selected, at)?;
+            if q.group.is_empty() {
+                fold_ungrouped(q, g, &selection, selected, at, p, charge)?;
+            } else if let [group_col] = q.group.as_slice() {
+                let is_int_or_missing = g
+                    .columns
+                    .get(*group_col)
+                    .is_none_or(|v| matches!(v.data, Data::Int(_)));
+                if is_int_or_missing && !matches!(p.groups, Groups::Generic(_)) {
+                    let live_used = shared_budget.map_or(p.bytes, MemoryBudget::used);
+                    let remaining_budget = q.budget.saturating_sub(live_used.max(p.bytes));
+                    let ctx = IntFoldCtx {
+                        group_col: *group_col,
+                        selected,
+                        at,
+                        remaining_budget,
+                    };
+                    fold_int_groups(q, g, &selection, ctx, p, &mut row_slots, charge)?;
+                } else {
+                    promote_to_generic(p);
+                    if q.in_row_order() {
+                        fold_in_order_generic(q, g, &selection, at, p, charge)?;
+                    } else {
+                        fold_groups_generic(q, g, &selection, at, p, charge)?;
+                    }
                 }
+            } else if q.in_row_order() {
+                fold_in_order_generic(q, g, &selection, at, p, charge)?;
             } else {
-                fold_groups(q, g, &sel, at, p, charge)?;
+                fold_groups_generic(q, g, &selection, at, p, charge)?;
             }
         }
         Ok(())
@@ -1416,13 +2413,80 @@ impl Plan<'_> {
         charge: &mut Charge<'_>,
     ) -> Result<()> {
         into.counts.merge(&later.counts);
-        for (k, (pos, accs)) in later.groups {
-            let mine = group(self.query, into, k, pos, charge)?;
-            for (a, b) in mine.iter_mut().zip(&accs) {
-                a.merge(b)?;
+        if matches!(later.groups, Groups::Empty) {
+            return Ok(());
+        }
+        if matches!(into.groups, Groups::Empty) {
+            if later.bytes > 0 {
+                let total = into
+                    .bytes
+                    .checked_add(later.bytes)
+                    .ok_or(LimboError::OutOfMemory)?;
+                charge(later.bytes, total)?;
+                into.bytes = total;
+            }
+            into.groups = later.groups;
+            return Ok(());
+        }
+        match (&mut into.groups, later.groups) {
+            (
+                Groups::Ungrouped {
+                    pos: dst_pos,
+                    accs: dst_accs,
+                },
+                Groups::Ungrouped {
+                    pos: src_pos,
+                    accs: src_accs,
+                },
+            ) => {
+                if src_pos < *dst_pos {
+                    *dst_pos = src_pos;
+                }
+                for (a, b) in dst_accs.iter_mut().zip(&src_accs) {
+                    a.merge(b)?;
+                }
+                Ok(())
+            }
+            (Groups::IntKeys(dst), Groups::IntKeys(src)) => {
+                let p_bytes = &mut into.bytes;
+                for (src_slot, (key_opt, pos)) in src.keys.iter().zip(&src.positions).enumerate() {
+                    let dst_slot_u32 = match *key_opt {
+                        None => dst.get_or_insert_null(*pos, self.query, p_bytes, charge)?,
+                        Some(k) => dst.get_or_insert_int(k, *pos, self.query, p_bytes, charge)?,
+                    };
+                    let dst_slot = usize::try_from(dst_slot_u32).map_err(|_| {
+                        LimboError::InternalError("column scan: slot index overflow".into())
+                    })?;
+                    for (dst_col, src_col) in dst.acc_cols.iter_mut().zip(&src.acc_cols) {
+                        dst_col.merge_slot(dst_slot, src_col, src_slot)?;
+                    }
+                }
+                Ok(())
+            }
+            (_, other) => {
+                promote_to_generic(into);
+                let mut later_map = BTreeMap::new();
+                match other {
+                    Groups::Empty => {}
+                    Groups::Ungrouped { pos, accs } => {
+                        later_map.insert(Key(Vec::new()), (pos, accs));
+                    }
+                    Groups::IntKeys(ig) => {
+                        ig.into_btree(&mut later_map);
+                    }
+                    Groups::Generic(m) => {
+                        later_map = m;
+                    }
+                }
+                for (k, (pos, accs)) in later_map {
+                    let mine = group(self.query, into, k, pos, charge)?;
+                    for (a, b) in mine.iter_mut().zip(&accs) {
+                        a.merge(b)?;
+                    }
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     /// The statement's rows: each group's key columns, then its aggregates, groups in key order.
@@ -1445,19 +2509,12 @@ impl Plan<'_> {
             });
         }
         let (p, stats) = morsel::execute(self, mode, costs, budget)?;
-        if sums != crate::RealSums::Exact
-            && p.groups
-                .values()
-                .any(|(_, accs)| accs.iter().any(Acc::past_exact))
-        {
+        if sums != crate::RealSums::Exact && p.has_past_exact() {
             return Err(MorselError::Unsupported {
                 kind: "an average past a double's exact integers",
             });
         }
-        if p.groups
-            .values()
-            .any(|(_, accs)| accs.iter().any(Acc::may_overflow_midway))
-        {
+        if p.has_midway_overflow() {
             return Err(MorselError::Unsupported {
                 kind: "an integer sum that may overflow midway",
             });
@@ -1496,7 +2553,7 @@ impl Pipeline for Plan<'_> {
         budget: &MemoryBudget,
     ) -> std::result::Result<(), MorselError> {
         let mut refused = None;
-        let done = self.fold(rows, partial, &mut |bytes, _| {
+        let done = self.fold(rows, partial, Some(budget), &mut |bytes, _| {
             budget.charge(bytes).map_err(|e| {
                 refused = Some(e);
                 LimboError::OutOfMemory
@@ -1538,43 +2595,1850 @@ fn morsel_error(e: LimboError) -> MorselError {
     }
 }
 
-/// Folds a granule's selected rows into their groups (T-CS.4.1). One pass over the group columns
-/// gives each selected row its group's slot in the granule (keys equal under [`order`] share one,
-/// the earliest row's key kept); each aggregate then folds its whole column vector by slot, and
-/// each group is looked up in the partial once a granule, from its earliest row. The slots are
-/// bounded by the granule's rows. `at` is the position of the granule's first row.
-fn fold_groups(
+#[derive(Clone, Copy)]
+struct IntFoldCtx {
+    group_col: usize,
+    selected: usize,
+    at: u64,
+    remaining_budget: usize,
+}
+
+#[inline(always)]
+fn cmp_int_when(op: CmpOp, x: i64, value: i64) -> bool {
+    match op {
+        CmpOp::Lt => x < value,
+        CmpOp::Le => x <= value,
+        CmpOp::Eq => x == value,
+        CmpOp::Ne => x != value,
+        CmpOp::Gt => x > value,
+        CmpOp::Ge => x >= value,
+    }
+}
+
+fn count_when_int(ws: &[i64], when: When) -> usize {
+    match when {
+        When::Truthy(_) => ws
+            .iter()
+            .fold(0usize, |n, &x| n.saturating_add(usize::from(x != 0))),
+        When::Compare { op, value, .. } => match op {
+            CmpOp::Lt => ws
+                .iter()
+                .fold(0usize, |n, &x| n.saturating_add(usize::from(x < value))),
+            CmpOp::Le => ws
+                .iter()
+                .fold(0usize, |n, &x| n.saturating_add(usize::from(x <= value))),
+            CmpOp::Eq => ws
+                .iter()
+                .fold(0usize, |n, &x| n.saturating_add(usize::from(x == value))),
+            CmpOp::Ne => ws
+                .iter()
+                .fold(0usize, |n, &x| n.saturating_add(usize::from(x != value))),
+            CmpOp::Gt => ws
+                .iter()
+                .fold(0usize, |n, &x| n.saturating_add(usize::from(x > value))),
+            CmpOp::Ge => ws
+                .iter()
+                .fold(0usize, |n, &x| n.saturating_add(usize::from(x >= value))),
+        },
+    }
+}
+
+/// Folds a single ungrouped `SUM(CASE ...)` over `sel` using typed column slices when the `WHEN`
+/// and `THEN`/`ELSE` arms are non-null `Int`/`Real` columns, falling back to `case_value`.
+fn fold_case_ungrouped(
+    acc: &mut Acc,
+    k: Case,
+    g: &Granule,
+    sel: &Selection<'_>,
+    at: u64,
+) -> Result<()> {
+    let when_col = match k.when {
+        When::Truthy(c) | When::Compare { column: c, .. } => c,
+    };
+    if let Selection::Range(range) = sel {
+        if let Some(wv) = g.columns.get(when_col) {
+            if wv.valid.is_none() {
+                if let Data::Int(ws_all) = &wv.data {
+                    if let Some(ws) = ws_all.get(range.clone()) {
+                        match (k.then, k.otherwise) {
+                            (Arm::Integer(a), Arm::Integer(b)) => {
+                                let hits = count_when_int(ws, k.when);
+                                let misses = ws.len().saturating_sub(hits);
+                                let fast_done = match acc {
+                                    Acc::SumInOrder(kbn) => {
+                                        kbn.try_add_int_counts(hits, misses, a, b)?
+                                    }
+                                    Acc::Sum(sum) => sum.try_add_int_counts(hits, misses, a, b)?,
+                                    _ => false,
+                                };
+                                if fast_done {
+                                    return Ok(());
+                                }
+                                for &w in ws {
+                                    let holds = match k.when {
+                                        When::Truthy(_) => w != 0,
+                                        When::Compare { op, value, .. } => {
+                                            cmp_int_when(op, w, value)
+                                        }
+                                    };
+                                    let val = if holds { a } else { b };
+                                    match acc {
+                                        Acc::SumInOrder(kbn) => kbn.step_int(val)?,
+                                        Acc::Sum(sum) => sum.fold_int(val)?,
+                                        _ => acc.fold(&Cell::Int(val), at)?,
+                                    }
+                                }
+                                return Ok(());
+                            }
+                            (Arm::Column(tc), Arm::Integer(b)) => {
+                                if let Some(tv) = g.columns.get(tc).filter(|v| v.valid.is_none()) {
+                                    match &tv.data {
+                                        Data::Real(rs_all) => {
+                                            if let Some(rs) = rs_all.get(range.clone()) {
+                                                fold_case_int_when_real_then(
+                                                    acc, k.when, ws, rs, b, true,
+                                                )?;
+                                                return Ok(());
+                                            }
+                                        }
+                                        Data::Int(is_all) => {
+                                            if let Some(is) = is_all.get(range.clone()) {
+                                                fold_case_int_when_int_then(
+                                                    acc, k.when, ws, is, b, true,
+                                                )?;
+                                                return Ok(());
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            (Arm::Integer(a), Arm::Column(oc)) => {
+                                if let Some(ov) = g.columns.get(oc).filter(|v| v.valid.is_none()) {
+                                    match &ov.data {
+                                        Data::Real(rs_all) => {
+                                            if let Some(rs) = rs_all.get(range.clone()) {
+                                                fold_case_int_when_real_then(
+                                                    acc, k.when, ws, rs, a, false,
+                                                )?;
+                                                return Ok(());
+                                            }
+                                        }
+                                        Data::Int(is_all) => {
+                                            if let Some(is) = is_all.get(range.clone()) {
+                                                fold_case_int_when_int_then(
+                                                    acc, k.when, ws, is, a, false,
+                                                )?;
+                                                return Ok(());
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            (Arm::Column(_), Arm::Column(_)) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pos = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
+    match sel {
+        Selection::Range(range) => {
+            for i in range.clone() {
+                acc.fold(&case_value(k, |c| g.cell(c, i))?, pos(i))?;
+            }
+        }
+        Selection::Mask { range, mask } => {
+            for (off, &keep) in mask.iter().enumerate() {
+                if keep {
+                    let i = range.start.saturating_add(off);
+                    acc.fold(&case_value(k, |c| g.cell(c, i))?, pos(i))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fold_case_int_when_real_then(
+    acc: &mut Acc,
+    when: When,
+    ws: &[i64],
+    rs: &[f64],
+    int_arm: i64,
+    col_on_true: bool,
+) -> Result<()> {
+    match acc {
+        Acc::SumInOrder(kbn) => {
+            for (&w, &r) in ws.iter().zip(rs) {
+                let holds = match when {
+                    When::Truthy(_) => w != 0,
+                    When::Compare { op, value, .. } => cmp_int_when(op, w, value),
+                };
+                if holds == col_on_true {
+                    kbn.step_real(r)?;
+                } else {
+                    kbn.step_int(int_arm)?;
+                }
+            }
+        }
+        Acc::Sum(sum) => {
+            for (&w, &r) in ws.iter().zip(rs) {
+                let holds = match when {
+                    When::Truthy(_) => w != 0,
+                    When::Compare { op, value, .. } => cmp_int_when(op, w, value),
+                };
+                if holds == col_on_true {
+                    sum.fold_real(r)?;
+                } else {
+                    sum.fold_int(int_arm)?;
+                }
+            }
+        }
+        _ => {
+            for (&w, &r) in ws.iter().zip(rs) {
+                let holds = match when {
+                    When::Truthy(_) => w != 0,
+                    When::Compare { op, value, .. } => cmp_int_when(op, w, value),
+                };
+                let cell = if holds == col_on_true {
+                    Cell::Real(r)
+                } else {
+                    Cell::Int(int_arm)
+                };
+                acc.fold(&cell, 0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fold_case_int_when_int_then(
+    acc: &mut Acc,
+    when: When,
+    ws: &[i64],
+    is: &[i64],
+    int_arm: i64,
+    col_on_true: bool,
+) -> Result<()> {
+    match acc {
+        Acc::SumInOrder(kbn) => {
+            for (&w, &x) in ws.iter().zip(is) {
+                let holds = match when {
+                    When::Truthy(_) => w != 0,
+                    When::Compare { op, value, .. } => cmp_int_when(op, w, value),
+                };
+                let val = if holds == col_on_true { x } else { int_arm };
+                kbn.step_int(val)?;
+            }
+        }
+        Acc::Sum(sum) => {
+            for (&w, &x) in ws.iter().zip(is) {
+                let holds = match when {
+                    When::Truthy(_) => w != 0,
+                    When::Compare { op, value, .. } => cmp_int_when(op, w, value),
+                };
+                let val = if holds == col_on_true { x } else { int_arm };
+                sum.fold_int(val)?;
+            }
+        }
+        _ => {
+            for (&w, &x) in ws.iter().zip(is) {
+                let holds = match when {
+                    When::Truthy(_) => w != 0,
+                    When::Compare { op, value, .. } => cmp_int_when(op, w, value),
+                };
+                let val = if holds == col_on_true { x } else { int_arm };
+                acc.fold(&Cell::Int(val), 0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Folds all aggregates of an ungrouped query (`q.group.is_empty()`) over one granule: resolves
+/// the global accumulator ONCE per granule and folds typed slices directly in exact row order.
+fn fold_ungrouped(
     q: &Query,
     g: &Granule,
-    sel: &[bool],
+    sel: &Selection<'_>,
+    selected: usize,
     at: u64,
     p: &mut Partial,
     charge: &mut Charge<'_>,
 ) -> Result<()> {
+    let first_row = match sel {
+        Selection::Range(r) => r.start,
+        Selection::Mask { range, mask } => range
+            .start
+            .saturating_add(mask.iter().position(|&b| b).unwrap_or(0)),
+    };
+    let first_pos = at.saturating_add(u64::try_from(first_row).unwrap_or(u64::MAX));
+    let accs = ungrouped(q, p, first_pos, charge)?;
+    for (acc, &a) in accs.iter_mut().zip(&q.aggs) {
+        fold_ungrouped_agg(acc, a, g, sel, selected, at)?;
+    }
+    Ok(())
+}
+
+fn fold_ungrouped_agg(
+    acc: &mut Acc,
+    a: Agg,
+    g: &Granule,
+    sel: &Selection<'_>,
+    selected: usize,
+    at: u64,
+) -> Result<()> {
+    match a {
+        Agg::Count => {
+            if let Acc::Count(n) = acc {
+                *n = n
+                    .checked_add(u64::try_from(selected).map_err(|_| overflow())?)
+                    .ok_or_else(overflow)?;
+            }
+            return Ok(());
+        }
+        Agg::SumCase(k) | Agg::SumCaseInOrder(k) => {
+            return fold_case_ungrouped(acc, k, g, sel, at);
+        }
+        _ => {}
+    }
+    let Some(c) = a.col() else {
+        return Ok(());
+    };
+    let Some(v) = g.columns.get(c) else {
+        return Ok(());
+    };
+    let range = sel.range();
     let pos = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
-    let mut local: BTreeMap<Key, usize> = BTreeMap::new();
-    // Each slot's earliest row.
-    let mut first: Vec<usize> = Vec::new();
-    let mut slots: Vec<Option<usize>> = vec![None; sel.len()];
-    for ((i, s), slot) in sel.iter().enumerate().zip(slots.iter_mut()) {
-        if !*s {
+    match (acc, &v.data) {
+        (Acc::Count(n), _) => {
+            let k = match (&v.valid, sel) {
+                (None, _) => selected,
+                (Some(_), Selection::Range(r)) if r.start == 0 && r.end == g.rows => g
+                    .summaries
+                    .get(c)
+                    .map_or(0, |s| g.rows.saturating_sub(s.nulls)),
+                (Some(valid), Selection::Range(r)) => valid.get(r.clone()).map_or(0, |vs| {
+                    vs.iter()
+                        .fold(0usize, |acc, &ok| acc.saturating_add(usize::from(ok)))
+                }),
+                (Some(valid), Selection::Mask { range: r, mask }) => {
+                    valid.get(r.clone()).map_or(0, |vs| {
+                        mask.iter().zip(vs).fold(0usize, |acc, (&s, &ok)| {
+                            acc.saturating_add(usize::from(s && ok))
+                        })
+                    })
+                }
+            };
+            *n = n
+                .checked_add(u64::try_from(k).map_err(|_| overflow())?)
+                .ok_or_else(overflow)?;
+        }
+        (Acc::SumInOrder(kbn), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match (&v.valid, sel) {
+                    (None, Selection::Range(_)) => {
+                        for &x in xs {
+                            kbn.step_real(x)?;
+                        }
+                    }
+                    (Some(valid), Selection::Range(_)) => {
+                        if let Some(vs) = valid.get(range) {
+                            for (&x, &ok) in xs.iter().zip(vs) {
+                                if ok {
+                                    kbn.step_real(x)?;
+                                }
+                            }
+                        }
+                    }
+                    (None, Selection::Mask { mask, .. }) => {
+                        for (&x, &keep) in xs.iter().zip(*mask) {
+                            if keep {
+                                kbn.step_real(x)?;
+                            }
+                        }
+                    }
+                    (Some(valid), Selection::Mask { mask, .. }) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
+                                if keep && ok {
+                                    kbn.step_real(x)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Acc::SumInOrder(kbn), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match (&v.valid, sel) {
+                    (None, Selection::Range(_)) => {
+                        for &x in xs {
+                            kbn.step_int(x)?;
+                        }
+                    }
+                    (Some(valid), Selection::Range(_)) => {
+                        if let Some(vs) = valid.get(range) {
+                            for (&x, &ok) in xs.iter().zip(vs) {
+                                if ok {
+                                    kbn.step_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    (None, Selection::Mask { mask, .. }) => {
+                        for (&x, &keep) in xs.iter().zip(*mask) {
+                            if keep {
+                                kbn.step_int(x)?;
+                            }
+                        }
+                    }
+                    (Some(valid), Selection::Mask { mask, .. }) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
+                                if keep && ok {
+                                    kbn.step_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Acc::AvgInOrder(kbn), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match (&v.valid, sel) {
+                    (None, Selection::Range(_)) => {
+                        for &x in xs {
+                            kbn.step_real(x)?;
+                        }
+                    }
+                    (Some(valid), Selection::Range(_)) => {
+                        if let Some(vs) = valid.get(range) {
+                            for (&x, &ok) in xs.iter().zip(vs) {
+                                if ok {
+                                    kbn.step_real(x)?;
+                                }
+                            }
+                        }
+                    }
+                    (None, Selection::Mask { mask, .. }) => {
+                        for (&x, &keep) in xs.iter().zip(*mask) {
+                            if keep {
+                                kbn.step_real(x)?;
+                            }
+                        }
+                    }
+                    (Some(valid), Selection::Mask { mask, .. }) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
+                                if keep && ok {
+                                    kbn.step_real(x)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Acc::AvgInOrder(kbn), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match (&v.valid, sel) {
+                    (None, Selection::Range(_)) => {
+                        for &x in xs {
+                            kbn.step_int(x)?;
+                        }
+                    }
+                    (Some(valid), Selection::Range(_)) => {
+                        if let Some(vs) = valid.get(range) {
+                            for (&x, &ok) in xs.iter().zip(vs) {
+                                if ok {
+                                    kbn.step_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    (None, Selection::Mask { mask, .. }) => {
+                        for (&x, &keep) in xs.iter().zip(*mask) {
+                            if keep {
+                                kbn.step_int(x)?;
+                            }
+                        }
+                    }
+                    (Some(valid), Selection::Mask { mask, .. }) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
+                                if keep && ok {
+                                    kbn.step_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Acc::Sum(sum), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match (&v.valid, sel) {
+                    (None, Selection::Range(_)) => {
+                        for &x in xs {
+                            sum.fold_int(x)?;
+                        }
+                    }
+                    (Some(valid), Selection::Range(_)) => {
+                        if let Some(vs) = valid.get(range) {
+                            for (&x, &ok) in xs.iter().zip(vs) {
+                                if ok {
+                                    sum.fold_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    (None, Selection::Mask { mask, .. }) => {
+                        for (&x, &keep) in xs.iter().zip(*mask) {
+                            if keep {
+                                sum.fold_int(x)?;
+                            }
+                        }
+                    }
+                    (Some(valid), Selection::Mask { mask, .. }) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
+                                if keep && ok {
+                                    sum.fold_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Acc::Sum(sum), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match (&v.valid, sel) {
+                    (None, Selection::Range(_)) => {
+                        for &x in xs {
+                            sum.fold_real(x)?;
+                        }
+                    }
+                    (Some(valid), Selection::Range(_)) => {
+                        if let Some(vs) = valid.get(range) {
+                            for (&x, &ok) in xs.iter().zip(vs) {
+                                if ok {
+                                    sum.fold_real(x)?;
+                                }
+                            }
+                        }
+                    }
+                    (None, Selection::Mask { mask, .. }) => {
+                        for (&x, &keep) in xs.iter().zip(*mask) {
+                            if keep {
+                                sum.fold_real(x)?;
+                            }
+                        }
+                    }
+                    (Some(valid), Selection::Mask { mask, .. }) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
+                                if keep && ok {
+                                    sum.fold_real(x)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Acc::Sum(_), Data::Text { .. }) => {}
+        (Acc::Avg { sum, magnitude }, Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                let mut add = |x: i64| -> Result<()> {
+                    *magnitude = magnitude
+                        .checked_add(u128::from(x.unsigned_abs()))
+                        .ok_or_else(overflow)?;
+                    sum.fold_int(x)
+                };
+                match (&v.valid, sel) {
+                    (None, Selection::Range(_)) => {
+                        for &x in xs {
+                            add(x)?;
+                        }
+                    }
+                    (Some(valid), Selection::Range(_)) => {
+                        if let Some(vs) = valid.get(range) {
+                            for (&x, &ok) in xs.iter().zip(vs) {
+                                if ok {
+                                    add(x)?;
+                                }
+                            }
+                        }
+                    }
+                    (None, Selection::Mask { mask, .. }) => {
+                        for (&x, &keep) in xs.iter().zip(*mask) {
+                            if keep {
+                                add(x)?;
+                            }
+                        }
+                    }
+                    (Some(valid), Selection::Mask { mask, .. }) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
+                                if keep && ok {
+                                    add(x)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Acc::Avg { sum, .. }, Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match (&v.valid, sel) {
+                    (None, Selection::Range(_)) => {
+                        for &x in xs {
+                            sum.fold_real(x)?;
+                        }
+                    }
+                    (Some(valid), Selection::Range(_)) => {
+                        if let Some(vs) = valid.get(range) {
+                            for (&x, &ok) in xs.iter().zip(vs) {
+                                if ok {
+                                    sum.fold_real(x)?;
+                                }
+                            }
+                        }
+                    }
+                    (None, Selection::Mask { mask, .. }) => {
+                        for (&x, &keep) in xs.iter().zip(*mask) {
+                            if keep {
+                                sum.fold_real(x)?;
+                            }
+                        }
+                    }
+                    (Some(valid), Selection::Mask { mask, .. }) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
+                                if keep && ok {
+                                    sum.fold_real(x)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Acc::Avg { .. }, Data::Text { .. }) => {}
+        (acc @ (Acc::Min(_) | Acc::Max(_)), Data::Int(xs)) if v.valid.is_none() => {
+            let want_min = matches!(acc, Acc::Min(_));
+            if let Some(xs) = xs.get(range.clone()) {
+                let mut best: Option<(i64, usize)> = None;
+                match sel {
+                    Selection::Range(_) => {
+                        if want_min {
+                            for (off, &x) in xs.iter().enumerate() {
+                                if best.is_none_or(|(b, _)| x < b) {
+                                    best = Some((x, range.start.saturating_add(off)));
+                                }
+                            }
+                        } else {
+                            for (off, &x) in xs.iter().enumerate() {
+                                if best.is_none_or(|(b, _)| x > b) {
+                                    best = Some((x, range.start.saturating_add(off)));
+                                }
+                            }
+                        }
+                    }
+                    Selection::Mask { mask, .. } => {
+                        if want_min {
+                            for (off, (&x, &keep)) in xs.iter().zip(*mask).enumerate() {
+                                if keep && best.is_none_or(|(b, _)| x < b) {
+                                    best = Some((x, range.start.saturating_add(off)));
+                                }
+                            }
+                        } else {
+                            for (off, (&x, &keep)) in xs.iter().zip(*mask).enumerate() {
+                                if keep && best.is_none_or(|(b, _)| x > b) {
+                                    best = Some((x, range.start.saturating_add(off)));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((val, idx)) = best {
+                    acc.fold(&Cell::Int(val), pos(idx))?;
+                }
+            }
+        }
+        (acc @ (Acc::Min(_) | Acc::Max(_)), Data::Real(xs)) if v.valid.is_none() => {
+            let want = if matches!(acc, Acc::Min(_)) {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+            if let Some(xs) = xs.get(range.clone()) {
+                let mut best: Option<(f64, usize)> = None;
+                match sel {
+                    Selection::Range(_) => {
+                        for (off, &x) in xs.iter().enumerate() {
+                            if best.is_none_or(|(b, _)| reals(x, b) == want) {
+                                best = Some((x, range.start.saturating_add(off)));
+                            }
+                        }
+                    }
+                    Selection::Mask { mask, .. } => {
+                        for (off, (&x, &keep)) in xs.iter().zip(*mask).enumerate() {
+                            if keep && best.is_none_or(|(b, _)| reals(x, b) == want) {
+                                best = Some((x, range.start.saturating_add(off)));
+                            }
+                        }
+                    }
+                }
+                if let Some((val, idx)) = best {
+                    acc.fold(&Cell::Real(val), pos(idx))?;
+                }
+            }
+        }
+        (acc @ (Acc::Min(_) | Acc::Max(_)), _) => {
+            let want_min = matches!(acc, Acc::Min(_));
+            let valid = |i: usize| v.is_valid(i);
+            let best = match sel {
+                Selection::Range(r) => extremes(
+                    v,
+                    r.clone().filter(|i| valid(*i)).map(|i| (i, 0)),
+                    1,
+                    want_min,
+                ),
+                Selection::Mask { range: r, mask } => extremes(
+                    v,
+                    mask.iter().enumerate().filter_map(|(off, &keep)| {
+                        let i = r.start.saturating_add(off);
+                        if keep && valid(i) {
+                            Some((i, 0))
+                        } else {
+                            None
+                        }
+                    }),
+                    1,
+                    want_min,
+                ),
+            };
+            match best {
+                Some(best) => {
+                    for i in best.into_iter().flatten() {
+                        acc.fold(&v.cell(i), pos(i))?;
+                    }
+                }
+                None => match sel {
+                    Selection::Range(r) => {
+                        for i in r.clone() {
+                            acc.fold(&v.cell(i), pos(i))?;
+                        }
+                    }
+                    Selection::Mask { range: r, mask } => {
+                        for (off, &keep) in mask.iter().enumerate() {
+                            if keep {
+                                let i = r.start.saturating_add(off);
+                                acc.fold(&v.cell(i), pos(i))?;
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        (acc, _) => match sel {
+            Selection::Range(r) => {
+                for i in r.clone() {
+                    acc.fold(&v.cell(i), pos(i))?;
+                }
+            }
+            Selection::Mask { range: r, mask } => {
+                for (off, &keep) in mask.iter().enumerate() {
+                    if keep {
+                        let i = r.start.saturating_add(off);
+                        acc.fold(&v.cell(i), pos(i))?;
+                    }
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+/// Folds a granule whose single `GROUP BY` column is `Data::Int` (or absent/all-NULL) into
+/// [`Groups::IntKeys`], preserving exact row order (KBN sums), exact `RealSums::Exact` sums,
+/// `NULL` groups, and exact `MemoryBudget` charging.
+fn fold_int_groups(
+    q: &Query,
+    g: &Granule,
+    sel: &Selection<'_>,
+    ctx: IntFoldCtx,
+    p: &mut Partial,
+    row_slots: &mut Vec<u32>,
+    charge: &mut Charge<'_>,
+) -> Result<()> {
+    let summary_bounds = g
+        .summaries
+        .get(ctx.group_col)
+        .and_then(|s| match (&s.min, &s.max) {
+            (Some(Cell::Int(lo)), Some(Cell::Int(hi))) => Some((*lo, *hi)),
+            _ => None,
+        });
+    if matches!(p.groups, Groups::Empty) {
+        let index = match summary_bounds.and_then(|(lo, hi)| {
+            direct_span(lo, hi, ctx.selected, ctx.remaining_budget).map(|span| (lo, span))
+        }) {
+            Some((min, span)) => IntIndex::Direct {
+                min,
+                slots: vec![EMPTY_SLOT; span],
+            },
+            None => IntIndex::Hash(FxHashMap::default()),
+        };
+        p.groups = Groups::IntKeys(IntGroups::new(index, &q.aggs));
+    }
+    let Groups::IntKeys(ig) = &mut p.groups else {
+        return Err(LimboError::InternalError(
+            "column scan: IntKeys state expected".into(),
+        ));
+    };
+
+    let range = sel.range();
+    let row_pos = |i: usize| ctx.at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
+    let Some(group_vec) = g.columns.get(ctx.group_col) else {
+        // Group column absent in this granule: every selected row belongs to the single NULL group.
+        let first_row = match sel {
+            Selection::Range(r) => r.start,
+            Selection::Mask { range: r, mask } => r
+                .start
+                .saturating_add(mask.iter().position(|&b| b).unwrap_or(0)),
+        };
+        let slot_u32 = ig.get_or_insert_null(row_pos(first_row), q, &mut p.bytes, charge)?;
+        let slot = usize::try_from(slot_u32)
+            .map_err(|_| LimboError::InternalError("column scan: slot overflow".into()))?;
+        return fold_int_single_slot(ig, slot, q, g, sel, ctx.selected, ctx.at);
+    };
+    let Data::Int(gs_all) = &group_vec.data else {
+        return Err(LimboError::InternalError(
+            "column scan: Int group column expected".into(),
+        ));
+    };
+    let Some(gs) = gs_all.get(range.clone()) else {
+        return Ok(());
+    };
+
+    // Fast direct-indexed path (zero `row_slots` allocation): contiguous `Selection::Range`,
+    // non-null `Int` group column, and `IntIndex::Direct` covers `[g_min, g_max]`.
+    let direct_covers = match (&ig.index, summary_bounds, &group_vec.valid, sel) {
+        (IntIndex::Direct { min, slots }, Some((lo, hi)), None, Selection::Range(_)) => {
+            direct_offset(lo, *min, slots.len()).is_some()
+                && direct_offset(hi, *min, slots.len()).is_some()
+        }
+        _ => false,
+    };
+    if direct_covers {
+        return fold_int_groups_direct(p, gs, range, ctx.at, q, g, charge);
+    }
+
+    // General IntGroups path (Hash, nullable Int keys, filtered Mask, or widening Direct):
+    // resolve each selected row's slot once into `row_slots`, then fold each aggregate column.
+    if let (IntIndex::Direct { min, slots }, Some((lo, hi))) = (&ig.index, summary_bounds) {
+        if direct_offset(lo, *min, slots.len()).is_none()
+            || direct_offset(hi, *min, slots.len()).is_none()
+        {
+            ig.promote_index_to_hash();
+        }
+    }
+    row_slots.clear();
+    row_slots.reserve(gs.len());
+    match (sel, &group_vec.valid) {
+        (Selection::Range(_), None) => {
+            for (off, &k) in gs.iter().enumerate() {
+                let s = ig.get_or_insert_int(
+                    k,
+                    row_pos(range.start.saturating_add(off)),
+                    q,
+                    &mut p.bytes,
+                    charge,
+                )?;
+                row_slots.push(s);
+            }
+        }
+        (Selection::Range(_), Some(valid)) => {
+            if let Some(vs) = valid.get(range.clone()) {
+                for (off, (&k, &ok)) in gs.iter().zip(vs).enumerate() {
+                    let pos = row_pos(range.start.saturating_add(off));
+                    let s = if ok {
+                        ig.get_or_insert_int(k, pos, q, &mut p.bytes, charge)?
+                    } else {
+                        ig.get_or_insert_null(pos, q, &mut p.bytes, charge)?
+                    };
+                    row_slots.push(s);
+                }
+            }
+        }
+        (Selection::Mask { mask, .. }, None) => {
+            for (off, (&k, &keep)) in gs.iter().zip(*mask).enumerate() {
+                if keep {
+                    let s = ig.get_or_insert_int(
+                        k,
+                        row_pos(range.start.saturating_add(off)),
+                        q,
+                        &mut p.bytes,
+                        charge,
+                    )?;
+                    row_slots.push(s);
+                } else {
+                    row_slots.push(EMPTY_SLOT);
+                }
+            }
+        }
+        (Selection::Mask { mask, .. }, Some(valid)) => {
+            if let Some(vs) = valid.get(range.clone()) {
+                for (off, ((&k, &keep), &ok)) in gs.iter().zip(*mask).zip(vs).enumerate() {
+                    if keep {
+                        let pos = row_pos(range.start.saturating_add(off));
+                        let s = if ok {
+                            ig.get_or_insert_int(k, pos, q, &mut p.bytes, charge)?
+                        } else {
+                            ig.get_or_insert_null(pos, q, &mut p.bytes, charge)?
+                        };
+                        row_slots.push(s);
+                    } else {
+                        row_slots.push(EMPTY_SLOT);
+                    }
+                }
+            }
+        }
+    }
+    let dense_all = matches!(sel, Selection::Range(_));
+    for (j, &a) in q.aggs.iter().enumerate() {
+        if let Some(col) = ig.acc_cols.get_mut(j) {
+            fold_acc_col_by_row_slots(col, a, g, range.clone(), row_slots, dense_all, ctx.at)?;
+        }
+    }
+    Ok(())
+}
+
+/// Folds a single granule into `IntGroups` when every row belongs to one slot (missing/all-NULL
+/// group column): delegates directly to typed ungrouped folding for that slot.
+fn fold_int_single_slot(
+    ig: &mut IntGroups,
+    slot: usize,
+    q: &Query,
+    g: &Granule,
+    sel: &Selection<'_>,
+    selected: usize,
+    at: u64,
+) -> Result<()> {
+    for (j, &a) in q.aggs.iter().enumerate() {
+        if let Some(col) = ig.acc_cols.get_mut(j) {
+            col.promote_to_generic();
+            if let AccCol::Generic(accs) = col {
+                if let Some(acc) = accs.get_mut(slot) {
+                    fold_ungrouped_agg(acc, a, g, sel, selected, at)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct DirectView<'a> {
+    gs: &'a [i64],
+    range: Range<usize>,
+    min: i64,
+    slots: &'a [u32],
+    row_base: u64,
+}
+
+impl DirectView<'_> {
+    #[inline(always)]
+    fn slot_of(&self, k: i64) -> Option<usize> {
+        let off = direct_offset(k, self.min, self.slots.len())?;
+        let s = *self.slots.get(off)?;
+        if s == EMPTY_SLOT {
+            None
+        } else {
+            usize::try_from(s).ok()
+        }
+    }
+}
+
+/// Ultra-fast direct-indexed `IntGroups` pass: zero temporary `row_slots` allocation, L1-resident
+/// offset lookup, and fused slot registration + `COUNT(*)` in pass 1.
+fn fold_int_groups_direct(
+    p: &mut Partial,
+    gs: &[i64],
+    range: Range<usize>,
+    at: u64,
+    q: &Query,
+    g: &Granule,
+    charge: &mut Charge<'_>,
+) -> Result<()> {
+    let Groups::IntKeys(ig) = &mut p.groups else {
+        return Err(LimboError::InternalError(
+            "column scan: IntKeys state expected".into(),
+        ));
+    };
+    let p_bytes = &mut p.bytes;
+    let row_base = at.saturating_add(u64::try_from(range.start).unwrap_or(u64::MAX));
+    let IntIndex::Direct { min, .. } = ig.index else {
+        return Err(LimboError::InternalError(
+            "column scan: Direct index expected".into(),
+        ));
+    };
+    let fused_count = q.aggs.iter().position(|&a| match a {
+        Agg::Count => true,
+        Agg::CountOf(c) => g.columns.get(c).is_some_and(|v| v.valid.is_none()),
+        _ => false,
+    });
+    for (off, &k) in gs.iter().enumerate() {
+        let slot_u32 = match &ig.index {
+            IntIndex::Direct { slots, .. } => {
+                let idx = direct_offset(k, min, slots.len()).ok_or_else(|| {
+                    LimboError::InternalError("column scan: key outside granule summary".into())
+                })?;
+                let existing = slots.get(idx).copied().unwrap_or(EMPTY_SLOT);
+                if existing != EMPTY_SLOT {
+                    existing
+                } else {
+                    let s = ig.alloc_slot(
+                        Some(k),
+                        row_base.saturating_add(u64::try_from(off).unwrap_or(u64::MAX)),
+                        q,
+                        p_bytes,
+                        charge,
+                    )?;
+                    if let IntIndex::Direct { slots, .. } = &mut ig.index {
+                        if let Some(entry) = slots.get_mut(idx) {
+                            *entry = s;
+                        }
+                    }
+                    s
+                }
+            }
+            IntIndex::Hash(_) => {
+                return Err(LimboError::InternalError(
+                    "column scan: Direct index unexpectedly changed".into(),
+                ));
+            }
+        };
+        if let Some(cj) = fused_count {
+            if let (Some(AccCol::Count(counts)), Ok(slot)) =
+                (ig.acc_cols.get_mut(cj), usize::try_from(slot_u32))
+            {
+                if let Some(n) = counts.get_mut(slot) {
+                    *n = n.checked_add(1).ok_or_else(overflow)?;
+                }
+            }
+        }
+    }
+
+    let IntIndex::Direct {
+        slots: direct_slots,
+        ..
+    } = &ig.index
+    else {
+        return Ok(());
+    };
+    for (j, &a) in q.aggs.iter().enumerate() {
+        if fused_count == Some(j) {
             continue;
         }
-        let next = first.len();
-        let at_slot = *local
-            .entry(Key(q.group.iter().map(|c| g.cell(*c, i)).collect()))
-            .or_insert(next);
-        if at_slot == next {
-            first.push(i);
+        let Some(col) = ig.acc_cols.get_mut(j) else {
+            continue;
+        };
+        let view = DirectView {
+            gs,
+            range: range.clone(),
+            min,
+            slots: direct_slots,
+            row_base,
+        };
+        fold_acc_col_direct(col, a, g, &view)?;
+    }
+    Ok(())
+}
+
+fn fold_acc_col_direct(col: &mut AccCol, a: Agg, g: &Granule, view: &DirectView<'_>) -> Result<()> {
+    let gs = view.gs;
+    let range = view.range.clone();
+    let row_base = view.row_base;
+    let slot_of = |k: i64| view.slot_of(k);
+    match a {
+        Agg::Count => {
+            if let AccCol::Count(counts) = col {
+                for &k in gs {
+                    if let Some(s) = slot_of(k) {
+                        if let Some(n) = counts.get_mut(s) {
+                            *n = n.checked_add(1).ok_or_else(overflow)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
         }
-        *slot = Some(at_slot);
+        Agg::SumCase(case) | Agg::SumCaseInOrder(case) => {
+            for (off, &k) in gs.iter().enumerate() {
+                if let Some(s) = slot_of(k) {
+                    let row = range.start.saturating_add(off);
+                    let cell = case_value(case, |c| g.cell(c, row))?;
+                    fold_acc_col_cell(
+                        col,
+                        s,
+                        &cell,
+                        row_base.saturating_add(u64::try_from(off).unwrap_or(u64::MAX)),
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let Some(c) = a.col() else {
+        return Ok(());
+    };
+    let Some(v) = g.columns.get(c) else {
+        return Ok(());
+    };
+    match (col, &v.data) {
+        (AccCol::Count(counts), _) => match &v.valid {
+            None => {
+                for &k in gs {
+                    if let Some(s) = slot_of(k) {
+                        if let Some(n) = counts.get_mut(s) {
+                            *n = n.checked_add(1).ok_or_else(overflow)?;
+                        }
+                    }
+                }
+            }
+            Some(valid) => {
+                if let Some(vs) = valid.get(range) {
+                    for (&k, &ok) in gs.iter().zip(vs) {
+                        if ok {
+                            if let Some(s) = slot_of(k) {
+                                if let Some(n) = counts.get_mut(s) {
+                                    *n = n.checked_add(1).ok_or_else(overflow)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        (AccCol::AvgInOrder(avgs), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&k, &r) in gs.iter().zip(xs) {
+                            if let Some(s) = slot_of(k) {
+                                if let Some(avg) = avgs.get_mut(s) {
+                                    avg.step_real(r)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&k, &r), &ok) in gs.iter().zip(xs).zip(vs) {
+                                if ok {
+                                    if let Some(s) = slot_of(k) {
+                                        if let Some(avg) = avgs.get_mut(s) {
+                                            avg.step_real(r)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::AvgInOrder(avgs), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&k, &x) in gs.iter().zip(xs) {
+                            if let Some(s) = slot_of(k) {
+                                if let Some(avg) = avgs.get_mut(s) {
+                                    avg.step_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&k, &x), &ok) in gs.iter().zip(xs).zip(vs) {
+                                if ok {
+                                    if let Some(s) = slot_of(k) {
+                                        if let Some(avg) = avgs.get_mut(s) {
+                                            avg.step_int(x)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::SumInOrder(sums), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&k, &r) in gs.iter().zip(xs) {
+                            if let Some(s) = slot_of(k) {
+                                if let Some(sum) = sums.get_mut(s) {
+                                    sum.step_real(r)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&k, &r), &ok) in gs.iter().zip(xs).zip(vs) {
+                                if ok {
+                                    if let Some(s) = slot_of(k) {
+                                        if let Some(sum) = sums.get_mut(s) {
+                                            sum.step_real(r)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::SumInOrder(sums), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&k, &x) in gs.iter().zip(xs) {
+                            if let Some(s) = slot_of(k) {
+                                if let Some(sum) = sums.get_mut(s) {
+                                    sum.step_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&k, &x), &ok) in gs.iter().zip(xs).zip(vs) {
+                                if ok {
+                                    if let Some(s) = slot_of(k) {
+                                        if let Some(sum) = sums.get_mut(s) {
+                                            sum.step_int(x)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::Sum(sums), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&k, &x) in gs.iter().zip(xs) {
+                            if let Some(s) = slot_of(k) {
+                                if let Some(sum) = sums.get_mut(s) {
+                                    sum.fold_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&k, &x), &ok) in gs.iter().zip(xs).zip(vs) {
+                                if ok {
+                                    if let Some(s) = slot_of(k) {
+                                        if let Some(sum) = sums.get_mut(s) {
+                                            sum.fold_int(x)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::Sum(sums), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&k, &r) in gs.iter().zip(xs) {
+                            if let Some(s) = slot_of(k) {
+                                if let Some(sum) = sums.get_mut(s) {
+                                    sum.fold_real(r)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&k, &r), &ok) in gs.iter().zip(xs).zip(vs) {
+                                if ok {
+                                    if let Some(s) = slot_of(k) {
+                                        if let Some(sum) = sums.get_mut(s) {
+                                            sum.fold_real(r)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::Sum(_), Data::Text { .. }) => {}
+        (AccCol::IntExtreme { want_min, best }, Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                let want_min = *want_min;
+                match &v.valid {
+                    None => {
+                        if want_min {
+                            for (off, (&k, &x)) in gs.iter().zip(xs).enumerate() {
+                                if let Some(s) = slot_of(k) {
+                                    if let Some(b) = best.get_mut(s) {
+                                        if b.is_none_or(|(cur, _)| x < cur) {
+                                            *b = Some((
+                                                x,
+                                                row_base.saturating_add(
+                                                    u64::try_from(off).unwrap_or(u64::MAX),
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for (off, (&k, &x)) in gs.iter().zip(xs).enumerate() {
+                                if let Some(s) = slot_of(k) {
+                                    if let Some(b) = best.get_mut(s) {
+                                        if b.is_none_or(|(cur, _)| x > cur) {
+                                            *b = Some((
+                                                x,
+                                                row_base.saturating_add(
+                                                    u64::try_from(off).unwrap_or(u64::MAX),
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for (off, ((&k, &x), &ok)) in gs.iter().zip(xs).zip(vs).enumerate() {
+                                if ok {
+                                    if let Some(s) = slot_of(k) {
+                                        if let Some(b) = best.get_mut(s) {
+                                            let better = b.is_none_or(|(cur, _)| {
+                                                if want_min {
+                                                    x < cur
+                                                } else {
+                                                    x > cur
+                                                }
+                                            });
+                                            if better {
+                                                *b = Some((
+                                                    x,
+                                                    row_base.saturating_add(
+                                                        u64::try_from(off).unwrap_or(u64::MAX),
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (col, _) => {
+            if matches!(col, AccCol::IntExtreme { .. }) {
+                col.promote_to_generic();
+            }
+            for (off, &k) in gs.iter().enumerate() {
+                if let Some(s) = slot_of(k) {
+                    let row = range.start.saturating_add(off);
+                    let cell = v.cell(row);
+                    fold_acc_col_cell(
+                        col,
+                        s,
+                        &cell,
+                        row_base.saturating_add(u64::try_from(off).unwrap_or(u64::MAX)),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Folds one aggregate column into `AccCol` using precomputed `row_slots` (`EMPTY_SLOT` for
+/// unselected rows when `!dense_all`).
+fn fold_acc_col_by_row_slots(
+    col: &mut AccCol,
+    a: Agg,
+    g: &Granule,
+    range: Range<usize>,
+    row_slots: &[u32],
+    dense_all: bool,
+    at: u64,
+) -> Result<()> {
+    let row_base = at.saturating_add(u64::try_from(range.start).unwrap_or(u64::MAX));
+    match a {
+        Agg::Count => {
+            if let AccCol::Count(counts) = col {
+                for &s in row_slots {
+                    if dense_all || s != EMPTY_SLOT {
+                        if let Some(n) = usize::try_from(s).ok().and_then(|i| counts.get_mut(i)) {
+                            *n = n.checked_add(1).ok_or_else(overflow)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Agg::SumCase(case) | Agg::SumCaseInOrder(case) => {
+            for (off, &s) in row_slots.iter().enumerate() {
+                if dense_all || s != EMPTY_SLOT {
+                    if let Ok(slot) = usize::try_from(s) {
+                        let row = range.start.saturating_add(off);
+                        let cell = case_value(case, |c| g.cell(c, row))?;
+                        fold_acc_col_cell(
+                            col,
+                            slot,
+                            &cell,
+                            row_base.saturating_add(u64::try_from(off).unwrap_or(u64::MAX)),
+                        )?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let Some(c) = a.col() else {
+        return Ok(());
+    };
+    let Some(v) = g.columns.get(c) else {
+        return Ok(());
+    };
+    match (col, &v.data) {
+        (AccCol::Count(counts), _) => match &v.valid {
+            None => {
+                for &s in row_slots {
+                    if dense_all || s != EMPTY_SLOT {
+                        if let Some(n) = usize::try_from(s).ok().and_then(|i| counts.get_mut(i)) {
+                            *n = n.checked_add(1).ok_or_else(overflow)?;
+                        }
+                    }
+                }
+            }
+            Some(valid) => {
+                if let Some(vs) = valid.get(range) {
+                    for (&s, &ok) in row_slots.iter().zip(vs) {
+                        if ok && (dense_all || s != EMPTY_SLOT) {
+                            if let Some(n) = usize::try_from(s).ok().and_then(|i| counts.get_mut(i))
+                            {
+                                *n = n.checked_add(1).ok_or_else(overflow)?;
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        (AccCol::AvgInOrder(avgs), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&s, &r) in row_slots.iter().zip(xs) {
+                            if dense_all || s != EMPTY_SLOT {
+                                if let Some(avg) =
+                                    usize::try_from(s).ok().and_then(|i| avgs.get_mut(i))
+                                {
+                                    avg.step_real(r)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&s, &r), &ok) in row_slots.iter().zip(xs).zip(vs) {
+                                if ok && (dense_all || s != EMPTY_SLOT) {
+                                    if let Some(avg) =
+                                        usize::try_from(s).ok().and_then(|i| avgs.get_mut(i))
+                                    {
+                                        avg.step_real(r)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::AvgInOrder(avgs), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&s, &x) in row_slots.iter().zip(xs) {
+                            if dense_all || s != EMPTY_SLOT {
+                                if let Some(avg) =
+                                    usize::try_from(s).ok().and_then(|i| avgs.get_mut(i))
+                                {
+                                    avg.step_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&s, &x), &ok) in row_slots.iter().zip(xs).zip(vs) {
+                                if ok && (dense_all || s != EMPTY_SLOT) {
+                                    if let Some(avg) =
+                                        usize::try_from(s).ok().and_then(|i| avgs.get_mut(i))
+                                    {
+                                        avg.step_int(x)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::SumInOrder(sums), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&s, &r) in row_slots.iter().zip(xs) {
+                            if dense_all || s != EMPTY_SLOT {
+                                if let Some(sum) =
+                                    usize::try_from(s).ok().and_then(|i| sums.get_mut(i))
+                                {
+                                    sum.step_real(r)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&s, &r), &ok) in row_slots.iter().zip(xs).zip(vs) {
+                                if ok && (dense_all || s != EMPTY_SLOT) {
+                                    if let Some(sum) =
+                                        usize::try_from(s).ok().and_then(|i| sums.get_mut(i))
+                                    {
+                                        sum.step_real(r)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::SumInOrder(sums), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&s, &x) in row_slots.iter().zip(xs) {
+                            if dense_all || s != EMPTY_SLOT {
+                                if let Some(sum) =
+                                    usize::try_from(s).ok().and_then(|i| sums.get_mut(i))
+                                {
+                                    sum.step_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&s, &x), &ok) in row_slots.iter().zip(xs).zip(vs) {
+                                if ok && (dense_all || s != EMPTY_SLOT) {
+                                    if let Some(sum) =
+                                        usize::try_from(s).ok().and_then(|i| sums.get_mut(i))
+                                    {
+                                        sum.step_int(x)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::Sum(sums), Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&s, &x) in row_slots.iter().zip(xs) {
+                            if dense_all || s != EMPTY_SLOT {
+                                if let Some(sum) =
+                                    usize::try_from(s).ok().and_then(|i| sums.get_mut(i))
+                                {
+                                    sum.fold_int(x)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&s, &x), &ok) in row_slots.iter().zip(xs).zip(vs) {
+                                if ok && (dense_all || s != EMPTY_SLOT) {
+                                    if let Some(sum) =
+                                        usize::try_from(s).ok().and_then(|i| sums.get_mut(i))
+                                    {
+                                        sum.fold_int(x)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::Sum(sums), Data::Real(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                match &v.valid {
+                    None => {
+                        for (&s, &r) in row_slots.iter().zip(xs) {
+                            if dense_all || s != EMPTY_SLOT {
+                                if let Some(sum) =
+                                    usize::try_from(s).ok().and_then(|i| sums.get_mut(i))
+                                {
+                                    sum.fold_real(r)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for ((&s, &r), &ok) in row_slots.iter().zip(xs).zip(vs) {
+                                if ok && (dense_all || s != EMPTY_SLOT) {
+                                    if let Some(sum) =
+                                        usize::try_from(s).ok().and_then(|i| sums.get_mut(i))
+                                    {
+                                        sum.fold_real(r)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (AccCol::Sum(_), Data::Text { .. }) => {}
+        (AccCol::IntExtreme { want_min, best }, Data::Int(xs)) => {
+            if let Some(xs) = xs.get(range.clone()) {
+                let want_min = *want_min;
+                match &v.valid {
+                    None => {
+                        for (off, (&s, &x)) in row_slots.iter().zip(xs).enumerate() {
+                            if dense_all || s != EMPTY_SLOT {
+                                if let Some(b) =
+                                    usize::try_from(s).ok().and_then(|i| best.get_mut(i))
+                                {
+                                    let better =
+                                        b.is_none_or(
+                                            |(cur, _)| {
+                                                if want_min {
+                                                    x < cur
+                                                } else {
+                                                    x > cur
+                                                }
+                                            },
+                                        );
+                                    if better {
+                                        *b = Some((
+                                            x,
+                                            row_base.saturating_add(
+                                                u64::try_from(off).unwrap_or(u64::MAX),
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(valid) => {
+                        if let Some(vs) = valid.get(range) {
+                            for (off, ((&s, &x), &ok)) in
+                                row_slots.iter().zip(xs).zip(vs).enumerate()
+                            {
+                                if ok && (dense_all || s != EMPTY_SLOT) {
+                                    if let Some(b) =
+                                        usize::try_from(s).ok().and_then(|i| best.get_mut(i))
+                                    {
+                                        let better =
+                                            b.is_none_or(
+                                                |(cur, _)| {
+                                                    if want_min {
+                                                        x < cur
+                                                    } else {
+                                                        x > cur
+                                                    }
+                                                },
+                                            );
+                                        if better {
+                                            *b = Some((
+                                                x,
+                                                row_base.saturating_add(
+                                                    u64::try_from(off).unwrap_or(u64::MAX),
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (col, _) => {
+            if matches!(col, AccCol::IntExtreme { .. }) {
+                col.promote_to_generic();
+            }
+            for (off, &s) in row_slots.iter().enumerate() {
+                if dense_all || s != EMPTY_SLOT {
+                    if let Ok(slot) = usize::try_from(s) {
+                        let row = range.start.saturating_add(off);
+                        let cell = v.cell(row);
+                        fold_acc_col_cell(
+                            col,
+                            slot,
+                            &cell,
+                            row_base.saturating_add(u64::try_from(off).unwrap_or(u64::MAX)),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fold_acc_col_cell(col: &mut AccCol, slot: usize, cell: &Cell, pos: u64) -> Result<()> {
+    if *cell == Cell::Null {
+        return Ok(());
+    }
+    match col {
+        AccCol::Count(v) => {
+            if let Some(n) = v.get_mut(slot) {
+                *n = n.checked_add(1).ok_or_else(overflow)?;
+            }
+        }
+        AccCol::Sum(v) => {
+            if let Some(sum) = v.get_mut(slot) {
+                match cell {
+                    Cell::Int(x) => sum.fold_int(*x)?,
+                    Cell::Real(r) => sum.fold_real(*r)?,
+                    _ => {}
+                }
+            }
+        }
+        AccCol::SumInOrder(v) => {
+            if let Some(sum) = v.get_mut(slot) {
+                match cell {
+                    Cell::Int(x) => sum.step_int(*x)?,
+                    Cell::Real(r) => sum.step_real(*r)?,
+                    Cell::Text(_) | Cell::Blob(_) => return Err(not_summed()),
+                    Cell::Null => {}
+                }
+            }
+        }
+        AccCol::AvgInOrder(v) => {
+            if let Some(avg) = v.get_mut(slot) {
+                match cell {
+                    Cell::Int(x) => avg.step_int(*x)?,
+                    Cell::Real(r) => avg.step_real(*r)?,
+                    Cell::Text(_) | Cell::Blob(_) => return Err(not_summed()),
+                    Cell::Null => {}
+                }
+            }
+        }
+        AccCol::IntExtreme { .. } => {
+            col.promote_to_generic();
+            if let AccCol::Generic(v) = col {
+                if let Some(acc) = v.get_mut(slot) {
+                    acc.fold(cell, pos)?;
+                }
+            }
+        }
+        AccCol::Generic(v) => {
+            if let Some(acc) = v.get_mut(slot) {
+                acc.fold(cell, pos)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Folds a granule's selected rows into generic multi-column or non-`Int` groups (T-CS.4.1).
+fn fold_groups_generic(
+    q: &Query,
+    g: &Granule,
+    sel: &Selection<'_>,
+    at: u64,
+    p: &mut Partial,
+    charge: &mut Charge<'_>,
+) -> Result<()> {
+    let range = sel.range();
+    let pos = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
+    let mut local: BTreeMap<Key, usize> = BTreeMap::new();
+    let mut first: Vec<usize> = Vec::new();
+    let mut slots: Vec<Option<usize>> = vec![None; range.len()];
+    match sel {
+        Selection::Range(_) => {
+            for (off, slot) in slots.iter_mut().enumerate() {
+                let i = range.start.saturating_add(off);
+                let next = first.len();
+                let at_slot = *local
+                    .entry(Key(q.group.iter().map(|c| g.cell(*c, i)).collect()))
+                    .or_insert(next);
+                if at_slot == next {
+                    first.push(i);
+                }
+                *slot = Some(at_slot);
+            }
+        }
+        Selection::Mask { mask, .. } => {
+            for ((off, &keep), slot) in mask.iter().enumerate().zip(slots.iter_mut()) {
+                if !keep {
+                    continue;
+                }
+                let i = range.start.saturating_add(off);
+                let next = first.len();
+                let at_slot = *local
+                    .entry(Key(q.group.iter().map(|c| g.cell(*c, i)).collect()))
+                    .or_insert(next);
+                if at_slot == next {
+                    first.push(i);
+                }
+                *slot = Some(at_slot);
+            }
+        }
     }
     let mut accs: Vec<Vec<Acc>> = first
         .iter()
         .map(|_| q.aggs.iter().map(|a| Acc::new(*a)).collect())
         .collect();
     for (j, a) in q.aggs.iter().enumerate() {
-        fold_slots(&mut accs, j, *a, g, &slots, at)?;
+        fold_slots(&mut accs, j, *a, g, range.start, &slots, at)?;
     }
     let mut keys: Vec<Option<Key>> = vec![None; first.len()];
     for (k, s) in local {
@@ -1596,26 +4460,36 @@ fn fold_groups(
     Ok(())
 }
 
-/// Folds a granule's selected rows into `p`'s groups one row at a time, in key order: the order
-/// SQLite's serial loop reads them in, which a sum in row order's total depends on. `at` is the
-/// position of the granule's first row.
-fn fold_in_order(
+/// Folds a granule's selected rows into generic groups one row at a time, in key order.
+fn fold_in_order_generic(
     q: &Query,
     g: &Granule,
-    sel: &[bool],
+    sel: &Selection<'_>,
     at: u64,
     p: &mut Partial,
     charge: &mut Charge<'_>,
 ) -> Result<()> {
-    for (i, s) in sel.iter().enumerate() {
-        if !*s {
-            continue;
-        }
+    let mut fold_row = |i: usize| -> Result<()> {
         let pos = at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
         let key = Key(q.group.iter().map(|c| g.cell(*c, i)).collect());
         let accs = group(q, p, key, pos, charge)?;
         for (acc, a) in accs.iter_mut().zip(&q.aggs) {
             acc.fold(&a.input(|c| g.cell(c, i))?, pos)?;
+        }
+        Ok(())
+    };
+    match sel {
+        Selection::Range(range) => {
+            for i in range.clone() {
+                fold_row(i)?;
+            }
+        }
+        Selection::Mask { range, mask } => {
+            for (off, &keep) in mask.iter().enumerate() {
+                if keep {
+                    fold_row(range.start.saturating_add(off))?;
+                }
+            }
         }
     }
     Ok(())
@@ -1685,13 +4559,14 @@ fn slot(accs: &mut [Vec<Acc>], s: usize, j: usize) -> Option<&mut Acc> {
     accs.get_mut(s).and_then(|x| x.get_mut(j))
 }
 
-/// Aggregate `j` of each slot's accumulators, folded over its column's whole vector: `slots` holds
-/// each row's slot (None: not selected). `at` is the position of the granule's first row.
+/// Aggregate `j` of each slot's accumulators, folded over its column's vector starting at
+/// `start_row`: `slots[off]` holds row `start_row + off`'s slot (None: not selected).
 fn fold_slots(
     accs: &mut [Vec<Acc>],
     j: usize,
     a: Agg,
     g: &Granule,
+    start_row: usize,
     slots: &[Option<usize>],
     at: u64,
 ) -> Result<()> {
@@ -1701,7 +4576,6 @@ fn fold_slots(
         Ok(())
     };
     let Some(c) = a.col() else {
-        // COUNT(*): every selected row.
         for s in slots.iter().flatten() {
             if let Some(Acc::Count(n)) = slot(accs, *s, j) {
                 count(n)?;
@@ -1710,20 +4584,14 @@ fn fold_slots(
         return Ok(());
     };
     let Some(v) = g.columns.get(c) else {
-        // Every value NULL: nothing to fold.
         return Ok(());
     };
-    let valid = |i: usize| {
-        v.valid
-            .as_ref()
-            .is_none_or(|x| x.get(i).copied().unwrap_or(false))
-    };
-    // The selected rows with a value, and their slots.
+    let valid = |i: usize| v.is_valid(i);
     let rows = || {
-        slots
-            .iter()
-            .enumerate()
-            .filter_map(move |(i, s)| (*s).filter(|_| valid(i)).map(|s| (i, s)))
+        slots.iter().enumerate().filter_map(move |(off, s)| {
+            let i = start_row.saturating_add(off);
+            (*s).filter(|_| valid(i)).map(|s| (i, s))
+        })
     };
     match (a, &v.data) {
         (Agg::CountOf(_), _) => {
@@ -1771,92 +4639,6 @@ fn fold_slots(
             for (i, s) in rows() {
                 if let Some(m) = slot(accs, s, j) {
                     m.fold(&v.cell(i), pos(i))?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Folds a granule's selected rows of one column into an aggregate, over its whole vector.
-/// `at` is the position of the granule's first row.
-fn fold_vector(
-    acc: &mut Acc,
-    a: Agg,
-    g: &Granule,
-    sel: &[bool],
-    selected: usize,
-    at: u64,
-) -> Result<()> {
-    let pos = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
-    let Some(c) = a.col() else {
-        if let Acc::Count(n) = acc {
-            *n = n
-                .checked_add(u64::try_from(selected).map_err(|_| overflow())?)
-                .ok_or_else(overflow)?;
-        }
-        return Ok(());
-    };
-    let Some(v) = g.columns.get(c) else {
-        // Every value NULL: nothing to fold.
-        return Ok(());
-    };
-    let valid = |i: usize| {
-        v.valid
-            .as_ref()
-            .is_none_or(|x| x.get(i).copied().unwrap_or(false))
-    };
-    match (acc, &v.data) {
-        (Acc::Count(n), _) => {
-            let k = match &v.valid {
-                None => selected,
-                Some(x) => sel.iter().zip(x).filter(|(s, ok)| **s && **ok).count(),
-            };
-            *n = n
-                .checked_add(u64::try_from(k).map_err(|_| overflow())?)
-                .ok_or_else(overflow)?;
-        }
-        (Acc::Sum(sum), Data::Int(xs)) => {
-            for (i, (x, s)) in xs.iter().zip(sel).enumerate() {
-                if *s && valid(i) {
-                    sum.fold_int(*x)?;
-                }
-            }
-        }
-        (Acc::Sum(sum), Data::Real(xs)) => {
-            for (i, (x, s)) in xs.iter().zip(sel).enumerate() {
-                if *s && valid(i) {
-                    sum.fold_real(*x)?;
-                }
-            }
-        }
-        (Acc::Sum(_), Data::Text { .. }) => {}
-        (acc @ (Acc::Min(_) | Acc::Max(_)), _) => {
-            let want_min = matches!(acc, Acc::Min(_));
-            let rows = sel
-                .iter()
-                .enumerate()
-                .filter(|(i, s)| **s && valid(*i))
-                .map(|(i, _)| (i, 0));
-            match extremes(v, rows, 1, want_min) {
-                Some(best) => {
-                    for i in best.into_iter().flatten() {
-                        acc.fold(&v.cell(i), pos(i))?;
-                    }
-                }
-                None => {
-                    for (i, s) in sel.iter().enumerate() {
-                        if *s {
-                            acc.fold(&v.cell(i), pos(i))?;
-                        }
-                    }
-                }
-            }
-        }
-        (acc, _) => {
-            for (i, s) in sel.iter().enumerate() {
-                if *s {
-                    acc.fold(&v.cell(i), pos(i))?;
                 }
             }
         }
@@ -2013,21 +4795,35 @@ impl<B: Block> Columns<B> {
             .flatten()
             .map(|g| g.id)
             .collect();
-        let last_block = g.blocks.len().saturating_sub(1);
-        for j in 0..g.blocks.len() {
-            // Block j holds the keys after block j - 1's last and up to its own last (the last
-            // block, every key after): where `locate` files a change.
-            if !keys.is_full() {
-                let after = j
-                    .checked_sub(1)
-                    .and_then(|i| g.blocks.get(i))
-                    .map(|b| b.last());
-                let upto = g.blocks.get(j).filter(|_| j < last_block).map(|b| b.last());
-                if keys.misses(after, upto) {
-                    src.skipped = src.skipped.saturating_add(1);
-                    continue;
+        let (b_start, b_end) = if keys.is_full() || g.blocks.is_empty() {
+            (0, g.blocks.len())
+        } else {
+            let last_block = g.blocks.len().saturating_sub(1);
+            let b_lo = g
+                .blocks
+                .get(..last_block)
+                .unwrap_or(&[])
+                .partition_point(|b| keys.below_lo(b.last()));
+            let b_hi = match &keys.hi {
+                Bound::Unbounded => g.blocks.len(),
+                Bound::Included(h) | Bound::Excluded(h) => {
+                    let first_ge = g.blocks.partition_point(|b| b.last() < h.as_slice());
+                    first_ge.saturating_add(1).min(g.blocks.len())
                 }
+            };
+            if b_lo >= b_hi {
+                src.skipped = src
+                    .skipped
+                    .saturating_add(u64::try_from(g.blocks.len()).unwrap_or(u64::MAX));
+                return Ok((out, src));
             }
+            let skipped = b_lo.saturating_add(g.blocks.len().saturating_sub(b_hi));
+            src.skipped = src
+                .skipped
+                .saturating_add(u64::try_from(skipped).unwrap_or(u64::MAX));
+            (b_lo, b_hi)
+        };
+        for j in b_start..b_end {
             let touched = g
                 .block_deltas(j)
                 .any(|(_, versions)| versions.iter().any(|(ts, _)| *ts <= s));
@@ -3134,5 +5930,374 @@ mod tests {
                 .0,
             vec![vec![Cell::Int(1), Cell::Int(100)]]
         );
+    }
+
+    /// AC-T1.8 (W2): mixed `Int` and equal `Real` group keys (`1` vs `1.0`) across separate
+    /// granules keep the earliest row's key representation under both `RealSums::Serial`
+    /// (`in_row_order`) and `RealSums::Exact` / parallel merge regardless of granule order.
+    #[test]
+    fn w2_int_groups_mixed_int_real_keeps_earliest_key_across_granules() {
+        let aggs_serial = vec![
+            Agg::Count,
+            Agg::SumInOrder(1),
+            Agg::AvgInOrder(1),
+            Agg::Max(2),
+        ];
+        let aggs_exact = vec![Agg::Count, Agg::Sum(1), Agg::Avg(1), Agg::Max(2)];
+        for (int_first, expected_key) in [(true, Cell::Int(1)), (false, Cell::Real(1.0))] {
+            let g0 = if int_first {
+                vec![
+                    vec![Cell::Int(1), Cell::Real(1.25), Cell::Int(10)],
+                    vec![Cell::Int(2), Cell::Real(2.5), Cell::Int(20)],
+                ]
+            } else {
+                vec![
+                    vec![Cell::Real(1.0), Cell::Real(1.25), Cell::Int(10)],
+                    vec![Cell::Real(2.0), Cell::Real(2.5), Cell::Int(20)],
+                ]
+            };
+            let g1 = if int_first {
+                vec![
+                    vec![Cell::Real(1.0), Cell::Real(3.75), Cell::Int(30)],
+                    vec![Cell::Int(1), Cell::Real(0.5), Cell::Int(5)],
+                ]
+            } else {
+                vec![
+                    vec![Cell::Int(1), Cell::Real(3.75), Cell::Int(30)],
+                    vec![Cell::Int(1), Cell::Real(0.5), Cell::Int(5)],
+                ]
+            };
+            let flat: Vec<(Vec<u8>, Vec<Cell>)> = g0
+                .iter()
+                .chain(&g1)
+                .enumerate()
+                .map(|(i, r)| (u32::try_from(i).unwrap().to_be_bytes().to_vec(), r.clone()))
+                .collect();
+
+            // Serial (in_row_order) path.
+            let q_serial = Query {
+                filters: vec![],
+                group: vec![0],
+                aggs: aggs_serial.clone(),
+                budget: usize::MAX,
+                keys: KeyRange::default(),
+            };
+            let want_serial = evaluate_rows(&q_serial, &flat).unwrap();
+            let got_serial = plan_of(&[g0.clone(), g1.clone()], &q_serial)
+                .run_all()
+                .unwrap()
+                .0;
+            assert_eq!(got_serial, want_serial);
+            assert_eq!(got_serial[0][0], expected_key);
+
+            // Parallel / Exact path, merged both forward and reverse.
+            let q_exact = Query {
+                filters: vec![],
+                group: vec![0],
+                aggs: aggs_exact.clone(),
+                budget: usize::MAX,
+                keys: KeyRange::default(),
+            };
+            let want_exact = evaluate_rows(&q_exact, &flat).unwrap();
+            let plan = plan_of(&[g0, g1], &q_exact);
+            assert_eq!(plan.run_all().unwrap().0, want_exact);
+            let mut p1 = plan.empty();
+            plan.run(1..2, &mut p1).unwrap();
+            let mut p0 = plan.empty();
+            plan.run(0..1, &mut p0).unwrap();
+            plan.merge(&mut p1, p0).unwrap();
+            let merged = plan.finish(p1).unwrap();
+            assert_eq!(merged, want_exact);
+            assert_eq!(merged[0][0], expected_key);
+        }
+    }
+
+    /// AC-T1.8 (W2): `NULL` group keys alongside `Int` keys (including an all-`NULL` granule and a
+    /// short granule missing the group column) sort `NULL` first and match `evaluate_rows` exactly.
+    #[test]
+    fn w2_int_groups_null_keys_and_all_null_granule() {
+        let g0 = vec![
+            vec![Cell::Int(3), Cell::Real(1.5), Cell::Int(7)],
+            vec![Cell::Null, Cell::Real(2.5), Cell::Int(9)],
+            vec![Cell::Int(1), Cell::Real(3.5), Cell::Int(4)],
+        ];
+        let g1 = vec![
+            vec![Cell::Null, Cell::Real(4.0), Cell::Int(12)],
+            vec![Cell::Null, Cell::Real(0.5), Cell::Int(2)],
+        ];
+        // Short rows lacking column 0 (implicitly NULL group key and NULL agg columns).
+        let g2 = vec![vec![]];
+        let flat: Vec<(Vec<u8>, Vec<Cell>)> = g0
+            .iter()
+            .chain(&g1)
+            .chain(&g2)
+            .enumerate()
+            .map(|(i, r)| (u32::try_from(i).unwrap().to_be_bytes().to_vec(), r.clone()))
+            .collect();
+        for in_order in [true, false] {
+            let aggs = if in_order {
+                vec![
+                    Agg::Count,
+                    Agg::CountOf(1),
+                    Agg::SumInOrder(1),
+                    Agg::AvgInOrder(1),
+                    Agg::Max(2),
+                ]
+            } else {
+                vec![
+                    Agg::Count,
+                    Agg::CountOf(1),
+                    Agg::Sum(1),
+                    Agg::Avg(1),
+                    Agg::Max(2),
+                ]
+            };
+            let q = Query {
+                filters: vec![],
+                group: vec![0],
+                aggs,
+                budget: usize::MAX,
+                keys: KeyRange::default(),
+            };
+            let want = evaluate_rows(&q, &flat).unwrap();
+            let got = plan_of(&[g0.clone(), g1.clone(), g2.clone()], &q)
+                .run_all()
+                .unwrap()
+                .0;
+            assert_eq!(got, want, "in_order={in_order}");
+            assert_eq!(got[0][0], Cell::Null);
+            assert_eq!(got[1][0], Cell::Int(1));
+            assert_eq!(got[2][0], Cell::Int(3));
+        }
+    }
+
+    /// AC-T1.8 (W2): extreme `i64::MIN`..`i64::MAX` key spans never overflow or allocate a huge
+    /// direct table, cleanly falling back to the hash index with exact sorted results.
+    #[test]
+    fn w2_int_groups_extreme_i64_span_uses_hash_without_overflow() {
+        assert_eq!(direct_span(i64::MIN, i64::MAX, 1_000_000, usize::MAX), None);
+        assert_eq!(direct_span(0, i64::MAX, 1_000_000, usize::MAX), None);
+        assert_eq!(direct_span(10, 5, 100, usize::MAX), None);
+        // Span > selected rows -> None (never over-allocates direct table for sparse scan).
+        assert_eq!(direct_span(0, 99, 50, usize::MAX), None);
+        // Table bytes > remaining budget -> None (respects live statement memory budget).
+        assert_eq!(
+            direct_span(0, 99, 1_000, 99 * std::mem::size_of::<u32>()),
+            None
+        );
+        assert_eq!(
+            direct_span(0, 99, 1_000, 100 * std::mem::size_of::<u32>()),
+            Some(100)
+        );
+
+        let chunk = vec![
+            vec![Cell::Int(i64::MAX), Cell::Real(1.25), Cell::Int(10)],
+            vec![Cell::Int(i64::MIN), Cell::Real(2.5), Cell::Int(-10)],
+            vec![Cell::Int(0), Cell::Real(3.75), Cell::Int(0)],
+            vec![Cell::Int(i64::MIN), Cell::Real(0.5), Cell::Int(5)],
+            vec![Cell::Int(i64::MAX), Cell::Real(0.75), Cell::Int(20)],
+        ];
+        let flat: Vec<(Vec<u8>, Vec<Cell>)> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (u32::try_from(i).unwrap().to_be_bytes().to_vec(), r.clone()))
+            .collect();
+        for aggs in [
+            vec![Agg::Count, Agg::SumInOrder(1), Agg::Max(2)],
+            vec![Agg::Count, Agg::Sum(1), Agg::Min(2)],
+        ] {
+            let q = Query {
+                filters: vec![],
+                group: vec![0],
+                aggs,
+                budget: usize::MAX,
+                keys: KeyRange::default(),
+            };
+            let want = evaluate_rows(&q, &flat).unwrap();
+            let plan = plan_of(std::slice::from_ref(&chunk), &q);
+            let got = plan.run_all().unwrap().0;
+            assert_eq!(got, want);
+            assert_eq!(got[0][0], Cell::Int(i64::MIN));
+            assert_eq!(got[1][0], Cell::Int(0));
+            assert_eq!(got[2][0], Cell::Int(i64::MAX));
+        }
+    }
+
+    /// AC-T1.8 (W2): high-cardinality `Int` groups respect `Query::budget` and `MemoryBudget`
+    /// identically on both `Direct` and `Hash` paths, returning typed OOM refusals.
+    #[test]
+    fn w2_int_groups_memory_budget_refusal() {
+        // Dense keys (eligible for Direct when budget permits) and sparse keys (Hash).
+        let dense: Vec<Vec<Cell>> = (0..500i64)
+            .map(|i| vec![Cell::Int(i), Cell::Real(i as f64)])
+            .collect();
+        let sparse: Vec<Vec<Cell>> = (0..500i64)
+            .map(|i| vec![Cell::Int(i * 100_000), Cell::Real(i as f64)])
+            .collect();
+        for rows in [&dense, &sparse] {
+            for budget in [0usize, int_group_bytes(2) * 5] {
+                let q_serial = Query {
+                    filters: vec![],
+                    group: vec![0],
+                    aggs: vec![Agg::Count, Agg::SumInOrder(1)],
+                    budget,
+                    keys: KeyRange::default(),
+                };
+                let plan_serial = plan_of(std::slice::from_ref(rows), &q_serial);
+                assert!(
+                    matches!(plan_serial.run_all(), Err(LimboError::OutOfMemory)),
+                    "serial budget={budget} must refuse with OutOfMemory"
+                );
+
+                let q_par = Query {
+                    filters: vec![],
+                    group: vec![0],
+                    aggs: vec![Agg::Count, Agg::Sum(1)],
+                    budget,
+                    keys: KeyRange::default(),
+                };
+                let plan_par = plan_of(std::slice::from_ref(rows), &q_par);
+                let mut costs = MachineCosts::stated(NonZeroUsize::new(2).unwrap(), 1.0, 1.0);
+                assert!(
+                    matches!(
+                        plan_par.run_on_cores(
+                            ParallelMode::On,
+                            crate::RealSums::Exact,
+                            &mut costs,
+                            &MemoryBudget::new(budget),
+                        ),
+                        Err(MorselError::MemoryBudget { .. })
+                    ),
+                    "parallel budget={budget} must refuse with MemoryBudget"
+                );
+            }
+        }
+    }
+
+    /// AC-T1.8 (W2): binary-search granule range pruning and boundary-granule `KeyColumn` binary
+    /// search preserve exact `Counts` and answers across included, excluded, single-row, gap, and
+    /// inverted ranges, including O(granules) `COUNT(*)`.
+    #[test]
+    fn w2_boundary_granule_range_pruning_and_count_star() {
+        let rows: Rowset = (0..200u32)
+            .map(|k| {
+                // Keys are even numbers 0, 2, 4, ..., 398 so odd keys test in-granule gaps.
+                let key = (k * 2).to_be_bytes().to_vec();
+                let values = [
+                    int(i64::from(k % 10)),
+                    real(f64::from(k) * 0.25),
+                    int(i64::from(k)),
+                ];
+                (
+                    key,
+                    ImmutableRecord::from_values(values.iter(), 3)
+                        .unwrap()
+                        .get_payload()
+                        .to_vec(),
+                )
+            })
+            .collect();
+        let placed: Vec<Placed> = rows
+            .chunks(10)
+            .enumerate()
+            .map(|(i, c)| Placed {
+                at: i * 10,
+                block: Some(i),
+                granule: Arc::new(Granule::build(c, &Records).unwrap()),
+            })
+            .collect();
+        let all = decoded(&rows);
+        let key = |n: u32| n.to_be_bytes().to_vec();
+        let test_ranges: [(KeyRange, u64, u64, u64); 6] = [
+            // Full table: 0 skipped, 20 granules, 200 selected.
+            (KeyRange::default(), 0, 20, 200),
+            // Mid-granule Included..Included [30..=150] (rows 15..=75 => 61 rows, granules 1..=7 => 7 granules, 13 skipped).
+            (
+                KeyRange {
+                    lo: Bound::Included(key(30)),
+                    hi: Bound::Included(key(150)),
+                },
+                13,
+                7,
+                61,
+            ),
+            // Excluded..Excluded (30..150) => rows 16..=74 => 59 rows.
+            (
+                KeyRange {
+                    lo: Bound::Excluded(key(30)),
+                    hi: Bound::Excluded(key(150)),
+                },
+                13,
+                7,
+                59,
+            ),
+            // Exact single row [100..=100] (row 50, granule 5 => 19 skipped, 1 granule, 1 selected).
+            (
+                KeyRange {
+                    lo: Bound::Included(key(100)),
+                    hi: Bound::Included(key(100)),
+                },
+                19,
+                1,
+                1,
+            ),
+            // Gap inside one granule: [101..=101] (keys are even => 0 selected, 1 granule visited).
+            (
+                KeyRange {
+                    lo: Bound::Included(key(101)),
+                    hi: Bound::Included(key(101)),
+                },
+                19,
+                1,
+                0,
+            ),
+            // Inverted range [200..=100] => all 20 granules skipped, 0 selected.
+            (
+                KeyRange {
+                    lo: Bound::Included(key(200)),
+                    hi: Bound::Included(key(100)),
+                },
+                20,
+                0,
+                0,
+            ),
+        ];
+        for (kr, want_skipped, want_granules, want_selected) in test_ranges {
+            for (group, aggs) in [
+                (vec![], vec![Agg::Count]),
+                (
+                    vec![],
+                    vec![
+                        Agg::SumInOrder(1),
+                        Agg::AvgInOrder(2),
+                        Agg::Min(2),
+                        Agg::Max(2),
+                    ],
+                ),
+                (vec![0], vec![Agg::Count, Agg::SumInOrder(1), Agg::Max(2)]),
+                (vec![0], vec![Agg::Count, Agg::Sum(1), Agg::Avg(1)]),
+            ] {
+                let q = Query {
+                    filters: vec![],
+                    group,
+                    aggs,
+                    budget: usize::MAX,
+                    keys: kr.clone(),
+                };
+                let want = evaluate_rows(&q, &all).unwrap();
+                let (got, counts) = Plan {
+                    granules: placed.clone(),
+                    query: &q,
+                }
+                .run_all()
+                .unwrap();
+                assert_eq!(got, want, "{kr:?} {q:?}");
+                assert_eq!(
+                    (counts.skipped, counts.granules, counts.selected),
+                    (want_skipped, want_granules, want_selected),
+                    "{kr:?}"
+                );
+            }
+        }
     }
 }

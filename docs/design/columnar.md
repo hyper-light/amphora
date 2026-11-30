@@ -203,16 +203,22 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    integers and REALs into `ExactSum` without narrowing through `i64`, while `SUM` and `SUM(CASE)`
    still track midway integer overflow cleared only by a REAL (matching `vdbe::execute`'s
    `exact_sum_step`); any parallel pure-integer `SUM` whose positive or negative totals could
-   overflow midway declines to the serial loop for exact row-order checking. Under the
-   default `RealSums::Serial` (and `RowOrder`), a statement that sums a REAL, or computes a CASE,
-   runs one pass over the granules in key order on the statement's thread and folds each row by
-   the serial loop's own steps (`vdbe::execute`'s `apply_kbn_step`, `apply_kbn_step_int`,
-   `kbn_init_from_int`, `finalize_kbn_sum`, `finalize_kbn_avg`): an exact integer total until the
-   first REAL or overflow, a total that overflowed midway reported as SQLite reports it, Inf +
-   -Inf a sticky NULL. Its state never merges with another's (`columns/scan.rs`, `Agg::SumInOrder`).
-   What the copy can't answer exactly reads the rows, counted with its reason: text or a blob in a
-   column it sums or tests for truth (SQLite takes their numeric prefix), a transaction that wrote,
-   a snapshot no generation answers, groups past the statement's memory.
+   overflow midway declines to the serial loop for exact row-order checking. Under the default
+   `RealSums::Serial` (and `RowOrder`), a statement that sums a REAL, or computes a CASE, runs one
+   pass over the granules in key order on the statement's thread and folds each row by SQLite's
+   Kahan-Babuška-Neumaier steps (finalized through `vdbe::execute`'s `finalize_kbn_sum` and
+   `finalize_kbn_avg`): an exact integer total until the first REAL or overflow, a total that
+   overflowed midway reported as SQLite reports it, Inf + -Inf a sticky NULL. Its state never merges
+   with another's (`columns/scan.rs`, `Agg::SumInOrder`). Ungrouped queries resolve their single
+   accumulator vector once per granule and fold typed column slices directly; single-column integer
+   `GROUP BY` queries fold into a dense slot table backed by a direct offset array when the granule's
+   key span fits within both the scanned row count and the statement's remaining `MemoryBudget` (and
+   a hash map otherwise, promoting seamlessly to the generic `BTreeMap` if a mixed or non-integer
+   group key appears); key-range scans binary-search sorted blocks, granules, and boundary-granule
+   keys to skip selection masks whenever no column filter is present, letting unfiltered `COUNT(*)`
+   run in `O(granules)` time. What the copy can't answer exactly reads the rows, counted with its
+   reason: text or a blob in a column it sums or tests for truth (SQLite takes their numeric prefix),
+   a transaction that wrote, a snapshot no generation answers, groups past the statement's memory.
 
 **Why.**
 - *Write cost.* Kept in the writer's transaction, columns cost SQL Server's writes 11.9% to 46.7%

@@ -470,3 +470,84 @@ fn c3_exact_and_serial_sum_midway_and_final_overflow_parity() {
         }
     }
 }
+
+/// AC-T1.8 (W2): end-to-end SQLite parity for typed `Int` group keys with extreme `i64::MIN` /
+/// `i64::MAX` spans, `NULL` group keys, mixed `Int`/`Real` equal group keys (`1` vs `1.0`), and
+/// boundary-granule `BETWEEN` ranges under both `RealSums::Serial` and `RealSums::Exact`.
+#[test]
+fn w2_typed_int_groups_extremes_nulls_mixed_and_ranges_parity() {
+    let make = |mode: RealSums, declared: bool| {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.set_real_sums(mode);
+        let ddl = "CREATE TABLE items (id INTEGER PRIMARY KEY, grp, price REAL, \
+                   qty INTEGER, flag INTEGER, created INTEGER)";
+        conn.execute(if declared {
+            format!("{ddl} COLUMNAR")
+        } else {
+            ddl.to_string()
+        })
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items SELECT value, value % 50, (value % 997) * 0.01 + 0.1, \
+             value % 100, value % 2, 1700000000 + value * 3 FROM generate_series(1, 2000)",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items VALUES \
+             (2001, -9223372036854775808, 1.25, 10, 1, 1), \
+             (2002, 9223372036854775807, 2.5, 20, 0, 2), \
+             (2003, NULL, 3.75, 30, 1, 3), \
+             (2004, -9223372036854775808, -0.0, 40, 1, 4), \
+             (2005, 9223372036854775807, 0.1, 50, 1, 5), \
+             (2006, 1.0, 4.5, 60, 1, 6), \
+             (2007, 1, 5.5, 70, 0, 7)",
+        )
+        .unwrap();
+        (db, conn)
+    };
+
+    let queries: [(&str, Vec<i64>); 6] = [
+        ("SELECT COUNT(*) FROM items", vec![]),
+        (
+            "SELECT grp, COUNT(*), AVG(price), MAX(qty) FROM items GROUP BY grp ORDER BY grp",
+            vec![],
+        ),
+        (
+            "SELECT grp, COUNT(*), SUM(price) FROM items WHERE id BETWEEN ? AND ? GROUP BY grp ORDER BY grp",
+            vec![1990, 2007],
+        ),
+        (
+            "SELECT SUM(price), AVG(qty), MIN(created), MAX(created) FROM items WHERE id BETWEEN ? AND ?",
+            vec![500, 1499],
+        ),
+        (
+            "SELECT SUM(CASE WHEN flag THEN price ELSE 0 END), SUM(CASE WHEN qty > 50 THEN 1 ELSE 0 END) \
+             FROM items WHERE id BETWEEN ? AND ?",
+            vec![1995, 2007],
+        ),
+        (
+            "SELECT grp, COUNT(*), SUM(price) FROM items WHERE id BETWEEN ? AND ? GROUP BY grp ORDER BY grp",
+            vec![2006, 2007],
+        ),
+    ];
+
+    for mode in [RealSums::Serial, RealSums::Exact] {
+        let (_a, on) = make(mode, true);
+        let (_b, off) = make(mode, false);
+        for (sql, params) in &queries {
+            let want = answer(&off, sql, params);
+            assert!(want.is_ok(), "{mode:?} {sql}: {want:?}");
+            for run in 0..4 {
+                assert_eq!(
+                    answer(&on, sql, params),
+                    want,
+                    "{mode:?} run {run}: {sql} {params:?}"
+                );
+            }
+        }
+    }
+}
