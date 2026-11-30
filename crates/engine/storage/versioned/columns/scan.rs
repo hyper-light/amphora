@@ -233,19 +233,137 @@ impl Offsets {
     }
 }
 
+/// Which of a vector's values are valid, one bit each: value `i` is bit `i % 64` of word `i / 64`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Valid {
+    words: Vec<u64>,
+    len: usize,
+}
+
+/// The bits a word holds.
+fn word_bits() -> usize {
+    usize::try_from(u64::BITS).unwrap_or(usize::MAX)
+}
+
+impl Valid {
+    /// The valid bits of `cells`: set for each that isn't NULL.
+    fn of(cells: &[Cell]) -> Self {
+        let mut words = vec![0u64; cells.len().div_ceil(word_bits())];
+        for (i, c) in cells.iter().enumerate() {
+            if *c == Cell::Null {
+                continue;
+            }
+            let (w, b) = (i.checked_div(word_bits()), i.checked_rem(word_bits()));
+            let bit = b
+                .and_then(|b| u32::try_from(b).ok())
+                .and_then(|b| 1u64.checked_shl(b));
+            if let (Some(word), Some(bit)) = (w.and_then(|w| words.get_mut(w)), bit) {
+                *word |= bit;
+            }
+        }
+        Self {
+            words,
+            len: cells.len(),
+        }
+    }
+
+    /// Value `i` is valid (false past the end).
+    fn bit(&self, i: usize) -> bool {
+        i < self.len && Bits::new(&self.words, i, i.saturating_add(1)).next() == Some(&true)
+    }
+
+    /// Bits `range` in order; None when `range` runs past them, as a slice's `get` is.
+    pub fn get(&self, range: Range<usize>) -> Option<Bits<'_>> {
+        (range.start <= range.end && range.end <= self.len)
+            .then(|| Bits::new(&self.words, range.start, range.end))
+    }
+
+    /// The bytes it keeps resident.
+    fn resident(&self) -> usize {
+        self.words.len().saturating_mul(std::mem::size_of::<u64>())
+    }
+}
+
+/// A run of a [`Valid`]'s bits, yielded as `&bool` as a `[bool]`'s iterator yields them, one word
+/// read per 64 bits.
+#[derive(Clone, Debug)]
+pub struct Bits<'a> {
+    words: &'a [u64],
+    /// The word bit `at` is in, shifted so bit `at` is its lowest; `left` of its bits not yet
+    /// yielded.
+    word: u64,
+    left: usize,
+    at: usize,
+    end: usize,
+}
+
+impl<'a> Bits<'a> {
+    fn new(words: &'a [u64], at: usize, end: usize) -> Self {
+        let skip = at.checked_rem(word_bits()).unwrap_or(0);
+        let word = at
+            .checked_div(word_bits())
+            .and_then(|w| words.get(w))
+            .copied()
+            .unwrap_or(0)
+            .checked_shr(u32::try_from(skip).unwrap_or(0))
+            .unwrap_or(0);
+        Self {
+            words,
+            word,
+            left: word_bits().saturating_sub(skip),
+            at,
+            end,
+        }
+    }
+
+    /// The same bits, from where this run is.
+    pub fn iter(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl Iterator for Bits<'_> {
+    type Item = &'static bool;
+
+    fn next(&mut self) -> Option<&'static bool> {
+        if self.at >= self.end {
+            return None;
+        }
+        if self.left == 0 {
+            self.word = self
+                .at
+                .checked_div(word_bits())
+                .and_then(|w| self.words.get(w))
+                .copied()
+                .unwrap_or(0);
+            self.left = word_bits();
+        }
+        let set = self.word & 1 == 1;
+        self.word = self.word.checked_shr(1).unwrap_or(0);
+        self.left = self.left.saturating_sub(1);
+        self.at = self.at.saturating_add(1);
+        Some(if set { &true } else { &false })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.end.saturating_sub(self.at);
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for Bits<'_> {}
+
 /// A column vector: its values and, if any is null, which are valid (a null's slot holds the type's
 /// zero, never read).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vector {
     pub data: Data,
-    pub valid: Option<Vec<bool>>,
+    pub valid: Option<Valid>,
 }
 
 impl Vector {
     fn is_valid(&self, i: usize) -> bool {
-        self.valid
-            .as_ref()
-            .is_none_or(|v| v.get(i).copied().unwrap_or(false))
+        self.valid.as_ref().is_none_or(|v| v.bit(i))
     }
 
     /// Value `i` as a cell (NULL past the end).
@@ -284,7 +402,7 @@ impl Vector {
             }
             kind = Some(k);
         }
-        let valid = nulls.then(|| cells.iter().map(|c| *c != Cell::Null).collect());
+        let valid = nulls.then(|| Valid::of(&cells));
         let data = match kind {
             _ if mixed => Data::Mixed(cells),
             None | Some(0) => Data::Int(
@@ -427,7 +545,7 @@ impl Granule {
                     Data::Mixed(x) => x.iter().fold(0usize, |n, c| n.saturating_add(cell(c))),
                 };
                 n.saturating_add(data)
-                    .saturating_add(v.valid.as_ref().map_or(0, Vec::len))
+                    .saturating_add(v.valid.as_ref().map_or(0, Valid::resident))
             },
         )
     }
@@ -5062,6 +5180,50 @@ impl<B: Block> Columns<B> {
 mod tests {
     use super::super::{Feed, Packed, Plain};
     use super::*;
+
+    /// Do: pack the valid bits of cells, all NULL, none NULL, NULL every third row, and NULL at
+    /// the rows beside a word's end, at lengths 0, 1, 63, 64, 65 and 130, and read every range of
+    /// them. Expect: each range's bits as the bools `cell != NULL` the vector kept before give
+    /// them, None for a range past the end or reversed as a slice's `get` gives, each value's own
+    /// bit as its cell says (false past the end), and 8 bytes kept for each 64 values where the
+    /// bools kept 64 (CLAUDE.md §2).
+    #[test]
+    fn valid_bits_answer_as_the_bools_they_pack_across_word_boundaries() {
+        for len in [0usize, 1, 63, 64, 65, 130] {
+            for pattern in 0..4u8 {
+                let cells: Vec<Cell> = (0..len)
+                    .map(|i| {
+                        let null = match pattern {
+                            0 => true,
+                            1 => false,
+                            2 => i % 3 == 0,
+                            _ => i == 63 || i == 64 || i == 127 || i == 128,
+                        };
+                        if null {
+                            Cell::Null
+                        } else {
+                            Cell::Int(i64::try_from(i).unwrap())
+                        }
+                    })
+                    .collect();
+                let bools: Vec<bool> = cells.iter().map(|c| *c != Cell::Null).collect();
+                let valid = Valid::of(&cells);
+                for start in 0..=len + 1 {
+                    for end in 0..=len + 1 {
+                        let want = bools.get(start..end).map(<[bool]>::to_vec);
+                        let got = valid
+                            .get(start..end)
+                            .map(|bits| bits.iter().copied().collect::<Vec<bool>>());
+                        assert_eq!(got, want, "len {len}, pattern {pattern}, {start}..{end}");
+                    }
+                }
+                for i in 0..=len {
+                    assert_eq!(valid.bit(i), bools.get(i).copied().unwrap_or(false));
+                }
+                assert_eq!(valid.resident(), len.div_ceil(64) * 8);
+            }
+        }
+    }
     use crate::numeric::nonnan::NonNan;
     use crate::storage::versioned::blink::{Comparator, Descender};
     use crate::storage::versioned::disk::Simulated;
