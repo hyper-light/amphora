@@ -1993,6 +1993,10 @@ pub struct Pager {
     /// their recent share (`page_miss_ratio`).
     page_fetches: AtomicU64,
     page_file_reads: AtomicU64,
+    /// Amphora (QT.5): fetches that missed this connection's `PageCache` (served by `SharedPages`
+    /// or disk), so `timed_seek`/`timed_run` exclude shared-pool lookup/insert overhead from pure
+    /// CPU rates.
+    page_cache_misses: AtomicU64,
     page_miss_window: Mutex<PageMissWindow>,
 }
 
@@ -2293,6 +2297,7 @@ impl Pager {
             learned_costs: std::sync::OnceLock::new(),
             page_fetches: AtomicU64::new(0),
             page_file_reads: AtomicU64::new(0),
+            page_cache_misses: AtomicU64::new(0),
             page_miss_window: Mutex::new(PageMissWindow::default()),
             pending_reads: RwLock::new(HashMap::new()),
             has_pending_reads: AtomicBool::new(false),
@@ -4312,13 +4317,27 @@ impl Pager {
         } else {
             None
         };
-        let (page, c_disk, resumed) = if let Some(pending) = pending {
+        let (page, c_disk, resumed, cached_sample) = if let Some(pending) = pending {
             // Re-entry: previous call yielded on spill before completing
             // `cache_insert`. Reuse the same PageRef and in-flight disk read
             // rather than issuing duplicate IO.
-            (pending.page, pending.disk_read, true)
+            (pending.page, pending.disk_read, true, None)
         } else {
             self.page_fetches.fetch_add(1, Ordering::Relaxed);
+            // Amphora (QT.5): adaptively sample cached page fetches (`Work::CachedPage`) via a
+            // thread-local counter and read-only `every` load so >99% of hits skip
+            // `Instant::now()` and write no shared cache line.
+            let cached_sample = self
+                .learned_costs
+                .get()
+                .filter(|learned| learned.sampled_cached_page())
+                .map(|learned| {
+                    (
+                        learned,
+                        std::time::Instant::now(),
+                        self.page_file_reads.load(Ordering::Relaxed),
+                    )
+                });
             // Fast path: cache hit.
             {
                 let page_key = PageCacheKey::new(page_idx as usize);
@@ -4343,10 +4362,17 @@ impl Pager {
                         // the buffer underneath the reader.
                         io_yield_one!(crate::Completion::new_yield());
                     }
+                    if let Some((learned, started, _)) = cached_sample {
+                        learned.observe_sampled(
+                            crate::translate::optimizer::learned_costs::Work::CachedPage,
+                            started.elapsed().as_nanos() as f64,
+                        );
+                    }
                     return Ok(IOResult::Done((page, None)));
                 }
             }
 
+            self.page_cache_misses.fetch_add(1, Ordering::Relaxed);
             tracing::debug!("read_page(page_idx = {page_idx}) = reading page from disk");
             // Amphora: a version another connection read in is shared, and one read now is
             // shared once read (decision 20).
@@ -4359,7 +4385,7 @@ impl Pager {
             if c.is_some() {
                 self.page_file_reads.fetch_add(1, Ordering::Relaxed);
             }
-            (page, c, false)
+            (page, c, false, cached_sample)
         };
 
         match self.cache_insert(page_idx as usize, page.clone())? {
@@ -4368,6 +4394,16 @@ impl Pager {
                     self.remove_pending_read(page_idx);
                 }
                 let Some(resident) = resident else {
+                    if !resumed && c_disk.is_none() {
+                        if let Some((learned, started, reads_before)) = cached_sample {
+                            if self.page_file_reads.load(Ordering::Relaxed) == reads_before {
+                                learned.observe_sampled(
+                                    crate::translate::optimizer::learned_costs::Work::CachedPage,
+                                    started.elapsed().as_nanos() as f64,
+                                );
+                            }
+                        }
+                    }
                     return Ok(IOResult::Done((page, c_disk)));
                 };
                 // Amphora (QT.6): another reader's copy reached the cache first; this read's copy
@@ -4493,6 +4529,10 @@ impl Pager {
         self.page_file_reads.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn page_cache_misses(&self) -> u64 {
+        self.page_cache_misses.load(Ordering::Relaxed)
+    }
+
     /// Lane T13: the standing share once an epoch has closed; before that, the share so far.
     pub(crate) fn page_miss_ratio(&self) -> Option<f64> {
         let now = (
@@ -4510,6 +4550,12 @@ impl Pager {
         costs: Arc<crate::translate::optimizer::learned_costs::LearnedCosts>,
     ) {
         let _ = self.learned_costs.set(costs);
+    }
+
+    pub(crate) fn learned_costs(
+        &self,
+    ) -> Option<&Arc<crate::translate::optimizer::learned_costs::LearnedCosts>> {
+        self.learned_costs.get()
     }
 
     /// Insert a page into the cache, with spilling support.

@@ -80,6 +80,16 @@ pub struct CostModelParams {
     /// CPU cost per index seek (key comparisons).
     pub cpu_cost_per_seek: f64,
 
+    /// CPU cost per table-rowid (`INTEGER PRIMARY KEY`) seek (`SeekRowid`, table rowid range
+    /// seeks, and deferred table lookups), learned separately from secondary-index seeks
+    /// (`Work::RowidSeek`). Defaults to `cpu_cost_per_seek`.
+    pub cpu_cost_per_rowid_seek: f64,
+
+    /// CPU cost per in-memory (cached) B-tree page lookup (`Work::CachedPage`), populated from
+    /// calibrated/runtime cached-page observations via [`Self::with_cached_page`]. Zero in
+    /// `DEFAULT_PARAMS` when no learned cached-page rate is active.
+    pub cached_page_cost: f64,
+
     /// Amphora: pages a read finds without reading the file (`docs/design/planner.md`, decision 5):
     /// the connection's page cache and its database's shared pages. The default is the engine's
     /// default page cache, 2,000 pages; planning replaces it with the connection's.
@@ -169,6 +179,8 @@ impl CostModelParams {
             cpu_cost_per_row: 0.003,
             cpu_cost_per_where_step: 0.003,
             cpu_cost_per_seek: 0.01,
+            cpu_cost_per_rowid_seek: 0.01,
+            cached_page_cost: 0.0,
             cache_pages: 2000.0,
             page_miss: 1.0,
             statement_memory: 0,
@@ -382,6 +394,7 @@ impl CostModelParams {
         Self {
             cpu_cost_per_row: row,
             cpu_cost_per_seek: row * learned.seek,
+            cpu_cost_per_rowid_seek: row * learned.seek,
             hash_cpu_cost: 0.0,
             hash_insert_cost: row * learned.hash_build,
             hash_lookup_cost: row * learned.hash_probe,
@@ -389,6 +402,30 @@ impl CostModelParams {
             cpu_cost_per_where_step: row * learned.where_step,
             bloom_lookup_cost: row * learned.bloom_probe,
             page_miss: learned.page_miss.unwrap_or(1.0),
+            ..self.clone()
+        }
+    }
+
+    /// Sets the learned table-rowid (`INTEGER PRIMARY KEY`) seek cost, in rows' visits
+    /// (`Work::RowidSeek`), when unpinned runtime observations are available.
+    pub(crate) fn with_rowid_seek(&self, rowid_seek: Option<f64>) -> Self {
+        let Some(weight) = rowid_seek.filter(|w| w.is_finite() && *w > 0.0) else {
+            return self.clone();
+        };
+        Self {
+            cpu_cost_per_rowid_seek: self.cpu_cost_per_row * weight,
+            ..self.clone()
+        }
+    }
+
+    /// Sets the learned in-memory cached page lookup cost, in rows' visits (`Work::CachedPage`),
+    /// when calibrated or runtime observations are available.
+    pub(crate) fn with_cached_page(&self, cached_page: Option<f64>) -> Self {
+        let Some(weight) = cached_page.filter(|w| w.is_finite() && *w > 0.0) else {
+            return self.clone();
+        };
+        Self {
+            cached_page_cost: self.cpu_cost_per_row * weight,
             ..self.clone()
         }
     }
@@ -521,6 +558,8 @@ impl CostModelParams {
             ("cpu_cost_per_row", self.cpu_cost_per_row),
             ("cpu_cost_per_where_step", self.cpu_cost_per_where_step),
             ("cpu_cost_per_seek", self.cpu_cost_per_seek),
+            ("cpu_cost_per_rowid_seek", self.cpu_cost_per_rowid_seek),
+            ("cached_page_cost", self.cached_page_cost),
             ("sort_cpu_per_row", self.sort_cpu_per_row),
             ("hash_cpu_cost", self.hash_cpu_cost),
             ("hash_insert_cost", self.hash_insert_cost),
@@ -727,5 +766,72 @@ mod tests {
             (params.rows_per_table_fallback - defaults.rows_per_table_fallback).abs()
                 < f64::EPSILON
         );
+    }
+}
+
+#[cfg(test)]
+mod learned_weight_tests {
+    use super::CostModelParams;
+
+    #[test]
+    fn with_rowid_seek_and_with_cached_page_scale_by_row_and_ignore_invalid() {
+        let base = CostModelParams {
+            cpu_cost_per_row: 0.002,
+            cpu_cost_per_seek: 0.04,
+            cpu_cost_per_rowid_seek: 0.02,
+            cached_page_cost: 0.01,
+            ..CostModelParams::default()
+        };
+
+        let updated = base.with_rowid_seek(Some(12.5)).with_cached_page(Some(7.5));
+        assert!((updated.cpu_cost_per_rowid_seek - 0.025).abs() < 1e-12);
+        assert!((updated.cached_page_cost - 0.015).abs() < 1e-12);
+        assert!((updated.cpu_cost_per_seek - 0.04).abs() < 1e-12);
+
+        for invalid in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            let kept = updated.with_rowid_seek(invalid).with_cached_page(invalid);
+            assert!((kept.cpu_cost_per_rowid_seek - 0.025).abs() < 1e-12);
+            assert!((kept.cached_page_cost - 0.015).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn with_fitted_preserves_rowid_seek_and_cached_page() {
+        use super::super::cost_fit::{CostFit, Counts, Term};
+
+        let mut fit = CostFit::new();
+        for i in 0..64 {
+            let mut counts = Counts::default();
+            let rows = 100.0 + (i % 5) as f64 * 20.0;
+            let seeks = 10.0 + (i % 7) as f64 * 3.0;
+            let pages = 2.0 + (i % 3) as f64;
+            counts.add(Term::Row, rows);
+            counts.add(Term::Seek, seeks);
+            counts.add(Term::PageRead, pages);
+            let nanos = rows * 10.0 + seeks * 500.0 + pages * 10_000.0;
+            fit.observe(&counts, nanos);
+        }
+        let fitted = fit.weights().expect("fitted weights after 64 samples");
+        assert!(fitted.nanos(Term::Seek).is_some());
+
+        let base = CostModelParams {
+            cpu_cost_per_row: 0.001,
+            cpu_cost_per_seek: 0.02,
+            cpu_cost_per_rowid_seek: 0.007,
+            cached_page_cost: 0.013,
+            ..CostModelParams::default()
+        };
+        let applied = base.with_fitted(Some(fitted));
+        // Secondary-index seek updates to the fitted Term::Seek (~500 / 10_000 = 0.05), while
+        // rowid seek and cached page cost remain untouched.
+        assert!((applied.cpu_cost_per_seek - 0.05).abs() < 1e-3);
+        assert!((applied.cpu_cost_per_rowid_seek - 0.007).abs() < 1e-12);
+        assert!((applied.cached_page_cost - 0.013).abs() < 1e-12);
     }
 }

@@ -2382,7 +2382,10 @@ fn op_column_deferred(
                 rowid,
                 table_cursor_id,
             } => {
-                return_if_io!(state, seek_deferred_row(state, table_cursor_id, rowid));
+                return_if_io!(
+                    state,
+                    seek_deferred_row(program, state, table_cursor_id, rowid)
+                );
                 count_deferred_seek(state);
                 *state.active_op_state.column() = OpColumnState::GetColumn;
             }
@@ -3503,7 +3506,10 @@ fn op_column_like_deferred(
                 rowid,
                 table_cursor_id,
             } => {
-                return_if_io!(state, seek_deferred_row(state, table_cursor_id, rowid));
+                return_if_io!(
+                    state,
+                    seek_deferred_row(program, state, table_cursor_id, rowid)
+                );
                 count_deferred_seek(state);
                 *state.active_op_state.column() = OpColumnState::GetColumn;
             }
@@ -7524,7 +7530,16 @@ pub fn op_seek_rowid(
     pager: &Arc<Pager>,
 ) -> InsnResult {
     let traced = seek_trace_start(insn);
-    let result = seek_rowid_run(program, state, insn, pager);
+    let result = match insn {
+        Insn::SeekRowid { cursor_id, .. } => timed_seek(
+            program,
+            state,
+            *cursor_id,
+            crate::translate::optimizer::learned_costs::Work::RowidSeek,
+            |state| seek_rowid_run(program, state, insn, pager),
+        ),
+        _ => seek_rowid_run(program, state, insn, pager),
+    };
     seek_trace_end(state, traced, &result);
     result
 }
@@ -7646,7 +7661,7 @@ pub fn op_deferred_seek(
 /// SQLite emits this before a write when no Column instruction had to move
 /// the table cursor.
 pub fn op_finish_seek(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     _pager: &Arc<Pager>,
@@ -7659,7 +7674,7 @@ pub fn op_finish_seek(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     };
-    return_if_io!(state, seek_deferred_row(state, *cursor_id, rowid));
+    return_if_io!(state, seek_deferred_row(program, state, *cursor_id, rowid));
     state.deferred_seeks[*cursor_id] = None;
     count_deferred_seek(state);
     state.pc += 1;
@@ -7718,19 +7733,49 @@ pub fn op_lock_row(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Move a table cursor to the row that DeferredSeek saved.
+/// Move a table cursor to the row that DeferredSeek saved, sampling `Work::RowidSeek` when the
+/// lookup completes in memory without a file read.
 fn seek_deferred_row(
+    program: &Program,
     state: &mut ProgramState,
     table_cursor_id: usize,
     rowid: i64,
 ) -> IOResultOr<SeekResult> {
     let key = SeekKey::TableRowId(rowid);
     let op = SeekOp::GE { eq_only: true };
-    match state.get_cursor(table_cursor_id) {
+    let sample = cursor_pager_and_costs(program, state, table_cursor_id).and_then(
+        |(cursor_pager, costs)| {
+            costs
+                .sampled_rowid_seek(&program.connection.cost_runs)
+                .then(|| {
+                    (
+                        cursor_pager.page_file_reads(),
+                        cursor_pager.page_cache_misses(),
+                        std::time::Instant::now(),
+                    )
+                })
+        },
+    );
+    let result = match state.get_cursor(table_cursor_id) {
         // Materialized views should not use deferred seeks, but seek them correctly if one does.
         Cursor::MaterializedView(mv_cursor) => mv_cursor.seek(key, op),
         table_cursor => table_cursor.as_btree_mut().seek(key, op),
+    };
+    if let Some((reads_before, misses_before, started)) = sample {
+        let elapsed = started.elapsed().as_nanos() as f64;
+        if matches!(result, Ok(IOResult::Done(_))) {
+            if let Some((cursor_pager, costs)) =
+                cursor_pager_and_costs(program, state, table_cursor_id)
+            {
+                if cursor_pager.page_file_reads() == reads_before
+                    && cursor_pager.page_cache_misses() == misses_before
+                {
+                    costs.observe_sampled_rowid_seek(elapsed);
+                }
+            }
+        }
     }
+    result
 }
 
 fn count_deferred_seek(state: &mut ProgramState) {
@@ -7771,11 +7816,44 @@ pub fn op_seek(
     pager: &Arc<Pager>,
 ) -> InsnResult {
     let traced = seek_trace_start(insn);
-    let result = timed_run(
-        program,
-        crate::translate::optimizer::learned_costs::Work::Seek,
-        || seek_run(program, state, insn, pager),
-    );
+    let (cursor_id, work) = match insn {
+        Insn::SeekGE {
+            cursor_id,
+            is_index,
+            ..
+        }
+        | Insn::SeekLE {
+            cursor_id,
+            is_index,
+            ..
+        }
+        | Insn::SeekGT {
+            cursor_id,
+            is_index,
+            ..
+        }
+        | Insn::SeekLT {
+            cursor_id,
+            is_index,
+            ..
+        } => (
+            Some(*cursor_id),
+            if *is_index {
+                crate::translate::optimizer::learned_costs::Work::Seek
+            } else {
+                crate::translate::optimizer::learned_costs::Work::RowidSeek
+            },
+        ),
+        _ => (None, crate::translate::optimizer::learned_costs::Work::Seek),
+    };
+    let result = match cursor_id {
+        Some(cursor_id) => timed_seek(program, state, cursor_id, work, |state| {
+            seek_run(program, state, insn, pager)
+        }),
+        None => timed_run(program, pager, work, || {
+            seek_run(program, state, insn, pager)
+        }),
+    };
     seek_trace_end(state, traced, &result);
     result
 }
@@ -7881,12 +7959,80 @@ fn star_trace_write(program: &Program, state: &mut ProgramState) {
     tracing::debug!(target: "amphora::seek_time", probes, rejects, passed = probes.saturating_sub(rejects), filters = ?filters, "T19: the star filters' rows this run");
 }
 
+fn cursor_pager_and_costs<'a>(
+    program: &'a Program,
+    state: &'a ProgramState,
+    cursor_id: usize,
+) -> Option<(
+    &'a Pager,
+    &'a crate::translate::optimizer::learned_costs::LearnedCosts,
+)> {
+    let Cursor::BTree(cursor, ..) = state.cursors.get(cursor_id)?.as_ref()? else {
+        return None;
+    };
+    let pager = cursor.pager.as_ref();
+    let costs = pager
+        .learned_costs()
+        .map(Arc::as_ref)
+        .unwrap_or_else(|| program.connection.db.learned_costs.as_ref());
+    Some((pager, costs))
+}
+
+/// Amphora (QT.5, step 3a): times a B-tree seek against `cursor_id`'s own database pager and
+/// publishes to that database's `LearnedCosts` only when a physical seek executed without any file
+/// read (excluding IO yields, inline `PagePath::Plain` disk reads, and non-seek fast-fails).
+fn timed_seek(
+    program: &Program,
+    state: &mut ProgramState,
+    cursor_id: usize,
+    work: crate::translate::optimizer::learned_costs::Work,
+    run: impl FnOnce(&mut ProgramState) -> InsnResult,
+) -> InsnResult {
+    let Some((reads_before, misses_before)) = cursor_pager_and_costs(program, state, cursor_id)
+        .and_then(|(cursor_pager, costs)| {
+            let sampled = if work == crate::translate::optimizer::learned_costs::Work::RowidSeek {
+                costs.sampled_rowid_seek(&program.connection.cost_runs)
+            } else {
+                costs.sampled(work, &program.connection.cost_runs)
+            };
+            sampled.then(|| {
+                (
+                    cursor_pager.page_file_reads(),
+                    cursor_pager.page_cache_misses(),
+                )
+            })
+        })
+    else {
+        return run(state);
+    };
+    let seeks_before = state.metrics.btree_seeks;
+    let started = std::time::Instant::now();
+    let result = run(state);
+    let elapsed = started.elapsed().as_nanos() as f64;
+    if matches!(result, Ok(InsnFunctionStepResult::Step))
+        && state.metrics.btree_seeks != seeks_before
+    {
+        if let Some((cursor_pager, costs)) = cursor_pager_and_costs(program, state, cursor_id) {
+            if cursor_pager.page_file_reads() == reads_before
+                && cursor_pager.page_cache_misses() == misses_before
+            {
+                if work == crate::translate::optimizer::learned_costs::Work::RowidSeek {
+                    costs.observe_sampled_rowid_seek(elapsed);
+                } else {
+                    costs.observe_sampled(work, elapsed);
+                }
+            }
+        }
+    }
+    result
+}
+
 /// Amphora (QT.5, step 3a): runs `run`, one run of `work`, timing it when the database's
-/// estimator samples this one (`LearnedCosts::sampled`). A run that waits on IO is not timed:
-/// its time is its page reads', which the pager times (`Work::PageRead`), and its resumption's
-/// would be part of the work.
+/// estimator samples this one (`LearnedCosts::sampled`). Excludes runs that read from disk or miss
+/// the connection's `PageCache` into `SharedPages`.
 fn timed_run(
     program: &Program,
+    pager: &Pager,
     work: crate::translate::optimizer::learned_costs::Work,
     run: impl FnOnce() -> InsnResult,
 ) -> InsnResult {
@@ -7894,10 +8040,16 @@ fn timed_run(
     if !costs.sampled(work, &program.connection.cost_runs) {
         return run();
     }
+    let reads_before = pager.page_file_reads();
+    let misses_before = pager.page_cache_misses();
     let started = std::time::Instant::now();
     let result = run();
-    if matches!(result, Ok(InsnFunctionStepResult::Step)) {
-        costs.observe_sampled(work, started.elapsed().as_nanos() as f64);
+    let elapsed = started.elapsed().as_nanos() as f64;
+    if matches!(result, Ok(InsnFunctionStepResult::Step))
+        && pager.page_file_reads() == reads_before
+        && pager.page_cache_misses() == misses_before
+    {
+        costs.observe_sampled(work, elapsed);
     }
     result
 }
@@ -20101,6 +20253,7 @@ pub fn op_hash_build(
 ) -> InsnResult {
     timed_run(
         program,
+        pager,
         crate::translate::optimizer::learned_costs::Work::HashBuild,
         || hash_build_run(program, state, insn, pager),
     )
@@ -20548,6 +20701,7 @@ pub fn op_hash_probe(
 ) -> InsnResult {
     timed_run(
         program,
+        pager,
         crate::translate::optimizer::learned_costs::Work::HashProbe,
         || hash_probe_run(program, state, insn, pager),
     )

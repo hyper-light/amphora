@@ -218,6 +218,12 @@ pub struct Resolver<'a> {
     /// Amphora (QT.5): the cost weights the connection's database has learned
     /// (`optimizer::learned_costs`), set at prepare.
     learned_weights: Option<crate::translate::optimizer::learned_costs::LearnedWeights>,
+    /// Amphora (QT.5): learned table-rowid (`INTEGER PRIMARY KEY`) seek weight, in rows' visits
+    /// (`Work::RowidSeek`), kept separate from secondary-index record seeks.
+    learned_rowid_seek: Option<f64>,
+    /// Amphora (QT.5): learned in-memory cached page lookup weight, in rows' visits
+    /// (`Work::CachedPage`).
+    learned_cached_page: Option<f64>,
     /// Amphora (PL.7): the weights fitted to the database's measured statement times
     /// (`optimizer::cost_fit`), set at prepare; None with the switch off.
     fitted_weights: Option<crate::translate::optimizer::cost_fit::FittedWeights>,
@@ -389,6 +395,8 @@ impl<'a> Resolver<'a> {
             plan_values: None,
             statement_memory: 0,
             learned_weights: None,
+            learned_rowid_seek: None,
+            learned_cached_page: None,
             fitted_weights: None,
             join_methods: crate::JoinMethods::ByCost,
             bushy_left_join_probes: false,
@@ -481,6 +489,22 @@ impl<'a> Resolver<'a> {
         weights: Option<crate::translate::optimizer::learned_costs::LearnedWeights>,
     ) {
         self.learned_weights = weights;
+    }
+
+    pub(crate) fn learned_rowid_seek(&self) -> Option<f64> {
+        self.learned_rowid_seek
+    }
+
+    pub(crate) fn set_learned_rowid_seek(&mut self, rowid_seek: Option<f64>) {
+        self.learned_rowid_seek = rowid_seek;
+    }
+
+    pub(crate) fn learned_cached_page(&self) -> Option<f64> {
+        self.learned_cached_page
+    }
+
+    pub(crate) fn set_learned_cached_page(&mut self, cached_page: Option<f64>) {
+        self.learned_cached_page = cached_page;
     }
 
     pub(crate) fn fitted_weights(
@@ -650,6 +674,8 @@ impl<'a> Resolver<'a> {
             plan_values: self.plan_values.clone(),
             statement_memory: self.statement_memory,
             learned_weights: self.learned_weights,
+            learned_rowid_seek: self.learned_rowid_seek,
+            learned_cached_page: self.learned_cached_page,
             fitted_weights: self.fitted_weights,
             join_methods: self.join_methods,
             bushy_left_join_probes: self.bushy_left_join_probes,
@@ -699,6 +725,8 @@ impl<'a> Resolver<'a> {
             plan_values: self.plan_values.clone(),
             statement_memory: self.statement_memory,
             learned_weights: self.learned_weights,
+            learned_rowid_seek: self.learned_rowid_seek,
+            learned_cached_page: self.learned_cached_page,
             fitted_weights: self.fitted_weights,
             join_methods: self.join_methods,
             bushy_left_join_probes: self.bushy_left_join_probes,

@@ -781,3 +781,142 @@ fn an_added_term_never_raises_a_joins_estimate() {
     assert_eq!(checked, 600);
     assert!(lowered > 200, "{lowered} of {checked} lowered");
 }
+
+/// Regression (W3C-1, QT.5): after warm-cache `point_pk` and `point_secondary` queries drive
+/// `page_miss` to 0 and learn real secondary-index seek latencies, `order_by_sort`
+/// (`WHERE grp = ? ORDER BY price DESC LIMIT 20`) must stay on `items_grp_created` rather than
+/// flipping to a full table scan.
+#[test]
+fn warm_cache_order_by_sort_keeps_secondary_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let db_path = dir.path().join("order_by_sort_warm.db");
+    let options = OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new());
+    let db = Database::open(io, db_path.to_str().unwrap(), options).unwrap();
+    db.share_pages(16_384).unwrap();
+
+    let loader = db.connect(ConnectOpts::new()).unwrap();
+    loader
+        .execute(
+            "CREATE TABLE items (
+                id INTEGER PRIMARY KEY,
+                k INTEGER NOT NULL,
+                grp INTEGER NOT NULL,
+                price REAL NOT NULL,
+                created INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                body TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+    loader.execute("BEGIN").unwrap();
+    let total_rows = 10_000i64;
+    let body = "x".repeat(400);
+    for first in (1..=total_rows).step_by(200) {
+        let rows: Vec<String> = (first..first + 200)
+            .map(|id| {
+                format!(
+                    "({id}, {}, {}, {}.25, {}, 'name-{:08x}', '{body}')",
+                    mix(id),
+                    mix(id ^ 0x1111) % 200,
+                    mix(id ^ 0x3333) % 10_000,
+                    1_700_000_000 + id * 60,
+                    mix(id ^ 0x7777),
+                )
+            })
+            .collect();
+        loader
+            .execute(format!("INSERT INTO items VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    loader.execute("COMMIT").unwrap();
+    for sql in [
+        "CREATE INDEX items_k ON items (k)",
+        "CREATE INDEX items_grp_created ON items (grp, created)",
+        "ANALYZE",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+    ] {
+        loader.execute(sql).unwrap();
+    }
+    drop(loader);
+
+    // Reader 1 populates SharedPages from disk so Reader 2 sees a warm shared cache.
+    let warmer = db.connect(ConnectOpts::new()).unwrap();
+    let _ = warmer
+        .prepare("SELECT SUM(LENGTH(body)) FROM items")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let _ = warmer
+        .prepare("SELECT COUNT(k) FROM items")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let _ = warmer
+        .prepare("SELECT COUNT(grp) FROM items")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    drop(warmer);
+
+    // Reader 2 runs warm-cache point_pk and point_secondary queries past full learning epochs so
+    // `page_miss_ratio()` settles at 0.0 and runtime seek rates replace calibration.
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    let mut point_pk = conn
+        .prepare("SELECT id, k, grp, price, created, name, body FROM items WHERE id = ?")
+        .unwrap();
+    let mut point_secondary = conn
+        .prepare("SELECT id, price, name FROM items WHERE k = ?")
+        .unwrap();
+    for i in 0..8_000i64 {
+        let id = 1 + ((i * 31) % total_rows);
+        point_pk.reset().unwrap();
+        point_pk
+            .bind_at(
+                std::num::NonZero::new(1).unwrap(),
+                amphora_engine::Value::from_i64(id),
+            )
+            .unwrap();
+        let _ = point_pk.run_collect_rows().unwrap();
+
+        point_secondary.reset().unwrap();
+        point_secondary
+            .bind_at(
+                std::num::NonZero::new(1).unwrap(),
+                amphora_engine::Value::from_i64(mix(id)),
+            )
+            .unwrap();
+        let _ = point_secondary.run_collect_rows().unwrap();
+    }
+
+    let order_sql = "SELECT id, price FROM items WHERE grp = ? ORDER BY price DESC LIMIT 20";
+    let steps = plan(&conn, order_sql);
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.contains("SEARCH items USING INDEX items_grp_created")),
+        "warm-cache order_by_sort flipped off items_grp_created: {steps:?}"
+    );
+    let count_steps = plan(&conn, "SELECT COUNT(*) FROM items");
+    assert!(
+        count_steps
+            .iter()
+            .any(|step| step.contains("USING COVERING INDEX")),
+        "warm-cache COUNT(*) regressed away from covering index: {count_steps:?}"
+    );
+
+    // Verify observable result correctness (top 20 rows by descending price for grp = 7).
+    let mut stmt = conn.prepare(order_sql).unwrap();
+    stmt.bind_at(
+        std::num::NonZero::new(1).unwrap(),
+        amphora_engine::Value::from_i64(7),
+    )
+    .unwrap();
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 20);
+    let prices: Vec<f64> = rows.iter().map(|row| row[1].as_float()).collect();
+    assert!(
+        prices.windows(2).all(|w| w[0] >= w[1]),
+        "results must be ordered by price DESC: {prices:?}"
+    );
+}

@@ -241,15 +241,26 @@ pub fn translate(
     };
     // Amphora (PL.13, lane T9): a test's whole set of pinned weights in their place
     // (`Connection::pin_cost_weights`).
-    let weights = connection
-        .pinned_cost_weights()
-        .or_else(|| connection.db.learned_costs.weights_at(page_miss));
+    let pinned = connection.pinned_cost_weights();
+    let weights = pinned.or_else(|| connection.db.learned_costs.weights_at(page_miss));
     resolver.set_learned_weights(weights);
+    resolver.set_learned_rowid_seek(if pinned.is_some() {
+        None
+    } else {
+        connection.db.learned_costs.rowid_seek_weight()
+    });
+    resolver.set_learned_cached_page(if pinned.is_some() {
+        None
+    } else {
+        connection.db.learned_costs.cached_page_weight()
+    });
     // Amphora (PL.7): and, with its switch on, as its statements' measured times fit them.
     let fitted = connection.db.cost_fit.weights();
     // Lane T12 (PL.13): what each plan is made on, so a plan that changes between two prepares
     // of one statement can be traced to the input that moved.
-    tracing::debug!(target: "amphora::join_search", ?weights, ?page_miss, ?fitted, "the weights this plan is made on");
+    let rowid_seek = resolver.learned_rowid_seek();
+    let cached_page = resolver.learned_cached_page();
+    tracing::debug!(target: "amphora::join_search", ?weights, ?rowid_seek, ?cached_page, ?page_miss, ?fitted, "the weights this plan is made on");
     resolver.set_fitted_weights(fitted);
 
     match stmt {

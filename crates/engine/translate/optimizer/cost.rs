@@ -75,6 +75,9 @@ pub struct IndexInfo {
     /// True for genuinely covering indexes and for multi-index branches
     /// that only harvest rowids into a RowSet.
     pub covering: bool,
+    /// True for a table's integer rowid (`INTEGER PRIMARY KEY`) B-tree, which searches raw `i64`
+    /// rowids without secondary-index key decoding or collations.
+    pub is_rowid: bool,
     /// Estimated rows per index leaf page, derived from the column count
     /// ratio between the index and its parent table.
     pub rows_per_leaf_page: f64,
@@ -206,11 +209,14 @@ pub(super) fn estimate_scan_cost(
 ) -> Cost {
     let table_pages = (base_row_count / params.rows_per_table_page).max(1.0);
     let io_cost = rescan_reads(table_pages, num_scans, params.cache_pages);
+    let disk_reads = file_reads(io_cost, table_pages, params.cache_pages, params.page_miss);
+    let total_page_visits = num_scans * table_pages;
+    let cached_fetches = (total_page_visits - disk_reads).max(0.0);
 
     // CPU cost for processing all rows on each scan
     let cpu_cost = num_scans * base_row_count * params.cpu_cost_per_row;
 
-    Cost(file_reads(io_cost, table_pages, params.cache_pages, params.page_miss) + cpu_cost)
+    Cost(disk_reads + cached_fetches * params.cached_page_cost + cpu_cost)
 }
 
 /// Amphora (QT.5): the pages `scans` whole reads of `pages` pages read from a cold cache of
@@ -403,12 +409,17 @@ pub fn estimate_index_cost(
     } else {
         let table_pages_count = (base_row_count / params.rows_per_table_page).max(1.0);
         let looked_up = input_cardinality * rows_per_seek;
-        file_reads(
-            table_pages_fetched(looked_up, table_pages_count, params.cache_pages),
+        let table_fetched = table_pages_fetched(looked_up, table_pages_count, params.cache_pages);
+        let table_disk_reads = file_reads(
+            table_fetched,
             table_pages_count,
             params.cache_pages,
             params.page_miss,
-        ) + looked_up * params.cpu_cost_per_seek
+        );
+        let table_cached_fetches = (table_fetched - table_disk_reads).max(0.0);
+        table_disk_reads
+            + table_cached_fetches * params.cached_page_cost
+            + looked_up * params.cpu_cost_per_rowid_seek
     };
 
     // Amphora: many searches of an index read each of its pages once at most while the cache
@@ -431,13 +442,24 @@ pub fn estimate_index_cost(
         search_reads
     };
 
+    let index_disk_reads = file_reads(index_io, index_pages, params.cache_pages, params.page_miss);
+    let index_page_visits = if is_full_scan {
+        input_cardinality * (tree_depth + index_leaf_pages_count)
+    } else {
+        index_io
+    };
+    let index_cached_fetches = (index_page_visits - index_disk_reads).max(0.0);
     let io_cost =
-        file_reads(index_io, index_pages, params.cache_pages, params.page_miss) + table_lookup_cost;
+        index_disk_reads + index_cached_fetches * params.cached_page_cost + table_lookup_cost;
 
     // CPU cost: key comparisons during seeks + row processing
     let total_rows = input_cardinality * rows_per_seek;
-    let cpu_cost =
-        input_cardinality * params.cpu_cost_per_seek + total_rows * params.cpu_cost_per_row;
+    let seek_unit = if index_info.is_rowid {
+        params.cpu_cost_per_rowid_seek
+    } else {
+        params.cpu_cost_per_seek
+    };
+    let cpu_cost = input_cardinality * seek_unit + total_rows * params.cpu_cost_per_row;
 
     Cost(io_cost + cpu_cost)
 }
@@ -470,12 +492,14 @@ pub(crate) fn index_access_is_unique_point_lookup(
             unique: index.unique,
             column_count: index.columns.len(),
             covering: false,
+            is_rowid: false,
             rows_per_leaf_page: 0.0,
         },
         None => IndexInfo {
             unique: true,
             column_count: 1,
             covering: false,
+            is_rowid: true,
             rows_per_leaf_page: 0.0,
         },
     };
@@ -909,6 +933,7 @@ mod tests {
             unique: false,
             column_count: 2,
             covering: true,
+            is_rowid: false,
             rows_per_leaf_page: 100.0,
         }
     }
@@ -1130,6 +1155,77 @@ mod tests {
         assert!(
             estimate_scan_cost(30_000.0, 1.0, &many).0
                 > estimate_scan_cost(30_000.0, 1.0, &few).0 + 9_000.0
+        );
+    }
+
+    #[test]
+    fn repeated_cached_scans_charge_cached_page_cost_every_pass() {
+        let params = CostModelParams {
+            rows_per_table_page: 100.0,
+            cache_pages: 2_000.0,
+            page_miss: 0.0,
+            cpu_cost_per_row: 0.0,
+            cpu_cost_per_seek: 0.0,
+            cpu_cost_per_rowid_seek: 0.0,
+            cached_page_cost: 2.5,
+            ..CostModelParams::default()
+        };
+        let one_pass = estimate_scan_cost(10_000.0, 1.0, &params).0;
+        let hundred_passes = estimate_scan_cost(10_000.0, 100.0, &params).0;
+        assert!((one_pass - 250.0).abs() < 1e-9, "one_pass={one_pass}");
+        assert!(
+            (hundred_passes - 25_000.0).abs() < 1e-6,
+            "hundred_passes={hundred_passes}"
+        );
+
+        let idx = covering_index();
+        let idx_one = estimate_index_cost(10_000.0, 3.0, idx, 1.0, 10_000.0, &params).0;
+        let idx_hundred = estimate_index_cost(10_000.0, 3.0, idx, 100.0, 10_000.0, &params).0;
+        assert!(
+            (idx_hundred - idx_one * 100.0).abs() < 1e-6,
+            "idx_one={idx_one}, idx_hundred={idx_hundred}"
+        );
+    }
+
+    #[test]
+    fn rowid_flag_and_non_covering_lookup_use_rowid_seek_cost() {
+        let params = CostModelParams {
+            rows_per_table_page: 100.0,
+            cache_pages: 10_000.0,
+            page_miss: 0.0,
+            cpu_cost_per_row: 0.0,
+            cpu_cost_per_seek: 10.0,
+            cpu_cost_per_rowid_seek: 1.5,
+            cached_page_cost: 0.0,
+            ..CostModelParams::default()
+        };
+        let secondary_covering = IndexInfo {
+            is_rowid: false,
+            covering: true,
+            ..covering_index()
+        };
+        let rowid_covering = IndexInfo {
+            is_rowid: true,
+            covering: true,
+            ..covering_index()
+        };
+        let secondary_non_covering = IndexInfo {
+            is_rowid: false,
+            covering: false,
+            ..covering_index()
+        };
+
+        let sec_cost = estimate_index_cost(10_000.0, 3.0, secondary_covering, 5.0, 1.0, &params).0;
+        let pk_cost = estimate_index_cost(10_000.0, 3.0, rowid_covering, 5.0, 1.0, &params).0;
+        let lookup_cost =
+            estimate_index_cost(10_000.0, 3.0, secondary_non_covering, 1.0, 20.0, &params).0;
+
+        assert!((sec_cost - 50.0).abs() < 1e-9, "sec_cost={sec_cost}");
+        assert!((pk_cost - 7.5).abs() < 1e-9, "pk_cost={pk_cost}");
+        // 1 secondary seek (10.0) + 20 table rowid lookups (20 * 1.5 = 30.0) = 40.0.
+        assert!(
+            (lookup_cost - 40.0).abs() < 1e-9,
+            "lookup_cost={lookup_cost}"
         );
     }
 }

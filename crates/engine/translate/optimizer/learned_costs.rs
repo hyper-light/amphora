@@ -7,11 +7,13 @@
 //! (`CostModelParams::with_learned`). The bench harness `bench/join_methods` checks what they choose;
 //! it is not where they come from.
 
+use std::cell::Cell;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
@@ -20,8 +22,11 @@ use rustc_hash::FxHashMap;
 pub(crate) enum Work {
     /// A row visited: read and tested once. The unit the others are weighed in.
     Row,
-    /// One search of an ordered index for a key.
+    /// One search of a secondary ordered index for a key.
     Seek,
+    /// One search of a table's integer rowid (`INTEGER PRIMARY KEY`) B-tree, without
+    /// secondary-index key record decoding or collations.
+    RowidSeek,
     /// One row added to a hash table.
     HashBuild,
     /// One lookup of a hash table.
@@ -40,6 +45,42 @@ pub(crate) enum Work {
     /// to its completion, less what the reading thread waited for a CPU meanwhile
     /// (`sqlite3_ondisk::begin_read_page`, `PageReadTimer`). The planner's unit of cost.
     PageRead,
+    /// One in-memory B-tree page lookup served without a file read (connection `PageCache` hit
+    /// or `SharedPages` hit).
+    CachedPage,
+}
+
+impl Work {
+    /// Every kind of work `Rates` tracks; `WORK_KINDS` derives from this list so Bonferroni
+    /// correction stays exact as kinds are added.
+    pub(crate) const ALL: [Work; 10] = [
+        Work::Row,
+        Work::Seek,
+        Work::RowidSeek,
+        Work::HashBuild,
+        Work::HashProbe,
+        Work::Sort,
+        Work::BloomProbe,
+        Work::WhereStep,
+        Work::PageRead,
+        Work::CachedPage,
+    ];
+
+    #[cfg(test)]
+    const fn slot(self) -> usize {
+        match self {
+            Work::Row => 0,
+            Work::Seek => 1,
+            Work::RowidSeek => 2,
+            Work::HashBuild => 3,
+            Work::HashProbe => 4,
+            Work::Sort => 5,
+            Work::BloomProbe => 6,
+            Work::WhereStep => 7,
+            Work::PageRead => 8,
+            Work::CachedPage => 9,
+        }
+    }
 }
 
 /// Lane T15 (lane T14's record, section 3): a page read's timer, started before the read is
@@ -178,12 +219,60 @@ impl Span {
 }
 
 /// PL.8 (T-PL.8.6): how far a batch's rate must sit from the standing one before it replaces it:
-/// a two-sided 95% test, Bonferroni-corrected for the eight kinds of work `Rates` tests as their
-/// batches close (Dunn, "Multiple Comparisons Among Means", JASA 56(293), 1961), as `cost_fit`'s
-/// `AGREE_Z` is for its weights. `MOVE_LEVEL` is the test's central probability, 1 - 0.05/8;
-/// `MOVE_Z` its standard normal quantile, the least Student's t quantile can be (`student_t`).
-const MOVE_LEVEL: f64 = 1.0 - 0.05 / 8.0;
-const MOVE_Z: f64 = 2.734_368_786_533_176;
+/// a two-sided 95% test, Bonferroni-corrected for every kind of work `Rates` tests as its batches
+/// close (Dunn, "Multiple Comparisons Among Means", JASA 56(293), 1961), as `cost_fit`'s `AGREE_Z`
+/// is for its weights. `MOVE_LEVEL` is the test's central probability, `1 - 0.05 / WORK_KINDS`;
+/// `move_z()` computes its exact standard normal quantile dynamically from `MOVE_LEVEL`.
+const WORK_KINDS: usize = Work::ALL.len();
+const MOVE_LEVEL: f64 = 1.0 - 0.05 / (WORK_KINDS as f64);
+
+/// Standard normal central probability `P(|Z| <= z) = erf(z / sqrt(2))` by the positive-term
+/// confluent series `erf(x) = (2 / sqrt(pi)) * exp(-x^2) * sum_{k>=0} (2^k * x^(2k+1)) / (2k+1)!!`
+/// (Abramowitz and Stegun, "Handbook of Mathematical Functions", 1964, 7.1.6).
+fn normal_central(z: f64) -> f64 {
+    let x = z * std::f64::consts::FRAC_1_SQRT_2;
+    let two_x2 = 2.0 * x * x;
+    let mut term = x;
+    let mut sum = term;
+    let mut denom = 1.0_f64;
+    loop {
+        denom += 2.0;
+        term *= two_x2 / denom;
+        let next = sum + term;
+        if !next.is_finite() || next == sum {
+            break;
+        }
+        sum = next;
+    }
+    std::f64::consts::FRAC_2_SQRT_PI * (-x * x).exp() * sum
+}
+
+/// Two-sided standard normal quantile `z` solving `P(|Z| <= z) = level` by bisection to `f64`
+/// resolution over [`normal_central`].
+fn normal_quantile_central(level: f64) -> f64 {
+    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+    while normal_central(high) < level && high.is_finite() {
+        high *= 2.0;
+    }
+    loop {
+        let mid = 0.5 * (low + high);
+        if mid <= low || mid >= high {
+            break;
+        }
+        if normal_central(mid) < level {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    high
+}
+
+/// Standard normal quantile at [MOVE_LEVEL], the least Student's t quantile can be (`student_t`).
+fn move_z() -> f64 {
+    static MOVE_Z: OnceLock<f64> = OnceLock::new();
+    *MOVE_Z.get_or_init(|| normal_quantile_central(MOVE_LEVEL))
+}
 
 /// PL.8 (T-PL.8.6, lane pl8-14): the spread between a rate's batch means, the error its weight is
 /// judged by. A burst of load slows a whole batch at once, so the times inside one batch agree
@@ -260,7 +349,7 @@ impl Batches {
             return false;
         }
         let ratio = (seen - standing).abs() / (self.squares / nu).sqrt();
-        if ratio.is_nan() || ratio <= MOVE_Z {
+        if ratio.is_nan() || ratio <= move_z() {
             return false;
         }
         match move_t_expanded(nu) {
@@ -271,12 +360,12 @@ impl Batches {
 }
 
 /// Student's t quantile at [MOVE_LEVEL] for `nu` degrees of freedom by its Cornish-Fisher
-/// expansion about the normal quantile [MOVE_Z] (Abramowitz and Stegun, "Handbook of Mathematical
+/// expansion about the normal quantile [`move_z`] (Abramowitz and Stegun, "Handbook of Mathematical
 /// Functions", 1964, 26.7.5, its four terms); None while the last term is past an f64's resolution
 /// of the sum, where the expansion is not yet the quantile and the closed form decides
-/// (`Batches::refutes`). With [MOVE_Z] that is past about 13,000 degrees of freedom.
+/// (`Batches::refutes`).
 fn move_t_expanded(nu: f64) -> Option<f64> {
-    let x = MOVE_Z;
+    let x = move_z();
     let x2 = x * x;
     let terms = [
         x * (x2 + 1.0) / 4.0,
@@ -498,12 +587,14 @@ impl Rate {
 struct Rates {
     row: Rate,
     seek: Rate,
+    rowid_seek: Rate,
     hash_build: Rate,
     hash_probe: Rate,
     sort: Rate,
     bloom_probe: Rate,
     where_step: Rate,
     page: Rate,
+    cached_page: Rate,
     /// What timing one run costs: a pair of clock reads (step 3a, `Sampling`).
     timing_nanos: f64,
 }
@@ -514,23 +605,25 @@ impl Rates {
     /// reads, each weight a kind's rate over the page read's, so a term's error (as a logarithm's)
     /// is `sqrt(s_kind^2 + s_page^2)` from the spreads between batch means, and a sum of positive
     /// terms is off by no more than its worst term. Two plans priced on the same weights share
-    /// their errors, so this bounds the gap between them from above. Tested at [MOVE_Z], the
+    /// their errors, so this bounds the gap between them from above. Tested at [`move_z`], the
     /// level the weights themselves move at; 0 where no spread was measured.
     fn cost_margin(&self) -> f64 {
         let page = self.page.spread().unwrap_or(0.0);
         let kind = [
             &self.row,
             &self.seek,
+            &self.rowid_seek,
             &self.hash_build,
             &self.hash_probe,
             &self.sort,
             &self.bloom_probe,
             &self.where_step,
+            &self.cached_page,
         ]
         .into_iter()
         .filter_map(Rate::spread)
         .fold(0.0_f64, f64::max);
-        let margin = (MOVE_Z * (kind * kind + page * page).sqrt()).exp_m1();
+        let margin = (move_z() * (kind * kind + page * page).sqrt()).exp_m1();
         if margin.is_finite() && margin > 0.0 {
             margin
         } else {
@@ -543,12 +636,14 @@ impl Rates {
         for rate in [
             &mut self.row,
             &mut self.seek,
+            &mut self.rowid_seek,
             &mut self.hash_build,
             &mut self.hash_probe,
             &mut self.sort,
             &mut self.bloom_probe,
             &mut self.where_step,
             &mut self.page,
+            &mut self.cached_page,
         ] {
             rate.switch(rule);
         }
@@ -558,13 +653,25 @@ impl Rates {
         match work {
             Work::Row => &mut self.row,
             Work::Seek => &mut self.seek,
+            Work::RowidSeek => &mut self.rowid_seek,
             Work::HashBuild => &mut self.hash_build,
             Work::HashProbe => &mut self.hash_probe,
             Work::Sort => &mut self.sort,
             Work::BloomProbe => &mut self.bloom_probe,
             Work::WhereStep => &mut self.where_step,
             Work::PageRead => &mut self.page,
+            Work::CachedPage => &mut self.cached_page,
         }
+    }
+
+    fn rowid_seek_weight(&self) -> Option<f64> {
+        let row = self.row.nanos_per_unit()?;
+        Some(self.rowid_seek.nanos_per_unit()? / row)
+    }
+
+    fn cached_page_weight(&self) -> Option<f64> {
+        let row = self.row.nanos_per_unit()?;
+        Some(self.cached_page.nanos_per_unit()? / row)
     }
 
     /// The weights, with `miss`, the share of the connection's recent page fetches that read a
@@ -607,21 +714,40 @@ pub struct LearnedWeights {
 }
 
 /// Amphora (AUDIT 3.3): one connection's count of its runs of each sampled operation
-/// ([`LearnedCosts::sampled`]).
-#[derive(Debug, Default)]
+/// ([`LearnedCosts::sampled`]). Each counter starts from a distinct SplitMix64 seed so concurrent
+/// connections do not sample in lockstep when `every > 1`.
+#[derive(Debug)]
 pub(crate) struct RunCounts {
     seek: RunCount,
+    rowid_seek: RunCount,
     hash_build: RunCount,
     hash_probe: RunCount,
+}
+
+impl Default for RunCounts {
+    fn default() -> Self {
+        Self {
+            seek: RunCount::staggered(),
+            rowid_seek: RunCount::staggered(),
+            hash_build: RunCount::staggered(),
+            hash_probe: RunCount::staggered(),
+        }
+    }
 }
 
 impl RunCounts {
     const fn count(&self, work: Work) -> Option<&RunCount> {
         match work {
             Work::Seek => Some(&self.seek),
+            Work::RowidSeek => Some(&self.rowid_seek),
             Work::HashBuild => Some(&self.hash_build),
             Work::HashProbe => Some(&self.hash_probe),
-            Work::Row | Work::Sort | Work::BloomProbe | Work::WhereStep | Work::PageRead => None,
+            Work::Row
+            | Work::Sort
+            | Work::BloomProbe
+            | Work::WhereStep
+            | Work::PageRead
+            | Work::CachedPage => None,
         }
     }
 }
@@ -633,6 +759,13 @@ impl RunCounts {
 struct RunCount(AtomicU64);
 
 impl RunCount {
+    fn staggered() -> Self {
+        static NEXT_SEED: AtomicU64 = AtomicU64::new(0);
+        Self(AtomicU64::new(mix(
+            NEXT_SEED.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+
     /// This run's number, counting it.
     fn next(&self) -> u64 {
         let run = self.0.load(Ordering::Relaxed);
@@ -641,21 +774,53 @@ impl RunCount {
     }
 }
 
+/// Immutable planner snapshot published atomically whenever `Rates` updates, so `prepare()` reads
+/// weights, rowid-seek/cached-page multipliers, cost margin, and `Work::Row` nanos wait-free
+/// without acquiring `LearnedCosts::rates`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WeightsSnapshot {
+    weights: Option<LearnedWeights>,
+    rowid_seek_weight: Option<f64>,
+    cached_page_weight: Option<f64>,
+    cost_margin: f64,
+    row_nanos: Option<f64>,
+    seek_nanos: Option<f64>,
+}
+
+impl WeightsSnapshot {
+    fn from_rates(rates: &Rates) -> Self {
+        Self {
+            weights: rates.weights(None),
+            rowid_seek_weight: rates.rowid_seek_weight(),
+            cached_page_weight: rates.cached_page_weight(),
+            cost_margin: rates.cost_margin(),
+            row_nanos: rates.row.nanos_per_unit(),
+            seek_nanos: rates.seek.nanos_per_unit(),
+        }
+    }
+}
+
 /// A database's running cost estimator, shared by its connections.
 #[derive(Debug)]
 pub(crate) struct LearnedCosts {
     rates: Mutex<Rates>,
-    /// Which runs of the seek, the hash build and the hash probe are timed (step 3a).
+    /// Wait-free immutable snapshot published under `rates` whenever any rate or rule changes.
+    snapshot: ArcSwap<WeightsSnapshot>,
+    /// Active weight rule (`true` for `WeightRule::BatchMeans`), mirrored atomically so sampled
+    /// runs append to their batch without acquiring `rates` until a batch closes.
+    batch_means: AtomicBool,
+    /// Which runs of each sampled operation are timed (step 3a).
     seek: Sampling,
+    rowid_seek: Sampling,
     hash_build: Sampling,
     hash_probe: Sampling,
+    cached_page: Sampling,
     /// What timing one run costs: two clock reads, as calibration timed them.
     timing_nanos: f64,
     /// PL.8: the join search's measured time a candidate, and what it chose.
     search: super::search_budget::SearchRate,
-    /// Lane T15: the page reads counted, which are timed and the batch under way, and what timing
+    /// Lane T15: which page reads are timed and the batch under way, and what timing
     /// each read of the epoch under way took (`observe_page_read`).
-    page_runs: RunCount,
     page: Sampling,
     page_costs: Mutex<Vec<f64>>,
 }
@@ -674,6 +839,8 @@ pub(crate) struct LearnedCosts {
 #[derive(Debug)]
 struct Sampling {
     every: AtomicU64,
+    epoch: f64,
+    epoch_len: usize,
     spread: Mutex<Spread>,
     /// PL.8 (T-PL.8.2, lane pl8-22): the timed runs of the batch under way, under
     /// [WeightRule::BatchMeans]: at most an epoch's, the work calibration timed a sample of
@@ -704,23 +871,54 @@ impl Spread {
 }
 
 impl Sampling {
-    fn new() -> Self {
+    fn new(epoch: f64) -> Self {
+        // Welford's sample variance requires at least two observations (`count - 1`).
+        let epoch_len = saturating_usize(epoch.max(2.0).ceil()).max(2);
         Self {
             every: AtomicU64::new(1),
+            epoch,
+            epoch_len,
             spread: Mutex::new(Spread::default()),
             batch: Mutex::new(Vec::new()),
         }
     }
 
     /// Whether the run counted `run` (from 0) is timed: one in `every`.
+    #[inline]
     fn sampled(&self, run: u64) -> bool {
         run.is_multiple_of(self.every.load(Ordering::Relaxed).max(1))
+    }
+
+    /// Non-blocking batch append under `WeightRule::BatchMeans`: skips a simultaneous sample when
+    /// another thread already holds the batch lock so mutex-stall outliers never stall query
+    /// threads or poison batch means, and hands a closed batch back for lock-free median/spread.
+    fn try_push_batch(&self, nanos: f64) -> Option<Vec<f64>> {
+        let mut batch = self.batch.try_lock()?;
+        batch.push(nanos);
+        if batch.len() >= self.epoch_len {
+            Some(std::mem::take(&mut *batch))
+        } else {
+            None
+        }
+    }
+
+    /// Computes Welford spread over a closed batch lock-free and updates `every`.
+    fn update_every_from_batch(&self, samples: &[f64], timing_nanos: f64) {
+        let mut spread = Spread::default();
+        for &nanos in samples {
+            spread.add(nanos);
+        }
+        if let Some(every) = sample_every(timing_nanos, self.epoch, spread.sd()) {
+            self.every.store(every, Ordering::Relaxed);
+        }
     }
 
     /// Adds a timed run's `nanos`; once an epoch's `epoch` samples are in, sets `every` from their
     /// spread and `timing_nanos` and starts the next.
     fn add(&self, nanos: f64, epoch: f64, timing_nanos: f64) {
-        let mut spread = self.spread.lock();
+        let Some(mut spread) = self.spread.try_lock() else {
+            return;
+        };
         spread.add(nanos);
         if spread.count < epoch.max(2.0) {
             return;
@@ -763,26 +961,74 @@ impl LearnedCosts {
     }
 
     fn from_rates(rates: &Rates) -> Self {
+        let rowid_epoch = if rates.rowid_seek.epoch > 0.0 {
+            rates.rowid_seek.epoch
+        } else {
+            rates.seek.epoch
+        };
+        let cached_page_epoch = if rates.cached_page.epoch > 0.0 {
+            rates.cached_page.epoch
+        } else {
+            rates.page.epoch.max(rates.seek.epoch)
+        };
         Self {
             rates: Mutex::new(*rates),
-            seek: Sampling::new(),
-            hash_build: Sampling::new(),
-            hash_probe: Sampling::new(),
+            snapshot: ArcSwap::from_pointee(WeightsSnapshot::from_rates(rates)),
+            batch_means: AtomicBool::new(rates.seek.rule == WeightRule::BatchMeans),
+            seek: Sampling::new(rates.seek.epoch),
+            rowid_seek: Sampling::new(rowid_epoch),
+            hash_build: Sampling::new(rates.hash_build.epoch),
+            hash_probe: Sampling::new(rates.hash_probe.epoch),
+            cached_page: Sampling::new(cached_page_epoch),
             timing_nanos: rates.timing_nanos,
             search: super::search_budget::SearchRate::default(),
-            page_runs: RunCount::default(),
-            page: Sampling::new(),
+            page: Sampling::new(rates.page.epoch),
             page_costs: Mutex::new(Vec::new()),
         }
     }
 
-    /// Lane T15: starts timing a page read about to be submitted; None if this one isn't timed. One
-    /// read in the page `Sampling`'s `every` is, as the seeks are; every read where the wait can't be
-    /// read (`every` is set only from reads whose wait was).
+    fn publish_snapshot(&self, rates: &Rates) {
+        self.snapshot
+            .store(std::sync::Arc::new(WeightsSnapshot::from_rates(rates)));
+    }
+
+    #[inline]
+    fn load_snapshot(&self) -> WeightsSnapshot {
+        **self.snapshot.load()
+    }
+
+    /// Lane T15: starts timing a page read about to be submitted; None if this one isn't timed.
+    /// Uses a thread-local counter so concurrent page reads write no shared cache line.
     pub(crate) fn start_page_read(&self) -> Option<PageReadTimer> {
-        self.page
-            .sampled(self.page_runs.next())
-            .then(PageReadTimer::start)
+        thread_local! {
+            static PAGE_RUNS: Cell<u64> = const { Cell::new(0) };
+        }
+        let run = PAGE_RUNS
+            .try_with(|c| {
+                let r = c.get();
+                c.set(r.wrapping_add(1));
+                r
+            })
+            .unwrap_or(0);
+        self.page.sampled(run).then(PageReadTimer::start)
+    }
+
+    /// Whether to time this in-memory cached page fetch (`Pager::read_page_into`), counted per
+    /// thread so non-sampled hits execute zero `Instant::now()` calls and write no shared cache
+    /// line.
+    #[inline]
+    pub(crate) fn sampled_cached_page(&self) -> bool {
+        thread_local! {
+            static CACHED_PAGE_RUNS: Cell<u64> = const { Cell::new(0) };
+        }
+        let run = CACHED_PAGE_RUNS
+            .try_with(|c| {
+                let r = c.get();
+                c.set(r.wrapping_add(1));
+                r
+            })
+            .unwrap_or(0);
+        self.cached_page.sampled(run)
     }
 
     /// Lane T15: a page read `timer` timed has completed.
@@ -798,38 +1044,52 @@ impl LearnedCosts {
     /// Windows; `run_delay`) counts its wall time, its batch closed at the median as the seeks' are
     /// (`Rate::close_runs`): a preempted read is one rank, not a share of the mean.
     pub(crate) fn observe_page_read(&self, read: TimedRead) {
-        let mut rates = self.rates.lock();
-        let rate = rates.rate_mut(Work::PageRead);
-        let epoch = rate.epoch;
-        match (rate.rule, read.less_waits()) {
-            (WeightRule::BatchMeans, Some(nanos)) => {
-                rate.observe(1.0, nanos);
-                drop(rates);
-                let cost = read.waited.map_or(0.0, |(_, cost)| cost);
-                let cost = {
-                    let mut costs = self.page_costs.lock();
-                    costs.push(cost);
-                    if costs.len() as f64 >= epoch.max(2.0) {
-                        let median = median(&mut costs);
-                        costs.clear();
-                        median.unwrap_or(cost)
-                    } else {
-                        cost
+        match (self.batch_means.load(Ordering::Acquire), read.less_waits()) {
+            (true, None) => {
+                if let Some(mut closed) = self.page.try_push_batch(read.wall) {
+                    self.page
+                        .update_every_from_batch(&closed, self.timing_nanos);
+                    if let Some(med) = median(&mut closed) {
+                        let mut rates = self.rates.lock();
+                        if rates.rate_mut(Work::PageRead).rule == WeightRule::BatchMeans {
+                            rates.rate_mut(Work::PageRead).close_runs(med);
+                            self.publish_snapshot(&rates);
+                        }
                     }
-                };
-                self.page.add(nanos, epoch, cost);
-            }
-            (WeightRule::BatchMeans, None) => {
-                let mut batch = self.page.batch.lock();
-                batch.push(read.wall);
-                if batch.len() as f64 >= epoch.max(2.0) {
-                    if let Some(median) = median(&mut batch) {
-                        rate.close_runs(median);
-                    }
-                    batch.clear();
                 }
             }
-            _ => rate.observe(1.0, read.wall),
+            (true, Some(nanos)) => {
+                let epoch = {
+                    let mut rates = self.rates.lock();
+                    let rate = rates.rate_mut(Work::PageRead);
+                    let epoch = rate.epoch;
+                    rate.observe(1.0, nanos);
+                    self.publish_snapshot(&rates);
+                    epoch
+                };
+                let cost = read.waited.map_or(0.0, |(_, cost)| cost);
+                let closed_cost = {
+                    let Some(mut costs) = self.page_costs.try_lock() else {
+                        self.page.add(nanos, epoch, cost);
+                        return;
+                    };
+                    costs.push(cost);
+                    if costs.len() >= self.page.epoch_len {
+                        Some(std::mem::take(&mut *costs))
+                    } else {
+                        None
+                    }
+                };
+                let cost = closed_cost
+                    .and_then(|mut batch| median(&mut batch))
+                    .unwrap_or(cost);
+                self.page.add(nanos, epoch, cost);
+            }
+            (false, _) => {
+                let mut rates = self.rates.lock();
+                rates.rate_mut(Work::PageRead).observe(1.0, read.wall);
+                self.publish_snapshot(&rates);
+            }
         }
     }
 
@@ -841,20 +1101,17 @@ impl LearnedCosts {
     fn sampling(&self, work: Work) -> Option<&Sampling> {
         match work {
             Work::Seek => Some(&self.seek),
+            Work::RowidSeek => Some(&self.rowid_seek),
             Work::HashBuild => Some(&self.hash_build),
             Work::HashProbe => Some(&self.hash_probe),
+            Work::CachedPage => Some(&self.cached_page),
             Work::Row | Work::Sort | Work::BloomProbe | Work::WhereStep | Work::PageRead => None,
         }
     }
 
-    /// Whether to time this run of `work` (step 3a: the seek, the hash build and the hash probe,
-    /// one run in their `Sampling`'s `every`), counted in `runs`, the asking connection's own.
-    ///
-    /// Amphora (AUDIT 3.3): the runs were counted in one database-wide atomic, a `fetch_add` on
-    /// a cache line every connection's every seek, hash build and hash probe wrote. Each
-    /// connection counts its own now: one in `every` of its runs is timed, as one in `every` of
-    /// all of them was, so the sample (and the rate it moves) is the same systematic sample, and
-    /// the shared `every` is only read.
+    /// Whether to time this run of `work` (step 3a: the seek, rowid seek, hash build and hash
+    /// probe, one run in their `Sampling`'s `every`), counted in `runs`, the asking connection's
+    /// own.
     pub(crate) fn sampled(&self, work: Work, runs: &RunCounts) -> bool {
         match (self.sampling(work), runs.count(work)) {
             (Some(sampling), Some(count)) => sampling.sampled(count.next()),
@@ -862,31 +1119,48 @@ impl LearnedCosts {
         }
     }
 
+    /// Whether to time this table-rowid (`INTEGER PRIMARY KEY`) seek, counted per connection.
+    pub(crate) fn sampled_rowid_seek(&self, runs: &RunCounts) -> bool {
+        self.sampled(Work::RowidSeek, runs)
+    }
+
+    /// Records a timed table-rowid (`INTEGER PRIMARY KEY`) seek (`Work::RowidSeek`), isolated from
+    /// secondary-index record seeks (`Work::Seek`).
+    pub(crate) fn observe_sampled_rowid_seek(&self, nanos: f64) {
+        self.observe_sampled(Work::RowidSeek, nanos);
+    }
+
     /// Records a timed run of `work`, one unit in `nanos`: it moves the rate, and its spread sets
     /// how often the runs are timed. Under [WeightRule::BatchMeans] a batch of runs closes at its
-    /// median run (`Rate::close_runs`); under [WeightRule::Blend], the control, each run blends in.
+    /// median run (`Rate::close_runs`) outside `rates` lock; under [WeightRule::Blend], the
+    /// control, each run blends in.
     pub(crate) fn observe_sampled(&self, work: Work, nanos: f64) {
         if !(nanos.is_finite() && nanos >= 0.0) {
             return;
         }
         let sampling = self.sampling(work);
+        if self.batch_means.load(Ordering::Acquire) {
+            if let Some(sampling) = sampling {
+                if let Some(mut closed) = sampling.try_push_batch(nanos) {
+                    sampling.update_every_from_batch(&closed, self.timing_nanos);
+                    if let Some(med) = median(&mut closed) {
+                        let mut rates = self.rates.lock();
+                        if rates.rate_mut(work).rule == WeightRule::BatchMeans {
+                            rates.rate_mut(work).close_runs(med);
+                            self.publish_snapshot(&rates);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         let epoch = {
             let mut rates = self.rates.lock();
             let rate = rates.rate_mut(work);
-            match (rate.rule, sampling) {
-                (WeightRule::BatchMeans, Some(sampling)) => {
-                    let mut batch = sampling.batch.lock();
-                    batch.push(nanos);
-                    if batch.len() as f64 >= rate.epoch.max(2.0) {
-                        if let Some(median) = median(&mut batch) {
-                            rate.close_runs(median);
-                        }
-                        batch.clear();
-                    }
-                }
-                _ => rate.observe(1.0, nanos),
-            }
-            rate.epoch
+            rate.observe(1.0, nanos);
+            let epoch = rate.epoch;
+            self.publish_snapshot(&rates);
+            epoch
         };
         if let Some(sampling) = sampling {
             sampling.add(nanos, epoch, self.timing_nanos);
@@ -895,27 +1169,45 @@ impl LearnedCosts {
 
     /// Records that `units` of `work` took `nanos`, as an operator timed it.
     pub(crate) fn observe(&self, work: Work, units: f64, nanos: f64) {
-        self.rates.lock().rate_mut(work).observe(units, nanos);
+        let mut rates = self.rates.lock();
+        rates.rate_mut(work).observe(units, nanos);
+        self.publish_snapshot(&rates);
     }
 
     /// Nanoseconds a unit of `work` takes as the rate stands, None before any time was seen: what
     /// G11 step 5's access paths weigh the column copy's measured scan against
     /// (`column_path::RowRates::learned`).
     pub(crate) fn nanos_per(&self, work: Work) -> Option<f64> {
-        self.rates.lock().rate_mut(work).nanos_per_unit()
+        match work {
+            Work::Row => self.load_snapshot().row_nanos,
+            Work::Seek => self.load_snapshot().seek_nanos,
+            _ => self.rates.lock().rate_mut(work).nanos_per_unit(),
+        }
     }
 
     /// The weights as they stand, no fetch's miss share given; None only if the clock never moved
     /// while calibrating.
     #[cfg(test)]
     pub(crate) fn weights(&self) -> Option<LearnedWeights> {
-        self.rates.lock().weights(None)
+        self.load_snapshot().weights
     }
 
     /// The weights as they stand for a connection whose recent page fetches read the file `miss`
     /// of the time (`Pager::page_miss_ratio`; None before its first fetch).
     pub(crate) fn weights_at(&self, miss: Option<f64>) -> Option<LearnedWeights> {
-        self.rates.lock().weights(miss)
+        let mut weights = self.load_snapshot().weights?;
+        weights.page_miss = miss.filter(|m| m.is_finite()).map(|m| m.clamp(0.0, 1.0));
+        Some(weights)
+    }
+
+    /// Learned table-rowid (`INTEGER PRIMARY KEY`) seek weight, in rows' visits.
+    pub(crate) fn rowid_seek_weight(&self) -> Option<f64> {
+        self.load_snapshot().rowid_seek_weight
+    }
+
+    /// Learned in-memory cached page lookup weight (`Work::CachedPage`), in rows' visits.
+    pub(crate) fn cached_page_weight(&self) -> Option<f64> {
+        self.load_snapshot().cached_page_weight
     }
 
     /// Anchors the page read's rate to `reads` page reads timed at open in `nanos`
@@ -927,13 +1219,14 @@ impl LearnedCosts {
             return;
         }
         rates.page.anchor(reads, nanos);
+        self.publish_snapshot(&rates);
     }
 
     /// PL.8 (lane pl8-16): how much more than the search's best a statement's carried join order
     /// may cost and keep its place (`join::keep_carried`), as a share of the best's cost: what the
     /// weights' measured error could explain (`Rates::cost_margin`). 0 under [WeightRule::Blend].
     pub(crate) fn cost_margin(&self) -> f64 {
-        self.rates.lock().cost_margin()
+        self.load_snapshot().cost_margin
     }
 
     /// PL.8 (T-PL.8.6, lane pl8-16): moves every weight to `rule` (`WeightRule`), from the rates as
@@ -941,15 +1234,25 @@ impl LearnedCosts {
     pub(crate) fn set_rule(&self, rule: WeightRule) {
         let mut rates = self.rates.lock();
         rates.switch(rule);
-        for sampling in [&self.seek, &self.hash_build, &self.hash_probe, &self.page] {
+        self.batch_means
+            .store(rule == WeightRule::BatchMeans, Ordering::Release);
+        for sampling in [
+            &self.seek,
+            &self.rowid_seek,
+            &self.hash_build,
+            &self.hash_probe,
+            &self.cached_page,
+            &self.page,
+        ] {
             sampling.batch.lock().clear();
         }
+        self.publish_snapshot(&rates);
     }
 
     /// The page reads an epoch of the page read's rate holds: the most the open's anchor times
     /// (`time_page_read`), as calibration times each kind of work up to a page of it.
     pub(crate) fn page_read_epoch(&self) -> usize {
-        saturating_usize(self.rates.lock().page.epoch.max(1.0))
+        saturating_usize(self.page.epoch.max(1.0))
     }
 }
 
@@ -982,11 +1285,11 @@ fn process_calibration() -> &'static Rates {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Calibration {
     timing_nanos: f64,
-    kinds: [(f64, f64); 7],
+    kinds: [(f64, f64); CALIBRATED.len()],
 }
 
 /// The kinds of work calibration times, in [Calibration::kinds]' order.
-const CALIBRATED: [Work; 7] = [
+const CALIBRATED: [Work; 8] = [
     Work::Row,
     Work::Seek,
     Work::HashBuild,
@@ -994,6 +1297,7 @@ const CALIBRATED: [Work; 7] = [
     Work::Sort,
     Work::BloomProbe,
     Work::WhereStep,
+    Work::CachedPage,
 ];
 
 /// The 8-byte keys of one page (`BufferPool::DEFAULT_PAGE_SIZE`): calibration's repetition
@@ -1024,6 +1328,10 @@ impl Calibration {
         for (kind, (units, nanos)) in CALIBRATED.iter().zip(self.kinds) {
             *rates.rate_mut(*kind) = Rate::measured(units, nanos);
         }
+        // Calibration's seek times integer binary search (`ordered.binary_search`), which is the
+        // same baseline family as a table-rowid (`INTEGER PRIMARY KEY`) seek; runtime observations
+        // then learn secondary-index seeks and rowid seeks independently.
+        rates.rowid_seek = rates.seek;
         // A page read can't be timed here: there's no file yet. Each database anchors it at open
         // (`time_page_read`, `LearnedCosts::anchor_page_read`), then its own reads move it
         // (`LearnedCosts::observe`), its epoch the pages whose rows calibration visited.
@@ -1086,7 +1394,7 @@ mod stored {
 
         fn header(&self) -> String {
             format!(
-                "amphora-calibration 1\ncpu {}\nexe {}\n",
+                "amphora-calibration 2\ncpu {}\nexe {}\n",
                 escape(&self.cpu),
                 escape(&self.exe)
             )
@@ -1145,7 +1453,7 @@ mod stored {
             u64::from_str_radix(word, 16).ok().map(f64::from_bits)
         };
         let timing_nanos = number(lines.next()?.strip_prefix("timing ")?)?;
-        let mut kinds = [(0.0, 0.0); 7];
+        let mut kinds = [(0.0, 0.0); CALIBRATED.len()];
         for (slot, kind) in kinds.iter_mut().zip(CALIBRATED) {
             let (name, pair) = lines.next()?.split_once(' ')?;
             if name != format!("{kind:?}") {
@@ -1383,7 +1691,25 @@ fn measure_calibration(clock: &mut dyn FnMut() -> f64) -> Calibration {
             black_box(black_box(v) < &pivot);
         }
     };
-    let mut kinds: [(Work, f64, &mut dyn FnMut()); 7] = [
+    // An in-memory cached page lookup: a real `RwLock<PageCache>` holding `n` loaded pages,
+    // probed through `get_shared` exactly as `Pager::cache_lookup` does.
+    let mut page_cache = crate::storage::page_cache::PageCache::new(n);
+    let page_keys: Vec<crate::storage::page_cache::PageCacheKey> = (1..=n)
+        .map(|id| {
+            let key = crate::storage::page_cache::PageCacheKey::new(id);
+            let page = crate::sync::Arc::new(crate::storage::pager::Page::new_plain(id));
+            page.set_loaded();
+            let _ = page_cache.insert(key, page);
+            key
+        })
+        .collect();
+    let page_cache = crate::sync::RwLock::new(page_cache);
+    let mut cached_page = || {
+        for key in &page_keys {
+            black_box(page_cache.read().get_shared(black_box(key)));
+        }
+    };
+    let mut kinds: [(Work, f64, &mut dyn FnMut()); CALIBRATED.len()] = [
         (Work::Row, rows, &mut row),
         (Work::Seek, rows, &mut seek),
         (Work::HashBuild, rows, &mut build),
@@ -1391,6 +1717,7 @@ fn measure_calibration(clock: &mut dyn FnMut() -> f64) -> Calibration {
         (Work::Sort, rows * rows.log2(), &mut sort),
         (Work::BloomProbe, rows, &mut bloom),
         (Work::WhereStep, rows, &mut step),
+        (Work::CachedPage, rows, &mut cached_page),
     ];
     let mut target: f64 = 0.0;
     for (_, _, work) in kinds.iter_mut() {
@@ -1398,7 +1725,7 @@ fn measure_calibration(clock: &mut dyn FnMut() -> f64) -> Calibration {
     }
     let mut calibration = Calibration {
         timing_nanos: 0.0,
-        kinds: [(0.0, 0.0); 7],
+        kinds: [(0.0, 0.0); CALIBRATED.len()],
     };
     // A pair of clock reads, timed as the kinds are, a page's keys' worth of times at most: what
     // timing one run costs (step 3a), and the finest a sample's reading resolves.
@@ -1410,7 +1737,7 @@ fn measure_calibration(clock: &mut dyn FnMut() -> f64) -> Calibration {
     calibration.timing_nanos = nanos / reps;
     // Each kind's repetitions a sample, found as `measure` finds them; then its samples, a round
     // at a time.
-    let mut sampled: [(usize, Vec<f64>, bool); 7] = Default::default();
+    let mut sampled: [(usize, Vec<f64>, bool); CALIBRATED.len()] = Default::default();
     for ((_, _, work), (reps, _, _)) in kinds.iter_mut().zip(sampled.iter_mut()) {
         *reps = saturating_usize(measure(clock, target, n, &mut **work).0);
     }
@@ -1621,13 +1948,15 @@ pub(crate) fn time_page_read(
     }
 }
 
-/// Writes `page` to `scratch` through `io` and reads it back as the pager reads, each read from
-/// its submission to its completion: the first read alone, then the reads after it as
-/// `time_page_read` says; (those reads, their nanoseconds). The file is removed whatever happens.
+/// Writes `page` (checksummed when `checksum` is enabled) to `scratch` through `io` and reads it
+/// back as the pager reads (`DatabaseFile::read_page` / `read_page_inline`, including page
+/// checksum verification), each read from submission to completion: the first read alone, then
+/// the reads after it as `time_page_read` says; (those reads, their nanoseconds). The file is
+/// removed whatever happens.
 fn read_through_io(
     io: &crate::sync::Arc<dyn crate::io::IO>,
     scratch: &str,
-    page: Vec<u8>,
+    mut page: Vec<u8>,
     most_reads: usize,
 ) -> crate::Result<(f64, f64)> {
     use crate::io::{Buffer, Completion, OpenFlags};
@@ -1635,6 +1964,12 @@ fn read_through_io(
     let file = io.open_file(scratch, OpenFlags::Create, false)?;
     let timed = (|| -> crate::Result<(f64, f64)> {
         let len = page.len();
+        #[cfg(feature = "checksum")]
+        let checksum = {
+            let ctx = crate::storage::checksum::ChecksumContext::default();
+            ctx.add_checksum_to_page(&mut page, 1)?;
+            ctx
+        };
         let written = file.pwrite(
             0,
             Arc::new(Buffer::new(page)),
@@ -1642,10 +1977,20 @@ fn read_through_io(
         )?;
         io.wait_for_completion(written)?;
         let read_once = || -> crate::Result<()> {
+            #[cfg(feature = "checksum")]
+            let checksum = checksum.clone();
             let read = file.pread(
                 0,
                 Completion::new_read(Arc::new(Buffer::new(vec![0; len])), move |res| match res {
-                    Ok((_, n)) if usize::try_from(n).ok() == Some(len) => None,
+                    Ok((buf, n)) if usize::try_from(n).ok() == Some(len) => {
+                        #[cfg(feature = "checksum")]
+                        if let Err(err) = checksum.verify_checksum(buf.as_mut_slice(), 1) {
+                            return Some(err);
+                        }
+                        #[cfg(not(feature = "checksum"))]
+                        let _ = buf;
+                        None
+                    }
                     Ok((_, n)) => Some(crate::error::CompletionError::ShortRead {
                         page_idx: 0,
                         expected: len,
@@ -1723,6 +2068,7 @@ mod tests {
                 (4_608.0, 20_000.125),
                 (512.0, 1_000.0),
                 (512.0, 650.0),
+                (512.0, 12_800.0),
             ],
         }
     }
@@ -1835,10 +2181,11 @@ mod tests {
         }
     }
 
-    fn fixed_rates(row: f64, seek: f64, build: f64, probe: f64, sort: f64) -> Rates {
+    pub(super) fn fixed_rates(row: f64, seek: f64, build: f64, probe: f64, sort: f64) -> Rates {
         Rates {
             row: Rate::measured(100.0, 100.0 * row),
             seek: Rate::measured(100.0, 100.0 * seek),
+            rowid_seek: Rate::measured(100.0, 100.0 * seek),
             hash_build: Rate::measured(100.0, 100.0 * build),
             hash_probe: Rate::measured(100.0, 100.0 * probe),
             sort: Rate::measured(100.0, 100.0 * sort),
@@ -1848,6 +2195,7 @@ mod tests {
                 epoch: 4.0,
                 ..Rate::default()
             },
+            cached_page: Rate::measured(100.0, 100.0 * probe),
             timing_nanos: 20.0,
         }
     }
@@ -2034,12 +2382,12 @@ mod tests {
         let t = student_t(MOVE_LEVEL, 3.0).unwrap();
         assert!(batches.refutes(0.0, t * 1.001));
         assert!(!batches.refutes(0.0, t * 0.999));
-        assert!(!batches.refutes(0.0, MOVE_Z));
+        assert!(!batches.refutes(0.0, move_z()));
     }
 
     /// Do: Student's t quantiles from the closed forms. Expect: the tables' values (Abramowitz and
     /// Stegun, table 26.10: 12.706 for one degree of freedom at 95%, 2.228 for ten, 4.032 for five
-    /// at 99%), and the normal quantile [MOVE_Z] approached as the degrees of freedom grow
+    /// at 99%), and the normal quantile [`move_z`] approached as the degrees of freedom grow
     /// (T-PL.8.6, lane pl8-14).
     #[test]
     fn t_pl_8_6_student_t_matches_its_tables() {
@@ -2065,7 +2413,7 @@ mod tests {
             student_t(0.95, 2.0)
         );
         let large = student_t(MOVE_LEVEL, 10_000.0).unwrap();
-        assert!(large > MOVE_Z && large - MOVE_Z < 1e-3, "{large}");
+        assert!(large > move_z() && large - move_z() < 1e-3, "{large}");
         assert_eq!(student_t(0.95, 0.0), None);
     }
 
@@ -2245,6 +2593,104 @@ mod tests {
         let (reads, nanos) = time_page_read(":memory:", &io, 4096, 8).unwrap();
         assert!((1.0..=8.0).contains(&reads), "{reads}");
         assert!(nanos.is_finite() && nanos > 0.0, "{nanos}");
+    }
+
+    /// Do: corrupt one byte of the scratch page on `pread` while timing `read_through_io`.
+    /// Expect: `ChecksumMismatch` is returned, proving the open-time anchor executes the same
+    /// page checksum verification as real `DatabaseFile` page reads (T-QT.5.5).
+    #[cfg(feature = "checksum")]
+    #[test]
+    fn t_qt_5_5_scratch_page_read_verifies_checksum() {
+        use crate::io::{Buffer, Completion, File, FileSyncType, OpenFlags, IO};
+        use crate::sync::Arc;
+
+        struct CorruptReadFile(Arc<dyn File>);
+
+        impl File for CorruptReadFile {
+            fn lock_file(&self, exclusive: bool) -> crate::Result<()> {
+                self.0.lock_file(exclusive)
+            }
+            fn unlock_file(&self) -> crate::Result<()> {
+                self.0.unlock_file()
+            }
+            fn pread(&self, pos: u64, c: Completion) -> crate::Result<Completion> {
+                let buf = c.as_read().buf_arc();
+                let wrapped = Completion::new_read(buf, move |res| match res {
+                    Ok((buf, n)) => {
+                        if let Some(first) = buf.as_mut_slice().first_mut() {
+                            *first ^= 0xff;
+                        }
+                        c.complete(n);
+                        c.get_error()
+                    }
+                    Err(err) => {
+                        c.error(err);
+                        c.get_error()
+                    }
+                });
+                self.0.pread(pos, wrapped)
+            }
+            fn pwrite(
+                &self,
+                pos: u64,
+                buffer: Arc<Buffer>,
+                c: Completion,
+            ) -> crate::Result<Completion> {
+                self.0.pwrite(pos, buffer, c)
+            }
+            fn sync(&self, c: Completion, sync_type: FileSyncType) -> crate::Result<Completion> {
+                self.0.sync(c, sync_type)
+            }
+            fn size(&self) -> crate::Result<u64> {
+                self.0.size()
+            }
+            fn truncate(&self, len: u64, c: Completion) -> crate::Result<Completion> {
+                self.0.truncate(len, c)
+            }
+        }
+
+        struct CorruptReadIO(crate::MemoryIO);
+
+        impl crate::io::clock::Clock for CorruptReadIO {
+            fn current_time_monotonic(&self) -> crate::io::clock::MonotonicInstant {
+                self.0.current_time_monotonic()
+            }
+            fn current_time_wall_clock(&self) -> crate::io::clock::WallClockInstant {
+                self.0.current_time_wall_clock()
+            }
+        }
+
+        impl IO for CorruptReadIO {
+            fn open_file(
+                &self,
+                path: &str,
+                flags: OpenFlags,
+                direct: bool,
+            ) -> crate::Result<Arc<dyn File>> {
+                Ok(Arc::new(CorruptReadFile(
+                    self.0.open_file(path, flags, direct)?,
+                )))
+            }
+            fn remove_file(&self, path: &str) -> crate::Result<()> {
+                self.0.remove_file(path)
+            }
+            fn is_memory(&self) -> bool {
+                true
+            }
+        }
+
+        let io: Arc<dyn IO> = Arc::new(CorruptReadIO(crate::MemoryIO::new()));
+        let err = read_through_io(&io, ":memory:-corrupt-anchor", vec![0x5a; 4096], 4).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::LimboError::CompletionError(crate::CompletionError::ChecksumMismatch {
+                    page_id: 1,
+                    ..
+                })
+            ),
+            "expected ChecksumMismatch, got {err:?}"
+        );
     }
 
     /// An IO over memory that counts the files it opens and names `backend` as its way of
@@ -2583,7 +3029,7 @@ mod ab_tests {
         }
         // The first batch replaced calibration's rate; then three differences of ln(110/90).
         let s = (110.0_f64 / 90.0).ln();
-        let want = (MOVE_Z * s).exp_m1();
+        let want = (move_z() * s).exp_m1();
         let got = costs.cost_margin();
         assert!((got - want).abs() < 1e-12, "{got} vs {want}");
         costs.set_rule(WeightRule::Blend);
@@ -2610,5 +3056,114 @@ mod ab_tests {
         let stood = blend.nanos_per_unit();
         blend.observe(1.0, 1.0);
         assert_eq!(blend.nanos_per_unit(), stood);
+    }
+
+    #[test]
+    fn rowid_seek_and_cached_page_are_isolated_from_seek() {
+        let mut rates = super::tests::fixed_rates(10.0, 200.0, 30.0, 20.0, 15.0);
+        rates.rowid_seek = Rate::measured(EPOCH, EPOCH * 100.0);
+        rates.cached_page = Rate::measured(EPOCH, EPOCH * 50.0);
+        let costs = LearnedCosts::from_rates(&rates);
+        assert!((costs.weights_at(None).unwrap().seek - 20.0).abs() < 1e-12);
+        assert!((costs.rowid_seek_weight().unwrap() - 10.0).abs() < 1e-12);
+        assert!((costs.cached_page_weight().unwrap() - 5.0).abs() < 1e-12);
+
+        // Moving secondary-index `Work::Seek` must not perturb `RowidSeek` or `CachedPage`.
+        for _ in 0..2 {
+            for _ in 0..100 {
+                costs.observe_sampled(Work::Seek, 800.0);
+            }
+        }
+        assert!(costs.weights_at(None).unwrap().seek > 40.0);
+        assert!((costs.rowid_seek_weight().unwrap() - 10.0).abs() < 1e-12);
+        assert!((costs.cached_page_weight().unwrap() - 5.0).abs() < 1e-12);
+
+        // Moving `Work::RowidSeek` must not perturb `Seek` or `CachedPage`.
+        let seek_before = costs.weights_at(None).unwrap().seek;
+        for _ in 0..2 {
+            for _ in 0..100 {
+                costs.observe_sampled(Work::RowidSeek, 40.0);
+            }
+        }
+        assert!((costs.weights_at(None).unwrap().seek - seek_before).abs() < 1e-12);
+        assert!(costs.rowid_seek_weight().unwrap() < 6.0);
+        assert!((costs.cached_page_weight().unwrap() - 5.0).abs() < 1e-12);
+
+        // Moving `Work::CachedPage` must not perturb `Seek` or `RowidSeek`.
+        let rowid_before = costs.rowid_seek_weight().unwrap();
+        for _ in 0..2 {
+            for _ in 0..100 {
+                costs.observe_sampled(Work::CachedPage, 300.0);
+            }
+        }
+        assert!((costs.weights_at(None).unwrap().seek - seek_before).abs() < 1e-12);
+        assert!((costs.rowid_seek_weight().unwrap() - rowid_before).abs() < 1e-12);
+        assert!(costs.cached_page_weight().unwrap() > 15.0);
+    }
+
+    #[test]
+    fn dynamic_bonferroni_matches_work_variant_count() {
+        assert_eq!(WORK_KINDS, Work::ALL.len());
+        assert_eq!(WORK_KINDS, 10);
+        let mut seen = [false; WORK_KINDS];
+        for work in Work::ALL {
+            let slot = work.slot();
+            assert!(!seen[slot], "duplicate Work::slot {slot}");
+            seen[slot] = true;
+        }
+        assert!(seen.into_iter().all(|present| present));
+
+        let expected_level = 1.0 - 0.05 / (WORK_KINDS as f64);
+        assert!((MOVE_LEVEL - expected_level).abs() < 1e-15);
+        let z = move_z();
+        assert!((normal_central(z) - MOVE_LEVEL).abs() < 1e-12, "z={z}");
+        // Two-sided normal quantile for 1 - 0.05/10 = 0.995 is Phi^{-1}(0.9975) = 2.807033768343806.
+        assert!((z - 2.807_033_768_343_806).abs() < 1e-10, "z={z}");
+    }
+
+    #[test]
+    fn concurrent_lock_free_snapshot_stays_coherent_under_updates() {
+        use crate::sync::Arc;
+
+        let mut rates = super::tests::fixed_rates(10.0, 200.0, 30.0, 20.0, 15.0);
+        rates.rowid_seek = Rate::measured(EPOCH, EPOCH * 80.0);
+        rates.cached_page = Rate::measured(EPOCH, EPOCH * 40.0);
+        let costs = Arc::new(LearnedCosts::from_rates(&rates));
+
+        // `try_push_batch` must not block when the batch mutex is already held.
+        {
+            let held = costs.cached_page.batch.lock();
+            assert!(costs.cached_page.try_push_batch(42.0).is_none());
+            assert!(held.is_empty());
+        }
+
+        std::thread::scope(|s| {
+            for writer in 0..2 {
+                let costs = Arc::clone(&costs);
+                s.spawn(move || {
+                    for step in 0..400u64 {
+                        let scale = if (step + writer) % 2 == 0 { 1.0 } else { 3.0 };
+                        costs.observe_sampled(Work::Seek, 200.0 * scale);
+                        costs.observe_sampled(Work::RowidSeek, 80.0 * scale);
+                        costs.observe_sampled(Work::CachedPage, 40.0 * scale);
+                    }
+                });
+            }
+            for _ in 0..4 {
+                let costs = Arc::clone(&costs);
+                s.spawn(move || {
+                    for _ in 0..2_000 {
+                        let w = costs.weights_at(Some(0.0)).expect("snapshot present");
+                        let rs = costs.rowid_seek_weight().expect("rowid_seek present");
+                        let cp = costs.cached_page_weight().expect("cached_page present");
+                        let margin = costs.cost_margin();
+                        assert!(w.seek.is_finite() && w.seek > 0.0);
+                        assert!(rs.is_finite() && rs > 0.0);
+                        assert!(cp.is_finite() && cp > 0.0);
+                        assert!(margin.is_finite() && margin >= 0.0);
+                    }
+                });
+            }
+        });
     }
 }

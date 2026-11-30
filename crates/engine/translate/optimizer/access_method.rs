@@ -294,6 +294,8 @@ pub(super) fn choose_best_btree_candidate(
     rhs_table_idx: usize,
     maybe_order_target: Option<&OrderTarget>,
     row_goal: Option<RowGoal>,
+    where_clause: &[WhereTerm],
+    ready_where: &[(usize, usize)],
     schema: &Schema,
     available_indexes: &AvailableIndexes,
     analyze_stats: &AnalyzeStats,
@@ -311,7 +313,7 @@ pub(super) fn choose_best_btree_candidate(
     // so the forced index candidate always wins.
     let has_rowid_candidate = rhs_constraints.candidates.iter().any(|c| c.index.is_none());
     let mut has_valid_candidate = false;
-    let mut best_cost = if has_rowid_candidate {
+    let baseline_cost = if has_rowid_candidate {
         estimate_cost_for_scan_or_seek(
             None,
             &[],
@@ -325,12 +327,28 @@ pub(super) fn choose_best_btree_candidate(
     } else {
         Cost(f64::MAX)
     };
+    let baseline_where_work = if has_rowid_candidate && !ready_where.is_empty() {
+        where_work_cost(
+            *base_row_count,
+            &BitSet::default(),
+            ready_where,
+            input_cardinality,
+            params,
+        )
+    } else {
+        Cost(0.0)
+    };
+    let mut best_ranked_cost = if has_rowid_candidate {
+        Cost(baseline_cost.0 + baseline_where_work.0)
+    } else {
+        Cost(f64::MAX)
+    };
     let mut best_choice = ChosenBtreeCandidate {
         iter_dir: IterationDirection::Forwards,
         index: None,
         constraint_refs: SmallVec::new(),
         base_row_count,
-        cost: best_cost,
+        cost: baseline_cost,
     };
     let mut best_adjusted_output = f64::MAX;
     let mut best_is_ordered = false;
@@ -416,12 +434,14 @@ pub(super) fn choose_best_btree_candidate(
             Some(index) if table_primary_key(index) => IndexInfo {
                 unique: index.unique,
                 covering: true,
+                is_rowid: false,
                 column_count: index.columns.len(),
                 rows_per_leaf_page: params.rows_per_table_page,
             },
             Some(index) => IndexInfo {
                 unique: index.unique,
                 covering: rhs_table.index_is_covering(index),
+                is_rowid: false,
                 column_count: index.columns.len(),
                 rows_per_leaf_page: index_rows_per_page(index, rhs_table, params),
             },
@@ -430,6 +450,7 @@ pub(super) fn choose_best_btree_candidate(
             None => IndexInfo {
                 unique: true,
                 covering: true,
+                is_rowid: true,
                 column_count: 1,
                 rows_per_leaf_page: params.rows_per_table_page,
             },
@@ -633,12 +654,52 @@ pub(super) fn choose_best_btree_candidate(
             _ => cost,
         };
 
+        // Account for ready WHERE filter evaluation on each candidate's rows when
+        // ranking scan vs index paths, matching `cost_with_where_work`. The returned
+        // `best_choice.cost` remains pre-WHERE because callers add WHERE work once.
+        let candidate_where_work = if ready_where.is_empty() {
+            Cost(0.0)
+        } else {
+            let candidate_rows = if usable_constraint_refs.is_empty() {
+                *candidate_base_row_count
+            } else {
+                estimate_rows_per_seek(
+                    index_info,
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    candidate_base_row_count,
+                    Some(&analyze_ctx),
+                    params,
+                )
+            };
+            let mut consumed_where = consumed_where_terms_from_constraint_refs(
+                &rhs_constraints.constraints,
+                &usable_constraint_refs,
+            )?;
+            if let Some(index) = partial_index(candidate.index.as_ref()) {
+                consume_partial_index_predicate_terms(
+                    &mut consumed_where,
+                    index,
+                    rhs_table,
+                    where_clause,
+                )?;
+            }
+            where_work_cost(
+                candidate_rows,
+                &consumed_where,
+                ready_where,
+                input_cardinality,
+                params,
+            )
+        };
+        let candidate_ranked = Cost(cost.0 + candidate_where_work.0);
+
         // Of an ordered and an unordered candidate, the unordered one pays for the sort,
         // whichever of the two came first; two of a kind compare as they are.
         let (candidate_total, best_total) = match (is_index_ordered, best_is_ordered) {
-            (true, false) => (cost, Cost(best_cost.0 + sort_cost.0)),
-            (false, true) => (Cost(cost.0 + sort_cost.0), best_cost),
-            _ => (cost, best_cost),
+            (true, false) => (candidate_ranked, Cost(best_ranked_cost.0 + sort_cost.0)),
+            (false, true) => (Cost(candidate_ranked.0 + sort_cost.0), best_ranked_cost),
+            _ => (candidate_ranked, best_ranked_cost),
         };
         let costs_equal = (candidate_total.0 - best_total.0).abs() < 1e-9;
         let candidate_is_whole = usable_constraint_refs.is_empty();
@@ -654,7 +715,7 @@ pub(super) fn choose_best_btree_candidate(
             }
         };
         if better {
-            best_cost = cost;
+            best_ranked_cost = candidate_ranked;
             best_adjusted_output = adjusted_output;
             best_is_ordered = is_index_ordered;
             best_is_whole = candidate_is_whole;
@@ -758,12 +819,14 @@ pub(super) fn choose_best_in_seek_candidate(
             Some(index) => IndexInfo {
                 unique: index.unique,
                 covering: rowid_only || rhs_table.index_is_covering(index),
+                is_rowid: false,
                 column_count: index.columns.len(),
                 rows_per_leaf_page: index_rows_per_page(index, rhs_table, params),
             },
             None => IndexInfo {
                 unique: true,
                 covering: false,
+                is_rowid: true,
                 column_count: 1,
                 rows_per_leaf_page: params.rows_per_table_page,
             },
@@ -906,6 +969,30 @@ fn consider_in_seek_access_method(
     .transpose()
 }
 
+/// Cost of evaluating ready `WHERE` conditions for a candidate returning `estimated_rows_per_outer_row`.
+fn where_work_cost(
+    estimated_rows_per_outer_row: f64,
+    consumed_where_terms: &BitSet<usize>,
+    ready_where: &[(usize, usize)],
+    input_cardinality: f64,
+    params: &CostModelParams,
+) -> Cost {
+    let used_steps: usize = ready_where
+        .iter()
+        .filter(|(term_idx, _)| consumed_where_terms.get(*term_idx))
+        .map(|(_, step_count)| step_count)
+        .sum();
+    let remaining_steps: usize = ready_where
+        .iter()
+        .filter(|(term_idx, _)| !consumed_where_terms.get(*term_idx))
+        .map(|(_, step_count)| step_count)
+        .sum();
+    let output_rows = input_cardinality * estimated_rows_per_outer_row;
+    let used_rows = input_cardinality.max(output_rows);
+    let work = used_rows * used_steps as f64 + output_rows * remaining_steps as f64;
+    Cost(work * params.cpu_cost_per_where_step)
+}
+
 /// Add the cost of ready `WHERE` conditions.
 fn cost_with_where_work(
     method: &AccessMethod,
@@ -913,20 +1000,14 @@ fn cost_with_where_work(
     input_cardinality: f64,
     params: &CostModelParams,
 ) -> Cost {
-    let used_steps: usize = ready_where
-        .iter()
-        .filter(|(term_idx, _)| method.consumed_where_terms.get(*term_idx))
-        .map(|(_, step_count)| step_count)
-        .sum();
-    let remaining_steps: usize = ready_where
-        .iter()
-        .filter(|(term_idx, _)| !method.consumed_where_terms.get(*term_idx))
-        .map(|(_, step_count)| step_count)
-        .sum();
-    let output_rows = input_cardinality * method.estimated_rows_per_outer_row;
-    let used_rows = input_cardinality.max(output_rows);
-    let work = used_rows * used_steps as f64 + output_rows * remaining_steps as f64;
-    method.cost + Cost(work * params.cpu_cost_per_where_step)
+    method.cost
+        + where_work_cost(
+            method.estimated_rows_per_outer_row,
+            &method.consumed_where_terms,
+            ready_where,
+            input_cardinality,
+            params,
+        )
 }
 
 pub(super) fn add_where_cost(
@@ -1084,6 +1165,8 @@ fn find_best_access_method_for_btree(
         rhs_table_idx,
         maybe_order_target,
         row_goal,
+        where_clause,
+        ready_where,
         schema,
         available_indexes,
         analyze_stats,
@@ -1104,12 +1187,14 @@ fn find_best_access_method_for_btree(
             Some(index) => IndexInfo {
                 unique: index.unique,
                 covering: rhs_table.index_is_covering(index),
+                is_rowid: false,
                 column_count: index.columns.len(),
                 rows_per_leaf_page: index_rows_per_page(index, rhs_table, params),
             },
             None => IndexInfo {
                 unique: true,
                 covering: true,
+                is_rowid: true,
                 column_count: 1,
                 rows_per_leaf_page: params.rows_per_table_page,
             },
@@ -1197,6 +1282,7 @@ fn find_best_access_method_for_btree(
                 unique: false,
                 column_count,
                 covering: true,
+                is_rowid: false,
                 rows_per_leaf_page: rows_per_leaf_page_for_index(
                     column_count,
                     rhs_table,
@@ -2456,6 +2542,7 @@ fn find_best_access_method_for_subquery(
                     unique: false,
                     column_count: key_col_positions.len(),
                     covering: true,
+                    is_rowid: false,
                     rows_per_leaf_page: params.rows_per_table_page,
                 },
                 &rhs_constraints.constraints,
