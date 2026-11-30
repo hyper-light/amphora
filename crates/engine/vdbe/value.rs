@@ -4006,6 +4006,11 @@ mod tests {
             }
         }
 
+        // Hand-worked SQLite ground truth (src/func.c:patternCompare): trailing unescaped escape
+        // returns NOMATCH (false), while an escaped trailing escape matches the literal character.
+        assert!(!Value::exec_like("a!", "a!", Some('!')).unwrap());
+        assert!(Value::exec_like("a!!", "a!", Some('!')).unwrap());
+
         // Verify corrupt UTF-8 raises Corrupt rather than silently returning false.
         let mut compiled = super::CompiledLike::compile("%zephyr%", None).unwrap();
         assert!(compiled.matches_raw_text(&[0xff, 0xfe, b'z']).is_err());

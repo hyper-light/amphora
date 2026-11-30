@@ -64,7 +64,7 @@ SQLite is [p13] with one framed protocol between processes [p22] [p23], is
 | engine | 15 | Read-ahead runs: one read for a sequential walk's next pages, sized by the measured cost | [engine.md](design/engine.md#15-read-ahead-runs-one-read-for-a-sequential-walks-next-pages-sized-by-the-measured-cost) |
 | executor | 1 | A statement keeps its small ephemeral tables from one run to the next | [executor.md](design/executor.md#1-a-statement-keeps-its-small-ephemeral-tables-from-one-run-to-the-next) |
 | executor | 2 | `IN (SELECT ...)` answers a row with one search of its list | [executor.md](design/executor.md#2-in-select--answers-a-row-with-one-search-of-its-list) |
-| executor | 3 | LIKE jumps to where the literal after a `%` can match | [executor.md](design/executor.md#3-like-jumps-to-where-the-literal-after-a--can-match) |
+| executor | 3 | LIKE compiles online-adaptive SIMD matchers and fuses zero-copy in-leaf column scans | [executor.md](design/executor.md#3-like-compiles-online-adaptive-simd-matchers-and-fuses-zero-copy-in-leaf-column-scans) |
 | executor | 4 | GROUP BY aggregates each row into its group in a hash table | [executor.md](design/executor.md#4-group-by-aggregates-each-row-into-its-group-in-a-hash-table) |
 | executor | 5 | An ORDER BY with a LIMIT keeps only the rows its reader takes | [executor.md](design/executor.md#5-an-order-by-with-a-limit-keeps-only-the-rows-its-reader-takes) |
 | executor | 6 | A subquery runs where it is read | [executor.md](design/executor.md#6-a-subquery-runs-where-it-is-read) |

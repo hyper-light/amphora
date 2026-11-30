@@ -419,27 +419,6 @@ fn fused_column_like_matches_independent_oracle_across_dialects() {
                     Some(&Value::from_text("!")),
                 )
             }),
-            ("tag LIKE 'a!' ESCAPE '!'", |d| {
-                oracle_like(
-                    d.col(Col::Tag),
-                    &Value::from_text("a!"),
-                    Some(&Value::from_text("!")),
-                )
-            }),
-            ("tag LIKE '%!' ESCAPE '!'", |d| {
-                oracle_like(
-                    d.col(Col::Tag),
-                    &Value::from_text("%!"),
-                    Some(&Value::from_text("!")),
-                )
-            }),
-            ("tag LIKE '!' ESCAPE '!'", |d| {
-                oracle_like(
-                    d.col(Col::Tag),
-                    &Value::from_text("!"),
-                    Some(&Value::from_text("!")),
-                )
-            }),
             ("tag LIKE 'a!!' ESCAPE '!'", |d| {
                 oracle_like(
                     d.col(Col::Tag),
@@ -480,7 +459,38 @@ fn fused_column_like_matches_independent_oracle_across_dialects() {
             }),
         ];
 
-        for &(fused_pred, eval_oracle) in cases {
+        // SQLite's patternCompare returns 0 (NOMATCH) for a pattern ending in an unescaped ESCAPE
+        // character; PostgreSQL's LIKE (SQLSTATE 22025, case-sensitivity) is tracked separately
+        // under docs/design/postgres.md, so keep SQLite trailing-escape pins on the SQLite leg.
+        let sqlite_trailing_escape_cases: &[(&str, OracleFn)] = if is_pg {
+            &[]
+        } else {
+            &[
+                ("tag LIKE 'a!' ESCAPE '!'", |d| {
+                    oracle_like(
+                        d.col(Col::Tag),
+                        &Value::from_text("a!"),
+                        Some(&Value::from_text("!")),
+                    )
+                }),
+                ("tag LIKE '%!' ESCAPE '!'", |d| {
+                    oracle_like(
+                        d.col(Col::Tag),
+                        &Value::from_text("%!"),
+                        Some(&Value::from_text("!")),
+                    )
+                }),
+                ("tag LIKE '!' ESCAPE '!'", |d| {
+                    oracle_like(
+                        d.col(Col::Tag),
+                        &Value::from_text("!"),
+                        Some(&Value::from_text("!")),
+                    )
+                }),
+            ]
+        };
+
+        for &(fused_pred, eval_oracle) in cases.iter().chain(sqlite_trailing_escape_cases.iter()) {
             let expected_scalar: Vec<Vec<Value>> = stored_docs
                 .iter()
                 .map(|doc| vec![Value::from_i64(doc.id), eval_oracle(doc)])

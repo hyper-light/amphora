@@ -81,8 +81,7 @@ nothing).
 
 ## 3. LIKE compiles online-adaptive SIMD matchers and fuses zero-copy in-leaf column scans
 
-**Decision.** LIKE matching runs in two layers that share SQLite's exact semantics (`LK.1`,
-`AC-LK.1.1`, `AC-LK.1.2`):
+**Decision.** LIKE matching shares SQLite's exact semantics (`LK.1`, `AC-LK.1.1`, `AC-LK.1.2`):
 
 1. **Uncompiled ASCII wildcard fast path (`like_ascii`).** Matching an ASCII pattern against ASCII
    text without a compiled matcher, the bytes after each `%` start where the pattern's next byte, a
@@ -110,7 +109,8 @@ nothing).
    Each literal segment compiles to:
    - `AsciiNeedle::Exact { finder: Box<memchr::memmem::Finder<'static>>, len }` when it holds no
      ASCII letters (`Finder` is boxed so `AsciiNeedle`, `LikePlan`, and `LikeMatcherSlot` remain
-     compact across x86_64 and aarch64, where `memmem::Finder` is 296 bytes on x86_64).
+     compact across x86_64 and aarch64, where `memmem::Finder` is 288 bytes (the `Exact` variant
+     296) on x86_64).
    - `AsciiNeedle::SingleChar { lo, hi }` (`memchr::memchr2`) for a single ASCII letter.
    - `AsciiNeedle::AdaptiveCaseless(AdaptiveCaselessNeedle)` for multi-byte segments containing an
      ASCII letter: it records the needle's distinct lowercased ASCII byte positions (`distinct_pos`)
@@ -165,8 +165,9 @@ copy of the column, re-parsed the pattern per row, and anchored `%literal%` on t
 byte even when that byte (`e`, `a`, `s`, ...) occurred constantly in the column. Compiling the plan
 once per repeated key, rotating the SIMD anchor online to the rarest observed byte in the needle,
 and scanning leaf cells zero-copy inside `ColumnLike` eliminates the per-row allocation, dispatch,
-and high-false-positive anchor overhead without losing any SQLite or PostgreSQL edge-case
-semantics.
+and high-false-positive anchor overhead without losing any SQLite LIKE edge-case semantics
+(PostgreSQL's case-sensitive LIKE and SQLSTATE 22025 trailing-escape semantics are tracked
+separately under `docs/design/postgres.md`).
 
 **Sources.**
 - SQLite `src/func.c` (`likeFunc`, `patternCompare`): NUL-terminated C-string prefix,
@@ -199,11 +200,11 @@ semantics.
 - `crates/engine/tests/like_search_fast.rs` (`LK.1`, `T-LK.1.4`): differential tests cross-checking
   both fused `Insn::ColumnLike` and unfused `ScalarFunc::Like` against an independent textbook DP
   oracle and `Value::exec_like` across SQLite and PostgreSQL dialects (`WHERE` and `SELECT`
-  positions, `NOT LIKE`, `ESCAPE` including trailing unescaped escape, NULLs, BLOBs, numeric and
-  `REAL` affinity coercion, embedded NULs, multi-byte UTF-8, short `ALTER TABLE ADD COLUMN`
-  defaults, >4 KiB overflow pages, `LEFT JOIN` null rows, prepared statement pattern rebinds,
-  multi-LIKE predicates, per-row dynamic patterns/escapes, and `EXPLAIN`/`EXPLAIN QUERY PLAN`
-  checks on K0 search and PostgreSQL `like_substring`).
+  positions, `NOT LIKE`, `ESCAPE` with SQLite trailing-unescaped-escape pins on the SQLite leg,
+  NULLs, BLOBs, numeric and `REAL` affinity coercion, embedded NULs, multi-byte UTF-8, short
+  `ALTER TABLE ADD COLUMN` defaults, >4 KiB overflow pages, `LEFT JOIN` null rows, prepared
+  statement pattern rebinds, multi-LIKE predicates, per-row dynamic patterns/escapes, and
+  `EXPLAIN`/`EXPLAIN QUERY PLAN` checks on K0 search and PostgreSQL `like_substring`).
 - Earlier `like_ascii` check on fedora release binaries (200,000 items, best of 3 in turns, each
   run started at load under 2; checks, not recorded runs): `like_substring` 67 → 222 statements a
   second at 1 client (p99 16.4 → 4.9 ms) and 867 → 2,556 at 32 (p99 70.7 → 15.1 ms);

@@ -190,10 +190,16 @@ macOS and Windows lints) and the evidence its requirement names is recorded.
   statement runs, so an index seeks it; a BLOB matches no GLOB or LIKE (SQLite's recommended
   `SQLITE_LIKE_DOESNT_MATCH_BLOBS`). The suite asks SQLite's dialect for GLOB where it asks the
   others for LIKE, as their LIKE heeds case.
-- **LIKE jumps to its literal** (docs/design/executor.md decision 3): past a `%`, an ASCII pattern's
-  next literal is found with `memchr2` in either case, as SQLite's `patternCompare` finds it with
-  `strcspn`. `like_substring` 67 → 222 statements a second at 1 client and 867 → 2,556 at 32
-  (fedora, best of 3 at load under 2, not recorded runs).
+- **LIKE compiles online-adaptive SIMD matchers and fuses zero-copy in-leaf column scans**
+  (docs/design/executor.md decision 3, `crates/engine/tests/like_search_fast.rs`): uncompiled ASCII
+  patterns jump past `%` to the next literal with `memchr2` (`like_substring` 67 → 222 statements a
+  second at 1 client and 867 → 2,556 at 32 on fedora, best of 3 at load under 2, earlier check, not
+  recorded runs). Repeated patterns promote per instruction slot (`LikeMatcherSlot`) to a compiled
+  `CompiledLike` plan with an online-adaptive SIMD needle (`AdaptiveCaselessNeedle`, rotating its
+  `memchr`/`memchr2` anchor onto the lowest-false-positive byte with zero picked constants), and
+  direct B-tree column predicates fuse into `Insn::ColumnLike` to scan leaf cells zero-copy in place
+  (`decode_leaf_cell_without_overflow` + `locate_raw_column`). Release benchmark numbers for
+  `CompiledLike` + `Insn::ColumnLike` will be recorded in `bench/records/` after landing.
 - **Table lookups cost what the cache can't hold** (docs/design/planner.md decision 5): a row read
   through an index that lacks its columns costs a page read by Mackert and Lohman's finite-buffer
   formula, with the connection's own cache (and shared pages), as PostgreSQL's
