@@ -158,10 +158,79 @@ pub enum Data {
     /// Text as one buffer cut by offsets: value `i` is `bytes[offsets[i]..offsets[i + 1]]`.
     Text {
         bytes: Vec<u8>,
-        offsets: Vec<usize>,
+        offsets: Offsets,
     },
     /// Values of more than one type, compared one by one.
     Mixed(Vec<Cell>),
+}
+
+/// Where each text value of a granule's column starts and the last ends, in the narrowest width
+/// that holds the column's buffer length: `u32` while the buffer is at most `u32::MAX` bytes (the
+/// most a `u32` offset names), else `usize`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Offsets {
+    Narrow(Vec<u32>),
+    Wide(Vec<usize>),
+}
+
+impl Offsets {
+    /// `ends`, ascending from 0, each at most the last (the buffer's length).
+    fn of(ends: Vec<usize>) -> Self {
+        let narrow: Option<Vec<u32>> = ends.iter().map(|&e| u32::try_from(e).ok()).collect();
+        match narrow {
+            Some(n) => Offsets::Narrow(n),
+            None => Offsets::Wide(ends),
+        }
+    }
+
+    /// Offset `i`.
+    fn get(&self, i: usize) -> Option<usize> {
+        match self {
+            Offsets::Narrow(v) => v.get(i).and_then(|&x| usize::try_from(x).ok()),
+            Offsets::Wide(v) => v.get(i).copied(),
+        }
+    }
+
+    /// The bytes it keeps resident.
+    fn resident(&self) -> usize {
+        match self {
+            Offsets::Narrow(v) => v.len().saturating_mul(std::mem::size_of::<u32>()),
+            Offsets::Wide(v) => v.len().saturating_mul(std::mem::size_of::<usize>()),
+        }
+    }
+
+    /// Value `i` of `bytes`.
+    fn text<'a>(&self, bytes: &'a [u8], i: usize) -> Option<&'a [u8]> {
+        bytes.get(self.get(i)?..self.get(i.checked_add(1)?)?)
+    }
+
+    /// Values `range` of `bytes`, each handed to `f` in order (none when `range` is past them).
+    fn each(&self, bytes: &[u8], range: Range<usize>, mut f: impl FnMut(&[u8])) {
+        fn run<T: Copy>(
+            offs: &[T],
+            bytes: &[u8],
+            range: Range<usize>,
+            at: impl Fn(T) -> Option<usize>,
+            f: &mut impl FnMut(&[u8]),
+        ) {
+            if let Some(offs) = offs.get(range.start..range.end.saturating_add(1)) {
+                for w in offs.windows(2) {
+                    let x = match w {
+                        [a, b] => at(*a)
+                            .zip(at(*b))
+                            .and_then(|(a, b)| bytes.get(a..b))
+                            .unwrap_or(&[]),
+                        _ => &[],
+                    };
+                    f(x);
+                }
+            }
+        }
+        match self {
+            Offsets::Narrow(v) => run(v, bytes, range, |x| usize::try_from(x).ok(), &mut f),
+            Offsets::Wide(v) => run(v, bytes, range, Some, &mut f),
+        }
+    }
 }
 
 /// A column vector: its values and, if any is null, which are valid (a null's slot holds the type's
@@ -187,17 +256,9 @@ impl Vector {
         match &self.data {
             Data::Int(v) => v.get(i).map_or(Cell::Null, |x| Cell::Int(*x)),
             Data::Real(v) => v.get(i).map_or(Cell::Null, |x| Cell::Real(*x)),
-            Data::Text { bytes, offsets } => {
-                match (
-                    offsets.get(i),
-                    i.checked_add(1).and_then(|n| offsets.get(n)),
-                ) {
-                    (Some(s), Some(e)) => bytes
-                        .get(*s..*e)
-                        .map_or(Cell::Null, |b| Cell::Text(b.to_vec())),
-                    _ => Cell::Null,
-                }
-            }
+            Data::Text { bytes, offsets } => offsets
+                .text(bytes, i)
+                .map_or(Cell::Null, |b| Cell::Text(b.to_vec())),
             Data::Mixed(v) => v.get(i).cloned().unwrap_or(Cell::Null),
         }
     }
@@ -248,7 +309,10 @@ impl Vector {
                     }
                     offsets.push(bytes.len());
                 }
-                Data::Text { bytes, offsets }
+                Data::Text {
+                    bytes,
+                    offsets: Offsets::of(offsets),
+                }
             }
             Some(_) => Data::Mixed(cells),
         };
@@ -359,9 +423,7 @@ impl Granule {
                 let data = match &v.data {
                     Data::Int(x) => x.len().saturating_mul(8),
                     Data::Real(x) => x.len().saturating_mul(8),
-                    Data::Text { bytes, offsets } => {
-                        bytes.len().saturating_add(offsets.len().saturating_mul(8))
-                    }
+                    Data::Text { bytes, offsets } => bytes.len().saturating_add(offsets.resident()),
                     Data::Mixed(x) => x.iter().fold(0usize, |n, c| n.saturating_add(cell(c))),
                 };
                 n.saturating_add(data)
@@ -691,15 +753,12 @@ impl Filter {
                 }
             }
             (Data::Text { bytes, offsets }, Cell::Text(y)) => {
-                if let Some(offs) = offsets.get(range.start..range.end.saturating_add(1)) {
-                    sel.iter_mut().zip(offs.windows(2)).for_each(|(s, w)| {
-                        let x = match w {
-                            [a, b] => bytes.get(*a..*b).unwrap_or(&[]),
-                            _ => &[],
-                        };
+                let mut sel = sel.iter_mut();
+                offsets.each(bytes, range.clone(), |x| {
+                    if let Some(s) = sel.next() {
                         *s &= op.holds(x.cmp(y.as_slice()));
-                    });
-                }
+                    }
+                });
             }
             (Data::Mixed(xs), lit) => {
                 if let Some(xs) = xs.get(range.clone()) {
@@ -4625,13 +4684,7 @@ fn extremes(
             }
         })),
         Data::Text { bytes, offsets } => {
-            let at = |i: usize| match (
-                offsets.get(i),
-                i.checked_add(1).and_then(|n| offsets.get(n)),
-            ) {
-                (Some(a), Some(b)) => bytes.get(*a..*b).unwrap_or(&[]),
-                _ => &[],
-            };
+            let at = |i: usize| offsets.text(bytes, i).unwrap_or(&[]);
             Some(pick(rows, slots, want_min, |i, j| at(i).cmp(at(j))))
         }
         Data::Mixed(_) => None,
@@ -5622,6 +5675,104 @@ mod tests {
             db.close_snapshot(snap);
         }
         assert_eq!(cache.resident(), 0);
+    }
+
+    /// Do: cut text columns of every shape (no rows, every value null, nulls among values, the
+    /// empty string, values over several granules) into granules, each once with its offsets as
+    /// built and once with the same offsets widened to `usize`, and run filters, counts and
+    /// MIN/MAX over both. Expect: a buffer within `u32::MAX` bytes cut by `u32` offsets, half the
+    /// bytes of the wide; every value and every answer the same through both widths and equal to
+    /// the rows' (CLAUDE.md §2).
+    #[test]
+    fn text_offsets_narrow_and_wide_answer_alike() {
+        let text =
+            |i: usize| Value::build_text(format!("v{:03}{}", (i * 7) % 50, "z".repeat(i % 3)));
+        let shapes: [(usize, Option<usize>); 6] = [
+            (0, None),
+            (40, Some(1)),
+            (40, Some(3)),
+            (1, None),
+            (3, Some(2)),
+            (300, Some(5)),
+        ];
+        for (n, null_every) in shapes {
+            let rows: Rowset = (0..n)
+                .map(|i| {
+                    let s = match null_every {
+                        Some(k) if i % k == 0 => Value::Null,
+                        _ if i == 1 => Value::build_text(String::new()),
+                        _ => text(i),
+                    };
+                    let values = [int(i64::try_from(i).unwrap()), s];
+                    (
+                        u32::try_from(i).unwrap().to_be_bytes().to_vec(),
+                        ImmutableRecord::from_values(values.iter(), 2)
+                            .unwrap()
+                            .get_payload()
+                            .to_vec(),
+                    )
+                })
+                .collect();
+            let placed = |wide: bool| -> Vec<Placed> {
+                rows.chunks(7)
+                    .enumerate()
+                    .map(|(j, c)| {
+                        let mut g = Granule::build(c, &Records).unwrap();
+                        for v in &mut g.columns {
+                            if let Data::Text { offsets, .. } = &mut v.data {
+                                let Offsets::Narrow(o) = offsets else {
+                                    panic!("a small buffer cut by wide offsets: {offsets:?}");
+                                };
+                                let widened = Offsets::Wide(
+                                    o.iter().map(|&x| usize::try_from(x).unwrap()).collect(),
+                                );
+                                assert_eq!(widened.resident(), 2 * offsets.resident());
+                                if wide {
+                                    *offsets = widened;
+                                }
+                            }
+                        }
+                        Placed {
+                            at: j * 7,
+                            block: Some(j),
+                            granule: Arc::new(g),
+                        }
+                    })
+                    .collect()
+            };
+            let (narrow, wide) = (placed(false), placed(true));
+            let cells = decoded(&rows);
+            for (a, b) in narrow.iter().zip(&wide) {
+                for i in 0..a.granule.rows {
+                    let want = &cells[a.at + i].1[1];
+                    assert_eq!(&a.granule.cell(1, i), want);
+                    assert_eq!(&b.granule.cell(1, i), want);
+                }
+            }
+            for op in [Op::Lt, Op::Le, Op::Eq, Op::Ne, Op::Gt, Op::Ge] {
+                let q = Query {
+                    filters: vec![Filter::Cmp {
+                        col: 1,
+                        op,
+                        lit: Cell::Text(b"v020".to_vec()),
+                    }],
+                    group: vec![],
+                    aggs: vec![Agg::Count, Agg::CountOf(1), Agg::Min(1), Agg::Max(1)],
+                    budget: usize::MAX,
+                    keys: KeyRange::default(),
+                };
+                let want = evaluate_rows(&q, &cells).unwrap();
+                for granules in [narrow.clone(), wide.clone()] {
+                    let (got, _) = Plan {
+                        granules,
+                        query: &q,
+                    }
+                    .run_all()
+                    .unwrap();
+                    assert_eq!(got, want, "{n} rows, nulls {null_every:?}, {op:?}");
+                }
+            }
+        }
     }
 
     /// Do: scan a copy into its cache, hold a snapshot, write and rebuild (the old generation now
