@@ -2096,8 +2096,8 @@ assert_send_sync!(Pager);
 #[derive(Clone)]
 struct PendingRead {
     page: PageRef,
-    /// `None` if the page was satisfied from WAL/cache shortcut and no
-    /// disk read completion needs to be surfaced to the caller.
+    /// Amphora: `None` for a page read in line or taken from the shared pages (decision 42): no
+    /// read is left to surface to the caller.
     disk_read: Option<Completion>,
 }
 
@@ -4119,7 +4119,8 @@ impl Pager {
     /// now, in line, into a buffer from the connection's pool (pooled pages, as `pcache1` recycles
     /// its own), its checksum checked as it enters the process, then loaded and shared as a
     /// completed read is (`finish_read_page`): no completion, no callback. False, the page
-    /// untouched, when the storage completes reads later.
+    /// untouched, when the storage completes reads later: no buffer taken and no read timed for
+    /// one that said so (`DatabaseStorage::reads_inline`).
     fn read_disk_inline(
         &self,
         page_idx: usize,
@@ -4127,6 +4128,10 @@ impl Pager {
         allow_empty: bool,
         spare: Option<Arc<Buffer>>,
     ) -> Result<bool> {
+        let io_ctx = self.io_ctx.read();
+        if !self.db_file.reads_inline(&io_ctx) {
+            return Ok(false);
+        }
         let page_size = self
             .get_page_size()
             .and_then(|size| usize::try_from(size.get()).ok());
@@ -4136,13 +4141,18 @@ impl Pager {
             None => Arc::new(self.buffer_pool.get_page()),
         };
         let asked = self.asked();
-        let began = std::time::Instant::now();
-        let read = {
-            let io_ctx = self.io_ctx.read();
-            self.db_file
-                .read_page_inline(page_idx, &io_ctx, buffer.as_mut_slice())
-        };
-        let wall = began.elapsed();
+        // Amphora (QT.5, lane T15): timed as `sqlite3_ondisk::begin_read_page` times a
+        // completion's read: one read in the estimator's sample, its timer started before the read
+        // so the thread's waits for a CPU within it are read around it, and observed only once the
+        // page is whole.
+        let timer = self
+            .learned_costs
+            .get()
+            .and_then(|learned| learned.start_page_read());
+        let read = self
+            .db_file
+            .read_page_inline(page_idx, &io_ctx, buffer.as_mut_slice());
+        drop(io_ctx);
         let read = match read {
             // A page written over as it was read fails its checksum (decision 45).
             Err(_) if asked.as_ref().is_some_and(Asked::is_ended) => {
@@ -4153,28 +4163,6 @@ impl Pager {
         let Some(read) = read else {
             return Ok(false);
         };
-        // Amphora (QT.5): a page read from the file, counted as `read_page` counts one read through
-        // a completion; a storage that answers `None` read nothing here, and its completion's read
-        // is counted there instead.
-        self.page_file_reads.fetch_add(1, Ordering::Relaxed);
-        // Amphora (QT.5, lane T15): the read's time, for the reads the estimator samples, as
-        // `sqlite3_ondisk::begin_read_page` times a completion's: a whole page's read only. It is
-        // asked once the storage has read, so a storage that reads only through a completion is
-        // sampled there, once a read. The wait for a CPU can't be read around a read already done,
-        // so the read counts its wall time, as a read whose waits can't be read does (macOS,
-        // Windows: `TimedRead::waited` None).
-        if read != 0 {
-            if let Some(learned) = self.learned_costs.get() {
-                if learned.start_page_read().is_some() {
-                    learned.observe_page_read(
-                        crate::translate::optimizer::learned_costs::TimedRead {
-                            wall: wall.as_nanos() as f64,
-                            waited: None,
-                        },
-                    );
-                }
-            }
-        }
         let expected = buffer.len();
         if (read == 0 && !allow_empty) || (read != 0 && read != expected) {
             if asked.as_ref().is_some_and(Asked::is_ended) {
@@ -4185,6 +4173,14 @@ impl Pager {
                 expected,
                 actual: read,
             }));
+        }
+        // Amphora (QT.5): a page read from the file, counted as `read_page` counts one read through
+        // a completion.
+        self.page_file_reads.fetch_add(1, Ordering::Relaxed);
+        if let (Some(learned), Some(timer)) =
+            (self.learned_costs.get().filter(|_| read != 0), timer)
+        {
+            learned.finish_page_read(timer);
         }
         #[allow(clippy::arc_with_non_send_sync)]
         let buffer = if read == 0 {
@@ -4387,13 +4383,15 @@ impl Pager {
                 // Amphora: only a read that must wait on a spill is recorded, so the next call to
                 // `read_page_nonblock(page_idx)` recovers it and retries `cache_insert` without
                 // re-issuing the disk read; one that goes straight into the cache, nearly every
-                // read, takes no lock for it (docs/design/store.md, decision 21).
-                if let (false, Some(c)) = (resumed, c_disk) {
+                // read, takes no lock for it (docs/design/store.md, decision 21). A page read in
+                // line or taken from the shared pages has no read left to wait on, and is recorded
+                // too, so it isn't read again (decision 42).
+                if !resumed {
                     self.insert_pending_read(
                         page_idx,
                         PendingRead {
                             page,
-                            disk_read: Some(c),
+                            disk_read: c_disk,
                         },
                     );
                 }
@@ -4912,15 +4910,16 @@ impl Pager {
         if let Some(hook) = self.within_shared_lookup.lock().take() {
             hook();
         }
-        let (page, spare) = match self.page_path() {
-            PagePath::Plain => self.plain_page(page_idx)?,
-            PagePath::Today => (Arc::new(Page::new(page_idx)), None),
+        let plain = self.page_path() == PagePath::Plain;
+        let (page, spare) = if plain {
+            self.plain_page(page_idx)?
+        } else {
+            (Arc::new(Page::new(page_idx)), None)
         };
         // Amphora (decision 42): on the plain path the pool's own buffer, its count taken once as
         // the page enters this connection's cache; the pins after are this connection's
         // (PostgreSQL's private refcounts). The image was checked as it entered the process and is
         // trusted while the pool keeps it; a write copies it first (`Pager::add_dirty`).
-        let plain = self.page_path() == PagePath::Plain;
         if plain {
             if let Some(buffer) = shared.pages().take_count(&key) {
                 // What the pool keeps may be another generation's since the lookup above, where the
@@ -4961,9 +4960,7 @@ impl Pager {
             Some(frame) => wal.read_frame(frame, page.clone(), self.buffer_pool.clone(), group)?,
             None => {
                 let at = usize::try_from(page_idx).map_err(|_| LimboError::IntegerOverflow)?;
-                if self.page_path() == PagePath::Plain
-                    && self.read_disk_inline(at, &page, false, spare)?
-                {
+                if plain && self.read_disk_inline(at, &page, false, spare)? {
                     return Ok(Some((page, None)));
                 }
                 page.set_locked();
@@ -6769,9 +6766,9 @@ impl Pager {
                     }
                     turso_assert!(trunk_page.is_loaded(), "trunk_page should be loaded");
 
-                    let trunk_page_contents = trunk_page.get_contents();
-                    let number_of_leaf_pages =
-                        trunk_page_contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_LEAF_COUNT);
+                    let number_of_leaf_pages = trunk_page
+                        .get_contents()
+                        .read_u32_no_offset(FREELIST_TRUNK_OFFSET_LEAF_COUNT);
 
                     let max_free_list_entries =
                         (header.usable_space() / FREELIST_LEAF_PTR_SIZE) - RESERVED_SLOTS;
@@ -6782,7 +6779,10 @@ impl Pager {
                             "trunk page has unexpected id"
                         );
                         self.add_dirty(&trunk_page)?;
-
+                        // Amphora: borrowed only now, `add_dirty` having given a shared trunk a
+                        // buffer of its own (`unshare`, decision 20); one borrowed before would
+                        // alias the page `unshare` changes and could write the shared buffer.
+                        let trunk_page_contents = trunk_page.get_contents();
                         trunk_page_contents.write_u32_no_offset(
                             FREELIST_TRUNK_OFFSET_LEAF_COUNT,
                             number_of_leaf_pages + 1,
@@ -7115,7 +7115,6 @@ impl Pager {
                         "Leaf page is not loaded",
                         { "page_id": leaf_page.get().id() }
                     );
-                    let page_contents = trunk_page.get_contents();
                     self.add_dirty(leaf_page)?;
                     if !leaf_page.get_contents().overflow_cells.is_empty() {
                         crate::bail_corrupt_error!(
@@ -7136,6 +7135,9 @@ impl Pager {
 
                     // Mark trunk page dirty BEFORE modifying it so subjournal captures original content
                     self.add_dirty(trunk_page)?;
+                    // Amphora: borrowed only once `add_dirty` gave a shared trunk a buffer of its
+                    // own (`unshare`, decision 20).
+                    let page_contents = trunk_page.get_contents();
 
                     // Shift left all the other leaf pages in the trunk page and subtract 1 from the leaf count
                     let remaining_leaves_count = (*number_of_freelist_leaves - 1) as usize;
@@ -7289,7 +7291,11 @@ impl Pager {
     }
 
     fn reset_internal_states(&self) {
-        self.pending_reads.write().clear();
+        {
+            let mut pending_reads = self.pending_reads.write();
+            pending_reads.clear();
+            self.has_pending_reads.store(false, Ordering::Release);
+        }
         *self.checkpoint_state.write() = CheckpointState::default();
         self.syncing.store(false, Ordering::SeqCst);
         self.commit_info.write().reset();
@@ -8567,6 +8573,250 @@ mod ptrmap_tests {
         };
         assert_eq!(again.get().id(), 1);
         assert!(pager.pending_reads.read().is_empty());
+        pager.end_read_tx();
+    }
+
+    /// A database file of `name` in `dir` over the platform's files, its pages shared among its
+    /// connections when `share`.
+    fn platform_db(dir: &std::path::Path, name: &str, share: bool) -> Arc<crate::Database> {
+        let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+        let db = crate::Database::open_file_with_flags(
+            io,
+            dir.join(name).to_str().unwrap(),
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        if share {
+            db.share_pages(4096).unwrap();
+        }
+        db
+    }
+
+    /// Reads page `page_idx` through `conn`'s pager, waiting for its read if it has one.
+    fn read_whole(conn: &Arc<crate::Connection>, page_idx: i64) -> PageRef {
+        let pager = conn.get_pager();
+        let (page, read) = run_until_done(|| pager.read_page(page_idx), &pager).unwrap();
+        if let Some(read) = read {
+            pager.io.wait_for_completion(read).unwrap();
+        }
+        assert!(page.is_loaded(), "page {page_idx} is read");
+        page
+    }
+
+    /// Decision 20: a page the shared pages hold is written only as the writer's own copy
+    /// (`Pager::add_dirty`'s `unshare`), the freelist's trunk as any other. Do: on a database
+    /// sharing its pages, on the plain path, read the freelist's trunk through one reader, then
+    /// through a second that takes the pool's buffer, its read left open; in a write transaction,
+    /// take the trunk from the pool too, reuse its leaves (an insert) and free pages onto it (a
+    /// delete), and commit. Expect: the writer's trunk was the pool's and, written, is its own,
+    /// changed; the open reader's trunk, the pool's buffer, keeps every byte it had; the database
+    /// checks clean and, read back from its file, holds every row the writer left.
+    #[test]
+    fn a_shared_freelist_trunk_is_written_only_as_the_writers_own_copy() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's freelist and its shared pages; the versioned storage has neither",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = platform_db(dir.path(), "freelist.db", true);
+        let connect = |path: PagePath| {
+            let conn = db.connect(crate::ConnectOpts::new()).unwrap();
+            conn.get_pager().set_page_path(path);
+            conn
+        };
+        let rows = |conn: &Arc<crate::Connection>, sql: &str| {
+            format!(
+                "{:?}",
+                conn.prepare(sql).unwrap().run_collect_rows().unwrap()
+            )
+        };
+        let setup = connect(PagePath::Plain);
+        setup
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+            .unwrap();
+        setup
+            .execute("INSERT INTO t SELECT value, hex(zeroblob(100)) FROM generate_series(1, 2000)")
+            .unwrap();
+        setup.execute("DELETE FROM t WHERE id > 100").unwrap();
+        setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        // The first freelist trunk page: the header's big-endian u32 at offset 32 (SQLite's file
+        // format, 1.3 "The Database Header").
+        let header = std::fs::read(dir.path().join("freelist.db")).unwrap();
+        let trunk = i64::from(u32::from_be_bytes(header[32..36].try_into().unwrap()));
+        assert_ne!(trunk, 0, "the delete left a freelist");
+
+        let first = connect(PagePath::Plain);
+        first.execute("BEGIN").unwrap();
+        rows(&first, "SELECT count(*) FROM t");
+        read_whole(&first, trunk);
+        let reader = connect(PagePath::Plain);
+        reader.execute("BEGIN").unwrap();
+        rows(&reader, "SELECT count(*) FROM t");
+        let held = read_whole(&reader, trunk);
+        assert!(
+            held.is_shared(),
+            "the second reader holds the pool's buffer"
+        );
+        let before = held.get_contents().as_ptr().to_vec();
+
+        let writer = connect(PagePath::Plain);
+        writer.execute("BEGIN IMMEDIATE").unwrap();
+        let taken = read_whole(&writer, trunk);
+        assert!(taken.is_shared(), "the writer took the trunk from the pool");
+        writer
+            .execute(
+                "INSERT INTO t SELECT value, hex(zeroblob(100)) FROM generate_series(10001, 10200)",
+            )
+            .unwrap();
+        writer.execute("DELETE FROM t WHERE id <= 50").unwrap();
+        let written = read_whole(&writer, trunk);
+        assert!(
+            !written.is_shared(),
+            "written, the trunk is the writer's own"
+        );
+        assert_ne!(
+            written.get_contents().as_ptr().to_vec(),
+            before,
+            "the writer reused leaves from the trunk and freed pages onto it"
+        );
+        writer.execute("COMMIT").unwrap();
+        assert_eq!(
+            held.get_contents().as_ptr().to_vec(),
+            before,
+            "the pool's trunk, under the open read, kept every byte"
+        );
+        drop(held);
+        reader.execute("COMMIT").unwrap();
+        first.execute("COMMIT").unwrap();
+
+        let check = connect(PagePath::Plain);
+        assert_eq!(
+            rows(&check, "PRAGMA integrity_check"),
+            rows(&check, "SELECT 'ok'")
+        );
+        check.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let fresh = connect(PagePath::Today);
+        assert_eq!(
+            rows(&fresh, "SELECT count(*), min(id), max(id) FROM t"),
+            rows(&fresh, "SELECT 250, 51, 10200"),
+            "ids 51 to 100 and 10001 to 10200, read back from the file"
+        );
+    }
+
+    /// Decisions 21 and 42: a page read in line has no read left to wait on. Do: on the plain
+    /// path over files that read in line, with the cache unable to take a page at once (a spill
+    /// in flight), read the page, then read it again. Expect: the first call yields and records
+    /// the page, with no read to wait on; the second takes that page, and the file was read for
+    /// it once.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_read_in_line_while_a_spill_is_in_flight_is_read_once() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's in-line reads; the versioned storage has none",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = platform_db(dir.path(), "spill.db", false);
+        let setup = db.connect(crate::ConnectOpts::new()).unwrap();
+        setup
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+            .unwrap();
+        setup
+            .execute("INSERT INTO t SELECT value, hex(zeroblob(100)) FROM generate_series(1, 100)")
+            .unwrap();
+        setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let reader = db.connect(crate::ConnectOpts::new()).unwrap();
+        let pager = reader.get_pager();
+        pager.set_page_path(PagePath::Plain);
+        pager.begin_read_tx().unwrap();
+        pager.clear_page_cache(false);
+        let page_idx = 2;
+        pager.arm_insert_yield(page_idx);
+        let before = pager.page_file_reads();
+        assert!(
+            matches!(pager.read_page(page_idx).unwrap(), IOResult::IO(_)),
+            "the cache can't take the page yet"
+        );
+        let pending = pager
+            .pending_reads
+            .read()
+            .get(&page_idx)
+            .cloned()
+            .expect("the page read in line is recorded");
+        assert!(
+            pending.disk_read.is_none(),
+            "read in line, it has no read to wait on"
+        );
+        let IOResult::Done((page, read)) = pager.read_page(page_idx).unwrap() else {
+            panic!("the cache takes the page the second time");
+        };
+        assert!(Arc::ptr_eq(&page, &pending.page), "the recorded page");
+        assert!(read.is_none());
+        assert!(page.is_loaded());
+        assert_eq!(
+            pager.page_file_reads() - before,
+            1,
+            "the file was read for the page once"
+        );
+        assert!(pager.pending_reads.read().is_empty());
+        pager.end_read_tx();
+    }
+
+    /// QT.5 with decision 42: a file read counts only a page the file gave whole. Do: on the plain
+    /// path over files that read in line, cut a checkpointed database's file short of its last
+    /// page, then read that page. Expect: refused as a short read of no bytes, and no file read
+    /// counted.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_the_file_no_longer_holds_is_refused_and_counted_as_no_read() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's in-line reads; the versioned storage has none",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = platform_db(dir.path(), "short.db", false);
+        let setup = db.connect(crate::ConnectOpts::new()).unwrap();
+        setup
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+            .unwrap();
+        setup
+            .execute("INSERT INTO t SELECT value, hex(zeroblob(100)) FROM generate_series(1, 100)")
+            .unwrap();
+        setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let path = dir.path().join("short.db");
+        let len = std::fs::metadata(&path).unwrap().len();
+        let reader = db.connect(crate::ConnectOpts::new()).unwrap();
+        let pager = reader.get_pager();
+        pager.set_page_path(PagePath::Plain);
+        pager.begin_read_tx().unwrap();
+        let page_size = u64::from(pager.get_page_size().unwrap().get());
+        let last = i64::try_from(len / page_size).unwrap();
+        assert!(last > 1, "the table has pages past the schema's");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - page_size)
+            .unwrap();
+        pager.clear_page_cache(false);
+        let before = pager.page_file_reads();
+        let Err(refused) = pager.read_page(last) else {
+            panic!("page {last} was read from a file cut short of it");
+        };
+        assert!(
+            matches!(
+                *refused,
+                LimboError::CompletionError(CompletionError::ShortRead { actual: 0, .. })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(pager.page_file_reads(), before, "no file read counted");
         pager.end_read_tx();
     }
 

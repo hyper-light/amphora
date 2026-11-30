@@ -268,25 +268,30 @@ macOS and Windows lints) and the evidence its requirement names is recorded.
   queue's head, so the hand reaches it after every older page; inserted after the hand, as Turso
   had it, a new working set never settled in a full cache (`order_by_index` after
   `point_secondary`, 2,000 pages: 49,044 → 147,133 a second, a check on fedora at 1 client).
-- **Shared pages** (docs/design/store.md decision 20, `crates/engine/storage/shared_pages.rs`), opt-in
-  (`Db::share_pages`): a page one connection read in, every connection reads from memory, keyed by
+- **Shared pages** (docs/design/store.md decision 20, `crates/engine/storage/shared_pages.rs`), on by
+  default where the store opens a database (`database::open_db`, `Sharing::Process`, decision 46),
+  opt-in below it (`Db::open` stays `Sharing::Off`; `Db::share_pages`, `Db::open_sharing`): a page
+  one connection read in, every connection reads from memory, keyed by
   the version it is; a writer copies a shared buffer first, a file write drops the file's version.
   Sharing 256 MiB, the suite's analytic reads run 2–2.6 times as fast at 1 and 32 clients and K0's
   reads 43% faster, for K0's resident set 340 MB against 83 and 5% fewer writes. One pool now serves
   a process's databases (`Db::share_pages_in`), each database's pages under keys of its own; run
   past the suite's first seconds, every read measured is faster shared (point reads 1.33–1.49 times
-  at one client), with 32 readers for less memory. Not on by default: that, and its budget, are
-  the person's call. A process's pool (decision 26, `Sharing::Process`, `Db::open_sharing`) holds a
+  at one client), with 32 readers for less memory. A process's pool (decision 26,
+  `Sharing::Process`, `Db::open_sharing`) holds a
   quarter of the memory the process may use (its cgroups' smallest limit and the machine's, on
   Linux; 256 MiB elsewhere); a database that closes takes its pages out, and one whose log on disk
-  is packed refuses to share. A lookup copies its page out under its shard's read lock (decision
-  29), so readers of the same pages no longer take each other's lines: at ten million rows with the
+  is packed refuses to share. A lookup on today's path copies its page out under its shard's read
+  lock (decision 29), so readers of the same pages no longer take each other's lines: at ten million rows with the
   process's pool, scans at 32 clients ran 1.5–2 times as fast as before it. Against no pool with
   the OS's cache of the database warm (the suite's settle now cuts the log, so it stays warm),
   reads still run faster with no pool (`case_aggregate` at 32 clients 43,339 a second against
   21,751; `union_all` at one client 206,733 against 17,936 while the pool fills), and the pool's
   gains are writes at 32 clients (`update_indexed` 4,696 against 3,265) and caches the OS can't
-  hold. So the default stays unshared.
+  hold. Those runs copied each page out (decision 29); on the plain page path, now the default,
+  a reader takes the pool's buffer itself with one count (decision 42), and with it the store's
+  owned entry points share by default (decision 46, after the M5 Max native 6-target suite
+  ablation it records).
 - **The writer reads committed pages from the pool, keeping none** (docs/design/store.md decision
   27): pages committed before its transaction began it finds in memory; what it reads it doesn't
   keep, since it is about to change it. Keeping them filled the 8 GiB pool with a 10M-row load's

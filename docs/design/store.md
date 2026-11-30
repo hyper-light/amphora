@@ -842,6 +842,8 @@ reads stay resumable, as they are when the cache must spill first; only that cas
 **Evidence.** `storage/pager.rs`, `a_read_waiting_on_a_spill_is_recorded_and_reused`: a read whose
 insert into the cache must wait (a test hook makes it) is recorded, and the next call reuses its
 page and its read and clears the record; with the record left out on that path (a mutant) it fails.
+`a_page_read_in_line_while_a_spill_is_in_flight_is_read_once`: a page the plain path read in line
+(decision 42) is recorded too, with no read to wait on, and the file is read for it once.
 `read_page_nonblock_reentry_reuses_pending_entry` still holds. A probe of the engine on fedora (a
 200,000-row copy of the suite's table, release, 2,000 pages cached, best of 3 in turns against the
 binary before, load 2.6–2.7; checks, not recorded runs): a whole scan counted 33.64 → 31.35 ms, a
@@ -2053,12 +2055,19 @@ I/O completion 2.7-3.6%, together 23.0-30.3%; SQLite's page cache and pager are 
     (`Pager::add_dirty`, decision 20), so a counted image never changes.
   - *Misses read in line.* A page the log doesn't hold, from a backend that completes reads in line
     (`File::pread_inline`: one `pread(2)` on Unix), with no completion, closure or wrapper
-    completion for the checksum; other backends (io_uring, Windows, a codec) answer `None` and read
-    as today. A read in line is counted as a file read (`Pager::page_file_reads`, the planner's
-    miss share, QT.5) and, when the estimator samples it, timed as a completion's read is
-    (`Work::PageRead`, `sqlite3_ondisk::begin_read_page`), at its wall time: the wait for a CPU
-    can't be read around a read already done (`TimedRead::waited` None, as on macOS and
-    Windows). A backend that answers `None` is counted and sampled once, at its completion's read. It reads into the page the cache's last eviction left, with its buffer, when no one
+    completion for the checksum; other backends (io_uring, Windows) answer `None` and read as
+    today, as a codec's reads do. The pager asks first (`DatabaseStorage::reads_inline`), before it
+    takes a buffer or times a read: never under a codec, and never again from a file once it
+    answered a read in line with `None`, its answer the one place a backend says so (a wrapper
+    that passes `pread_inline` through says it too). A read in line that brings a whole page is
+    counted as a file read (`Pager::page_file_reads`, the planner's miss share, QT.5) and, when the
+    estimator samples it, timed as a completion's read is (`Work::PageRead`,
+    `sqlite3_ondisk::begin_read_page`): its timer started before the read, so on Linux the
+    thread's waits for a CPU within it are read around it and taken out (`run_delay`), and
+    observed once the page is whole, a short read refused first. A backend that answers `None` is
+    counted and sampled once, at its completion's read. A read in line whose page the cache can't
+    take at once (a spill in flight) is recorded with no read to wait on, as a read through a
+    completion is with its read, and taken again from there, not read twice (decision 21). It reads into the page the cache's last eviction left, with its buffer, when no one
     else holds them: `pcache1` recycles the page a fetch evicts (`pcache1FetchStage2`). The cache
     keeps at most that one spare, the page an eviction frees, taken by the read that follows it.
     The log's frames are read as today: the log's read path is G3 step 2's (decision 40).

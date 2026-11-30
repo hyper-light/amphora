@@ -4,8 +4,11 @@
 //! it is read from the file. What is kept is a page's image as committed, under the version it is
 //! (a frame of the log, in the log's generation, or the database file's), so whichever connection
 //! read it in first, every connection whose snapshot sees that version reads the same bytes: no
-//! read, no checksum. A lookup copies the image out under its shard's read lock, so readers of the
-//! same pages proceed together and none holds a count on a buffer every other reads (decision 29).
+//! read, no checksum. A lookup on the default plain page path takes a count on the image itself
+//! ([`SharedPages::take_count`], decision 42), once, as the page enters a connection's cache, its
+//! later pins that connection's own; one on today's path (`AMPHORA_PAGE_PATH=today`) copies the
+//! image out under its shard's read lock ([`SharedPages::copy_into`]), so readers of the same pages
+//! proceed together and none holds a count on a buffer every other reads (decision 29).
 //! The images never change: a frame's is committed (a writer shares
 //! only frames committed before its transaction began, so no frame of a write in progress is ever
 //! here; decision 27), and a file version is dropped before the database file's page is written

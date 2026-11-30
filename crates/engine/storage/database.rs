@@ -7,6 +7,7 @@ use crate::storage::page_transform::{
 };
 use crate::storage::shared_pages::SharedFile;
 use crate::storage::sqlite3_ondisk::PageSize;
+use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::Arc;
 use crate::{io::Completion, Buffer, CompletionError, LimboError, Result};
 use crate::{
@@ -133,6 +134,12 @@ pub trait DatabaseStorage: Send + Sync {
     ) -> Result<Option<usize>> {
         Ok(None)
     }
+    /// Amphora (decision 42): whether `read_page_inline` may read a page under `io_ctx`, asked
+    /// before a buffer is taken or a read timed for it; false once the storage said it reads only
+    /// through a completion.
+    fn reads_inline(&self, _io_ctx: &IOContext) -> bool {
+        false
+    }
     fn write_page(
         &self,
         page_idx: usize,
@@ -172,6 +179,10 @@ pub struct DatabaseFile {
     file: Arc<dyn crate::io::File>,
     /// Amphora: the pages this file's connections share, once sharing is on (decision 20).
     shared: crate::sync::OnceLock<SharedFile>,
+    /// Amphora (decision 42): set once `file` answered a read in line with `None`, completing its
+    /// reads later. Learned from `File::pread_inline`'s own answer, the one place a backend says
+    /// so, and a wrapper that passes that call through says it with it.
+    reads_later: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "fs")]
@@ -360,6 +371,7 @@ impl DatabaseStorage for DatabaseFile {
             PageTransform::None => None,
         };
         let Some(read) = self.file.pread_inline(pos, dest)? else {
+            self.reads_later.store(true, Ordering::Relaxed);
             return Ok(None);
         };
         // Checked once, here, as the page enters the process (PostgreSQL's rule: `bufmgr.c`
@@ -369,6 +381,12 @@ impl DatabaseStorage for DatabaseFile {
             ctx.verify_checksum(dest, page_idx)?;
         }
         Ok(Some(read))
+    }
+
+    /// A codec decodes into a buffer of its own, so its reads stay on `read_page`.
+    fn reads_inline(&self, io_ctx: &IOContext) -> bool {
+        !matches!(io_ctx.page_transform(), PageTransform::Codec(_))
+            && !self.reads_later.load(Ordering::Relaxed)
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
@@ -475,6 +493,7 @@ impl DatabaseFile {
         Self {
             file,
             shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -677,6 +696,46 @@ mod page_codec_tests {
         }
     }
 
+    /// Decision 42: do: ask a database file over a backend that completes its reads later
+    /// whether it reads in line; read a page in line under a page codec, then without one; ask
+    /// again. Expect: under a codec, never, and a codec's refusal says nothing of the file; without
+    /// one, it may until the file answers a read in line with `None`, and never after, in every
+    /// clone of it.
+    #[test]
+    fn a_file_that_completes_reads_later_is_not_read_in_line_once_it_said_so() {
+        let db_file = DatabaseFile {
+            shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
+            file: Arc::new(MockFile {
+                read_result: Ok(4096),
+                writes_submitted: Arc::new(AtomicUsize::new(0)),
+            }),
+        };
+        let plain = IOContext::default();
+        let mut codec = IOContext::default();
+        codec.set_page_codec(Arc::new(XorPageCodec(0xa5)));
+        let mut dest = vec![0u8; 4096];
+        let clone = db_file.clone();
+        assert!(!db_file.reads_inline(&codec));
+        assert_eq!(
+            db_file.read_page_inline(1, &codec, &mut dest).unwrap(),
+            None
+        );
+        assert!(db_file.reads_inline(&plain), "the file hasn't answered yet");
+        assert_eq!(
+            db_file.read_page_inline(1, &plain, &mut dest).unwrap(),
+            None
+        );
+        assert!(
+            !db_file.reads_inline(&plain),
+            "the file said it reads later"
+        );
+        assert!(
+            !clone.reads_inline(&plain),
+            "a clone made before the answer has it too"
+        );
+    }
+
     #[test]
     fn page_codec_encodes_into_fixed_size_database_buffer() {
         let buffer = Arc::new(Buffer::new(vec![1, 2, 3, 4]));
@@ -689,6 +748,7 @@ mod page_codec_tests {
     fn page_codec_read_decodes_into_original_database_buffer() {
         let db_file = DatabaseFile {
             shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
             file: Arc::new(MockFile {
                 read_result: Ok(4096),
                 writes_submitted: Arc::new(AtomicUsize::new(0)),
@@ -716,6 +776,7 @@ mod page_codec_tests {
     fn page_codec_zero_byte_read_reaches_original_completion() {
         let db_file = DatabaseFile {
             shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
             file: Arc::new(MockFile {
                 read_result: Ok(0),
                 writes_submitted: Arc::new(AtomicUsize::new(0)),
@@ -754,6 +815,7 @@ mod page_codec_tests {
     fn page_codec_database_read_forwards_transport_error() {
         let db_file = DatabaseFile {
             shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
             file: Arc::new(MockFile {
                 read_result: Err(CompletionError::Aborted),
                 writes_submitted: Arc::new(AtomicUsize::new(0)),
@@ -786,6 +848,7 @@ mod page_codec_tests {
     fn page_codec_partial_database_read_fails_before_decode() {
         let db_file = DatabaseFile {
             shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
             file: Arc::new(MockFile {
                 read_result: Ok(128),
                 writes_submitted: Arc::new(AtomicUsize::new(0)),
@@ -821,6 +884,7 @@ mod page_codec_tests {
         let writes_submitted = Arc::new(AtomicUsize::new(0));
         let db_file = DatabaseFile {
             shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
             file: Arc::new(MockFile {
                 read_result: Ok(0),
                 writes_submitted: writes_submitted.clone(),
@@ -851,6 +915,7 @@ mod page_codec_tests {
         let writes_submitted = Arc::new(AtomicUsize::new(0));
         let db_file = DatabaseFile {
             shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
             file: Arc::new(MockFile {
                 read_result: Ok(0),
                 writes_submitted: writes_submitted.clone(),
@@ -885,6 +950,7 @@ mod page_codec_tests {
     fn page_codec_database_read_reports_decode_error() {
         let db_file = DatabaseFile {
             shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
             file: Arc::new(MockFile {
                 read_result: Ok(512),
                 writes_submitted: Arc::new(AtomicUsize::new(0)),
@@ -959,6 +1025,7 @@ mod tests {
     fn checksum_read_wrapper_propagates_callback_errors() {
         let db_file = DatabaseFile {
             shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
             file: Arc::new(MockFile { read_result: Ok(0) }),
         };
         let io_ctx = IOContext::default();
@@ -999,6 +1066,7 @@ mod tests {
     fn checksum_read_wrapper_propagates_transport_errors_to_original_completion() {
         let db_file = DatabaseFile {
             shared: crate::sync::OnceLock::new(),
+            reads_later: Arc::new(AtomicBool::new(false)),
             file: Arc::new(MockFile {
                 read_result: Err(CompletionError::Aborted),
             }),
