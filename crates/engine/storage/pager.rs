@@ -7,7 +7,7 @@ use crate::storage::btree::PinGuard;
 use crate::storage::subjournal::Subjournal;
 use crate::storage::wal::{CheckpointLockSource, FrameRef, PreparedFrames};
 use crate::storage::{
-    buffer_pool::BufferPool,
+    buffer_pool::{BufferPool, LogBaseBuffer},
     database::DatabaseStorage,
     sqlite3_ondisk::{
         self, parse_wal_frame_header, DatabaseHeader, OverflowCell, PageSize, PageType,
@@ -1096,7 +1096,7 @@ pub struct Logged {
 #[derive(Debug)]
 pub struct LogBase {
     pub version: Logged,
-    pub image: Box<[u8]>,
+    pub image: LogBaseBuffer,
 }
 
 /// Amphora: `PageInner::logged_as` when the buffer holds no version of a packed log (a generation
@@ -1570,10 +1570,26 @@ impl Page {
     /// Amphora: before the page changes, keeps the version its buffer holds (if it holds one as a
     /// packed log does) and a copy of its bytes, as the base of its next delta.
     pub fn keep_log_base(&self) {
+        self.get().log_base = None;
         let base = self.logged().map(|version| {
             Box::new(LogBase {
                 version,
-                image: self.get().as_ptr().to_vec().into_boxed_slice(),
+                image: LogBaseBuffer::from_slice_unpooled(self.get().as_ptr()),
+            })
+        });
+        self.get().log_base = base;
+    }
+
+    /// Amphora: like [`Self::keep_log_base`], acquiring the page-sized pre-image buffer from
+    /// `pool`'s demand-bounded RAII free-list so consecutive commits reuse slots without
+    /// per-page heap allocations.
+    pub fn keep_log_base_in(&self, pool: &BufferPool, cache_budget: Option<usize>) {
+        // Release any previous base first so its slot returns to `pool` before acquiring the next.
+        self.get().log_base = None;
+        let base = self.logged().map(|version| {
+            Box::new(LogBase {
+                version,
+                image: pool.acquire_log_base(self.get().as_ptr(), cache_budget),
             })
         });
         self.get().log_base = base;
@@ -4324,6 +4340,9 @@ impl Pager {
                 .expect("clear_savepoints should not fail for attached DB");
             // Clear dirty pages and page cache before releasing the write lock
             self.clear_page_cache(true);
+            let cache_budget = self.page_cache.read().capacity();
+            self.buffer_pool.on_rollback_log_base(Some(cache_budget));
+            crate::storage::packed::release_encode_scratch();
             self.dirty_pages.write().clear();
             self.reset_internal_states();
             self.set_schema_cookie(None);
@@ -5165,8 +5184,14 @@ impl Pager {
     }
 
     pub fn change_page_cache_size(&self, capacity: usize) -> Result<CacheResizeResult> {
-        let mut page_cache = self.page_cache.write();
-        Ok(page_cache.resize(capacity))
+        let result = {
+            let mut page_cache = self.page_cache.write();
+            page_cache.resize(capacity)
+        };
+        if matches!(result, CacheResizeResult::Done) {
+            self.buffer_pool.trim_log_base_to_budget(capacity);
+        }
+        Ok(result)
     }
 
     #[cfg(feature = "aristo-instr")]
@@ -5243,9 +5268,13 @@ impl Pager {
         // - dirty + not spilled page: already unevictable -> no cache accounting change
         if !page.is_dirty() || page.is_spilled() {
             let key = PageCacheKey::new(page.get().id());
-            self.page_cache.write().notify_page_dirty(key);
+            let cache_budget = {
+                let mut cache = self.page_cache.write();
+                cache.notify_page_dirty(key);
+                cache.capacity()
+            };
             // Amphora: the version it holds is its next delta's base (`storage/packed.rs`).
-            page.keep_log_base();
+            page.keep_log_base_in(&self.buffer_pool, Some(cache_budget));
         }
         page.set_dirty();
         Ok(())
@@ -6314,6 +6343,9 @@ impl Pager {
                     if need_checkpoint {
                         commit_info.state = CommitState::AutoCheckpoint;
                     }
+                    drop(commit_info);
+                    let cache_budget = self.page_cache.read().capacity();
+                    self.buffer_pool.on_commit_log_base(Some(cache_budget));
                     return Ok(IOResult::Done(()));
                 }
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
@@ -6937,6 +6969,8 @@ impl Pager {
 
                     // Release checkpoint guard
                     res.release_guard();
+                    self.buffer_pool.drain_log_base_free_list();
+                    crate::storage::packed::release_encode_scratch();
 
                     return Ok(IOResult::Done(res));
                 }
@@ -7735,6 +7769,9 @@ impl Pager {
             // Even in the case of a write transaction, clearing the entire page cache is overkill,
             // since we only need to clear the dirty pages that were modified by the write transaction.
             self.clear_page_cache(clear_dirty);
+            let cache_budget = self.page_cache.read().capacity();
+            self.buffer_pool.on_rollback_log_base(Some(cache_budget));
+            crate::storage::packed::release_encode_scratch();
             self.dirty_pages.write().clear();
         } else {
             turso_assert!(
@@ -10832,5 +10869,140 @@ mod checkpoint_phase_tests {
             ),
             "resuming after the post-sync gap must install a valid durable backfill proof"
         );
+    }
+
+    /// W4-A4: real WAL commits in `LogFormat::Mixed` and `LogFormat::Packed` reuse pooled
+    /// `LogBase` buffers across consecutive commits, return slots cleanly on rollback (and reuse
+    /// them on the next commit), and drain both `BufferPool`'s `LogBase` free-list and `packed`
+    /// writer scratch to 0 bytes on checkpoint without corrupting data.
+    #[test]
+    fn w4a4_pager_log_base_reuses_across_commits_survives_rollback_and_drains_on_checkpoint() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's packed/mixed WAL LogBase pooling; the versioned storage writes no WAL deltas",
+        ) {
+            return;
+        }
+        for format in [
+            crate::storage::packed::LogFormat::Mixed,
+            crate::storage::packed::LogFormat::Packed,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join(format!("w4a4_{format:?}.db"));
+            let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+            let db = Database::open_file_with_flags(
+                io,
+                db_path.to_str().unwrap(),
+                OpenFlags::default(),
+                crate::DatabaseOpts::new(),
+                None,
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            db.wal_format(format).unwrap();
+            let conn = db.connect(ConnectOpts::new()).unwrap();
+            conn.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
+                .unwrap();
+            conn.execute("BEGIN").unwrap();
+            for i in 1..=64i64 {
+                conn.execute(format!(
+                    "INSERT INTO items (id, val) VALUES ({i}, 'init_{i:04}')"
+                ))
+                .unwrap();
+            }
+            conn.execute("COMMIT").unwrap();
+
+            // Consecutive update commits modify already-logged pages -> capture & reuse `LogBase`.
+            for round in 1..=8i64 {
+                conn.execute("BEGIN").unwrap();
+                conn.execute(format!(
+                    "UPDATE items SET val = 'r{round:02}_a' WHERE id IN (1, 16, 32, 48, 64)"
+                ))
+                .unwrap();
+                conn.execute("COMMIT").unwrap();
+                assert_eq!(
+                    db.buffer_pool.log_base_checked_out(),
+                    0,
+                    "format={format:?} round={round}: no LogBase may remain checked out after commit"
+                );
+            }
+            let (hits_after_updates, misses_after_updates) = db.buffer_pool.log_base_reuse_stats();
+            assert!(
+                hits_after_updates > 0,
+                "format={format:?}: consecutive updates must reuse pooled LogBase slots (hits={hits_after_updates}, misses={misses_after_updates})"
+            );
+            assert!(
+                db.buffer_pool.log_base_free_count() > 0,
+                "format={format:?}: free-list should stay warm for steady-state updates"
+            );
+
+            // Rollback returns captured `LogBase` slots to `BufferPool` (and clears page cache).
+            // The first post-rollback commit reloads the page and re-establishes `logged()`; the
+            // follow-up update reuses the returned slot with zero new allocations.
+            conn.execute("BEGIN").unwrap();
+            conn.execute("UPDATE items SET val = 'aborted' WHERE id = 1")
+                .unwrap();
+            assert!(
+                db.buffer_pool.log_base_checked_out() > 0,
+                "format={format:?}: uncommitted dirty logged page must hold a checked-out LogBase"
+            );
+            conn.execute("ROLLBACK").unwrap();
+            assert_eq!(db.buffer_pool.log_base_checked_out(), 0);
+            assert!(db.buffer_pool.log_base_free_count() > 0);
+            let (hits_before_retry, misses_before_retry) = db.buffer_pool.log_base_reuse_stats();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("UPDATE items SET val = 'reloaded' WHERE id = 1")
+                .unwrap();
+            conn.execute("COMMIT").unwrap();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("UPDATE items SET val = 'after_rb' WHERE id = 1")
+                .unwrap();
+            conn.execute("COMMIT").unwrap();
+            let (hits_after_retry, misses_after_retry) = db.buffer_pool.log_base_reuse_stats();
+            assert!(
+                hits_after_retry > hits_before_retry,
+                "format={format:?}: commit after rollback must reuse returned LogBase slot"
+            );
+            assert_eq!(
+                misses_after_retry, misses_before_retry,
+                "format={format:?}: commit after rollback must incur 0 new LogBase allocations"
+            );
+
+            // Checkpoint drains both `LogBase` free-list and `packed` writer scratch to 0 bytes.
+            conn.checkpoint(CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+            assert_eq!(db.buffer_pool.log_base_checked_out(), 0);
+            assert_eq!(
+                db.buffer_pool.log_base_free_count(),
+                0,
+                "format={format:?}: checkpoint must drain LogBase free-list to 0"
+            );
+            assert_eq!(db.buffer_pool.log_base_free_bytes(), 0);
+            assert_eq!(
+                crate::storage::packed::encode_scratch_stats().total_bytes_cap,
+                0,
+                "format={format:?}: checkpoint must release packed encode scratch"
+            );
+
+            // Verify every committed row reads back intact on a fresh connection.
+            let verify_conn = db.connect(ConnectOpts::new()).unwrap();
+            let rows = verify_conn
+                .prepare("SELECT id, val FROM items WHERE id IN (1, 16, 64) ORDER BY id")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0][1].to_text(), Some("after_rb"));
+            assert_eq!(rows[1][1].to_text(), Some("r08_a"));
+            assert_eq!(rows[2][1].to_text(), Some("r08_a"));
+            let check = verify_conn
+                .prepare("PRAGMA integrity_check")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(check[0][0].to_text(), Some("ok"));
+        }
     }
 }

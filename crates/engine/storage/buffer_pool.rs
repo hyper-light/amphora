@@ -4,7 +4,7 @@ use super::{
     versioned::memory::{machine_bytes, os_page_size},
 };
 use crate::io::TEMP_BUFFER_CACHE;
-use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::{Buffer, LimboError, IO};
 
@@ -93,6 +93,8 @@ pub struct BufferPool {
     /// `parking_lot::Mutex` in production) so `OnceLock::set` never contends across threads.
     init_lock: Mutex<()>,
     pools: OnceLock<InitializedPools>,
+    /// Demand-bounded free-list for RAII pooled `LogBase` page buffers.
+    log_base_pool: Arc<LogBaseFreeList>,
 }
 
 crate::assert::assert_send_sync!(BufferPool);
@@ -148,6 +150,7 @@ impl BufferPool {
             budget: Arc::new(MappedBudget::new(max_mapped_bytes)),
             init_lock: Mutex::new(()),
             pools: OnceLock::new(),
+            log_base_pool: Arc::new(LogBaseFreeList::new()),
         }
     }
 
@@ -244,6 +247,7 @@ impl BufferPool {
         tracing::trace!("finalize page size called with size {page_size}");
         if let Some(existing) = self.pools.get() {
             Self::check_matching_page_size(existing, page_size)?;
+            self.log_base_pool.on_page_size(page_size);
             Self::reinit_temp_buffer_cache(page_size);
             tracing::trace!("Buffer pool already initialized, skipping finalize");
             return Ok(());
@@ -268,6 +272,7 @@ impl BufferPool {
             }
         };
         init_result?;
+        self.log_base_pool.on_page_size(page_size);
         Self::reinit_temp_buffer_cache(page_size);
         Ok(())
     }
@@ -384,11 +389,467 @@ impl BufferPool {
             .map_or((0, 0), |p| p.page_pool.dynamic.standby_counters())
     }
 
+    /// Acquire a pooled [`LogBaseBuffer`] initialized with a copy of `src`.
+    ///
+    /// Reuses a free slot matching `src.len()` when available and drops any mismatched-size free
+    /// slots on page-size change. Dropping the returned buffer automatically returns its slot to
+    /// this pool's demand-bounded free-list.
+    #[inline]
+    pub fn acquire_log_base(&self, src: &[u8], cache_budget: Option<usize>) -> LogBaseBuffer {
+        self.log_base_pool.acquire(src, cache_budget)
+    }
+
+    /// Reconcile the `LogBase` free-list after a write transaction commits: contracts excess free
+    /// buffers via Cormen §17.4 quarter-shrink against the transaction's observed demand (draining
+    /// to zero when no `LogBase`s were used) and resets the epoch peak for the next transaction.
+    #[inline]
+    pub fn on_commit_log_base(&self, cache_budget: Option<usize>) {
+        self.log_base_pool.on_commit(cache_budget);
+    }
+
+    /// Reconcile the `LogBase` free-list after a write transaction rolls back: caps excess free
+    /// buffers by `cache_budget` and resets the epoch peak while keeping returned slots available
+    /// for an immediate retry.
+    #[inline]
+    pub fn on_rollback_log_base(&self, cache_budget: Option<usize>) {
+        self.log_base_pool.on_rollback(cache_budget);
+    }
+
+    /// Update the `LogBase` free-list budget ceiling (e.g. after `PRAGMA cache_size` shrinks) and
+    /// release any excess free slots without disturbing an in-flight writer's live demand peak.
+    #[inline]
+    pub fn trim_log_base_to_budget(&self, cache_budget: usize) {
+        self.log_base_pool.trim_to_budget(cache_budget);
+    }
+
+    /// Release all currently free `LogBase` buffers back to the allocator (called on checkpoint so
+    /// idle pools retain zero free `LogBase` heap).
+    #[inline]
+    pub fn drain_log_base_free_list(&self) {
+        self.log_base_pool.drain();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_base_free_count(&self) -> usize {
+        self.log_base_pool.free_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_base_free_bytes(&self) -> usize {
+        self.log_base_pool.free_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_base_checked_out(&self) -> usize {
+        self.log_base_pool.checked_out()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_base_pool_page_size(&self) -> usize {
+        self.log_base_pool.page_size()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_base_reuse_stats(&self) -> (u64, u64) {
+        self.log_base_pool.reuse_stats()
+    }
+
     #[cfg(test)]
     fn wal_frame_standby_counters(&self) -> (usize, usize) {
         self.pools
             .get()
             .map_or((0, 0), |p| p.wal_frame_pool.dynamic.standby_counters())
+    }
+}
+
+/// RAII page-sized buffer for [`crate::storage::pager::LogBase`] delta pre-images.
+///
+/// Derefs to `[u8]` and returns its backing allocation to the owning [`BufferPool`]'s
+/// demand-bounded free-list on [`Drop`] (including on error, rollback, or panic unwind) via a
+/// [`Weak`] handle so no `Arc` reference cycle can form.
+#[derive(Debug)]
+pub struct LogBaseBuffer {
+    buf: Option<Box<[u8]>>,
+    pool: Option<Weak<LogBaseFreeList>>,
+}
+
+crate::assert::assert_send_sync!(LogBaseBuffer);
+
+impl LogBaseBuffer {
+    /// Allocate a standalone (non-pooled) `LogBaseBuffer` initialized from `src`.
+    pub fn from_slice_unpooled(src: &[u8]) -> Self {
+        Self {
+            buf: Some(src.to_vec().into_boxed_slice()),
+            pool: None,
+        }
+    }
+
+    /// Borrow the page bytes as an immutable slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.buf.as_deref().unwrap_or(&[])
+    }
+
+    /// Borrow the page bytes as a mutable slice.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buf.as_deref_mut().unwrap_or(&mut [])
+    }
+
+    /// Safely copy `src` into this buffer, refusing mismatched lengths with a typed error.
+    pub fn copy_from_slice(&mut self, src: &[u8]) -> crate::Result<()> {
+        let dst = self.as_mut_slice();
+        if dst.len() != src.len() {
+            return Err(LimboError::InvalidArgument(format!(
+                "LogBaseBuffer length mismatch: buffer holds {} bytes, source holds {}",
+                dst.len(),
+                src.len()
+            )));
+        }
+        dst.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for LogBaseBuffer {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for LogBaseBuffer {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
+    }
+}
+
+impl AsRef<[u8]> for LogBaseBuffer {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsMut<[u8]> for LogBaseBuffer {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Drop for LogBaseBuffer {
+    fn drop(&mut self) {
+        if let (Some(buf), Some(pool)) = (self.buf.take(), self.pool.take()) {
+            if let Some(free_list) = pool.upgrade() {
+                free_list.release(buf);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum LogBaseIdlePhase {
+    /// Prior transaction used `LogBase`s (or just rolled back); tolerate one zero-demand commit
+    /// (e.g. post-rollback page-cache reload) while halving excess capacity before draining to zero.
+    #[default]
+    Warm,
+    /// Previous commit already observed zero `LogBase` demand; a second consecutive zero-demand
+    /// commit drains the free-list completely to zero bytes.
+    Cooling,
+}
+
+#[derive(Debug, Default)]
+struct LogBasePoolState {
+    /// Page size of every buffer currently stored in `free` (`0` before first use).
+    page_size: usize,
+    /// Recycled page-sized buffers awaiting reuse (`all(|b| b.len() == page_size)`).
+    free: Vec<Box<[u8]>>,
+    /// Count of `LogBaseBuffer`s currently checked out from this pool.
+    checked_out: usize,
+    /// Peak simultaneously checked-out `LogBaseBuffer`s in the current transaction epoch.
+    epoch_peak: usize,
+    /// Most recent caller-supplied page-cache capacity (in pages).
+    budget_cap: Option<usize>,
+    /// Explicit idle hysteresis across consecutive zero-demand commits.
+    idle_phase: LogBaseIdlePhase,
+}
+
+impl LogBasePoolState {
+    /// Hard free-list ceiling derived from the engine's structural working-set floor
+    /// (`MINIMUM_PAGE_CACHE_SIZE_IN_PAGES`, `page_cache.rs:25`) clamped by any smaller caller
+    /// cache budget.
+    fn ceiling(&self) -> usize {
+        let structural_cap = crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES;
+        match self.budget_cap {
+            Some(budget) => budget.min(structural_cap),
+            None => structural_cap,
+        }
+    }
+
+    fn effective_cap(&self) -> usize {
+        self.epoch_peak.min(self.ceiling())
+    }
+
+    fn shrink_free_vec(&mut self) {
+        if self.free.is_empty() {
+            self.free.shrink_to_fit();
+        } else if self.free.len().saturating_mul(4) <= self.free.capacity() {
+            self.free.shrink_to(self.free.len().saturating_mul(2));
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.free.is_empty() && self.checked_out == 0 && self.epoch_peak == 0
+    }
+}
+
+#[derive(Debug)]
+struct LogBaseFreeList {
+    /// True whenever `free`, `checked_out`, or `epoch_peak` may be non-zero, letting commits and
+    /// checkpoints on non-packed logs skip the mutex with one atomic load.
+    active: AtomicBool,
+    state: Mutex<LogBasePoolState>,
+    #[cfg(test)]
+    hits: AtomicU64,
+    #[cfg(test)]
+    misses: AtomicU64,
+}
+
+impl LogBaseFreeList {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            state: Mutex::new(LogBasePoolState::default()),
+            #[cfg(test)]
+            hits: AtomicU64::new(0),
+            #[cfg(test)]
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>, src: &[u8], cache_budget: Option<usize>) -> LogBaseBuffer {
+        let page_size = src.len();
+        if page_size == 0 {
+            return LogBaseBuffer::from_slice_unpooled(src);
+        }
+        let (reused, stale) = {
+            let mut state = self.state.lock();
+            let mut stale = Vec::new();
+            if state.page_size != page_size {
+                stale = std::mem::take(&mut state.free);
+                state.page_size = page_size;
+            }
+            if let Some(budget) = cache_budget {
+                state.budget_cap = Some(budget);
+            }
+            state.checked_out = state.checked_out.saturating_add(1);
+            state.epoch_peak = state.epoch_peak.max(state.checked_out);
+            state.idle_phase = LogBaseIdlePhase::Warm;
+            self.active.store(true, Ordering::Release);
+            let mut reused = None;
+            while let Some(candidate) = state.free.pop() {
+                if candidate.len() == page_size {
+                    reused = Some(candidate);
+                    break;
+                }
+                stale.push(candidate);
+            }
+            (reused, stale)
+        };
+        drop(stale);
+        let buf = match reused {
+            Some(mut buf) => {
+                #[cfg(test)]
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                buf.copy_from_slice(src);
+                buf
+            }
+            None => {
+                #[cfg(test)]
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                src.to_vec().into_boxed_slice()
+            }
+        };
+        LogBaseBuffer {
+            buf: Some(buf),
+            pool: Some(Arc::downgrade(self)),
+        }
+    }
+
+    fn release(&self, buf: Box<[u8]>) {
+        let rejected = {
+            let mut state = self.state.lock();
+            state.checked_out = state.checked_out.saturating_sub(1);
+            let cap = state.effective_cap();
+            if !buf.is_empty() && buf.len() == state.page_size && state.free.len() < cap {
+                state.free.push(buf);
+                None
+            } else {
+                if state.is_idle() {
+                    self.active.store(false, Ordering::Release);
+                }
+                Some(buf)
+            }
+        };
+        drop(rejected);
+    }
+
+    fn on_page_size(&self, page_size: usize) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let evicted = {
+            let mut state = self.state.lock();
+            if state.page_size != page_size {
+                let evicted = std::mem::take(&mut state.free);
+                state.page_size = page_size;
+                if state.is_idle() {
+                    self.active.store(false, Ordering::Release);
+                }
+                evicted
+            } else {
+                Vec::new()
+            }
+        };
+        drop(evicted);
+    }
+
+    fn on_commit(&self, cache_budget: Option<usize>) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let evicted = {
+            let mut state = self.state.lock();
+            if let Some(budget) = cache_budget {
+                state.budget_cap = Some(budget);
+            }
+            let ceiling = state.ceiling();
+            let demand = state.epoch_peak.min(ceiling);
+            let keep = if demand == 0 && state.checked_out == 0 {
+                match state.idle_phase {
+                    LogBaseIdlePhase::Warm => {
+                        state.idle_phase = LogBaseIdlePhase::Cooling;
+                        state.free.len().div_ceil(2).min(ceiling)
+                    }
+                    LogBaseIdlePhase::Cooling => 0,
+                }
+            } else {
+                state.idle_phase = LogBaseIdlePhase::Warm;
+                if demand > 0 && demand.saturating_mul(4) <= state.free.len() {
+                    // Cormen et al., Introduction to Algorithms §17.4: shrink to 2x live demand
+                    // once free-list exceeds 4x demand, O(1) amortized while releasing burst memory.
+                    demand.saturating_mul(2).min(ceiling)
+                } else {
+                    state.free.len().min(ceiling)
+                }
+            };
+            let evicted = if state.free.len() > keep {
+                state.free.split_off(keep)
+            } else {
+                Vec::new()
+            };
+            state.shrink_free_vec();
+            state.epoch_peak = state.checked_out;
+            if state.is_idle() {
+                self.active.store(false, Ordering::Release);
+            }
+            evicted
+        };
+        drop(evicted);
+    }
+
+    fn on_rollback(&self, cache_budget: Option<usize>) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let evicted = {
+            let mut state = self.state.lock();
+            if let Some(budget) = cache_budget {
+                state.budget_cap = Some(budget);
+            }
+            let ceiling = state.ceiling();
+            let evicted = if state.free.len() > ceiling {
+                state.free.split_off(ceiling)
+            } else {
+                Vec::new()
+            };
+            state.shrink_free_vec();
+            state.epoch_peak = state.checked_out;
+            state.idle_phase = LogBaseIdlePhase::Warm;
+            if state.is_idle() {
+                self.active.store(false, Ordering::Release);
+            }
+            evicted
+        };
+        drop(evicted);
+    }
+
+    fn trim_to_budget(&self, cache_budget: usize) {
+        let evicted = {
+            let mut state = self.state.lock();
+            state.budget_cap = Some(cache_budget);
+            let ceiling = state.ceiling();
+            let evicted = if state.free.len() > ceiling {
+                state.free.split_off(ceiling)
+            } else {
+                Vec::new()
+            };
+            state.shrink_free_vec();
+            if state.is_idle() {
+                self.active.store(false, Ordering::Release);
+            }
+            evicted
+        };
+        drop(evicted);
+    }
+
+    fn drain(&self) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let evicted = {
+            let mut state = self.state.lock();
+            let evicted = std::mem::take(&mut state.free);
+            state.epoch_peak = state.checked_out;
+            state.idle_phase = LogBaseIdlePhase::Cooling;
+            if state.is_idle() {
+                self.active.store(false, Ordering::Release);
+            }
+            evicted
+        };
+        drop(evicted);
+    }
+
+    #[cfg(test)]
+    fn free_count(&self) -> usize {
+        self.state.lock().free.len()
+    }
+
+    #[cfg(test)]
+    fn free_bytes(&self) -> usize {
+        self.state.lock().free.iter().map(|b| b.len()).sum()
+    }
+
+    #[cfg(test)]
+    fn checked_out(&self) -> usize {
+        self.state.lock().checked_out
+    }
+
+    #[cfg(test)]
+    fn page_size(&self) -> usize {
+        self.state.lock().page_size
+    }
+
+    #[cfg(test)]
+    fn reuse_stats(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Acquire),
+            self.misses.load(Ordering::Acquire),
+        )
     }
 }
 
@@ -4312,5 +4773,226 @@ mod slab_pool_tests {
             (arena::PurgeState::Active, true)
         );
         assert_eq!(reuse_calls, 2);
+    }
+
+    /// W4-A4: RAII `LogBaseBuffer` derefs cleanly to `[u8]`, returns slots on normal drop and
+    /// panic unwind, reuses pooled backing allocations without reallocating, and survives a
+    /// dropped `BufferPool` via `Weak` without `Arc` cycles.
+    #[test]
+    fn w4a4_log_base_buffer_raii_reuse_panic_safety_and_weak_drop() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        let src_a = vec![0x11u8; 4096];
+        let src_b = vec![0x22u8; 4096];
+        let src_c = vec![0x33u8; 4096];
+        let src_d = vec![0x44u8; 4096];
+
+        let mut bufs = vec![
+            pool.acquire_log_base(&src_a, Some(200)),
+            pool.acquire_log_base(&src_b, Some(200)),
+            pool.acquire_log_base(&src_c, Some(200)),
+            pool.acquire_log_base(&src_d, Some(200)),
+        ];
+        assert_eq!(pool.log_base_checked_out(), 4);
+        assert_eq!(pool.log_base_free_count(), 0);
+        assert_eq!(pool.log_base_reuse_stats(), (0, 4));
+        assert_eq!(&*bufs[0], src_a.as_slice());
+        assert_eq!(bufs[1].as_ref(), src_b.as_slice());
+        assert!(bufs[0].copy_from_slice(&src_d).is_ok());
+        assert_eq!(&*bufs[0], src_d.as_slice());
+        assert!(matches!(
+            bufs[0].copy_from_slice(&[1u8; 16]),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        bufs[0].as_mut_slice()[0] = 0xfe;
+        assert_eq!(bufs[0][0], 0xfe);
+
+        let original_ptrs: std::collections::HashSet<usize> =
+            bufs.iter().map(|b| b.as_ptr() as usize).collect();
+        drop(bufs);
+        assert_eq!(pool.log_base_checked_out(), 0);
+        assert_eq!(pool.log_base_free_count(), 4);
+        assert_eq!(pool.log_base_free_bytes(), 4 * 4096);
+
+        // Next acquisition reuses the exact same 4 backing allocations with zero new misses.
+        let reused = vec![
+            pool.acquire_log_base(&src_d, Some(200)),
+            pool.acquire_log_base(&src_c, Some(200)),
+            pool.acquire_log_base(&src_b, Some(200)),
+            pool.acquire_log_base(&src_a, Some(200)),
+        ];
+        assert_eq!(pool.log_base_reuse_stats(), (4, 4));
+        assert_eq!(pool.log_base_free_count(), 0);
+        let reused_ptrs: std::collections::HashSet<usize> =
+            reused.iter().map(|b| b.as_ptr() as usize).collect();
+        assert_eq!(reused_ptrs, original_ptrs);
+        assert_eq!(&*reused[0], src_d.as_slice());
+        assert_eq!(&*reused[3], src_a.as_slice());
+        drop(reused);
+        assert_eq!(pool.log_base_free_count(), 4);
+
+        // Panic unwind drops the checked-out buffer and returns its slot cleanly to the free-list.
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = pool.acquire_log_base(&src_a, Some(200));
+            assert_eq!(pool.log_base_checked_out(), 1);
+            assert_eq!(pool.log_base_free_count(), 3);
+            panic!("simulated writer unwind");
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(pool.log_base_checked_out(), 0);
+        assert_eq!(pool.log_base_free_count(), 4);
+        assert_eq!(pool.log_base_reuse_stats(), (5, 4));
+
+        // Weak handle: dropping `BufferPool` while a `LogBaseBuffer` is still live leaves the
+        // buffer readable/writable and drops cleanly with no `Arc` cycle.
+        let survivor = pool.acquire_log_base(&src_b, Some(200));
+        let weak_pool = Arc::downgrade(&pool);
+        drop(pool);
+        assert!(
+            weak_pool.upgrade().is_none(),
+            "BufferPool must drop immediately without an Arc cycle through LogBaseBuffer"
+        );
+        assert_eq!(&*survivor, src_b.as_slice());
+        drop(survivor);
+    }
+
+    /// W4-A4: page-size transitions (`4096`, `8192`, `16384`, `32768`, `65536`) discard old-size
+    /// free slots and reject returning stale in-flight buffers so a wrong-size slot is never
+    /// recycled.
+    #[test]
+    fn w4a4_log_base_pool_page_size_changes_never_recycle_wrong_size() {
+        let pool = BufferPool::default();
+        let sizes = [4096usize, 8192, 16384, 32768, 65536];
+
+        let stale_4k = pool.acquire_log_base(&vec![0xaa; 4096], Some(200));
+        let cached_4k = pool.acquire_log_base(&vec![0xbb; 4096], Some(200));
+        drop(cached_4k);
+        assert_eq!(pool.log_base_free_count(), 1);
+        assert_eq!(pool.log_base_pool_page_size(), 4096);
+
+        // Transitioning to 8192 immediately evicts the 4096 free slot and allocates an 8192 slot.
+        let buf_8k = pool.acquire_log_base(&vec![0xcc; 8192], Some(200));
+        assert_eq!(buf_8k.len(), 8192);
+        assert_eq!(pool.log_base_pool_page_size(), 8192);
+        assert_eq!(pool.log_base_free_count(), 0);
+
+        // Dropping the stale 4096 buffer after the switch must NOT enter the 8192 free-list.
+        drop(stale_4k);
+        assert_eq!(pool.log_base_free_count(), 0);
+        assert_eq!(pool.log_base_checked_out(), 1);
+        drop(buf_8k);
+        assert_eq!(pool.log_base_free_count(), 1);
+        assert_eq!(pool.log_base_free_bytes(), 8192);
+
+        for &sz in &sizes {
+            let pattern = vec![(sz / 4096) as u8; sz];
+            let first = pool.acquire_log_base(&pattern, Some(200));
+            assert_eq!(first.len(), sz);
+            assert_eq!(&*first, pattern.as_slice());
+            let ptr = first.as_ptr() as usize;
+            drop(first);
+            assert_eq!(pool.log_base_pool_page_size(), sz);
+            assert_eq!(pool.log_base_free_bytes(), sz);
+
+            let second = pool.acquire_log_base(&pattern, Some(200));
+            assert_eq!(second.len(), sz);
+            assert_eq!(
+                second.as_ptr() as usize,
+                ptr,
+                "same size {sz} must reuse slot"
+            );
+            drop(second);
+        }
+        pool.drain_log_base_free_list();
+        assert_eq!(pool.log_base_free_count(), 0);
+        assert_eq!(pool.log_base_free_bytes(), 0);
+    }
+
+    /// W4-A4: the `LogBase` free-list never exceeds live demand / cache budget (`<=
+    /// MINIMUM_PAGE_CACHE_SIZE_IN_PAGES`), shrinks via Cormen §17.4 quarter-shrink on smaller
+    /// commits, trims on cache resize, drains to zero on idle commit or checkpoint, and stays
+    /// race-free under concurrent acquire/drop/commit/drain traffic.
+    #[test]
+    fn w4a4_log_base_pool_bounded_by_demand_and_budget_shrinks_and_drains() {
+        let structural_cap = crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES;
+        let pool = Arc::new(BufferPool::default());
+        let page = vec![0x5au8; 4096];
+
+        // 1. Burst above structural floor: dropping 328 simultaneous buffers retains at most 200.
+        let burst: Vec<LogBaseBuffer> = (0..(structural_cap + 128))
+            .map(|_| pool.acquire_log_base(&page, None))
+            .collect();
+        assert_eq!(pool.log_base_checked_out(), structural_cap + 128);
+        drop(burst);
+        assert_eq!(pool.log_base_checked_out(), 0);
+        assert_eq!(pool.log_base_free_count(), structural_cap);
+        pool.on_commit_log_base(None);
+        assert_eq!(pool.log_base_free_count(), structural_cap);
+
+        // 2. Smaller subsequent commit (4 pages) triggers Cormen §17.4 quarter-shrink (`200 -> 8`).
+        let small: Vec<LogBaseBuffer> = (0..4)
+            .map(|_| pool.acquire_log_base(&page, Some(structural_cap)))
+            .collect();
+        drop(small);
+        pool.on_commit_log_base(Some(structural_cap));
+        assert_eq!(
+            pool.log_base_free_count(),
+            8,
+            "free-list must quarter-shrink to 2x live commit demand"
+        );
+        assert_eq!(pool.log_base_free_bytes(), 8 * 4096);
+
+        // 3. Zero-demand commits cool down in two steps (halve on first, drain to 0 on second).
+        pool.on_commit_log_base(Some(structural_cap));
+        assert_eq!(pool.log_base_free_count(), 4);
+        assert_eq!(pool.log_base_free_bytes(), 4 * 4096);
+        pool.on_commit_log_base(Some(structural_cap));
+        assert_eq!(pool.log_base_free_count(), 0);
+        assert_eq!(pool.log_base_free_bytes(), 0);
+
+        // 4. Caller cache budget smaller than structural floor caps retained free buffers.
+        let capped: Vec<LogBaseBuffer> = (0..48)
+            .map(|_| pool.acquire_log_base(&page, Some(16)))
+            .collect();
+        drop(capped);
+        assert_eq!(pool.log_base_free_count(), 16);
+        pool.trim_log_base_to_budget(6);
+        assert_eq!(pool.log_base_free_count(), 6);
+        pool.drain_log_base_free_list();
+        assert_eq!(pool.log_base_free_count(), 0);
+        assert_eq!(pool.log_base_free_bytes(), 0);
+
+        // 5. Concurrent multi-threaded stress: acquire, verify bytes, drop, commit, and drain.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for tid in 0..8u8 {
+            let pool = Arc::clone(&pool);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..32u8 {
+                    let data = vec![tid.wrapping_mul(31).wrapping_add(round); 4096];
+                    let held: Vec<LogBaseBuffer> = (0..8)
+                        .map(|_| pool.acquire_log_base(&data, Some(32)))
+                        .collect();
+                    for buf in &held {
+                        assert_eq!(&**buf, data.as_slice());
+                    }
+                    drop(held);
+                    if round % 4 == 0 {
+                        pool.on_commit_log_base(Some(32));
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(pool.log_base_checked_out(), 0);
+        assert!(pool.log_base_free_count() <= 32);
+        pool.drain_log_base_free_list();
+        assert_eq!(pool.log_base_free_count(), 0);
     }
 }
