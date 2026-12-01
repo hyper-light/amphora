@@ -1,41 +1,69 @@
-use branches::unlikely;
-
-use super::{slot_bitmap::AtomicSlotBitmap, sqlite3_ondisk::WAL_FRAME_HEADER_SIZE};
+use super::{
+    slot_bitmap::AtomicSlotBitmap,
+    sqlite3_ondisk::WAL_FRAME_HEADER_SIZE,
+    versioned::memory::{machine_bytes, os_page_size},
+};
 use crate::io::TEMP_BUFFER_CACHE;
-use crate::sync::atomic::{AtomicUsize, Ordering};
-use crate::sync::Arc;
-use crate::turso_assert;
+use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::{Buffer, LimboError, IO};
 
-use std::cell::UnsafeCell;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
+
+/// Slots per dynamic VM slab: derived from one lock-free `AtomicU64` allocation word.
+const DYNAMIC_SLAB_SLOTS: usize = u64::BITS as usize;
+
+/// Bitmask with every slot in a single-word dynamic slab marked free (`1 = free`, `0 = allocated`).
+const ALL_SLOTS_FREE: u64 = u64::MAX;
+
+/// Slots `0` and `1` are reserved for primary arenas registered with `io_uring`.
+/// Any slab with `arena_id >= UNREGISTERED_START` is not registered as an `io_uring` fixed buffer.
+const UNREGISTERED_START: u32 = 2;
+
+/// Minimum alignment required by `UringIO::register_fixed_buffer` (logical block size).
+const FIXED_BUFFER_MIN_ALIGN: usize = 512;
+
+#[inline]
+fn align_up(value: usize, align: usize) -> Option<usize> {
+    if align == 0 {
+        return None;
+    }
+    let rem = value.checked_rem(align)?;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(align.checked_sub(rem)?)
+    }
+}
 
 #[derive(Debug)]
-/// A buffer allocated from an arena from `[BufferPool]`
+/// A buffer allocated from a VM slab or registered primary arena managed by [`BufferPool`].
 pub struct ArenaBuffer {
-    /// The `Arena` the buffer came from
-    arena: Arc<Arena>,
-    /// Pointer to the start of the buffer
+    /// Owning slab or registered primary arena. Keeping this `Arc` alive ensures the backing
+    /// virtual memory mapping stays valid until after `ArenaBuffer::drop` releases the slot.
+    slab: Arc<Slab>,
+    /// Pointer to the start of this slot inside `slab`'s mapping.
     ptr: NonNull<u8>,
-    /// Identifier for the `[Arena]` the buffer came from
+    /// Registered `io_uring` fixed-buffer index (`< UNREGISTERED_START`), or `UNREGISTERED_START`
+    /// for dynamic unregistered slabs.
     arena_id: u32,
-    /// The index of the first slot making up the buffer
+    /// Slot index within `slab`.
     slot_idx: u32,
-    /// The requested length of the allocation.
-    /// For pooled buffers, `len` is always `<= Arena::slot_size` and occupies exactly one slot.
+    /// Logical length requested by the caller (`<= slab.slot_size`).
     len: usize,
 }
 
-// Unsound: write and read from different threads can be dangerous with current ArenaBuffer implementation without some additional explicit synchronization
+// SAFETY: `ptr` points to a disjoint slot inside `self.slab`'s live mapping, kept valid by
+// `self.slab: Arc<Slab>` until `ArenaBuffer::drop` finishes. Callers synchronize shared mutable
+// access to `Buffer` externally.
 unsafe impl Sync for ArenaBuffer {}
 unsafe impl Send for ArenaBuffer {}
 crate::assert::assert_send_sync!(ArenaBuffer);
 
 impl ArenaBuffer {
-    fn new(arena: Arc<Arena>, ptr: NonNull<u8>, len: usize, arena_id: u32, slot_idx: u32) -> Self {
+    fn new(slab: Arc<Slab>, ptr: NonNull<u8>, len: usize, arena_id: u32, slot_idx: u32) -> Self {
         ArenaBuffer {
-            arena,
+            slab,
             ptr,
             arena_id,
             slot_idx,
@@ -44,9 +72,8 @@ impl ArenaBuffer {
     }
 
     #[inline(always)]
-    /// Returns the `id` of the underlying arena, only if it was registered with `io_uring`
+    /// Returns the `id` of the underlying arena only if it was registered with `io_uring`.
     pub const fn fixed_id(&self) -> Option<u32> {
-        // Arenas which are not registered will have `id`s <= UNREGISTERED_START
         if self.arena_id < UNREGISTERED_START {
             Some(self.arena_id)
         } else {
@@ -54,22 +81,25 @@ impl ArenaBuffer {
         }
     }
 
-    /// The requested size of the allocation, the actual size of the underlying buffer is rounded up to
-    /// the arena's slot_size (and in practice is always `<= slot_size` for pooled buffers).
+    /// The requested size of the allocation (`<= slab.slot_size`).
     pub const fn logical_len(&self) -> usize {
         self.len
     }
+
     pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is valid for `self.len` bytes for the lifetime of `self`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.logical_len()) }
     }
+
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` is valid for `self.len` bytes and uniquely borrowed via `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.logical_len()) }
     }
 }
 
 impl Drop for ArenaBuffer {
     fn drop(&mut self) {
-        self.arena.free(self.slot_idx, self.logical_len());
+        self.slab.free_slot(self.slot_idx);
     }
 }
 
@@ -86,411 +116,1017 @@ impl std::ops::DerefMut for ArenaBuffer {
     }
 }
 
-/// Static Buffer pool managing multiple memory arenas
-/// of which `[ArenaBuffer]`s are returned for requested allocations
+/// Cross-platform segmented VM slab pool distributing page and WAL-frame [`ArenaBuffer`]s.
+///
+/// When the active [`IO`] backend supports `io_uring` fixed-buffer registration, each size class
+/// keeps one registered primary arena (`fixed_id < UNREGISTERED_START`) and overflows seamlessly
+/// into OS-page-aligned dynamic VM slabs (`64 = u64::BITS` slots each). When fixed buffers are
+/// unsupported (macOS, Windows, buffered Linux, `MemoryIO`), no eager upfront arenas are mapped;
+/// all allocations come from dynamic slabs that reclaim excess empty slabs immediately back to
+/// the OS while retaining at most one purged standby slab per class.
 pub struct BufferPool {
-    inner: UnsafeCell<PoolInner>,
+    io: Option<Arc<dyn IO>>,
+    arena_size: usize,
+    budget: Arc<MappedBudget>,
+    /// Serializes one-time pool initialization (`shuttle::sync::Mutex` under Shuttle,
+    /// `parking_lot::Mutex` in production) so `OnceLock::set` never contends across threads.
+    init_lock: Mutex<()>,
+    pools: OnceLock<InitializedPools>,
 }
 
-unsafe impl Sync for BufferPool {}
-unsafe impl Send for BufferPool {}
 crate::assert::assert_send_sync!(BufferPool);
 
-struct PoolInner {
-    /// An instance of the program's IO, used for registering
-    /// Arena's with io_uring.
-    io: Option<Arc<dyn IO>>,
-    /// An Arena which returns `ArenaBuffer`s of size `db_page_size`.
-    page_arena: Option<Arc<Arena>>,
-    /// An Arena which returns `ArenaBuffer`s of size `db_page_size`
-    /// plus 24 byte `WAL_FRAME_HEADER_SIZE`, preventing the fragmentation
-    /// or complex book-keeping needed to use the same arena for both sizes.
-    wal_frame_arena: Option<Arc<Arena>>,
-    /// The size of each `Arena`, in bytes.
-    arena_size: usize,
-    /// The `[Database::page_size]`, which the `page_arena` will use to
-    /// return buffers from `Self::get_page`.
-    db_page_size: OnceLock<usize>,
+struct InitializedPools {
+    db_page_size: usize,
+    wal_frame_size: usize,
+    page_pool: SizePool,
+    wal_frame_pool: SizePool,
 }
 
-unsafe impl Sync for PoolInner {}
-unsafe impl Send for PoolInner {}
-crate::assert::assert_send_sync!(PoolInner);
+struct SizePool {
+    /// Optional `io_uring`-registered primary arena (slots `0` or `1`).
+    primary: Option<Arc<Slab>>,
+    /// Dynamic segmented VM slab class (`64` slots per slab, OS-page-aligned).
+    dynamic: Arc<SlabClass>,
+}
+
+impl SizePool {
+    fn alloc(&self, len: usize) -> Option<Buffer> {
+        if let Some(primary) = &self.primary {
+            if let Some(buf) = Slab::try_alloc(primary, len) {
+                return Some(buf);
+            }
+        }
+        self.dynamic.alloc(len)
+    }
+}
 
 impl Default for BufferPool {
     fn default() -> Self {
-        Self::new(Self::DEFAULT_ARENA_SIZE)
+        Self::new(None, Self::DEFAULT_ARENA_SIZE, None)
     }
 }
 
 impl BufferPool {
-    /// 3MB Default size for each `Arena`. Any higher and
-    /// it will fail to register the second arena with io_uring due
-    /// to `RL_MEMLOCK` limit for un-privileged processes being 8MB total.
+    /// 3 MiB default size for each `io_uring`-registered primary arena (2 arenas stay under the
+    /// default 8 MiB Linux unprivileged `RLIMIT_MEMLOCK` ceiling).
     pub const DEFAULT_ARENA_SIZE: usize = 3 * 1024 * 1024;
-    /// 1MB size For testing/CI
+    /// 1 MiB primary arena size for testing/CI.
     pub const TEST_ARENA_SIZE: usize = 1024 * 1024;
-    /// 4KB default page_size
+    /// 4 KiB default database page size.
     pub const DEFAULT_PAGE_SIZE: usize = 4096;
-    /// Maximum size for each Arena (64MB total)
+    /// Hard upper bound for a single registered primary arena (32 MiB).
     const MAX_ARENA_SIZE: usize = 32 * 1024 * 1024;
-    /// 64kb Minimum arena size
+    /// Minimum primary arena size (64 KiB).
     const MIN_ARENA_SIZE: usize = 1024 * 64;
-    fn new(arena_size: usize) -> Self {
-        turso_assert!(
-            (Self::MIN_ARENA_SIZE..Self::MAX_ARENA_SIZE).contains(&arena_size),
-            "Arena size out of valid range",
-            { "arena_size": arena_size, "min": Self::MIN_ARENA_SIZE, "max": Self::MAX_ARENA_SIZE }
-        );
+
+    fn new(io: Option<Arc<dyn IO>>, arena_size: usize, max_mapped_bytes: Option<usize>) -> Self {
         Self {
-            inner: UnsafeCell::new(PoolInner {
-                page_arena: None,
-                wal_frame_arena: None,
-                arena_size,
-                db_page_size: OnceLock::new(),
-                io: None,
-            }),
+            io,
+            arena_size: arena_size.clamp(Self::MIN_ARENA_SIZE, Self::MAX_ARENA_SIZE),
+            budget: Arc::new(MappedBudget::new(max_mapped_bytes)),
+            init_lock: Mutex::new(()),
+            pools: OnceLock::new(),
         }
     }
 
-    /// Request a `Buffer` of size `len`
+    /// Create a [`BufferPool`] without populating arenas until [`Self::finalize_with_page_size`].
+    /// Prior to finalization, allocations return temporary buffers.
+    pub fn begin_init(io: &Arc<dyn IO>, arena_size: usize) -> Arc<Self> {
+        Arc::new(Self::new(Some(Arc::clone(io)), arena_size, None))
+    }
+
+    /// Test-only constructor with an explicit mapped-bytes ceiling to exercise budget fallback
+    /// deterministically without allocating physical RAM.
+    #[cfg(test)]
+    fn begin_init_capped(
+        io: &Arc<dyn IO>,
+        arena_size: usize,
+        max_mapped_bytes: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self::new(
+            Some(Arc::clone(io)),
+            arena_size,
+            Some(max_mapped_bytes),
+        ))
+    }
+
+    /// Total virtual memory bytes currently mapped by this pool across primary and dynamic slabs.
+    pub fn mapped_bytes(&self) -> usize {
+        self.budget.mapped_bytes()
+    }
+
+    /// Request a [`Buffer`] of logical length `len`.
     #[inline]
     pub fn allocate(&self, len: usize) -> Buffer {
-        self.inner().allocate(len)
+        if len == 0 {
+            return Buffer::new_temporary(0);
+        }
+        let Some(pools) = self.pools.get() else {
+            return Buffer::new_temporary(len);
+        };
+        if len == pools.wal_frame_size {
+            return pools
+                .wal_frame_pool
+                .alloc(len)
+                .unwrap_or_else(|| Buffer::new_temporary(len));
+        }
+        if len <= pools.db_page_size {
+            return pools
+                .page_pool
+                .alloc(len)
+                .unwrap_or_else(|| Buffer::new_temporary(len));
+        }
+        Buffer::new_temporary(len)
     }
 
-    /// Request a `Buffer` the size of the `db_page_size` the `BufferPool` was initialized with.
+    /// Request a [`Buffer`] sized to the initialized database page size.
     #[inline]
     pub fn get_page(&self) -> Buffer {
-        let inner = self.inner_mut();
-        inner.get_db_page_buffer()
+        let Some(pools) = self.pools.get() else {
+            return Buffer::new_temporary(Self::DEFAULT_PAGE_SIZE);
+        };
+        pools
+            .page_pool
+            .alloc(pools.db_page_size)
+            .unwrap_or_else(|| Buffer::new_temporary(pools.db_page_size))
     }
 
-    /// Request a `Buffer` for use with a WAL frame,
-    /// `[Database::page_size] + `WAL_FRAME_HEADER_SIZE`
+    /// Request a [`Buffer`] sized to `db_page_size + WAL_FRAME_HEADER_SIZE`.
     #[inline]
     pub fn get_wal_frame(&self) -> Buffer {
-        let inner = self.inner_mut();
-        inner.get_wal_frame_buffer()
+        let Some(pools) = self.pools.get() else {
+            let fallback_len = Self::DEFAULT_PAGE_SIZE.saturating_add(WAL_FRAME_HEADER_SIZE);
+            return Buffer::new_temporary(fallback_len);
+        };
+        pools
+            .wal_frame_pool
+            .alloc(pools.wal_frame_size)
+            .unwrap_or_else(|| Buffer::new_temporary(pools.wal_frame_size))
     }
 
-    #[inline]
-    fn inner(&self) -> &PoolInner {
-        unsafe { &*self.inner.get() }
-    }
-
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    fn inner_mut(&self) -> &mut PoolInner {
-        unsafe { &mut *self.inner.get() }
-    }
-
-    /// Create a static `BufferPool` initialize the pool to the default page size, **without**
-    /// populating the Arenas. Arenas will not be created until `[BufferPool::finalize_page_size]`,
-    /// and the pool will temporarily return temporary buffers to prevent reallocation of the
-    /// arena if the page size is set to something other than the default value.
-    pub fn begin_init(io: &Arc<dyn IO>, arena_size: usize) -> Arc<Self> {
-        let pool = Arc::new(BufferPool::new(arena_size));
-        let inner = pool.inner_mut();
-        // Just store the IO handle, don't create arena yet
-        if inner.io.is_none() {
-            inner.io = Some(Arc::clone(io));
-        }
-        pool
-    }
-
-    /// Call when `[Database::db_state]` is initialized, providing the `page_size` to allocate
-    /// an arena for the pool. Before this call, the pool will use temporary buffers which are
-    /// cached in thread local storage.
+    /// Finalize the pool for `page_size`. Idempotent across concurrent callers.
     pub fn finalize_with_page_size(&self, page_size: usize) -> crate::Result<()> {
-        let inner = self.inner_mut();
+        if page_size == 0 {
+            return Err(LimboError::InvalidArgument(
+                "buffer pool page size must be greater than zero".into(),
+            ));
+        }
         tracing::trace!("finalize page size called with size {page_size}");
-        if page_size != BufferPool::DEFAULT_PAGE_SIZE {
-            // so far we have handed out some temporary buffers, since the page size is not
-            // default, we need to clear the cache so they aren't reused for other operations.
-            TEMP_BUFFER_CACHE.with(|cache| {
-                cache.borrow_mut().reinit_cache(page_size);
+        if page_size != Self::DEFAULT_PAGE_SIZE {
+            let _ = TEMP_BUFFER_CACHE.try_with(|cache| {
+                if let Ok(mut cache) = cache.try_borrow_mut() {
+                    cache.reinit_cache(page_size);
+                }
             });
         }
-        if inner.page_arena.is_some() {
+        if self.pools.get().is_some() {
             tracing::trace!("Buffer pool already initialized, skipping finalize");
             return Ok(());
         }
 
-        // Tries to atomically (guarenteed by the OnceLock) initialize the page size for the inner pool.
-        // If it succeeds, we now have to initialize the arenas.
-        // If the initialization fails, this means the arenas have already been initialized by a previous thread
-        // This avoids a potential TOCTOU race, where 2 threads could try to initalize the arena at the same time
-        // after checking the `db_page_size`
-        if inner.db_page_size.set(page_size).is_ok() {
-            inner.init_arenas()?;
+        let _guard = self.init_lock.lock();
+        if self.pools.get().is_some() {
+            tracing::trace!("Buffer pool already initialized, skipping finalize");
+            return Ok(());
+        }
+
+        let initialized = self.build_pools(page_size)?;
+        let _ = self.pools.set(initialized);
+        Ok(())
+    }
+
+    fn build_pools(&self, page_size: usize) -> crate::Result<InitializedPools> {
+        let wal_frame_size = page_size
+            .checked_add(WAL_FRAME_HEADER_SIZE)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let page_align = os_page_size();
+        let page_slab_bytes =
+            dynamic_slab_mapped_len(page_size, page_align).ok_or(LimboError::IntegerOverflow)?;
+        let wal_slab_bytes = dynamic_slab_mapped_len(wal_frame_size, page_align)
+            .ok_or(LimboError::IntegerOverflow)?;
+
+        // Attempt `io_uring` fixed-buffer registration only when an IO handle is attached.
+        // If the backend rejects registration (macOS, Windows, SyscallIO, MemoryIO, or
+        // RLIMIT_MEMLOCK exhaustion), release the mapping immediately and skip WAL registration
+        // so zero eager arenas are retained.
+        let page_primary = self.io.as_ref().and_then(|io| {
+            Slab::try_new_registered(page_size, self.arena_size, io, Arc::clone(&self.budget))
+        });
+        let wal_primary = if page_primary.is_some() {
+            self.io.as_ref().and_then(|io| {
+                Slab::try_new_registered(
+                    wal_frame_size,
+                    self.arena_size,
+                    io,
+                    Arc::clone(&self.budget),
+                )
+            })
+        } else {
+            None
         };
-        Ok(())
-    }
-}
 
-impl PoolInner {
-    #[inline]
-    pub fn get_db_page_size(&self) -> usize {
-        *(self
-            .db_page_size
-            .get()
-            .unwrap_or(&BufferPool::DEFAULT_PAGE_SIZE))
-    }
-
-    /// Allocate a buffer of the given length from the pool, falling back to
-    /// temporary thread local buffers if the pool is not initialized or is full.
-    pub fn allocate(&self, len: usize) -> Buffer {
-        turso_assert!(len > 0, "Cannot allocate zero-length buffer");
-
-        let db_page_size = self.get_db_page_size();
-        let wal_frame_size = db_page_size + WAL_FRAME_HEADER_SIZE;
-
-        // Check if this is exactly a WAL frame size allocation
-        if len == wal_frame_size {
-            return self
-                .wal_frame_arena
-                .as_ref()
-                .and_then(|wal_arena| Arena::try_alloc(wal_arena, len))
-                .unwrap_or_else(|| Buffer::new_temporary(len));
-        }
-        // For all other sizes, use regular arena
-        self.page_arena
-            .as_ref()
-            .and_then(|arena| Arena::try_alloc(arena, len))
-            .unwrap_or_else(|| Buffer::new_temporary(len))
-    }
-
-    fn get_db_page_buffer(&mut self) -> Buffer {
-        let db_page_size = self.get_db_page_size();
-        self.page_arena
-            .as_ref()
-            .and_then(|arena| Arena::try_alloc(arena, db_page_size))
-            .unwrap_or_else(|| Buffer::new_temporary(db_page_size))
-    }
-
-    fn get_wal_frame_buffer(&mut self) -> Buffer {
-        let len = self.get_db_page_size() + WAL_FRAME_HEADER_SIZE;
-        self.wal_frame_arena
-            .as_ref()
-            .and_then(|wal_arena| Arena::try_alloc(wal_arena, len))
-            .unwrap_or_else(|| Buffer::new_temporary(len))
-    }
-
-    /// Allocate a new arena for the pool to use
-    fn init_arenas(&mut self) -> crate::Result<()> {
-        let db_page_size = self.get_db_page_size();
-        let arena_size = self.arena_size;
-
-        let io = self.io.as_ref().expect("Pool not initialized").clone();
-
-        // Create regular page arena
-        match Arena::new(db_page_size, arena_size, &io) {
-            Ok(arena) => {
-                tracing::trace!(
-                    "added arena {} with size {} MB and slot size {}",
-                    arena.id,
-                    arena_size / (1024 * 1024),
-                    db_page_size
-                );
-                self.page_arena = Some(Arc::new(arena));
-            }
-            Err(e) => {
-                tracing::error!("Failed to create arena: {:?}", e);
-                return Err(LimboError::InternalError(format!(
-                    "Failed to create arena: {e}",
-                )));
-            }
-        }
-
-        // Create WAL frame arena
-        let wal_frame_size = db_page_size + WAL_FRAME_HEADER_SIZE;
-        match Arena::new(wal_frame_size, arena_size, &io) {
-            Ok(arena) => {
-                tracing::trace!(
-                    "added WAL frame arena {} with size {} MB and slot size {}",
-                    arena.id,
-                    arena_size / (1024 * 1024),
-                    wal_frame_size
-                );
-                self.wal_frame_arena = Some(Arc::new(arena));
-            }
-            Err(e) => {
-                tracing::error!("Failed to create WAL frame arena: {:?}", e);
-                return Err(LimboError::InternalError(format!(
-                    "Failed to create WAL frame arena: {e}",
-                )));
-            }
-        }
-
-        Ok(())
-    }
-}
-
-/// Preallocated block of memory used by the pool to distribute `ArenaBuffer`s
-#[derive(Debug)]
-struct Arena {
-    /// Identifier to tie allocations back to the arena. If the arena is registerd
-    /// with `io_uring`, then the ID represents the index of the arena into the ring's
-    /// sparse registered buffer array created on the ring's initialization.
-    id: u32,
-    /// Base pointer to the arena returned by `mmap`
-    base: NonNull<u8>,
-    /// Total number of slots currently allocated/in use.
-    allocated_slots: AtomicUsize,
-    /// Currently free slots (lock-free atomic bitmap).
-    free_slots: AtomicSlotBitmap,
-    /// Total size of the arena in bytes
-    arena_size: usize,
-    /// Slot size the total arena is divided into.
-    slot_size: usize,
-}
-
-// SAFETY: Arena's base pointer comes from mmap and is never aliased. All mutable
-// state is behind atomics (AtomicUsize, AtomicSlotBitmap), so concurrent access is safe.
-unsafe impl Send for Arena {}
-unsafe impl Sync for Arena {}
-
-impl Drop for Arena {
-    fn drop(&mut self) {
-        unsafe { arena::dealloc(self.base.as_ptr(), self.arena_size) };
-    }
-}
-
-/// Slots 0 and 1 will be reserved for Arenas which are registered buffers
-/// with io_uring.
-const UNREGISTERED_START: u32 = 2;
-
-/// ID's for an Arena which is not registered with `io_uring`
-/// registered arena will always have id = 0..=1
-/// we purposely use std::sync::AtomicU32 instead of core::sync::AtomicU32 because
-/// this is a global static variable and can mess with shuttle tests
-static NEXT_ID: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(UNREGISTERED_START);
-
-impl Arena {
-    /// Create a new arena with the given size and page size.
-    /// NOTE: Minimum arena size is slot_size * 64
-    fn new(slot_size: usize, arena_size: usize, io: &Arc<dyn IO>) -> Result<Self, String> {
-        let min_slots = arena_size.div_ceil(slot_size);
-        let rounded_slots = (min_slots.max(64) + 63) & !63;
-        let rounded_bytes = rounded_slots * slot_size;
-        // Guard against the global cap
-        if unlikely(rounded_bytes > BufferPool::MAX_ARENA_SIZE) {
-            return Err(format!(
-                "arena size {} B exceeds hard limit of {} B",
-                rounded_bytes,
-                BufferPool::MAX_ARENA_SIZE
-            ));
-        }
-        let ptr = unsafe { arena::alloc(rounded_bytes) };
-        let base = NonNull::new(ptr).ok_or("Failed to allocate arena")?;
-        let id = io
-            .register_fixed_buffer(base, rounded_bytes)
-            .unwrap_or_else(|_| {
-                // Register with io_uring if possible, otherwise use next available ID
-                let next_id = NEXT_ID.fetch_add(1, Ordering::AcqRel);
-                tracing::trace!("Allocating arena with id {}", next_id);
-                next_id
-            });
-        let map = AtomicSlotBitmap::new(rounded_slots as u32);
-        Ok(Self {
-            id,
-            base,
-            free_slots: map,
-            allocated_slots: AtomicUsize::new(0),
-            slot_size,
-            arena_size: rounded_bytes,
+        Ok(InitializedPools {
+            db_page_size: page_size,
+            wal_frame_size,
+            page_pool: SizePool {
+                primary: page_primary,
+                dynamic: SlabClass::new(page_size, page_slab_bytes, Arc::clone(&self.budget)),
+            },
+            wal_frame_pool: SizePool {
+                primary: wal_primary,
+                dynamic: SlabClass::new(wal_frame_size, wal_slab_bytes, Arc::clone(&self.budget)),
+            },
         })
     }
 
-    /// Allocate a `Buffer` large enough for logical length `size`.
-    pub fn try_alloc(arena: &Arc<Arena>, size: usize) -> Option<Buffer> {
-        if size > arena.slot_size {
-            // The buffer pool only supports single-slot allocations. Larger requests fall back to
-            // temporary heap buffers via the caller.
+    #[cfg(test)]
+    fn page_slab_counts(&self) -> (usize, usize) {
+        self.pools
+            .get()
+            .map_or((0, 0), |p| p.page_pool.dynamic.slab_counts())
+    }
+
+    #[cfg(test)]
+    fn wal_frame_slab_counts(&self) -> (usize, usize) {
+        self.pools
+            .get()
+            .map_or((0, 0), |p| p.wal_frame_pool.dynamic.slab_counts())
+    }
+
+    #[cfg(test)]
+    fn page_slab_mapped_len(&self) -> Option<usize> {
+        self.pools.get().map(|p| p.page_pool.dynamic.mapped_len)
+    }
+
+    #[cfg(test)]
+    fn wal_frame_slab_mapped_len(&self) -> Option<usize> {
+        self.pools
+            .get()
+            .map(|p| p.wal_frame_pool.dynamic.mapped_len)
+    }
+
+    #[cfg(test)]
+    fn page_standby_counters(&self) -> (usize, usize) {
+        self.pools
+            .get()
+            .map_or((0, 0), |p| p.page_pool.dynamic.standby_counters())
+    }
+
+    #[cfg(test)]
+    fn wal_frame_standby_counters(&self) -> (usize, usize) {
+        self.pools
+            .get()
+            .map_or((0, 0), |p| p.wal_frame_pool.dynamic.standby_counters())
+    }
+}
+
+fn dynamic_slab_mapped_len(slot_size: usize, page_align: usize) -> Option<usize> {
+    let raw_bytes = DYNAMIC_SLAB_SLOTS.checked_mul(slot_size)?;
+    align_up(raw_bytes, page_align)
+}
+
+/// Bounds total VM bytes mapped by a [`BufferPool`] against physical machine RAM (or a test cap).
+#[derive(Debug)]
+struct MappedBudget {
+    mapped_bytes: AtomicUsize,
+    limit_override: Option<usize>,
+}
+
+impl MappedBudget {
+    fn new(limit_override: Option<usize>) -> Self {
+        Self {
+            mapped_bytes: AtomicUsize::new(0),
+            limit_override,
+        }
+    }
+
+    fn mapped_bytes(&self) -> usize {
+        self.mapped_bytes.load(Ordering::Acquire)
+    }
+
+    fn limit_bytes(&self) -> Option<usize> {
+        if let Some(limit) = self.limit_override {
+            return Some(limit);
+        }
+        let phys = machine_bytes().ok()?;
+        Some(usize::try_from(phys).unwrap_or(usize::MAX))
+    }
+
+    fn try_reserve(&self, bytes: usize) -> bool {
+        let Some(limit) = self.limit_bytes() else {
+            return false;
+        };
+        let mut current = self.mapped_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > limit {
+                return false;
+            }
+            match self.mapped_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut current = self.mapped_bytes.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_sub(bytes);
+            match self.mapped_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+/// Segmented VM slab class for one fixed slot size.
+///
+/// Ownership protocol (eliminates alloc-vs-purge/munmap races by construction):
+/// 1. `active` holds unpurged slabs ready for immediate read/write; `alloc` accesses `active`
+///    and claims a slot strictly while holding `state.read()` (or `state.write()`).
+/// 2. `on_slab_empty` removes a slab from `active` only under `state.write()` after re-verifying
+///    `is_all_free()`. Once removed, no live `ArenaBuffer` or concurrent allocator can reach it,
+///    so OS purging (`madvise` / `DiscardVirtualMemory`) and `munmap`/`VirtualFree` run outside
+///    the lock with exclusive ownership.
+/// 3. `standby` holds at most one already-purged empty slab, invisible to `state.read()`.
+///    Reactivation removes it from `standby` under `state.write()`, runs `arena::reactivate`
+///    exclusively outside the lock, claims a slot, and publishes it to `active`.
+#[derive(Debug)]
+struct SlabClass {
+    slot_size: usize,
+    mapped_len: usize,
+    budget: Arc<MappedBudget>,
+    /// Performance hint pointing at the lowest active slab index likely to hold a free slot.
+    first_free_hint: AtomicUsize,
+    state: RwLock<SlabTable>,
+    #[cfg(test)]
+    standby_purges: AtomicUsize,
+    #[cfg(test)]
+    standby_reactivations: AtomicUsize,
+}
+
+#[derive(Debug, Default)]
+struct SlabTable {
+    active: Vec<Arc<Slab>>,
+    standby: Option<Arc<Slab>>,
+}
+
+impl SlabClass {
+    fn new(slot_size: usize, mapped_len: usize, budget: Arc<MappedBudget>) -> Arc<Self> {
+        Arc::new(Self {
+            slot_size,
+            mapped_len,
+            budget,
+            first_free_hint: AtomicUsize::new(0),
+            state: RwLock::new(SlabTable::default()),
+            #[cfg(test)]
+            standby_purges: AtomicUsize::new(0),
+            #[cfg(test)]
+            standby_reactivations: AtomicUsize::new(0),
+        })
+    }
+
+    fn alloc(self: &Arc<Self>, len: usize) -> Option<Buffer> {
+        if len == 0 || len > self.slot_size {
             return None;
         }
-        let first_idx = arena.free_slots.alloc_one()?;
-        arena.allocated_slots.fetch_add(1, Ordering::AcqRel);
-        let offset = first_idx as usize * arena.slot_size;
-        let ptr = unsafe { NonNull::new_unchecked(arena.base.as_ptr().add(offset)) };
+
+        // Fast path: shared read lock over active slabs in first-fit order.
+        {
+            let table = self.state.read();
+            if let Some(buf) = self.try_alloc_from_active(&table.active, len) {
+                return Some(buf);
+            }
+        }
+
+        // Slow path: re-check active slabs under write lock, then take standby if available.
+        let standby = {
+            let mut table = self.state.write();
+            if let Some(buf) = self.try_alloc_from_active(&table.active, len) {
+                return Some(buf);
+            }
+            table.standby.take()
+        };
+
+        if let Some(slab) = standby {
+            // SAFETY: `slab` was removed from `table.standby` under `state.write()` and has not
+            // been published to `table.active`; this thread owns it exclusively.
+            unsafe { arena::reactivate(slab.base, slab.mapped_len) };
+            #[cfg(test)]
+            self.standby_reactivations.fetch_add(1, Ordering::Relaxed);
+            let buf = Slab::try_alloc(&slab, len)?;
+            let mut table = self.state.write();
+            let idx = table.active.len();
+            slab.index_hint.store(idx, Ordering::Relaxed);
+            table.active.push(slab);
+            self.first_free_hint.fetch_min(idx, Ordering::Release);
+            return Some(buf);
+        }
+
+        let slab = Slab::try_new_dynamic(
+            self.slot_size,
+            self.mapped_len,
+            Arc::clone(&self.budget),
+            Arc::downgrade(self),
+        )?;
+        let buf = Slab::try_alloc(&slab, len)?;
+        let mut table = self.state.write();
+        let idx = table.active.len();
+        slab.index_hint.store(idx, Ordering::Relaxed);
+        table.active.push(slab);
+        self.first_free_hint.fetch_min(idx, Ordering::Release);
+        Some(buf)
+    }
+
+    fn try_alloc_from_active(&self, active: &[Arc<Slab>], len: usize) -> Option<Buffer> {
+        let n = active.len();
+        if n == 0 {
+            return None;
+        }
+        let start = self.first_free_hint.load(Ordering::Acquire).min(n);
+        for (offset, slab) in active.iter().skip(start).enumerate() {
+            let Some(idx) = start.checked_add(offset) else {
+                break;
+            };
+            if let Some(buf) = Slab::try_alloc(slab, len) {
+                if slab.slots.is_full() {
+                    if let Some(next) = idx.checked_add(1) {
+                        let _ = self.first_free_hint.compare_exchange(
+                            idx,
+                            next,
+                            Ordering::Release,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    if !slab.slots.is_full() {
+                        self.first_free_hint.fetch_min(idx, Ordering::Release);
+                    }
+                }
+                return Some(buf);
+            }
+        }
+        for (idx, slab) in active.iter().take(start).enumerate() {
+            if let Some(buf) = Slab::try_alloc(slab, len) {
+                self.first_free_hint.fetch_min(idx, Ordering::Release);
+                return Some(buf);
+            }
+        }
+        None
+    }
+
+    fn note_slot_freed(&self, index_hint: usize) {
+        self.first_free_hint
+            .fetch_min(index_hint, Ordering::Release);
+    }
+
+    fn on_slab_empty(&self, slab: &Slab) {
+        let (removed, want_standby) = {
+            let mut table = self.state.write();
+            let Some(pos) = table
+                .active
+                .iter()
+                .position(|candidate| std::ptr::eq(Arc::as_ptr(candidate), slab))
+            else {
+                return;
+            };
+            let Some(candidate) = table.active.get(pos) else {
+                return;
+            };
+            if !candidate.slots.is_all_free() {
+                return;
+            }
+            let removed = table.active.remove(pos);
+            for (offset, remaining) in table.active.iter().skip(pos).enumerate() {
+                if let Some(new_idx) = pos.checked_add(offset) {
+                    remaining.index_hint.store(new_idx, Ordering::Relaxed);
+                }
+            }
+            self.first_free_hint.fetch_min(pos, Ordering::Release);
+            let want_standby = table.standby.is_none();
+            (removed, want_standby)
+        };
+
+        if !want_standby {
+            // Drop outside `state.write()` so `munmap` / `VirtualFree` runs unlocked.
+            drop(removed);
+            return;
+        }
+
+        // SAFETY: `removed` was extracted from `table.active` under `state.write()` with
+        // `is_all_free() == true` and is unreachable from any other thread until published.
+        unsafe { arena::purge(removed.base, removed.mapped_len) };
+        #[cfg(test)]
+        self.standby_purges.fetch_add(1, Ordering::Relaxed);
+
+        let excess = {
+            let mut table = self.state.write();
+            if table.standby.is_none() {
+                table.standby = Some(removed);
+                None
+            } else {
+                Some(removed)
+            }
+        };
+        drop(excess);
+    }
+
+    #[cfg(test)]
+    fn slab_counts(&self) -> (usize, usize) {
+        let table = self.state.read();
+        (table.active.len(), usize::from(table.standby.is_some()))
+    }
+
+    #[cfg(test)]
+    fn standby_counters(&self) -> (usize, usize) {
+        (
+            self.standby_purges.load(Ordering::Acquire),
+            self.standby_reactivations.load(Ordering::Acquire),
+        )
+    }
+}
+
+#[derive(Debug)]
+enum SlotAllocator {
+    /// Dynamic slab: `64 = u64::BITS` slots in a single inline lock-free `AtomicU64` word.
+    /// Bit `i == 1` means free; bit `i == 0` means allocated.
+    SingleWord(AtomicU64),
+    /// `io_uring`-registered primary arena: multiple of 64 slots in an [`AtomicSlotBitmap`].
+    MultiWord(AtomicSlotBitmap),
+}
+
+enum FreeOutcome {
+    /// Slot freed; no class-level state transition required.
+    None,
+    /// Dynamic slab transitioned from full (`0` free) to having a free slot.
+    BecameNonFull,
+    /// Dynamic slab transitioned from `1` live slot to `0` live slots (all free).
+    BecameEmpty,
+}
+
+impl SlotAllocator {
+    fn alloc_one(&self) -> Option<u32> {
+        match self {
+            Self::SingleWord(word) => {
+                let mut bits = word.load(Ordering::Acquire);
+                while bits != 0 {
+                    let slot = bits.trailing_zeros();
+                    let mask = 1u64.checked_shl(slot)?;
+                    let next = bits & !mask;
+                    match word.compare_exchange_weak(
+                        bits,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Some(slot),
+                        Err(actual) => bits = actual,
+                    }
+                }
+                None
+            }
+            Self::MultiWord(bitmap) => bitmap.alloc_one(),
+        }
+    }
+
+    fn free_one(&self, slot_idx: u32) -> FreeOutcome {
+        match self {
+            Self::SingleWord(word) => {
+                let Some(mask) = 1u64.checked_shl(slot_idx) else {
+                    tracing::error!("buffer_pool slot index out of bounds: {slot_idx}");
+                    return FreeOutcome::None;
+                };
+                let prev = word.fetch_or(mask, Ordering::AcqRel);
+                if (prev & mask) != 0 {
+                    tracing::error!("buffer_pool double-free detected for slot {slot_idx}");
+                    return FreeOutcome::None;
+                }
+                if (prev | mask) == ALL_SLOTS_FREE {
+                    FreeOutcome::BecameEmpty
+                } else if prev == 0 {
+                    FreeOutcome::BecameNonFull
+                } else {
+                    FreeOutcome::None
+                }
+            }
+            Self::MultiWord(bitmap) => {
+                bitmap.free_one(slot_idx);
+                FreeOutcome::None
+            }
+        }
+    }
+
+    fn is_all_free(&self) -> bool {
+        match self {
+            Self::SingleWord(word) => word.load(Ordering::Acquire) == ALL_SLOTS_FREE,
+            Self::MultiWord(_) => false,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        match self {
+            Self::SingleWord(word) => word.load(Ordering::Acquire) == 0,
+            Self::MultiWord(_) => false,
+        }
+    }
+}
+
+/// Contiguous virtual memory mapping divided into fixed-size slots.
+#[derive(Debug)]
+struct Slab {
+    arena_id: u32,
+    base: NonNull<u8>,
+    mapped_len: usize,
+    slot_size: usize,
+    slots: SlotAllocator,
+    budget: Arc<MappedBudget>,
+    /// Owning [`SlabClass`] for dynamic slabs (`None` for `io_uring`-registered primary arenas).
+    owner: Option<Weak<SlabClass>>,
+    /// Best-effort index in `SlabTable::active` for first-fit hint pullback on full->non-full.
+    index_hint: AtomicUsize,
+}
+
+// SAFETY: `base` points to an unaliased OS VM mapping owned exclusively by `Slab` and unmapped
+// only in `Slab::drop` after the final `Arc<Slab>` drops. All mutable fields are atomic.
+unsafe impl Send for Slab {}
+unsafe impl Sync for Slab {}
+
+impl Drop for Slab {
+    fn drop(&mut self) {
+        // SAFETY: `self.base` was allocated by `arena::alloc(self.mapped_len)` and this `Drop`
+        // runs only when no `Arc<Slab>` (including any live `ArenaBuffer`) remains.
+        unsafe { arena::dealloc(self.base, self.mapped_len) };
+        self.budget.release(self.mapped_len);
+    }
+}
+
+impl Slab {
+    /// Try to allocate and register a primary `io_uring` fixed-buffer arena.
+    /// Returns `None` without retaining any mapping if registration is unsupported or fails.
+    fn try_new_registered(
+        slot_size: usize,
+        arena_size: usize,
+        io: &Arc<dyn IO>,
+        budget: Arc<MappedBudget>,
+    ) -> Option<Arc<Self>> {
+        if slot_size == 0 {
+            return None;
+        }
+        let min_slots = arena_size.div_ceil(slot_size).max(DYNAMIC_SLAB_SLOTS);
+        let rounded_slots = align_up(min_slots, DYNAMIC_SLAB_SLOTS)?;
+        let rounded_slots_u32 = u32::try_from(rounded_slots).ok()?;
+        let raw_bytes = rounded_slots.checked_mul(slot_size)?;
+        let align = os_page_size().max(FIXED_BUFFER_MIN_ALIGN);
+        let mapped_len = align_up(raw_bytes, align)?;
+        if mapped_len > BufferPool::MAX_ARENA_SIZE {
+            return None;
+        }
+        if !budget.try_reserve(mapped_len) {
+            return None;
+        }
+        // SAFETY: `mapped_len` is non-zero and OS-page-aligned.
+        let Some(base) = (unsafe { arena::alloc(mapped_len) }) else {
+            budget.release(mapped_len);
+            return None;
+        };
+        let Ok(id) = io.register_fixed_buffer(base, mapped_len) else {
+            // SAFETY: `base` was just allocated with `mapped_len` and never exposed.
+            unsafe { arena::dealloc(base, mapped_len) };
+            budget.release(mapped_len);
+            return None;
+        };
+        if id >= UNREGISTERED_START {
+            // SAFETY: `base` was just allocated with `mapped_len` and never exposed.
+            unsafe { arena::dealloc(base, mapped_len) };
+            budget.release(mapped_len);
+            return None;
+        }
+        tracing::trace!(
+            "registered io_uring primary arena {id} with {mapped_len} B and slot size {slot_size}"
+        );
+        Some(Arc::new(Self {
+            arena_id: id,
+            base,
+            mapped_len,
+            slot_size,
+            slots: SlotAllocator::MultiWord(AtomicSlotBitmap::new(rounded_slots_u32)),
+            budget,
+            owner: None,
+            index_hint: AtomicUsize::new(0),
+        }))
+    }
+
+    fn try_new_dynamic(
+        slot_size: usize,
+        mapped_len: usize,
+        budget: Arc<MappedBudget>,
+        owner: Weak<SlabClass>,
+    ) -> Option<Arc<Self>> {
+        if !budget.try_reserve(mapped_len) {
+            return None;
+        }
+        // SAFETY: `mapped_len` is non-zero and rounded to `os_page_size()`.
+        let Some(base) = (unsafe { arena::alloc(mapped_len) }) else {
+            budget.release(mapped_len);
+            return None;
+        };
+        Some(Arc::new(Self {
+            arena_id: UNREGISTERED_START,
+            base,
+            mapped_len,
+            slot_size,
+            slots: SlotAllocator::SingleWord(AtomicU64::new(ALL_SLOTS_FREE)),
+            budget,
+            owner: Some(owner),
+            index_hint: AtomicUsize::new(0),
+        }))
+    }
+
+    fn try_alloc(slab: &Arc<Self>, logical_len: usize) -> Option<Buffer> {
+        if logical_len == 0 || logical_len > slab.slot_size {
+            return None;
+        }
+        let slot_idx = slab.slots.alloc_one()?;
+        let Ok(slot_idx_usize) = usize::try_from(slot_idx) else {
+            let _ = slab.slots.free_one(slot_idx);
+            return None;
+        };
+        let Some(offset) = slot_idx_usize.checked_mul(slab.slot_size) else {
+            let _ = slab.slots.free_one(slot_idx);
+            return None;
+        };
+        let Some(end) = offset.checked_add(logical_len) else {
+            let _ = slab.slots.free_one(slot_idx);
+            return None;
+        };
+        if end > slab.mapped_len {
+            let _ = slab.slots.free_one(slot_idx);
+            return None;
+        }
+        // SAFETY: `offset + logical_len <= slab.mapped_len`, `slab.base` is live for the lifetime
+        // of the cloned `Arc<Slab>`, and `slot_idx` was atomically claimed via `alloc_one()`.
+        let ptr = unsafe { NonNull::new_unchecked(slab.base.as_ptr().add(offset)) };
         Some(Buffer::new_pooled(ArenaBuffer::new(
-            Arc::clone(arena),
+            Arc::clone(slab),
             ptr,
-            size,
-            arena.id,
-            first_idx,
+            logical_len,
+            slab.arena_id,
+            slot_idx,
         )))
     }
 
-    /// Mark all relevant slots that include `size` starting at `slot_idx` as free.
-    pub fn free(&self, slot_idx: u32, size: usize) {
-        turso_assert!(
-            size <= self.slot_size,
-            "pooled buffers must not exceed one slot"
-        );
-        turso_assert!(
-            !self.free_slots.is_free(slot_idx),
-            "must not already be marked free"
-        );
-        self.free_slots.free_one(slot_idx);
-        self.allocated_slots.fetch_sub(1, Ordering::AcqRel);
+    fn free_slot(&self, slot_idx: u32) {
+        match self.slots.free_one(slot_idx) {
+            FreeOutcome::None => {}
+            FreeOutcome::BecameNonFull => {
+                if let Some(owner) = self.owner.as_ref().and_then(Weak::upgrade) {
+                    owner.note_slot_freed(self.index_hint.load(Ordering::Relaxed));
+                }
+            }
+            FreeOutcome::BecameEmpty => {
+                if let Some(owner) = self.owner.as_ref().and_then(Weak::upgrade) {
+                    owner.on_slab_empty(self);
+                }
+            }
+        }
     }
 }
 
 #[cfg(all(unix, not(miri)))]
 mod arena {
-    use libc::MAP_ANONYMOUS;
-    use libc::{mmap, munmap, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+    use libc::{mmap, munmap, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
     use std::ffi::c_void;
+    use std::ptr::NonNull;
 
-    pub unsafe fn alloc(len: usize) -> *mut u8 {
-        let ptr = mmap(
-            std::ptr::null_mut(),
-            len,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        );
+    /// Allocate `len` bytes of OS-page-aligned anonymous virtual memory.
+    /// Returns `None` on OS allocation failure instead of panicking.
+    ///
+    /// # Safety
+    /// Caller must ensure `len > 0` and eventually release the mapping via [`dealloc`].
+    pub unsafe fn alloc(len: usize) -> Option<NonNull<u8>> {
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: anonymous private mapping with null address hint and `fd = -1`, `offset = 0`.
+        // `MADV_HUGEPAGE` is intentionally omitted so sub-2 MiB slabs reclaim cleanly on Linux.
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
         if ptr == libc::MAP_FAILED {
-            panic!("mmap failed: {}", std::io::Error::last_os_error());
+            tracing::warn!("mmap({len}) failed: {}", std::io::Error::last_os_error());
+            return None;
         }
-        #[cfg(target_os = "linux")]
-        {
-            libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
-        }
-        ptr as *mut u8
+        NonNull::new(ptr.cast::<u8>())
     }
 
-    pub unsafe fn dealloc(ptr: *mut u8, len: usize) {
-        let result = munmap(ptr as *mut c_void, len);
+    /// Release an anonymous virtual memory mapping created by [`alloc`].
+    ///
+    /// # Safety
+    /// `ptr` must have been returned by [`alloc(len)`] and no live references may remain.
+    pub unsafe fn dealloc(ptr: NonNull<u8>, len: usize) {
+        // SAFETY: `ptr..ptr+len` is a valid mapping returned by `alloc` with zero live users.
+        let result = unsafe { munmap(ptr.as_ptr().cast::<c_void>(), len) };
         if result != 0 {
-            panic!("munmap failed: {}", std::io::Error::last_os_error());
+            tracing::warn!("munmap({len}) failed: {}", std::io::Error::last_os_error());
+        }
+    }
+
+    /// Advise the OS that physical backing pages for an idle standby slab can be reclaimed
+    /// immediately while preserving its virtual address reservation.
+    ///
+    /// # Safety
+    /// `ptr` must be OS-page-aligned, `len` a multiple of `os_page_size()`, and no thread may
+    /// read or write `ptr..ptr+len` concurrently.
+    pub unsafe fn purge(ptr: NonNull<u8>, len: usize) {
+        #[cfg(target_vendor = "apple")]
+        {
+            // SAFETY: caller guarantees exclusive access and OS-page alignment.
+            // `MADV_FREE_REUSABLE` immediately deducts physical pages from XNU `phys_footprint`.
+            let rc = unsafe {
+                libc::madvise(ptr.as_ptr().cast::<c_void>(), len, libc::MADV_FREE_REUSABLE)
+            };
+            if rc != 0 {
+                tracing::debug!(
+                    "madvise(MADV_FREE_REUSABLE, {len}) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            // SAFETY: caller guarantees exclusive access and OS-page alignment.
+            // `MADV_DONTNEED` on Linux/non-Apple Unix drops anonymous physical pages immediately.
+            let rc =
+                unsafe { libc::madvise(ptr.as_ptr().cast::<c_void>(), len, libc::MADV_DONTNEED) };
+            if rc != 0 {
+                tracing::debug!(
+                    "madvise(MADV_DONTNEED, {len}) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+    }
+
+    /// Re-activate a previously purged standby slab before handing any slot out for reading or
+    /// writing (required on Apple platforms to pair `MADV_FREE_REUSABLE` with `MADV_FREE_REUSE`).
+    ///
+    /// # Safety
+    /// `ptr..ptr+len` must be a live mapping owned exclusively by the caller.
+    pub unsafe fn reactivate(ptr: NonNull<u8>, len: usize) {
+        #[cfg(target_vendor = "apple")]
+        {
+            // SAFETY: caller guarantees exclusive access and OS-page alignment.
+            let rc =
+                unsafe { libc::madvise(ptr.as_ptr().cast::<c_void>(), len, libc::MADV_FREE_REUSE) };
+            if rc != 0 {
+                tracing::debug!(
+                    "madvise(MADV_FREE_REUSE, {len}) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (ptr, len);
         }
     }
 }
 
-#[cfg(any(not(unix), miri))]
+#[cfg(all(windows, not(miri)))]
 mod arena {
-    pub unsafe fn alloc(len: usize) -> *mut u8 {
-        let layout = std::alloc::Layout::from_size_align(len, std::mem::size_of::<u8>()).unwrap();
-        unsafe { std::alloc::alloc_zeroed(layout) }
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+    use windows_sys::Win32::System::Memory::{
+        DiscardVirtualMemory, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+        PAGE_READWRITE,
+    };
+
+    /// Allocate `len` bytes of page-aligned committed virtual memory via `VirtualAlloc`.
+    ///
+    /// # Safety
+    /// Caller must ensure `len > 0` and eventually release the mapping via [`dealloc`].
+    pub unsafe fn alloc(len: usize) -> Option<NonNull<u8>> {
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: reserving and committing fresh anonymous read/write pages with null base hint.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if ptr.is_null() {
+            tracing::warn!(
+                "VirtualAlloc({len}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        NonNull::new(ptr.cast::<u8>())
     }
-    pub unsafe fn dealloc(ptr: *mut u8, len: usize) {
-        let layout = std::alloc::Layout::from_size_align(len, std::mem::size_of::<u8>()).unwrap();
-        unsafe { std::alloc::dealloc(ptr, layout) };
+
+    /// Release a mapping created by [`alloc`] via `VirtualFree(MEM_RELEASE)`.
+    ///
+    /// # Safety
+    /// `ptr` must have been returned by [`alloc`] and no live references may remain.
+    pub unsafe fn dealloc(ptr: NonNull<u8>, _len: usize) {
+        // SAFETY: `dwSize` must be 0 when passing `MEM_RELEASE`; no live users remain.
+        let ok = unsafe { VirtualFree(ptr.as_ptr().cast::<c_void>(), 0, MEM_RELEASE) };
+        if ok == 0 {
+            tracing::warn!("VirtualFree failed: {}", std::io::Error::last_os_error());
+        }
     }
+
+    /// Mark an idle standby slab's committed pages discardable by Windows memory management.
+    ///
+    /// # Safety
+    /// `ptr` must be OS-page-aligned, `len` a multiple of `os_page_size()`, and no thread may
+    /// read or write `ptr..ptr+len` concurrently.
+    pub unsafe fn purge(ptr: NonNull<u8>, len: usize) {
+        // SAFETY: caller guarantees exclusive access and OS-page alignment.
+        let rc = unsafe { DiscardVirtualMemory(ptr.as_ptr().cast::<c_void>(), len) };
+        if rc != 0 {
+            tracing::debug!("DiscardVirtualMemory({len}) failed with Win32 error {rc}");
+        }
+    }
+
+    /// Windows `DiscardVirtualMemory` pages stay committed `PAGE_READWRITE` and need no
+    /// reactivation call before writing.
+    ///
+    /// # Safety
+    /// `ptr..ptr+len` must be a live mapping owned exclusively by the caller.
+    pub unsafe fn reactivate(_ptr: NonNull<u8>, _len: usize) {}
+}
+
+#[cfg(any(not(any(unix, windows)), miri))]
+mod arena {
+    use std::ptr::NonNull;
+
+    /// Portable fallback allocator for wasm32 and Miri.
+    ///
+    /// # Safety
+    /// Caller must ensure `len > 0` and eventually release via [`dealloc(ptr, len)`].
+    pub unsafe fn alloc(len: usize) -> Option<NonNull<u8>> {
+        if len == 0 {
+            return None;
+        }
+        let layout = std::alloc::Layout::from_size_align(len, std::mem::align_of::<u8>()).ok()?;
+        // SAFETY: `layout` has non-zero size and valid alignment.
+        NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
+    }
+
+    /// Release an allocation created by [`alloc`].
+    ///
+    /// # Safety
+    /// `ptr` must have been returned by [`alloc(len)`] and no live references may remain.
+    pub unsafe fn dealloc(ptr: NonNull<u8>, len: usize) {
+        if let Ok(layout) = std::alloc::Layout::from_size_align(len, std::mem::align_of::<u8>()) {
+            // SAFETY: `ptr` and `layout` match the original `alloc_zeroed` call.
+            unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
+        }
+    }
+
+    /// No-op on targets without OS virtual memory advising.
+    ///
+    /// # Safety
+    /// Caller holds exclusive access to `ptr..ptr+len`.
+    pub unsafe fn purge(_ptr: NonNull<u8>, _len: usize) {}
+
+    /// No-op on targets without OS virtual memory advising.
+    ///
+    /// # Safety
+    /// Caller holds exclusive access to `ptr..ptr+len`.
+    pub unsafe fn reactivate(_ptr: NonNull<u8>, _len: usize) {}
 }
 
 /// Shuttle tests for concurrent buffer pool operations.
 ///
-/// These tests target the `unsafe impl Sync/Send` on:
-/// - `ArenaBuffer`: Raw pointer access across threads
-/// - `BufferPool`: UnsafeCell-based interior mutability
-/// - `PoolInner`: Shared mutable state
-///
+/// These tests exercise `ArenaBuffer`, `BufferPool`, and `SlabClass` under deterministic
+/// concurrent schedules.
 #[cfg(all(shuttle, test))]
 mod shuttle_tests {
     use super::*;
@@ -502,6 +1138,14 @@ mod shuttle_tests {
     fn create_test_pool() -> Arc<BufferPool> {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+        pool
+    }
+
+    fn create_capped_test_pool(max_mapped_bytes: usize) -> Arc<BufferPool> {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool =
+            BufferPool::begin_init_capped(&io, BufferPool::TEST_ARENA_SIZE, max_mapped_bytes);
         pool.finalize_with_page_size(4096).unwrap();
         pool
     }
@@ -977,7 +1621,7 @@ mod shuttle_tests {
     fn shuttle_arena_exhaustion_and_recovery() {
         shuttle::check_random(
             || {
-                let pool = create_test_pool();
+                let pool = create_capped_test_pool(BufferPool::TEST_ARENA_SIZE);
 
                 // Allocate many buffers to exhaust the arena
                 // TEST_ARENA_SIZE = 1MB, page_size = 4KB, so ~256 slots max
@@ -1764,6 +2408,723 @@ mod shuttle_tests {
                 let _ = total_dropped; // suppress warning
             },
             1000,
+        );
+    }
+
+    /// G1: Concurrent dynamic slab growth, `1 -> 0` drain, standby purge, standby reactivation,
+    /// and excess slab retirement under Shuttle's deterministic scheduler.
+    #[test]
+    fn shuttle_dynamic_slab_retire_purge_and_reactivate() {
+        shuttle::check_random(
+            || {
+                let pool = create_test_pool();
+                // Pre-fill 70 pages (2 slabs: 64 + 6) so dropping triggers both standby purge
+                // and excess slab unmap while concurrent threads allocate and reactivate.
+                let mut seed: Vec<Buffer> = (0..70)
+                    .map(|i| {
+                        let buf = pool.get_page();
+                        assert!(buf.is_pooled() && !buf.is_heap());
+                        buf.as_mut_slice()[0] = 0xEE;
+                        buf.as_mut_slice()[1] = i as u8;
+                        buf
+                    })
+                    .collect();
+                let seed_tail = seed.split_off(60);
+
+                let pool1 = Arc::clone(&pool);
+                let pool2 = Arc::clone(&pool);
+                let pool3 = Arc::clone(&pool);
+
+                let h1 = thread::spawn(move || {
+                    drop(seed_tail);
+                    let mut bufs = Vec::new();
+                    for i in 0..8u8 {
+                        let buf = pool1.get_page();
+                        assert!(buf.is_pooled());
+                        buf.as_mut_slice()[0] = 0x11;
+                        buf.as_mut_slice()[1] = i;
+                        bufs.push(buf);
+                    }
+                    bufs
+                });
+
+                let h2 = thread::spawn(move || {
+                    drop(seed);
+                    let mut bufs = Vec::new();
+                    for i in 0..8u8 {
+                        let buf = pool2.get_page();
+                        assert!(buf.is_pooled());
+                        buf.as_mut_slice()[0] = 0x22;
+                        buf.as_mut_slice()[1] = i;
+                        bufs.push(buf);
+                    }
+                    bufs
+                });
+
+                let h3 = thread::spawn(move || {
+                    let mut bufs = Vec::new();
+                    for i in 0..4u8 {
+                        let buf = pool3.get_wal_frame();
+                        assert!(buf.is_pooled());
+                        buf.as_mut_slice()[0] = 0x33;
+                        buf.as_mut_slice()[1] = i;
+                        bufs.push(buf);
+                    }
+                    bufs
+                });
+
+                let b1 = h1.join().unwrap();
+                let b2 = h2.join().unwrap();
+                let b3 = h3.join().unwrap();
+
+                for (i, buf) in b1.iter().enumerate() {
+                    assert_eq!(buf.as_slice()[0], 0x11);
+                    assert_eq!(buf.as_slice()[1], i as u8);
+                }
+                for (i, buf) in b2.iter().enumerate() {
+                    assert_eq!(buf.as_slice()[0], 0x22);
+                    assert_eq!(buf.as_slice()[1], i as u8);
+                }
+                for (i, buf) in b3.iter().enumerate() {
+                    assert_eq!(buf.as_slice()[0], 0x33);
+                    assert_eq!(buf.as_slice()[1], i as u8);
+                }
+
+                drop(b1);
+                drop(b2);
+                drop(b3);
+
+                let (page_active, page_standby) = pool.page_slab_counts();
+                let (wal_active, wal_standby) = pool.wal_frame_slab_counts();
+                assert_eq!(page_active, 0);
+                assert!(page_standby <= 1);
+                assert_eq!(wal_active, 0);
+                assert!(wal_standby <= 1);
+            },
+            300,
+        );
+    }
+}
+
+#[cfg(all(test, not(shuttle)))]
+mod slab_pool_tests {
+    use super::*;
+    use crate::io::{Clock, File, MemoryIO, OpenFlags};
+    use crate::{MonotonicInstant, WallClockInstant};
+    use rustc_hash::FxHashSet as HashSet;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::mpsc;
+
+    fn fill_sentinel(buf: &mut [u8], tag: u32) {
+        let tag_lo = (tag & 0xFF) as u8;
+        let tag_hi = ((tag >> 8) & 0xFF) as u8;
+        for (i, byte) in buf.iter_mut().enumerate() {
+            *byte = tag_lo
+                .wrapping_add(tag_hi.wrapping_mul(31))
+                .wrapping_add(i as u8);
+        }
+    }
+
+    fn verify_sentinel(buf: &[u8], tag: u32) {
+        let tag_lo = (tag & 0xFF) as u8;
+        let tag_hi = ((tag >> 8) & 0xFF) as u8;
+        for (i, &byte) in buf.iter().enumerate() {
+            let expected = tag_lo
+                .wrapping_add(tag_hi.wrapping_mul(31))
+                .wrapping_add(i as u8);
+            assert_eq!(
+                byte, expected,
+                "buffer corrupted for tag {tag} at offset {i}: got {byte:#04x}, expected {expected:#04x}"
+            );
+        }
+    }
+
+    struct MockFixedBufferIO {
+        inner: MemoryIO,
+        next_slot: AtomicU32,
+        max_slots: u32,
+        registered_lens: parking_lot::Mutex<Vec<usize>>,
+    }
+
+    impl MockFixedBufferIO {
+        fn new(max_slots: u32) -> Self {
+            Self {
+                inner: MemoryIO::new(),
+                next_slot: AtomicU32::new(0),
+                max_slots,
+                registered_lens: parking_lot::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Clock for MockFixedBufferIO {
+        fn current_time_monotonic(&self) -> MonotonicInstant {
+            self.inner.current_time_monotonic()
+        }
+
+        fn current_time_wall_clock(&self) -> WallClockInstant {
+            self.inner.current_time_wall_clock()
+        }
+    }
+
+    impl IO for MockFixedBufferIO {
+        fn open_file(
+            &self,
+            path: &str,
+            flags: OpenFlags,
+            direct: bool,
+        ) -> crate::Result<Arc<dyn File>> {
+            self.inner.open_file(path, flags, direct)
+        }
+
+        fn remove_file(&self, path: &str) -> crate::Result<()> {
+            self.inner.remove_file(path)
+        }
+
+        fn register_fixed_buffer(&self, ptr: NonNull<u8>, len: usize) -> crate::Result<u32> {
+            assert!(
+                len.is_multiple_of(FIXED_BUFFER_MIN_ALIGN),
+                "fixed buffer len {len} must be 512-byte aligned"
+            );
+            assert!(
+                len.is_multiple_of(os_page_size()),
+                "fixed buffer len {len} must be OS-page aligned"
+            );
+            #[cfg(any(unix, windows))]
+            assert_eq!(
+                (ptr.as_ptr() as usize) % os_page_size(),
+                0,
+                "fixed buffer ptr must be OS-page aligned"
+            );
+            let slot = self.next_slot.fetch_add(1, Ordering::AcqRel);
+            if slot < self.max_slots {
+                self.registered_lens.lock().push(len);
+                Ok(slot)
+            } else {
+                Err(LimboError::InternalError(
+                    "mock fixed buffer slots exhausted".into(),
+                ))
+            }
+        }
+    }
+
+    /// G1: Unregistered backends map zero upfront arenas; a 2,000-page + 2,000-WAL-frame burst
+    /// stays 100% pooled (zero heap fallback) and reclaims down to <= 1 standby slab per class
+    /// (<= 600 KiB total mapped) immediately upon drop.
+    #[test]
+    fn g1_burst_two_thousand_pages_and_wal_frames_reclaims_to_one_standby_per_class() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        assert_eq!(
+            pool.mapped_bytes(),
+            0,
+            "unregistered backend must not eagerly map arenas upfront"
+        );
+        assert_eq!(pool.page_slab_counts(), (0, 0));
+        assert_eq!(pool.wal_frame_slab_counts(), (0, 0));
+
+        let mut pages: Vec<Buffer> = (0..2000u32)
+            .map(|i| {
+                let buf = pool.get_page();
+                assert_eq!(buf.len(), 4096);
+                assert!(buf.is_pooled() && !buf.is_heap());
+                assert_eq!(buf.fixed_id(), None);
+                fill_sentinel(buf.as_mut_slice(), i);
+                buf
+            })
+            .collect();
+
+        let mut frames: Vec<Buffer> = (0..2000u32)
+            .map(|i| {
+                let buf = pool.get_wal_frame();
+                assert_eq!(buf.len(), 4096 + WAL_FRAME_HEADER_SIZE);
+                assert!(buf.is_pooled() && !buf.is_heap());
+                assert_eq!(buf.fixed_id(), None);
+                fill_sentinel(buf.as_mut_slice(), 100_000 + i);
+                buf
+            })
+            .collect();
+
+        let all_ptrs: HashSet<usize> = pages
+            .iter()
+            .chain(frames.iter())
+            .map(|b| b.as_ptr() as usize)
+            .collect();
+        assert_eq!(all_ptrs.len(), 4000, "all live buffers must be distinct");
+
+        for (i, buf) in pages.iter().enumerate() {
+            verify_sentinel(buf.as_slice(), i as u32);
+        }
+        for (i, buf) in frames.iter().enumerate() {
+            verify_sentinel(buf.as_slice(), 100_000 + i as u32);
+        }
+
+        let peak_mapped = pool.mapped_bytes();
+        assert!(
+            peak_mapped >= 2000 * 4096 + 2000 * (4096 + WAL_FRAME_HEADER_SIZE),
+            "peak mapped {peak_mapped} must cover all live slots"
+        );
+
+        pages.clear();
+        frames.clear();
+
+        let (page_active, page_standby) = pool.page_slab_counts();
+        let (wal_active, wal_standby) = pool.wal_frame_slab_counts();
+        assert_eq!(page_active, 0, "all page slabs should have drained");
+        assert_eq!(page_standby, 1, "keep exactly one standby page slab");
+        assert_eq!(wal_active, 0, "all WAL frame slabs should have drained");
+        assert_eq!(wal_standby, 1, "keep exactly one standby WAL frame slab");
+
+        let expected_standby_bytes =
+            pool.page_slab_mapped_len().unwrap() + pool.wal_frame_slab_mapped_len().unwrap();
+        assert_eq!(pool.mapped_bytes(), expected_standby_bytes);
+        assert!(
+            pool.mapped_bytes() <= 600 * 1024,
+            "reclaimed standby mapped bytes {} must be <= 600 KiB",
+            pool.mapped_bytes()
+        );
+
+        let (page_purges, _) = pool.page_standby_counters();
+        let (wal_purges, _) = pool.wal_frame_standby_counters();
+        assert!(page_purges >= 1, "standby page slab must be OS-purged");
+        assert!(wal_purges >= 1, "standby WAL slab must be OS-purged");
+    }
+
+    /// G1: First-fit packing fills freed slots in lower-index active slabs before reactivating
+    /// standby slabs or allocating new ones.
+    #[test]
+    fn g1_first_fit_packing_reuses_early_slabs_without_waking_standby() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        let mut s0: Vec<Buffer> = (0..DYNAMIC_SLAB_SLOTS).map(|_| pool.get_page()).collect();
+        let s1: Vec<Buffer> = (0..DYNAMIC_SLAB_SLOTS).map(|_| pool.get_page()).collect();
+        let s2: Vec<Buffer> = (0..DYNAMIC_SLAB_SLOTS).map(|_| pool.get_page()).collect();
+        assert_eq!(pool.page_slab_counts(), (3, 0));
+
+        // Free half of S0 and all of S2 so S2 moves to standby.
+        s0.truncate(DYNAMIC_SLAB_SLOTS / 2);
+        drop(s2);
+        assert_eq!(pool.page_slab_counts(), (2, 1));
+        let (_, reactivations_before) = pool.page_standby_counters();
+
+        // Next 32 allocations must pack into S0's freed slots without waking standby.
+        let refilled: Vec<Buffer> = (0..DYNAMIC_SLAB_SLOTS / 2)
+            .map(|_| pool.get_page())
+            .collect();
+        assert_eq!(pool.page_slab_counts(), (2, 1));
+        assert_eq!(pool.page_standby_counters().1, reactivations_before);
+
+        drop(refilled);
+        drop(s1);
+        drop(s0);
+        assert_eq!(pool.page_slab_counts(), (0, 1));
+    }
+
+    /// G1: Cross-thread allocate on thread A and drop on thread B reclaims slabs cleanly and
+    /// never corrupts reused slots across concurrent waves.
+    #[test]
+    fn g1_cross_thread_alloc_drop_reclaims_slabs_without_corruption() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        let (tx, rx) = mpsc::channel::<(u32, Buffer)>();
+
+        let consumer = std::thread::spawn(move || {
+            let mut verified = 0usize;
+            while let Ok((tag, buf)) = rx.recv() {
+                verify_sentinel(buf.as_slice(), tag);
+                verified += 1;
+                drop(buf);
+            }
+            verified
+        });
+
+        let mut producers = Vec::new();
+        for tid in 0..4u32 {
+            let pool = Arc::clone(&pool);
+            let tx = tx.clone();
+            producers.push(std::thread::spawn(move || {
+                for wave in 0..8u32 {
+                    let mut batch = Vec::with_capacity(96);
+                    for j in 0..96u32 {
+                        let tag = tid * 100_000 + wave * 1_000 + j;
+                        let buf = if j % 2 == 0 {
+                            pool.get_page()
+                        } else {
+                            pool.get_wal_frame()
+                        };
+                        assert!(buf.is_pooled() && !buf.is_heap());
+                        fill_sentinel(buf.as_mut_slice(), tag);
+                        batch.push((tag, buf));
+                    }
+                    for item in batch {
+                        tx.send(item).unwrap();
+                    }
+                }
+            }));
+        }
+        drop(tx);
+
+        for p in producers {
+            p.join().unwrap();
+        }
+        let verified = consumer.join().unwrap();
+        assert_eq!(verified, 4 * 8 * 96);
+
+        assert_eq!(pool.page_slab_counts().0, 0);
+        assert!(pool.page_slab_counts().1 <= 1);
+        assert_eq!(pool.wal_frame_slab_counts().0, 0);
+        assert!(pool.wal_frame_slab_counts().1 <= 1);
+        assert!(
+            pool.mapped_bytes() <= 600 * 1024,
+            "expected reclaimed mapped bytes <= 600 KiB, got {}",
+            pool.mapped_bytes()
+        );
+    }
+
+    /// G1: Reactivating a standby slab after OS purge (`MADV_FREE_REUSABLE -> MADV_FREE_REUSE` /
+    /// `MADV_DONTNEED` / `DiscardVirtualMemory`) reuses the same VA and reads/writes exact bytes.
+    #[test]
+    fn g1_standby_reactivation_after_os_purge_preserves_exact_bytes() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        let page0 = pool.get_page();
+        let wal0 = pool.get_wal_frame();
+        let page_va = page0.as_ptr() as usize;
+        let wal_va = wal0.as_ptr() as usize;
+        fill_sentinel(page0.as_mut_slice(), 1);
+        fill_sentinel(wal0.as_mut_slice(), 2);
+        verify_sentinel(page0.as_slice(), 1);
+        verify_sentinel(wal0.as_slice(), 2);
+        drop(page0);
+        drop(wal0);
+
+        assert_eq!(pool.page_slab_counts(), (0, 1));
+        assert_eq!(pool.wal_frame_slab_counts(), (0, 1));
+        assert_eq!(pool.page_standby_counters(), (1, 0));
+        assert_eq!(pool.wal_frame_standby_counters(), (1, 0));
+
+        for cycle in 1..=5u32 {
+            let page = pool.get_page();
+            let wal = pool.get_wal_frame();
+            assert_eq!(
+                page.as_ptr() as usize,
+                page_va,
+                "cycle {cycle}: expected reactivated page standby VA"
+            );
+            assert_eq!(
+                wal.as_ptr() as usize,
+                wal_va,
+                "cycle {cycle}: expected reactivated WAL standby VA"
+            );
+            assert_eq!(
+                pool.page_standby_counters(),
+                (cycle as usize, cycle as usize)
+            );
+            assert_eq!(
+                pool.wal_frame_standby_counters(),
+                (cycle as usize, cycle as usize)
+            );
+
+            fill_sentinel(page.as_mut_slice(), 100 + cycle);
+            fill_sentinel(wal.as_mut_slice(), 200 + cycle);
+            verify_sentinel(page.as_slice(), 100 + cycle);
+            verify_sentinel(wal.as_slice(), 200 + cycle);
+
+            drop(page);
+            drop(wal);
+            assert_eq!(pool.page_slab_counts(), (0, 1));
+            assert_eq!(pool.wal_frame_slab_counts(), (0, 1));
+        }
+    }
+
+    /// G1: When `IO::register_fixed_buffer` succeeds (`Ok(0)` and `Ok(1)`), primary arenas yield
+    /// `fixed_id() == Some(0|1)` and overflow past primary capacity goes to dynamic VM slabs
+    /// (`fixed_id() == None`, zero heap fallback) that reclaim cleanly on drop.
+    #[test]
+    fn g1_io_uring_mock_fixed_buffers_and_dynamic_overflow() {
+        let mock_io = Arc::new(MockFixedBufferIO::new(2));
+        let io: Arc<dyn IO> = mock_io.clone();
+        let pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        assert_eq!(mock_io.registered_lens.lock().len(), 2);
+        let primary_mapped = pool.mapped_bytes();
+        assert!(primary_mapped >= 2 * BufferPool::TEST_ARENA_SIZE);
+
+        // 1 MiB primary arena at 4096 B page size holds exactly 256 slots.
+        let primary_page_slots = BufferPool::TEST_ARENA_SIZE / 4096;
+        let pages: Vec<Buffer> = (0..primary_page_slots + 100)
+            .map(|i| {
+                let buf = pool.get_page();
+                assert!(buf.is_pooled() && !buf.is_heap());
+                fill_sentinel(buf.as_mut_slice(), i as u32);
+                buf
+            })
+            .collect();
+
+        let fixed_pages = pages.iter().filter(|b| b.fixed_id() == Some(0)).count();
+        let dynamic_pages = pages.iter().filter(|b| b.fixed_id().is_none()).count();
+        assert_eq!(fixed_pages, primary_page_slots);
+        assert_eq!(dynamic_pages, 100);
+
+        // 1 MiB primary WAL arena at 4120 B slots rounds up to 256 slots (next multiple of 64).
+        let primary_wal_slots = align_up(
+            (BufferPool::TEST_ARENA_SIZE).div_ceil(4096 + WAL_FRAME_HEADER_SIZE),
+            64,
+        )
+        .unwrap();
+        let frames: Vec<Buffer> = (0..primary_wal_slots + 100)
+            .map(|i| {
+                let buf = pool.get_wal_frame();
+                assert!(buf.is_pooled() && !buf.is_heap());
+                fill_sentinel(buf.as_mut_slice(), 50_000 + i as u32);
+                buf
+            })
+            .collect();
+
+        let fixed_frames = frames.iter().filter(|b| b.fixed_id() == Some(1)).count();
+        let dynamic_frames = frames.iter().filter(|b| b.fixed_id().is_none()).count();
+        assert_eq!(fixed_frames, primary_wal_slots);
+        assert_eq!(dynamic_frames, 100);
+
+        for (i, buf) in pages.iter().enumerate() {
+            verify_sentinel(buf.as_slice(), i as u32);
+        }
+        for (i, buf) in frames.iter().enumerate() {
+            verify_sentinel(buf.as_slice(), 50_000 + i as u32);
+        }
+
+        drop(pages);
+        drop(frames);
+
+        // Dynamic overflow slabs reclaimed to 1 standby each; registered primaries remain live.
+        assert_eq!(pool.page_slab_counts(), (0, 1));
+        assert_eq!(pool.wal_frame_slab_counts(), (0, 1));
+        let expected_after = primary_mapped
+            + pool.page_slab_mapped_len().unwrap()
+            + pool.wal_frame_slab_mapped_len().unwrap();
+        assert_eq!(pool.mapped_bytes(), expected_after);
+    }
+
+    /// G1: When `register_fixed_buffer` succeeds for the first arena (`Ok(0)`) and fails on the
+    /// second (simulating `RLIMIT_MEMLOCK` exhaustion), the failed mapping is immediately unmapped
+    /// and WAL frames seamlessly use dynamic slabs without heap fallback.
+    #[test]
+    fn g1_io_uring_partial_registration_releases_failed_arena_and_uses_dynamic_slabs() {
+        let mock_io = Arc::new(MockFixedBufferIO::new(1));
+        let io: Arc<dyn IO> = mock_io.clone();
+        let pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        let registered = mock_io.registered_lens.lock().clone();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(
+            pool.mapped_bytes(),
+            registered[0],
+            "failed second fixed-buffer registration must not retain its mapping"
+        );
+
+        let page = pool.get_page();
+        let wal = pool.get_wal_frame();
+        assert!(page.is_pooled() && page.fixed_id() == Some(0));
+        assert!(wal.is_pooled() && !wal.is_heap() && wal.fixed_id().is_none());
+        drop(page);
+        drop(wal);
+        assert_eq!(pool.wal_frame_slab_counts(), (0, 1));
+    }
+
+    /// G1: Non-default database page sizes (`8192`, `16384`, `65536`) align dynamic slabs cleanly
+    /// to `os_page_size()` and reclaim to standby.
+    #[test]
+    fn g1_non_default_page_sizes_align_slabs_to_os_page_size() {
+        let host_page = os_page_size();
+        for page_size in [4096usize, 8192, 16384, 65536] {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+            pool.finalize_with_page_size(page_size).unwrap();
+
+            let page_slab_len = pool.page_slab_mapped_len().unwrap();
+            let wal_slab_len = pool.wal_frame_slab_mapped_len().unwrap();
+            assert_eq!(
+                page_slab_len % host_page,
+                0,
+                "page_size={page_size}: page slab len {page_slab_len} not aligned to {host_page}"
+            );
+            assert_eq!(
+                wal_slab_len % host_page,
+                0,
+                "page_size={page_size}: WAL slab len {wal_slab_len} not aligned to {host_page}"
+            );
+            assert!(page_slab_len >= DYNAMIC_SLAB_SLOTS * page_size);
+            assert!(wal_slab_len >= DYNAMIC_SLAB_SLOTS * (page_size + WAL_FRAME_HEADER_SIZE));
+
+            let page = pool.get_page();
+            let wal = pool.get_wal_frame();
+            assert!(page.is_pooled() && !page.is_heap());
+            assert!(wal.is_pooled() && !wal.is_heap());
+            assert_eq!(page.len(), page_size);
+            assert_eq!(wal.len(), page_size + WAL_FRAME_HEADER_SIZE);
+            #[cfg(any(unix, windows))]
+            {
+                assert_eq!((page.as_ptr() as usize) % host_page, 0);
+                assert_eq!((wal.as_ptr() as usize) % host_page, 0);
+            }
+
+            fill_sentinel(page.as_mut_slice(), page_size as u32);
+            fill_sentinel(wal.as_mut_slice(), (page_size + 1) as u32);
+            verify_sentinel(page.as_slice(), page_size as u32);
+            verify_sentinel(wal.as_slice(), (page_size + 1) as u32);
+
+            drop(page);
+            drop(wal);
+            assert_eq!(pool.page_slab_counts(), (0, 1));
+            assert_eq!(pool.wal_frame_slab_counts(), (0, 1));
+            assert_eq!(pool.mapped_bytes(), page_slab_len + wal_slab_len);
+        }
+    }
+
+    /// G1 + CLAUDE.md §1/§2: Exceeding the mapped-bytes budget, zero-length requests, oversized
+    /// subjournal allocations, invalid zero page size, and `BufferPool::default()` all behave
+    /// cleanly without panicking.
+    #[test]
+    fn g1_budget_cap_and_edge_cases_never_panic() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let one_page_slab = dynamic_slab_mapped_len(4096, os_page_size()).unwrap();
+        let pool = BufferPool::begin_init_capped(&io, BufferPool::TEST_ARENA_SIZE, one_page_slab);
+
+        assert!(matches!(
+            pool.finalize_with_page_size(0),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        pool.finalize_with_page_size(4096).unwrap();
+
+        let bufs: Vec<Buffer> = (0..80).map(|_| pool.get_page()).collect();
+        let pooled = bufs.iter().filter(|b| b.is_pooled()).count();
+        let heap = bufs.iter().filter(|b| b.is_heap()).count();
+        assert_eq!(pooled, DYNAMIC_SLAB_SLOTS);
+        assert_eq!(heap, 80 - DYNAMIC_SLAB_SLOTS);
+        assert_eq!(pool.mapped_bytes(), one_page_slab);
+
+        let subjournal = pool.allocate(4096 + 4);
+        assert_eq!(subjournal.len(), 4096 + 4);
+        assert!(subjournal.is_heap());
+
+        let zero = pool.allocate(0);
+        assert_eq!(zero.len(), 0);
+
+        let default_pool = BufferPool::default();
+        default_pool.finalize_with_page_size(4096).unwrap();
+        let p = default_pool.get_page();
+        assert!(p.is_pooled());
+        assert_eq!(p.len(), 4096);
+    }
+
+    /// G1: High-contention multi-threaded stress test hammering concurrent slab creation,
+    /// `1 -> 0` slab drain, standby purge, standby reactivation, excess slab unmapping, and
+    /// concurrent idempotent `finalize_with_page_size` across 8 OS threads on weak memory order.
+    #[test]
+    fn g1_multi_threaded_slab_retire_purge_and_reactivate_stress() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for tid in 0..8u32 {
+            let pool = Arc::clone(&pool);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..24u32 {
+                    if round.is_multiple_of(8) {
+                        pool.finalize_with_page_size(4096).unwrap();
+                    }
+                    // Wave sizes oscillate across 1..=80 to force repeated slab transitions
+                    // (0 -> 1, 1 -> 2, 2 -> 1 -> 0 standby purge & reactivation).
+                    let count = if (tid + round).is_multiple_of(3) {
+                        80
+                    } else {
+                        12
+                    };
+                    let mut held: Vec<(u32, Buffer)> = Vec::with_capacity(count);
+                    for j in 0..count {
+                        let tag = tid * 1_000_000 + round * 1_000 + j as u32;
+                        let buf = if (tid as usize + j).is_multiple_of(2) {
+                            pool.get_page()
+                        } else {
+                            pool.get_wal_frame()
+                        };
+                        assert!(buf.is_pooled() && !buf.is_heap());
+                        fill_sentinel(buf.as_mut_slice(), tag);
+                        held.push((tag, buf));
+                    }
+                    std::thread::yield_now();
+                    // Verify and drop in alternating forward/reverse order to maximize overlap
+                    // between draining slabs and concurrent allocators.
+                    if round % 2 == 1 {
+                        held.reverse();
+                    }
+                    for (tag, buf) in held {
+                        verify_sentinel(buf.as_slice(), tag);
+                        drop(buf);
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(pool.page_slab_counts().0, 0);
+        assert!(pool.page_slab_counts().1 <= 1);
+        assert_eq!(pool.wal_frame_slab_counts().0, 0);
+        assert!(pool.wal_frame_slab_counts().1 <= 1);
+        assert!(
+            pool.mapped_bytes() <= 600 * 1024,
+            "expected reclaimed mapped bytes <= 600 KiB after stress, got {}",
+            pool.mapped_bytes()
+        );
+        let (page_purges, page_reactivations) = pool.page_standby_counters();
+        let (wal_purges, wal_reactivations) = pool.wal_frame_standby_counters();
+        assert!(page_purges >= 1 && page_reactivations >= 1);
+        assert!(wal_purges >= 1 && wal_reactivations >= 1);
+    }
+
+    /// G1: `ArenaBuffer`s that outlive a dropped `BufferPool` stay valid to read/write and
+    /// unmap their backing slabs cleanly when the final buffer drops (no `Arc` cycle, no UAF).
+    #[test]
+    fn g1_live_buffers_outlive_dropped_pool_and_unmap_cleanly() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        let budget = Arc::clone(&pool.budget);
+        let page = pool.get_page();
+        let wal = pool.get_wal_frame();
+        fill_sentinel(page.as_mut_slice(), 77);
+        fill_sentinel(wal.as_mut_slice(), 88);
+        assert!(budget.mapped_bytes() > 0);
+
+        drop(pool);
+        verify_sentinel(page.as_slice(), 77);
+        verify_sentinel(wal.as_slice(), 88);
+        assert!(budget.mapped_bytes() > 0);
+
+        drop(page);
+        drop(wal);
+        assert_eq!(
+            budget.mapped_bytes(),
+            0,
+            "all slabs must unmap once both pool and surviving buffers drop"
         );
     }
 }

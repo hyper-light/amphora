@@ -220,6 +220,56 @@ pub fn machine_bytes() -> Result<u64> {
     )))
 }
 
+/// Portable minimum virtual memory page size when a target has no OS page-size query
+/// (e.g. wasm32) or the query returns an invalid value.
+const FALLBACK_OS_PAGE_SIZE: usize = 4096;
+
+/// The host kernel's virtual memory page size in bytes, queried once at runtime
+/// (`sysconf(_SC_PAGESIZE)` on Unix, `GetSystemInfo().dwPageSize` on Windows,
+/// portable `4096` fallback elsewhere). Always a positive power of two.
+pub fn os_page_size() -> usize {
+    static OS_PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *OS_PAGE_SIZE.get_or_init(query_os_page_size)
+}
+
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "sysconf is libc's; CLAUDE.md §12 names this file"
+)]
+fn query_os_page_size() -> usize {
+    // SAFETY: sysconf reads a process-invariant system constant by name; it takes no pointer and
+    // touches no memory of ours. Values <= 0 or non-powers-of-two fall back cleanly.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(raw)
+        .ok()
+        .filter(|&n| n.is_power_of_two())
+        .unwrap_or(FALLBACK_OS_PAGE_SIZE)
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "GetSystemInfo is Win32's; CLAUDE.md §12 names this file"
+)]
+fn query_os_page_size() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    // SAFETY: SYSTEM_INFO is a plain output-only Win32 struct, fully initialized by
+    // GetSystemInfo before `dwPageSize` is read.
+    let mut info = unsafe { std::mem::zeroed::<SYSTEM_INFO>() };
+    // SAFETY: `info` points to live writable storage of the required size.
+    unsafe { GetSystemInfo(&raw mut info) };
+    usize::try_from(info.dwPageSize)
+        .ok()
+        .filter(|&n| n.is_power_of_two())
+        .unwrap_or(FALLBACK_OS_PAGE_SIZE)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn query_os_page_size() -> usize {
+    FALLBACK_OS_PAGE_SIZE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +293,31 @@ mod tests {
         assert_eq!(source.held(), 0);
         source.take("a test's versions", total).unwrap();
         source.give(total);
+    }
+
+    /// G1: `os_page_size()` returns the runtime host page size as a positive power of two.
+    #[test]
+    fn g1_os_page_size_is_a_positive_power_of_two() {
+        let page_size = os_page_size();
+        assert!(page_size > 0);
+        assert!(
+            page_size.is_power_of_two(),
+            "OS page size must be a power of two, got {page_size}"
+        );
+        assert_eq!(
+            os_page_size(),
+            page_size,
+            "os_page_size must be stable across calls"
+        );
+        #[cfg(unix)]
+        {
+            let expected = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+            assert_eq!(page_size, expected);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            #[cfg(target_arch = "aarch64")]
+            assert_eq!(page_size, 16384);
+        }
     }
 }
