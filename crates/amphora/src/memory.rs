@@ -825,22 +825,26 @@ impl Budget {
                 bytes,
             });
         }
-        // Reclaim idle versioned-storage shard credit and wake stores holding uncommitted
-        // `Use::Queues` charges strictly outside every budget lock (`waiters.told` is not held).
+        // Enter the process-wide waiter guard BEFORE running one off-lock idle-credit reclaim so
+        // concurrent version-budget releases either finish before the reclaim sweep or observe
+        // `has_waiters() == true` under their shard lock and return freed bytes directly to
+        // `Source::give`, waking `Waiters` immediately with zero locks held during reclaim.
         let can_fit = self
             .readings
             .read()
             .limit
             .is_some_and(|limit| bytes <= limit);
-        if can_fit && owner.reason().is_none() {
+        let _waiter = (can_fit && owner.reason().is_none()).then(|| {
+            let guard = amphora_engine::storage::versioned::memory::enter_waiter();
             amphora_engine::storage::versioned::memory::reclaim_idle_credits();
-            if self.hold(used, bytes).is_ok() {
-                return Ok(Charge {
-                    budget: Arc::clone(self),
-                    used,
-                    bytes,
-                });
-            }
+            guard
+        });
+        if _waiter.is_some() && self.hold(used, bytes).is_ok() {
+            return Ok(Charge {
+                budget: Arc::clone(self),
+                used,
+                bytes,
+            });
         }
         let _pressure = can_fit.then(|| {
             let guard = PressureWaitGuard::enter(self);

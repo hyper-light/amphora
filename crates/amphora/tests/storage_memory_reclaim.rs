@@ -13,11 +13,16 @@
 use amphora::memory::{Budget, Ending, Reading, Readings, StorageMemory, Use};
 use amphora_api::Refusal;
 use amphora_engine::storage::versioned::blink::{Comparator, Descender};
-use amphora_engine::storage::versioned::memory::Source;
+use amphora_engine::storage::versioned::memory::{Source, has_waiters};
 use amphora_engine::storage::versioned::pool::Pool;
 use amphora_engine::storage::versioned::version::Versioned;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Serializes tests in this integration binary that assert exact idle-credit balances or exercise
+/// process-wide `RECLAIMERS` / `WAITING_COUNT` state so parallel `--test-threads` runs stay 100%
+/// isolated and deterministic.
+static PROCESS_RECLAIM_TEST_GATE: Mutex<()> = Mutex::new(());
 
 fn cmp(_: usize) -> Comparator {
     Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
@@ -106,6 +111,9 @@ fn build_idle_credit(v: &Versioned, rows: u32, payload_len: usize) -> (u64, u64)
 /// at tight caps with zero false refusals.
 #[test]
 fn w4_c3_budget_take_reclaims_idle_version_credit_across_all_five_uses() {
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cap: u64 = 512 * 1024;
     for used in [
         Use::Queues,
@@ -158,6 +166,9 @@ fn w4_c3_budget_take_reclaims_idle_version_credit_across_all_five_uses() {
 /// `Waiters::told`, while preserving `Ending` and over-limit `TooLarge` semantics.
 #[test]
 fn w4_c3_budget_take_until_reclaims_idle_credit_without_parking_or_deadlock() {
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cap: u64 = 512 * 1024;
     for used in [Use::Queues, Use::Chunks] {
         let budget = Budget::new(Box::new(Fed::new(cap)));
@@ -214,6 +225,9 @@ fn w4_c3_budget_take_until_reclaims_idle_credit_without_parking_or_deadlock() {
 /// leaked bytes.
 #[test]
 fn w4_c3_concurrent_cross_use_pressure_no_deadlock_or_leak() {
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cap: u64 = 1024 * 1024;
     let budget = Budget::new(Box::new(Fed::new(cap)));
     let source: Arc<dyn Source> = Arc::new(StorageMemory(Arc::clone(&budget)));
@@ -289,6 +303,9 @@ fn w4_c3_concurrent_cross_use_pressure_no_deadlock_or_leak() {
 /// leaked bytes.
 #[test]
 fn w4_c3_storage_memory_cross_db_and_concurrent_cross_use_reclaim_no_deadlock() {
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cap: u64 = 512 * 1024;
     let budget = Budget::new(Box::new(Fed::new(cap)));
     let source: Arc<dyn Source> = Arc::new(StorageMemory(Arc::clone(&budget)));
@@ -344,4 +361,208 @@ fn w4_c3_storage_memory_cross_db_and_concurrent_cross_use_reclaim_no_deadlock() 
     ] {
         assert_eq!(budget.held(used), 0, "leaked bytes in {used:?}");
     }
+}
+
+/// W4-C3 R2 (`retained-pair`): when two retained `Arc<VTree>` handles outlive `Versioned::drop`,
+/// dropping one makes its freed shard credit immediately reclaimable by peer `Use`s on the shared
+/// `amphora::memory::Budget` (no unregistered `ReclaimGuard`).
+#[test]
+fn w4_c3_r2_retained_pair_trees_reclaim_idle_credit_to_peer_use_past_versioned_drop() {
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cap: u64 = 64 * 1024;
+    let process = Budget::new(Box::new(Fed::new(cap)));
+    let source: Arc<dyn Source> = Arc::new(StorageMemory(Arc::clone(&process)));
+    let db = Versioned::new_in(Pool::shared(source), 2, cmp).unwrap();
+    let (a, b) = (db.tree(0).unwrap(), db.tree(1).unwrap());
+    let mut d = Descender::new();
+    let mut txn = db.clock.begin().unwrap();
+    for tree in [&a, &b] {
+        tree.put(&db.pool, &mut d, &db.clock, &mut txn, b"k", b"v")
+            .unwrap();
+    }
+    db.commit(txn, &mut d).unwrap();
+    db.commit(db.clock.begin().unwrap(), &mut d).unwrap();
+    assert_eq!(db.recent_commits(), 0);
+    let live = db.budget_held();
+    assert!(live > 0 && live.is_multiple_of(2));
+
+    drop(db);
+    assert_eq!(
+        process.held(Use::Caches),
+        live,
+        "both retained trees must keep their live charges after Versioned drops"
+    );
+
+    drop(a);
+    let request = cap - live / 2;
+    let outcome = process.take(Use::Queues, request);
+    assert!(
+        outcome.is_ok(),
+        "idle credit from dropped retained tree must be reclaimable by peer Use::Queues, got {:?}",
+        outcome.as_ref().map(|c| c.bytes())
+    );
+    drop(outcome);
+    drop(b);
+    assert_eq!(process.held(Use::Caches), 0);
+    assert_eq!(process.held(Use::Queues), 0);
+}
+
+/// W4-C3 R2 (`parked-waiter`): a `Budget::take_until` waiter that parks BEFORE `version::Budget`
+/// releases bytes must wake immediately and receive the freed credit instead of timing out while
+/// idle shard credit sits unreturned.
+#[test]
+fn w4_c3_r2_parked_take_until_waiter_wakes_when_version_budget_releases_credit() {
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(!has_waiters());
+    let cap: u64 = 64 * 1024;
+    let process = Budget::new(Box::new(Fed::new(cap)));
+    let db = Versioned::new_in(
+        Pool::shared(Arc::new(StorageMemory(Arc::clone(&process)))),
+        1,
+        cmp,
+    )
+    .unwrap();
+    let tree = db.tree(0).unwrap();
+    let mut d = Descender::new();
+    let mut keep = db.clock.begin().unwrap();
+    let mut release = db.clock.begin().unwrap();
+    tree.read(&db.pool, &mut d, &db.clock, &mut keep, b"k")
+        .unwrap();
+    let one = db.budget_held();
+    assert!(one > 0);
+    tree.read(&db.pool, &mut d, &db.clock, &mut release, b"k")
+        .unwrap();
+    assert_eq!(db.budget_held(), 2 * one);
+
+    let pin = process
+        .take(Use::Sessions, cap - process.held(Use::Caches))
+        .unwrap();
+    let (ready, parked) = std::sync::mpsc::channel();
+    let waiter_budget = Arc::clone(&process);
+    let waiter = std::thread::spawn(move || {
+        waiter_budget.take_until(
+            Use::Queues,
+            one,
+            Instant::now() + Duration::from_secs(2),
+            &Ending::new(),
+            || {
+                let _ = ready.send(());
+            },
+        )
+    });
+    // Wait strictly until the waiter has entered `Waiters::until` and parked.
+    parked.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Release one txn's bytes on `version::Budget` (normally retained as idle credit above 1/4).
+    db.abort(release, &mut d).unwrap();
+    let outcome = waiter.join().unwrap();
+    assert!(
+        outcome.is_ok(),
+        "parked take_until waiter must wake when version::Budget releases credit, got {:?}",
+        outcome.as_ref().map(|c| c.bytes())
+    );
+    assert_eq!(outcome.as_ref().unwrap().bytes(), one);
+    assert_eq!(
+        db.clock.budget().taken(),
+        db.budget_held(),
+        "version::Budget must return released slack directly while a waiter is parked"
+    );
+
+    drop(outcome);
+    drop(pin);
+    db.abort(keep, &mut d).unwrap();
+    drop(tree);
+    drop(db);
+    for used in [
+        Use::Queues,
+        Use::Images,
+        Use::Caches,
+        Use::Chunks,
+        Use::Sessions,
+    ] {
+        assert_eq!(process.held(used), 0, "leaked bytes in {used:?}");
+    }
+    assert!(
+        !has_waiters(),
+        "waiter count must return to 0 after take_until completes"
+    );
+}
+
+/// W4-C3 R2 (`parked-waiter` Dekker race): barrier-synchronized concurrent `Budget::take_until`
+/// and `version::Budget::release_on` across 64 rounds must produce zero lost wakeups, zero
+/// timeouts, zero leaks, and `has_waiters() == false` afterward.
+#[test]
+fn w4_c3_r2_concurrent_take_until_and_version_release_dekker_race_zero_lost_wakeups() {
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(!has_waiters());
+    let cap: u64 = 64 * 1024;
+    let process = Budget::new(Box::new(Fed::new(cap)));
+    let db = Versioned::new_in(
+        Pool::shared(Arc::new(StorageMemory(Arc::clone(&process)))),
+        1,
+        cmp,
+    )
+    .unwrap();
+    let tree = db.tree(0).unwrap();
+    let mut d = Descender::new();
+
+    for round in 0..64u32 {
+        let mut keep = db.clock.begin().unwrap();
+        let mut release = db.clock.begin().unwrap();
+        tree.read(&db.pool, &mut d, &db.clock, &mut keep, b"k")
+            .unwrap();
+        let one = db.budget_held();
+        assert!(one > 0);
+        tree.read(&db.pool, &mut d, &db.clock, &mut release, b"k")
+            .unwrap();
+        assert_eq!(db.budget_held(), 2 * one);
+
+        let pin = process
+            .take(Use::Sessions, cap - process.held(Use::Caches))
+            .unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let waiter_budget = Arc::clone(&process);
+        let waiter_barrier = Arc::clone(&barrier);
+        let waiter = std::thread::spawn(move || {
+            waiter_barrier.wait();
+            waiter_budget.take_until(
+                Use::Queues,
+                one,
+                Instant::now() + Duration::from_secs(2),
+                &Ending::new(),
+                || {},
+            )
+        });
+        barrier.wait();
+        db.abort(release, &mut d).unwrap();
+        let outcome = waiter.join().unwrap();
+        assert!(
+            outcome.is_ok(),
+            "round {round}: concurrent take_until vs version::Budget release lost wakeup: {:?}",
+            outcome.as_ref().map(|c| c.bytes())
+        );
+        assert_eq!(outcome.as_ref().unwrap().bytes(), one);
+        drop(outcome);
+        drop(pin);
+        db.abort(keep, &mut d).unwrap();
+    }
+
+    drop(tree);
+    drop(db);
+    for used in [
+        Use::Queues,
+        Use::Images,
+        Use::Caches,
+        Use::Chunks,
+        Use::Sessions,
+    ] {
+        assert_eq!(process.held(used), 0, "leaked bytes in {used:?}");
+    }
+    assert!(!has_waiters());
 }

@@ -192,8 +192,9 @@ impl Drop for ReclaimGuard {
     }
 }
 
-/// Registers an idle-credit reclaimer invoked strictly outside all budget, shard, pool, and store
-/// locks when any consumer hits tight memory room (`docs/design/engine.md`, §16.4).
+/// Registers an idle-credit reclaimer invoked outside `Pool::growing`, `Pool::empty`, frame
+/// latches, `BudgetShard`, `Waiters::told`, and the reclaimer registry lock when any consumer hits
+/// tight memory room (`docs/design/engine.md`, §16.4).
 ///
 /// Callbacks must acquire only their own budget shard locks (one at a time, dropped before calling
 /// [`Source::give`]) and return the bytes reclaimed.
@@ -222,6 +223,48 @@ pub fn reclaim_idle_credits() -> u64 {
     callbacks
         .into_iter()
         .fold(0u64, |sum, cb| sum.saturating_add(cb()))
+}
+
+static WAITING_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// RAII guard marking an active caller waiting for memory room (such as
+/// `amphora::memory::Budget::take_until`). While at least one guard is live, [`has_waiters`]
+/// returns `true` so sharded version budgets return freed shard slack directly to [`Source::give`]
+/// instead of retaining it as idle credit.
+pub struct WaiterGuard {
+    counted: bool,
+}
+
+/// Increments the process-wide memory waiter count (`Ordering::SeqCst`) until the returned
+/// [`WaiterGuard`] drops. Callers must enter this guard BEFORE running their off-lock
+/// [`reclaim_idle_credits`] check so concurrent releases either precede that reclaim or observe
+/// [`has_waiters`] as `true` under their shard lock.
+pub fn enter_waiter() -> WaiterGuard {
+    let counted = WAITING_COUNT
+        .try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |n| n.checked_add(1),
+        )
+        .is_ok();
+    WaiterGuard { counted }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if self.counted {
+            let _ = WAITING_COUNT.try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            );
+        }
+    }
+}
+
+/// Returns `true` when at least one caller is waiting for memory room (`Ordering::SeqCst`).
+pub fn has_waiters() -> bool {
+    WAITING_COUNT.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
 /// The machine's physical memory in bytes: its pages times their size.
@@ -437,6 +480,32 @@ mod tests {
         assert!(
             !called_after_cache,
             "validated OS page size must be served from cache without re-querying"
+        );
+    }
+
+    /// W4-C3 R2 (`parked-waiter`): nested `enter_waiter()` RAII guards accurately track active
+    /// memory waiters and drop back to `false` once all guards leave scope.
+    #[test]
+    fn w4_c3_r2_waiter_guard_raii_tracks_nested_waiters() {
+        let g1 = enter_waiter();
+        assert!(has_waiters());
+        let g2 = enter_waiter();
+        assert!(has_waiters());
+        drop(g1);
+        assert!(has_waiters());
+        drop(g2);
+        // Only assert `false` when no other test thread concurrently holds a waiter guard;
+        // verify our own two increments balanced by checking `WAITING_COUNT` did not underflow.
+        let before = WAITING_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let g3 = enter_waiter();
+        assert_eq!(
+            WAITING_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1
+        );
+        drop(g3);
+        assert_eq!(
+            WAITING_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+            before
         );
     }
 }

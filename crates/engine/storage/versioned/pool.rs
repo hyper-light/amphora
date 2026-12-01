@@ -413,8 +413,18 @@ enum Empty<'a> {
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        // Free all frame slices, page buffers, empty list, and checkpoint copies FIRST, then
+        // refund the charged bytes to `source`.
+        for cell in self.runs.iter_mut() {
+            drop(cell.take());
+        }
+        drop(std::mem::take(&mut *self.empty.lock()));
+        drop(std::mem::take(&mut *self.kept.lock()));
         if let Some(source) = &self.source {
-            source.give(self.taken.load(Ordering::Acquire));
+            let taken = self.taken.swap(0, Ordering::AcqRel);
+            if taken > 0 {
+                source.give(taken);
+            }
         }
     }
 }
@@ -697,6 +707,28 @@ impl Pool {
         })
     }
 
+    /// Reserves `bytes` from `self.source` strictly outside `self.growing`, `self.empty`, and all
+    /// frame latches, reclaiming idle version-budget credit once on capacity refusal.
+    fn take_from_source(&self, what: &'static str, bytes: u64) -> Result<bool> {
+        let Some(source) = &self.source else {
+            return Ok(false);
+        };
+        match source.take(what, bytes) {
+            Ok(()) => Ok(true),
+            Err(LimboError::MemoryBudget(_)) => {
+                super::memory::reclaim_idle_credits();
+                source.take(what, bytes).map(|()| true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn give_to_source(&self, bytes: u64) {
+        if let Some(source) = &self.source {
+            source.give(bytes);
+        }
+    }
+
     /// Frame `i`, its run made if it wasn't; None past the capacity. The source's refusal of the
     /// run's bytes (`MemoryBudget`), or the allocator's of the room to list its frames
     /// (`OutOfMemory`), is returned, the run unmade.
@@ -716,58 +748,65 @@ impl Pool {
         if let Some(run) = cell.get() {
             return Ok(run.get(at));
         }
-        let mut _making = self.growing.lock();
-        if cell.get().is_none() {
-            let end = run_start(k.saturating_add(1)).min(self.capacity);
-            let count = end.checked_sub(start).ok_or(LimboError::IntegerOverflow)?;
-            let bytes = state_bytes()
-                .saturating_mul(u64::try_from(count).map_err(|_| LimboError::IntegerOverflow)?);
-            if let Some(source) = &self.source {
-                if let Err(err) = source.take("a page pool's run of frames", bytes) {
-                    if matches!(err, LimboError::MemoryBudget(_)) {
-                        // Drop `self.growing` strictly before process-wide idle-credit reclaim.
-                        drop(_making);
-                        super::memory::reclaim_idle_credits();
-                        _making = self.growing.lock();
-                        if cell.get().is_some() {
-                            return Ok(cell.get().and_then(|run| run.get(at)));
-                        }
-                        source.take("a page pool's run of frames", bytes)?;
-                    } else {
-                        return Err(err);
+        let end = run_start(k.saturating_add(1)).min(self.capacity);
+        let count = end.checked_sub(start).ok_or(LimboError::IntegerOverflow)?;
+        let bytes = state_bytes()
+            .saturating_mul(u64::try_from(count).map_err(|_| LimboError::IntegerOverflow)?);
+        let reserved = match self.take_from_source("a page pool's run of frames", bytes) {
+            Ok(reserved) => reserved,
+            Err(err) => {
+                if matches!(err, LimboError::MemoryBudget(_)) {
+                    let _making = self.growing.lock();
+                    if let Some(run) = cell.get() {
+                        return Ok(run.get(at));
                     }
                 }
+                return Err(err);
             }
-            let refuse = || {
-                if let Some(source) = &self.source {
-                    source.give(bytes);
-                }
-                LimboError::OutOfMemory
-            };
-            let mut run = Vec::new();
-            if run.try_reserve_exact(count).is_err() {
-                return Err(refuse());
+        };
+        let mut run = Vec::new();
+        if run.try_reserve_exact(count).is_err() {
+            drop(run);
+            if reserved {
+                self.give_to_source(bytes);
             }
-            {
-                let mut empty = self.empty.lock();
-                let more = end.saturating_sub(empty.len());
-                if empty.try_reserve_exact(more).is_err() {
-                    return Err(refuse());
-                }
-            }
-            if self.source.is_some() {
-                self.taken.fetch_add(bytes, Ordering::AcqRel);
-            }
-            run.extend((start..end).map(|_| Frame {
-                page: RwLock::new(Box::default()),
-                version: AtomicU64::new(0),
-                tag: AtomicU64::new(0),
-                referenced: AtomicBool::new(false),
-                dirty: AtomicBool::new(false),
-            }));
-            let _ = cell.set(run.into_boxed_slice());
-            self.made.store(end, Ordering::Release);
+            return Err(LimboError::OutOfMemory);
         }
+        run.extend((start..end).map(|_| Frame {
+            page: RwLock::new(Box::default()),
+            version: AtomicU64::new(0),
+            tag: AtomicU64::new(0),
+            referenced: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+        }));
+        let boxed = run.into_boxed_slice();
+        let outcome = {
+            let _making = self.growing.lock();
+            if cell.get().is_some() {
+                Ok(false)
+            } else {
+                let empty_ok = {
+                    let mut empty = self.empty.lock();
+                    let more = end.saturating_sub(empty.len());
+                    empty.try_reserve_exact(more).is_ok()
+                };
+                if !empty_ok {
+                    Err(LimboError::OutOfMemory)
+                } else {
+                    if reserved {
+                        self.taken.fetch_add(bytes, Ordering::AcqRel);
+                    }
+                    let _ = cell.set(boxed);
+                    self.made.fetch_max(end, Ordering::AcqRel);
+                    return Ok(cell.get().and_then(|run| run.get(at)));
+                }
+            }
+        };
+        drop(boxed);
+        if reserved {
+            self.give_to_source(bytes);
+        }
+        outcome?;
         Ok(cell.get().and_then(|run| run.get(at)))
     }
 
@@ -783,36 +822,39 @@ impl Pool {
         }))
     }
 
-    /// The page buffer of a frame under its exclusive latch, made if it has none: taken from the
-    /// source first for a shared room, refused typed when the source or the allocator has no room.
-    fn make_page(&self, page: &mut Box<[u8]>) -> Result<()> {
-        if page.len() == PAGE_SIZE {
-            return Ok(());
-        }
-        if let Some(source) = &self.source {
-            if let Err(err) = source.take("a page pool's page", page_bytes()) {
-                if matches!(err, LimboError::MemoryBudget(_)) {
-                    super::memory::reclaim_idle_credits();
-                    source.take("a page pool's page", page_bytes())?;
-                } else {
-                    return Err(err);
-                }
-            }
-        }
+    /// Charges and allocates a fresh `PAGE_SIZE` buffer strictly outside `self.growing`,
+    /// `self.empty`, and all frame latches.
+    fn alloc_page_buf(&self) -> Result<(Box<[u8]>, bool)> {
+        let reserved = self.take_from_source("a page pool's page", page_bytes())?;
         let mut bytes = Vec::new();
         if bytes.try_reserve_exact(PAGE_SIZE).is_err() {
-            if let Some(source) = &self.source {
-                source.give(page_bytes());
+            drop(bytes);
+            if reserved {
+                self.give_to_source(page_bytes());
             }
             return Err(LimboError::OutOfMemory);
         }
         bytes.resize(PAGE_SIZE, 0);
-        *page = bytes.into_boxed_slice();
-        if self.source.is_some() {
+        Ok((bytes.into_boxed_slice(), reserved))
+    }
+
+    /// Installs `buf` into `page` under its exclusive latch; returns `Some(buf)` only if the frame
+    /// already held a `PAGE_SIZE` buffer so the caller frees and refunds it outside the latch.
+    fn install_page_buf(
+        &self,
+        page: &mut Box<[u8]>,
+        buf: Box<[u8]>,
+        reserved: bool,
+    ) -> Option<Box<[u8]>> {
+        if page.len() == PAGE_SIZE {
+            return Some(buf);
+        }
+        *page = buf;
+        if reserved {
             self.taken.fetch_add(page_bytes(), Ordering::AcqRel);
         }
         self.buffers.fetch_add(1, Ordering::AcqRel);
-        Ok(())
+        None
     }
 
     /// The page buffer of a frame under its exclusive latch, which holds no page, let go: its
@@ -826,12 +868,12 @@ impl Pool {
             .buffers
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
         if let Some(source) = &self.source {
-            source.give(page_bytes());
             let _ = self
                 .taken
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |t| {
                     Some(t.saturating_sub(page_bytes()))
                 });
+            source.give(page_bytes());
         }
     }
 
@@ -855,11 +897,30 @@ impl Pool {
         let Some(i) = self.empty.lock().pop() else {
             return Ok(Empty::None);
         };
-        let mut g = self.frame(i)?.page.write();
-        if let Err(short) = self.make_page(&mut g) {
-            drop(g);
-            self.empty.lock().push(i);
-            return Ok(Empty::Refused(short));
+        let (buf, reserved) = match self.alloc_page_buf() {
+            Ok(pair) => pair,
+            Err(short) => {
+                self.empty.lock().push(i);
+                return Ok(Empty::Refused(short));
+            }
+        };
+        let fr = match self.frame(i) {
+            Ok(fr) => fr,
+            Err(err) => {
+                drop(buf);
+                if reserved {
+                    self.give_to_source(page_bytes());
+                }
+                self.empty.lock().push(i);
+                return Err(err);
+            }
+        };
+        let mut g = fr.page.write();
+        if let Some(unused) = self.install_page_buf(&mut g, buf, reserved) {
+            drop(unused);
+            if reserved {
+                self.give_to_source(page_bytes());
+            }
         }
         Ok(Empty::Taken((i, g)))
     }
@@ -885,11 +946,30 @@ impl Pool {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    let mut g = self.frame(u)?.page.write();
-                    if let Err(short) = self.make_page(&mut g) {
-                        drop(g);
-                        self.hand_back(u);
-                        return Ok(Empty::Refused(short));
+                    let (buf, reserved) = match self.alloc_page_buf() {
+                        Ok(pair) => pair,
+                        Err(short) => {
+                            self.hand_back(u);
+                            return Ok(Empty::Refused(short));
+                        }
+                    };
+                    let fr = match self.frame(u) {
+                        Ok(fr) => fr,
+                        Err(err) => {
+                            drop(buf);
+                            if reserved {
+                                self.give_to_source(page_bytes());
+                            }
+                            self.hand_back(u);
+                            return Err(err);
+                        }
+                    };
+                    let mut g = fr.page.write();
+                    if let Some(unused) = self.install_page_buf(&mut g, buf, reserved) {
+                        drop(unused);
+                        if reserved {
+                            self.give_to_source(page_bytes());
+                        }
                     }
                     return Ok(Empty::Taken((u, g)));
                 }
@@ -2694,6 +2774,135 @@ mod tests {
         );
         for p in 131..131 + run {
             assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
+        }
+    }
+
+    /// W4-C3 R2 (`pool-order`): `Pool::frame_at` and page buffer allocation must NEVER hold
+    /// `self.growing`, `self.empty`, or a frame's `page` latch across `Source::take` or any
+    /// `reclaim_idle_credits()` callback (including a `Source` like `StorageMemory` that invokes
+    /// `reclaim_idle_credits()` directly inside `Source::take`).
+    #[test]
+    fn w4_c3_r2_frame_at_and_page_alloc_never_hold_pool_locks_during_reclaim() {
+        struct ReclaimingSource {
+            inner: Capped,
+        }
+        impl Source for ReclaimingSource {
+            fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+                match self.inner.take(what, bytes) {
+                    Ok(()) => Ok(()),
+                    Err(LimboError::MemoryBudget(_)) => {
+                        super::super::memory::reclaim_idle_credits();
+                        self.inner.take(what, bytes)
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            fn give(&self, bytes: u64) {
+                self.inner.give(bytes);
+            }
+            fn room(&self) -> Result<u64> {
+                self.inner.room()
+            }
+        }
+
+        // Case A: `frame_at` hits `MemoryBudget` inside a reclaiming `Source` (`StorageMemory`-like).
+        {
+            let cap: u64 = 64 * 1024;
+            let src = Arc::new(ReclaimingSource {
+                inner: Capped::new(cap),
+            });
+            let pool = Arc::new(Pool::shared(src.clone()));
+            src.inner.take("pin", cap).unwrap();
+
+            let pool_cb = Arc::clone(&pool);
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_cb = Arc::clone(&hits);
+            let growing_locked = Arc::new(AtomicUsize::new(0));
+            let growing_locked_cb = Arc::clone(&growing_locked);
+            let empty_locked = Arc::new(AtomicUsize::new(0));
+            let empty_locked_cb = Arc::clone(&empty_locked);
+            let _hook = super::super::memory::register_reclaimer(Arc::new(move || {
+                hits_cb.fetch_add(1, Ordering::AcqRel);
+                if pool_cb.growing.try_lock().is_none() {
+                    growing_locked_cb.fetch_add(1, Ordering::AcqRel);
+                }
+                if pool_cb.empty.try_lock().is_none() {
+                    empty_locked_cb.fetch_add(1, Ordering::AcqRel);
+                }
+                0
+            }));
+
+            assert!(matches!(pool.allocate(), Err(LimboError::MemoryBudget(_))));
+            assert!(
+                hits.load(Ordering::Acquire) > 0,
+                "expected reclaim callback to fire on tight frame_at"
+            );
+            assert_eq!(
+                growing_locked.load(Ordering::Acquire),
+                0,
+                "reclaim callback must NEVER fire while Pool::growing is held"
+            );
+            assert_eq!(
+                empty_locked.load(Ordering::Acquire),
+                0,
+                "reclaim callback must NEVER fire while Pool::empty is held"
+            );
+            drop(_hook);
+            src.give(cap);
+        }
+
+        // Case B: `frame_at(0)` succeeds (enough room for 1 frame's state), then page buffer
+        // allocation hits `MemoryBudget`: `growing`, `empty`, and `frame(0).page` must all be free!
+        {
+            let cap: u64 = 64 * 1024;
+            let src = Arc::new(ReclaimingSource {
+                inner: Capped::new(cap),
+            });
+            let pool = Arc::new(Pool::shared(src.clone()));
+            let pin = cap - state_bytes();
+            src.inner.take("pin", pin).unwrap();
+
+            let pool_cb = Arc::clone(&pool);
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_cb = Arc::clone(&hits);
+            let growing_locked = Arc::new(AtomicUsize::new(0));
+            let growing_locked_cb = Arc::clone(&growing_locked);
+            let empty_locked = Arc::new(AtomicUsize::new(0));
+            let empty_locked_cb = Arc::clone(&empty_locked);
+            let page_locked = Arc::new(AtomicUsize::new(0));
+            let page_locked_cb = Arc::clone(&page_locked);
+            let _hook = super::super::memory::register_reclaimer(Arc::new(move || {
+                hits_cb.fetch_add(1, Ordering::AcqRel);
+                if pool_cb.growing.try_lock().is_none() {
+                    growing_locked_cb.fetch_add(1, Ordering::AcqRel);
+                }
+                if pool_cb.empty.try_lock().is_none() {
+                    empty_locked_cb.fetch_add(1, Ordering::AcqRel);
+                }
+                if let Some(run) = pool_cb.runs.first().and_then(|c| c.get()) {
+                    if let Some(fr) = run.first() {
+                        if fr.page.try_write().is_none() {
+                            page_locked_cb.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                0
+            }));
+
+            assert!(matches!(pool.allocate(), Err(LimboError::MemoryBudget(_))));
+            assert!(
+                hits.load(Ordering::Acquire) > 0,
+                "expected reclaim callback to fire on tight page allocation"
+            );
+            assert_eq!(growing_locked.load(Ordering::Acquire), 0);
+            assert_eq!(empty_locked.load(Ordering::Acquire), 0);
+            assert_eq!(
+                page_locked.load(Ordering::Acquire),
+                0,
+                "reclaim callback must NEVER fire while frame.page latch is held"
+            );
+            drop(_hook);
+            src.give(pin);
         }
     }
 }

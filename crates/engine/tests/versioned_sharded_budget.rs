@@ -16,7 +16,7 @@ use amphora_engine::storage::versioned::memory::{
     reclaim_idle_credits, register_reclaimer, Capped, Source,
 };
 use amphora_engine::storage::versioned::pool::Pool;
-use amphora_engine::storage::versioned::version::Versioned;
+use amphora_engine::storage::versioned::version::{Budget as VersionBudget, Clock, Versioned};
 use amphora_engine::{
     BudgetFull, ConnectOpts, Database, LimboError, MemoryIO, Result, SqliteDialect, IO,
 };
@@ -339,7 +339,9 @@ fn w4_c3_multi_shard_head_older_pruning_and_drop_tree_zero_leak() {
 /// on the first failure without falling back to `need` or reclaiming.
 #[test]
 fn w4_c3_shared_budget_preserves_source_limit_and_non_capacity_internal_error() {
-    let _gate = PROCESS_RECLAIM_TEST_GATE.lock().unwrap();
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Part 1: exact `Source` limit preserved on capacity refusal (NOT `u64::MAX`).
     let cap: u64 = 64 * 1024;
     let capped = Arc::new(CheckedSource::new(cap));
@@ -449,6 +451,9 @@ fn w4_c3_shared_budget_preserves_source_limit_and_non_capacity_internal_error() 
 /// `Source` limit (`taken() <= source.held() <= limit` at every instant) and drain cleanly to 0.
 #[test]
 fn w4_c3_concurrent_mvcc_writers_zero_overshoot_and_exact_drain() {
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cap: u64 = 1024 * 1024;
     let source = Arc::new(CheckedSource::new(cap));
     let v = Arc::new(Versioned::new_in(Pool::shared(source.clone()), 1, cmp).unwrap());
@@ -563,7 +568,9 @@ fn w4_c3_concurrent_mvcc_writers_zero_overshoot_and_exact_drain() {
 /// source with zero false refusals and zero deadlocks.
 #[test]
 fn w4_c3_cross_use_reclaim_between_peer_dbs_pool_and_columns() {
-    let _gate = PROCESS_RECLAIM_TEST_GATE.lock().unwrap();
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // 1. Peer Versioned DB reclaims idle credit from DB 1.
     {
         let cap: u64 = 512 * 1024;
@@ -757,7 +764,9 @@ fn w4_c3_concurrent_vtree_drop_vs_versioned_drop_zero_double_give() {
 /// `reclaim_idle_credits()` loops never double-gives, underflows, leaks, or deadlocks.
 #[test]
 fn w4_c3_budget_drop_vs_concurrent_reclaim_idle_credits_race_safety() {
-    let _gate = PROCESS_RECLAIM_TEST_GATE.lock().unwrap();
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let source = Arc::new(CheckedSource::new(64 << 20));
     let done = Arc::new(AtomicBool::new(false));
     let reclaimed_total = Arc::new(AtomicU64::new(0));
@@ -962,4 +971,209 @@ fn w4_c3_tree_handle_obtained_before_with_budget_refunds_replacement_budget() {
         0,
         "dropping VTree obtained before with_budget must refund 100% to replacement budget"
     );
+}
+
+/// W4-C3 R2 (`retained-txn` & `plain-txn-drop`): a `Txn` that outlives `Versioned::drop` must keep
+/// its charged bytes accounted in `Source` until `Txn::drop`, and dropping an uncommitted `Txn`
+/// directly (without calling `abort()`) must free its buffers and release 100% of its charges.
+#[test]
+fn w4_c3_r2_retained_txn_past_versioned_drop_and_plain_txn_drop_exact_accounting() {
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // Part A: `retained-txn` past `Versioned::drop`.
+    {
+        let cap: u64 = 64 * 1024;
+        let source = Arc::new(CheckedSource::new(cap));
+        let db = Versioned::new_in(Pool::shared(source.clone()), 1, cmp).unwrap();
+        let mut txn = db.clock.begin().unwrap();
+        let mut desc = Descender::new();
+        let tree = db.tree(0).unwrap();
+        tree.read(&db.pool, &mut desc, &db.clock, &mut txn, b"lookup")
+            .unwrap();
+        let live = db.budget_held();
+        assert!(live > 0, "read record must charge positive bytes");
+        drop(tree);
+        drop(db);
+        let charged_while_retained = source.held();
+        assert_eq!(
+            charged_while_retained, live,
+            "retained Txn must keep its live read-record charge in Source past Versioned::drop"
+        );
+        // Peer cannot allocate past `cap - live` while `txn` is still owned.
+        assert!(matches!(
+            source.take("peer over cap while Txn retained", cap - live + 1),
+            Err(LimboError::MemoryBudget(full)) if full.limit == cap
+        ));
+        drop(txn);
+        assert_eq!(
+            source.held(),
+            0,
+            "dropping the retained Txn must refund 100% of its charge to Source"
+        );
+    }
+
+    // Part B: `plain-txn-drop` without explicit `abort()`.
+    {
+        let cap: u64 = 64 * 1024;
+        let source = Arc::new(CheckedSource::new(cap));
+        let db = Versioned::new_in(Pool::shared(source.clone()), 1, cmp).unwrap();
+        let mut txn = db.clock.begin().unwrap();
+        let mut desc = Descender::new();
+        let tree = db.tree(0).unwrap();
+        tree.read(&db.pool, &mut desc, &db.clock, &mut txn, b"lookup")
+            .unwrap();
+        let live = db.budget_held();
+        assert!(live > 0);
+        drop(txn);
+        assert_eq!(
+            db.budget_held(),
+            0,
+            "dropping an uncommitted Txn directly must release its charged bytes"
+        );
+        assert_eq!(
+            db.clock.budget().taken(),
+            0,
+            "shard credit must contract to 0 once dropped Txn releases last live bytes"
+        );
+        drop(tree);
+        drop(db);
+        assert_eq!(source.held(), 0);
+    }
+}
+
+/// W4-C3 R2 (`foreign-budget`): writing through a `VTree` already bound to budget A using a
+/// different `Clock` / budget B must fail closed with `LimboError::InvalidArgument` WITHOUT
+/// charging B or stranding bytes in B.
+#[test]
+fn w4_c3_r2_bound_vtree_and_txn_reject_foreign_budget_without_charging() {
+    let cap: u64 = 64 * 1024;
+    let a = Arc::new(CheckedSource::new(cap));
+    let b = Arc::new(CheckedSource::new(cap));
+    let mut db = Versioned::new_in(Pool::shared(a.clone()), 1, cmp).unwrap();
+    let tree = db.tree(0).unwrap();
+    let mut d = Descender::new();
+
+    // Bind `tree` to budget A via a write + abort.
+    let mut first = db.clock.begin().unwrap();
+    tree.put(&db.pool, &mut d, &db.clock, &mut first, b"one", b"1")
+        .unwrap();
+    db.abort(first, &mut d).unwrap();
+    assert_eq!(db.budget_held(), 0);
+
+    // Swap in a second `Clock` backed by foreign budget B.
+    let original = std::mem::replace(
+        &mut db.clock,
+        Clock::within(VersionBudget::shared(b.clone())),
+    );
+    let mut second = db.clock.begin().unwrap();
+
+    // Foreign-budget writes (`put`, `remove`, `lock`) must fail closed without touching B.
+    let put_res = tree.put(&db.pool, &mut d, &db.clock, &mut second, b"two", b"2");
+    assert!(
+        matches!(put_res, Err(LimboError::InvalidArgument(_))),
+        "bound VTree must reject foreign budget on put, got {put_res:?}"
+    );
+    assert_eq!(b.held(), 0, "foreign budget B must not be charged on put");
+    assert_eq!(
+        b.takes.load(Ordering::Acquire),
+        0,
+        "foreign budget B must not see any Source::take calls on rejected put"
+    );
+
+    let rem_res = tree.remove(&db.pool, &mut d, &db.clock, &mut second, b"one");
+    assert!(
+        matches!(rem_res, Err(LimboError::InvalidArgument(_))),
+        "bound VTree must reject foreign budget on remove, got {rem_res:?}"
+    );
+    assert_eq!(b.takes.load(Ordering::Acquire), 0);
+
+    let lock_res = tree.lock(&db.pool, &mut d, &db.clock, &mut second, b"one", 0);
+    assert!(
+        matches!(lock_res, Err(LimboError::InvalidArgument(_))),
+        "bound VTree must reject foreign budget on lock, got {lock_res:?}"
+    );
+    assert_eq!(b.takes.load(Ordering::Acquire), 0);
+
+    db.abort(second, &mut d).unwrap();
+
+    // A `Txn` begun on budget A must also be refused when passed with budget B.
+    let mut foreign_txn = original.begin().unwrap();
+    let read_res = tree.read(&db.pool, &mut d, &db.clock, &mut foreign_txn, b"one");
+    assert!(
+        matches!(read_res, Err(LimboError::InvalidArgument(_))),
+        "foreign Txn must be rejected on read, got {read_res:?}"
+    );
+    assert_eq!(b.takes.load(Ordering::Acquire), 0);
+    drop(foreign_txn);
+
+    db.drop_tree(0).unwrap();
+    drop(tree);
+    drop(db);
+    drop(original);
+    assert_eq!(b.held(), 0);
+    assert_eq!(a.held(), 0);
+}
+
+/// W4-C3 R2 (`retained-pair`): when two `Arc<VTree>` handles outlive `Versioned::drop`, the
+/// `ReclaimGuard` owned by `BudgetInner` stays registered so dropping one retained tree makes its
+/// freed idle shard credit immediately reclaimable by peers via `reclaim_idle_credits()`.
+#[test]
+fn w4_c3_r2_retained_pair_trees_keep_reclaimer_registered_past_versioned_drop() {
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cap: u64 = 64 * 1024;
+    let source = Arc::new(CheckedSource::new(cap));
+    let db = Versioned::new_in(Pool::shared(source.clone()), 2, cmp).unwrap();
+    let (a, b) = (db.tree(0).unwrap(), db.tree(1).unwrap());
+    let mut d = Descender::new();
+    let mut txn = db.clock.begin().unwrap();
+    for tree in [&a, &b] {
+        tree.put(&db.pool, &mut d, &db.clock, &mut txn, b"k", b"v")
+            .unwrap();
+    }
+    db.commit(txn, &mut d).unwrap();
+    db.commit(db.clock.begin().unwrap(), &mut d).unwrap();
+    assert_eq!(db.recent_commits(), 0);
+    let live = db.budget_held();
+    assert!(
+        live > 0 && live.is_multiple_of(2),
+        "expected even live bytes, got {live}"
+    );
+
+    drop(db);
+    assert_eq!(
+        source.held(),
+        live,
+        "both retained trees must keep their live bytes charged after Versioned drops"
+    );
+
+    // Drop the first retained tree: half of `live` becomes idle shard credit while `b` remains.
+    drop(a);
+    let before_reclaim = source.held();
+    assert_eq!(before_reclaim, live);
+    let reclaimed = reclaim_idle_credits();
+    assert!(
+        reclaimed >= live / 2,
+        "reclaim_idle_credits must reclaim at least the first retained tree's {} idle bytes past Budget::drop, got {reclaimed}",
+        live / 2
+    );
+    assert_eq!(
+        source.held(),
+        live / 2,
+        "this database's Source must drop from {live} to {} after reclaim",
+        live / 2
+    );
+
+    // A peer can now take the full remaining `cap - live / 2` bytes.
+    let peer = cap - live / 2;
+    source
+        .take("peer after retained-pair reclaim", peer)
+        .unwrap();
+    source.give(peer);
+
+    drop(b);
+    assert_eq!(source.held(), 0);
 }

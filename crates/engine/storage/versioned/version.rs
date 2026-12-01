@@ -49,7 +49,7 @@ use super::pool::Pool;
 use super::redo::Op;
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicU64, Ordering};
-use crate::sync::{Arc, Mutex, OnceLock, RwLock};
+use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::Result;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering as Order;
@@ -254,32 +254,51 @@ enum Backing {
 struct BudgetInner {
     backing: Backing,
     shards: Box<[BudgetShard]>,
+    /// Stays registered for the exact lifetime of `BudgetInner` (including while retained
+    /// `Arc<VTree>` or `Txn` handles outlive `Versioned`/`Budget`), holding only a
+    /// `Weak<BudgetInner>` in the process registry (zero `Arc` cycles).
+    reclaim_guard: Option<ReclaimGuard>,
 }
 
 /// Commits `asked` live bytes and `acquired` credit to `s` iff `s.held + asked <= s.credit + acquired`
-/// without `u64` overflow.
-fn commit_if_fits(s: &mut ShardState, asked: u64, acquired: u64) -> bool {
-    let Some(new_credit) = s.credit.checked_add(acquired) else {
-        return false;
-    };
+/// without `u64` overflow. When `return_surplus` is true (a process-budget waiter is parked),
+/// trims `s.credit = s.held` and returns `Some(surplus)` for the caller to return to `Source::give`
+/// immediately after dropping the shard lock.
+fn commit_if_fits(
+    s: &mut ShardState,
+    asked: u64,
+    acquired: u64,
+    return_surplus: bool,
+) -> Option<u64> {
+    let new_credit = s.credit.checked_add(acquired)?;
     let slack = new_credit.saturating_sub(s.held);
     if asked <= slack {
-        s.credit = new_credit;
         s.held = s.held.saturating_add(asked);
-        true
+        if return_surplus {
+            let surplus = new_credit.saturating_sub(s.held);
+            s.credit = s.held;
+            Some(surplus)
+        } else {
+            s.credit = new_credit;
+            Some(0)
+        }
     } else {
-        false
+        None
     }
 }
 
 impl BudgetInner {
-    fn new(backing: Backing, shard_count: usize) -> Self {
+    fn new(backing: Backing, shard_count: usize, reclaim_guard: Option<ReclaimGuard>) -> Self {
         let count = shard_count.max(1);
         let shards = (0..count)
             .map(|_| BudgetShard::default())
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self { backing, shards }
+        Self {
+            backing,
+            shards,
+            reclaim_guard,
+        }
     }
 
     fn current_shard(&self) -> usize {
@@ -414,11 +433,16 @@ impl BudgetInner {
         reclaimed
     }
 
+    fn shared_has_waiters(&self) -> bool {
+        matches!(self.backing, Backing::Shared { .. }) && memory::has_waiters()
+    }
+
     /// Re-verifies `asked` against `shards[shard_idx]` after acquiring `held_grant` off-lock,
     /// topping up if concurrent reclaim shrunk local slack, re-sampling whenever the positive
     /// remaining deficit strictly decreases (`exact_need = asked - (local_slack + held_grant)`),
-    /// and refunding the entire accumulated `held_grant` cleanly on terminal refusal (zero
-    /// overshoot, zero leak).
+    /// trimming any leftover idle surplus immediately when a process-budget waiter is parked, and
+    /// refunding the entire accumulated `held_grant` cleanly on terminal refusal (zero overshoot,
+    /// zero leak).
     fn try_commit_on_shard(
         &self,
         shard_idx: usize,
@@ -436,7 +460,13 @@ impl BudgetInner {
 
         let (mut prev_deficit, full_top_up) = {
             let mut s = shard.state.lock();
-            if commit_if_fits(&mut s, asked, held_grant) {
+            if let Some(surplus) =
+                commit_if_fits(&mut s, asked, held_grant, self.shared_has_waiters())
+            {
+                drop(s);
+                if surplus > 0 {
+                    self.return_global(surplus);
+                }
                 return Ok(());
             }
             let Some(after_credit) = s.credit.checked_add(held_grant) else {
@@ -454,19 +484,65 @@ impl BudgetInner {
             return Err(LimboError::IntegerOverflow);
         }
 
-        let mut last_err = match self.try_acquire_global(what, full_top_up) {
+        let top_up_ask = if self.shared_has_waiters() {
+            prev_deficit
+        } else {
+            full_top_up
+        };
+        let mut last_err = match self.try_acquire_global(what, top_up_ask) {
             Ok(()) => {
-                held_grant = held_grant.saturating_add(full_top_up);
+                held_grant = held_grant.saturating_add(top_up_ask);
                 let mut s = shard.state.lock();
-                if commit_if_fits(&mut s, asked, held_grant) {
+                if let Some(surplus) =
+                    commit_if_fits(&mut s, asked, held_grant, self.shared_has_waiters())
+                {
+                    drop(s);
+                    if surplus > 0 {
+                        self.return_global(surplus);
+                    }
                     return Ok(());
                 }
+                if top_up_ask == full_top_up {
+                    drop(s);
+                    self.return_global(held_grant);
+                    return Err(LimboError::IntegerOverflow);
+                }
+                // `top_up_ask == prev_deficit < full_top_up` and concurrent reclaim shrunk local
+                // slack: continue into the decreasing exact-deficit loop below with a fresh error
+                // if needed.
+                let Some(after_credit) = s.credit.checked_add(held_grant) else {
+                    drop(s);
+                    self.return_global(held_grant);
+                    return Err(LimboError::IntegerOverflow);
+                };
+                let rem = asked.saturating_sub(after_credit.saturating_sub(s.held));
                 drop(s);
-                self.return_global(held_grant);
-                return Err(LimboError::IntegerOverflow);
+                match self.try_acquire_global(what, rem) {
+                    Ok(()) => {
+                        held_grant = held_grant.saturating_add(rem);
+                        let mut s = shard.state.lock();
+                        if let Some(surplus) =
+                            commit_if_fits(&mut s, asked, held_grant, self.shared_has_waiters())
+                        {
+                            drop(s);
+                            if surplus > 0 {
+                                self.return_global(surplus);
+                            }
+                            return Ok(());
+                        }
+                        drop(s);
+                        self.return_global(held_grant);
+                        return Err(LimboError::IntegerOverflow);
+                    }
+                    Err(LimboError::MemoryBudget(err)) => err,
+                    Err(other) => {
+                        self.return_global(held_grant);
+                        return Err(other);
+                    }
+                }
             }
             Err(LimboError::MemoryBudget(e_full)) => {
-                if prev_deficit < full_top_up {
+                if prev_deficit < top_up_ask {
                     match self.try_acquire_global(what, prev_deficit) {
                         Ok(()) => {
                             held_grant = held_grant.saturating_add(prev_deficit);
@@ -493,7 +569,13 @@ impl BudgetInner {
         loop {
             let exact_need = {
                 let mut s = shard.state.lock();
-                if commit_if_fits(&mut s, asked, held_grant) {
+                if let Some(surplus) =
+                    commit_if_fits(&mut s, asked, held_grant, self.shared_has_waiters())
+                {
+                    drop(s);
+                    if surplus > 0 {
+                        self.return_global(surplus);
+                    }
                     return Ok(());
                 }
                 let Some(after_credit) = s.credit.checked_add(held_grant) else {
@@ -534,15 +616,20 @@ impl BudgetInner {
 
         let (need, more) = {
             let mut s = shard.state.lock();
-            let slack = s.credit.saturating_sub(s.held);
-            if asked <= slack {
-                s.held = s.held.saturating_add(asked);
+            let waiting = self.shared_has_waiters();
+            if let Some(surplus) = commit_if_fits(&mut s, asked, 0, waiting) {
+                drop(s);
+                if surplus > 0 {
+                    self.return_global(surplus);
+                }
                 return Ok(asked);
             }
+            let slack = s.credit.saturating_sub(s.held);
             let need = asked.saturating_sub(slack);
             // Cormen §17.4 doubling: max(credit + need, 2 * credit) - credit == max(need, credit).
             // When credit == 0, `more == need == asked` (seeded from caller's first request).
-            let more = need.max(s.credit);
+            // While a process-budget waiter is parked, request only the exact deficit `need`.
+            let more = if waiting { need } else { need.max(s.credit) };
             (need, more)
         };
 
@@ -565,26 +652,39 @@ impl BudgetInner {
 
         let mut prev_need = {
             let mut s = shard.state.lock();
-            let slack = s.credit.saturating_sub(s.held);
-            if asked <= slack {
-                s.held = s.held.saturating_add(asked);
+            if let Some(surplus) = commit_if_fits(&mut s, asked, 0, self.shared_has_waiters()) {
+                drop(s);
+                if surplus > 0 {
+                    self.return_global(surplus);
+                }
                 return Ok(asked);
             }
+            let slack = s.credit.saturating_sub(s.held);
             asked.saturating_sub(slack)
         };
 
-        let post_acquired = match self.try_acquire_with_fallback(what, asked, prev_need) {
+        let pass2_preferred = if self.shared_has_waiters() {
+            prev_need
+        } else {
+            asked
+        };
+        let post_acquired = match self.try_acquire_with_fallback(what, pass2_preferred, prev_need) {
             Ok(acquired) => acquired,
             Err(LimboError::MemoryBudget(mut last_err)) => {
                 // Strictly decreasing late-release re-sampling loop (bounded by `prev_need`).
                 loop {
                     let exact_need = {
                         let mut s = shard.state.lock();
-                        let slack = s.credit.saturating_sub(s.held);
-                        if asked <= slack {
-                            s.held = s.held.saturating_add(asked);
+                        if let Some(surplus) =
+                            commit_if_fits(&mut s, asked, 0, self.shared_has_waiters())
+                        {
+                            drop(s);
+                            if surplus > 0 {
+                                self.return_global(surplus);
+                            }
                             return Ok(asked);
                         }
+                        let slack = s.credit.saturating_sub(s.held);
                         asked.saturating_sub(slack)
                     };
                     if exact_need >= prev_need {
@@ -607,8 +707,10 @@ impl BudgetInner {
         Ok(asked)
     }
 
-    /// Releases `n` bytes directly on originating `shard_idx` in O(1) (1 shard lock), applying
-    /// Cormen §17.4 quarter-contraction and returning 100% of idle credit when `held == 0`.
+    /// Releases `n` bytes directly on originating `shard_idx` in O(1) (1 shard lock), returning
+    /// freed shard slack immediately to `Source` when any process-budget waiter is parked
+    /// (`memory::has_waiters()`), and otherwise applying Cormen §17.4 quarter-contraction (100%
+    /// return when `held == 0`).
     fn release_on(&self, shard_idx: usize, n: u64) {
         if n == 0 {
             return;
@@ -619,7 +721,11 @@ impl BudgetInner {
         let freed = {
             let mut s = shard.state.lock();
             s.held = s.held.saturating_sub(n);
-            if s.held.saturating_mul(4) < s.credit {
+            if matches!(self.backing, Backing::Shared { .. }) && memory::has_waiters() {
+                let slack = s.credit.saturating_sub(s.held);
+                s.credit = s.held;
+                slack
+            } else if s.held.saturating_mul(4) < s.credit {
                 let keep = s.held.saturating_mul(2);
                 let freed = s.credit.saturating_sub(keep);
                 s.credit = keep;
@@ -633,20 +739,19 @@ impl BudgetInner {
         }
     }
 
-    /// Releases a `Head` entry and every remaining `Older` version to their exact originating
-    /// shards.
-    fn release_head(&self, head: &Head, key_len: usize) {
-        let head_bytes = u64::try_from(head_entry_bytes(key_len)).unwrap_or(u64::MAX);
-        self.release_on(head.shard, head_bytes);
-        for older in &head.older {
-            let bytes = u64::try_from(older.bytes()).unwrap_or(u64::MAX);
-            self.release_on(older.shard, bytes);
+    /// Releases pre-collected `(shard, bytes)` charges to their exact originating shards.
+    fn release_charges(&self, charges: &[(usize, u64)]) {
+        for &(shard_idx, bytes) in charges {
+            self.release_on(shard_idx, bytes);
         }
     }
 }
 
 impl Drop for BudgetInner {
     fn drop(&mut self) {
+        if let Some(guard) = self.reclaim_guard.take() {
+            guard.unregister();
+        }
         if let Backing::Shared {
             source,
             confirmed_taken,
@@ -665,8 +770,6 @@ impl Drop for BudgetInner {
 /// reservation past `limit`, or one its memory source refuses, is refused, typed, and nothing is
 /// taken.
 pub struct Budget {
-    /// Deregistered before `inner` drops so no new `Weak<BudgetInner>` upgrade starts on teardown.
-    reclaim_guard: Option<ReclaimGuard>,
     inner: Arc<BudgetInner>,
 }
 
@@ -687,29 +790,27 @@ impl Budget {
                 reserved: AtomicU64::new(0),
             },
             shard_count,
+            None,
         ));
-        Self {
-            reclaim_guard: None,
-            inner,
-        }
+        Self { inner }
     }
 
     fn shared_with_shards(source: Arc<dyn Source>, shard_count: usize) -> Self {
-        let inner = Arc::new(BudgetInner::new(
-            Backing::Shared {
-                source,
-                confirmed_taken: AtomicU64::new(0),
-            },
-            shard_count,
-        ));
-        let weak = Arc::downgrade(&inner);
-        let guard = memory::register_reclaimer(Arc::new(move || {
-            weak.upgrade().map_or(0, |budget| budget.reclaim_idle())
-        }));
-        Self {
-            reclaim_guard: Some(guard),
-            inner,
-        }
+        let inner = Arc::new_cyclic(|weak: &Weak<BudgetInner>| {
+            let weak = weak.clone();
+            let guard = memory::register_reclaimer(Arc::new(move || {
+                weak.upgrade().map_or(0, |budget| budget.reclaim_idle())
+            }));
+            BudgetInner::new(
+                Backing::Shared {
+                    source,
+                    confirmed_taken: AtomicU64::new(0),
+                },
+                shard_count,
+                Some(guard),
+            )
+        });
+        Self { inner }
     }
 
     pub fn limit(&self) -> u64 {
@@ -738,6 +839,10 @@ impl Budget {
         self.inner.release_on(shard, n);
     }
 
+    fn release_charges(&self, charges: &[(usize, u64)]) {
+        self.inner.release_charges(charges);
+    }
+
     #[cfg(test)]
     fn reserve(&self, what: &'static str, n: usize) -> Result<Charge> {
         let shard = self.current_shard();
@@ -748,19 +853,13 @@ impl Budget {
     fn release(&self, charge: Charge) {
         self.release_on(charge.shard, charge.bytes);
     }
-
-    fn release_head(&self, head: &Head, key_len: usize) {
-        self.inner.release_head(head, key_len);
-    }
 }
 
 impl Drop for Budget {
     fn drop(&mut self) {
-        if let Some(guard) = self.reclaim_guard.take() {
-            guard.unregister();
-        }
-        // Return idle shard slack immediately; any retained external `Arc<VTree>` still holds a
-        // strong `Arc<BudgetInner>`, keeping its live bytes charged to `Source` until `VTree::drop`.
+        // Return idle shard slack immediately; any retained `Arc<VTree>` or `Txn` still holds a
+        // strong `Arc<BudgetInner>`, keeping its live bytes charged to `Source` and its
+        // `ReclaimGuard` active until the final `Arc<BudgetInner>` drops.
         self.inner.reclaim_idle();
     }
 }
@@ -795,6 +894,9 @@ pub struct Txn {
     /// What it read through [`VTree::read`], [`VTree::read_range`] and [`Versioned::keep_read`]: its
     /// commit's validation.
     reads: Reads,
+    /// Strong handle to the originating budget so a `Txn` outliving `Versioned::drop` keeps its
+    /// live charges accounted in `Source` and drops free buffers before refunding.
+    budget: Arc<BudgetInner>,
     /// The bytes of `changed` and `ops` charged to the budget, and of `reads`, all attributed to
     /// `budget_shard` so cross-thread releases settle in one shard lock.
     budget_shard: usize,
@@ -1075,6 +1177,42 @@ impl Txn {
             changed: self.changed.len(),
         }
     }
+
+    fn check_budget(&self, budget: &Budget) -> Result<()> {
+        if Arc::ptr_eq(&self.budget, &budget.inner) {
+            Ok(())
+        } else {
+            Err(LimboError::InvalidArgument(
+                "versioned storage: transaction belongs to a different memory budget".into(),
+            ))
+        }
+    }
+
+    /// Frees every heap buffer owned by this transaction FIRST, then releases its remaining
+    /// charged bytes to its originating `BudgetInner` shard (idempotent on subsequent `Drop`).
+    fn release_buffers_and_charge(&mut self) {
+        let changed = std::mem::take(&mut self.changed);
+        let ops = std::mem::take(&mut self.ops);
+        let reads = std::mem::take(&mut self.reads);
+        let locked = std::mem::take(&mut self.locked);
+        let trees = std::mem::take(&mut self.trees);
+        drop(changed);
+        drop(ops);
+        drop(reads);
+        drop(locked);
+        drop(trees);
+        let total =
+            std::mem::take(&mut self.charged).saturating_add(std::mem::take(&mut self.read_bytes));
+        if total > 0 {
+            self.budget.release_on(self.budget_shard, total);
+        }
+    }
+}
+
+impl Drop for Txn {
+    fn drop(&mut self) {
+        self.release_buffers_and_charge();
+    }
 }
 
 /// A place in a transaction to roll back to: how many changes it had made, and how many rows it
@@ -1201,6 +1339,7 @@ impl Clock {
             writer: None,
             ops: Vec::new(),
             reads: Reads::default(),
+            budget: Arc::clone(&self.budget.inner),
             budget_shard: self.budget.current_shard(),
             charged: 0,
             read_bytes: 0,
@@ -1383,8 +1522,8 @@ impl Clock {
     }
 
     /// Ends `txn`: its state, its snapshot, and its records' charge (its reads' already moved to
-    /// a kept commit when it committed).
-    fn forget(&self, txn: &Txn) -> Result<()> {
+    /// a kept commit when it committed). Frees owned transaction buffers before releasing charges.
+    fn forget(&self, txn: &mut Txn) -> Result<()> {
         self.states(txn.id)?.lock().remove(&txn.id);
         {
             let mut open = self.open.lock();
@@ -1442,8 +1581,7 @@ impl Clock {
                 waker.wake();
             }
         }
-        self.budget
-            .release_on(txn.budget_shard, txn.charged.saturating_add(txn.read_bytes));
+        txn.release_buffers_and_charge();
         Ok(())
     }
 
@@ -1579,10 +1717,26 @@ fn head_entry_bytes(key_len: usize) -> usize {
 }
 
 impl Head {
+    /// Appends this head entry's charge and every remaining `Older` version's charge into `out`
+    /// so the caller can drop `self` FIRST and then release charges outside head-shard locks.
+    fn push_charges(&self, key_len: usize, out: &mut Vec<(usize, u64)>) {
+        out.push((
+            self.shard,
+            u64::try_from(head_entry_bytes(key_len)).unwrap_or(u64::MAX),
+        ));
+        for older in &self.older {
+            out.push((
+                older.shard,
+                u64::try_from(older.bytes()).unwrap_or(u64::MAX),
+            ));
+        }
+    }
+
     /// Drops the older versions no snapshot needs (Steam's pruning: Böttcher, Leis, Neumann,
-    /// Kemper, PVLDB 12(6), 2019; interval collection, Lee et al., SIGMOD 2016), releasing each
-    /// pruned [`Older`] directly to its originating shard.
-    fn prune(&mut self, cell: Option<Ts>, open: &[Ts], visible: Ts, budget: &Budget) {
+    /// Kemper, PVLDB 12(6), 2019; interval collection, Lee et al., SIGMOD 2016) and appends each
+    /// dropped [`Older`]'s `(shard, bytes)` to `freed` so the caller releases them strictly AFTER
+    /// the pruned payloads are dropped and the head-shard lock is released.
+    fn prune(&mut self, cell: Option<Ts>, open: &[Ts], visible: Ts, freed: &mut Vec<(usize, u64)>) {
         let mut keep: Vec<bool> = self.older.iter().map(|o| o.written > visible).collect();
         let mut mark = |at: Ts| {
             if cell.is_some_and(|c| c <= at) {
@@ -1611,7 +1765,7 @@ impl Head {
             let stay = kept.next().unwrap_or(true);
             if !stay {
                 let bytes = u64::try_from(older.bytes()).unwrap_or(u64::MAX);
-                budget.release_on(older.shard, bytes);
+                freed.push((older.shard, bytes));
             }
             stay
         });
@@ -1650,6 +1804,28 @@ impl VTree {
         self.heads.get(shard_of(key)).ok_or_else(|| {
             LimboError::InternalError("versioned storage: a missing head shard".into())
         })
+    }
+
+    fn check_budget(&self, budget: &Budget) -> Result<()> {
+        if let Some(bound) = self.budget.get() {
+            if !Arc::ptr_eq(bound, &budget.inner) {
+                return Err(LimboError::InvalidArgument(
+                    "versioned storage: tree is bound to a different memory budget".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_budget(&self, budget: &Budget) -> Result<()> {
+        let bound = self.budget.get_or_init(|| Arc::clone(&budget.inner));
+        if Arc::ptr_eq(bound, &budget.inner) {
+            Ok(())
+        } else {
+            Err(LimboError::InvalidArgument(
+                "versioned storage: tree is bound to a different memory budget".into(),
+            ))
+        }
     }
 
     /// The version of a row `snap` sees, its cell and head given (the leaf latched).
@@ -1779,6 +1955,7 @@ impl VTree {
         txn: &mut Txn,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        txn.check_budget(&clock.budget)?;
         let row = self.get(pool, d, clock, &txn.snapshot(), key)?;
         if txn.rules.validation == Some(Validation::Snapshot) {
             return Ok(row);
@@ -1809,6 +1986,7 @@ impl VTree {
         from: Option<&[u8]>,
         most: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        txn.check_budget(&clock.budget)?;
         if most == 0 {
             return Ok(Vec::new());
         }
@@ -1851,6 +2029,8 @@ impl VTree {
         cell: Option<Cell<'_>>,
         heads: &mut FxHashMap<Vec<u8>, Head>,
     ) -> Result<Option<Vec<u8>>> {
+        txn.check_budget(&clock.budget)?;
+        self.bind_budget(&clock.budget)?;
         let before = row_of(cell);
         clock.writes_to(txn, self.id)?;
         // What the version kept for the snapshots that see it, and `txn`'s note of the row, take
@@ -1869,7 +2049,6 @@ impl VTree {
                 Writer::Open(id) => return Err(txn.taken(Some(id))),
                 Writer::Committed(ts) if ts > txn.start => return Err(txn.taken(None)),
                 Writer::Committed(ts) => {
-                    let _ = self.budget.get_or_init(|| Arc::clone(&clock.budget.inner));
                     clock.budget.reserve_on(
                         shard,
                         "a row's version",
@@ -1893,7 +2072,6 @@ impl VTree {
                 }
             },
             None => {
-                let _ = self.budget.get_or_init(|| Arc::clone(&clock.budget.inner));
                 clock.budget.reserve_on(
                     shard,
                     "a row's version",
@@ -1931,6 +2109,8 @@ impl VTree {
         key: &[u8],
         seen: Ts,
     ) -> Result<Locked> {
+        txn.check_budget(&clock.budget)?;
+        self.check_budget(&clock.budget)?;
         let mut take = |txn: &mut Txn| {
             self.tree.modify(pool, d, key, |cell| {
                 let mut heads = self.heads(key)?.lock();
@@ -1980,8 +2160,11 @@ impl VTree {
         value: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         Tree::check_row(key, value)?;
+        txn.check_budget(&clock.budget)?;
+        self.check_budget(&clock.budget)?;
         self.tree.modify(pool, d, key, |cell| {
             let mut heads = self.heads(key)?.lock();
+            self.bind_budget(&clock.budget)?;
             let op = size_of::<Op>()
                 .saturating_add(key.len())
                 .saturating_add(value.len());
@@ -2018,6 +2201,8 @@ impl VTree {
         txn: &mut Txn,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        txn.check_budget(&clock.budget)?;
+        self.check_budget(&clock.budget)?;
         self.tree.modify(pool, d, key, |cell| {
             let mut heads = self.heads(key)?.lock();
             let seen = Self::visible(clock, &txn.newest(), cell, heads.get(key))?;
@@ -2032,6 +2217,7 @@ impl VTree {
                 }
                 return Ok((Change::Keep, None));
             }
+            self.bind_budget(&clock.budget)?;
             let op = size_of::<Op>().saturating_add(key.len());
             let n = clock
                 .budget
@@ -2199,22 +2385,30 @@ impl VTree {
         txn: &Txn,
         key: &[u8],
     ) -> Result<()> {
-        self.tree.modify(pool, d, key, |cell| {
+        txn.check_budget(&clock.budget)?;
+        self.check_budget(&clock.budget)?;
+        // Return freed `(shard, bytes)` from `tree.modify` so `Change::Put(prior.value)` and any
+        // removed `Head` are dropped (and leaf + head locks released) BEFORE refunding `budget`.
+        let charges = self.tree.modify(pool, d, key, |cell| {
             let mut heads = self.heads(key)?.lock();
             let Some(head) = heads.get_mut(key) else {
-                return Ok((Change::Keep, ()));
+                return Ok((Change::Keep, Vec::new()));
             };
             if head.writer != txn.id || head.older.is_empty() {
-                return Ok((Change::Keep, ()));
+                return Ok((Change::Keep, Vec::new()));
             }
             let prior = head.older.remove(0);
             head.writer = prior.written;
-            let prior_bytes = u64::try_from(prior.bytes()).unwrap_or(u64::MAX);
-            clock.budget.release_on(prior.shard, prior_bytes);
+            let mut charges = Vec::with_capacity(2);
+            charges.push((
+                prior.shard,
+                u64::try_from(prior.bytes()).unwrap_or(u64::MAX),
+            ));
             let change = if head.older.is_empty() && prior.written == 0 {
                 // No snapshot needs anything older: the row is as it was before any.
                 if let Some(gone) = heads.remove(key) {
-                    clock.budget.release_head(&gone, key.len());
+                    gone.push_charges(key.len(), &mut charges);
+                    drop(gone);
                 }
                 match (prior.value, cell) {
                     (Some(v), _) => Change::Put(v, Flags::default()),
@@ -2236,8 +2430,10 @@ impl VTree {
                     }),
                 }
             };
-            Ok((change, ()))
-        })
+            Ok((change, charges))
+        })?;
+        clock.budget.release_charges(&charges);
+        Ok(())
     }
 }
 
@@ -2247,12 +2443,18 @@ impl Drop for VTree {
             return;
         };
         for shard in &self.heads {
-            // Swap out the head map before releasing budget charges so no head-shard lock nests
-            // across `release_on` / `Source::give`.
+            // Drain the map and drop all keys, Heads, and Older payloads FIRST, then refund
+            // charges strictly outside head-shard locks.
             let drained = std::mem::take(&mut *shard.lock());
-            for (key, head) in drained {
-                budget.release_head(&head, key.len());
+            if drained.is_empty() {
+                continue;
             }
+            let mut charges = Vec::with_capacity(drained.len());
+            for (key, head) in &drained {
+                head.push_charges(key.len(), &mut charges);
+            }
+            drop(drained);
+            budget.release_charges(&charges);
         }
     }
 }
@@ -2551,12 +2753,13 @@ impl Versioned {
         d: &mut Descender,
         log: impl FnOnce(Ts, &[Op]) -> Result<()>,
     ) -> Result<Ts> {
+        txn.check_budget(&self.clock.budget)?;
         if let Err(e) = self.put_back_unwritten(&mut txn, d) {
             self.abort(txn, d)?;
             return Err(e);
         }
         let reads = std::mem::take(&mut txn.reads);
-        // The reads' charge moves to the kept commit, or is released here.
+        // The reads' charge moves to the kept commit, or is released here after dropping `reads`.
         let read_bytes = std::mem::take(&mut txn.read_bytes);
         let mut reached = false;
         let published = self.clock.commit(&txn, |ts, ops| {
@@ -2567,6 +2770,7 @@ impl Versioned {
             if !txn.changed.is_empty()
                 && self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen
             {
+                drop(reads);
                 self.clock.budget.release_on(txn.budget_shard, read_bytes);
                 return Err(LimboError::SchemaConflict);
             }
@@ -2574,6 +2778,7 @@ impl Versioned {
             let out_first = match self.validate(&txn, &reads, &recent, d) {
                 Ok(out_first) => out_first,
                 Err(e) => {
+                    drop(reads);
                     self.clock.budget.release_on(txn.budget_shard, read_bytes);
                     return Err(e);
                 }
@@ -2582,7 +2787,9 @@ impl Versioned {
             let kept = self.kept(&txn, reads, read_bytes, ts, out_first)?;
             if let Err(e) = log(ts, ops) {
                 if let Some(c) = kept {
-                    self.clock.budget.release(c.charge);
+                    let charge = c.charge;
+                    drop(c);
+                    self.clock.budget.release(charge);
                 }
                 return Err(e);
             }
@@ -2614,7 +2821,7 @@ impl Versioned {
                 }
             }
         }
-        self.clock.forget(&txn)?;
+        self.clock.forget(&mut txn)?;
         Ok(ts)
     }
 
@@ -2653,16 +2860,13 @@ impl Versioned {
     /// lost its read evidence (`T-G8.4.3`). Returns the transaction intact when it needs the
     /// full commit path. Otherwise it releases the snapshot, transaction state and read charge.
     pub fn end_unwritten(&self, mut txn: Txn) -> Result<Option<Txn>> {
+        txn.check_budget(&self.clock.budget)?;
         let validate_reads =
             self.validation == Validation::Ssi && (txn.reads.lost || !txn.reads.is_empty());
         if !txn.ops.is_empty() || !txn.changed.is_empty() || validate_reads {
             return Ok(Some(txn));
         }
-        txn.reads = Reads::default();
-        self.clock
-            .budget
-            .release_on(txn.budget_shard, std::mem::take(&mut txn.read_bytes));
-        self.clock.forget(&txn)?;
+        self.clock.forget(&mut txn)?;
         Ok(None)
     }
 
@@ -2679,6 +2883,7 @@ impl Versioned {
         from: Option<&[u8]>,
         to: Option<&[u8]>,
     ) -> Result<()> {
+        txn.check_budget(&self.clock.budget)?;
         if txn.rules.validation == Some(Validation::Snapshot) {
             return Ok(());
         }
@@ -2863,7 +3068,9 @@ impl Versioned {
         let oldest = self.clock.oldest_txn();
         while recent.front().is_some_and(|c| c.ts <= oldest) {
             if let Some(c) = recent.pop_front() {
-                self.clock.budget.release(c.charge);
+                let charge = c.charge;
+                drop(c);
+                self.clock.budget.release(charge);
             }
         }
     }
@@ -2881,9 +3088,15 @@ impl Versioned {
         out_first: Option<Ts>,
     ) -> Result<Option<Committed>> {
         let (keep, reads) = match self.validation {
-            Validation::Precision => (!txn.changed.is_empty(), Reads::default()),
+            Validation::Precision => {
+                drop(reads);
+                (!txn.changed.is_empty(), Reads::default())
+            }
             Validation::Ssi => (!txn.changed.is_empty() || !reads.is_empty(), reads),
-            Validation::Snapshot | Validation::Occ => (false, Reads::default()),
+            Validation::Snapshot | Validation::Occ => {
+                drop(reads);
+                (false, Reads::default())
+            }
         };
         let read_bytes = if keep && !reads.is_empty() {
             read_bytes
@@ -2908,6 +3121,7 @@ impl Versioned {
         ) {
             Ok(n) => n,
             Err(e) => {
+                drop(reads);
                 self.clock.budget.release_on(txn.budget_shard, read_bytes);
                 return Err(e);
             }
@@ -2930,13 +3144,14 @@ impl Versioned {
     }
 
     /// Rolls `txn` back: each row it changed as it was before, last change first.
-    pub fn abort(&self, txn: Txn, d: &mut Descender) -> Result<()> {
+    pub fn abort(&self, mut txn: Txn, d: &mut Descender) -> Result<()> {
+        txn.check_budget(&self.clock.budget)?;
         for (tree, key) in txn.changed.iter().rev() {
             self.tree(*tree)?
                 .restore(&self.pool, d, &self.clock, &txn, key)?;
         }
         self.clock.set_aborted(&txn)?;
-        self.clock.forget(&txn)
+        self.clock.forget(&mut txn)
     }
 
     /// Rolls `txn` back to `sp`, which stays good (SQLite's `ROLLBACK TO` keeps its savepoint):
@@ -2945,6 +3160,7 @@ impl Versioned {
     /// its redo record. A failure leaves `txn` to [`Versioned::abort`], which still finds every
     /// row it changed.
     pub fn rollback_to(&self, txn: &mut Txn, sp: Savepoint, d: &mut Descender) -> Result<()> {
+        txn.check_budget(&self.clock.budget)?;
         if sp.txn != txn.id || sp.ops > txn.ops.len() || sp.changed > txn.changed.len() {
             return Err(LimboError::InternalError(
                 "versioned storage: a savepoint not of this transaction, or rolled back past"
@@ -3019,21 +3235,25 @@ impl Versioned {
         for t in &self.live() {
             let mut ripe = Vec::new();
             for shard in &t.heads {
-                let mut heads = shard.lock();
-                for (key, head) in heads.iter_mut() {
-                    let cell = match self.clock.resolve(head.writer)? {
-                        Writer::Committed(ts) if ts <= lwm => {
-                            ripe.push(key.clone());
-                            continue;
-                        }
-                        Writer::Committed(ts) => Some(ts),
-                        Writer::Open(_) | Writer::Aborted => None,
-                    };
-                    head.prune(cell, &open, visible, &self.clock.budget);
+                let mut pruned_charges = Vec::new();
+                {
+                    let mut heads = shard.lock();
+                    for (key, head) in heads.iter_mut() {
+                        let cell = match self.clock.resolve(head.writer)? {
+                            Writer::Committed(ts) if ts <= lwm => {
+                                ripe.push(key.clone());
+                                continue;
+                            }
+                            Writer::Committed(ts) => Some(ts),
+                            Writer::Open(_) | Writer::Aborted => None,
+                        };
+                        head.prune(cell, &open, visible, &mut pruned_charges);
+                    }
                 }
+                self.clock.budget.release_charges(&pruned_charges);
             }
             for key in ripe {
-                let gone = t.tree.modify(&self.pool, d, &key, |cell| {
+                let (gone, removed_charges) = t.tree.modify(&self.pool, d, &key, |cell| {
                     let mut heads = t.heads(&key)?.lock();
                     let ripe = match heads.get(&key) {
                         Some(head) => {
@@ -3042,18 +3262,21 @@ impl Versioned {
                         None => false,
                     };
                     if !ripe {
-                        return Ok((Change::Keep, false));
+                        return Ok((Change::Keep, (false, Vec::new())));
                     }
+                    let mut charges = Vec::new();
                     if let Some(gone) = heads.remove(&key) {
-                        self.clock.budget.release_head(&gone, key.len());
+                        gone.push_charges(key.len(), &mut charges);
+                        drop(gone);
                     }
                     let change = match cell {
                         Some(c) if c.flags.removed => Change::Remove,
                         Some(_) => Change::Mark(Flags::default()),
                         None => Change::Keep,
                     };
-                    Ok((change, true))
+                    Ok((change, (true, charges)))
                 })?;
+                self.clock.budget.release_charges(&removed_charges);
                 if gone {
                     collected = collected.saturating_add(1);
                 }
@@ -3098,12 +3321,17 @@ impl Versioned {
 
 impl Drop for Versioned {
     fn drop(&mut self) {
-        // Release kept `Committed` charges before `Budget::drop` runs so any externally retained
-        // `Arc<VTree>` keeps only its own live `Head` + `Older` bytes charged to `Source`.
+        // Free kept `Committed` buffers FIRST, then release their charges, and drop non-retained
+        // `VTree` handles before `Budget::drop` runs so retained `Arc<VTree>` / `Txn` handles keep
+        // only their own live bytes charged to `Source`.
         let recent = std::mem::take(&mut *self.recent.lock());
-        for committed in recent {
-            self.clock.budget.release(committed.charge);
+        let charges: Vec<Charge> = recent.iter().map(|c| c.charge).collect();
+        drop(recent);
+        for charge in charges {
+            self.clock.budget.release(charge);
         }
+        let trees = std::mem::take(&mut *self.trees.write());
+        drop(trees);
     }
 }
 
@@ -4877,5 +5105,83 @@ mod tests {
         drop(v);
         assert_eq!(replacement.held(), 0);
         assert_eq!(initial.held(), 0);
+    }
+
+    /// W4-C3 R2 (`parked-waiter` refill): while a memory waiter is active (`enter_waiter()`),
+    /// `reserve_on` requests only the exact deficit (no speculative 2x doubling) AND an already
+    /// in-flight 2x refill whose waiter parks before shard commit immediately trims and returns
+    /// its leftover idle surplus to `Source::give` (zero hoarded credit!).
+    #[test]
+    fn w4_c3_r2_refill_never_hoards_surplus_while_waiter_is_parked() {
+        type OnceTakeHook = Box<dyn FnOnce(u64) + Send + Sync>;
+
+        struct HookSource {
+            inner: super::super::memory::Capped,
+            on_take: Mutex<Option<OnceTakeHook>>,
+        }
+        impl Source for HookSource {
+            fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+                let res = self.inner.take(what, bytes);
+                if res.is_ok() {
+                    if let Some(hook) = self.on_take.lock().take() {
+                        hook(bytes);
+                    }
+                }
+                res
+            }
+            fn give(&self, bytes: u64) {
+                self.inner.give(bytes);
+            }
+            fn room(&self) -> Result<u64> {
+                self.inner.room()
+            }
+        }
+
+        // Case 1: waiter enters DURING an in-flight 2x refill (`ask=1` acquires `more=4` when
+        // `credit=4, held=4`, cap=8). Upon shard commit, the 3 B surplus MUST be trimmed and
+        // returned immediately to `Source` so a parked waiter needing 3 B sees 3 B free!
+        let hook_src = Arc::new(HookSource {
+            inner: super::super::memory::Capped::new(8),
+            on_take: Mutex::new(None),
+        });
+        let src: Arc<dyn Source> = hook_src.clone();
+        let budget = Budget::shared_with_shards(src, 1);
+
+        assert_eq!(budget.reserve_on(0, "seed", 4).unwrap(), 4);
+        assert_eq!(
+            (budget.held(), budget.taken(), hook_src.inner.held()),
+            (4, 4, 4)
+        );
+
+        let parked_guard: Arc<Mutex<Option<memory::WaiterGuard>>> = Arc::new(Mutex::new(None));
+        let parked_slot = Arc::clone(&parked_guard);
+        *hook_src.on_take.lock() = Some(Box::new(move |bytes| {
+            // Confirm speculative 2x refill of 4 B was in flight before the waiter parked.
+            assert_eq!(bytes, 4);
+            *parked_slot.lock() = Some(memory::enter_waiter());
+        }));
+
+        assert_eq!(budget.reserve_on(0, "ask1", 1).unwrap(), 1);
+        assert_eq!(
+            (budget.held(), budget.taken(), hook_src.inner.held()),
+            (5, 5, 5),
+            "in-flight 2x refill must trim and return its 3 B surplus once waiter is active"
+        );
+        assert_eq!(hook_src.inner.room().unwrap(), 3);
+
+        // Case 2: subsequent `reserve_on` while waiter is STILL active requests exact deficit (1 B).
+        assert_eq!(budget.reserve_on(0, "ask1-while-waiting", 1).unwrap(), 1);
+        assert_eq!(
+            (budget.held(), budget.taken(), hook_src.inner.held()),
+            (6, 6, 6),
+            "reserve_on while waiter is active must not speculatively double"
+        );
+
+        drop(parked_guard.lock().take());
+        budget.release_on(0, 6);
+        assert_eq!(
+            (budget.held(), budget.taken(), hook_src.inner.held()),
+            (0, 0, 0)
+        );
     }
 }

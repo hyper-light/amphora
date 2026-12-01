@@ -3334,13 +3334,16 @@ mod tests {
         }
 
         /// Test source for the A/B rebuy harness: enforces the scenario's exact remaining `free`
-        /// allowance on column-copy uses (`"a column copy's ..."`) while letting the row engine's
-        /// own versions, commits, and read spans succeed (`cb4`: "a growing table's rows have room,
-        /// so its copy, not its rows, meets the cap").
+        /// allowance on column-copy uses (`"a column copy's ..."`) using `Copies::meter().held` as
+        /// the single source of truth (matching real `Capped` semantics when copies free memory,
+        /// without row-engine `give` calls inflating copy room) while letting the row engine's own
+        /// versions, commits, and read spans succeed (`cb4`: "a growing table's rows have room, so
+        /// its copy, not its rows, meets the cap").
         struct PressuredRoom {
             limit: u64,
             db_held: std::sync::atomic::AtomicU64,
-            copy_room: std::sync::atomic::AtomicU64,
+            copy_budget: std::sync::atomic::AtomicU64,
+            meter: std::sync::OnceLock<crate::sync::Weak<Metered>>,
         }
 
         impl PressuredRoom {
@@ -3348,19 +3351,30 @@ mod tests {
                 Self {
                     limit,
                     db_held: std::sync::atomic::AtomicU64::new(0),
-                    copy_room: std::sync::atomic::AtomicU64::new(limit),
+                    copy_budget: std::sync::atomic::AtomicU64::new(limit),
+                    meter: std::sync::OnceLock::new(),
                 }
             }
 
-            fn press(&self, free: u64, on: &Arc<crate::Connection>) {
+            fn bind(&self, copies: &Copies) {
+                let _ = self.meter.set(Arc::downgrade(&copies.meter));
+            }
+
+            fn copy_held(&self) -> u64 {
+                self.meter
+                    .get()
+                    .and_then(crate::sync::Weak::upgrade)
+                    .map_or(0, |m| m.meter.lock().held)
+            }
+
+            fn press(&self, free: u64, _on: &Arc<crate::Connection>) {
                 super::super::memory::reclaim_idle_credits();
-                let want = free.saturating_sub(copies(on).meter().held);
-                self.copy_room
-                    .store(want, std::sync::atomic::Ordering::Release);
+                self.copy_budget
+                    .store(free.min(self.limit), std::sync::atomic::Ordering::Release);
             }
 
             fn release_other(&self) {
-                self.copy_room
+                self.copy_budget
                     .store(self.limit, std::sync::atomic::Ordering::Release);
             }
         }
@@ -3369,20 +3383,17 @@ mod tests {
             fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
                 let limit = self.limit;
                 if what.starts_with("a column copy") {
-                    self.copy_room
-                        .try_update(
-                            std::sync::atomic::Ordering::AcqRel,
-                            std::sync::atomic::Ordering::Acquire,
-                            |rem| rem.checked_sub(bytes),
-                        )
-                        .map_err(|rem| {
-                            LimboError::MemoryBudget(Box::new(crate::BudgetFull {
-                                what,
-                                asked: bytes,
-                                held: limit.saturating_sub(rem),
-                                limit,
-                            }))
-                        })?;
+                    let budget = self.copy_budget.load(std::sync::atomic::Ordering::Acquire);
+                    let held = self.copy_held();
+                    if held.checked_add(bytes).is_none_or(|after| after > budget) {
+                        let rem = budget.saturating_sub(held);
+                        return Err(LimboError::MemoryBudget(Box::new(crate::BudgetFull {
+                            what,
+                            asked: bytes,
+                            held: limit.saturating_sub(rem),
+                            limit,
+                        })));
+                    }
                 }
                 self.db_held
                     .try_update(
@@ -3410,7 +3421,8 @@ mod tests {
             }
 
             fn room(&self) -> Result<u64> {
-                Ok(self.copy_room.load(std::sync::atomic::Ordering::Acquire))
+                let budget = self.copy_budget.load(std::sync::atomic::Ordering::Acquire);
+                Ok(budget.saturating_sub(self.copy_held()))
             }
         }
 
@@ -3418,6 +3430,7 @@ mod tests {
             let room = Arc::new(PressuredRoom::new(u64::MAX / 2));
             let shared: Arc<dyn Source> = room.clone();
             let (_a, on) = connect_in(Some(shared));
+            room.bind(copies(&on));
             let (_b, off) = plain();
             copies(&on).set_rebuy(rebuy);
             for (c, declared) in [(&on, true), (&off, false)] {
