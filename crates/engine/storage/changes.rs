@@ -26,6 +26,8 @@ pub(crate) struct ChangeLog {
     floor: u64,
     /// The frame the next append is expected at.
     next: u64,
+    /// Highest frame through which `frame_cache` has already been pruned in this generation.
+    pruned_horizon: u64,
 }
 
 impl Default for ChangeLog {
@@ -34,6 +36,7 @@ impl Default for ChangeLog {
             entries: VecDeque::new(),
             floor: 0,
             next: 1,
+            pruned_horizon: 0,
         }
     }
 }
@@ -65,9 +68,21 @@ impl ChangeLog {
         while self.entries.back().is_some_and(|&(f, _)| f >= frame) {
             self.entries.pop_back();
         }
-        self.floor = self.floor.min(frame.saturating_sub(1));
+        let before = frame.saturating_sub(1);
+        self.floor = self.floor.min(before);
         self.next = self.next.min(frame);
+        self.pruned_horizon = self.pruned_horizon.min(before);
         self.maybe_shrink();
+    }
+
+    /// Highest frame through which `frame_cache` has already been pruned in this generation.
+    pub(crate) fn pruned_horizon(&self) -> u64 {
+        self.pruned_horizon
+    }
+
+    /// Records that `frame_cache` has been pruned through at least `frame`.
+    pub(crate) fn advance_pruned_horizon(&mut self, frame: u64) {
+        self.pruned_horizon = self.pruned_horizon.max(frame);
     }
 
     /// Drops frames up through `frame` (already backfilled and below every active reader's mark),
@@ -334,5 +349,23 @@ mod tests {
         // Reset releases backing capacity completely.
         log.reset();
         assert_eq!(log.entries.capacity(), 0);
+        assert_eq!(log.pruned_horizon(), 0);
+    }
+
+    #[test]
+    fn pruned_horizon_advances_clamps_on_drop_from_and_resets() {
+        let mut log = ChangeLog::default();
+        assert_eq!(log.pruned_horizon(), 0);
+        for frame in 1..=10u64 {
+            one(&mut log, frame, frame);
+        }
+        log.advance_pruned_horizon(6);
+        assert_eq!(log.pruned_horizon(), 6);
+        log.advance_pruned_horizon(4);
+        assert_eq!(log.pruned_horizon(), 6);
+        log.drop_from(5);
+        assert_eq!(log.pruned_horizon(), 4);
+        log.reset();
+        assert_eq!(log.pruned_horizon(), 0);
     }
 }
