@@ -254,7 +254,7 @@ class SuiteTableAndBestOfAmphoraPgTest(unittest.TestCase):
             ],
         )
         suite_out = self.run_script(SUITE_TABLE, [suite_path])
-        self.assertIn("memory 162.4 MB", suite_out)
+        self.assertIn("footprint 162.4 MB", suite_out)
 
         k0_path = self.write_jsonl(
             "k0_mem.jsonl",
@@ -269,6 +269,7 @@ class SuiteTableAndBestOfAmphoraPgTest(unittest.TestCase):
             ],
         )
         k0_out = self.run_script(BEST_OF, ["--k0", k0_path])
+        self.assertIn("footprint MB", k0_out)
         self.assertIn("| postgres | 1 | 5,000 | 1.00 | 2.00 | 0.500 | 3.00 | 172 |", k0_out)
 
     def test_memory_summary_linux_total_rss_and_legacy_docker_cgroup(self):
@@ -290,7 +291,7 @@ class SuiteTableAndBestOfAmphoraPgTest(unittest.TestCase):
                     server_mem_held_peak_mb=250.0,
                     report_extra={
                         "rss_max_mb": 10.0,
-                        "total_rss_max_mb": 10.0,
+                        "total_rss_max_mb": None,
                         "total_footprint_peak_mb": None,
                     },
                 ),
@@ -298,8 +299,8 @@ class SuiteTableAndBestOfAmphoraPgTest(unittest.TestCase):
         )
         suite_out = self.run_script(SUITE_TABLE, [linux_suite])
         self.assertIn("- postgres: ", suite_out)
-        self.assertIn("memory 145.5 MB", suite_out)
-        self.assertIn("memory 250.0 MB", suite_out)
+        self.assertIn("RSS 145.5 MB", suite_out)
+        self.assertIn("RSS 260.0 MB", suite_out)
 
         k0_path = self.write_jsonl(
             "k0_linux_docker.jsonl",
@@ -318,6 +319,7 @@ class SuiteTableAndBestOfAmphoraPgTest(unittest.TestCase):
             ],
         )
         k0_out = self.run_script(BEST_OF, ["--k0", k0_path])
+        self.assertIn("RSS MB", k0_out)
         self.assertIn("| postgres | 1 | 5,000 | 1.00 | 2.00 | 0.500 | 3.00 | 150 |", k0_out)
         self.assertIn("| mysql | 1 | 4,000 | 1.00 | 2.00 | 0.500 | 3.00 | 310 |", k0_out)
 
@@ -351,6 +353,222 @@ class SuiteTableAndBestOfAmphoraPgTest(unittest.TestCase):
         out = self.run_script(SUITE_TABLE, [path])
         self.assertIn("| pg_only_op | unsupported | 0/s (longest 5.0 s) | 100/s p99 0.2 | 0x (none answered in the window) |", out)
         self.assertIn("| cant_op | unsupported | unsupported | 100/s p99 0.2 | Amphora can't |", out)
+
+    def test_best_of_and_suite_table_never_mix_footprint_and_container_rss(self):
+        # Mirrors rev-w3f3-claude/best_of_mixed_metric.py: the exact same client process
+        # (footprint_peak_mb=13.7, rss_max_mb=49.8) emitted as a native run and as a container
+        # run with server_mem_held_peak_mb=0.0 must report the same RSS measure in one table.
+        k0_native = k0_record(
+            "native-embedded",
+            9577.0,
+            rss_max_mb=49.8,
+            footprint_peak_mb=13.7,
+            total_rss_max_mb=49.8,
+            total_footprint_peak_mb=13.7,
+        )
+        k0_container = {
+            **k0_record(
+                "container-server",
+                9577.0,
+                rss_max_mb=49.8,
+                footprint_peak_mb=13.7,
+                total_rss_max_mb=None,
+                total_footprint_peak_mb=None,
+            ),
+            "server_mem_held_peak_mb": 0.0,
+        }
+        k0_path = self.write_jsonl("k0_mixed_metric.jsonl", [k0_native, k0_container])
+        k0_out = self.run_script(BEST_OF, ["--k0", k0_path])
+        self.assertIn("RSS MB", k0_out)
+        self.assertNotIn("footprint MB", k0_out)
+        k0_mem = {
+            line.split("|")[1].strip(): line.split("|")[-2].strip()
+            for line in k0_out.splitlines()
+            if line.startswith("| native-embedded") or line.startswith("| container-server")
+        }
+        self.assertEqual(k0_mem, {"native-embedded": "50", "container-server": "50"})
+
+        # Exact shape of rev-w3f3-claude/best_of_mixed_metric.py: unwrapped native report
+        # paired with a wrapped container record whose inner report also has total_footprint_peak_mb.
+        raw_rep = {
+            "target": "native-embedded",
+            "write_events_per_s": 9577.0,
+            "write_ms": {"p99": 0.896, "p999": 12.032},
+            "read_ms": {"p99": 2.56},
+            "search_ms": {"p50": 8.96},
+            "rss_max_mb": 49.8,
+            "footprint_peak_mb": 13.7,
+            "total_rss_max_mb": 49.8,
+            "total_footprint_peak_mb": 13.7,
+        }
+        unwrapped_mixed_path = self.write_jsonl(
+            "k0_mixed_unwrapped.jsonl",
+            [
+                raw_rep,
+                {
+                    "report": {**raw_rep, "target": "container-server"},
+                    "server_mem_held_peak_mb": 0.0,
+                },
+            ],
+        )
+        unwrapped_out = self.run_script(BEST_OF, ["--k0", unwrapped_mixed_path])
+        self.assertIn("RSS MB", unwrapped_out)
+        unwrapped_mem = {
+            line.split("|")[1].strip(): line.split("|")[-2].strip()
+            for line in unwrapped_out.splitlines()
+            if line.startswith("| native-embedded") or line.startswith("| container-server")
+        }
+        self.assertEqual(unwrapped_mem, {"native-embedded": "50", "container-server": "50"})
+
+        suite_mixed = self.write_jsonl(
+            "suite_mixed_metric.jsonl",
+            [
+                suite_record(
+                    "native-embedded",
+                    [op_result("point_pk", 100.0)],
+                    report_extra={
+                        "rss_max_mb": 49.8,
+                        "footprint_peak_mb": 13.7,
+                        "total_rss_max_mb": 49.8,
+                        "total_footprint_peak_mb": 13.7,
+                    },
+                ),
+                suite_record(
+                    "container-server",
+                    [op_result("point_pk", 100.0)],
+                    server_mem_held_peak_mb=0.0,
+                    report_extra={
+                        "rss_max_mb": 49.8,
+                        "footprint_peak_mb": 13.7,
+                        "total_rss_max_mb": None,
+                        "total_footprint_peak_mb": None,
+                    },
+                ),
+            ],
+        )
+        suite_out = self.run_script(SUITE_TABLE, [suite_mixed])
+        self.assertIn("- native-embedded: ", suite_out)
+        self.assertIn("- container-server: ", suite_out)
+        native_line = next(l for l in suite_out.splitlines() if l.startswith("- native-embedded:"))
+        container_line = next(l for l in suite_out.splitlines() if l.startswith("- container-server:"))
+        self.assertIn("RSS 49.8 MB", native_line)
+        self.assertIn("RSS 49.8 MB", container_line)
+
+    def test_best_of_and_suite_table_unmeasured_external_server_fails_closed(self):
+        # External server run without --server-pids emits total_* = null while keeping client
+        # rss_max_mb; table scripts must never misreport that client-only figure as total memory.
+        k0_path = self.write_jsonl(
+            "k0_unmeasured_server.jsonl",
+            [
+                k0_record(
+                    "amphora",
+                    10000.0,
+                    rss_max_mb=40.0,
+                    total_rss_max_mb=40.0,
+                    total_footprint_peak_mb=14.0,
+                ),
+                k0_record(
+                    "postgres",
+                    9000.0,
+                    rss_max_mb=49.8,
+                    footprint_peak_mb=13.7,
+                    total_rss_max_mb=None,
+                    total_footprint_peak_mb=None,
+                ),
+            ],
+        )
+        k0_out = self.run_script(BEST_OF, ["--k0", k0_path])
+        self.assertIn("footprint MB", k0_out)
+        self.assertIn("| amphora | 1 | 10,000 | 1.00 | 2.00 | 0.500 | 3.00 | 14 |", k0_out)
+        self.assertIn("| postgres | 1 | 9,000 | 1.00 | 2.00 | 0.500 | 3.00 | - |", k0_out)
+
+        suite_path = self.write_jsonl(
+            "suite_unmeasured_server.jsonl",
+            [
+                suite_record(
+                    "amphora",
+                    [op_result("point_pk", 100.0)],
+                    report_extra={
+                        "rss_max_mb": 40.0,
+                        "total_rss_max_mb": 40.0,
+                        "total_footprint_peak_mb": 14.0,
+                    },
+                ),
+                suite_record(
+                    "postgres",
+                    [op_result("point_pk", 90.0)],
+                    report_extra={
+                        "rss_max_mb": 49.8,
+                        "footprint_peak_mb": 13.7,
+                        "total_rss_max_mb": None,
+                        "total_footprint_peak_mb": None,
+                    },
+                ),
+            ],
+        )
+        suite_out = self.run_script(SUITE_TABLE, [suite_path])
+        amphora_line = next(l for l in suite_out.splitlines() if l.startswith("- amphora:"))
+        pg_line = next(l for l in suite_out.splitlines() if l.startswith("- postgres:"))
+        self.assertIn("footprint 14.0 MB", amphora_line)
+        self.assertIn("footprint –", pg_line)
+        self.assertNotIn("49.8", pg_line)
+        self.assertNotIn("13.7", pg_line)
+
+    def test_best_of_and_suite_table_mixed_macos_and_linux_rows_use_rss(self):
+        # Mixing a macOS run (total_footprint_peak_mb present) with a Linux run
+        # (total_footprint_peak_mb = None, total_rss_max_mb present) must pick RSS for every row.
+        k0_path = self.write_jsonl(
+            "k0_macos_linux.jsonl",
+            [
+                k0_record(
+                    "amphora",
+                    10000.0,
+                    rss_max_mb=49.8,
+                    total_rss_max_mb=49.8,
+                    total_footprint_peak_mb=13.7,
+                ),
+                k0_record(
+                    "postgres",
+                    9000.0,
+                    rss_max_mb=12.0,
+                    total_rss_max_mb=150.0,
+                    total_footprint_peak_mb=None,
+                ),
+            ],
+        )
+        k0_out = self.run_script(BEST_OF, ["--k0", k0_path])
+        self.assertIn("RSS MB", k0_out)
+        self.assertIn("| amphora | 1 | 10,000 | 1.00 | 2.00 | 0.500 | 3.00 | 50 |", k0_out)
+        self.assertIn("| postgres | 1 | 9,000 | 1.00 | 2.00 | 0.500 | 3.00 | 150 |", k0_out)
+
+        suite_path = self.write_jsonl(
+            "suite_macos_linux.jsonl",
+            [
+                suite_record(
+                    "amphora",
+                    [op_result("point_pk", 100.0)],
+                    report_extra={
+                        "rss_max_mb": 49.8,
+                        "total_rss_max_mb": 49.8,
+                        "total_footprint_peak_mb": 13.7,
+                    },
+                ),
+                suite_record(
+                    "postgres",
+                    [op_result("point_pk", 90.0)],
+                    report_extra={
+                        "rss_max_mb": 12.0,
+                        "total_rss_max_mb": 150.0,
+                        "total_footprint_peak_mb": None,
+                    },
+                ),
+            ],
+        )
+        suite_out = self.run_script(SUITE_TABLE, [suite_path])
+        amphora_line = next(l for l in suite_out.splitlines() if l.startswith("- amphora:"))
+        pg_line = next(l for l in suite_out.splitlines() if l.startswith("- postgres:"))
+        self.assertIn("RSS 49.8 MB", amphora_line)
+        self.assertIn("RSS 150.0 MB", pg_line)
 
 
 if __name__ == "__main__":

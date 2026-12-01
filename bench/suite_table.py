@@ -15,13 +15,33 @@ def is_amphora_target(target):
     return target in AMPHORA_TARGETS
 
 
-def reported_memory_mb(r, rep):
-    if r.get("server_mem_held_peak_mb") is not None:
-        return r["server_mem_held_peak_mb"]
-    for key in ("total_footprint_peak_mb", "total_rss_max_mb", "rss_max_mb"):
-        if rep.get(key) is not None:
-            return rep[key]
-    return None
+def memory_readings(r, rep):
+    """Return `(footprint_mb, rss_mb, is_container)` for one suite run record.
+
+    Container-measured runs (`server_mem_held_peak_mb` present) report RSS + cgroup anon/shmem,
+    never macOS `phys_footprint`. Native runs report `total_footprint_peak_mb` / `total_rss_max_mb`
+    when emitted; an explicit `"total_rss_max_mb": null` (external server without `--server-pids`)
+    fails closed to `None` instead of falling back to client-only `rss_max_mb`. Legacy records
+    predating `total_rss_max_mb` fall back to `rss_max_mb`.
+    """
+    held = r.get("server_mem_held_peak_mb")
+    if held is not None:
+        return None, round((rep.get("rss_max_mb") or 0.0) + held, 1), True
+    footprint = rep.get("total_footprint_peak_mb")
+    if "total_rss_max_mb" in rep:
+        rss = rep.get("total_rss_max_mb")
+    else:
+        rss = rep.get("rss_max_mb")
+    return footprint, rss, False
+
+
+def choose_memory_measure(readings):
+    """Select one consistent memory measure across all rows in a summary."""
+    any_container = any(is_container for _, _, is_container in readings)
+    with_mem = [(fp, rss) for fp, rss, _ in readings if fp is not None or rss is not None]
+    if not any_container and with_mem and all(fp is not None for fp, _ in with_mem):
+        return "footprint"
+    return "rss"
 
 
 def value(x):
@@ -66,10 +86,15 @@ def main(argv=None):
     ops = list(dict.fromkeys(op for op, _ in cells))
     clients = sorted({c for _, c in cells})
 
+    readings = {t: memory_readings(r, rep) for t, (r, rep) in runs.items()}
+    measure = choose_memory_measure(readings.values())
+    measure_label = "footprint" if measure == "footprint" else "RSS"
     for t, (r, rep) in runs.items():
-        mem = reported_memory_mb(r, rep)
+        fp_mb, rss_mb, _ = readings[t]
+        mem = fp_mb if measure == "footprint" else rss_mb
+        mem_text = f"{measure_label} {mem} MB" if mem is not None else f"{measure_label} –"
         settle = f" + settle {rep['settle_s']:.1f} s" if "settle_s" in rep else ""
-        print(f"- {t}: load {r.get('load_before')}–{r.get('load_after')}, items {rep['items']}, load {rep['load_s']:.1f} s + index {rep.get('index_s', 0):.1f} s{settle}, memory {mem} MB, commit {str(r.get('commit'))[:7]}")
+        print(f"- {t}: load {r.get('load_before')}–{r.get('load_after')}, items {rep['items']}, load {rep['load_s']:.1f} s + index {rep.get('index_s', 0):.1f} s{settle}, {mem_text}, commit {str(r.get('commit'))[:7]}")
     print()
     losses = []
     for c in clients:

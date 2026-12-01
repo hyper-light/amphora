@@ -17,7 +17,9 @@
 //!
 //! Every run starts from empty tables, dropped and made again (the events' ids repeat from run to
 //! run). A client a pool thread at most, kept in a pool as `vanilla.rs` keeps its connections, each
-//! with the workload's statements prepared on it.
+//! with its single-row workload statements prepared on connect and its multi-row `UNNEST`
+//! statements prepared lazily on the first multi-row write so engines without multi-arg `UNNEST`
+//! array casts never fail `--batch 1` on connect.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -229,6 +231,54 @@ fn execute_single_event<G: GenericClient>(
     Ok(())
 }
 
+/// Columnar arrays bound to [`EVENT_UPSERT_BATCH`]'s `UNNEST($1..$8)` parameters.
+struct EventBatchColumns<'a> {
+    sessions: Vec<&'a str>,
+    ids: Vec<&'a str>,
+    seqs: Vec<i64>,
+    ats: Vec<i64>,
+    kinds: Vec<&'a str>,
+    texts: Vec<&'a str>,
+    bodies: Vec<&'a str>,
+    revs: Vec<i64>,
+}
+
+impl<'a> EventBatchColumns<'a> {
+    fn from_events(events: &'a [Event], kept: &[usize], rev_base: u64) -> anyhow::Result<Self> {
+        let cap = kept.len();
+        let mut cols = Self {
+            sessions: Vec::with_capacity(cap),
+            ids: Vec::with_capacity(cap),
+            seqs: Vec::with_capacity(cap),
+            ats: Vec::with_capacity(cap),
+            kinds: Vec::with_capacity(cap),
+            texts: Vec::with_capacity(cap),
+            bodies: Vec::with_capacity(cap),
+            revs: Vec::with_capacity(cap),
+        };
+
+        for &idx in kept {
+            let e = events
+                .get(idx)
+                .ok_or_else(|| anyhow::anyhow!("deduplicated event index out of range"))?;
+            let rev_u64 = rev_base
+                .checked_add(u64::try_from(idx)?)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| anyhow::anyhow!("PostgreSQL event rev overflow"))?;
+            cols.sessions.push(e.session.as_str());
+            cols.ids.push(e.id.as_str());
+            cols.seqs.push(i64::try_from(e.seq)?);
+            cols.ats.push(e.at);
+            cols.kinds.push(e.kind);
+            cols.texts.push(e.text.as_str());
+            cols.bodies.push(e.body.as_str());
+            cols.revs.push(i64::try_from(rev_u64)?);
+        }
+
+        Ok(cols)
+    }
+}
+
 fn execute_batch_events<G: GenericClient>(
     client: &mut G,
     stmt: &Statement,
@@ -236,50 +286,121 @@ fn execute_batch_events<G: GenericClient>(
     kept: &[usize],
     rev_base: u64,
 ) -> anyhow::Result<()> {
-    let cap = kept.len();
-    let mut sessions: Vec<&str> = Vec::with_capacity(cap);
-    let mut ids: Vec<&str> = Vec::with_capacity(cap);
-    let mut seqs: Vec<i64> = Vec::with_capacity(cap);
-    let mut ats: Vec<i64> = Vec::with_capacity(cap);
-    let mut kinds: Vec<&str> = Vec::with_capacity(cap);
-    let mut texts: Vec<&str> = Vec::with_capacity(cap);
-    let mut bodies: Vec<&str> = Vec::with_capacity(cap);
-    let mut revs: Vec<i64> = Vec::with_capacity(cap);
-
-    for &idx in kept {
-        let e = events
-            .get(idx)
-            .ok_or_else(|| anyhow::anyhow!("deduplicated event index out of range"))?;
-        let rev_u64 = rev_base
-            .checked_add(u64::try_from(idx)?)
-            .and_then(|v| v.checked_add(1))
-            .ok_or_else(|| anyhow::anyhow!("PostgreSQL event rev overflow"))?;
-        sessions.push(e.session.as_str());
-        ids.push(e.id.as_str());
-        seqs.push(i64::try_from(e.seq)?);
-        ats.push(e.at);
-        kinds.push(e.kind);
-        texts.push(e.text.as_str());
-        bodies.push(e.body.as_str());
-        revs.push(i64::try_from(rev_u64)?);
-    }
-
+    let cols = EventBatchColumns::from_events(events, kept, rev_base)?;
     client.execute(
         stmt,
-        &[&sessions, &ids, &seqs, &ats, &kinds, &texts, &bodies, &revs],
+        &[
+            &cols.sessions,
+            &cols.ids,
+            &cols.seqs,
+            &cols.ats,
+            &cols.kinds,
+            &cols.texts,
+            &cols.bodies,
+            &cols.revs,
+        ],
     )?;
     Ok(())
+}
+
+fn get_or_prepare<'a, S, E>(
+    slot: &'a mut Option<S>,
+    sql: &str,
+    prepare: impl FnOnce(&str) -> Result<S, E>,
+) -> Result<&'a S, E> {
+    let stmt = match slot.take() {
+        Some(existing) => existing,
+        None => prepare(sql)?,
+    };
+    Ok(&*slot.insert(stmt))
+}
+
+enum BatchOrSingle<'a, S> {
+    Single(&'a S),
+    Batch(&'a S),
+}
+
+enum PreparedWrite<'a, S> {
+    AutocommitSingleEvent(&'a S),
+    AutocommitBatchEvents(&'a S),
+    Transaction {
+        sessions: BatchOrSingle<'a, S>,
+        events: BatchOrSingle<'a, S>,
+    },
+}
+
+/// Workload statements on one PostgreSQL connection.
+///
+/// Single-row statements are prepared eagerly on connect; multi-row `UNNEST` statements are
+/// prepared lazily on the first write plan that requires them so `--batch 1` runs on engines
+/// without multi-argument `UNNEST` array casts (e.g. CedarDB) never fail on connect.
+struct Prepared<S> {
+    session_upsert: S,
+    session_upsert_batch: Option<S>,
+    event_upsert: S,
+    event_upsert_batch: Option<S>,
+    last: S,
+    search: S,
+}
+
+impl<S> Prepared<S> {
+    fn init<E>(mut prepare: impl FnMut(&str) -> Result<S, E>) -> Result<Self, E> {
+        Ok(Self {
+            session_upsert: prepare(SESSION_UPSERT)?,
+            session_upsert_batch: None,
+            event_upsert: prepare(EVENT_UPSERT)?,
+            event_upsert_batch: None,
+            last: prepare(EVENTS_LAST)?,
+            search: prepare(SEARCH)?,
+        })
+    }
+
+    fn prepare_for_plan<E>(
+        &mut self,
+        plan: WritePlan,
+        mut prepare: impl FnMut(&str) -> Result<S, E>,
+    ) -> Result<PreparedWrite<'_, S>, E> {
+        match plan {
+            WritePlan::AutocommitSingleEvent => {
+                Ok(PreparedWrite::AutocommitSingleEvent(&self.event_upsert))
+            }
+            WritePlan::AutocommitBatchEvents => {
+                let stmt =
+                    get_or_prepare(&mut self.event_upsert_batch, EVENT_UPSERT_BATCH, prepare)?;
+                Ok(PreparedWrite::AutocommitBatchEvents(stmt))
+            }
+            WritePlan::Transaction {
+                batch_sessions,
+                batch_events,
+            } => {
+                let sessions = if batch_sessions {
+                    BatchOrSingle::Batch(get_or_prepare(
+                        &mut self.session_upsert_batch,
+                        SESSION_UPSERT_BATCH,
+                        &mut prepare,
+                    )?)
+                } else {
+                    BatchOrSingle::Single(&self.session_upsert)
+                };
+                let events = if batch_events {
+                    BatchOrSingle::Batch(get_or_prepare(
+                        &mut self.event_upsert_batch,
+                        EVENT_UPSERT_BATCH,
+                        &mut prepare,
+                    )?)
+                } else {
+                    BatchOrSingle::Single(&self.event_upsert)
+                };
+                Ok(PreparedWrite::Transaction { sessions, events })
+            }
+        }
+    }
 }
 
 /// A client with the workload's statements prepared on it.
 struct Conn {
     client: Client,
-    session_upsert: Statement,
-    session_upsert_batch: Statement,
-    event_upsert: Statement,
-    event_upsert_batch: Statement,
-    last: Statement,
-    search: Statement,
+    stmts: Prepared<Statement>,
 }
 
 pub struct Pg {
@@ -341,15 +462,8 @@ impl Pg {
     }
 
     fn prepare(mut client: Client) -> anyhow::Result<Conn> {
-        Ok(Conn {
-            session_upsert: client.prepare(SESSION_UPSERT)?,
-            session_upsert_batch: client.prepare(SESSION_UPSERT_BATCH)?,
-            event_upsert: client.prepare(EVENT_UPSERT)?,
-            event_upsert_batch: client.prepare(EVENT_UPSERT_BATCH)?,
-            last: client.prepare(EVENTS_LAST)?,
-            search: client.prepare(SEARCH)?,
-            client,
-        })
+        let stmts = Prepared::init(|sql| client.prepare(sql))?;
+        Ok(Conn { client, stmts })
     }
 
     fn connection(&self) -> anyhow::Result<Conn> {
@@ -404,8 +518,11 @@ impl Blocking for Pg {
 
         let mut c = self.connection()?;
         let done = (|| -> anyhow::Result<()> {
-            match plan {
-                WritePlan::AutocommitSingleEvent => {
+            let prepared = c
+                .stmts
+                .prepare_for_plan(plan, |sql| c.client.prepare(sql))?;
+            match prepared {
+                PreparedWrite::AutocommitSingleEvent(stmt) => {
                     let idx = *kept
                         .first()
                         .ok_or_else(|| anyhow::anyhow!("missing event index"))?;
@@ -416,58 +533,51 @@ impl Blocking for Pg {
                         .checked_add(u64::try_from(idx)?)
                         .and_then(|v| v.checked_add(1))
                         .ok_or_else(|| anyhow::anyhow!("PostgreSQL event rev overflow"))?;
-                    execute_single_event(&mut c.client, &c.event_upsert, e, i64::try_from(rev_u64)?)
+                    execute_single_event(&mut c.client, stmt, e, i64::try_from(rev_u64)?)
                 }
-                WritePlan::AutocommitBatchEvents => execute_batch_events(
-                    &mut c.client,
-                    &c.event_upsert_batch,
-                    events,
-                    &kept,
-                    event_rev_base,
-                ),
-                WritePlan::Transaction {
-                    batch_sessions,
-                    batch_events,
+                PreparedWrite::AutocommitBatchEvents(stmt) => {
+                    execute_batch_events(&mut c.client, stmt, events, &kept, event_rev_base)
+                }
+                PreparedWrite::Transaction {
+                    sessions,
+                    events: event_stmt,
                 } => {
                     let mut tx = c.client.transaction()?;
-                    if batch_sessions {
-                        execute_batch_sessions(
-                            &mut tx,
-                            &c.session_upsert_batch,
-                            &new,
-                            session_rev_base,
-                        )?;
-                    } else if let Some(session) = new.first() {
-                        let rev_u64 = session_rev_base
-                            .checked_add(1)
-                            .ok_or_else(|| anyhow::anyhow!("PostgreSQL session rev overflow"))?;
-                        execute_single_session(
-                            &mut tx,
-                            &c.session_upsert,
-                            session,
-                            i64::try_from(rev_u64)?,
-                        )?;
+                    match sessions {
+                        BatchOrSingle::Batch(stmt) => {
+                            execute_batch_sessions(&mut tx, stmt, &new, session_rev_base)?;
+                        }
+                        BatchOrSingle::Single(stmt) => {
+                            if let Some(session) = new.first() {
+                                let rev_u64 = session_rev_base.checked_add(1).ok_or_else(|| {
+                                    anyhow::anyhow!("PostgreSQL session rev overflow")
+                                })?;
+                                execute_single_session(
+                                    &mut tx,
+                                    stmt,
+                                    session,
+                                    i64::try_from(rev_u64)?,
+                                )?;
+                            }
+                        }
                     }
-                    if batch_events {
-                        execute_batch_events(
-                            &mut tx,
-                            &c.event_upsert_batch,
-                            events,
-                            &kept,
-                            event_rev_base,
-                        )?;
-                    } else {
-                        let idx = *kept
-                            .first()
-                            .ok_or_else(|| anyhow::anyhow!("missing event index"))?;
-                        let e = events
-                            .get(idx)
-                            .ok_or_else(|| anyhow::anyhow!("event index out of range"))?;
-                        let rev_u64 = event_rev_base
-                            .checked_add(u64::try_from(idx)?)
-                            .and_then(|v| v.checked_add(1))
-                            .ok_or_else(|| anyhow::anyhow!("PostgreSQL event rev overflow"))?;
-                        execute_single_event(&mut tx, &c.event_upsert, e, i64::try_from(rev_u64)?)?;
+                    match event_stmt {
+                        BatchOrSingle::Batch(stmt) => {
+                            execute_batch_events(&mut tx, stmt, events, &kept, event_rev_base)?;
+                        }
+                        BatchOrSingle::Single(stmt) => {
+                            let idx = *kept
+                                .first()
+                                .ok_or_else(|| anyhow::anyhow!("missing event index"))?;
+                            let e = events
+                                .get(idx)
+                                .ok_or_else(|| anyhow::anyhow!("event index out of range"))?;
+                            let rev_u64 = event_rev_base
+                                .checked_add(u64::try_from(idx)?)
+                                .and_then(|v| v.checked_add(1))
+                                .ok_or_else(|| anyhow::anyhow!("PostgreSQL event rev overflow"))?;
+                            execute_single_event(&mut tx, stmt, e, i64::try_from(rev_u64)?)?;
+                        }
                     }
                     tx.commit()?;
                     Ok(())
@@ -483,7 +593,7 @@ impl Blocking for Pg {
         let done = (|| -> anyhow::Result<usize> {
             let rows = c
                 .client
-                .query(&c.last, &[&session, &i64::try_from(limit)?])?;
+                .query(&c.stmts.last, &[&session, &i64::try_from(limit)?])?;
             // Every column taken, as a reader of the page would (the store builds its rows).
             for r in &rows {
                 let row: EventRow = (
@@ -512,7 +622,10 @@ impl Blocking for Pg {
         let mut c = self.connection()?;
         let done = (|| -> anyhow::Result<usize> {
             Ok(c.client
-                .query(&c.search, &[&format!("%{word}%"), &i64::try_from(limit)?])?
+                .query(
+                    &c.stmts.search,
+                    &[&format!("%{word}%"), &i64::try_from(limit)?],
+                )?
                 .len())
         })();
         self.give(c);
@@ -587,5 +700,209 @@ mod tests {
                 batch_events: true,
             })
         );
+    }
+
+    #[test]
+    fn lazy_batch_statements_are_deferred_until_multi_row_writes() {
+        // An engine that rejects multi-argument UNNEST array casts must still connect and run
+        // every `--batch 1` write plan cleanly.
+        let reject_unnest = |sql: &str| -> Result<String, &'static str> {
+            if sql.contains("UNNEST") {
+                Err("UNNEST unsupported")
+            } else {
+                Ok(sql.to_owned())
+            }
+        };
+        let mut limited = Prepared::init(reject_unnest).unwrap();
+        assert!(limited.session_upsert_batch.is_none());
+        assert!(limited.event_upsert_batch.is_none());
+        assert!(matches!(
+            limited
+                .prepare_for_plan(plan_write(1, 1).unwrap(), reject_unnest)
+                .unwrap(),
+            PreparedWrite::Transaction {
+                sessions: BatchOrSingle::Single(_),
+                events: BatchOrSingle::Single(_),
+            }
+        ));
+        assert!(matches!(
+            limited
+                .prepare_for_plan(plan_write(0, 1).unwrap(), reject_unnest)
+                .unwrap(),
+            PreparedWrite::AutocommitSingleEvent(_)
+        ));
+        assert!(
+            limited
+                .prepare_for_plan(plan_write(0, 2).unwrap(), reject_unnest)
+                .is_err()
+        );
+        assert!(limited.event_upsert_batch.is_none());
+        assert!(
+            limited
+                .prepare_for_plan(plan_write(2, 2).unwrap(), reject_unnest)
+                .is_err()
+        );
+        assert!(limited.session_upsert_batch.is_none());
+
+        // On an engine supporting UNNEST, each batch statement is prepared once on first need
+        // and reused thereafter.
+        let mut prepared_sql: Vec<String> = Vec::new();
+        let mut stmts = Prepared::init(|sql| -> Result<String, ()> {
+            prepared_sql.push(sql.to_owned());
+            Ok(sql.to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            prepared_sql,
+            vec![SESSION_UPSERT, EVENT_UPSERT, EVENTS_LAST, SEARCH]
+        );
+        prepared_sql.clear();
+
+        // Single-row writes prepare nothing new.
+        let _ = stmts
+            .prepare_for_plan(plan_write(1, 1).unwrap(), |sql| -> Result<String, ()> {
+                prepared_sql.push(sql.to_owned());
+                Ok(sql.to_owned())
+            })
+            .unwrap();
+        let _ = stmts
+            .prepare_for_plan(plan_write(0, 1).unwrap(), |sql| -> Result<String, ()> {
+                prepared_sql.push(sql.to_owned());
+                Ok(sql.to_owned())
+            })
+            .unwrap();
+        assert!(prepared_sql.is_empty());
+
+        // First multi-row event write prepares only EVENT_UPSERT_BATCH; second reuses cache.
+        for _ in 0..2 {
+            let _ = stmts
+                .prepare_for_plan(plan_write(0, 64).unwrap(), |sql| -> Result<String, ()> {
+                    prepared_sql.push(sql.to_owned());
+                    Ok(sql.to_owned())
+                })
+                .unwrap();
+        }
+        assert_eq!(prepared_sql, vec![EVENT_UPSERT_BATCH]);
+        assert!(stmts.session_upsert_batch.is_none());
+        prepared_sql.clear();
+
+        // First multi-session batch prepares only SESSION_UPSERT_BATCH (EVENT_UPSERT_BATCH is cached).
+        for _ in 0..2 {
+            let _ = stmts
+                .prepare_for_plan(plan_write(3, 64).unwrap(), |sql| -> Result<String, ()> {
+                    prepared_sql.push(sql.to_owned());
+                    Ok(sql.to_owned())
+                })
+                .unwrap();
+        }
+        assert_eq!(prepared_sql, vec![SESSION_UPSERT_BATCH]);
+    }
+
+    #[test]
+    fn dedup_batch_columns_match_sequential_single_row_upserts_and_live_pg_if_set() {
+        use std::collections::BTreeMap;
+
+        let batch = vec![
+            ev("s1", "e1", 0, "stale-1"),
+            ev("s1", "e2", 1, "stale-2"),
+            ev("s2", "e1", 0, "other-session"),
+            ev("s1", "e1", 2, "winner-1"),
+            ev("s1", "e3", 3, "unique-3"),
+            ev("s1", "e2", 4, "winner-2"),
+        ];
+
+        // Independent sequential single-row upsert oracle (matching ON CONFLICT (session, id) DO UPDATE).
+        type RowState<'a> = (i64, i64, &'a str, &'a str, &'a str, i64);
+        type LiveRow = (String, String, i64, i64, String, String, String);
+
+        let rev_base = 100u64;
+        let mut oracle: BTreeMap<(&str, &str), RowState<'_>> = BTreeMap::new();
+        for (idx, e) in batch.iter().enumerate() {
+            oracle.insert(
+                (e.session.as_str(), e.id.as_str()),
+                (
+                    e.seq as i64,
+                    e.at,
+                    e.kind,
+                    e.text.as_str(),
+                    e.body.as_str(),
+                    (rev_base + idx as u64 + 1) as i64,
+                ),
+            );
+        }
+
+        let kept = dedup_last_event_indices(&batch);
+        let cols = EventBatchColumns::from_events(&batch, &kept, rev_base).unwrap();
+        assert_eq!(cols.sessions.len(), oracle.len());
+        let mut actual: BTreeMap<(&str, &str), RowState<'_>> = BTreeMap::new();
+        for i in 0..cols.sessions.len() {
+            let prev = actual.insert(
+                (cols.sessions[i], cols.ids[i]),
+                (
+                    cols.seqs[i],
+                    cols.ats[i],
+                    cols.kinds[i],
+                    cols.texts[i],
+                    cols.bodies[i],
+                    cols.revs[i],
+                ),
+            );
+            assert!(prev.is_none(), "duplicate PK passed to UNNEST");
+        }
+        assert_eq!(actual, oracle);
+
+        // Live PostgreSQL check when PG_DSN is provided in the test environment.
+        if let Ok(dsn) = std::env::var("PG_DSN") {
+            let read_events = |dsn: &str| -> Vec<LiveRow> {
+                let mut client = Client::connect(dsn, NoTls).unwrap();
+                client
+                    .query(
+                        "SELECT session, id, seq, at, kind, text, body FROM events ORDER BY session, id",
+                        &[],
+                    )
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get(0),
+                            r.get(1),
+                            r.get(2),
+                            r.get(3),
+                            r.get(4),
+                            r.get(5),
+                            r.get(6),
+                        )
+                    })
+                    .collect()
+            };
+
+            // Sequential single-row baseline (--batch 1): UNNEST statements stay unprepared.
+            let pg_seq = Pg::connect(&dsn, Engine::Postgres).unwrap();
+            {
+                let pool = pg_seq.pool.lock().unwrap();
+                assert!(pool[0].stmts.session_upsert_batch.is_none());
+                assert!(pool[0].stmts.event_upsert_batch.is_none());
+            }
+            for e in &batch {
+                pg_seq.write(std::slice::from_ref(e)).unwrap();
+            }
+            {
+                let pool = pg_seq.pool.lock().unwrap();
+                assert!(pool[0].stmts.session_upsert_batch.is_none());
+                assert!(pool[0].stmts.event_upsert_batch.is_none());
+            }
+            let expected_rows = read_events(&dsn);
+
+            // Single batched write with duplicate keys and multiple new sessions.
+            let pg_batch = Pg::connect(&dsn, Engine::Postgres).unwrap();
+            pg_batch.write(&batch).unwrap();
+            {
+                let pool = pg_batch.pool.lock().unwrap();
+                assert!(pool[0].stmts.session_upsert_batch.is_some());
+                assert!(pool[0].stmts.event_upsert_batch.is_some());
+            }
+            let actual_rows = read_events(&dsn);
+            assert_eq!(actual_rows, expected_rows);
+        }
     }
 }

@@ -1,20 +1,21 @@
 //! ClickHouse over its HTTP interface (servers/clickhouse.sh): kiln's events in one MergeTree table
 //! ordered by `(session, seq)`, the columns of `crate::schema`'s, four explicit targets:
-//! - **clickhouse**: shipped defaults. Since 26.2 ClickHouse gathers small inserts server-side
-//!   (`async_insert = 1`, `wait_for_async_insert = 1`), acknowledged before fsync; multi-row
-//!   batches (`events.len() > 1`) bypass the small-insert buffer (`async_insert = 0`).
-//! - **clickhouse-durable**: shipped `async_insert` gathering asked for explicitly on single-row
-//!   inserts (direct `async_insert = 0` on multi-row batches), with table-level
+//! - **clickhouse**: shipped defaults — passes no extra per-insert query settings for single-row
+//!   or multi-row writes. Since 26.2 ClickHouse gathers small inserts server-side
+//!   (`async_insert = 1`, `wait_for_async_insert = 1`), acknowledged before fsync.
+//! - **clickhouse-durable**: shipped `async_insert = 1, wait_for_async_insert = 1` asked for
+//!   explicitly on every insert (single-row and multi-row alike), with table-level
 //!   `fsync_after_insert = 1, fsync_part_directory = 1` so every acknowledged part and its
 //!   directory are on disk.
-//! - **clickhouse-tuned**: non-durable best-footing target — pins the single-row adaptive
-//!   `async_insert` busy timeout to ClickHouse's documented 1 ms integer millisecond floor
-//!   (`async_insert_use_adaptive_busy_timeout = 1`, `async_insert_busy_timeout_min_ms = 1`,
-//!   `async_insert_busy_timeout_max_ms = 1`) and sends multi-row `--batch N` writes directly
-//!   (`async_insert = 0`).
+//! - **clickhouse-tuned**: non-durable best-footing target — pins single-row adaptive
+//!   `async_insert` timeouts to `1 ms` (`async_insert_use_adaptive_busy_timeout = 1`,
+//!   `async_insert_busy_timeout_min_ms = 1`, `async_insert_busy_timeout_max_ms = 1`; `1 ms` is the
+//!   minimum non-zero positive millisecond ceiling accepted for `max_ms`, as ClickHouse refuses
+//!   `max_ms = 0` with Code 471 while `min_ms = 0` is accepted) and sends multi-row `--batch N`
+//!   writes directly (`async_insert = 0`).
 //! - **clickhouse-durable-tuned**: full `fsync_after_insert = 1, fsync_part_directory = 1` and
-//!   `wait_for_async_insert = 1` durability combined with the same best-footing insert settings
-//!   (1 ms adaptive timer floor for single-row writes, direct `async_insert = 0` for batches).
+//!   `wait_for_async_insert = 1` durability combined with the same tuned insert settings (`1 ms`
+//!   adaptive ceiling for single-row writes, direct `async_insert = 0` for multi-row batches).
 //!
 //! Every run starts from an empty table. Writes encode directly to ClickHouse's native binary HTTP
 //! format (`RowBinary`, zero `serde_json` overhead per row); reads and searches return TSV.
@@ -49,27 +50,33 @@ impl Mode {
 
 /// Per-insert HTTP query settings for `mode` and `batch_len`.
 ///
-/// Multi-row batches (`batch_len > 1`, e.g. preload and `--batch N`) use direct `RowBinary`
-/// inserts (`async_insert = 0`) without the small-insert wait buffer. Tuned single-row writes
-/// pin the adaptive `async_insert` busy timeout to ClickHouse's documented 1 ms integer
-/// millisecond floor (`async_insert_busy_timeout_min_ms = 1` and
-/// `async_insert_busy_timeout_max_ms = 1`; leaving `max_ms` at its 200 ms default causes the
-/// adaptive algorithm to ramp right back to 200 ms under continuous closed-loop writers,
-/// verified live on ClickHouse 26.12.1.932) while keeping `wait_for_async_insert = 1`.
+/// Stock targets stay faithful to ClickHouse's shipped insert posture for all batch sizes:
+/// `Defaults` passes no extra query settings and `Durable` requests `async_insert = 1` with
+/// `wait_for_async_insert = 1` (combined with table-level `fsync_after_insert = 1,
+/// fsync_part_directory = 1`).
+///
+/// Tuned targets (`Tuned` and `DurableTuned`) bypass the small-insert buffer on multi-row batches
+/// (`batch_len > 1`, `async_insert = 0`) and pin single-row adaptive `async_insert` timeouts to
+/// `1 ms` — the minimum non-zero positive millisecond ceiling accepted for
+/// `async_insert_busy_timeout_max_ms` (ClickHouse refuses `max_ms = 0` with Code 471, whereas
+/// `min_ms = 0` is accepted) — while preserving `wait_for_async_insert = 1`.
 fn insert_settings(mode: Mode, batch_len: usize) -> &'static [(&'static str, &'static str)] {
-    if batch_len > 1 {
-        return &[("async_insert", "0")];
-    }
     match mode {
         Mode::Defaults => &[],
         Mode::Durable => &[("async_insert", "1"), ("wait_for_async_insert", "1")],
-        Mode::Tuned | Mode::DurableTuned => &[
-            ("async_insert", "1"),
-            ("wait_for_async_insert", "1"),
-            ("async_insert_use_adaptive_busy_timeout", "1"),
-            ("async_insert_busy_timeout_min_ms", "1"),
-            ("async_insert_busy_timeout_max_ms", "1"),
-        ],
+        Mode::Tuned | Mode::DurableTuned => {
+            if batch_len > 1 {
+                &[("async_insert", "0")]
+            } else {
+                &[
+                    ("async_insert", "1"),
+                    ("wait_for_async_insert", "1"),
+                    ("async_insert_use_adaptive_busy_timeout", "1"),
+                    ("async_insert_busy_timeout_min_ms", "1"),
+                    ("async_insert_busy_timeout_max_ms", "1"),
+                ]
+            }
+        }
     }
 }
 
@@ -372,13 +379,15 @@ mod tests {
         ];
         assert_eq!(insert_settings(Mode::Tuned, 1), expected_tuned);
         assert_eq!(insert_settings(Mode::DurableTuned, 1), expected_tuned);
-        for mode in [
-            Mode::Defaults,
-            Mode::Durable,
-            Mode::Tuned,
-            Mode::DurableTuned,
-        ] {
-            assert_eq!(insert_settings(mode, 64), &[("async_insert", "0")]);
+        for batch_len in [2, 64] {
+            assert_eq!(insert_settings(Mode::Defaults, batch_len), &[]);
+            assert_eq!(
+                insert_settings(Mode::Durable, batch_len),
+                &[("async_insert", "1"), ("wait_for_async_insert", "1")]
+            );
+            for mode in [Mode::Tuned, Mode::DurableTuned] {
+                assert_eq!(insert_settings(mode, batch_len), &[("async_insert", "0")]);
+            }
         }
     }
 }

@@ -11,9 +11,10 @@
 //! - **search**: a word across every session, newest first.
 //!
 //! Each run prints one JSON line: throughput and latency percentiles of each part, plus OS total
-//! memory (`total_footprint_peak_mb`, `total_rss_max_mb`, summing this process and `--server-pids`
-//! when present; `heap_peak_mb` counts Rust's global allocator only, omitting C `malloc` and
-//! external server processes).
+//! memory (`total_footprint_peak_mb`, `total_rss_max_mb`: this process's peak for embedded
+//! targets, client + `--server-pids` for external server targets, and `null` when an external
+//! target runs without `--server-pids`; `heap_peak_mb` counts Rust's global allocator only,
+//! omitting C `malloc` and external server processes).
 
 // Tests may unwrap, assert and index (CLAUDE.md §1): clippy reads bench/clippy.toml here.
 #![cfg_attr(
@@ -1082,7 +1083,10 @@ fn main() -> anyhow::Result<()> {
     let counted_s = o.seconds.saturating_sub(o.warmup).max(1) as f64;
     let client_memory = footprint::ProcessMemory::own();
     let server_memory = servers.map(footprint::Servers::finish_summary);
-    let total_memory = footprint::totals(client_memory, server_memory.as_ref());
+    let total_memory = footprint::totals(
+        client_memory,
+        footprint::ServerSide::for_target(&o.target, server_memory.as_ref()),
+    );
     let report = serde_json::json!({
         "target": o.target,
         "sessions": o.sessions,
@@ -1112,8 +1116,9 @@ fn main() -> anyhow::Result<()> {
         "mixed_written_mb": written_before.zip(written_after).map(|(b, a)| (a.saturating_sub(b) as f64 / 1048576.0 * 10.0).round() / 10.0),
         "mixed_cpu_s": cpu_before.zip(cpu_after).map(|(b, a)| ((a - b) * 100.0).round() / 100.0),
         // Cross-engine apples-to-apples OS memory: `total_footprint_peak_mb` and
-        // `total_rss_max_mb` sum this process plus `--server-pids` (when present). `heap_peak_mb`
-        // tracks Rust's global allocator only (omitting C `malloc` and external server processes).
+        // `total_rss_max_mb` equal client peak for embedded targets, sum client + `--server-pids`
+        // for external targets, and emit `null` when an external target omits `--server-pids`.
+        // `heap_peak_mb` tracks Rust's global allocator only (omitting C `malloc` and servers).
         "rss_max_mb": client_memory.rss_max_mb,
         "footprint_peak_mb": client_memory.footprint_peak_mb,
         "server_memory": server_memory.as_ref().map(footprint::ServerMemory::to_json),

@@ -171,15 +171,58 @@ impl ServerMemory {
     }
 }
 
+/// Returns `true` for in-process targets whose engine runs inside `amphora-bench` itself; every
+/// other target talks to an external server process.
+pub fn is_embedded_target(target: &str) -> bool {
+    matches!(
+        target,
+        "amphora" | "amphora-pg" | "turso" | "mvcc" | "sqlite" | "sqlite-tuned" | "duckdb" | "null"
+    )
+}
+
+/// Server-side memory input for [`totals`].
+///
+/// Modeling locality explicitly prevents an external server run that omitted `--server-pids` from
+/// being misreported as an embedded run's total memory.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ServerSide<'a> {
+    /// In-process target with no separate server process: client memory is total memory.
+    Embedded,
+    /// External server target (or explicit `--server-pids` companion processes): `Some` sums
+    /// client + server; `None` fails closed to `(None, None)`.
+    External(Option<&'a ServerMemory>),
+}
+
+impl<'a> ServerSide<'a> {
+    /// Classifies server-side memory from `target` and the optional `--server-pids` summary.
+    ///
+    /// Embedded targets without `--server-pids` yield `Embedded`; external targets without
+    /// `--server-pids` yield `External(None)` (failing closed in [`totals`]); any run that
+    /// explicitly supplied `--server-pids` yields `External(Some(server))` so those processes are
+    /// summed.
+    pub fn for_target(target: &str, server: Option<&'a ServerMemory>) -> Self {
+        match (is_embedded_target(target), server) {
+            (true, None) => Self::Embedded,
+            (_, server) => Self::External(server),
+        }
+    }
+}
+
 /// Computes top-level total OS memory (`total_rss_max_mb` and `total_footprint_peak_mb`).
 ///
-/// Embedded targets (`server == None`) report the client process's own peak figures. External
-/// server targets (`server == Some(s)`) sum client + server rounded to 0.1 MiB, returning `None`
-/// whenever either side lacks a metric (e.g. `footprint_peak_mb` outside macOS).
-pub fn totals(client: ProcessMemory, server: Option<&ServerMemory>) -> ProcessMemory {
+/// - [`ServerSide::Embedded`]: returns `client`'s own peak figures.
+/// - [`ServerSide::External(Some(s))`]: sums `client + s` rounded to 0.1 MiB, returning `None`
+///   for any metric missing on either side (e.g. `footprint_peak_mb` outside macOS).
+/// - [`ServerSide::External(None)`]: fails closed to `(None, None)` so client-only memory is
+///   never labeled as total memory for an external server target.
+pub fn totals(client: ProcessMemory, server: ServerSide<'_>) -> ProcessMemory {
     match server {
-        None => client,
-        Some(s) => ProcessMemory {
+        ServerSide::Embedded => client,
+        ServerSide::External(None) => ProcessMemory {
+            rss_max_mb: None,
+            footprint_peak_mb: None,
+        },
+        ServerSide::External(Some(s)) => ProcessMemory {
             rss_max_mb: client
                 .rss_max_mb
                 .zip(s.rss_max_mb)
@@ -810,18 +853,42 @@ mod tests {
     }
 
     #[test]
-    fn totals_cover_embedded_server_and_non_macos_cases() {
+    fn totals_cover_embedded_external_missing_server_and_non_macos_cases() {
         let client_macos = ProcessMemory {
             rss_max_mb: Some(10.1),
             footprint_peak_mb: Some(8.2),
         };
-        assert_eq!(totals(client_macos, None), client_macos);
+        assert_eq!(totals(client_macos, ServerSide::Embedded), client_macos);
 
         let client_linux = ProcessMemory {
             rss_max_mb: Some(14.3),
             footprint_peak_mb: None,
         };
-        assert_eq!(totals(client_linux, None), client_linux);
+        assert_eq!(totals(client_linux, ServerSide::Embedded), client_linux);
+
+        // External server without `--server-pids` fails closed to `(None, None)` instead of
+        // misreporting client-only RAM as total RAM.
+        let none_totals = ProcessMemory {
+            rss_max_mb: None,
+            footprint_peak_mb: None,
+        };
+        assert_eq!(
+            totals(client_macos, ServerSide::External(None)),
+            none_totals
+        );
+        assert_eq!(
+            totals(client_linux, ServerSide::External(None)),
+            none_totals
+        );
+
+        // JSON report fields for an external server target without `--server-pids` serialize to null.
+        let pg_unmeasured = totals(client_macos, ServerSide::for_target("postgres", None));
+        let json = serde_json::json!({
+            "total_rss_max_mb": pg_unmeasured.rss_max_mb,
+            "total_footprint_peak_mb": pg_unmeasured.footprint_peak_mb,
+        });
+        assert!(json["total_rss_max_mb"].is_null());
+        assert!(json["total_footprint_peak_mb"].is_null());
 
         let server_macos = ServerMemory {
             pids_sampled: vec![42],
@@ -830,7 +897,7 @@ mod tests {
             unread_at_end: vec![],
         };
         assert_eq!(
-            totals(client_macos, Some(&server_macos)),
+            totals(client_macos, ServerSide::External(Some(&server_macos))),
             ProcessMemory {
                 rss_max_mb: Some(30.3),
                 footprint_peak_mb: Some(108.3),
@@ -844,7 +911,7 @@ mod tests {
             unread_at_end: vec![],
         };
         assert_eq!(
-            totals(client_linux, Some(&server_linux)),
+            totals(client_linux, ServerSide::External(Some(&server_linux))),
             ProcessMemory {
                 rss_max_mb: Some(134.7),
                 footprint_peak_mb: None,
@@ -859,11 +926,90 @@ mod tests {
             unread_at_end: vec![],
         };
         assert_eq!(
-            totals(client_macos, Some(&missing_server_rss)),
+            totals(
+                client_macos,
+                ServerSide::External(Some(&missing_server_rss))
+            ),
             ProcessMemory {
                 rss_max_mb: None,
                 footprint_peak_mb: Some(58.2),
             }
         );
+    }
+
+    #[test]
+    fn target_locality_distinguishes_embedded_from_external_servers() {
+        let embedded = [
+            "amphora",
+            "amphora-pg",
+            "turso",
+            "mvcc",
+            "sqlite",
+            "sqlite-tuned",
+            "duckdb",
+            "null",
+        ];
+        let external = [
+            "postgres",
+            "orioledb",
+            "cedardb",
+            "mysql",
+            "vitess",
+            "clickhouse",
+            "clickhouse-durable",
+            "clickhouse-tuned",
+            "clickhouse-durable-tuned",
+            "amphora-serve",
+            "unknown-future-server",
+        ];
+        let server = ServerMemory {
+            pids_sampled: vec![7],
+            rss_max_mb: Some(50.0),
+            footprint_peak_mb: Some(40.0),
+            unread_at_end: vec![],
+        };
+        let client = ProcessMemory {
+            rss_max_mb: Some(49.8),
+            footprint_peak_mb: Some(13.7),
+        };
+
+        for target in embedded {
+            assert!(is_embedded_target(target), "{target} must be embedded");
+            assert_eq!(ServerSide::for_target(target, None), ServerSide::Embedded);
+            assert_eq!(
+                totals(client, ServerSide::for_target(target, None)),
+                client,
+                "{target}"
+            );
+            assert_eq!(
+                ServerSide::for_target(target, Some(&server)),
+                ServerSide::External(Some(&server)),
+                "{target} with explicit --server-pids"
+            );
+        }
+
+        for target in external {
+            assert!(!is_embedded_target(target), "{target} must be external");
+            assert_eq!(
+                ServerSide::for_target(target, None),
+                ServerSide::External(None)
+            );
+            assert_eq!(
+                totals(client, ServerSide::for_target(target, None)),
+                ProcessMemory {
+                    rss_max_mb: None,
+                    footprint_peak_mb: None,
+                },
+                "{target} without --server-pids must fail closed to None"
+            );
+            assert_eq!(
+                totals(client, ServerSide::for_target(target, Some(&server))),
+                ProcessMemory {
+                    rss_max_mb: Some(99.8),
+                    footprint_peak_mb: Some(53.7),
+                },
+                "{target} with --server-pids must sum client + server"
+            );
+        }
     }
 }

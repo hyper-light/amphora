@@ -440,18 +440,6 @@ impl Blocking for Sqlite {
 }
 
 #[cfg(test)]
-fn sqlite_event_chunk_sizes(total: usize) -> Vec<usize> {
-    let mut left = total;
-    let mut sizes = Vec::new();
-    while left > 0 {
-        let take = left.min(SQLITE_MAX_EVENT_UPSERT_ROWS);
-        sizes.push(take);
-        left -= take;
-    }
-    sizes
-}
-
-#[cfg(test)]
 mod tests {
     use super::Sqlite;
     use crate::sqlite::Memory;
@@ -482,12 +470,23 @@ mod tests {
 
     #[test]
     fn sqlite_event_upsert_chunks_respect_documented_variable_limit() {
+        use crate::Event;
+        use crate::pool::Blocking;
+
+        let ev = |session: &str, id: &str, seq: u64, at: i64, text: &str, body: &str| Event {
+            session: session.to_owned(),
+            id: id.to_owned(),
+            seq,
+            at,
+            kind: "user",
+            text: text.to_owned(),
+            body: body.to_owned(),
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("limit-check");
-        let c = Sqlite::open(db.to_str().unwrap(), Memory::Defaults)
-            .unwrap()
-            .connection()
-            .unwrap();
+        let sqlite = Sqlite::open(db.to_str().unwrap(), Memory::Defaults).unwrap();
+        let c = sqlite.connection().unwrap();
         // Prove SQLITE_MAX_EVENT_UPSERT_ROWS (2520 * 13 = 32760 <= 32766) is SQLite's exact tight
         // single-statement maximum: 2520 prepares cleanly while 2521 (32773 > 32766) is refused.
         assert!(
@@ -503,12 +502,91 @@ mod tests {
             .is_err()
         );
 
-        assert_eq!(super::sqlite_event_chunk_sizes(0), Vec::<usize>::new());
-        assert_eq!(super::sqlite_event_chunk_sizes(1), vec![1]);
-        assert_eq!(super::sqlite_event_chunk_sizes(64), vec![64]);
-        assert_eq!(super::sqlite_event_chunk_sizes(2520), vec![2520]);
-        assert_eq!(super::sqlite_event_chunk_sizes(2525), vec![2520, 5]);
-        assert_eq!(super::sqlite_event_chunk_sizes(5041), vec![2520, 2520, 1]);
+        let count_for = |session: &str| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM events WHERE session = ?1",
+                [session],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let row_for = |session: &str, id: &str| -> (i64, i64, String, String) {
+            c.query_row(
+                "SELECT seq, at, text, body FROM events WHERE session = ?1 AND id = ?2",
+                [session, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+
+        // Exercise production `Sqlite::write` at exact chunk boundaries: 2520 (1 full chunk),
+        // 2521 (1 full chunk + 1-row remainder), and 5040 (2 full chunks).
+        for size in [2520usize, 2521, 5040] {
+            let unique_session = format!("s-uniq-{size}");
+            let unique_batch: Vec<Event> = (0..size)
+                .map(|i| {
+                    ev(
+                        &unique_session,
+                        &format!("e-{i}"),
+                        i as u64,
+                        1000 + i as i64,
+                        &format!("uniq-{size}-{i}"),
+                        &format!(r#"{{"i":{i}}}"#),
+                    )
+                })
+                .collect();
+            sqlite.write(&unique_batch).unwrap();
+            assert_eq!(count_for(&unique_session), size as i64);
+            let last = size - 1;
+            assert_eq!(
+                row_for(&unique_session, "e-0"),
+                (0, 1000, format!("uniq-{size}-0"), r#"{"i":0}"#.into())
+            );
+            assert_eq!(
+                row_for(&unique_session, &format!("e-{last}")),
+                (
+                    last as i64,
+                    1000 + last as i64,
+                    format!("uniq-{size}-{last}"),
+                    format!(r#"{{"i":{last}}}"#),
+                )
+            );
+
+            // Last-wins upsert across chunk boundaries: the final row overwrites `e-0`.
+            let dup_session = format!("s-dup-{size}");
+            let mut dup_batch: Vec<Event> = (0..size - 1)
+                .map(|i| {
+                    ev(
+                        &dup_session,
+                        &format!("e-{i}"),
+                        i as u64,
+                        2000 + i as i64,
+                        &format!("initial-{size}-{i}"),
+                        &format!(r#"{{"v":{i}}}"#),
+                    )
+                })
+                .collect();
+            dup_batch.push(ev(
+                &dup_session,
+                "e-0",
+                size as u64,
+                9000 + size as i64,
+                &format!("winner-{size}"),
+                &format!(r#"{{"winner":{size}}}"#),
+            ));
+            assert_eq!(dup_batch.len(), size);
+            sqlite.write(&dup_batch).unwrap();
+            assert_eq!(count_for(&dup_session), (size - 1) as i64);
+            assert_eq!(
+                row_for(&dup_session, "e-0"),
+                (
+                    size as i64,
+                    9000 + size as i64,
+                    format!("winner-{size}"),
+                    format!(r#"{{"winner":{size}}}"#),
+                )
+            );
+        }
     }
 
     #[test]

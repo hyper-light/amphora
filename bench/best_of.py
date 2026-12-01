@@ -100,14 +100,58 @@ def suite(rs):
     return out, passes
 
 
+def k0_memory_readings(r, rep):
+    """Return `(footprint_mb, rss_mb, is_container)` for one K0 run record.
+
+    Container-measured runs (`server_mem_held_peak_mb` present) report RSS + cgroup anon/shmem,
+    never macOS `phys_footprint`. Native runs report `total_footprint_peak_mb` / `total_rss_max_mb`
+    when emitted; an explicit `"total_rss_max_mb": null` (external server without `--server-pids`)
+    fails closed to `None` instead of falling back to client-only `rss_max_mb`. Legacy records
+    predating `total_rss_max_mb` fall back to `rss_max_mb`.
+    """
+    held = r.get("server_mem_held_peak_mb")
+    if held is not None:
+        return None, (rep.get("rss_max_mb") or 0.0) + held, True
+    footprint = rep.get("total_footprint_peak_mb")
+    if "total_rss_max_mb" in rep:
+        rss = rep.get("total_rss_max_mb")
+    else:
+        rss = rep.get("rss_max_mb")
+    return footprint, rss, False
+
+
+def choose_memory_measure(readings):
+    """Select one consistent memory measure across all rows in a table."""
+    any_container = any(is_container for _, _, is_container in readings)
+    with_mem = [(fp, rss) for fp, rss, _ in readings if fp is not None or rss is not None]
+    if not any_container and with_mem and all(fp is not None for fp, _ in with_mem):
+        return "footprint"
+    return "rss"
+
+
 def k0(rs):
     best = {}
+    readings = []
     for r in rs:
         rep = r.get("report", r)
         t = rep.get("target")
         if not t or "write_events_per_s" not in rep:
             continue
-        b = best.setdefault(t, {"n": 0, "writes": 0.0, "write_p99": float("inf"), "write_p999": float("inf"), "read_p99": float("inf"), "search_p50": float("inf"), "rss": float("inf"), "mem": float("inf")})
+        b = best.setdefault(
+            t,
+            {
+                "n": 0,
+                "writes": 0.0,
+                "write_p99": float("inf"),
+                "write_p999": float("inf"),
+                "read_p99": float("inf"),
+                "search_p50": float("inf"),
+                "rss": float("inf"),
+                "footprint": float("inf"),
+                "total_rss": float("inf"),
+                "mem": float("inf"),
+            },
+        )
         b["n"] += 1
         b["writes"] = max(b["writes"], rep["write_events_per_s"])
         b["write_p99"] = min(b["write_p99"], rep["write_ms"]["p99"])
@@ -115,22 +159,26 @@ def k0(rs):
         b["read_p99"] = min(b["read_p99"], rep["read_ms"]["p99"])
         b["search_p50"] = min(b["search_p50"], rep["search_ms"]["p50"])
         b["rss"] = min(b["rss"], rep.get("rss_max_mb") or float("inf"))
-        # Memory on equal terms: container cgroup held memory when wrapped, else native OS total
-        # (`total_footprint_peak_mb` / `total_rss_max_mb`), falling back to client `rss_max_mb`.
-        if r.get("server_mem_held_peak_mb") is not None:
-            mem = (rep.get("rss_max_mb") or 0.0) + r["server_mem_held_peak_mb"]
-        elif rep.get("total_footprint_peak_mb") is not None:
-            mem = rep["total_footprint_peak_mb"]
-        elif rep.get("total_rss_max_mb") is not None:
-            mem = rep["total_rss_max_mb"]
-        else:
-            mem = rep.get("rss_max_mb") or 0.0
-        b["mem"] = min(b["mem"], mem)
+        footprint_mb, rss_mb, is_container = k0_memory_readings(r, rep)
+        readings.append((footprint_mb, rss_mb, is_container))
+        if footprint_mb is not None:
+            b["footprint"] = min(b["footprint"], footprint_mb)
+        if rss_mb is not None:
+            b["total_rss"] = min(b["total_rss"], rss_mb)
+    measure = choose_memory_measure(readings)
+    mem_header = (
+        "footprint MB (process + server)"
+        if measure == "footprint"
+        else "RSS MB (process + server held)"
+    )
     out = ["## K0: kiln's conversation workload (1,000 sessions, 32 durable writers, 4 readers, 30 s), best of each metric", ""]
-    out.append("| target | runs | writes /s | write p99 ms | write p99.9 ms | history read p99 ms | search p50 ms | memory MB (process + server held) |")
+    out.append(f"| target | runs | writes /s | write p99 ms | write p99.9 ms | history read p99 ms | search p50 ms | {mem_header} |")
     out.append("|---|---:|---:|---:|---:|---:|---:|---:|")
     for t, b in sorted(best.items(), key=lambda kv: -kv[1]["writes"]):
-        out.append(f"| {t} | {b['n']} | {fmt(b['writes'])} | {b['write_p99']:.2f} | {b['write_p999']:.2f} | {b['read_p99']:.3f} | {b['search_p50']:.2f} | {b['mem']:.0f} |")
+        mem = b["footprint"] if measure == "footprint" else b["total_rss"]
+        b["mem"] = mem
+        mem_cell = f"{mem:.0f}" if mem != float("inf") else "-"
+        out.append(f"| {t} | {b['n']} | {fmt(b['writes'])} | {b['write_p99']:.2f} | {b['write_p999']:.2f} | {b['read_p99']:.3f} | {b['search_p50']:.2f} | {mem_cell} |")
     return out, best
 
 
