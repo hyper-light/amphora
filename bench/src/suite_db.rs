@@ -2,11 +2,14 @@
 //! takes the load in transactions, and gives each client a session of its own that runs a
 //! statement's parts and takes every column of every row it answers. A write is acknowledged as each
 //! database acknowledges a durable commit:
-//! - **amphora**: reads on the store's readers, on what is committed; writes handed to its writer
-//!   (one group: the suite's data isn't split by key), committed with whatever else came, and
-//!   answered once its flusher made them durable. AMPHORA_PACK_LOG=1 packs its log;
-//!   AMPHORA_PAGE_LOG=1 logs a page a frame (the log before decision 37, for comparing against the
-//!   mixed log Amphora ships in one binary); AMPHORA_READER_PAGES sets each reader's page budget, AMPHORA_WRITER_PAGES its writer's;
+//! - **amphora** / **amphora-pg**: reads on the store's readers, on what is committed; writes handed
+//!   to its writer (one group: the suite's data isn't split by key), committed with whatever else
+//!   came, and answered once its flusher made them durable. `amphora` opens SQLite dialect;
+//!   `amphora-pg` opens PostgreSQL dialect (`Db::open_postgres_sharing`). AMPHORA_STORAGE=versioned
+//!   selects versioned storage (required for `--columnar`); otherwise the pager row-store runs.
+//!   AMPHORA_PACK_LOG=1 packs its log; AMPHORA_PAGE_LOG=1 logs a page a frame (the log before
+//!   decision 37, for comparing against the mixed log Amphora ships in one binary);
+//!   AMPHORA_READER_PAGES sets each reader's page budget, AMPHORA_WRITER_PAGES its writer's;
 //!   AMPHORA_COMMIT_ROWS the statements a commit takes at most; AMPHORA_SHARED_PAGES unset or
 //!   `process` shares the process's pool among its connections, `0` none, `<pages>` a pool of its
 //!   own;
@@ -27,9 +30,41 @@ use std::time::{Duration, Instant};
 
 use crate::suite::{Dialect, Kind, P};
 
+/// Which storage engine backs Amphora (`AMPHORA_STORAGE=versioned` vs the pager row-store).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AmphoraStorage {
+    Row,
+    Versioned,
+}
+
+impl AmphoraStorage {
+    /// Reads the active storage backend through the engine's own switch
+    /// (`amphora_engine::storage::versioned::switch::asked`), matching `Db::open_sharing` and
+    /// `Db::open_postgres_sharing`.
+    pub fn active() -> Self {
+        if amphora_engine::storage::versioned::switch::asked() {
+            Self::Versioned
+        } else {
+            Self::Row
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Row => "row",
+            Self::Versioned => "versioned",
+        }
+    }
+}
+
 /// A database the suite runs against.
 pub trait Target: Send + Sync {
     fn dialect(&self) -> Dialect;
+    /// Active storage backend when the target selects between storage engines (e.g. Amphora's
+    /// `"versioned"` vs `"row"`).
+    fn storage(&self) -> Option<&'static str> {
+        None
+    }
     /// `stmts`, each with its parameters, in one transaction, durably: the tables, the load, the
     /// indexes.
     fn setup(&self, stmts: &[(String, Vec<P>)]) -> anyhow::Result<()>;
@@ -119,11 +154,21 @@ pub fn open(
 ) -> anyhow::Result<Arc<dyn Target>> {
     let dsn = |local: &str| dsn.unwrap_or(local).to_owned();
     anyhow::ensure!(
-        !reuse || matches!(target, "amphora" | "turso" | "sqlite" | "sqlite-tuned"),
-        "--reuse opens a file database a run left behind: amphora, turso, sqlite or sqlite-tuned, not {target}"
+        !reuse
+            || matches!(
+                target,
+                "amphora" | "amphora-pg" | "turso" | "sqlite" | "sqlite-tuned"
+            ),
+        "--reuse opens a file database a run left behind: amphora, amphora-pg, turso, sqlite or sqlite-tuned, not {target}"
     );
     Ok(match target {
-        "amphora" => Arc::new(Amphora::open(dir, clients, reuse)?),
+        "amphora" => Arc::new(Amphora::open(dir, clients, reuse, Dialect::Sqlite)?),
+        "amphora-pg" => Arc::new(Amphora::open(
+            dir,
+            clients,
+            reuse,
+            Dialect::AmphoraPostgres,
+        )?),
         "turso" => Arc::new(Turso::open(dir, reuse)?),
         "mvcc" => Arc::new(mvcc_target::Mvcc::open(dir)?),
         "sqlite" => Arc::new(Sqlite::open(dir, reuse, crate::sqlite::Memory::Defaults)?),
@@ -149,7 +194,7 @@ pub fn open(
             clients + 4,
         )?),
         t => anyhow::bail!(
-            "the suite has no target {t} (amphora, mvcc, turso, sqlite, sqlite-tuned, postgres, orioledb, cedardb, mysql, clickhouse)"
+            "the suite has no target {t} (amphora, amphora-pg, mvcc, turso, sqlite, sqlite-tuned, postgres, orioledb, cedardb, mysql, clickhouse)"
         ),
     })
 }
@@ -192,9 +237,11 @@ mod amphora_target {
     }
 
     const HOLDING_TABLE: &str = "CREATE TABLE IF NOT EXISTS __suite_holding(one INTEGER PRIMARY KEY, holding BLOB NOT NULL)";
+    const HOLDING_TABLE_PG: &str = "CREATE TABLE IF NOT EXISTS __suite_holding(one INTEGER PRIMARY KEY, holding BYTEA NOT NULL)";
 
     pub struct SqlEngine {
         db: Db,
+        dialect: Dialect,
         reader_pages: Option<i64>,
     }
 
@@ -240,7 +287,11 @@ mod amphora_target {
     /// (CP-T1.9, docs/design/reshard.md, "A group's holding"): `Groups::start` asks every engine
     /// for it, and a run stops at open without it.
     pub fn holding(db: &mut Db) -> anyhow::Result<Option<Vec<u8>>> {
-        db.exec(HOLDING_TABLE)?;
+        holding_sql(db, HOLDING_TABLE)
+    }
+
+    fn holding_sql(db: &mut Db, create_table: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        db.exec(create_table)?;
         let mut kept = None;
         db.query(
             "SELECT holding FROM __suite_holding WHERE one = 0",
@@ -255,9 +306,13 @@ mod amphora_target {
 
     /// Keeps `holding` in place of the one kept before, durable before it returns.
     pub fn keep_holding(db: &mut Db, holding: &[u8]) -> anyhow::Result<()> {
+        keep_holding_sql(db, HOLDING_TABLE, holding)
+    }
+
+    fn keep_holding_sql(db: &mut Db, create_table: &str, holding: &[u8]) -> anyhow::Result<()> {
         let bytes = Value::from_slice(holding).map_err(|e| anyhow::anyhow!("{e}"))?;
         db.transaction(|db| {
-            db.exec(HOLDING_TABLE)?;
+            db.exec(create_table)?;
             db.query("INSERT INTO __suite_holding(one, holding) VALUES (0, ?1) ON CONFLICT(one) DO UPDATE SET holding = excluded.holding", [bytes], |_| Ok(true))
         })?;
         (db.flusher())()?;
@@ -345,11 +400,21 @@ mod amphora_target {
         }
 
         fn holding(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
-            holding(&mut self.db)
+            let table = if self.dialect == Dialect::AmphoraPostgres {
+                HOLDING_TABLE_PG
+            } else {
+                HOLDING_TABLE
+            };
+            holding_sql(&mut self.db, table)
         }
 
         fn keep_holding(&mut self, holding: &[u8]) -> anyhow::Result<()> {
-            keep_holding(&mut self.db, holding)
+            let table = if self.dialect == Dialect::AmphoraPostgres {
+                HOLDING_TABLE_PG
+            } else {
+                HOLDING_TABLE
+            };
+            keep_holding_sql(&mut self.db, table, holding)
         }
 
         fn opener(&self) -> Option<Opener<Db>> {
@@ -380,6 +445,8 @@ mod amphora_target {
     }
 
     pub struct Amphora {
+        dialect: Dialect,
+        storage: AmphoraStorage,
         loader: Mutex<Option<Db>>,
         groups: OnceLock<Arc<Groups<SqlEngine>>>,
         /// Statements made `'static` once each (the engine's statement cache keeps them by
@@ -405,7 +472,12 @@ mod amphora_target {
     }
 
     impl Amphora {
-        pub fn open(dir: &str, clients: usize, reuse: bool) -> anyhow::Result<Self> {
+        pub fn open(
+            dir: &str,
+            clients: usize,
+            reuse: bool,
+            dialect: Dialect,
+        ) -> anyhow::Result<Self> {
             let path = suite_db(dir, reuse)?;
             let sharing = amphora_sharing()?;
             let pool = match &sharing {
@@ -413,7 +485,28 @@ mod amphora_target {
                 amphora::db::Sharing::Pool(pool) => Some(pool.clone()),
                 amphora::db::Sharing::Off => None,
             };
-            let db = Db::open_sharing(&path, &sharing)?;
+            let storage = AmphoraStorage::active();
+            if reuse {
+                let versioned_dir = PathBuf::from(format!("{}-versioned", path.display()));
+                let env = amphora_engine::storage::versioned::switch::ENV;
+                match (storage, versioned_dir.is_dir()) {
+                    (AmphoraStorage::Versioned, false) => anyhow::bail!(
+                        "--reuse with {env}=versioned: no versioned storage at {}",
+                        versioned_dir.display()
+                    ),
+                    (AmphoraStorage::Row, true) => anyhow::bail!(
+                        "--reuse: {} has versioned storage at {}; set {env}=versioned to reopen it",
+                        path.display(),
+                        versioned_dir.display()
+                    ),
+                    _ => {}
+                }
+            }
+            let db = if dialect == Dialect::AmphoraPostgres {
+                Db::open_postgres_sharing(&path, &sharing)?
+            } else {
+                Db::open_sharing(&path, &sharing)?
+            };
             if std::env::var("AMPHORA_PACK_LOG").ok().as_deref() == Some("1") {
                 db.log_format(amphora::db::LogFormat::Packed)?;
             }
@@ -434,6 +527,8 @@ mod amphora_target {
                 .and_then(|v| v.parse().ok());
             let retired = path.with_file_name("suite.retired");
             Ok(Self {
+                dialect,
+                storage,
                 loader: Mutex::new(Some(db)),
                 groups: OnceLock::new(),
                 sql: Arc::new(Mutex::new(HashMap::new())),
@@ -448,7 +543,11 @@ mod amphora_target {
 
     impl Target for Amphora {
         fn dialect(&self) -> Dialect {
-            Dialect::Sqlite
+            self.dialect
+        }
+
+        fn storage(&self) -> Option<&'static str> {
+            Some(self.storage.as_str())
         }
 
         fn setup(&self, stmts: &[(String, Vec<P>)]) -> anyhow::Result<()> {
@@ -496,6 +595,7 @@ mod amphora_target {
                 .ok_or_else(|| anyhow::anyhow!("started twice"))?;
             let mut slot = Some(SqlEngine {
                 db,
+                dialect: self.dialect,
                 reader_pages: self.reader_pages,
             });
             // As many readers as clients: a read never waits for another's reader.
@@ -533,6 +633,7 @@ mod amphora_target {
             };
             let c = g.counters().into_iter().next().unwrap_or_default();
             serde_json::json!({
+                "storage": self.storage.as_str(),
                 "commits": c.commits, "rows": c.rows, "busy_ms": c.busy_ms, "apply_ms": c.apply_ms,
                 "flushes": c.flushes, "flush_ms": c.flush_ms, "failed": c.failed, "timeouts": c.timeouts,
                 "checkpoints": c.checkpoints, "checkpoint_ms": c.checkpoint_ms, "restarts": c.restarts,
@@ -1898,7 +1999,174 @@ impl Session for ClickHouseSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cell, Sqlite, numeric_text};
+    use super::{AmphoraStorage, Cell, Sqlite, numeric_text};
+    use crate::suite::{Dialect, Kind, P};
+
+    fn expected_env_storage() -> &'static str {
+        if std::env::var("AMPHORA_STORAGE").ok().as_deref() == Some("versioned") {
+            "versioned"
+        } else {
+            "row"
+        }
+    }
+
+    #[test]
+    fn amphora_pg_opens_runs_lifecycle_and_reuses_real_postgres_dialect_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        let expected_storage = expected_env_storage();
+
+        {
+            let target = super::open("amphora-pg", dir_str, None, 2, false).unwrap();
+            assert_eq!(target.dialect(), Dialect::AmphoraPostgres);
+            assert_eq!(target.storage(), Some(expected_storage));
+            assert_eq!(target.stats(), serde_json::Value::Null);
+
+            let mut create = crate::suite::tables(Dialect::AmphoraPostgres, false)
+                .into_iter()
+                .map(|s| (s, vec![]))
+                .collect::<Vec<_>>();
+            create.push((
+                "INSERT INTO regions (id, name) VALUES (?, ?)".to_owned(),
+                vec![P::I(1), P::T("region-1".into())],
+            ));
+            create.push((
+                "INSERT INTO owners (id, name, region, score) VALUES (?, ?, ?, ?)".to_owned(),
+                vec![P::I(1), P::T("owner-1".into()), P::I(1), P::F(42.5)],
+            ));
+            create.push((
+                "INSERT INTO items (id, k, grp, owner, price, qty, flag, created, name, body, data, doc, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)".to_owned(),
+                crate::suite::item_params(1, 1),
+            ));
+            target.setup(&create).unwrap();
+            for idx in crate::suite::indexes(Dialect::AmphoraPostgres) {
+                target.setup(&[(idx, vec![])]).unwrap();
+            }
+            target.settle().unwrap();
+            target.ready().unwrap();
+
+            let mut session = target.session().unwrap();
+
+            let pg_tables = session
+                .answer(
+                    &[
+                        "SELECT c.relname FROM pg_class c WHERE c.relname IN ('items', 'owners', 'regions') ORDER BY c.relname"
+                            .to_owned(),
+                    ],
+                    &[vec![]],
+                )
+                .unwrap();
+            assert_eq!(
+                pg_tables,
+                vec![
+                    vec![Some("items".to_owned())],
+                    vec![Some("owners".to_owned())],
+                    vec![Some("regions".to_owned())],
+                ]
+            );
+
+            let read_rows = session
+                .run(
+                    Kind::Read,
+                    &["SELECT id, doc->>'b' FROM items WHERE id = ?".to_owned()],
+                    &[vec![P::I(1)]],
+                )
+                .unwrap();
+            assert_eq!(read_rows, 1);
+
+            let ans = session
+                .answer(
+                    &[
+                        "SELECT id, qty, CAST(doc->>'a' AS BIGINT) FROM items WHERE id = ?"
+                            .to_owned(),
+                    ],
+                    &[vec![P::I(1)]],
+                )
+                .unwrap();
+            assert_eq!(ans.len(), 1);
+            assert_eq!(ans[0][0].as_deref(), Some("1"));
+            assert_eq!(ans[0][2], ans[0][1]);
+
+            let plan = session
+                .explain("SELECT price FROM items WHERE id = ?", &[P::I(1)])
+                .unwrap();
+            assert!(plan.iter().any(|l| l.contains("items")), "plan={plan:?}");
+
+            let upsert_sql = crate::suite::statements("upsert", Dialect::AmphoraPostgres).unwrap();
+            let mut updated = crate::suite::item_params(1, 1);
+            updated[4] = P::F(99.25);
+            updated[5] = P::I(77);
+            session.run(Kind::Write, &upsert_sql, &[updated]).unwrap();
+
+            let after_write = session
+                .answer(
+                    &["SELECT price, qty FROM items WHERE id = ?".to_owned()],
+                    &[vec![P::I(1)]],
+                )
+                .unwrap();
+            assert_eq!(
+                after_write,
+                vec![vec![Some("99.25".to_owned()), Some("77".to_owned())]]
+            );
+
+            let stats = target.stats();
+            assert_eq!(stats["storage"], expected_storage);
+            assert!(stats["commits"].as_u64().unwrap() >= 1);
+        }
+
+        let reopened = super::open("amphora-pg", dir_str, None, 1, true).unwrap();
+        assert_eq!(reopened.dialect(), Dialect::AmphoraPostgres);
+        assert_eq!(reopened.storage(), Some(expected_storage));
+        reopened.ready().unwrap();
+        let mut session = reopened.session().unwrap();
+        let persisted = session
+            .answer(
+                &["SELECT price, qty FROM items WHERE id = ?".to_owned()],
+                &[vec![P::I(1)]],
+            )
+            .unwrap();
+        assert_eq!(
+            persisted,
+            vec![vec![Some("99.25".to_owned()), Some("77".to_owned())]]
+        );
+        assert_eq!(reopened.stats()["storage"], expected_storage);
+    }
+
+    #[test]
+    fn amphora_stats_and_storage_match_active_backend_for_both_targets() {
+        let expected = expected_env_storage();
+        assert_eq!(AmphoraStorage::active().as_str(), expected);
+        assert_eq!(AmphoraStorage::Row.as_str(), "row");
+        assert_eq!(AmphoraStorage::Versioned.as_str(), "versioned");
+
+        for target_name in ["amphora", "amphora-pg"] {
+            let dir = tempfile::tempdir().unwrap();
+            let target =
+                super::open(target_name, dir.path().to_str().unwrap(), None, 1, false).unwrap();
+            assert_eq!(target.storage(), Some(expected), "target={target_name}");
+            target.ready().unwrap();
+            let stats = target.stats();
+            assert_eq!(stats["storage"], expected, "target={target_name}");
+        }
+    }
+
+    #[test]
+    fn reuse_refuses_unsupported_targets_and_missing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+
+        let bad_target = super::open("mvcc", dir_str, None, 1, true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(bad_target.contains("amphora-pg"));
+
+        let missing = super::open("amphora-pg", dir_str, None, 1, true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(missing.contains("no database"));
+    }
 
     /// Fairness on durability: the suite's SQLite, both targets, commits through WAL with a sync at
     /// every commit, and on macOS that sync is `F_FULLFSYNC` as Amphora's is

@@ -52,8 +52,10 @@ pub enum P {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dialect {
-    /// Amphora, Turso and SQLite.
+    /// Amphora (SQLite dialect), Turso and SQLite.
     Sqlite,
+    /// Amphora's in-process PostgreSQL dialect (`PostgresDialect`).
+    AmphoraPostgres,
     /// PostgreSQL, OrioleDB and CedarDB.
     Postgres,
     MySql,
@@ -212,6 +214,11 @@ pub fn tables(d: Dialect, cedar: bool) -> Vec<String> {
             "CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT NOT NULL, region INTEGER NOT NULL, score REAL NOT NULL)".into(),
             "CREATE TABLE items (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, grp INTEGER NOT NULL, owner INTEGER NOT NULL, price REAL NOT NULL, qty INTEGER NOT NULL, flag INTEGER NOT NULL, created INTEGER NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, data BLOB NOT NULL, doc TEXT NOT NULL, note TEXT)".into(),
         ],
+        Dialect::AmphoraPostgres => vec![
+            "CREATE TABLE regions (id BIGINT PRIMARY KEY, name TEXT NOT NULL)".into(),
+            "CREATE TABLE owners (id BIGINT PRIMARY KEY, name TEXT NOT NULL, region BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)".into(),
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, grp BIGINT NOT NULL, owner BIGINT NOT NULL, price DOUBLE PRECISION NOT NULL, qty BIGINT NOT NULL, flag BOOLEAN NOT NULL, created BIGINT NOT NULL, name TEXT NOT NULL, body TEXT NOT NULL, data BYTEA NOT NULL, doc JSONB NOT NULL, note TEXT)".into(),
+        ],
         Dialect::Postgres => vec![
             format!("CREATE TABLE regions (id BIGINT PRIMARY KEY, name TEXT{c} NOT NULL)"),
             format!("CREATE TABLE owners (id BIGINT PRIMARY KEY, name TEXT{c} NOT NULL, region BIGINT NOT NULL, score DOUBLE PRECISION NOT NULL)"),
@@ -251,7 +258,7 @@ pub fn indexes(d: Dialect) -> Vec<String> {
         ],
     };
     s.extend(match d {
-        Dialect::Sqlite => vec!["ANALYZE".to_owned()],
+        Dialect::Sqlite | Dialect::AmphoraPostgres => vec!["ANALYZE".to_owned()],
         Dialect::Postgres => vec!["VACUUM ANALYZE".to_owned()],
         Dialect::MySql => vec!["ANALYZE TABLE items, owners, regions".to_owned()],
         Dialect::ClickHouse => vec![],
@@ -495,6 +502,7 @@ pub fn placeholders(d: Dialect, sql: &str) -> String {
 fn json_int(d: Dialect, field: &str) -> String {
     match d {
         Dialect::Sqlite => format!("json_extract(doc, '$.{field}')"),
+        Dialect::AmphoraPostgres => format!("CAST(doc->>'{field}' AS BIGINT)"),
         Dialect::Postgres => format!("(doc->>'{field}')::bigint"),
         Dialect::MySql => format!("CAST(JSON_EXTRACT(doc, '$.{field}') AS SIGNED)"),
         Dialect::ClickHouse => format!("JSONExtractInt(doc, '{field}')"),
@@ -504,7 +512,7 @@ fn json_int(d: Dialect, field: &str) -> String {
 fn json_text(d: Dialect, field: &str) -> String {
     match d {
         Dialect::Sqlite => format!("json_extract(doc, '$.{field}')"),
-        Dialect::Postgres => format!("doc->>'{field}'"),
+        Dialect::AmphoraPostgres | Dialect::Postgres => format!("doc->>'{field}'"),
         Dialect::MySql => format!("JSON_UNQUOTE(JSON_EXTRACT(doc, '$.{field}'))"),
         Dialect::ClickHouse => format!("JSONExtractString(doc, '{field}')"),
     }
@@ -516,7 +524,7 @@ pub fn statements(op: &str, d: Dialect) -> Option<Vec<String>> {
     let ch = d == ClickHouse;
     let substr = if ch { "substring" } else { "SUBSTR" };
     let month = match d {
-        Sqlite => "strftime('%Y-%m', created / 1000000, 'unixepoch')",
+        Sqlite | AmphoraPostgres => "strftime('%Y-%m', created / 1000000, 'unixepoch')",
         Postgres => "to_char(to_timestamp(created / 1000000.0), 'YYYY-MM')",
         MySql => "DATE_FORMAT(FROM_UNIXTIME(created DIV 1000000), '%Y-%m')",
         ClickHouse => "formatDateTime(toDateTime(intDiv(created, 1000000)), '%Y-%m')",
@@ -535,7 +543,7 @@ pub fn statements(op: &str, d: Dialect) -> Option<Vec<String>> {
         "filter_is_null" => "SELECT id FROM items WHERE grp = ? AND note IS NULL LIMIT 100".into(),
         // LIKE ignores case in SQLite's dialect, the others' (binary collations) heed it: GLOB is
         // the same match there.
-        "like_prefix" if d == Dialect::Sqlite => "SELECT id, name FROM items WHERE name GLOB ? LIMIT 50".into(),
+        "like_prefix" if matches!(d, Dialect::Sqlite | Dialect::AmphoraPostgres) => "SELECT id, name FROM items WHERE name GLOB ? LIMIT 50".into(),
         "like_prefix" => "SELECT id, name FROM items WHERE name LIKE ? LIMIT 50".into(),
         "like_substring" => "SELECT id FROM items WHERE body LIKE ? LIMIT 20".into(),
         "order_by_index" => "SELECT id, price, created FROM items WHERE grp = ? ORDER BY created DESC LIMIT 20".into(),
@@ -578,7 +586,7 @@ pub fn statements(op: &str, d: Dialect) -> Option<Vec<String>> {
         },
         "update_range" if !ch => "UPDATE items SET flag = NOT flag WHERE id BETWEEN ? AND ?".into(),
         "upsert" => match d {
-            Sqlite | Postgres => format!("{} ON CONFLICT (id) DO UPDATE SET price = excluded.price, qty = excluded.qty", insert_items(d, 1)),
+            Sqlite | AmphoraPostgres | Postgres => format!("{} ON CONFLICT (id) DO UPDATE SET price = excluded.price, qty = excluded.qty", insert_items(d, 1)),
             MySql => format!("{} AS new ON DUPLICATE KEY UPDATE price = new.price, qty = new.qty", insert_items(d, 1)),
             ClickHouse => return None,
         },
@@ -643,7 +651,11 @@ pub fn params(
         "filter_is_null" | "order_by_index" | "order_by_sort" | "count_distinct" | "cte"
         | "group_by_having" => one(vec![grp()]),
         "like_prefix" => {
-            let wildcard = if d == Dialect::Sqlite { '*' } else { '%' };
+            let wildcard = if matches!(d, Dialect::Sqlite | Dialect::AmphoraPostgres) {
+                '*'
+            } else {
+                '%'
+            };
             one(vec![P::T(format!(
                 "{word}-{:x}{wildcard}",
                 rng.next() % 16
@@ -771,7 +783,40 @@ struct Opts {
     server_pids: Option<crate::footprint::ServerPids>,
 }
 
+/// Validates `--columnar` against the target and active Amphora storage backend.
+/// Fails closed before setup if versioned storage (`AMPHORA_STORAGE=versioned`) is not active.
+fn validate_columnar(
+    target: &str,
+    columnar: bool,
+    storage: suite_db::AmphoraStorage,
+) -> anyhow::Result<()> {
+    if !columnar {
+        return Ok(());
+    }
+    if !matches!(target, "amphora" | "amphora-pg") {
+        anyhow::bail!(
+            "--columnar declares Amphora's tables COLUMNAR; target {target} has no such option"
+        );
+    }
+    if storage != suite_db::AmphoraStorage::Versioned {
+        let env = amphora_engine::storage::versioned::switch::ENV;
+        anyhow::bail!(
+            "--columnar on target {target} requires versioned storage ({env}=versioned), \
+             but active storage is \"{}\"; set {env}=versioned or omit --columnar",
+            storage.as_str()
+        );
+    }
+    Ok(())
+}
+
 fn opts() -> anyhow::Result<Opts> {
+    parse_opts(std::env::args().skip(1), suite_db::AmphoraStorage::active())
+}
+
+fn parse_opts<I>(args: I, storage: suite_db::AmphoraStorage) -> anyhow::Result<Opts>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut o = Opts {
         target: String::new(),
         dir: "/tmp/amphora-suite".into(),
@@ -786,7 +831,7 @@ fn opts() -> anyhow::Result<Opts> {
         columnar: false,
         server_pids: None,
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(a) = args.next() {
         let mut v = || {
             args.next()
@@ -813,12 +858,7 @@ fn opts() -> anyhow::Result<Opts> {
             ),
         }
     }
-    if o.columnar && o.target != "amphora" {
-        anyhow::bail!(
-            "--columnar declares Amphora's tables COLUMNAR; target {} has no such option",
-            o.target
-        );
-    }
+    validate_columnar(&o.target, o.columnar, storage)?;
     Ok(o)
 }
 
@@ -1213,7 +1253,15 @@ pub fn main() -> anyhow::Result<()> {
         }
         println!(
             "{}",
-            serde_json::json!({ "suite": 1, "explain": true, "target": o.target, "items": shape.items, "plans": plans })
+            serde_json::json!({
+                "suite": 1,
+                "explain": true,
+                "target": o.target,
+                "storage": target.storage(),
+                "columnar": o.columnar,
+                "items": shape.items,
+                "plans": plans,
+            })
         );
         return Ok(());
     }
@@ -1268,6 +1316,8 @@ pub fn main() -> anyhow::Result<()> {
     let report = serde_json::json!({
         "suite": 1,
         "target": o.target,
+        "storage": target.storage(),
+        "columnar": o.columnar,
         "items": shape.items,
         "owners": shape.owners,
         "regions": shape.regions,
@@ -1290,4 +1340,103 @@ pub fn main() -> anyhow::Result<()> {
     });
     println!("{report}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Dialect, OPS, indexes, parse_opts, placeholders, statements, tables, validate_columnar,
+    };
+    use crate::suite_db::AmphoraStorage;
+
+    fn args(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn columnar_validation_fails_closed_without_versioned_storage_for_both_amphora_targets() {
+        for target in ["amphora", "amphora-pg"] {
+            let err = validate_columnar(target, true, AmphoraStorage::Row)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("AMPHORA_STORAGE=versioned"),
+                "target={target} error must name AMPHORA_STORAGE=versioned: {err}"
+            );
+            assert!(
+                err.contains(target),
+                "error must name target {target}: {err}"
+            );
+
+            assert!(validate_columnar(target, true, AmphoraStorage::Versioned).is_ok());
+            assert!(validate_columnar(target, false, AmphoraStorage::Row).is_ok());
+            assert!(validate_columnar(target, false, AmphoraStorage::Versioned).is_ok());
+        }
+
+        for other in ["sqlite", "sqlite-tuned", "turso", "postgres", ""] {
+            let err = validate_columnar(other, true, AmphoraStorage::Versioned)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("no such option"),
+                "non-Amphora target={other:?} must be refused for --columnar: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_opts_enforces_columnar_storage_guard_at_cli_boundary() {
+        for target in ["amphora", "amphora-pg"] {
+            let err = parse_opts(
+                args(&["--suite", "--target", target, "--columnar"]),
+                AmphoraStorage::Row,
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(err.contains("AMPHORA_STORAGE=versioned"));
+
+            let ok = parse_opts(
+                args(&["--suite", "--target", target, "--columnar", "--reuse"]),
+                AmphoraStorage::Versioned,
+            )
+            .unwrap();
+            assert_eq!(ok.target, target);
+            assert!(ok.columnar);
+            assert!(ok.reuse);
+        }
+    }
+
+    #[test]
+    fn amphora_pg_dialect_uses_pg_types_and_supports_every_suite_op() {
+        let ddl = tables(Dialect::AmphoraPostgres, false);
+        assert_eq!(ddl.len(), 3);
+        assert!(ddl[2].contains("BIGINT PRIMARY KEY"));
+        assert!(ddl[2].contains("DOUBLE PRECISION"));
+        assert!(ddl[2].contains("BOOLEAN"));
+        assert!(ddl[2].contains("BYTEA"));
+        assert!(ddl[2].contains("JSONB"));
+        assert!(!ddl[2].contains("COLLATE \"C\""));
+
+        let idxs = indexes(Dialect::AmphoraPostgres);
+        assert_eq!(idxs.last().map(String::as_str), Some("ANALYZE"));
+
+        for op in OPS {
+            let stmts = statements(op.name, Dialect::AmphoraPostgres)
+                .unwrap_or_else(|| panic!("missing statement for amphora-pg op {}", op.name));
+            assert!(!stmts.is_empty());
+            for sql in &stmts {
+                assert_eq!(placeholders(Dialect::AmphoraPostgres, sql), *sql);
+                assert!(
+                    !sql.contains("::"),
+                    "amphora-pg SQL must not use :: cast syntax: {sql}"
+                );
+            }
+        }
+
+        let json_field = statements("json_field", Dialect::AmphoraPostgres).unwrap();
+        assert!(json_field[0].contains("doc->>'b'"));
+        let json_filter = statements("json_filter", Dialect::AmphoraPostgres).unwrap();
+        assert!(json_filter[0].contains("CAST(doc->>'a' AS BIGINT)"));
+    }
 }
