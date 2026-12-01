@@ -769,11 +769,12 @@ impl Drop for Buffer {
         match self {
             Self::Heap(buf) | Self::HeapView { data: buf, .. } => {
                 let underlying_len = buf.len();
-                TEMP_BUFFER_CACHE.with(|cache| {
-                    let mut cache = cache.borrow_mut();
-                    // take ownership of the buffer by swapping it with a dummy
-                    let buffer = std::mem::replace(buf, Pin::new(vec![].into_boxed_slice()));
-                    cache.return_buffer(buffer, underlying_len);
+                let _ = TEMP_BUFFER_CACHE.try_with(|cache| {
+                    if let Ok(mut cache) = cache.try_borrow_mut() {
+                        // take ownership of the buffer by swapping it with a dummy
+                        let buffer = std::mem::replace(buf, Pin::new(vec![].into_boxed_slice()));
+                        cache.return_buffer(buffer, underlying_len);
+                    }
                 });
             }
             Self::Pooled(_) | Self::Shared(_) => {}
@@ -826,13 +827,14 @@ impl Buffer {
     }
 
     pub fn new_temporary(size: usize) -> Self {
-        TEMP_BUFFER_CACHE.with(|cache| {
-            if let Some(buffer) = cache.borrow_mut().get_buffer(size) {
-                Self::Heap(buffer)
-            } else {
-                Self::Heap(Pin::new(vec![0; size].into_boxed_slice()))
-            }
-        })
+        let cached = TEMP_BUFFER_CACHE
+            .try_with(|cache| cache.try_borrow_mut().ok()?.get_buffer(size))
+            .ok()
+            .flatten();
+        match cached {
+            Some(buffer) => Self::Heap(buffer),
+            None => Self::Heap(Pin::new(vec![0; size].into_boxed_slice())),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1039,6 +1041,47 @@ mod temp_buffer_cache_tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// W3E-2 R3 (P4 #1): dropping a `Buffer` inside another TLS destructor after
+    /// `TEMP_BUFFER_CACHE` has already been destroyed must never panic.
+    #[test]
+    fn w3e2_buffer_drop_during_tls_teardown_never_panics() {
+        struct DropBuffer(Option<Buffer>);
+        impl Drop for DropBuffer {
+            fn drop(&mut self) {
+                drop(self.0.take());
+            }
+        }
+
+        // Test both TLS initialization orders across two threads so one thread is guaranteed to
+        // destroy `TEMP_BUFFER_CACHE` before `DropBuffer` runs `Buffer::drop`.
+        let h1 = std::thread::spawn(|| {
+            thread_local! {
+                static GUARD_FIRST: RefCell<DropBuffer> = const { RefCell::new(DropBuffer(None)) };
+            }
+            GUARD_FIRST.with(|g| {
+                g.borrow_mut().0 = Some(Buffer::new(vec![1u8; BufferPool::DEFAULT_PAGE_SIZE]));
+            });
+            let _ = Buffer::new_temporary(BufferPool::DEFAULT_PAGE_SIZE);
+        });
+        let h2 = std::thread::spawn(|| {
+            thread_local! {
+                static GUARD_SECOND: RefCell<DropBuffer> = const { RefCell::new(DropBuffer(None)) };
+            }
+            let _ = Buffer::new_temporary(BufferPool::DEFAULT_PAGE_SIZE);
+            GUARD_SECOND.with(|g| {
+                g.borrow_mut().0 = Some(Buffer::new(vec![2u8; BufferPool::DEFAULT_PAGE_SIZE]));
+            });
+        });
+        assert!(
+            h1.join().is_ok(),
+            "TLS drop order 1 panicked in Buffer::drop"
+        );
+        assert!(
+            h2.join().is_ok(),
+            "TLS drop order 2 panicked in Buffer::drop"
+        );
     }
 }
 

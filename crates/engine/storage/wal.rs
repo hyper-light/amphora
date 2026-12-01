@@ -7020,6 +7020,7 @@ impl Wal for WalFile {
         let complete = Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
             let Ok((buf, bytes_read)) = res else {
                 tracing::debug!(err = ?res.unwrap_err());
+                drop(frame.take_publish());
                 page.clear_locked();
                 page.clear_wal_tag();
                 page.clear_shared_wal_version();
@@ -7030,6 +7031,7 @@ impl Wal for WalFile {
                 tracing::debug!(
                     "WAL short read at offset {offset}, page {page_idx}, frame_id={frame_id}: expected {buf_len} bytes, got {bytes_read}"
                 );
+                drop(frame.take_publish());
                 page.clear_locked();
                 page.clear_wal_tag();
                 page.clear_shared_wal_version();
@@ -7055,6 +7057,7 @@ impl Wal for WalFile {
                 }
             });
             if taken.is_none() {
+                drop(frame.take_publish());
                 page.clear_locked();
                 page.clear_wal_tag();
                 page.clear_shared_wal_version();

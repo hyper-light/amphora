@@ -144,6 +144,15 @@ pub struct TableLeafCellHeader {
     pub payload_size: u64,
 }
 
+/// Amphora: target for atomically admitting and publishing a freshly read page buffer into
+/// [`SharedPages`](crate::storage::shared_pages::SharedPages) once I/O succeeds
+/// (`finish_read_page`, decision 20, W3E-2).
+pub struct SharedPublish {
+    pub shared: Arc<crate::storage::shared_pages::SharedPages>,
+    pub key: crate::storage::shared_pages::Key,
+    pub window: usize,
+}
+
 pub use page_inner::PageInner;
 
 mod page_inner {
@@ -189,14 +198,9 @@ mod page_inner {
         data_len: usize,
         /// Overflow cells during btree operations
         pub overflow_cells: crate::alloc::Vec<OverflowCell>,
-        /// Amphora: where the buffer a read in flight brings is shared once read
-        /// (`finish_read_page`, decision 20).
-        pub publish: Option<
-            Box<(
-                Arc<crate::storage::shared_pages::SharedPages>,
-                crate::storage::shared_pages::Key,
-            )>,
-        >,
+        /// Amphora: where the buffer a read in flight brings is admitted and shared atomically
+        /// once read (`finish_read_page`, decision 20, W3E-2).
+        pub publish: Option<Box<super::SharedPublish>>,
         /// Amphora: the page's directory of key heads, once its searches have paid for one
         /// (`storage/key_heads.rs`, PR.4).
         pub key_heads: crate::storage::key_heads::KeyHeadsSlot,
@@ -1208,13 +1212,18 @@ impl Page {
         self.get().flags.fetch_or(PAGE_SHARED, Ordering::AcqRel);
     }
 
-    /// Amphora: shares the buffer the page's read brings under `key`, once read.
+    /// Amphora: admits and shares the buffer the page's read brings under `key`, once read.
     pub fn set_publish(
         &self,
         shared: Arc<crate::storage::shared_pages::SharedPages>,
         key: crate::storage::shared_pages::Key,
+        window: usize,
     ) {
-        self.get().publish = Some(Box::new((shared, key)));
+        self.get().publish = Some(Box::new(SharedPublish {
+            shared,
+            key,
+            window,
+        }));
     }
 
     /// Amphora: whether a read in flight plans to publish this page into `SharedPages`.
@@ -1255,15 +1264,8 @@ impl Page {
         Some((inner.shared_wal_gen.load(Ordering::Acquire), frame))
     }
 
-    /// Amphora: where the page's read is to be shared, taken once.
-    pub fn take_publish(
-        &self,
-    ) -> Option<
-        Box<(
-            Arc<crate::storage::shared_pages::SharedPages>,
-            crate::storage::shared_pages::Key,
-        )>,
-    > {
+    /// Amphora: where the page's read is to be admitted and shared, taken once.
+    pub fn take_publish(&self) -> Option<Box<SharedPublish>> {
         self.get().publish.take()
     }
 
@@ -5162,9 +5164,8 @@ impl Pager {
         // Amphora: what a writer reads isn't kept: it reads the pages it is about to change, whose
         // committed images its commit supersedes (a 10M-row load kept 8 GiB of them, every one
         // dead once its log restarted; decision 27). Nor is a WAL frame already superseded by a
-        // newer committed frame published back into `SharedPages`. A page missed once is kept on
-        // trial for as many first misses as this connection's own cache keeps, and not where
-        // keeping it would evict another (W3E-2, `SharedPages::admit`).
+        // newer committed frame published back into `SharedPages`. Admission and insertion run
+        // atomically in `finish_read_page` once I/O succeeds (`SharedPages::admit_and_insert`).
         if own_after.is_none() {
             let current = match (frame, version) {
                 (Some(frame_ref), Version::Frame { generation, frame }) => {
@@ -5177,16 +5178,12 @@ impl Pager {
                 (None, Version::File) => !wal.is_file_page_superseded(page_no),
                 _ => true,
             };
-            let page_bytes = self
-                .get_page_size()
-                .and_then(|size| usize::try_from(size.get()).ok())
-                .unwrap_or(0);
-            if current
-                && shared
-                    .pages()
-                    .admit(&key, page_bytes, self.page_cache.read().capacity())
-            {
-                page.set_publish(shared.pages().clone(), key);
+            if current {
+                page.set_publish(
+                    shared.pages().clone(),
+                    key,
+                    self.page_cache.read().capacity(),
+                );
             }
         }
         let read = match frame {
@@ -8767,6 +8764,310 @@ mod ptrmap_tests {
                 pool.len()
             );
         }
+    }
+
+    /// W3E-2 R3 (P1 #1, AC-MB.1.2, CLAUDE.md §2): concurrent in-flight cold reads must never leak
+    /// past the reader's trial window when I/O completes out of admission order, and a failed read
+    /// must leave live ghosts and trial state untouched.
+    #[test]
+    fn w3e2_concurrent_admit_and_insert_never_leaks_cold_scan_past_trial_window() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        use crate::io::{Clock, File, FileSyncType, MemoryIO};
+        use crate::storage::shared_pages::{SharedPages, Version};
+        use crate::{MonotonicInstant, WallClockInstant};
+        use std::collections::VecDeque;
+
+        type PendingReads = Arc<Mutex<VecDeque<(Arc<dyn File>, u64, Completion)>>>;
+
+        struct DeferredReadFile {
+            inner: Arc<dyn File>,
+            defer: Arc<AtomicBool>,
+            fail: Arc<AtomicBool>,
+            pending: PendingReads,
+        }
+        impl File for DeferredReadFile {
+            fn lock_file(&self, exclusive: bool) -> Result<()> {
+                self.inner.lock_file(exclusive)
+            }
+            fn unlock_file(&self) -> Result<()> {
+                self.inner.unlock_file()
+            }
+            fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+                if self.fail.load(Ordering::SeqCst) {
+                    c.error(CompletionError::IOError(
+                        std::io::ErrorKind::Other,
+                        "injected read failure",
+                    ));
+                    return Ok(c);
+                }
+                if self.defer.load(Ordering::SeqCst) {
+                    self.pending
+                        .lock()
+                        .push_back((self.inner.clone(), pos, c.clone()));
+                    return Ok(c);
+                }
+                self.inner.pread(pos, c)
+            }
+            fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
+                self.inner.pwrite(pos, buffer, c)
+            }
+            fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
+                self.inner.sync(c, sync_type)
+            }
+            fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+                self.inner.truncate(len, c)
+            }
+            fn size(&self) -> Result<u64> {
+                self.inner.size()
+            }
+            fn pwritev(
+                &self,
+                pos: u64,
+                buffers: Vec<Arc<Buffer>>,
+                c: Completion,
+            ) -> Result<Completion> {
+                self.inner.pwritev(pos, buffers, c)
+            }
+        }
+
+        struct DeferredReadIO {
+            inner: MemoryIO,
+            defer: Arc<AtomicBool>,
+            fail: Arc<AtomicBool>,
+            pending: PendingReads,
+        }
+        impl Clock for DeferredReadIO {
+            fn current_time_monotonic(&self) -> MonotonicInstant {
+                self.inner.current_time_monotonic()
+            }
+            fn current_time_wall_clock(&self) -> WallClockInstant {
+                self.inner.current_time_wall_clock()
+            }
+        }
+        impl IO for DeferredReadIO {
+            fn open_file(
+                &self,
+                path: &str,
+                flags: OpenFlags,
+                direct: bool,
+            ) -> Result<Arc<dyn File>> {
+                let inner = self.inner.open_file(path, flags, direct)?;
+                Ok(Arc::new(DeferredReadFile {
+                    inner,
+                    defer: self.defer.clone(),
+                    fail: self.fail.clone(),
+                    pending: self.pending.clone(),
+                }))
+            }
+            fn remove_file(&self, path: &str) -> Result<()> {
+                self.inner.remove_file(path)
+            }
+            fn step(&self) -> Result<()> {
+                let items: Vec<_> = self.pending.lock().drain(..).collect();
+                for (file, pos, c) in items {
+                    drop(file.pread(pos, c)?);
+                }
+                self.inner.step()
+            }
+        }
+
+        let defer = Arc::new(AtomicBool::new(false));
+        let fail = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(Mutex::new(VecDeque::new()));
+        let io = Arc::new(DeferredReadIO {
+            inner: MemoryIO::new(),
+            defer: defer.clone(),
+            fail: fail.clone(),
+            pending,
+        });
+        let io_dyn: Arc<dyn IO> = io.clone();
+        let db = crate::Database::open_file_with_flags(
+            io_dyn,
+            "/w3e2_concurrent_trial.db",
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        let pool = Arc::new(SharedPages::new((1 << 30) / 4096));
+        db.share_pages_in(&pool).unwrap();
+        let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+        writer
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO t SELECT value, hex(zeroblob(100)) FROM generate_series(1, 30000)",
+            )
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        let page_count_rows = writer
+            .prepare("PRAGMA page_count")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let db_pages = match &page_count_rows[0][0] {
+            crate::Value::Numeric(crate::numeric::Numeric::Integer(n)) => *n,
+            other => panic!("unexpected page_count: {other:?}"),
+        };
+        assert!(
+            db_pages >= 5 + 23 * 64,
+            "need >= {} pages so all 8 extra cold reads execute, got {db_pages}",
+            5 + 23 * 64
+        );
+
+        let shared_file = writer
+            .get_pager()
+            .db_file
+            .shared_pages()
+            .expect("shared pages attached")
+            .clone();
+        shared_file.forget_all();
+        assert_eq!(pool.len(), 0);
+
+        // Open 16 readers with PRAGMA cache_size = 200 (trial slice = ceil(200/64) = 4 per shard).
+        // Defer disk reads so all 16 cold reads on the SAME shard (pages 5 + k*64) enter
+        // `read_shared` concurrently before ANY read completes!
+        let readers: Vec<_> = (0..16)
+            .map(|_| {
+                let conn = db.connect(crate::ConnectOpts::new()).unwrap();
+                conn.execute("PRAGMA cache_size = 200").unwrap();
+                conn.get_pager().set_page_path(PagePath::Today);
+                conn.get_pager().begin_read_tx().unwrap();
+                conn
+            })
+            .collect();
+        let pages: Vec<i64> = (0..16i64).map(|k| 5 + k * 64).collect();
+        defer.store(true, Ordering::SeqCst);
+        let mut inflight = Vec::with_capacity(pages.len());
+        for (conn, &page_no) in readers.iter().zip(&pages) {
+            let (page, completion) = match conn.get_pager().read_page(page_no).unwrap() {
+                IOResult::Done(pair) => pair,
+                IOResult::IO(_) => panic!("unexpected spill yield on fresh cache"),
+            };
+            let c = completion.expect("cold read must issue deferred I/O");
+            assert!(!c.succeeded(), "read must stay in flight before io.step()");
+            inflight.push((page, c));
+        }
+        // Complete all 16 deferred reads now.
+        defer.store(false, Ordering::SeqCst);
+        io.step().unwrap();
+        for (_page, c) in &inflight {
+            assert!(c.succeeded(), "deferred read must complete cleanly");
+        }
+        for conn in &readers {
+            conn.get_pager().end_read_tx();
+        }
+        // Only the trial slice (4 pages) for that shard (plus at most page 1 from header reads)
+        // may stay resident — the earlier 12 cold pages must NOT have leaked outside `trial`.
+        assert!(
+            pool.len() <= 5,
+            "concurrent cold reads leaked {} pages (trial bound = 4 for target shard)",
+            pool.len()
+        );
+        let oldest_key = shared_file.key(pages[0] as u64, Version::File);
+        assert!(
+            pool.take_count(&oldest_key).is_none(),
+            "oldest concurrent cold page leaked past trial eviction"
+        );
+
+        // Now verify a failed read never consumes the live ghost of `pages[0]`:
+        // `pages[0]` was put out on trial above, so its ghost is live (with 4 images kept and
+        // 12 evicted, pages[11..=8] are the 4 most recent ghosts; take pages[11], whose ghost
+        // is guaranteed live in the shard).
+        let ghosted_page = pages[11];
+        let ghosted_key = shared_file.key(ghosted_page as u64, Version::File);
+        assert!(pool.take_count(&ghosted_key).is_none());
+
+        // Inject a read failure on `ghosted_page`: must fail without consuming its live ghost.
+        let fail_reader = db.connect(crate::ConnectOpts::new()).unwrap();
+        fail_reader.execute("PRAGMA cache_size = 200").unwrap();
+        fail_reader.get_pager().set_page_path(PagePath::Today);
+        fail_reader.get_pager().begin_read_tx().unwrap();
+        fail.store(true, Ordering::SeqCst);
+        let (_p, c) = match fail_reader.get_pager().read_page(ghosted_page).unwrap() {
+            IOResult::Done(pair) => pair,
+            IOResult::IO(_) => panic!("unexpected spill yield"),
+        };
+        assert!(c.expect("failed read completion").failed());
+        fail.store(false, Ordering::SeqCst);
+        fail_reader.get_pager().end_read_tx();
+
+        // A real subsequent read of `ghosted_page` must still hit the live ghost and stay off
+        // trial through a scan of 10 more cold pages on that shard!
+        let real_reader = db.connect(crate::ConnectOpts::new()).unwrap();
+        real_reader.execute("PRAGMA cache_size = 200").unwrap();
+        real_reader.get_pager().set_page_path(PagePath::Today);
+        real_reader.get_pager().begin_read_tx().unwrap();
+        let (ghost_page_ref, c) = match real_reader.get_pager().read_page(ghosted_page).unwrap() {
+            IOResult::Done(pair) => pair,
+            IOResult::IO(_) => panic!("unexpected spill yield"),
+        };
+        assert!(c.expect("real read completion").succeeded());
+        assert!(
+            ghost_page_ref.is_shared(),
+            "admitted ghost-hit page must be marked shared"
+        );
+        for extra in 0..8i64 {
+            let p_no = 5 + (16 + extra) * 64;
+            let (_p, c) = match real_reader.get_pager().read_page(p_no).unwrap() {
+                IOResult::Done(pair) => pair,
+                IOResult::IO(_) => panic!("unexpected spill yield"),
+            };
+            if let Some(c) = c {
+                assert!(c.succeeded());
+            }
+        }
+        real_reader.get_pager().end_read_tx();
+        assert!(
+            pool.take_count(&ghosted_key).is_some(),
+            "failed read consumed live ghost of page {ghosted_page}"
+        );
+
+        // Also verify `page.is_shared()` stays false when `admit_and_insert` refuses a cold first
+        // miss on a full shard.
+        let small_pool = Arc::new(SharedPages::new(64));
+        let small_db = crate::Database::open_file_with_flags(
+            io as Arc<dyn IO>,
+            "/w3e2_concurrent_trial.db",
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        small_db.share_pages_in(&small_pool).unwrap();
+        let r_small = small_db.connect(crate::ConnectOpts::new()).unwrap();
+        r_small.get_pager().set_page_path(PagePath::Today);
+        r_small.get_pager().begin_read_tx().unwrap();
+        let (first_page, c1) = match r_small.get_pager().read_page(5).unwrap() {
+            IOResult::Done(pair) => pair,
+            IOResult::IO(_) => panic!("unexpected spill yield"),
+        };
+        if let Some(c) = c1 {
+            assert!(c.succeeded());
+        }
+        assert!(
+            first_page.is_shared(),
+            "first miss into empty shard must be marked shared"
+        );
+        let (refused_page, c2) = match r_small.get_pager().read_page(5 + 64).unwrap() {
+            IOResult::Done(pair) => pair,
+            IOResult::IO(_) => panic!("unexpected spill yield"),
+        };
+        if let Some(c) = c2 {
+            assert!(c.succeeded());
+        }
+        assert!(
+            !refused_page.is_shared(),
+            "refused cold first miss on full shard must NOT be marked shared"
+        );
+        r_small.get_pager().end_read_tx();
     }
 
     /// Cache-hit fast path: `read_page_nonblock` must return `Done` with no

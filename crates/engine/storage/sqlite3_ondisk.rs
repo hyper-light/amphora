@@ -589,6 +589,7 @@ pub(crate) fn begin_read_page(
     let buf = Arc::new(buf);
     let complete = Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
         let Ok((buf, bytes_read)) = res else {
+            drop(page.take_publish());
             page.clear_locked();
             return None; // IO error already captured in completion
         };
@@ -598,6 +599,7 @@ pub(crate) fn begin_read_page(
         if (bytes_read == 0 && !allow_empty_read)
             || (bytes_read != 0 && bytes_read != buf_len as i32)
         {
+            drop(page.take_publish());
             page.clear_locked();
             // Amphora: an ended read's page may be past a file cut since (decision 45).
             if asked.as_ref().is_some_and(super::wal::Asked::is_ended) {
@@ -629,6 +631,7 @@ pub(crate) fn begin_read_page(
         };
         let taken = asked.admit(|| finish_read_page(page_idx, buffer, page.clone()));
         if taken.is_none() {
+            drop(page.take_publish());
             page.clear_locked();
             return Some(CompletionError::SnapshotTooOld);
         }
@@ -646,17 +649,20 @@ pub fn finish_read_page(page_idx: usize, buffer: Arc<Buffer>, page: PageRef) {
     tracing::trace!("finish_read_page(page_idx = {page_idx})");
     {
         let inner = page.get();
-        // Amphora: a version other connections may read is theirs too once read (decision 20);
-        // an empty read (a page past the file's end) is no one's.
-        let publish = page.take_publish().filter(|_| !buffer.is_empty());
-        if let Some(publish) = &publish {
-            let (shared, key) = &**publish;
-            shared.insert(*key, buffer.clone());
-        }
+        // Amphora: a version other connections may read is admitted and shared atomically once
+        // read (decision 20, W3E-2); an empty read (a page past the file's end) is no one's.
+        let shared = page
+            .take_publish()
+            .filter(|_| !buffer.is_empty())
+            .is_some_and(|publish| {
+                publish
+                    .shared
+                    .admit_and_insert(publish.key, buffer.clone(), publish.window)
+            });
         inner.set_buffer(buffer);
         page.clear_locked();
         page.set_loaded();
-        if publish.is_some() {
+        if shared {
             page.set_shared();
         }
         // we set the wal tag only when reading page from log, or in allocate_page,
