@@ -1,7 +1,12 @@
 //! Servers speaking Postgres's protocol, on kiln's conversation schema and statements
-//! (`crate::schema`, in Postgres's dialect), each as durable as PostgreSQL ships: a write is one
-//! transaction (the sessions it is the first write of upserted in it, as `vanilla.rs` does),
-//! acknowledged once its commit is flushed.
+//! (`crate::schema`, in Postgres's dialect), each as durable as PostgreSQL ships:
+//! - Steady-state single-event writes (`new.is_empty() && events.len() == 1`) execute the prepared
+//!   upsert directly in autocommit mode (1 TCP RTT instead of `BEGIN`/`execute`/`COMMIT`, identical
+//!   `synchronous_commit = on` durability).
+//! - Multi-row writes (`--batch N`, preload) execute a single prepared `UNNEST($1::text[], ...)`
+//!   upsert in 1 SQL round-trip after deduplicating intra-batch `(session, id)` keys (keeping the
+//!   last occurrence so PostgreSQL never raises `21000` `cardinality_violation` while preserving
+//!   exact sequential `ON CONFLICT DO UPDATE` semantics).
 //! - **PostgreSQL** (servers/postgres.sh);
 //! - **OrioleDB**: PostgreSQL with every table in OrioleDB's access method (`USING orioledb`), its
 //!   row-level log written into PostgreSQL's and flushed at commit the same way
@@ -18,7 +23,7 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use postgres::{Client, NoTls, Statement};
+use postgres::{Client, GenericClient, NoTls, Statement};
 
 use crate::Event;
 use crate::pool::Blocking;
@@ -57,7 +62,29 @@ const SESSION_UPSERT: &str = "INSERT INTO sessions (id, info, meta, state, chang
         epoch = GREATEST(EXCLUDED.epoch, sessions.epoch),
         rev = EXCLUDED.rev";
 
+const SESSION_UPSERT_BATCH: &str =
+    "INSERT INTO sessions (id, info, meta, state, changes, updated_at, epoch, rev)
+    SELECT u.id, '{}', NULL::text, NULL::text, NULL::text, 0::bigint, 0::bigint, u.rev
+    FROM UNNEST($1::text[], $2::bigint[]) AS u(id, rev)
+    ON CONFLICT (id) DO UPDATE SET
+        info = COALESCE(EXCLUDED.info, sessions.info),
+        meta = COALESCE(EXCLUDED.meta, sessions.meta),
+        state = COALESCE(EXCLUDED.state, sessions.state),
+        changes = COALESCE(EXCLUDED.changes, sessions.changes),
+        updated_at = EXCLUDED.updated_at,
+        epoch = GREATEST(EXCLUDED.epoch, sessions.epoch),
+        rev = EXCLUDED.rev";
+
 const EVENT_UPSERT: &str = "INSERT INTO events (session, id, seq, at, parent, \"by\", kind, level, tool, status, text, body, rev) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+    ON CONFLICT (session, id) DO UPDATE SET
+        seq = EXCLUDED.seq, at = EXCLUDED.at, parent = EXCLUDED.parent, \"by\" = EXCLUDED.\"by\", kind = EXCLUDED.kind,
+        level = EXCLUDED.level, tool = EXCLUDED.tool, status = EXCLUDED.status, text = EXCLUDED.text, body = EXCLUDED.body,
+        rev = EXCLUDED.rev";
+
+const EVENT_UPSERT_BATCH: &str = "INSERT INTO events (session, id, seq, at, parent, \"by\", kind, level, tool, status, text, body, rev)
+    SELECT u.session, u.id, u.seq, u.at, NULL::text, NULL::text, u.kind, NULL::text, NULL::text, NULL::text, u.text, u.body, u.rev
+    FROM UNNEST($1::text[], $2::text[], $3::bigint[], $4::bigint[], $5::text[], $6::text[], $7::text[], $8::bigint[])
+        AS u(session, id, seq, at, kind, text, body, rev)
     ON CONFLICT (session, id) DO UPDATE SET
         seq = EXCLUDED.seq, at = EXCLUDED.at, parent = EXCLUDED.parent, \"by\" = EXCLUDED.\"by\", kind = EXCLUDED.kind,
         level = EXCLUDED.level, tool = EXCLUDED.tool, status = EXCLUDED.status, text = EXCLUDED.text, body = EXCLUDED.body,
@@ -83,11 +110,174 @@ type EventRow = (
     String,
 );
 
+/// Round-trip shape chosen for a `Pg::write` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WritePlan {
+    AutocommitSingleEvent,
+    AutocommitBatchEvents,
+    Transaction {
+        batch_sessions: bool,
+        batch_events: bool,
+    },
+}
+
+fn plan_write(new_sessions: usize, deduped_events: usize) -> Option<WritePlan> {
+    if deduped_events == 0 {
+        return None;
+    }
+    if new_sessions == 0 {
+        return Some(if deduped_events == 1 {
+            WritePlan::AutocommitSingleEvent
+        } else {
+            WritePlan::AutocommitBatchEvents
+        });
+    }
+    Some(WritePlan::Transaction {
+        batch_sessions: new_sessions > 1,
+        batch_events: deduped_events > 1,
+    })
+}
+
+/// Returns indices into `events` retaining only the last occurrence of each `(session, id)` key,
+/// in ascending order.
+///
+/// PostgreSQL raises SQLSTATE `21000` (`ON CONFLICT DO UPDATE command cannot affect row a second
+/// time`) if a single `UNNEST` upsert contains duplicate `(session, id)` keys. Keeping the last
+/// occurrence preserves exact sequential `ON CONFLICT DO UPDATE` semantics.
+pub(crate) fn dedup_last_event_indices(events: &[Event]) -> Vec<usize> {
+    if events.len() <= 1 {
+        return (0..events.len()).collect();
+    }
+    let mut seen: HashSet<(&str, &str)> = HashSet::with_capacity(events.len());
+    let mut kept: Vec<usize> = Vec::with_capacity(events.len());
+    for (idx, e) in events.iter().enumerate().rev() {
+        if seen.insert((e.session.as_str(), e.id.as_str())) {
+            kept.push(idx);
+        }
+    }
+    kept.reverse();
+    kept
+}
+
+fn execute_single_session<G: GenericClient>(
+    client: &mut G,
+    stmt: &Statement,
+    session: &str,
+    rev: i64,
+) -> anyhow::Result<()> {
+    client.execute(
+        stmt,
+        &[
+            &session,
+            &"{}",
+            &None::<&str>,
+            &None::<&str>,
+            &None::<&str>,
+            &0i64,
+            &0i64,
+            &rev,
+        ],
+    )?;
+    Ok(())
+}
+
+fn execute_batch_sessions<G: GenericClient>(
+    client: &mut G,
+    stmt: &Statement,
+    sessions: &[String],
+    rev_base: u64,
+) -> anyhow::Result<()> {
+    let mut ids: Vec<&str> = Vec::with_capacity(sessions.len());
+    let mut revs: Vec<i64> = Vec::with_capacity(sessions.len());
+    for (idx, s) in sessions.iter().enumerate() {
+        let rev_u64 = rev_base
+            .checked_add(u64::try_from(idx)?)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| anyhow::anyhow!("PostgreSQL session rev overflow"))?;
+        ids.push(s.as_str());
+        revs.push(i64::try_from(rev_u64)?);
+    }
+    client.execute(stmt, &[&ids, &revs])?;
+    Ok(())
+}
+
+fn execute_single_event<G: GenericClient>(
+    client: &mut G,
+    stmt: &Statement,
+    e: &Event,
+    rev: i64,
+) -> anyhow::Result<()> {
+    let seq = i64::try_from(e.seq)?;
+    client.execute(
+        stmt,
+        &[
+            &e.session,
+            &e.id,
+            &seq,
+            &e.at,
+            &None::<&str>,
+            &None::<&str>,
+            &e.kind,
+            &None::<&str>,
+            &None::<&str>,
+            &None::<&str>,
+            &e.text,
+            &e.body,
+            &rev,
+        ],
+    )?;
+    Ok(())
+}
+
+fn execute_batch_events<G: GenericClient>(
+    client: &mut G,
+    stmt: &Statement,
+    events: &[Event],
+    kept: &[usize],
+    rev_base: u64,
+) -> anyhow::Result<()> {
+    let cap = kept.len();
+    let mut sessions: Vec<&str> = Vec::with_capacity(cap);
+    let mut ids: Vec<&str> = Vec::with_capacity(cap);
+    let mut seqs: Vec<i64> = Vec::with_capacity(cap);
+    let mut ats: Vec<i64> = Vec::with_capacity(cap);
+    let mut kinds: Vec<&str> = Vec::with_capacity(cap);
+    let mut texts: Vec<&str> = Vec::with_capacity(cap);
+    let mut bodies: Vec<&str> = Vec::with_capacity(cap);
+    let mut revs: Vec<i64> = Vec::with_capacity(cap);
+
+    for &idx in kept {
+        let e = events
+            .get(idx)
+            .ok_or_else(|| anyhow::anyhow!("deduplicated event index out of range"))?;
+        let rev_u64 = rev_base
+            .checked_add(u64::try_from(idx)?)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| anyhow::anyhow!("PostgreSQL event rev overflow"))?;
+        sessions.push(e.session.as_str());
+        ids.push(e.id.as_str());
+        seqs.push(i64::try_from(e.seq)?);
+        ats.push(e.at);
+        kinds.push(e.kind);
+        texts.push(e.text.as_str());
+        bodies.push(e.body.as_str());
+        revs.push(i64::try_from(rev_u64)?);
+    }
+
+    client.execute(
+        stmt,
+        &[&sessions, &ids, &seqs, &ats, &kinds, &texts, &bodies, &revs],
+    )?;
+    Ok(())
+}
+
 /// A client with the workload's statements prepared on it.
 struct Conn {
     client: Client,
     session_upsert: Statement,
+    session_upsert_batch: Statement,
     event_upsert: Statement,
+    event_upsert_batch: Statement,
     last: Statement,
     search: Statement,
 }
@@ -153,7 +343,9 @@ impl Pg {
     fn prepare(mut client: Client) -> anyhow::Result<Conn> {
         Ok(Conn {
             session_upsert: client.prepare(SESSION_UPSERT)?,
+            session_upsert_batch: client.prepare(SESSION_UPSERT_BATCH)?,
             event_upsert: client.prepare(EVENT_UPSERT)?,
+            event_upsert_batch: client.prepare(EVENT_UPSERT_BATCH)?,
             last: client.prepare(EVENTS_LAST)?,
             search: client.prepare(SEARCH)?,
             client,
@@ -185,6 +377,9 @@ impl Pg {
 
 impl Blocking for Pg {
     fn write(&self, events: &[Event]) -> anyhow::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
         let new: Vec<String> = {
             let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
             events
@@ -193,49 +388,91 @@ impl Blocking for Pg {
                 .map(|e| e.session.clone())
                 .collect()
         };
+        let kept = dedup_last_event_indices(events);
+        let Some(plan) = plan_write(new.len(), kept.len()) else {
+            return Ok(());
+        };
+        let session_rev_base = if new.is_empty() {
+            0
+        } else {
+            self.rev
+                .fetch_add(u64::try_from(new.len())?, Ordering::Relaxed)
+        };
+        let event_rev_base = self
+            .rev
+            .fetch_add(u64::try_from(events.len())?, Ordering::Relaxed);
+
         let mut c = self.connection()?;
         let done = (|| -> anyhow::Result<()> {
-            let mut tx = c.client.transaction()?;
-            for s in &new {
-                let rev = i64::try_from(self.rev.fetch_add(1, Ordering::Relaxed) + 1)?;
-                tx.execute(
-                    &c.session_upsert,
-                    &[
-                        s,
-                        &"{}",
-                        &None::<&str>,
-                        &None::<&str>,
-                        &None::<&str>,
-                        &0i64,
-                        &0i64,
-                        &rev,
-                    ],
-                )?;
+            match plan {
+                WritePlan::AutocommitSingleEvent => {
+                    let idx = *kept
+                        .first()
+                        .ok_or_else(|| anyhow::anyhow!("missing event index"))?;
+                    let e = events
+                        .get(idx)
+                        .ok_or_else(|| anyhow::anyhow!("event index out of range"))?;
+                    let rev_u64 = event_rev_base
+                        .checked_add(u64::try_from(idx)?)
+                        .and_then(|v| v.checked_add(1))
+                        .ok_or_else(|| anyhow::anyhow!("PostgreSQL event rev overflow"))?;
+                    execute_single_event(&mut c.client, &c.event_upsert, e, i64::try_from(rev_u64)?)
+                }
+                WritePlan::AutocommitBatchEvents => execute_batch_events(
+                    &mut c.client,
+                    &c.event_upsert_batch,
+                    events,
+                    &kept,
+                    event_rev_base,
+                ),
+                WritePlan::Transaction {
+                    batch_sessions,
+                    batch_events,
+                } => {
+                    let mut tx = c.client.transaction()?;
+                    if batch_sessions {
+                        execute_batch_sessions(
+                            &mut tx,
+                            &c.session_upsert_batch,
+                            &new,
+                            session_rev_base,
+                        )?;
+                    } else if let Some(session) = new.first() {
+                        let rev_u64 = session_rev_base
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow::anyhow!("PostgreSQL session rev overflow"))?;
+                        execute_single_session(
+                            &mut tx,
+                            &c.session_upsert,
+                            session,
+                            i64::try_from(rev_u64)?,
+                        )?;
+                    }
+                    if batch_events {
+                        execute_batch_events(
+                            &mut tx,
+                            &c.event_upsert_batch,
+                            events,
+                            &kept,
+                            event_rev_base,
+                        )?;
+                    } else {
+                        let idx = *kept
+                            .first()
+                            .ok_or_else(|| anyhow::anyhow!("missing event index"))?;
+                        let e = events
+                            .get(idx)
+                            .ok_or_else(|| anyhow::anyhow!("event index out of range"))?;
+                        let rev_u64 = event_rev_base
+                            .checked_add(u64::try_from(idx)?)
+                            .and_then(|v| v.checked_add(1))
+                            .ok_or_else(|| anyhow::anyhow!("PostgreSQL event rev overflow"))?;
+                        execute_single_event(&mut tx, &c.event_upsert, e, i64::try_from(rev_u64)?)?;
+                    }
+                    tx.commit()?;
+                    Ok(())
+                }
             }
-            for e in events {
-                let rev = i64::try_from(self.rev.fetch_add(1, Ordering::Relaxed) + 1)?;
-                let seq = i64::try_from(e.seq)?;
-                tx.execute(
-                    &c.event_upsert,
-                    &[
-                        &e.session,
-                        &e.id,
-                        &seq,
-                        &e.at,
-                        &None::<&str>,
-                        &None::<&str>,
-                        &e.kind,
-                        &None::<&str>,
-                        &None::<&str>,
-                        &None::<&str>,
-                        &e.text,
-                        &e.body,
-                        &rev,
-                    ],
-                )?;
-            }
-            tx.commit()?;
-            Ok(())
         })();
         self.give(c);
         done
@@ -280,5 +517,75 @@ impl Blocking for Pg {
         })();
         self.give(c);
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(session: &str, id: &str, seq: u64, text: &str) -> Event {
+        Event {
+            session: session.to_owned(),
+            id: id.to_owned(),
+            seq,
+            at: 100,
+            kind: "user",
+            text: text.to_owned(),
+            body: "{}".to_owned(),
+        }
+    }
+
+    #[test]
+    fn dedup_last_event_indices_keeps_last_occurrence_per_primary_key_in_order() {
+        assert_eq!(dedup_last_event_indices(&[]), Vec::<usize>::new());
+        assert_eq!(dedup_last_event_indices(&[ev("s1", "e1", 0, "a")]), vec![0]);
+
+        // Duplicate (s1, e1) at indices 0 and 2, and (s1, e2) at indices 1 and 4:
+        // earlier occurrences are dropped while preserving last-occurrence order.
+        let batch = vec![
+            ev("s1", "e1", 0, "first"),
+            ev("s1", "e2", 1, "middle"),
+            ev("s1", "e1", 2, "latest"),
+            ev("s2", "e1", 0, "other-session-same-id"),
+            ev("s1", "e2", 3, "latest-e2"),
+        ];
+        assert_eq!(dedup_last_event_indices(&batch), vec![2, 3, 4]);
+
+        // All duplicates collapse to the final index.
+        let all_same = vec![
+            ev("s1", "e1", 0, "v1"),
+            ev("s1", "e1", 1, "v2"),
+            ev("s1", "e1", 2, "v3"),
+        ];
+        assert_eq!(dedup_last_event_indices(&all_same), vec![2]);
+    }
+
+    #[test]
+    fn write_plan_uses_autocommit_for_known_sessions_and_batches_multi_row_upserts() {
+        assert_eq!(plan_write(0, 0), None);
+        assert_eq!(plan_write(0, 1), Some(WritePlan::AutocommitSingleEvent));
+        assert_eq!(plan_write(0, 64), Some(WritePlan::AutocommitBatchEvents));
+        assert_eq!(
+            plan_write(1, 1),
+            Some(WritePlan::Transaction {
+                batch_sessions: false,
+                batch_events: false,
+            })
+        );
+        assert_eq!(
+            plan_write(1, 64),
+            Some(WritePlan::Transaction {
+                batch_sessions: false,
+                batch_events: true,
+            })
+        );
+        assert_eq!(
+            plan_write(3, 64),
+            Some(WritePlan::Transaction {
+                batch_sessions: true,
+                batch_events: true,
+            })
+        );
     }
 }

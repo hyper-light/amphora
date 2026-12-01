@@ -118,8 +118,78 @@ impl fmt::Display for ReadError {
 impl std::error::Error for ReadError {}
 
 /// MiB to a tenth, as every memory figure of the reports.
+fn round_tenth(mb: f64) -> f64 {
+    (mb * 10.0).round() / 10.0
+}
+
 fn mib(bytes: u64) -> f64 {
-    (bytes as f64 / f64::from(1u32 << 20) * 10.0).round() / 10.0
+    round_tenth(bytes as f64 / f64::from(1u32 << 20))
+}
+
+/// OS-level peak memory of a process (or client + server combined), in MiB.
+///
+/// Unlike `heap_peak_mb` (Rust's global allocator only, which omits C `malloc` allocations such
+/// as SQLite/DuckDB and external server processes), these figures put embedded and client/server
+/// engines on the same apples-to-apples OS memory basis (RULES 2026-11-30T19:39Z).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProcessMemory {
+    pub rss_max_mb: Option<f64>,
+    pub footprint_peak_mb: Option<f64>,
+}
+
+impl ProcessMemory {
+    pub fn own() -> Self {
+        Self {
+            rss_max_mb: rss_max_mb(),
+            footprint_peak_mb: footprint_peak_mb(),
+        }
+    }
+}
+
+/// Summarized OS memory sampled across `--server-pids`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerMemory {
+    pub pids_sampled: Vec<i32>,
+    pub rss_max_mb: Option<f64>,
+    pub footprint_peak_mb: Option<f64>,
+    pub unread_at_end: Vec<(i32, String)>,
+}
+
+impl ServerMemory {
+    pub fn to_json(&self) -> serde_json::Value {
+        let unread: Vec<serde_json::Value> = self
+            .unread_at_end
+            .iter()
+            .map(|(pid, error)| serde_json::json!({ "pid": pid, "error": error }))
+            .collect();
+        serde_json::json!({
+            "server_pids_sampled": self.pids_sampled,
+            "server_rss_max_mb": self.rss_max_mb,
+            "server_footprint_peak_mb": self.footprint_peak_mb,
+            "server_pids_unread_at_end": unread,
+        })
+    }
+}
+
+/// Computes top-level total OS memory (`total_rss_max_mb` and `total_footprint_peak_mb`).
+///
+/// Embedded targets (`server == None`) report the client process's own peak figures. External
+/// server targets (`server == Some(s)`) sum client + server rounded to 0.1 MiB, returning `None`
+/// whenever either side lacks a metric (e.g. `footprint_peak_mb` outside macOS).
+pub fn totals(client: ProcessMemory, server: Option<&ServerMemory>) -> ProcessMemory {
+    match server {
+        None => client,
+        Some(s) => ProcessMemory {
+            rss_max_mb: client
+                .rss_max_mb
+                .zip(s.rss_max_mb)
+                .map(|(c, srv)| round_tenth(c + srv)),
+            footprint_peak_mb: client
+                .footprint_peak_mb
+                .zip(s.footprint_peak_mb)
+                .map(|(c, srv)| round_tenth(c + srv)),
+        },
+    }
 }
 
 /// `count` of a unit of `unit_bytes` bytes, in bytes: a peak as each system gives it.
@@ -420,9 +490,9 @@ impl Servers {
         Ok(Self { each })
     }
 
-    /// Reads every server again and reports the sums: a server that ended (or can't be read) since
-    /// the start keeps its start's reading and is named under `server_pids_unread_at_end`.
-    pub fn finish(mut self) -> serde_json::Value {
+    /// Reads every server again and returns the typed memory summary: a server that ended (or
+    /// can't be read) since the start keeps its start's reading and is recorded in `unread_at_end`.
+    pub fn finish_summary(mut self) -> ServerMemory {
         for t in &mut self.each {
             match read(t.pid) {
                 Ok(now) => t.high = t.high.highest(now),
@@ -437,21 +507,27 @@ impl Servers {
             .each
             .iter()
             .try_fold(0u64, |sum, t| sum.checked_add(t.high.footprint_peak_bytes?));
-        let unread: Vec<serde_json::Value> = self
+        let unread = self
             .each
             .iter()
             .filter_map(|t| {
                 t.unread_at_end
                     .as_ref()
-                    .map(|error| serde_json::json!({ "pid": t.pid.0, "error": error }))
+                    .map(|error| (t.pid.0, error.clone()))
             })
             .collect();
-        serde_json::json!({
-            "server_pids_sampled": self.each.iter().map(|t| t.pid.0).collect::<Vec<_>>(),
-            "server_rss_max_mb": rss.map(mib),
-            "server_footprint_peak_mb": footprint.map(mib),
-            "server_pids_unread_at_end": unread,
-        })
+        ServerMemory {
+            pids_sampled: self.each.iter().map(|t| t.pid.0).collect(),
+            rss_max_mb: rss.map(mib),
+            footprint_peak_mb: footprint.map(mib),
+            unread_at_end: unread,
+        }
+    }
+
+    /// Reads every server again and reports the sums as JSON.
+    #[cfg(test)]
+    pub fn finish(self) -> serde_json::Value {
+        self.finish_summary().to_json()
     }
 }
 
@@ -731,5 +807,63 @@ mod tests {
         assert_eq!(rust, c);
         // The header as read by hand: 16 + 35 × 8 bytes, the 7th and 29th uint64_t.
         assert_eq!(&rust[2..6], &[296, 8, 64, 240]);
+    }
+
+    #[test]
+    fn totals_cover_embedded_server_and_non_macos_cases() {
+        let client_macos = ProcessMemory {
+            rss_max_mb: Some(10.1),
+            footprint_peak_mb: Some(8.2),
+        };
+        assert_eq!(totals(client_macos, None), client_macos);
+
+        let client_linux = ProcessMemory {
+            rss_max_mb: Some(14.3),
+            footprint_peak_mb: None,
+        };
+        assert_eq!(totals(client_linux, None), client_linux);
+
+        let server_macos = ServerMemory {
+            pids_sampled: vec![42],
+            rss_max_mb: Some(20.2),
+            footprint_peak_mb: Some(100.1),
+            unread_at_end: vec![],
+        };
+        assert_eq!(
+            totals(client_macos, Some(&server_macos)),
+            ProcessMemory {
+                rss_max_mb: Some(30.3),
+                footprint_peak_mb: Some(108.3),
+            }
+        );
+
+        let server_linux = ServerMemory {
+            pids_sampled: vec![42, 43],
+            rss_max_mb: Some(120.4),
+            footprint_peak_mb: None,
+            unread_at_end: vec![],
+        };
+        assert_eq!(
+            totals(client_linux, Some(&server_linux)),
+            ProcessMemory {
+                rss_max_mb: Some(134.7),
+                footprint_peak_mb: None,
+            }
+        );
+
+        // Missing server figure fails closed instead of silently reporting client-only memory.
+        let missing_server_rss = ServerMemory {
+            pids_sampled: vec![42],
+            rss_max_mb: None,
+            footprint_peak_mb: Some(50.0),
+            unread_at_end: vec![],
+        };
+        assert_eq!(
+            totals(client_macos, Some(&missing_server_rss)),
+            ProcessMemory {
+                rss_max_mb: None,
+                footprint_peak_mb: Some(58.2),
+            }
+        );
     }
 }

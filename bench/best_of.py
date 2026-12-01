@@ -11,7 +11,12 @@ import json
 import sys
 from collections import defaultdict
 
+AMPHORA_TARGETS = frozenset({"amphora", "amphora-pg"})
 ROW_STORES = {"turso", "sqlite", "postgres", "orioledb", "mysql"}
+
+
+def is_amphora_target(target):
+    return target in AMPHORA_TARGETS
 
 
 def args():
@@ -29,10 +34,11 @@ def args():
 def runs(paths):
     out = []
     for p in paths:
-        for line in open(p):
-            r = json.loads(line)
-            if not r.get("failed"):
-                out.append(r)
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                r = json.loads(line)
+                if not r.get("failed"):
+                    out.append(r)
     return out
 
 
@@ -70,7 +76,9 @@ def suite(rs):
                 cell[rep["target"]] = {"ops_per_s": x["ops_per_s"], "p99": (x.get("ms") or {}).get("p99")}
     rows = []
     for (op, clients), cell in best.items():
-        a, rest = cell.get("amphora"), {t: v for t, v in cell.items() if t != "amphora"}
+        amph_entries = [(t, v) for t, v in cell.items() if is_amphora_target(t)]
+        a = max(amph_entries, key=lambda kv: (kv[1]["ops_per_s"], kv[0]))[1] if amph_entries else None
+        rest = {t: v for t, v in cell.items() if not is_amphora_target(t)}
         if a is None or not rest:
             continue
         top_t, top = max(rest.items(), key=lambda kv: (kv[1]["ops_per_s"], kv[0]))
@@ -107,9 +115,17 @@ def k0(rs):
         b["read_p99"] = min(b["read_p99"], rep["read_ms"]["p99"])
         b["search_p50"] = min(b["search_p50"], rep["search_ms"]["p50"])
         b["rss"] = min(b["rss"], rep.get("rss_max_mb") or float("inf"))
-        # Memory on equal terms: the bench's process (an embedded engine's whole footprint) plus a
-        # server's own held memory (anonymous and shared, its container's cgroup), page cache apart.
-        b["mem"] = min(b["mem"], (rep.get("rss_max_mb") or 0.0) + (r.get("server_mem_held_peak_mb") or 0.0))
+        # Memory on equal terms: container cgroup held memory when wrapped, else native OS total
+        # (`total_footprint_peak_mb` / `total_rss_max_mb`), falling back to client `rss_max_mb`.
+        if r.get("server_mem_held_peak_mb") is not None:
+            mem = (rep.get("rss_max_mb") or 0.0) + r["server_mem_held_peak_mb"]
+        elif rep.get("total_footprint_peak_mb") is not None:
+            mem = rep["total_footprint_peak_mb"]
+        elif rep.get("total_rss_max_mb") is not None:
+            mem = rep["total_rss_max_mb"]
+        else:
+            mem = rep.get("rss_max_mb") or 0.0
+        b["mem"] = min(b["mem"], mem)
     out = ["## K0: kiln's conversation workload (1,000 sessions, 32 durable writers, 4 readers, 30 s), best of each metric", ""]
     out.append("| target | runs | writes /s | write p99 ms | write p99.9 ms | history read p99 ms | search p50 ms | memory MB (process + server held) |")
     out.append("|---|---:|---:|---:|---:|---:|---:|---:|")
@@ -131,4 +147,5 @@ def main():
     print("\n".join(out))
 
 
-main()
+if __name__ == "__main__":
+    main()

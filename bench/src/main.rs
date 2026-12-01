@@ -10,7 +10,10 @@
 //!   connections, as a pooler would);
 //! - **search**: a word across every session, newest first.
 //!
-//! Each run prints one JSON line: throughput and latency percentiles of each part.
+//! Each run prints one JSON line: throughput and latency percentiles of each part, plus OS total
+//! memory (`total_footprint_peak_mb`, `total_rss_max_mb`, summing this process and `--server-pids`
+//! when present; `heap_peak_mb` counts Rust's global allocator only, omitting C `malloc` and
+//! external server processes).
 
 // Tests may unwrap, assert and index (CLAUDE.md §1): clippy reads bench/clippy.toml here.
 #![cfg_attr(
@@ -764,7 +767,7 @@ fn main() -> anyhow::Result<()> {
         "clickhouse" => Arc::new(pool::Pooled::new(
             clickhouse::ClickHouse::connect(
                 &dsn("http://127.0.0.1:58123"),
-                false,
+                clickhouse::Mode::Defaults,
                 k + o.readers + 2,
             )?,
             k,
@@ -773,7 +776,25 @@ fn main() -> anyhow::Result<()> {
         "clickhouse-durable" => Arc::new(pool::Pooled::new(
             clickhouse::ClickHouse::connect(
                 &dsn("http://127.0.0.1:58123"),
-                true,
+                clickhouse::Mode::Durable,
+                k + o.readers + 2,
+            )?,
+            k,
+            q,
+        )?),
+        "clickhouse-tuned" => Arc::new(pool::Pooled::new(
+            clickhouse::ClickHouse::connect(
+                &dsn("http://127.0.0.1:58123"),
+                clickhouse::Mode::Tuned,
+                k + o.readers + 2,
+            )?,
+            k,
+            q,
+        )?),
+        "clickhouse-durable-tuned" => Arc::new(pool::Pooled::new(
+            clickhouse::ClickHouse::connect(
+                &dsn("http://127.0.0.1:58123"),
+                clickhouse::Mode::DurableTuned,
                 k + o.readers + 2,
             )?,
             k,
@@ -785,7 +806,7 @@ fn main() -> anyhow::Result<()> {
             q,
         )?),
         t => anyhow::bail!(
-            "unknown target {t} (amphora, turso, sqlite, sqlite-tuned, vitess, mysql, postgres, orioledb, cedardb, clickhouse, clickhouse-durable, amphora-serve, null)"
+            "unknown target {t} (amphora, turso, sqlite, sqlite-tuned, vitess, mysql, postgres, orioledb, cedardb, clickhouse, clickhouse-durable, clickhouse-tuned, clickhouse-durable-tuned, amphora-serve, null)"
         ),
     };
 
@@ -1059,6 +1080,9 @@ fn main() -> anyhow::Result<()> {
         .map(|(n, _)| n.load(Ordering::Relaxed))
         .sum();
     let counted_s = o.seconds.saturating_sub(o.warmup).max(1) as f64;
+    let client_memory = footprint::ProcessMemory::own();
+    let server_memory = servers.map(footprint::Servers::finish_summary);
+    let total_memory = footprint::totals(client_memory, server_memory.as_ref());
     let report = serde_json::json!({
         "target": o.target,
         "sessions": o.sessions,
@@ -1087,9 +1111,14 @@ fn main() -> anyhow::Result<()> {
         // files) and the CPU it used, warmup included.
         "mixed_written_mb": written_before.zip(written_after).map(|(b, a)| (a.saturating_sub(b) as f64 / 1048576.0 * 10.0).round() / 10.0),
         "mixed_cpu_s": cpu_before.zip(cpu_after).map(|(b, a)| ((a - b) * 100.0).round() / 100.0),
-        "rss_max_mb": footprint::rss_max_mb(),
-        "footprint_peak_mb": footprint::footprint_peak_mb(),
-        "server_memory": servers.map(footprint::Servers::finish),
+        // Cross-engine apples-to-apples OS memory: `total_footprint_peak_mb` and
+        // `total_rss_max_mb` sum this process plus `--server-pids` (when present). `heap_peak_mb`
+        // tracks Rust's global allocator only (omitting C `malloc` and external server processes).
+        "rss_max_mb": client_memory.rss_max_mb,
+        "footprint_peak_mb": client_memory.footprint_peak_mb,
+        "server_memory": server_memory.as_ref().map(footprint::ServerMemory::to_json),
+        "total_rss_max_mb": total_memory.rss_max_mb,
+        "total_footprint_peak_mb": total_memory.footprint_peak_mb,
         "rss_anon_max_mb": anon_peak.load(Ordering::Relaxed) as f64 / 10.0,
         "heap_peak_mb": heap_mb(&HEAP_PEAK),
         "heap_end_mb": heap_mb(&HEAP),

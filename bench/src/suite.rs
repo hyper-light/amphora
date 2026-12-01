@@ -25,8 +25,9 @@
 //! One JSON line: each statement's throughput, latency percentiles, rows and errors at each client
 //! count, its longest run (`longest_ms`, warmup included: a statement that answers nothing within
 //! the window says how long it took), the process's user and system CPU seconds in the window
-//! (`cpu_user_s`, `cpu_sys_s`), and the memory the process held (`footprint.rs`; servers' is added
-//! by `run.sh` from their containers, or by `--server-pids` from their processes: `server_memory`).
+//! (`cpu_user_s`, `cpu_sys_s`), and true OS total memory (`footprint.rs`: `total_footprint_peak_mb`
+//! and `total_rss_max_mb` sum this process plus `--server-pids` when present; `heap_peak_mb` counts
+//! Rust's global allocator only, omitting C `malloc` and external server processes).
 //!
 //! Profiling: `--only name$` runs the one statement it names, `--reuse` runs on the database a run
 //! left in `--dir` instead of loading again, and AMPHORA_PERF_CTL turns perf's counting on and off
@@ -1313,6 +1314,9 @@ pub fn main() -> anyhow::Result<()> {
             }));
         }
     }
+    let client_memory = crate::footprint::ProcessMemory::own();
+    let server_memory = servers.map(crate::footprint::Servers::finish_summary);
+    let total_memory = crate::footprint::totals(client_memory, server_memory.as_ref());
     let report = serde_json::json!({
         "suite": 1,
         "target": o.target,
@@ -1331,9 +1335,14 @@ pub fn main() -> anyhow::Result<()> {
         "results": results,
         "answers": answers,
         "rss_after_load_mb": rss_after_load_mb,
-        "rss_max_mb": crate::footprint::rss_max_mb(),
-        "footprint_peak_mb": crate::footprint::footprint_peak_mb(),
-        "server_memory": servers.map(crate::footprint::Servers::finish),
+        // Cross-engine apples-to-apples OS memory: `total_footprint_peak_mb` and
+        // `total_rss_max_mb` sum this process plus `--server-pids` (when present). `heap_peak_mb`
+        // tracks Rust's global allocator only (omitting C `malloc` and external server processes).
+        "rss_max_mb": client_memory.rss_max_mb,
+        "footprint_peak_mb": client_memory.footprint_peak_mb,
+        "server_memory": server_memory.as_ref().map(crate::footprint::ServerMemory::to_json),
+        "total_rss_max_mb": total_memory.rss_max_mb,
+        "total_footprint_peak_mb": total_memory.footprint_peak_mb,
         "heap_peak_mb": crate::heap_mb(&crate::HEAP_PEAK),
         "heap_end_mb": crate::heap_mb(&crate::HEAP),
         "stats": target.stats(),

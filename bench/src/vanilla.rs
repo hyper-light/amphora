@@ -240,10 +240,35 @@ impl Blocking for Turso {
     }
 }
 
+/// Default `SQLITE_MAX_VARIABLE_NUMBER` since SQLite 3.32.0
+/// (<https://www.sqlite.org/limits.html#max_variable_number>).
+const SQLITE_MAX_VARIABLE_NUMBER: usize = 32_766;
+/// Bind parameters per row in [`crate::schema::EVENT_UPSERT`].
+const EVENT_UPSERT_PARAMS: usize = 13;
+/// Maximum rows in one multi-row `EVENT_UPSERT` statement within `SQLITE_MAX_VARIABLE_NUMBER`
+/// (`32766 / 13 = 2520`).
+const SQLITE_MAX_EVENT_UPSERT_ROWS: usize = SQLITE_MAX_VARIABLE_NUMBER / EVENT_UPSERT_PARAMS;
+
+struct SqliteConn {
+    conn: rusqlite::Connection,
+    /// Cached multi-row `EVENT_UPSERT` SQL for the last chunk size (`2..=SQLITE_MAX_EVENT_UPSERT_ROWS`).
+    last_batch_sql: Option<(usize, String)>,
+}
+
+fn batch_event_upsert_sql(cache: &mut Option<(usize, String)>, rows: usize) -> &str {
+    if !matches!(cache, Some((n, _)) if *n == rows) {
+        *cache = Some((rows, sql::event_upsert_rows(rows)));
+    }
+    match cache {
+        Some((_, text)) => text.as_str(),
+        None => sql::EVENT_UPSERT,
+    }
+}
+
 pub struct Sqlite {
     path: PathBuf,
     memory: crate::sqlite::Memory,
-    pool: Mutex<Vec<rusqlite::Connection>>,
+    pool: Mutex<Vec<SqliteConn>>,
     rev: AtomicU64,
     seen: Mutex<HashSet<String>>,
 }
@@ -258,15 +283,15 @@ impl Sqlite {
             rev: AtomicU64::new(0),
             seen: Mutex::new(HashSet::new()),
         };
-        let c = s.connection()?;
+        let c = s.checkout()?;
         for stmt in schema() {
-            c.execute_batch(&stmt)?;
+            c.conn.execute_batch(&stmt)?;
         }
         s.give(c);
         Ok(s)
     }
 
-    fn connection(&self) -> anyhow::Result<rusqlite::Connection> {
+    fn checkout(&self) -> anyhow::Result<SqliteConn> {
         if let Some(c) = self
             .pool
             .lock()
@@ -275,12 +300,20 @@ impl Sqlite {
         {
             return Ok(c);
         }
-        let c = rusqlite::Connection::open(&self.path)?;
-        crate::sqlite::configure(&c, self.memory, BUSY_TIMEOUT)?;
-        Ok(c)
+        let conn = rusqlite::Connection::open(&self.path)?;
+        crate::sqlite::configure(&conn, self.memory, BUSY_TIMEOUT)?;
+        Ok(SqliteConn {
+            conn,
+            last_batch_sql: None,
+        })
     }
 
-    fn give(&self, c: rusqlite::Connection) {
+    #[cfg(test)]
+    fn connection(&self) -> anyhow::Result<rusqlite::Connection> {
+        Ok(self.checkout()?.conn)
+    }
+
+    fn give(&self, c: SqliteConn) {
         if let Ok(mut pool) = self.pool.lock() {
             pool.push(c);
         }
@@ -289,6 +322,9 @@ impl Sqlite {
 
 impl Blocking for Sqlite {
     fn write(&self, events: &[Event]) -> anyhow::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
         let new: Vec<String> = {
             let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
             events
@@ -297,11 +333,20 @@ impl Blocking for Sqlite {
                 .map(|e| e.session.clone())
                 .collect()
         };
-        let mut c = self.connection()?;
+        let mut sc = self.checkout()?;
         let done = (|| -> anyhow::Result<()> {
-            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let SqliteConn {
+                conn,
+                last_batch_sql,
+            } = &mut sc;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for s in &new {
-                let rev = self.rev.fetch_add(1, Ordering::Relaxed) + 1;
+                let rev = i64::try_from(
+                    self.rev
+                        .fetch_add(1, Ordering::Relaxed)
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("SQLite session rev overflow"))?,
+                )?;
                 tx.prepare_cached(sql::SESSION_UPSERT)?
                     .execute(rusqlite::params![
                         s,
@@ -311,40 +356,58 @@ impl Blocking for Sqlite {
                         None::<String>,
                         0i64,
                         0i64,
-                        rev as i64
+                        rev
                     ])?;
             }
-            for e in events {
-                let rev = self.rev.fetch_add(1, Ordering::Relaxed) + 1;
-                tx.prepare_cached(sql::EVENT_UPSERT)?
-                    .execute(rusqlite::params![
-                        e.session,
-                        e.id,
-                        e.seq as i64,
-                        e.at,
-                        None::<String>,
-                        None::<String>,
-                        e.kind,
-                        None::<String>,
-                        None::<String>,
-                        None::<String>,
-                        e.text,
-                        e.body,
-                        rev as i64
-                    ])?;
+            for chunk in events.chunks(SQLITE_MAX_EVENT_UPSERT_ROWS) {
+                let base_rev = self
+                    .rev
+                    .fetch_add(u64::try_from(chunk.len())?, Ordering::Relaxed);
+                let mut stmt = if chunk.len() == 1 {
+                    tx.prepare_cached(sql::EVENT_UPSERT)?
+                } else {
+                    tx.prepare_cached(batch_event_upsert_sql(last_batch_sql, chunk.len()))?
+                };
+                stmt.clear_bindings();
+                for (row_idx, e) in chunk.iter().enumerate() {
+                    let rev = i64::try_from(
+                        base_rev
+                            .checked_add(u64::try_from(row_idx)?)
+                            .and_then(|v| v.checked_add(1))
+                            .ok_or_else(|| anyhow::anyhow!("SQLite event rev overflow"))?,
+                    )?;
+                    let seq = i64::try_from(e.seq)?;
+                    let base = row_idx
+                        .checked_mul(EVENT_UPSERT_PARAMS)
+                        .ok_or_else(|| anyhow::anyhow!("SQLite parameter index overflow"))?;
+                    stmt.raw_bind_parameter(base + 1, &e.session)?;
+                    stmt.raw_bind_parameter(base + 2, &e.id)?;
+                    stmt.raw_bind_parameter(base + 3, seq)?;
+                    stmt.raw_bind_parameter(base + 4, e.at)?;
+                    stmt.raw_bind_parameter(base + 5, rusqlite::types::Null)?;
+                    stmt.raw_bind_parameter(base + 6, rusqlite::types::Null)?;
+                    stmt.raw_bind_parameter(base + 7, e.kind)?;
+                    stmt.raw_bind_parameter(base + 8, rusqlite::types::Null)?;
+                    stmt.raw_bind_parameter(base + 9, rusqlite::types::Null)?;
+                    stmt.raw_bind_parameter(base + 10, rusqlite::types::Null)?;
+                    stmt.raw_bind_parameter(base + 11, &e.text)?;
+                    stmt.raw_bind_parameter(base + 12, &e.body)?;
+                    stmt.raw_bind_parameter(base + 13, rev)?;
+                }
+                stmt.raw_execute()?;
             }
             tx.commit()?;
             Ok(())
         })();
-        self.give(c);
+        self.give(sc);
         done
     }
 
     fn history(&self, session: &str, limit: usize) -> anyhow::Result<usize> {
-        let c = self.connection()?;
-        let n = {
-            let mut stmt = c.prepare_cached(sql::EVENTS_LAST)?;
-            let mut rows = stmt.query(rusqlite::params![session, limit as i64])?;
+        let sc = self.checkout()?;
+        let n = (|| -> anyhow::Result<usize> {
+            let mut stmt = sc.conn.prepare_cached(sql::EVENTS_LAST)?;
+            let mut rows = stmt.query(rusqlite::params![session, i64::try_from(limit)?])?;
             let mut n = 0;
             // Every column taken, as a reader of the page would (the store builds its rows).
             while let Some(r) = rows.next()? {
@@ -354,26 +417,38 @@ impl Blocking for Sqlite {
                 std::hint::black_box(row);
                 n += 1;
             }
-            n
-        };
-        self.give(c);
-        Ok(n)
+            Ok(n)
+        })();
+        self.give(sc);
+        n
     }
 
     fn search(&self, word: &str, limit: usize) -> anyhow::Result<usize> {
-        let c = self.connection()?;
-        let n = {
-            let mut stmt = c.prepare_cached(SEARCH)?;
-            let mut rows = stmt.query(rusqlite::params![like(word), limit as i64])?;
+        let sc = self.checkout()?;
+        let n = (|| -> anyhow::Result<usize> {
+            let mut stmt = sc.conn.prepare_cached(SEARCH)?;
+            let mut rows = stmt.query(rusqlite::params![like(word), i64::try_from(limit)?])?;
             let mut n = 0;
             while rows.next()?.is_some() {
                 n += 1;
             }
-            n
-        };
-        self.give(c);
-        Ok(n)
+            Ok(n)
+        })();
+        self.give(sc);
+        n
     }
+}
+
+#[cfg(test)]
+fn sqlite_event_chunk_sizes(total: usize) -> Vec<usize> {
+    let mut left = total;
+    let mut sizes = Vec::new();
+    while left > 0 {
+        let take = left.min(SQLITE_MAX_EVENT_UPSERT_ROWS);
+        sizes.push(take);
+        left -= take;
+    }
+    sizes
 }
 
 #[cfg(test)]
@@ -403,5 +478,124 @@ mod tests {
             assert_eq!(int("synchronous"), 2, "FULL");
             assert_eq!(int("fullfsync"), i64::from(cfg!(target_os = "macos")));
         }
+    }
+
+    #[test]
+    fn sqlite_event_upsert_chunks_respect_documented_variable_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("limit-check");
+        let c = Sqlite::open(db.to_str().unwrap(), Memory::Defaults)
+            .unwrap()
+            .connection()
+            .unwrap();
+        // Prove SQLITE_MAX_EVENT_UPSERT_ROWS (2520 * 13 = 32760 <= 32766) is SQLite's exact tight
+        // single-statement maximum: 2520 prepares cleanly while 2521 (32773 > 32766) is refused.
+        assert!(
+            c.prepare(&crate::schema::event_upsert_rows(
+                super::SQLITE_MAX_EVENT_UPSERT_ROWS
+            ))
+            .is_ok()
+        );
+        assert!(
+            c.prepare(&crate::schema::event_upsert_rows(
+                super::SQLITE_MAX_EVENT_UPSERT_ROWS + 1
+            ))
+            .is_err()
+        );
+
+        assert_eq!(super::sqlite_event_chunk_sizes(0), Vec::<usize>::new());
+        assert_eq!(super::sqlite_event_chunk_sizes(1), vec![1]);
+        assert_eq!(super::sqlite_event_chunk_sizes(64), vec![64]);
+        assert_eq!(super::sqlite_event_chunk_sizes(2520), vec![2520]);
+        assert_eq!(super::sqlite_event_chunk_sizes(2525), vec![2520, 5]);
+        assert_eq!(super::sqlite_event_chunk_sizes(5041), vec![2520, 2520, 1]);
+    }
+
+    #[test]
+    fn k0_sqlite_batched_writes_handle_single_batch64_duplicates_and_multi_chunk() {
+        use crate::Event;
+        use crate::pool::Blocking;
+
+        let ev = |session: &str, id: &str, seq: u64, at: i64, text: &str, body: &str| Event {
+            session: session.to_owned(),
+            id: id.to_owned(),
+            seq,
+            at,
+            kind: "user",
+            text: text.to_owned(),
+            body: body.to_owned(),
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("batched");
+        let sqlite = Sqlite::open(db.to_str().unwrap(), Memory::Defaults).unwrap();
+
+        // Empty batch is a clean no-op.
+        sqlite.write(&[]).unwrap();
+
+        // --batch 1
+        sqlite
+            .write(&[ev("s-0", "e-0", 0, 100, "alpha zephyr", r#"{"v":0}"#)])
+            .unwrap();
+        assert_eq!(sqlite.history("s-0", 10).unwrap(), 1);
+
+        // --batch 64
+        let batch64: Vec<Event> = (1..=64)
+            .map(|seq| {
+                ev(
+                    "s-64",
+                    &format!("e-{seq}"),
+                    seq,
+                    1000 + seq as i64,
+                    &format!("msg-{seq}"),
+                    &format!(r#"{{"seq":{seq}}}"#),
+                )
+            })
+            .collect();
+        sqlite.write(&batch64).unwrap();
+        assert_eq!(sqlite.history("s-64", 100).unwrap(), 64);
+
+        // Duplicate (session, id) keys inside a single multi-row batch: last occurrence must win.
+        let dup_batch = vec![
+            ev("s-dup", "e-1", 1, 10, "stale-1", r#"{"v":1}"#),
+            ev("s-dup", "e-2", 2, 20, "only-2", r#"{"v":2}"#),
+            ev("s-dup", "e-1", 3, 30, "winner-1", r#"{"v":3}"#),
+            ev("s-dup", "e-3", 4, 40, "only-3", r#"{"v":4}"#),
+            ev("s-dup", "e-2", 5, 50, "winner-2", r#"{"v":5}"#),
+        ];
+        sqlite.write(&dup_batch).unwrap();
+        assert_eq!(sqlite.history("s-dup", 10).unwrap(), 3);
+        let c = sqlite.connection().unwrap();
+        let row1: (i64, i64, String, String) = c
+            .query_row(
+                "SELECT seq, at, text, body FROM events WHERE session = 's-dup' AND id = 'e-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row1, (3, 30, "winner-1".into(), r#"{"v":3}"#.into()));
+        let row2: (i64, i64, String, String) = c
+            .query_row(
+                "SELECT seq, at, text, body FROM events WHERE session = 's-dup' AND id = 'e-2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row2, (5, 50, "winner-2".into(), r#"{"v":5}"#.into()));
+
+        // Batch larger than SQLITE_MAX_EVENT_UPSERT_ROWS (2520) chunks cleanly into 2520 + 5.
+        let huge_batch: Vec<Event> = (0..2525)
+            .map(|seq| ev("s-huge", &format!("e-{seq}"), seq, seq as i64, "bulk", "{}"))
+            .collect();
+        sqlite.write(&huge_batch).unwrap();
+        let huge_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE session = 's-huge'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(huge_count, 2525);
+        assert_eq!(sqlite.search("zephyr", 10).unwrap(), 1);
     }
 }
