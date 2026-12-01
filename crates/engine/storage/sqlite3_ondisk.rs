@@ -654,11 +654,7 @@ pub fn finish_read_page(page_idx: usize, buffer: Arc<Buffer>, page: PageRef) {
         let shared = page
             .take_publish()
             .filter(|_| !buffer.is_empty())
-            .is_some_and(|publish| {
-                publish
-                    .shared
-                    .admit_and_insert(publish.key, buffer.clone(), publish.window)
-            });
+            .is_some_and(|publish| publish.publish(&buffer));
         inner.set_buffer(buffer);
         page.clear_locked();
         page.set_loaded();

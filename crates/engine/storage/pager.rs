@@ -19,7 +19,7 @@ use crate::storage::{
 use crate::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
-use crate::sync::Arc;
+use crate::sync::{Arc, Weak};
 use crate::sync::{Mutex, RwLock};
 use crate::types::IOResultOr;
 use crate::types::{IOCompletions, WalState};
@@ -151,6 +151,38 @@ pub struct SharedPublish {
     pub shared: Arc<crate::storage::shared_pages::SharedPages>,
     pub key: crate::storage::shared_pages::Key,
     pub window: usize,
+    pub wal: Weak<dyn Wal>,
+}
+
+impl SharedPublish {
+    fn is_superseded(&self, wal: &dyn Wal) -> bool {
+        match self.key.version {
+            Version::File => wal.is_file_page_superseded(self.key.page),
+            Version::Frame { generation, frame } => {
+                wal.is_version_superseded(self.key.page, generation, frame)
+            }
+        }
+    }
+
+    /// Admits and publishes `buffer` into `SharedPages` only while `self.key` remains live in
+    /// `wal`. Re-checks supersession after insertion so a concurrent commit whose
+    /// `supersede_frame` ran before shard insertion cannot leave a superseded image cached.
+    /// Returns `true` when `buffer` was retained by the pool (so the page must be marked shared).
+    pub(crate) fn publish(self, buffer: &Arc<Buffer>) -> bool {
+        let Some(wal) = self.wal.upgrade() else {
+            return false;
+        };
+        if self.is_superseded(wal.as_ref()) {
+            return false;
+        }
+        let admitted = self
+            .shared
+            .admit_and_insert(self.key, buffer.clone(), self.window);
+        if admitted && self.is_superseded(wal.as_ref()) {
+            self.shared.forget_key(&self.key);
+        }
+        admitted
+    }
 }
 
 pub use page_inner::PageInner;
@@ -1218,18 +1250,14 @@ impl Page {
         shared: Arc<crate::storage::shared_pages::SharedPages>,
         key: crate::storage::shared_pages::Key,
         window: usize,
+        wal: Weak<dyn Wal>,
     ) {
         self.get().publish = Some(Box::new(SharedPublish {
             shared,
             key,
             window,
+            wal,
         }));
-    }
-
-    /// Amphora: whether a read in flight plans to publish this page into `SharedPages`.
-    #[inline]
-    pub fn has_publish(&self) -> bool {
-        self.get().publish.is_some()
     }
 
     /// Amphora (W3E): records the WAL `(generation, frame)` this clean page's buffer came from.
@@ -5183,6 +5211,7 @@ impl Pager {
                     shared.pages().clone(),
                     key,
                     self.page_cache.read().capacity(),
+                    Arc::downgrade(wal),
                 );
             }
         }
@@ -9068,6 +9097,276 @@ mod ptrmap_tests {
             "refused cold first miss on full shard must NOT be marked shared"
         );
         r_small.get_pager().end_read_tx();
+    }
+
+    /// W3E-2 R5 (AC-MB.1.2, CLAUDE.md §2): an in-flight `Version::File` (or `Version::Frame`)
+    /// read whose page is superseded by a concurrent WAL commit before disk I/O completes must
+    /// still complete cleanly for the reader's live snapshot, leave `page.is_shared() == false`,
+    /// and NEVER publish the superseded image into `SharedPages`, while an uncontended control
+    /// read publishes and shares it.
+    #[test]
+    fn w3e2_inflight_file_and_frame_reads_skip_shared_publish_when_superseded() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        use crate::io::{Clock, File, FileSyncType, MemoryIO};
+        use crate::storage::shared_pages::{SharedPages, Version};
+        use crate::{MonotonicInstant, WallClockInstant};
+
+        #[derive(Default)]
+        struct ReadGate {
+            target_suffix: Option<&'static str>,
+            next_offset: Option<u64>,
+            pending: Option<(Arc<dyn File>, u64, Completion)>,
+        }
+
+        struct GatedFile {
+            inner: Arc<dyn File>,
+            suffix: &'static str,
+            gate: Arc<Mutex<ReadGate>>,
+        }
+        impl File for GatedFile {
+            fn lock_file(&self, exclusive: bool) -> Result<()> {
+                self.inner.lock_file(exclusive)
+            }
+            fn unlock_file(&self) -> Result<()> {
+                self.inner.unlock_file()
+            }
+            fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+                let mut gate = self.gate.lock();
+                if gate.target_suffix == Some(self.suffix)
+                    && (gate.next_offset.is_none() || gate.next_offset == Some(pos))
+                {
+                    gate.target_suffix = None;
+                    gate.next_offset = None;
+                    assert!(gate.pending.is_none());
+                    gate.pending = Some((self.inner.clone(), pos, c.clone()));
+                    return Ok(c);
+                }
+                drop(gate);
+                self.inner.pread(pos, c)
+            }
+            fn pwrite(&self, pos: u64, buf: Arc<Buffer>, c: Completion) -> Result<Completion> {
+                self.inner.pwrite(pos, buf, c)
+            }
+            fn pwritev(
+                &self,
+                pos: u64,
+                bufs: Vec<Arc<Buffer>>,
+                c: Completion,
+            ) -> Result<Completion> {
+                self.inner.pwritev(pos, bufs, c)
+            }
+            fn size(&self) -> Result<u64> {
+                self.inner.size()
+            }
+            fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+                self.inner.truncate(len, c)
+            }
+            fn sync(&self, c: Completion, ty: FileSyncType) -> Result<Completion> {
+                self.inner.sync(c, ty)
+            }
+        }
+
+        struct GatedIO {
+            inner: MemoryIO,
+            gate: Arc<Mutex<ReadGate>>,
+        }
+        impl Clock for GatedIO {
+            fn current_time_monotonic(&self) -> MonotonicInstant {
+                self.inner.current_time_monotonic()
+            }
+            fn current_time_wall_clock(&self) -> WallClockInstant {
+                self.inner.current_time_wall_clock()
+            }
+        }
+        impl IO for GatedIO {
+            fn open_file(
+                &self,
+                path: &str,
+                flags: OpenFlags,
+                direct: bool,
+            ) -> Result<Arc<dyn File>> {
+                let file = self.inner.open_file(path, flags, direct)?;
+                if path.ends_with(".db") {
+                    Ok(Arc::new(GatedFile {
+                        inner: file,
+                        suffix: ".db",
+                        gate: self.gate.clone(),
+                    }))
+                } else if path.ends_with("-wal") {
+                    Ok(Arc::new(GatedFile {
+                        inner: file,
+                        suffix: "-wal",
+                        gate: self.gate.clone(),
+                    }))
+                } else {
+                    Ok(file)
+                }
+            }
+            fn remove_file(&self, path: &str) -> Result<()> {
+                self.inner.remove_file(path)
+            }
+            fn step(&self) -> Result<()> {
+                self.inner.step()
+            }
+        }
+
+        // Exercise both `Version::File` (in-flight DB pread) and `Version::Frame` (in-flight WAL
+        // pread) across both `PagePath::Today` and `PagePath::Plain`, for both the concurrent-
+        // commit race (`control == false`) and the uncontended control (`control == true`).
+        for path in [PagePath::Today, PagePath::Plain] {
+            for test_wal_frame in [false, true] {
+                for control in [false, true] {
+                    let gate = Arc::new(Mutex::new(ReadGate::default()));
+                    let io: Arc<dyn IO> = Arc::new(GatedIO {
+                        inner: MemoryIO::new(),
+                        gate: gate.clone(),
+                    });
+                    let db = crate::Database::open_file_with_flags(
+                        io,
+                        "/probe_superseded.db",
+                        OpenFlags::default(),
+                        crate::DatabaseOpts::new(),
+                        None,
+                        Arc::new(crate::SqliteDialect),
+                    )
+                    .unwrap();
+                    let pool = Arc::new(SharedPages::new(4096));
+                    db.share_pages_in(&pool).unwrap();
+                    let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+                    for sql in [
+                        "PRAGMA wal_autocheckpoint=0",
+                        "CREATE TABLE t(n INTEGER)",
+                        "INSERT INTO t VALUES(1)",
+                        "PRAGMA wal_checkpoint(TRUNCATE)",
+                    ] {
+                        writer.execute(sql).unwrap();
+                    }
+                    if test_wal_frame {
+                        writer.execute("UPDATE t SET n=10").unwrap();
+                    }
+                    let expected_snapshot_val = if test_wal_frame { "10" } else { "1" };
+                    let root = writer
+                        .prepare("SELECT rootpage FROM sqlite_schema WHERE name='t'")
+                        .unwrap()
+                        .run_collect_rows()
+                        .unwrap()[0][0]
+                        .to_string()
+                        .parse::<i64>()
+                        .unwrap();
+                    let page_size = writer
+                        .prepare("PRAGMA page_size")
+                        .unwrap()
+                        .run_collect_rows()
+                        .unwrap()[0][0]
+                        .to_string()
+                        .parse::<u64>()
+                        .unwrap();
+
+                    let reader = db.connect(crate::ConnectOpts::new()).unwrap();
+                    let pager = reader.get_pager();
+                    pager.set_page_path(path);
+                    let member = pager.db_file.shared_pages().unwrap();
+                    reader.execute("BEGIN").unwrap();
+                    let _ = reader
+                        .prepare("SELECT count(*) FROM sqlite_schema")
+                        .unwrap()
+                        .run_collect_rows()
+                        .unwrap();
+                    member.forget_all();
+                    let version = if test_wal_frame {
+                        let wal = pager.wal.as_ref().unwrap();
+                        let frame_ref = wal.find_frame(root as u64, None).unwrap().unwrap();
+                        Version::Frame {
+                            generation: wal.frame_generation(frame_ref),
+                            frame: frame_ref.frame,
+                        }
+                    } else {
+                        Version::File
+                    };
+                    let key = member.key(root as u64, version);
+                    assert!(pool.take_count(&key).is_none());
+
+                    {
+                        let mut g = gate.lock();
+                        if test_wal_frame {
+                            g.target_suffix = Some("-wal");
+                            g.next_offset = None;
+                        } else {
+                            g.target_suffix = Some(".db");
+                            g.next_offset = Some((root as u64 - 1) * page_size);
+                        }
+                    }
+                    let IOResult::Done((page, Some(completion))) = pager.read_page(root).unwrap()
+                    else {
+                        panic!("test setup did not issue gated I/O");
+                    };
+                    assert!(
+                        gate.lock().pending.is_some() && !completion.finished(),
+                        "read must be paused in flight"
+                    );
+
+                    if !control {
+                        writer.execute("UPDATE t SET n=2").unwrap();
+                        assert_eq!(
+                            writer
+                                .prepare("SELECT n FROM t")
+                                .unwrap()
+                                .run_collect_rows()
+                                .unwrap()[0][0]
+                                .to_string(),
+                            "2"
+                        );
+                    }
+                    assert!(pool.take_count(&key).is_none());
+
+                    let (file, pos, c) = gate.lock().pending.take().unwrap();
+                    drop(file.pread(pos, c).unwrap());
+                    assert!(
+                        completion.succeeded() && page.is_loaded(),
+                        "path={path:?}, wal={test_wal_frame}, control={control}: read must complete cleanly"
+                    );
+                    let kept = pool.take_count(&key).is_some();
+                    assert_eq!(
+                        kept, control,
+                        "path={path:?}, wal={test_wal_frame}, control={control}: only unsuperseded read may publish to SharedPages"
+                    );
+                    assert_eq!(
+                        page.is_shared(),
+                        control,
+                        "path={path:?}, wal={test_wal_frame}, control={control}: page.is_shared() must match retention"
+                    );
+
+                    // The reader's live snapshot must still observe its own committed row via the
+                    // loaded page, and a fresh query after ending the snapshot sees the latest row.
+                    let seen = reader
+                        .prepare("SELECT n FROM t")
+                        .unwrap()
+                        .run_collect_rows()
+                        .unwrap()[0][0]
+                        .to_string();
+                    assert_eq!(
+                        seen, expected_snapshot_val,
+                        "path={path:?}, wal={test_wal_frame}, control={control}: live snapshot value mismatch"
+                    );
+                    reader.execute("COMMIT").unwrap();
+                    let after = reader
+                        .prepare("SELECT n FROM t")
+                        .unwrap()
+                        .run_collect_rows()
+                        .unwrap()[0][0]
+                        .to_string();
+                    assert_eq!(
+                        after,
+                        if control { expected_snapshot_val } else { "2" },
+                        "path={path:?}, wal={test_wal_frame}, control={control}: post-snapshot value mismatch"
+                    );
+                }
+            }
+        }
     }
 
     /// Cache-hit fast path: `read_page_nonblock` must return `Done` with no

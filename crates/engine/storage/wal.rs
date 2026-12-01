@@ -7016,7 +7016,6 @@ impl Wal for WalFile {
             label
         );
         let asked = Asked::now(&self.hold);
-        let publish_guard = frame.has_publish().then(|| Arc::clone(&self.coordination));
         let complete = Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
             let Ok((buf, bytes_read)) = res else {
                 tracing::debug!(err = ?res.unwrap_err());
@@ -7043,13 +7042,6 @@ impl Wal for WalFile {
             }
             // The segment may have been given to another generation since (decision 45).
             let taken = asked.admit(|| {
-                if let (Some(coord), Ok(page_no)) =
-                    (publish_guard.as_ref(), u64::try_from(page_idx))
-                {
-                    if WalFile::is_frame_superseded_in(coord.as_ref(), page_no, at) {
-                        drop(frame.take_publish());
-                    }
-                }
                 finish_read_page(page.get().id(), buf, frame.clone());
                 match label {
                     Some(epoch) => frame.set_wal_tag(frame_id, epoch),
@@ -8467,41 +8459,21 @@ impl Wal for WalFile {
     }
 
     fn is_file_page_superseded(&self, page_id: u64) -> bool {
-        let segments = self.coordination.segments();
-        let current = segments.current();
-        let current_snap = self.coordination.segment_snapshot(current);
-        if current_snap.max_frame > current_snap.nbackfills
-            && self
-                .coordination
-                .find_frame(
-                    current,
-                    page_id,
-                    current_snap.nbackfills.saturating_add(1),
-                    current_snap.max_frame,
-                    None,
-                )
-                .is_some()
-        {
-            return true;
-        }
-        if let Some(closing) = segments.closing() {
-            let closing_snap = self.coordination.segment_snapshot(closing);
-            if closing_snap.max_frame > closing_snap.nbackfills
+        let state = Self::live_wal_state_in(self.coordination.as_ref());
+        let has_unbackfilled = |seg: LiveSegmentState| {
+            seg.max_frame > seg.nbackfills
                 && self
                     .coordination
                     .find_frame(
-                        closing,
+                        seg.segment,
                         page_id,
-                        closing_snap.nbackfills.saturating_add(1),
-                        closing_snap.max_frame,
+                        seg.nbackfills.saturating_add(1),
+                        seg.max_frame,
                         None,
                     )
                     .is_some()
-            {
-                return true;
-            }
-        }
-        false
+        };
+        has_unbackfilled(state.current) || state.closing.is_some_and(has_unbackfilled)
     }
 }
 

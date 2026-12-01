@@ -581,27 +581,35 @@ struct Shard {
 }
 
 impl Shard {
-    /// Records newly inserted first-miss `key` on trial, then drains at most two oldest entries
-    /// while `trial.len() > most` (one replacement for `key` plus at most one contraction step so
-    /// a single small-cache miss never wipes a large-cache reader's trial window in one burst,
-    /// while sustained small-cache scans converge by 1 net entry per miss). Any popped entry still
-    /// `OnTrial` is removed and leaves a ghost.
-    fn try_page(&mut self, key: Key, most: usize) {
-        self.trial.push_back_unique(key);
-        let excess = self.trial.len().saturating_sub(most);
-        // 1 replacement + at most 1 contraction step: minimal integer step that strictly shrinks
-        // an oversized trial window while keeping lock hold time O(1) per miss.
-        let steps = excess.min(2);
+    /// Whether an image of `need` bytes fits under `limit` pages and `most` bytes without
+    /// evicting anything.
+    #[inline]
+    fn has_room(&self, need: usize, limit: usize, most: usize) -> bool {
+        self.map.len() < limit
+            && self
+                .bytes
+                .checked_add(need)
+                .is_some_and(|after| after <= most)
+    }
+
+    /// Drains at most `max_steps` oldest trial entries past `most`, removing any entry still
+    /// `OnTrial` and leaving its ghost. Promoted entries leave `trial` without being evicted from
+    /// `map`. Returns the number of trial entries popped.
+    fn drain_trial_excess(&mut self, most: usize, max_steps: usize) -> usize {
+        let steps = self.trial.len().saturating_sub(most).min(max_steps);
+        let mut popped = 0usize;
         for _ in 0..steps {
             let Some(oldest) = self.trial.pop_front() else {
                 break;
             };
+            popped = popped.saturating_add(1);
             let cold = self.map.get(&oldest).is_some_and(Entry::is_on_trial);
             if cold && SharedPages::remove(self, &oldest) {
                 let bound = self.ghost_bound();
                 self.leave_ghost((oldest.file, oldest.page), bound);
             }
         }
+        popped
     }
 
     /// Ghosts a shard remembers: as many as it keeps images or holds on trial, and at least the
@@ -1064,10 +1072,11 @@ impl SharedPages {
     /// `false` (this caller's `buffer` is not shared). A page in use at another version or whose
     /// ghost is present is inserted off trial, evicting by CLOCK as needed. A first miss is kept
     /// on trial while its shard has room (2Q's `A1in`, Johnson & Shasha, VLDB 1994), draining at
-    /// most two oldest trial entries past the reader's slice so scans keep a window without wiping
-    /// larger readers in one burst; when the shard is full it leaves a ghost and is refused
-    /// (TinyLFU, Einziger, Friedman & Manes, ACM ToS 2017; ARC ghost bound, Megiddo & Modha, FAST
-    /// 2003).
+    /// most two oldest trial entries past the reader's slice (including when a full shard holds
+    /// excess cold trial entries beyond the reader's slice, without ever evicting promoted hot
+    /// entries) so scans keep a window without wiping larger readers in one burst; when the shard
+    /// still lacks room it leaves a ghost and is refused (TinyLFU, Einziger, Friedman & Manes,
+    /// ACM ToS 2017; ARC ghost bound, Megiddo & Modha, FAST 2003).
     pub fn admit_and_insert(&self, key: Key, buffer: Arc<Buffer>, window: usize) -> bool {
         // A miss refused here inserts nothing, so it reads a following pool's limit as an insert
         // does: a full pool refusing misses still sees its limit fall (AC-MB.1.1).
@@ -1104,23 +1113,28 @@ impl SharedPages {
             shard.clear_ring_if_empty();
             return kept;
         }
-        let room = shard.map.len() < limit
-            && shard
-                .bytes
-                .checked_add(need)
-                .is_some_and(|after| after <= most);
-        if !room {
-            let bound = shard.ghost_bound();
-            shard.leave_ghost(page, bound);
-            return false;
-        }
         // On trial at most what the shard may keep: a key past that would hold no image.
         let trial_limit = window.div_ceil(SHARDS).max(1).min(limit);
-        if !shard.insert_entry(key, buffer, self.per_shard, true) {
+        // 1 replacement + at most 1 contraction step: minimal integer step that strictly shrinks
+        // an oversized trial window while keeping lock hold time O(1) per miss.
+        let mut trial_steps: usize = 2;
+        if !shard.has_room(need, limit, most) && shard.trial.len() > trial_limit {
+            let popped = shard.drain_trial_excess(trial_limit, trial_steps);
+            trial_steps = trial_steps.saturating_sub(popped);
+        }
+        if !shard.has_room(need, limit, most) {
+            let bound = shard.ghost_bound();
+            shard.leave_ghost(page, bound);
             shard.clear_ring_if_empty();
             return false;
         }
-        shard.try_page(key, trial_limit);
+        if !shard.insert_entry(key, buffer, self.per_shard, true) {
+            shard.trim_ghosts();
+            shard.clear_ring_if_empty();
+            return false;
+        }
+        shard.trial.push_back_unique(key);
+        let _ = shard.drain_trial_excess(trial_limit, trial_steps);
         shard.trim_ghosts();
         shard.clear_ring_if_empty();
         true
@@ -1373,23 +1387,27 @@ impl SharedPages {
         }
     }
 
-    /// Drops `file`'s database file version of `page`: done before the file's page is written.
-    pub fn forget_file_page(&self, file: u64, page: u64) {
-        let key = Key {
-            file,
-            page,
-            version: Version::File,
-        };
-        if let Some(cell) = self.shard(file, page) {
+    /// Drops `key`'s cached image (and any matching entry in the optimistic front), if kept.
+    pub fn forget_key(&self, key: &Key) {
+        if let Some(cell) = self.shard(key.file, key.page) {
             let mut shard = cell.shard.write();
-            if Self::remove(&mut shard, &key) {
+            if Self::remove(&mut shard, key) {
                 shard.trim_ghosts();
             }
             if let Some(front) = self.front_made() {
-                front.forget(&key);
+                front.forget(key);
             }
             shard.clear_ring_if_empty();
         }
+    }
+
+    /// Drops `file`'s database file version of `page`: done before the file's page is written.
+    pub fn forget_file_page(&self, file: u64, page: u64) {
+        self.forget_key(&Key {
+            file,
+            page,
+            version: Version::File,
+        });
     }
 
     /// Drops `key`'s image from `shard`, if kept: its bytes from the shard's count, its frame
@@ -2972,5 +2990,144 @@ mod tests {
         assert_eq!(pool.byte_limit(), MIB);
         assert!(pool.bytes() <= MIB, "{} bytes after fall", pool.bytes());
         assert_shard_invariants(&pool);
+    }
+
+    /// W3E-2 R5 (AC-MB.1.2, CLAUDE.md §2): a full shard filled with cold trial pages from a
+    /// large-window reader must still contract smoothly to a smaller reader's trial window without
+    /// evicting hot (promoted or directly inserted) pages, while preserving ghost-only refusal
+    /// when `trial.len() <= trial_limit`.
+    #[test]
+    fn w3e2_full_shard_trial_contracts_to_smaller_reader_window_without_evicting_hot_pages() {
+        let s0 = |index: u64| file(index * SHARDS as u64);
+        let large_window: usize = 1024;
+        let small_window: usize = 200;
+        let small_trial = small_window.div_ceil(SHARDS);
+        assert_eq!(small_trial, 4);
+
+        // Part A: exact contraction parity between per_shard=17 (headroom) and per_shard=16 (full).
+        for per_shard in [17usize, 16] {
+            let pool = SharedPages::with_reads(per_shard * SHARDS, SharedPageReads::Locked);
+            for i in 0..16u64 {
+                assert!(
+                    miss_by(&pool, s0(i), 1, large_window),
+                    "per_shard={per_shard}: initial trial page {i} must admit"
+                );
+            }
+            assert_eq!(pool.len(), 16);
+
+            // Smoothness: a single small-reader miss must not wipe the large reader's trial window.
+            let mut admissions = usize::from(miss_by(&pool, s0(16), 2, small_window));
+            assert!(
+                pool.len() >= 14,
+                "per_shard={per_shard}: first small-reader miss wiped trial down to {}",
+                pool.len()
+            );
+
+            for i in 17..272u64 {
+                admissions += usize::from(miss_by(&pool, s0(i), 2, small_window));
+            }
+            assert_eq!(
+                admissions, 256,
+                "per_shard={per_shard}: small-reader misses should rotate smoothly once trial contracts"
+            );
+            assert!(
+                pool.len() <= small_trial,
+                "per_shard={per_shard}: cold trial stayed at {} instead of converging <= {small_trial}",
+                pool.len()
+            );
+            assert_eq!(pool.bytes(), pool.len() * 4096);
+            assert_shard_invariants(&pool);
+        }
+
+        // Part B: boundary excess == 1 (`per_shard = 16`, `trial_limit = 15`).
+        {
+            let pool = SharedPages::with_reads(16 * SHARDS, SharedPageReads::Locked);
+            for i in 0..16u64 {
+                assert!(miss_by(&pool, s0(i), 1, large_window));
+            }
+            for i in 16..48u64 {
+                assert!(miss_by(&pool, s0(i), 2, 15 * SHARDS));
+            }
+            assert_eq!(pool.len(), 15, "trial_limit=15 must converge to 15");
+            assert_shard_invariants(&pool);
+        }
+
+        // Part C1: full shard with 4 promoted hot pages at the head of `trial` + 12 cold trial
+        // pages contracts cold trial without ever evicting the 4 hot pages.
+        {
+            let pool = SharedPages::with_reads(16 * SHARDS, SharedPageReads::Locked);
+            for i in 0..16u64 {
+                assert!(miss_by(&pool, s0(i), (i + 1) as u8, large_window));
+            }
+            for i in 0..4u64 {
+                assert!(pool.take_count(&s0(i)).is_some());
+            }
+            for i in 16..272u64 {
+                let _ = miss_by(&pool, s0(i), 99, small_window);
+            }
+            for i in 0..4u64 {
+                let buf = pool
+                    .take_count(&s0(i))
+                    .expect("promoted hot page must never be evicted by cold first misses");
+                assert_eq!(buf.as_slice()[0], (i + 1) as u8);
+            }
+            assert!(
+                pool.len() <= 4 + small_trial,
+                "4 hot pages + small trial should stay <= {}, got {}",
+                4 + small_trial,
+                pool.len()
+            );
+            assert_shard_invariants(&pool);
+        }
+
+        // Part C2: full shard of 16 hot pages (both promoted-from-trial and directly inserted)
+        // refuses every cold first miss and evicts zero hot pages.
+        for direct_insert in [false, true] {
+            let pool = SharedPages::with_reads(16 * SHARDS, SharedPageReads::Locked);
+            for i in 0..16u64 {
+                if direct_insert {
+                    pool.insert(s0(i), buffer((i + 10) as u8));
+                } else {
+                    assert!(miss_by(&pool, s0(i), (i + 10) as u8, large_window));
+                    assert!(pool.take_count(&s0(i)).is_some());
+                }
+            }
+            let mut admissions = 0usize;
+            for i in 16..272u64 {
+                admissions += usize::from(miss_by(&pool, s0(i), 77, small_window));
+            }
+            assert_eq!(
+                admissions, 0,
+                "direct_insert={direct_insert}: cold first misses must not admit into an all-hot full shard"
+            );
+            assert_eq!(pool.len(), 16);
+            for i in 0..16u64 {
+                let buf = pool
+                    .take_count(&s0(i))
+                    .expect("all-hot full shard must retain every hot page");
+                assert_eq!(buf.as_slice()[0], (i + 10) as u8);
+            }
+            assert_shard_invariants(&pool);
+        }
+
+        // Part D: full shard where `trial.len() == trial_limit == limit` still refuses a first
+        // miss and admits only on its second miss (Decision 42 ghost-only refusal).
+        {
+            let pool = SharedPages::with_reads(16 * SHARDS, SharedPageReads::Locked);
+            for i in 0..16u64 {
+                assert!(miss_by(&pool, s0(i), 1, large_window));
+            }
+            assert!(
+                !miss_by(&pool, s0(16), 2, large_window),
+                "first miss at trial_limit == limit must be refused and leave a ghost"
+            );
+            assert!(pool.take_count(&s0(16)).is_none());
+            assert!(
+                miss_by(&pool, s0(16), 2, large_window),
+                "second miss hits the ghost and must be admitted"
+            );
+            assert_eq!(pool.take_count(&s0(16)).unwrap().as_slice()[0], 2);
+            assert_shard_invariants(&pool);
+        }
     }
 }
