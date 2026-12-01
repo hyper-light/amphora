@@ -129,11 +129,77 @@ struct Opts {
     /// Seconds of the mixed phase before latencies count (the first writes of a million writers wait
     /// for every other's first).
     warmup: u64,
-    /// `--server-pids`: the server processes whose memory the report adds (`server_memory`).
-    server_pids: Option<footprint::ServerPids>,
+    /// `--groups`: Amphora group count (overrides `AMPHORA_GROUPS`; Amphora targets only).
+    groups: Option<std::num::NonZeroUsize>,
+    /// `--storage`: explicit Amphora storage check (`row` or `versioned`, validated against
+    /// `AMPHORA_STORAGE`).
+    storage: Option<suite_db::AmphoraStorage>,
+    /// `--server-pids` or `--server-tree`: server process scope whose deduplicated OS memory the
+    /// report adds (`server_memory`, `total_rss_max_mb`, `total_footprint_peak_mb`).
+    server_scope: Option<footprint::ServerScope>,
+    /// `--help` / `-h`: print usage and exit 0.
+    help: bool,
 }
 
+const K0_HELP: &str = "\
+amphora-bench — K0 conversation workload & benchmark harness
+
+Usage:
+  amphora-bench [--target <target>] [options]
+  amphora-bench --suite --target <target> [suite options]  (see --suite --help)
+
+Targets:
+  amphora, turso, sqlite, sqlite-tuned, postgres, orioledb, cedardb, mysql, vitess,
+  clickhouse, clickhouse-durable, clickhouse-tuned, clickhouse-durable-tuned,
+  amphora-serve, null
+
+Options:
+  --target <name>          Database target (default: local)
+  --dir <path>             Database directory for embedded targets
+  --dsn <uri>              Connection URI for external server targets
+  --sessions <n>           Number of sessions (default: 1000)
+  --preload <n>            Preloaded events per session (default: 200)
+  --writers <n>            Concurrent logical writers (default: 32)
+  --batch <n>              Events per write batch (default: 1)
+  --readers <n>            Concurrent reader threads (default: 4)
+  --seconds <n>            Mixed-phase duration in seconds (default: 30)
+  --searches <n>           Number of search queries after mixed phase (default: 20)
+  --text-bytes <n>         Payload text size per event in bytes (default: 600)
+  --disjoint               Readers read upper-half sessions disjoint from writers
+  --write-rate <n>         Paced total write rate/s (0 = unpaced)
+  --submitters <n>         Submitter threads (default: 8)
+  --connections <n>        Connection pool size for blocking drivers (default: 64)
+  --queue <n>              Bounded queue capacity for blocking drivers (default: 4096)
+  --warmup <n>             Warmup seconds excluded from latency histogram (default: 0)
+  --groups <n>             Amphora group count (>=1; overrides AMPHORA_GROUPS)
+  --storage <row|versioned> Verify active Amphora storage backend (AMPHORA_STORAGE)
+  --server-pids <p1,p2..>  Exact external server PIDs to sample (deduplicated)
+  --server-tree <p1,...>   Root server PID(s) to expand into full process tree (e.g. PG 19)
+  -h, --help               Print this help and exit
+
+Documented Amphora environment variables:
+  AMPHORA_STORAGE=versioned   Enable versioned storage backend (default: row pager)
+  AMPHORA_GROUPS=<n>          Default group count for --target amphora (default: 1)
+  AMPHORA_SHARED_PAGES=<mode> Shared page pool: process (default), 0, or <pages>
+  AMPHORA_WRITER_PAGES=<n>    Writer private page cache cap
+  AMPHORA_READER_PAGES=<n>    Reader private page cache cap
+  AMPHORA_FLUSHERS=<n>        Flusher threads per group
+  AMPHORA_COMMIT_ROWS=<n>     Max rows per group commit
+  AMPHORA_CHECKPOINT_MS=<ms>  Checkpointer interval
+  AMPHORA_LOG_FRAMES=<n>      WAL frame bound before log restart
+  AMPHORA_PACK_LOG=1          Enable packed WAL format
+  AMPHORA_PROFILE=<prefix>    Write pprof flamegraph/profile
+  AMPHORA_ANSWERS=<path>      Write per-session latest event ids for oracle check
+";
+
 fn opts() -> anyhow::Result<Opts> {
+    parse_opts(std::env::args().skip(1))
+}
+
+fn parse_opts<I>(args: I) -> anyhow::Result<Opts>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut o = Opts {
         target: "local".into(),
         dir: "/tmp/kilndb-bench".into(),
@@ -152,15 +218,24 @@ fn opts() -> anyhow::Result<Opts> {
         connections: 64,
         queue: 4096,
         warmup: 0,
-        server_pids: None,
+        groups: None,
+        storage: None,
+        server_scope: None,
+        help: false,
     };
-    let mut args = std::env::args().skip(1);
+    let mut server_pids: Option<footprint::ServerPids> = None;
+    let mut server_tree: Option<footprint::ServerPids> = None;
+    let mut args = args.into_iter();
     while let Some(a) = args.next() {
         let mut v = || {
             args.next()
                 .ok_or_else(|| anyhow::anyhow!("{a} takes a value"))
         };
         match a.as_str() {
+            "-h" | "--help" => {
+                o.help = true;
+                return Ok(o);
+            }
             "--target" => o.target = v()?,
             "--dir" => o.dir = v()?,
             "--dsn" => o.dsn = v()?,
@@ -178,9 +253,37 @@ fn opts() -> anyhow::Result<Opts> {
             "--connections" => o.connections = v()?.parse()?,
             "--queue" => o.queue = v()?.parse()?,
             "--warmup" => o.warmup = v()?.parse()?,
-            "--server-pids" => o.server_pids = Some(footprint::ServerPids::parse(&v()?)?),
-            other => anyhow::bail!("unknown argument {other}"),
+            "--groups" => {
+                let raw = v()?;
+                o.groups = Some(raw.parse::<std::num::NonZeroUsize>().map_err(|e| {
+                    anyhow::anyhow!("--groups expects a positive integer, got {raw:?}: {e}")
+                })?);
+            }
+            "--storage" => o.storage = Some(suite_db::AmphoraStorage::parse(&v()?)?),
+            "--server-pids" => server_pids = Some(footprint::ServerPids::parse(&v()?)?),
+            "--server-tree" => server_tree = Some(footprint::ServerPids::parse(&v()?)?),
+            other => anyhow::bail!("unknown argument {other} (pass --help for usage)"),
         }
+    }
+    o.server_scope = match (server_pids, server_tree) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("pass either --server-pids or --server-tree, not both")
+        }
+        (Some(p), None) => Some(footprint::ServerScope::Exact(p)),
+        (None, Some(t)) => Some(footprint::ServerScope::Tree(t)),
+        (None, None) => None,
+    };
+    if o.groups.is_some() && o.target != "amphora" {
+        anyhow::bail!(
+            "--groups applies only to --target amphora, not {}",
+            o.target
+        );
+    }
+    if o.storage.is_some() && o.target != "amphora" {
+        anyhow::bail!(
+            "--storage applies only to --target amphora, not {}",
+            o.target
+        );
     }
     Ok(o)
 }
@@ -700,10 +803,21 @@ fn main() -> anyhow::Result<()> {
         return colcopy::main();
     }
     let o = opts()?;
-    let servers = o
-        .server_pids
+    if o.help {
+        print!("{K0_HELP}");
+        return Ok(());
+    }
+    let amphora_cfg = if o.target == "amphora" {
+        Some(store::AmphoraConfig::resolve(o.groups, o.storage)?)
+    } else {
+        None
+    };
+    let report_storage = amphora_cfg.as_ref().map(|c| c.storage.as_str());
+    let report_groups = amphora_cfg.as_ref().map(|c| c.groups.get());
+    let mut servers = o
+        .server_scope
         .as_ref()
-        .map(footprint::Servers::start)
+        .map(footprint::Servers::start_scope)
         .transpose()?;
     let (k, q) = (o.connections, o.queue);
     // A server's own port on this machine (bench/servers/<engine>.sh) unless --dsn names another.
@@ -715,7 +829,10 @@ fn main() -> anyhow::Result<()> {
         }
     };
     let driver: Arc<dyn Driver> = match o.target.as_str() {
-        "amphora" => Arc::new(store::Amphora::open(&o.dir)?),
+        "amphora" => {
+            let cfg = amphora_cfg.ok_or_else(|| anyhow::anyhow!("missing Amphora config"))?;
+            Arc::new(store::Amphora::open_with_config(&o.dir, cfg)?)
+        }
         "turso" => Arc::new(pool::Pooled::new(vanilla::Turso::open(&o.dir)?, k, q)?),
         "sqlite" => Arc::new(pool::Pooled::new(
             vanilla::Sqlite::open(&o.dir, sqlite::Memory::Defaults)?,
@@ -850,6 +967,9 @@ fn main() -> anyhow::Result<()> {
         Ok(())
     })?;
     let preload_s = began.elapsed().as_secs_f64();
+    if let Some(s) = servers.as_mut() {
+        s.sample();
+    }
     let stats_after_preload = driver.stats();
     let heap_after_preload = heap_mb(&HEAP);
 
@@ -1089,6 +1209,8 @@ fn main() -> anyhow::Result<()> {
     );
     let report = serde_json::json!({
         "target": o.target,
+        "storage": report_storage,
+        "groups": report_groups,
         "sessions": o.sessions,
         "preload_events": o.sessions * o.preload,
         "preload_s": preload_s,

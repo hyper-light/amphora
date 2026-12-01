@@ -30,28 +30,59 @@ pub const EVENT_UPSERT: &str = "INSERT INTO events (session, id, seq, at, parent
         level = excluded.level, tool = excluded.tool, status = excluded.status, text = excluded.text, body = excluded.body,
         rev = excluded.rev";
 
-/// [`EVENT_UPSERT`] for `rows` events in one statement (row `r`'s columns are `?13r+1` to `?13r+13`):
-/// a store applying a commit's rows runs one statement for many, its cursors opened once.
-pub fn event_upsert_rows(rows: usize) -> String {
-    let values: Vec<String> = (0..rows)
-        .map(|r| {
-            format!(
-                "({})",
-                (1..=13)
-                    .map(|c| format!("?{}", r * 13 + c))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        })
-        .collect();
-    format!(
-        "INSERT INTO events (session, id, seq, at, parent, by, kind, level, tool, status, text, body, rev) VALUES {}
+/// Default `SQLITE_MAX_VARIABLE_NUMBER` since SQLite 3.32.0
+/// (<https://www.sqlite.org/limits.html#max_variable_number>).
+pub const SQLITE_MAX_VARIABLE_NUMBER: usize = 32_766;
+
+/// Bind parameters per row in [`EVENT_UPSERT`].
+pub const EVENT_UPSERT_PARAMS: usize = 13;
+
+/// Maximum rows in one multi-row `EVENT_UPSERT` statement within `SQLITE_MAX_VARIABLE_NUMBER`
+/// (`32766 / 13 = 2520`).
+pub const MAX_EVENT_UPSERT_ROWS: usize = SQLITE_MAX_VARIABLE_NUMBER / EVENT_UPSERT_PARAMS;
+
+/// Writes [`EVENT_UPSERT`] for `rows` events into `out` (row `r`'s columns are `?13r+1` to
+/// `?13r+13`) with a single preallocation and zero intermediate per-row `String` allocations.
+pub fn write_event_upsert_rows(out: &mut String, rows: usize) {
+    use std::fmt::Write as _;
+
+    const HEAD: &str = "INSERT INTO events (session, id, seq, at, parent, by, kind, level, tool, status, text, body, rev) VALUES ";
+    const TAIL: &str = "
     ON CONFLICT (session, id) DO UPDATE SET
         seq = excluded.seq, at = excluded.at, parent = excluded.parent, by = excluded.by, kind = excluded.kind,
         level = excluded.level, tool = excluded.tool, status = excluded.status, text = excluded.text, body = excluded.body,
-        rev = excluded.rev",
-        values.join(", ")
-    )
+        rev = excluded.rev";
+    // Each row tuple is ~96 bytes at 5-digit parameter indices.
+    let estimated = HEAD.len() + TAIL.len() + rows.saturating_mul(96);
+    out.clear();
+    if out.capacity() < estimated {
+        out.reserve(estimated.saturating_sub(out.capacity()));
+    }
+    out.push_str(HEAD);
+    for r in 0..rows {
+        if r > 0 {
+            out.push_str(", ");
+        }
+        out.push('(');
+        let base = r.saturating_mul(EVENT_UPSERT_PARAMS);
+        for c in 1..=EVENT_UPSERT_PARAMS {
+            if c > 1 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "?{}", base.saturating_add(c));
+        }
+        out.push(')');
+    }
+    out.push_str(TAIL);
+}
+
+/// [`EVENT_UPSERT`] for `rows` events in one statement (row `r`'s columns are `?13r+1` to `?13r+13`):
+/// a store applying a commit's rows runs one statement for many, its cursors opened once.
+#[cfg(test)]
+pub fn event_upsert_rows(rows: usize) -> String {
+    let mut out = String::new();
+    write_event_upsert_rows(&mut out, rows);
+    out
 }
 
 /// A session's last `?2` events, newest first.

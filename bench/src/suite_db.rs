@@ -38,6 +38,15 @@ pub enum AmphoraStorage {
 }
 
 impl AmphoraStorage {
+    /// Parses a CLI `--storage` value (`row` or `versioned`).
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw {
+            "row" => Ok(Self::Row),
+            "versioned" => Ok(Self::Versioned),
+            other => anyhow::bail!("unknown --storage {other:?} (expected row or versioned)"),
+        }
+    }
+
     /// Reads the active storage backend through the engine's own switch
     /// (`amphora_engine::storage::versioned::switch::asked`), matching `Db::open_sharing` and
     /// `Db::open_postgres_sharing`.
@@ -573,17 +582,43 @@ mod amphora_target {
         }
 
         fn settle(&self) -> anyhow::Result<()> {
-            let loader = self
+            let mut loader = self
                 .loader
                 .lock()
                 .map_err(|_| anyhow::anyhow!("poisoned"))?;
             let db = loader
-                .as_ref()
+                .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("the store has started"))?;
-            // No reader exists yet, so nothing holds the log: the checkpoint copies all of it and
-            // cuts the file, as SQLite's and Turso's settles do. A restart alone kept the load's 7.5
-            // GB of log, whose pages then crowded the database out of the unit's OS cache.
-            db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+            // Flush pending log frames before checkpointing so both row-store WAL and versioned
+            // storage settle from a durable frontier.
+            (db.flusher())()?;
+            // Query (not `exec`) so the returned `(busy, log, checkpointed)` row is verified:
+            // `PRAGMA wal_checkpoint(TRUNCATE)` checkpoints versioned storage and runs CLOCK
+            // clean-page reclamation only when `busy == 0` and WAL is active (`log >= 0`).
+            let mut outcome: Option<(i64, i64, i64)> = None;
+            db.query("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                let busy = r.get::<i64>(0).unwrap_or(-1);
+                let log = r.get::<i64>(1).unwrap_or(-1);
+                let copied = r.get::<i64>(2).unwrap_or(-1);
+                outcome = Some((busy, log, copied));
+                Ok(false)
+            })?;
+            let Some((busy, log, _copied)) = outcome else {
+                anyhow::bail!("PRAGMA wal_checkpoint(TRUNCATE) returned no status row");
+            };
+            if busy != 0 {
+                anyhow::bail!(
+                    "PRAGMA wal_checkpoint(TRUNCATE) was blocked (busy={busy}, storage={})",
+                    self.storage.as_str()
+                );
+            }
+            // If WAL was inactive (`log < 0`), `PRAGMA wal_checkpoint` short-circuited before
+            // invoking versioned storage checkpointing; drive `Db::checkpoint` directly so
+            // versioned storage is never left unsettled.
+            if self.storage == AmphoraStorage::Versioned && log < 0 {
+                let _ = db.checkpoint()?;
+            }
+            Ok(())
         }
 
         fn ready(&self) -> anyhow::Result<()> {
@@ -1445,6 +1480,7 @@ enum PgKind {
 struct Pg {
     dsn: String,
     kind: PgKind,
+    info: crate::pg::PgServerInfo,
 }
 
 /// A column's bytes as the server sent them: every column taken, whatever its type.
@@ -1586,11 +1622,21 @@ fn pg_params(params: &[P]) -> Vec<Box<dyn postgres::types::ToSql + Sync>> {
 
 impl Pg {
     fn open(dsn: &str, kind: PgKind) -> anyhow::Result<Self> {
-        let pg = Self {
+        let mut pg = Self {
             dsn: dsn.to_owned(),
             kind,
+            info: crate::pg::PgServerInfo::default(),
         };
         let mut c = pg.client()?;
+        pg.info = crate::pg::PgServerInfo::query(&mut c);
+        if kind == PgKind::Postgres
+            && pg.info.macos_writethrough_ok(cfg!(target_os = "macos")) == Some(false)
+        {
+            eprintln!(
+                "note: PostgreSQL wal_sync_method is {:?}; configure -c wal_sync_method=fsync_writethrough on macOS for F_FULLFSYNC parity",
+                pg.info.wal_sync_method.as_deref().unwrap_or("")
+            );
+        }
         if kind == PgKind::Orioledb {
             c.batch_execute("CREATE EXTENSION IF NOT EXISTS orioledb")?;
         }
@@ -1602,8 +1648,13 @@ impl Pg {
 
     fn client(&self) -> anyhow::Result<postgres::Client> {
         let mut c = postgres::Client::connect(&self.dsn, postgres::NoTls)?;
-        if self.kind == PgKind::Cedardb {
-            c.batch_execute("SET async_commit = off")?;
+        match self.kind {
+            PgKind::Postgres | PgKind::Orioledb => {
+                c.batch_execute("SET synchronous_commit = on")?;
+            }
+            PgKind::Cedardb => {
+                c.batch_execute("SET async_commit = off")?;
+            }
         }
         Ok(c)
     }
@@ -1653,6 +1704,10 @@ impl Target for Pg {
             c: self.client()?,
             stmts: HashMap::new(),
         }))
+    }
+
+    fn stats(&self) -> serde_json::Value {
+        self.info.to_json()
     }
 }
 

@@ -22,8 +22,8 @@
 //! array casts never fail `--batch 1` on connect.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use postgres::{Client, GenericClient, NoTls, Statement};
 
@@ -403,24 +403,98 @@ struct Conn {
     stmts: Prepared<Statement>,
 }
 
+/// Durability and configuration snapshot queried once from PostgreSQL (targeting PG 19
+/// `REL_19_0`, without hardcoding any major version).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PgServerInfo {
+    pub server_version: Option<String>,
+    pub server_version_num: Option<u32>,
+    pub fsync: Option<String>,
+    pub synchronous_commit: Option<String>,
+    pub full_page_writes: Option<String>,
+    pub wal_sync_method: Option<String>,
+    pub shared_buffers: Option<String>,
+    pub max_wal_size: Option<String>,
+}
+
+impl PgServerInfo {
+    /// On macOS, PostgreSQL's `fsync_writethrough` issues `F_FULLFSYNC` matching Amphora and
+    /// SQLite `PRAGMA fullfsync = ON`; other `wal_sync_method` values flush only to the drive
+    /// cache. Returns `None` outside macOS or when the GUC was not reported.
+    pub(crate) fn macos_writethrough_ok(&self, is_macos: bool) -> Option<bool> {
+        if !is_macos {
+            return None;
+        }
+        self.wal_sync_method
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case("fsync_writethrough"))
+    }
+
+    pub(crate) fn query(client: &mut Client) -> Self {
+        let mut show = |name: &str| -> Option<String> {
+            client
+                .query_one(&format!("SHOW {name}"), &[])
+                .ok()
+                .and_then(|r| r.try_get::<_, String>(0).ok())
+        };
+        let server_version = show("server_version");
+        let server_version_num = show("server_version_num").and_then(|s| s.parse::<u32>().ok());
+        Self {
+            server_version,
+            server_version_num,
+            fsync: show("fsync"),
+            synchronous_commit: show("synchronous_commit"),
+            full_page_writes: show("full_page_writes"),
+            wal_sync_method: show("wal_sync_method"),
+            shared_buffers: show("shared_buffers"),
+            max_wal_size: show("max_wal_size"),
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "server_version": self.server_version,
+            "server_version_num": self.server_version_num,
+            "fsync": self.fsync,
+            "synchronous_commit": self.synchronous_commit,
+            "full_page_writes": self.full_page_writes,
+            "wal_sync_method": self.wal_sync_method,
+            "shared_buffers": self.shared_buffers,
+            "max_wal_size": self.max_wal_size,
+            "macos_writethrough_ok": self.macos_writethrough_ok(cfg!(target_os = "macos")),
+        })
+    }
+}
+
 pub struct Pg {
     dsn: String,
     engine: Engine,
     pool: Mutex<Vec<Conn>>,
     rev: AtomicU64,
-    seen: Mutex<HashSet<String>>,
+    seen: RwLock<HashSet<String>>,
+    info: PgServerInfo,
 }
 
 impl Pg {
     pub fn connect(dsn: &str, engine: Engine) -> anyhow::Result<Self> {
-        let pg = Self {
+        let mut pg = Self {
             dsn: dsn.to_owned(),
             engine,
             pool: Mutex::new(Vec::new()),
             rev: AtomicU64::new(0),
-            seen: Mutex::new(HashSet::new()),
+            seen: RwLock::new(HashSet::new()),
+            info: PgServerInfo::default(),
         };
         let mut client = pg.client()?;
+        pg.info = PgServerInfo::query(&mut client);
+        if engine == Engine::Postgres
+            && pg.info.macos_writethrough_ok(cfg!(target_os = "macos")) == Some(false)
+        {
+            eprintln!(
+                "note: PostgreSQL wal_sync_method is {:?}; configure -c wal_sync_method=fsync_writethrough on macOS for F_FULLFSYNC parity",
+                pg.info.wal_sync_method.as_deref().unwrap_or("")
+            );
+        }
         if engine == Engine::Orioledb {
             client.batch_execute("CREATE EXTENSION IF NOT EXISTS orioledb")?;
         }
@@ -455,10 +529,34 @@ impl Pg {
     /// A new client, as durable as the module's docs say.
     fn client(&self) -> anyhow::Result<Client> {
         let mut client = Client::connect(&self.dsn, NoTls)?;
-        if self.engine == Engine::Cedardb {
-            client.batch_execute("SET async_commit = off")?;
+        match self.engine {
+            Engine::Postgres | Engine::Orioledb => {
+                client.batch_execute("SET synchronous_commit = on")?;
+            }
+            Engine::Cedardb => {
+                client.batch_execute("SET async_commit = off")?;
+            }
         }
         Ok(client)
+    }
+
+    fn collect_new_sessions(&self, events: &[Event]) -> anyhow::Result<Vec<String>> {
+        let needs_insert = {
+            let seen = self.seen.read().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            events.iter().any(|e| !seen.contains(&e.session))
+        };
+        if !needs_insert {
+            return Ok(Vec::new());
+        }
+        let mut seen = self.seen.write().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        let mut new = Vec::new();
+        for e in events {
+            if !seen.contains(&e.session) {
+                seen.insert(e.session.clone());
+                new.push(e.session.clone());
+            }
+        }
+        Ok(new)
     }
 
     fn prepare(mut client: Client) -> anyhow::Result<Conn> {
@@ -494,14 +592,7 @@ impl Blocking for Pg {
         if events.is_empty() {
             return Ok(());
         }
-        let new: Vec<String> = {
-            let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-            events
-                .iter()
-                .filter(|e| seen.insert(e.session.clone()))
-                .map(|e| e.session.clone())
-                .collect()
-        };
+        let new = self.collect_new_sessions(events)?;
         let kept = dedup_last_event_indices(events);
         let Some(plan) = plan_write(new.len(), kept.len()) else {
             return Ok(());
@@ -630,6 +721,10 @@ impl Blocking for Pg {
         })();
         self.give(c);
         done
+    }
+
+    fn stats(&self) -> serde_json::Value {
+        self.info.to_json()
     }
 }
 
@@ -904,5 +999,34 @@ mod tests {
             let actual_rows = read_events(&dsn);
             assert_eq!(actual_rows, expected_rows);
         }
+    }
+
+    #[test]
+    fn pg_server_info_classifies_pg19_and_macos_fsync_writethrough() {
+        let pg19_wt = PgServerInfo {
+            server_version: Some("19.0 (Homebrew)".into()),
+            server_version_num: Some(190000),
+            fsync: Some("on".into()),
+            synchronous_commit: Some("on".into()),
+            full_page_writes: Some("on".into()),
+            wal_sync_method: Some("fsync_writethrough".into()),
+            shared_buffers: Some("128MB".into()),
+            max_wal_size: Some("1GB".into()),
+        };
+        assert_eq!(pg19_wt.macos_writethrough_ok(true), Some(true));
+        assert_eq!(pg19_wt.macos_writethrough_ok(false), None);
+
+        let pg19_plain = PgServerInfo {
+            wal_sync_method: Some("fsync".into()),
+            ..pg19_wt.clone()
+        };
+        assert_eq!(pg19_plain.macos_writethrough_ok(true), Some(false));
+        assert_eq!(pg19_plain.macos_writethrough_ok(false), None);
+
+        let json = pg19_wt.to_json();
+        assert_eq!(json["server_version"], "19.0 (Homebrew)");
+        assert_eq!(json["server_version_num"], 190000);
+        assert_eq!(json["synchronous_commit"], "on");
+        assert_eq!(json["wal_sync_method"], "fsync_writethrough");
     }
 }

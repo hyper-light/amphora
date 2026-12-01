@@ -3,8 +3,9 @@
 //! for until it is durable; a read takes the session's latest page whole.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use amphora::db::Db;
@@ -13,6 +14,7 @@ use amphora::store::{Checkpointed, Config, Engine, Flush, Opener};
 use amphora_engine::Value;
 
 use crate::schema;
+use crate::suite_db::AmphoraStorage;
 use crate::{Done, Driver, Event};
 
 pub enum Row {
@@ -20,40 +22,126 @@ pub enum Row {
     Event(Event),
 }
 
+/// Validated K0 configuration for [`Amphora`], parsed once at the CLI/env boundary.
+#[derive(Clone)]
+pub struct AmphoraConfig {
+    pub groups: NonZeroUsize,
+    pub storage: AmphoraStorage,
+    pub store: Config,
+    pub pack_log: bool,
+    pub writer_pages: Option<i64>,
+    pub reader_pages: Option<i64>,
+    pub sharing: amphora::db::Sharing,
+}
+
+fn parse_env_opt<T>(name: &str) -> anyhow::Result<Option<T>>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<T>()
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("{name}={raw:?} is invalid: {e}")),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be valid UTF-8"),
+    }
+}
+
+impl AmphoraConfig {
+    /// Builds [`AmphoraConfig`] from the environment with optional CLI overrides for `--groups`
+    /// and `--storage`. Invalid environment or CLI values fail fast at startup.
+    pub fn resolve(
+        cli_groups: Option<NonZeroUsize>,
+        cli_storage: Option<AmphoraStorage>,
+    ) -> anyhow::Result<Self> {
+        let active_storage = AmphoraStorage::active();
+        if let Some(requested) = cli_storage
+            && requested != active_storage
+        {
+            let env = amphora_engine::storage::versioned::switch::ENV;
+            match requested {
+                AmphoraStorage::Versioned => anyhow::bail!(
+                    "--storage versioned requires {env}=versioned in the environment (active storage is \"{}\")",
+                    active_storage.as_str()
+                ),
+                AmphoraStorage::Row => anyhow::bail!(
+                    "--storage row conflicts with {env}=versioned in the environment; unset {env} or pass --storage versioned"
+                ),
+            }
+        }
+
+        let groups = match cli_groups {
+            Some(g) => g,
+            None => parse_env_opt::<NonZeroUsize>("AMPHORA_GROUPS")?.unwrap_or(NonZeroUsize::MIN),
+        };
+        let defaults = Config::default();
+        let store = Config {
+            flushers: parse_env_opt::<usize>("AMPHORA_FLUSHERS")?.unwrap_or(defaults.flushers),
+            checkpoint_every: parse_env_opt::<u64>("AMPHORA_CHECKPOINT_MS")?
+                .map_or(defaults.checkpoint_every, Duration::from_millis),
+            log_frames: parse_env_opt::<u64>("AMPHORA_LOG_FRAMES")?.unwrap_or(defaults.log_frames),
+            commit_rows: parse_env_opt::<usize>("AMPHORA_COMMIT_ROWS")?
+                .unwrap_or(defaults.commit_rows),
+            ..defaults
+        };
+        let pack_log = match parse_env_opt::<i64>("AMPHORA_PACK_LOG")? {
+            None | Some(0) => false,
+            Some(1) => true,
+            Some(other) => anyhow::bail!("AMPHORA_PACK_LOG={other} must be 0 or 1"),
+        };
+        let writer_pages = parse_env_opt::<i64>("AMPHORA_WRITER_PAGES")?;
+        let reader_pages = parse_env_opt::<i64>("AMPHORA_READER_PAGES")?;
+        let sharing = crate::suite_db::amphora_sharing()?;
+        Ok(Self {
+            groups,
+            storage: active_storage,
+            store,
+            pack_log,
+            writer_pages,
+            reader_pages,
+            sharing,
+        })
+    }
+}
+
 pub struct Convo {
     db: Db,
     rev: i64,
-    /// AMPHORA_READER_PAGES: pages each reader keeps (Amphora's default when unset).
     reader_pages: Option<i64>,
+    /// Reusable exact-arity multi-row `EVENT_UPSERT` SQL buffer (`(row_count, sql)`).
+    last_batch_sql: Option<(usize, String)>,
+    /// Total `EVENT_UPSERT` SQL statements executed across all commits on this group.
+    event_statements: u64,
 }
 
 /// The slowest COMMIT and commit, in µs (where a slow commit waits); the first is unused.
 static SLOWEST: (AtomicU64, AtomicU64, AtomicU64) =
     (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
 
-fn one_row() -> bool {
-    static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ONE.get_or_init(|| std::env::var_os("AMPHORA_ONE_ROW").is_some())
+/// Returns the exact SQL statement for upserting `rows` events without a hardcoded chunk ladder.
+/// Single-row batches use the static [`schema::EVENT_UPSERT`]; larger batches reuse `cache`
+/// across identical sizes and rebuild in-place when the batch size changes.
+pub(crate) fn event_upsert_sql(cache: &mut Option<(usize, String)>, rows: usize) -> &str {
+    if rows <= 1 {
+        return schema::EVENT_UPSERT;
+    }
+    let needs_build = !matches!(cache, Some((n, _)) if *n == rows);
+    if needs_build {
+        let mut buf = cache.take().map_or_else(String::new, |(_, s)| s);
+        schema::write_event_upsert_rows(&mut buf, rows);
+        *cache = Some((rows, buf));
+    }
+    match cache {
+        Some((_, text)) => text.as_str(),
+        None => schema::EVENT_UPSERT,
+    }
 }
 
-/// How many events one statement takes, largest first.
-const CHUNKS: [usize; 4] = [64, 16, 4, 1];
-
-/// The upsert of `rows` events in one statement (one of [`CHUNKS`]).
-fn event_upsert(rows: usize) -> &'static str {
-    static SQL: std::sync::OnceLock<Vec<(usize, String)>> = std::sync::OnceLock::new();
-    let all = SQL.get_or_init(|| {
-        CHUNKS
-            .iter()
-            .map(|&n| (n, schema::event_upsert_rows(n)))
-            .collect()
-    });
-    all.iter()
-        .find(|(n, _)| *n == rows)
-        .map_or(schema::EVENT_UPSERT, |(_, sql)| sql.as_str())
-}
-
-/// An event's thirteen columns, in the upsert's order.
+/// An event's thirteen columns, in the upsert's order. Static strings (`kind`) borrow without
+/// allocating.
 fn event_params(e: &Event, rev: i64) -> [Value; 13] {
     [
         t(&e.session),
@@ -62,7 +150,7 @@ fn event_params(e: &Event, rev: i64) -> [Value; 13] {
         Value::from_i64(e.at),
         Value::Null,
         Value::Null,
-        t(e.kind),
+        Value::from_text(e.kind),
         Value::Null,
         Value::Null,
         Value::Null,
@@ -100,18 +188,20 @@ impl Engine for Convo {
     fn apply(&mut self, rows: &[Row]) -> anyhow::Result<usize> {
         let n = rows.len();
         let began = Instant::now();
-        // Each row its number, in order, as one statement a row would give it.
+        // Each row gets its sequential revision number, matching single-row statement order.
         let first = self.rev;
         let mut events: Vec<(&Event, i64)> = Vec::with_capacity(n);
+        let last_batch_sql = &mut self.last_batch_sql;
+        let mut stmts_ran = 0u64;
         let applied = self.db.transaction(|db| {
             let mut rev = first;
             for row in rows {
-                rev += 1;
+                rev = rev.saturating_add(1);
                 match row {
                     Row::Session(id) => {
                         let params = [
                             t(id),
-                            t("{}"),
+                            Value::from_text("{}"),
                             Value::Null,
                             Value::Null,
                             Value::Null,
@@ -124,36 +214,24 @@ impl Engine for Convo {
                     Row::Event(e) => events.push((e, rev)),
                 }
             }
-            // The events many to a statement: 64, 16, 4 or 1 at a time.
-            let mut at = 0;
-            while at < events.len() {
-                // AMPHORA_ONE_ROW: a statement a row (to compare).
-                let take = if one_row() {
-                    1
-                } else {
-                    CHUNKS
-                        .iter()
-                        .copied()
-                        .find(|&c| c <= events.len() - at)
-                        .unwrap_or(1)
-                };
-                let params: Vec<Value> = events[at..at + take]
-                    .iter()
-                    .flat_map(|(e, rev)| event_params(e, *rev))
-                    .collect();
-                db.query(event_upsert(take), params, |_| Ok(true))?;
-                at += take;
+            // Emit one exact-arity statement per chunk up to SQLite's documented
+            // SQLITE_MAX_VARIABLE_NUMBER bound (32,766 / 13 = 2,520 rows).
+            for chunk in events.chunks(schema::MAX_EVENT_UPSERT_ROWS) {
+                let sql = event_upsert_sql(last_batch_sql, chunk.len());
+                let params = chunk.iter().flat_map(|(e, rev)| event_params(e, *rev));
+                db.query_owned(sql, params, |_| Ok(true))?;
+                stmts_ran = stmts_ran.saturating_add(1);
             }
-            // The store's number, kept with its rows (kiln's store keeps its own so).
+            // The store's revision number, persisted atomically with its rows.
             db.query(
                 schema::META_SET,
-                [t("rev"), Value::from_text(rev.to_string())],
+                [Value::from_text("rev"), Value::from_text(rev.to_string())],
                 |_| Ok(true),
             )?;
             Ok((Instant::now(), rev))
         });
         let (rows_done, rev) = applied?;
-        // Where a slow commit spent its time: its COMMIT, and all of it.
+        self.event_statements = self.event_statements.saturating_add(stmts_ran);
         SLOWEST.1.fetch_max(
             u64::try_from(rows_done.elapsed().as_micros()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -172,7 +250,7 @@ impl Engine for Convo {
 
     fn opener(&self) -> Option<Opener<Db>> {
         let (open, pages) = (self.db.opener(), self.reader_pages);
-        Some(std::sync::Arc::new(move || {
+        Some(Arc::new(move || {
             let r = open()?;
             if let Some(p) = pages {
                 r.keep_pages(p)?;
@@ -185,8 +263,6 @@ impl Engine for Convo {
         reader.checkpoint()
     }
 
-    // As Amphora's own engine reports it (database.rs): the checkpointer then leaves a log within
-    // its bound uncopied (docs/design/store.md, decision 35).
     fn uncopied(reader: &mut Db) -> anyhow::Result<Option<Checkpointed>> {
         Ok(Some(reader.uncopied()))
     }
@@ -252,81 +328,87 @@ fn search_on(db: &mut Db, word: &str, limit: usize) -> anyhow::Result<usize> {
 const WAIT: Duration = Duration::from_secs(60);
 
 pub struct Amphora {
-    /// AMPHORA_GROUPS: the groups sessions are spread over (1 when unset), each a database file, a
-    /// writer and a flusher of its own.
     groups: Groups<Convo>,
-    seen: Mutex<HashSet<String>>,
+    storage: AmphoraStorage,
+    seen: RwLock<HashSet<String>>,
 }
 
 impl Amphora {
+    #[cfg(test)]
     pub fn open(dir: &str) -> anyhow::Result<Self> {
+        Self::open_with_config(dir, AmphoraConfig::resolve(None, None)?)
+    }
+
+    pub fn open_with_config(dir: &str, cfg: AmphoraConfig) -> anyhow::Result<Self> {
         let dir = std::path::Path::new(dir);
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir)?;
-        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<i64>().ok());
-        let groups = env("AMPHORA_GROUPS")
-            .and_then(|g| usize::try_from(g).ok())
-            .unwrap_or(1);
-        let defaults = Config::default();
-        let config = Config {
-            // AMPHORA_FLUSHERS: flusher threads a group.
-            flushers: env("AMPHORA_FLUSHERS")
-                .and_then(|f| usize::try_from(f).ok())
-                .unwrap_or(defaults.flushers),
-            // AMPHORA_CHECKPOINT_MS: how often a checkpointer copies its log.
-            checkpoint_every: env("AMPHORA_CHECKPOINT_MS")
-                .and_then(|ms| u64::try_from(ms).ok())
-                .map_or(defaults.checkpoint_every, Duration::from_millis),
-            // AMPHORA_LOG_FRAMES: a log's bound in frames.
-            log_frames: env("AMPHORA_LOG_FRAMES")
-                .and_then(|f| u64::try_from(f).ok())
-                .unwrap_or(defaults.log_frames),
-            // AMPHORA_COMMIT_ROWS: rows that make a commit at once.
-            commit_rows: env("AMPHORA_COMMIT_ROWS")
-                .and_then(|r| usize::try_from(r).ok())
-                .unwrap_or(defaults.commit_rows),
-            ..defaults
-        };
-        // AMPHORA_PACK_LOG=1: packed logs (docs/design/store.md, decisions 16 and 17).
-        let pack_log = env("AMPHORA_PACK_LOG") == Some(1);
-        // How the groups share pages (decisions 20 and 26): one pool for them all either way.
-        let sharing = crate::suite_db::amphora_sharing()?;
-        let groups = Groups::start(groups, config, &dir.join("bench.retired"), |g| {
-            let db = Db::open_sharing(&dir.join(format!("bench-{g}.db")), &sharing)?;
-            if pack_log {
-                db.log_format(amphora::db::LogFormat::Packed)?;
-            }
-            for s in schema::SCHEMA {
-                db.exec(s)?;
-            }
-            // AMPHORA_WRITER_PAGES: pages a writer keeps (Amphora's default when unset).
-            if let Some(p) = env("AMPHORA_WRITER_PAGES") {
-                db.keep_pages(p)?;
-            }
-            Ok(Convo {
-                db,
-                rev: 0,
-                reader_pages: env("AMPHORA_READER_PAGES"),
-            })
-        })?;
+        let sharing = cfg.sharing;
+        let pack_log = cfg.pack_log;
+        let writer_pages = cfg.writer_pages;
+        let reader_pages = cfg.reader_pages;
+        let groups = Groups::start(
+            cfg.groups.get(),
+            cfg.store,
+            &dir.join("bench.retired"),
+            |g| {
+                let db = Db::open_sharing(&dir.join(format!("bench-{g}.db")), &sharing)?;
+                if pack_log {
+                    db.log_format(amphora::db::LogFormat::Packed)?;
+                }
+                for s in schema::SCHEMA {
+                    db.exec(s)?;
+                }
+                if let Some(p) = writer_pages {
+                    db.keep_pages(p)?;
+                }
+                Ok(Convo {
+                    db,
+                    rev: 0,
+                    reader_pages,
+                    last_batch_sql: None,
+                    event_statements: 0,
+                })
+            },
+        )?;
         Ok(Self {
             groups,
-            seen: Mutex::new(HashSet::new()),
+            storage: cfg.storage,
+            seen: RwLock::new(HashSet::new()),
         })
+    }
+
+    fn collect_new_sessions(&self, events: &[Event]) -> anyhow::Result<Vec<Row>> {
+        // Fast steady-state path: shared read lock and zero String clones once sessions exist.
+        let needs_insert = {
+            let seen = self
+                .seen
+                .read()
+                .map_err(|_| anyhow::anyhow!("seen lock poisoned"))?;
+            events.iter().any(|e| !seen.contains(&e.session))
+        };
+        if !needs_insert {
+            return Ok(Vec::new());
+        }
+        let mut seen = self
+            .seen
+            .write()
+            .map_err(|_| anyhow::anyhow!("seen lock poisoned"))?;
+        let mut new_rows = Vec::new();
+        for e in events {
+            if !seen.contains(&e.session) {
+                seen.insert(e.session.clone());
+                new_rows.push(Row::Session(e.session.clone()));
+            }
+        }
+        Ok(new_rows)
     }
 }
 
 impl Driver for Amphora {
     fn write(&self, events: Vec<Event>, done: Done) -> anyhow::Result<()> {
-        let mut rows = Vec::with_capacity(events.len() + 1);
-        {
-            let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-            for e in &events {
-                if seen.insert(e.session.clone()) {
-                    rows.push(Row::Session(e.session.clone()));
-                }
-            }
-        }
+        let mut rows = self.collect_new_sessions(&events)?;
+        rows.reserve(events.len());
         rows.extend(events.into_iter().map(Row::Event));
         // Told once durable: committed, then flushed by a flush begun after its commit.
         // A write is one session's events: one group's batch.
@@ -338,9 +420,8 @@ impl Driver for Amphora {
     }
 
     fn history(&self, session: &str, limit: usize) -> anyhow::Result<usize> {
-        let (s, w) = (session.to_owned(), session.to_owned());
-        // What is committed now: the bench's readers aren't the writers of what they read, and read
-        // as any database's readers do, waiting for no one's writes.
+        let s: Arc<str> = Arc::from(session);
+        let w = Arc::clone(&s);
         self.groups.read_committed(
             session,
             Instant::now() + WAIT,
@@ -350,7 +431,8 @@ impl Driver for Amphora {
     }
 
     fn page(&self, session: &str, limit: usize) -> anyhow::Result<Vec<String>> {
-        let (s, w) = (session.to_owned(), session.to_owned());
+        let s: Arc<str> = Arc::from(session);
+        let w = Arc::clone(&s);
         self.groups.read_committed(
             session,
             Instant::now() + WAIT,
@@ -360,7 +442,8 @@ impl Driver for Amphora {
     }
 
     fn search(&self, word: &str, limit: usize) -> anyhow::Result<usize> {
-        let (s, w) = (word.to_owned(), word.to_owned());
+        let s: Arc<str> = Arc::from(word);
+        let w = Arc::clone(&s);
         let each = self.groups.read_each(
             Instant::now() + WAIT,
             true,
@@ -394,6 +477,7 @@ impl Driver for Amphora {
         }
         let c = all;
         serde_json::json!({
+            "storage": self.storage.as_str(),
             "groups": self.groups.len(),
             "commits": c.commits, "rows": c.rows, "busy_ms": c.busy_ms, "apply_ms": c.apply_ms,
             "flushes": c.flushes, "flush_ms": c.flush_ms, "dropped": c.dropped, "failed": c.failed, "timeouts": c.timeouts,
@@ -409,9 +493,19 @@ impl Driver for Amphora {
 mod tests {
     use super::*;
 
+    fn mk_event(session: &str, id: &str, seq: u64) -> Event {
+        Event {
+            session: session.into(),
+            id: id.into(),
+            seq,
+            at: i64::try_from(seq).unwrap() * 10,
+            kind: "user",
+            text: format!("quorum-{seq}"),
+            body: format!(r#"{{"seq":{seq}}}"#),
+        }
+    }
+
     // Lane Q5 (decision 40): K0's mixed phase opens on `--target amphora` and reads what it wrote.
-    // It stopped at open ("this engine keeps no holding, so it can't be a group's") once
-    // `Groups::start` asked every engine for its group's holding and this one kept none.
     #[test]
     fn q5_k0_amphora_opens_and_reads_what_it_wrote() {
         let dir = tempfile::tempdir().unwrap();
@@ -436,5 +530,123 @@ mod tests {
         assert_eq!(amphora.history("s-000002", 50).unwrap(), 0);
         assert_eq!(amphora.page("s-000001", 50).unwrap(), ["e-2", "e-1", "e-0"]);
         drop(amphora);
+    }
+
+    /// Arbitrary batch sizes (1, 7, 100, 1000) each run in exactly 1 SQL statement (no picked
+    /// `CHUNKS` ladder), chunking only at SQLite's documented `MAX_EVENT_UPSERT_ROWS` (2520),
+    /// with every row and `meta.rev` persisted accurately on disk.
+    #[test]
+    fn convo_apply_uses_exact_batch_statements_without_picked_chunk_ladder() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            Db::open_sharing(&dir.path().join("batch.db"), &amphora::db::Sharing::Off).unwrap();
+        for s in schema::SCHEMA {
+            db.exec(s).unwrap();
+        }
+        let mut convo = Convo {
+            db,
+            rev: 0,
+            reader_pages: None,
+            last_batch_sql: None,
+            event_statements: 0,
+        };
+
+        let mut expected_total_rows = 0usize;
+        for (idx, size) in [1usize, 7, 100, 1000].into_iter().enumerate() {
+            let session = format!("s-batch-{idx}");
+            let mut batch = Vec::with_capacity(size + 1);
+            batch.push(Row::Session(session.clone()));
+            for seq in 0..size {
+                batch.push(Row::Event(mk_event(
+                    &session,
+                    &format!("e-{seq}"),
+                    seq as u64,
+                )));
+            }
+            let stmts_before = convo.event_statements;
+            let written = convo.apply(&batch).unwrap();
+            assert_eq!(written, size + 1);
+            assert_eq!(
+                convo.event_statements - stmts_before,
+                1,
+                "batch size {size} must execute in exactly 1 SQL statement"
+            );
+            expected_total_rows += size;
+
+            let mut count = 0i64;
+            convo
+                .db
+                .query(
+                    "SELECT COUNT(*) FROM events WHERE session = ?1",
+                    [Value::from_text(session)],
+                    |r| {
+                        count = r.get::<i64>(0).unwrap();
+                        Ok(false)
+                    },
+                )
+                .unwrap();
+            assert_eq!(count, i64::try_from(size).unwrap());
+        }
+
+        // Batch exceeding MAX_EVENT_UPSERT_ROWS (2520) chunks strictly at the SQLite spec limit:
+        // 2521 events -> 2 statements (2520 + 1).
+        let over = schema::MAX_EVENT_UPSERT_ROWS + 1;
+        let mut over_batch = Vec::with_capacity(over + 1);
+        over_batch.push(Row::Session("s-over".into()));
+        for seq in 0..over {
+            over_batch.push(Row::Event(mk_event(
+                "s-over",
+                &format!("e-{seq}"),
+                seq as u64,
+            )));
+        }
+        let stmts_before = convo.event_statements;
+        convo.apply(&over_batch).unwrap();
+        assert_eq!(convo.event_statements - stmts_before, 2);
+        expected_total_rows += over;
+
+        let mut persisted_rev = String::new();
+        convo
+            .db
+            .query("SELECT value FROM meta WHERE key = 'rev'", [], |r| {
+                persisted_rev = r.get_value(0).to_text().unwrap().to_owned();
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(persisted_rev, convo.rev.to_string());
+        assert_eq!(
+            usize::try_from(convo.rev).unwrap(),
+            expected_total_rows + 5 // 5 sessions + all events
+        );
+    }
+
+    #[test]
+    fn event_upsert_sql_reuses_exact_arity_buffer_and_matches_schema_writer() {
+        let mut cache = None;
+        assert_eq!(event_upsert_sql(&mut cache, 1), schema::EVENT_UPSERT);
+        assert!(cache.is_none());
+
+        let sql7 = event_upsert_sql(&mut cache, 7).to_owned();
+        assert_eq!(sql7, schema::event_upsert_rows(7));
+        assert!(sql7.contains("?91)"));
+        assert!(!sql7.contains("?92"));
+
+        let sql100 = event_upsert_sql(&mut cache, 100).to_owned();
+        assert_eq!(sql100, schema::event_upsert_rows(100));
+        assert!(sql100.contains("?1300)"));
+    }
+
+    #[test]
+    fn amphora_config_validates_groups_and_storage_matches_active_backend() {
+        let active = AmphoraStorage::active();
+        let ok = AmphoraConfig::resolve(Some(NonZeroUsize::new(4).unwrap()), Some(active)).unwrap();
+        assert_eq!(ok.groups.get(), 4);
+        assert_eq!(ok.storage, active);
+
+        let opposite = match active {
+            AmphoraStorage::Row => AmphoraStorage::Versioned,
+            AmphoraStorage::Versioned => AmphoraStorage::Row,
+        };
+        assert!(AmphoraConfig::resolve(None, Some(opposite)).is_err());
     }
 }

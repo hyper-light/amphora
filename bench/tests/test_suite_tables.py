@@ -17,6 +17,7 @@ import unittest
 BENCH_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUITE_TABLE = os.path.join(BENCH_DIR, "suite_table.py")
 BEST_OF = os.path.join(BENCH_DIR, "best_of.py")
+TABLE = os.path.join(BENCH_DIR, "table.py")
 
 
 def suite_record(target, results, **extra):
@@ -569,6 +570,265 @@ class SuiteTableAndBestOfAmphoraPgTest(unittest.TestCase):
         pg_line = next(l for l in suite_out.splitlines() if l.startswith("- postgres:"))
         self.assertIn("RSS 49.8 MB", amphora_line)
         self.assertIn("RSS 150.0 MB", pg_line)
+
+    def test_table_py_classifies_amphora_pg_and_uses_total_os_memory(self):
+        # Unwrapped raw K0 JSONL plus wrapped records, including amphora-pg, multi-group amphora,
+        # and native external servers with total_footprint_peak_mb / total_rss_max_mb.
+        raw_amphora_4g = {
+            "target": "amphora",
+            "writers": 32,
+            "write_events_per_s": 12000.0,
+            "write_ms": {"p50": 1.0, "p99": 2.0, "p999": 4.0, "max": 8.0},
+            "read_ms": {"p50": 0.2, "p99": 0.5},
+            "rss_max_mb": 42.0,
+            "footprint_peak_mb": 12.0,
+            "total_rss_max_mb": 42.0,
+            "total_footprint_peak_mb": 12.0,
+            "stats_after_mixed": {"groups": 4},
+        }
+        wrapped_amphora_pg = {
+            "load_before": "0.5",
+            "report": {
+                "target": "amphora-pg",
+                "writers": 32,
+                "write_events_per_s": 15000.0,
+                "write_ms": {"p50": 0.8, "p99": 1.5, "p999": 3.0, "max": 6.0},
+                "read_ms": {"p50": 0.2, "p99": 0.4},
+                "rss_max_mb": 45.0,
+                "footprint_peak_mb": 15.0,
+                "total_rss_max_mb": 45.0,
+                "total_footprint_peak_mb": 15.0,
+            },
+        }
+        wrapped_pg = {
+            "load_before": "0.6",
+            "report": {
+                "target": "postgres",
+                "writers": 32,
+                "write_events_per_s": 5000.0,
+                "write_ms": {"p50": 2.0, "p99": 6.0, "p999": 12.0, "max": 24.0},
+                "read_ms": {"p50": 0.5, "p99": 1.0},
+                "rss_max_mb": 14.0,
+                "footprint_peak_mb": 9.0,
+                "total_rss_max_mb": 210.0,
+                "total_footprint_peak_mb": 180.0,
+            },
+        }
+        path = self.write_jsonl(
+            "table_native.jsonl",
+            [raw_amphora_4g, wrapped_amphora_pg, wrapped_pg],
+        )
+        out = self.run_script(TABLE, [path])
+        self.assertIn("footprint MB", out)
+        pg_row = next(l for l in out.splitlines() if l.startswith("| postgres |"))
+        amph_pg_row = next(l for l in out.splitlines() if l.startswith("| amphora-pg |"))
+        # amphora-pg must not have competitor ratios computed against it.
+        amph_pg_cells = [c.strip() for c in amph_pg_row.strip("|").split("|")]
+        self.assertEqual(amph_pg_cells[-5:], ["", "", "", "", ""])
+        # postgres uses total_footprint_peak_mb (180.0, never client-only 14.0) and is compared
+        # against the best Amphora target (amphora-pg at 15,000 w/s -> 3.0x throughput, 12.0x memory).
+        pg_cells = [c.strip() for c in pg_row.strip("|").split("|")]
+        self.assertEqual(pg_cells[10], "180.0")
+        self.assertEqual(pg_cells[11], "3.0x")
+        self.assertEqual(pg_cells[15], "12.0x")
+
+    def test_table_py_unmeasured_external_server_fails_closed_and_container_zero_preserved(self):
+        unmeasured_path = self.write_jsonl(
+            "table_unmeasured.jsonl",
+            [
+                {
+                    "load_before": "0.5",
+                    "report": {
+                        "target": "amphora",
+                        "writers": 32,
+                        "write_events_per_s": 10000.0,
+                        "write_ms": {"p50": 1.0, "p99": 2.0, "p999": 4.0, "max": 8.0},
+                        "read_ms": {"p50": 0.2, "p99": 0.5},
+                        "rss_max_mb": 40.0,
+                        "total_rss_max_mb": 40.0,
+                        "total_footprint_peak_mb": 14.0,
+                    },
+                },
+                {
+                    "load_before": "0.5",
+                    "report": {
+                        "target": "postgres",
+                        "writers": 32,
+                        "write_events_per_s": 8000.0,
+                        "write_ms": {"p50": 1.2, "p99": 3.0, "p999": 6.0, "max": 10.0},
+                        "read_ms": {"p50": 0.3, "p99": 0.7},
+                        "rss_max_mb": 49.8,
+                        "footprint_peak_mb": 13.7,
+                        "total_rss_max_mb": None,
+                        "total_footprint_peak_mb": None,
+                    },
+                },
+            ],
+        )
+        out = self.run_script(TABLE, [unmeasured_path])
+        pg_row = next(l for l in out.splitlines() if l.startswith("| postgres |"))
+        pg_cells = [c.strip() for c in pg_row.strip("|").split("|")]
+        self.assertEqual(pg_cells[10], "-")
+        self.assertEqual(pg_cells[15], "")
+        self.assertNotIn("None", pg_row)
+        self.assertNotIn("49.8", pg_row)
+
+        # Container record with server_mem_held_peak_mb = 0.0 mixed with native footprint record
+        # must switch table.py uniformly to RSS MB and report client RSS + 0.0 = 49.8 for both.
+        mixed_path = self.write_jsonl(
+            "table_mixed_container.jsonl",
+            [
+                {
+                    "load_before": "0.5",
+                    "report": {
+                        "target": "amphora",
+                        "writers": 32,
+                        "write_events_per_s": 10000.0,
+                        "write_ms": {"p50": 1.0, "p99": 2.0, "p999": 4.0, "max": 8.0},
+                        "read_ms": {"p50": 0.2, "p99": 0.5},
+                        "rss_max_mb": 49.8,
+                        "footprint_peak_mb": 13.7,
+                        "total_rss_max_mb": 49.8,
+                        "total_footprint_peak_mb": 13.7,
+                    },
+                },
+                {
+                    "load_before": "0.5",
+                    "server_mem_held_peak_mb": 0.0,
+                    "report": {
+                        "target": "postgres",
+                        "writers": 32,
+                        "write_events_per_s": 8000.0,
+                        "write_ms": {"p50": 1.2, "p99": 3.0, "p999": 6.0, "max": 10.0},
+                        "read_ms": {"p50": 0.3, "p99": 0.7},
+                        "rss_max_mb": 49.8,
+                        "footprint_peak_mb": 13.7,
+                        "total_rss_max_mb": None,
+                        "total_footprint_peak_mb": None,
+                    },
+                },
+            ],
+        )
+        mixed_out = self.run_script(TABLE, [mixed_path])
+        self.assertIn("RSS MB", mixed_out)
+        self.assertNotIn("footprint MB", mixed_out)
+        amp_cells = [
+            c.strip()
+            for c in next(l for l in mixed_out.splitlines() if l.startswith("| amphora |"))
+            .strip("|")
+            .split("|")
+        ]
+        pg_cells = [
+            c.strip()
+            for c in next(l for l in mixed_out.splitlines() if l.startswith("| postgres |"))
+            .strip("|")
+            .split("|")
+        ]
+        self.assertEqual(amp_cells[10], "49.8")
+        self.assertEqual(pg_cells[10], "49.8")
+
+    def test_best_of_includes_sqlite_tuned_in_row_stores(self):
+        path = self.write_jsonl(
+            "best_sqlite_tuned.jsonl",
+            [
+                suite_record("amphora", [op_result("point_pk", 200.0)]),
+                suite_record("sqlite", [op_result("point_pk", 50.0)]),
+                suite_record("sqlite-tuned", [op_result("point_pk", 100.0)]),
+                suite_record("clickhouse", [op_result("point_pk", 400.0)]),
+            ],
+        )
+        out = self.run_script(BEST_OF, ["--suite", path])
+        # Best overall competitor is clickhouse (400 -> ratio 0.500), while best row store must be
+        # sqlite-tuned (100 -> ratio 2.00, NOT sqlite 50 -> 4.00).
+        self.assertIn("| point_pk | 1 | 200 | 0.200 | 2/4 | clickhouse | 400 | 0.500 | 2.00 |", out)
+
+    def test_legacy_w3f1_server_memory_fallback_across_all_three_scripts(self):
+        # Old records emitted before total_rss_max_mb/total_footprint_peak_mb existed carry
+        # client rss_max_mb/footprint_peak_mb plus nested server_memory.
+        legacy_suite = self.write_jsonl(
+            "legacy_suite.jsonl",
+            [
+                suite_record(
+                    "amphora",
+                    [op_result("point_pk", 100.0)],
+                    report_extra={
+                        "rss_max_mb": 30.0,
+                        "footprint_peak_mb": 12.5,
+                    },
+                ),
+                suite_record(
+                    "postgres",
+                    [op_result("point_pk", 80.0)],
+                    report_extra={
+                        "rss_max_mb": 10.0,
+                        "footprint_peak_mb": 8.0,
+                        "server_memory": {
+                            "server_pids_sampled": [101, 102],
+                            "server_rss_max_mb": 140.0,
+                            "server_footprint_peak_mb": 120.0,
+                            "server_pids_unread_at_end": [],
+                        },
+                    },
+                ),
+            ],
+        )
+        suite_out = self.run_script(SUITE_TABLE, [legacy_suite])
+        amp_line = next(l for l in suite_out.splitlines() if l.startswith("- amphora:"))
+        pg_line = next(l for l in suite_out.splitlines() if l.startswith("- postgres:"))
+        self.assertIn("footprint 12.5 MB", amp_line)
+        self.assertIn("footprint 128.0 MB", pg_line)
+
+        legacy_k0 = self.write_jsonl(
+            "legacy_k0.jsonl",
+            [
+                {
+                    "load_before": "0.4",
+                    "report": {
+                        "target": "amphora",
+                        "writers": 32,
+                        "write_events_per_s": 10000.0,
+                        "write_ms": {"p50": 1.0, "p99": 2.0, "p999": 4.0, "max": 8.0},
+                        "read_ms": {"p50": 0.2, "p99": 0.5},
+                        "search_ms": {"p50": 3.0},
+                        "rss_max_mb": 30.0,
+                        "footprint_peak_mb": 12.5,
+                    },
+                },
+                {
+                    "load_before": "0.5",
+                    "report": {
+                        "target": "postgres",
+                        "writers": 32,
+                        "write_events_per_s": 5000.0,
+                        "write_ms": {"p50": 2.0, "p99": 4.0, "p999": 8.0, "max": 16.0},
+                        "read_ms": {"p50": 0.4, "p99": 1.0},
+                        "search_ms": {"p50": 5.0},
+                        "rss_max_mb": 10.0,
+                        "footprint_peak_mb": 8.0,
+                        "server_memory": {
+                            "server_pids_sampled": [101, 102],
+                            "server_rss_max_mb": 140.0,
+                            "server_footprint_peak_mb": 120.0,
+                            "server_pids_unread_at_end": [],
+                        },
+                    },
+                },
+            ],
+        )
+        best_out = self.run_script(BEST_OF, ["--k0", legacy_k0])
+        self.assertIn("footprint MB", best_out)
+        self.assertIn("| amphora | 1 | 10,000 | 2.00 | 4.00 | 0.500 | 3.00 | 12 |", best_out)
+        self.assertIn("| postgres | 1 | 5,000 | 4.00 | 8.00 | 1.000 | 5.00 | 128 |", best_out)
+
+        table_out = self.run_script(TABLE, [legacy_k0])
+        self.assertIn("footprint MB", table_out)
+        pg_cells = [
+            c.strip()
+            for c in next(l for l in table_out.splitlines() if l.startswith("| postgres |"))
+            .strip("|")
+            .split("|")
+        ]
+        self.assertEqual(pg_cells[10], "128.0")
 
 
 if __name__ == "__main__":

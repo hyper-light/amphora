@@ -27,11 +27,30 @@ fn round_tenth(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+fn run_bench_env(args: &[&str], storage_env: Option<&str>, groups_env: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_amphora-bench"));
+    cmd.args(args);
+    match storage_env {
+        Some(v) => {
+            cmd.env("AMPHORA_STORAGE", v);
+        }
+        None => {
+            cmd.env_remove("AMPHORA_STORAGE");
+        }
+    }
+    match groups_env {
+        Some(v) => {
+            cmd.env("AMPHORA_GROUPS", v);
+        }
+        None => {
+            cmd.env_remove("AMPHORA_GROUPS");
+        }
+    }
+    cmd.output().unwrap()
+}
+
 fn run_bench(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_amphora-bench"))
-        .args(args)
-        .output()
-        .unwrap()
+    run_bench_env(args, None, None)
 }
 
 fn parse_report(stdout: &[u8]) -> serde_json::Value {
@@ -424,6 +443,208 @@ fn external_k0_target_without_server_pids_fails_closed_and_stock_vs_tuned_clickh
         assert!(
             tuned_inserts.iter().all(|r| r.contains("async_insert=0")),
             "clickhouse-tuned multi-row writes must send async_insert=0: {tuned_inserts:?}"
+        );
+    }
+}
+
+#[test]
+fn k0_cli_supports_help_groups_storage_and_server_tree_guards() {
+    let help = run_bench(&["--help"]);
+    assert!(
+        help.status.success(),
+        "--help must succeed, stderr={}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for needle in [
+        "--groups",
+        "--storage",
+        "--server-pids",
+        "--server-tree",
+        "AMPHORA_GROUPS",
+        "AMPHORA_STORAGE",
+        "clickhouse-durable-tuned",
+        "sqlite-tuned",
+    ] {
+        assert!(
+            help_text.contains(needle),
+            "--help missing {needle:?}:\n{help_text}"
+        );
+    }
+
+    let suite_help = run_bench(&["--suite", "--help"]);
+    assert!(
+        suite_help.status.success(),
+        "--suite --help must succeed, stderr={}",
+        String::from_utf8_lossy(&suite_help.stderr)
+    );
+    let suite_help_text = String::from_utf8_lossy(&suite_help.stdout);
+    for needle in [
+        "--storage",
+        "--server-pids",
+        "--server-tree",
+        "AMPHORA_STORAGE",
+        "amphora-pg",
+    ] {
+        assert!(
+            suite_help_text.contains(needle),
+            "--suite --help missing {needle:?}:\n{suite_help_text}"
+        );
+    }
+
+    // Invalid --groups, non-Amphora --groups, storage/env conflicts, and mutual exclusion of
+    // --server-pids and --server-tree must fail closed at the CLI boundary.
+    let bad_groups = run_bench(&["--target", "amphora", "--groups", "0"]);
+    assert!(!bad_groups.status.success());
+
+    let non_amphora_groups = run_bench(&["--target", "sqlite", "--groups", "2"]);
+    assert!(!non_amphora_groups.status.success());
+
+    let bad_env_groups = run_bench_env(&["--target", "amphora"], None, Some("not-a-number"));
+    assert!(!bad_env_groups.status.success());
+
+    let storage_missing_env = run_bench(&["--target", "amphora", "--storage", "versioned"]);
+    assert!(!storage_missing_env.status.success());
+    assert!(
+        String::from_utf8_lossy(&storage_missing_env.stderr).contains("AMPHORA_STORAGE=versioned")
+    );
+
+    let storage_conflict = run_bench_env(
+        &["--target", "amphora", "--storage", "row"],
+        Some("versioned"),
+        None,
+    );
+    assert!(!storage_conflict.status.success());
+
+    let pid = std::process::id().to_string();
+    let both_server_flags = run_bench(&[
+        "--target",
+        "null",
+        "--server-pids",
+        &pid,
+        "--server-tree",
+        &pid,
+    ]);
+    assert!(!both_server_flags.status.success());
+}
+
+#[test]
+fn k0_amphora_runs_multi_group_arbitrary_batch_and_versioned_storage() {
+    for (storage_arg, storage_env, expected_storage, batch) in [
+        ("row", None, "row", "7"),
+        ("versioned", Some("versioned"), "versioned", "11"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        let out = run_bench_env(
+            &[
+                "--target",
+                "amphora",
+                "--dir",
+                dir_str,
+                "--groups",
+                "2",
+                "--storage",
+                storage_arg,
+                "--sessions",
+                "4",
+                "--preload",
+                "7",
+                "--writers",
+                "2",
+                "--batch",
+                batch,
+                "--readers",
+                "1",
+                "--seconds",
+                "1",
+                "--searches",
+                "1",
+            ],
+            storage_env,
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "K0 amphora storage={storage_arg} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rep = parse_report(&out.stdout);
+        assert_eq!(rep["target"], "amphora");
+        assert_eq!(rep["storage"], expected_storage);
+        assert_eq!(rep["groups"], 2);
+        assert_eq!(rep["stats_after_mixed"]["groups"], 2);
+        assert_eq!(rep["stats_after_mixed"]["storage"], expected_storage);
+        assert_eq!(rep["failures"], 0);
+        assert!(rep["writes"].as_u64().unwrap() > 0);
+        if expected_storage == "versioned" {
+            assert!(dir.path().join("bench-0.db-versioned").is_dir());
+            assert!(dir.path().join("bench-1.db-versioned").is_dir());
+        }
+    }
+}
+
+#[test]
+fn versioned_suite_settle_truncates_redo_logs_without_warnings_for_amphora_and_amphora_pg() {
+    for target in ["amphora", "amphora-pg"] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        let out = run_bench_env(
+            &[
+                "--suite",
+                "--target",
+                target,
+                "--storage",
+                "versioned",
+                "--dir",
+                dir_str,
+                "--items",
+                "60",
+                "--clients",
+                "1",
+                "--seconds",
+                "0.05",
+                "--warmup",
+                "0.0",
+                "--only",
+                "table_count$",
+            ],
+            Some("versioned"),
+            None,
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "versioned suite {target} failed; stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("settle:"),
+            "versioned suite {target} emitted settle warning: {stderr}"
+        );
+        let rep = parse_report(&out.stdout);
+        assert_eq!(rep["storage"], "versioned");
+        assert_eq!(rep["answers"][0]["answer"]["rows"][0][0], "60");
+
+        let vdir = dir.path().join("suite.db-versioned");
+        assert!(vdir.is_dir(), "expected {}", vdir.display());
+        let data_len = std::fs::metadata(vdir.join("data")).unwrap().len();
+        assert!(
+            data_len > 0,
+            "settled versioned data file for {target} must hold checkpointed load pages"
+        );
+        // After settle() truncates the ~50 KiB load redo log to 0 bytes, ready() writes only the
+        // small group holding row (`__suite_holding`, < 512 bytes) before running read ops.
+        let mut total_redo_bytes = 0u64;
+        for entry in std::fs::read_dir(&vdir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("redo-") {
+                total_redo_bytes += entry.metadata().unwrap().len();
+            }
+        }
+        assert!(
+            total_redo_bytes < 512,
+            "settled versioned redo logs for {target} must not retain the ~50 KiB load (got {total_redo_bytes} B)"
         );
     }
 }

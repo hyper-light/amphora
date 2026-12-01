@@ -11,8 +11,8 @@ import json
 import sys
 from collections import defaultdict
 
-AMPHORA_TARGETS = frozenset({"amphora", "amphora-pg"})
-ROW_STORES = {"turso", "sqlite", "postgres", "orioledb", "mysql"}
+AMPHORA_TARGETS = frozenset({"amphora", "amphora-pg", "amphora-serve"})
+ROW_STORES = {"turso", "sqlite", "sqlite-tuned", "postgres", "orioledb", "mysql"}
 
 
 def is_amphora_target(target):
@@ -107,17 +107,22 @@ def k0_memory_readings(r, rep):
     never macOS `phys_footprint`. Native runs report `total_footprint_peak_mb` / `total_rss_max_mb`
     when emitted; an explicit `"total_rss_max_mb": null` (external server without `--server-pids`)
     fails closed to `None` instead of falling back to client-only `rss_max_mb`. Legacy records
-    predating `total_rss_max_mb` fall back to `rss_max_mb`.
+    predating `total_*` fields sum client + nested `server_memory` when present, else fall back to
+    client `footprint_peak_mb` / `rss_max_mb`.
     """
     held = r.get("server_mem_held_peak_mb")
     if held is not None:
         return None, (rep.get("rss_max_mb") or 0.0) + held, True
-    footprint = rep.get("total_footprint_peak_mb")
-    if "total_rss_max_mb" in rep:
-        rss = rep.get("total_rss_max_mb")
-    else:
-        rss = rep.get("rss_max_mb")
-    return footprint, rss, False
+    if "total_rss_max_mb" in rep or "total_footprint_peak_mb" in rep:
+        return rep.get("total_footprint_peak_mb"), rep.get("total_rss_max_mb"), False
+    srv = rep.get("server_memory")
+    if isinstance(srv, dict):
+        c_fp, s_fp = rep.get("footprint_peak_mb"), srv.get("server_footprint_peak_mb")
+        c_rss, s_rss = rep.get("rss_max_mb"), srv.get("server_rss_max_mb")
+        fp = round(c_fp + s_fp, 1) if (c_fp is not None and s_fp is not None) else None
+        rss = round(c_rss + s_rss, 1) if (c_rss is not None and s_rss is not None) else None
+        return fp, rss, False
+    return rep.get("footprint_peak_mb"), rep.get("rss_max_mb"), False
 
 
 def choose_memory_measure(readings):

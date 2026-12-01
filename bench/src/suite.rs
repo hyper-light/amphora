@@ -781,12 +781,58 @@ struct Opts {
     /// Amphora's tables declared `COLUMNAR`: on its versioned storage they keep column copies
     /// (docs/design/columnar.md, decision 1, item 1).
     columnar: bool,
-    /// `--server-pids`: the server processes whose memory the report adds (`server_memory`).
-    server_pids: Option<crate::footprint::ServerPids>,
+    /// `--storage`: explicit Amphora storage check (`row` or `versioned`, validated against
+    /// `AMPHORA_STORAGE`).
+    storage: Option<suite_db::AmphoraStorage>,
+    /// `--server-pids` or `--server-tree`: server process scope whose deduplicated OS memory the
+    /// report adds (`server_memory`, `total_rss_max_mb`, `total_footprint_peak_mb`).
+    server_scope: Option<crate::footprint::ServerScope>,
+    /// `--help` / `-h`: print usage and exit 0.
+    help: bool,
 }
 
-/// Validates `--columnar` against the target and active Amphora storage backend.
-/// Fails closed before setup if versioned storage (`AMPHORA_STORAGE=versioned`) is not active.
+const SUITE_HELP: &str = "\
+amphora-bench --suite — comprehensive SQL statement suite
+
+Usage:
+  amphora-bench --suite --target <target> [options]
+
+Targets:
+  amphora, amphora-pg, mvcc, turso, sqlite, sqlite-tuned,
+  postgres, orioledb, cedardb, mysql, clickhouse
+
+Options:
+  --target <name>          Database target (required)
+  --dir <path>             Database directory for embedded targets
+  --dsn <uri>              Connection URI for external server targets
+  --items <n>              Number of rows in `items` (default: 200000)
+  --clients <c1,c2,...>    Client counts (default: 1,32)
+  --seconds <f>            Measured window per op in seconds (default: 5.0)
+  --warmup <f>             Warmup per op in seconds (default: 1.0)
+  --only <names>           Comma-separated op prefixes (trailing '$' for exact match)
+  --explain                Print EXPLAIN plans instead of timing
+  --reuse                  Reuse an existing loaded database in --dir
+  --columnar               Declare Amphora tables COLUMNAR (requires AMPHORA_STORAGE=versioned)
+  --storage <row|versioned> Verify active Amphora storage backend (AMPHORA_STORAGE)
+  --server-pids <p1,p2..>  Exact external server PIDs to sample (deduplicated)
+  --server-tree <p1,...>   Root server PID(s) to expand into full process tree (e.g. PG 19)
+  -h, --help               Print this help and exit
+
+Documented Amphora environment variables:
+  AMPHORA_STORAGE=versioned   Enable versioned storage backend (required for --columnar)
+  AMPHORA_SHARED_PAGES=<mode> Shared page pool: process (default), 0, or <pages>
+  AMPHORA_WRITER_PAGES=<n>    Writer private page cache cap
+  AMPHORA_READER_PAGES=<n>    Reader private page cache cap
+  AMPHORA_COMMIT_ROWS=<n>     Max statements per group commit
+  AMPHORA_PACK_LOG=1          Enable packed WAL format
+  AMPHORA_PAGE_LOG=1          Enable page-per-frame WAL format
+  AMPHORA_PROFILE=<prefix>    Write pprof flamegraph/profile per statement
+  AMPHORA_PERF_CTL=<c,a>      Control perf counting around measured windows
+";
+
+/// Validates `--columnar` and `--storage` against the target and active Amphora storage backend.
+/// Fails closed before setup if versioned storage (`AMPHORA_STORAGE=versioned`) is missing or
+/// conflicts with `--storage`.
 fn validate_columnar(
     target: &str,
     columnar: bool,
@@ -811,6 +857,32 @@ fn validate_columnar(
     Ok(())
 }
 
+fn validate_storage(
+    target: &str,
+    requested: Option<suite_db::AmphoraStorage>,
+    active: suite_db::AmphoraStorage,
+) -> anyhow::Result<()> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    if !matches!(target, "amphora" | "amphora-pg") {
+        anyhow::bail!("--storage applies only to amphora or amphora-pg, not {target}");
+    }
+    if requested != active {
+        let env = amphora_engine::storage::versioned::switch::ENV;
+        match requested {
+            suite_db::AmphoraStorage::Versioned => anyhow::bail!(
+                "--storage versioned on target {target} requires {env}=versioned in the environment (active storage is \"{}\")",
+                active.as_str()
+            ),
+            suite_db::AmphoraStorage::Row => anyhow::bail!(
+                "--storage row on target {target} conflicts with {env}=versioned in the environment"
+            ),
+        }
+    }
+    Ok(())
+}
+
 fn opts() -> anyhow::Result<Opts> {
     parse_opts(std::env::args().skip(1), suite_db::AmphoraStorage::active())
 }
@@ -831,8 +903,12 @@ where
         explain: false,
         reuse: false,
         columnar: false,
-        server_pids: None,
+        storage: None,
+        server_scope: None,
+        help: false,
     };
+    let mut server_pids: Option<crate::footprint::ServerPids> = None;
+    let mut server_tree: Option<crate::footprint::ServerPids> = None;
     let mut args = args.into_iter();
     while let Some(a) = args.next() {
         let mut v = || {
@@ -841,6 +917,10 @@ where
         };
         match a.as_str() {
             "--suite" => {}
+            "-h" | "--help" => {
+                o.help = true;
+                return Ok(o);
+            }
             "--target" => o.target = v()?,
             "--dir" => o.dir = v()?,
             "--dsn" => o.dsn = Some(v()?),
@@ -852,14 +932,27 @@ where
             "--explain" => o.explain = true,
             "--reuse" => o.reuse = true,
             "--columnar" => o.columnar = true,
+            "--storage" => o.storage = Some(suite_db::AmphoraStorage::parse(&v()?)?),
             "--server-pids" => {
-                o.server_pids = Some(crate::footprint::ServerPids::parse(&v()?)?);
+                server_pids = Some(crate::footprint::ServerPids::parse(&v()?)?);
+            }
+            "--server-tree" => {
+                server_tree = Some(crate::footprint::ServerPids::parse(&v()?)?);
             }
             other => anyhow::bail!(
-                "unknown argument {other} (the suite takes --target, --dir, --dsn, --items, --clients, --seconds, --warmup, --only, --explain, --reuse, --columnar, --server-pids)"
+                "unknown argument {other} (the suite takes --target, --dir, --dsn, --items, --clients, --seconds, --warmup, --only, --explain, --reuse, --columnar, --storage, --server-pids, --server-tree, --help)"
             ),
         }
     }
+    o.server_scope = match (server_pids, server_tree) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("pass either --server-pids or --server-tree, not both")
+        }
+        (Some(p), None) => Some(crate::footprint::ServerScope::Exact(p)),
+        (None, Some(t)) => Some(crate::footprint::ServerScope::Tree(t)),
+        (None, None) => None,
+    };
+    validate_storage(&o.target, o.storage, storage)?;
     validate_columnar(&o.target, o.columnar, storage)?;
     Ok(o)
 }
@@ -1211,10 +1304,14 @@ fn load_all(
 
 pub fn main() -> anyhow::Result<()> {
     let o = opts()?;
-    let servers = o
-        .server_pids
+    if o.help {
+        print!("{SUITE_HELP}");
+        return Ok(());
+    }
+    let mut servers = o
+        .server_scope
         .as_ref()
-        .map(crate::footprint::Servers::start)
+        .map(crate::footprint::Servers::start_scope)
         .transpose()?;
     let shape = Arc::new(Shape::new(o.items));
     let readers = o.clients.iter().copied().max().unwrap_or(1);
@@ -1229,6 +1326,9 @@ pub fn main() -> anyhow::Result<()> {
         load_all(&target, d, &shape, o.target == "cedardb", o.columnar)?
     };
     target.ready()?;
+    if let Some(s) = servers.as_mut() {
+        s.sample();
+    }
     let rss_after_load_mb = crate::footprint::rss_now_mb();
     forget_peaks();
 
