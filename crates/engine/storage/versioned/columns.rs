@@ -1092,33 +1092,176 @@ impl Coding {
     }
 }
 
-/// Target staging capacity for `next_len` bytes when the buffer holds capacity `cur_cap`.
-/// Caps power-of-two growth at [`CHUNK_TARGET`] and reserves exact bytes when the chunk flushes
-/// immediately, preventing uncharged `Vec` doubling past `Grant`.
-fn staged_target_cap(cur_cap: usize, next_len: usize, flushes_now: bool) -> usize {
-    if next_len <= cur_cap {
-        cur_cap
-    } else if flushes_now || next_len >= CHUNK_TARGET {
-        next_len
-    } else {
-        next_len
-            .checked_next_power_of_two()
-            .map_or(CHUNK_TARGET, |p| p.min(CHUNK_TARGET))
-    }
-}
-
-fn reserve_staged(buf: &mut Vec<u8>, cur_cap: &mut usize, next_len: usize, flushes_now: bool) {
-    let target = staged_target_cap(*cur_cap, next_len, flushes_now);
-    if target > *cur_cap {
+/// Resizes `buf`'s heap capacity to `target` without geometric over-allocation.
+fn set_vec_cap(buf: &mut Vec<u8>, target: usize) {
+    let cap = buf.capacity();
+    if target > cap {
         if let Some(extra) = target.checked_sub(buf.len()) {
             buf.reserve_exact(extra);
         }
-        *cur_cap = target;
+    } else if target < cap && target >= buf.len() {
+        buf.shrink_to(target);
     }
 }
 
-/// Active staging buffer for one column's in-flight chunk, shared by [`ColumnBuilder`] and
-/// [`Packed::sized`] so both enforce identical [`CHUNK_TARGET`] boundaries and capacity grants.
+/// Target staging capacity for `next_len` bytes when the buffer holds capacity `cur_cap`,
+/// bounded by `cap_limit` when unflushed and exact when flushing immediately.
+fn staged_target_cap_bounded(
+    cur_cap: usize,
+    next_len: usize,
+    flushes_now: bool,
+    cap_limit: usize,
+) -> usize {
+    if flushes_now || next_len >= CHUNK_TARGET {
+        return cur_cap.max(next_len);
+    }
+    let limit = cap_limit.max(next_len);
+    if next_len <= cur_cap {
+        cur_cap.min(limit)
+    } else {
+        next_len
+            .checked_next_power_of_two()
+            .map_or(limit, |p| p.min(limit))
+    }
+}
+
+fn reserve_staged_bounded(
+    buf: &mut Vec<u8>,
+    cur_cap: &mut usize,
+    next_len: usize,
+    flushes_now: bool,
+    cap_limit: usize,
+) {
+    let target = staged_target_cap_bounded(*cur_cap, next_len, flushes_now, cap_limit);
+    set_vec_cap(buf, target);
+    *cur_cap = target;
+}
+
+/// Target `(st_cap, val_cap)` for a column's paired staging buffers. Keeps
+/// `new_st_cap + new_val_cap <= cap_limit.max(new_st + new_val)` while unflushed by splitting
+/// remaining slack on collision (`O(log CHUNK_TARGET)` rebalances per chunk, amortized `O(1)`).
+fn column_target_caps(
+    st_cap: usize,
+    val_cap: usize,
+    new_st: usize,
+    new_val: usize,
+    flushes_now: bool,
+    cap_limit: usize,
+) -> (usize, usize) {
+    if flushes_now || new_st.saturating_add(new_val) >= CHUNK_TARGET {
+        return (st_cap.max(new_st), val_cap.max(new_val));
+    }
+    let min_total = new_st.saturating_add(new_val);
+    let limit = cap_limit.max(min_total);
+    let rebalance = || {
+        if new_val == 0 && val_cap == 0 {
+            return (limit, 0);
+        }
+        let slack = limit.saturating_sub(min_total);
+        let half = slack.checked_shr(1).unwrap_or(0);
+        let st_target = new_st.saturating_add(half);
+        let val_target = limit.saturating_sub(st_target);
+        (st_target, val_target)
+    };
+    match (new_st <= st_cap, new_val <= val_cap) {
+        (true, true) => {
+            if st_cap.saturating_add(val_cap) <= limit {
+                (st_cap, val_cap)
+            } else {
+                rebalance()
+            }
+        }
+        (false, true) => {
+            if new_st.saturating_add(val_cap) <= limit {
+                let avail = limit.saturating_sub(val_cap);
+                let next_st = new_st
+                    .checked_next_power_of_two()
+                    .map_or(avail, |p| p.min(avail));
+                (next_st, val_cap)
+            } else {
+                rebalance()
+            }
+        }
+        (true, false) => {
+            if st_cap.saturating_add(new_val) <= limit {
+                let avail = limit.saturating_sub(st_cap);
+                let next_val = new_val
+                    .checked_next_power_of_two()
+                    .map_or(avail, |p| p.min(avail));
+                (st_cap, next_val)
+            } else {
+                rebalance()
+            }
+        }
+        (false, false) => {
+            let p_st = new_st
+                .checked_next_power_of_two()
+                .map_or(limit, |p| p.min(limit));
+            let p_val = new_val
+                .checked_next_power_of_two()
+                .map_or(limit, |p| p.min(limit));
+            if p_st.saturating_add(p_val) <= limit {
+                (p_st, p_val)
+            } else {
+                rebalance()
+            }
+        }
+    }
+}
+
+fn reserve_column_pair(
+    st_buf: &mut Vec<u8>,
+    val_buf: &mut Vec<u8>,
+    cur_caps: (usize, usize),
+    next_lens: (usize, usize),
+    flushes_now: bool,
+    cap_limit: usize,
+) -> (usize, usize) {
+    let (target_st, target_val) = column_target_caps(
+        cur_caps.0,
+        cur_caps.1,
+        next_lens.0,
+        next_lens.1,
+        flushes_now,
+        cap_limit,
+    );
+    if target_st < st_buf.capacity() {
+        set_vec_cap(st_buf, target_st);
+    }
+    if target_val < val_buf.capacity() {
+        set_vec_cap(val_buf, target_val);
+    }
+    set_vec_cap(st_buf, target_st);
+    set_vec_cap(val_buf, target_val);
+    (target_st, target_val)
+}
+
+/// Consumes both staging buffers into one contiguous `[leb(st_len), st_buf, val_buf]` chunk
+/// in place without retaining uncharged staging capacity or allocating a duplicate copy.
+fn take_column_raw(st_buf: &mut Vec<u8>, val_buf: &mut Vec<u8>) -> Vec<u8> {
+    let mut st = std::mem::take(st_buf);
+    let mut val = std::mem::take(val_buf);
+    let st_len = st.len();
+    let leb = leb_len(st_len);
+    if val.len() >= st_len {
+        let prefix_len = leb.saturating_add(st_len);
+        val.reserve_exact(prefix_len);
+        push_leb(&mut val, st_len);
+        val.extend_from_slice(&st);
+        drop(st);
+        val.rotate_right(prefix_len);
+        val
+    } else {
+        st.reserve_exact(leb.saturating_add(val.len()));
+        push_leb(&mut st, st_len);
+        st.rotate_right(leb);
+        st.extend_from_slice(&val);
+        drop(val);
+        st
+    }
+}
+
+/// Active staging buffer for one column's in-flight chunk inside [`ColumnBuilder`].
 #[derive(Default)]
 struct ColumnStaging {
     st_buf: Vec<u8>,
@@ -1142,11 +1285,11 @@ fn column_adds_row(
     let new_st = st_len.saturating_add(st_add);
     let new_val = val_len.saturating_add(val_add);
     let flushes_now = new_st.saturating_add(new_val) >= CHUNK_TARGET;
-    let new_st_cap = staged_target_cap(st_cap, new_st, flushes_now);
-    let new_val_cap = staged_target_cap(val_cap, new_val, flushes_now);
+    let (new_st_cap, new_val_cap) =
+        column_target_caps(st_cap, val_cap, new_st, new_val, flushes_now, CHUNK_TARGET);
     let cap_delta = new_st_cap
-        .saturating_sub(st_cap)
-        .saturating_add(new_val_cap.saturating_sub(val_cap));
+        .saturating_add(new_val_cap)
+        .saturating_sub(st_cap.saturating_add(val_cap));
     let flush_meta = if !prev_full && flushes_now {
         CHUNK_HEAD.saturating_add(leb_len(new_st))
     } else {
@@ -1158,8 +1301,8 @@ fn column_adds_row(
 fn column_adds_new(backfill_nulls: usize, st_add: usize, val_add: usize) -> usize {
     let new_st = backfill_nulls.saturating_add(st_add);
     let flushes_now = new_st.saturating_add(val_add) >= CHUNK_TARGET;
-    let new_st_cap = staged_target_cap(0, new_st, flushes_now);
-    let new_val_cap = staged_target_cap(0, val_add, flushes_now);
+    let (new_st_cap, new_val_cap) =
+        column_target_caps(0, 0, new_st, val_add, flushes_now, CHUNK_TARGET);
     let flush_meta = if flushes_now {
         CHUNK_HEAD.saturating_add(leb_len(new_st))
     } else {
@@ -1174,7 +1317,7 @@ fn column_adds_new(backfill_nulls: usize, st_add: usize, val_add: usize) -> usiz
 fn arity_adds_bytes(staged_len: usize, staged_cap: usize, add: usize) -> usize {
     let next = staged_len.saturating_add(add);
     let flushes_now = next >= CHUNK_TARGET;
-    let new_cap = staged_target_cap(staged_cap, next, flushes_now);
+    let new_cap = staged_target_cap_bounded(staged_cap, next, flushes_now, CHUNK_TARGET);
     let cap_delta = new_cap.saturating_sub(staged_cap);
     let flush_meta = if staged_len < CHUNK_TARGET && flushes_now {
         CHUNK_HEAD
@@ -1234,48 +1377,21 @@ impl ColumnStaging {
         (self.st_len, self.val_len, self.st_cap, self.val_cap)
     }
 
-    fn adds_row(&self, st_add: usize, val_add: usize) -> usize {
-        column_adds_row(
-            self.st_len,
-            self.val_len,
-            self.st_cap,
-            self.val_cap,
-            st_add,
-            val_add,
-        )
-    }
-
-    fn post_flush_cap(&self, st_add: usize, val_add: usize) -> usize {
-        let next_st = self.st_len.saturating_add(st_add);
-        let next_val = self.val_len.saturating_add(val_add);
-        if next_st.saturating_add(next_val) >= CHUNK_TARGET {
-            0
-        } else {
-            staged_target_cap(self.st_cap, next_st, false).saturating_add(staged_target_cap(
-                self.val_cap,
-                next_val,
-                false,
-            ))
-        }
-    }
-
-    fn post_flush_cap_new(backfill_nulls: usize, st_add: usize, val_add: usize) -> usize {
-        let next_st = backfill_nulls.saturating_add(st_add);
-        if next_st.saturating_add(val_add) >= CHUNK_TARGET {
-            0
-        } else {
-            staged_target_cap(0, next_st, false)
-                .saturating_add(staged_target_cap(0, val_add, false))
-        }
-    }
-
     fn new_with_row(backfill_nulls: usize, st: u64, st_len: usize, val: &[u8]) -> Self {
         let mut s = Self::default();
         let next_st = backfill_nulls.saturating_add(st_len);
         let next_val = val.len();
         let flushes_now = next_st.saturating_add(next_val) >= CHUNK_TARGET;
-        reserve_staged(&mut s.st_buf, &mut s.st_cap, next_st, flushes_now);
-        reserve_staged(&mut s.val_buf, &mut s.val_cap, next_val, flushes_now);
+        let (st_cap, val_cap) = reserve_column_pair(
+            &mut s.st_buf,
+            &mut s.val_buf,
+            (0, 0),
+            (next_st, next_val),
+            flushes_now,
+            CHUNK_TARGET,
+        );
+        s.st_cap = st_cap;
+        s.val_cap = val_cap;
         if backfill_nulls > 0 {
             s.st_buf.resize(backfill_nulls, 0);
         }
@@ -1291,8 +1407,16 @@ impl ColumnStaging {
         let next_st = self.st_len.saturating_add(st_len);
         let next_val = self.val_len.saturating_add(val.len());
         let flushes_now = next_st.saturating_add(next_val) >= CHUNK_TARGET;
-        reserve_staged(&mut self.st_buf, &mut self.st_cap, next_st, flushes_now);
-        reserve_staged(&mut self.val_buf, &mut self.val_cap, next_val, flushes_now);
+        let (st_cap, val_cap) = reserve_column_pair(
+            &mut self.st_buf,
+            &mut self.val_buf,
+            (self.st_cap, self.val_cap),
+            (next_st, next_val),
+            flushes_now,
+            CHUNK_TARGET,
+        );
+        self.st_cap = st_cap;
+        self.val_cap = val_cap;
         push_sqlite_varint(&mut self.st_buf, st);
         self.val_buf.extend_from_slice(val);
         self.st_len = next_st;
@@ -1303,8 +1427,18 @@ impl ColumnStaging {
     fn push_nulls(&mut self, count: usize) {
         if count > 0 {
             let next_st = self.st_len.saturating_add(count);
-            let flushes_now = next_st.saturating_add(self.val_len) >= CHUNK_TARGET;
-            reserve_staged(&mut self.st_buf, &mut self.st_cap, next_st, flushes_now);
+            let next_val = self.val_len;
+            let flushes_now = next_st.saturating_add(next_val) >= CHUNK_TARGET;
+            let (st_cap, val_cap) = reserve_column_pair(
+                &mut self.st_buf,
+                &mut self.val_buf,
+                (self.st_cap, self.val_cap),
+                (next_st, next_val),
+                flushes_now,
+                CHUNK_TARGET,
+            );
+            self.st_cap = st_cap;
+            self.val_cap = val_cap;
             self.st_buf.resize(next_st, 0);
             self.st_len = next_st;
             self.staged_rows = self.staged_rows.saturating_add(count);
@@ -1321,8 +1455,16 @@ impl ColumnStaging {
             self.val_cap = 0;
             self.staged_rows = 0;
         } else {
-            self.st_cap = staged_target_cap(self.st_cap, next_st, false);
-            self.val_cap = staged_target_cap(self.val_cap, next_val, false);
+            let (st_cap, val_cap) = column_target_caps(
+                self.st_cap,
+                self.val_cap,
+                next_st,
+                next_val,
+                false,
+                CHUNK_TARGET,
+            );
+            self.st_cap = st_cap;
+            self.val_cap = val_cap;
             self.st_len = next_st;
             self.val_len = next_val;
             self.staged_rows = self.staged_rows.saturating_add(1);
@@ -1333,8 +1475,9 @@ impl ColumnStaging {
         let mut s = Self::default();
         let new_st = backfill_nulls.saturating_add(st_add);
         if new_st.saturating_add(val_add) < CHUNK_TARGET {
-            s.st_cap = staged_target_cap(0, new_st, false);
-            s.val_cap = staged_target_cap(0, val_add, false);
+            let (st_cap, val_cap) = column_target_caps(0, 0, new_st, val_add, false, CHUNK_TARGET);
+            s.st_cap = st_cap;
+            s.val_cap = val_cap;
             s.st_len = new_st;
             s.val_len = val_add;
             s.staged_rows = backfill_nulls.saturating_add(1);
@@ -1353,34 +1496,13 @@ impl ColumnStaging {
             .saturating_add(leb_len(self.st_len))
     }
 
-    /// Consumes both staging buffers into one contiguous `[leb(st_len), st_buf, val_buf]` chunk
-    /// in place so flushing never retains uncharged staging capacity or allocates a duplicate copy.
     fn take_raw(&mut self) -> Vec<u8> {
-        let mut st = std::mem::take(&mut self.st_buf);
-        let mut val = std::mem::take(&mut self.val_buf);
         self.st_len = 0;
         self.val_len = 0;
         self.st_cap = 0;
         self.val_cap = 0;
         self.staged_rows = 0;
-        let st_len = st.len();
-        let leb = leb_len(st_len);
-        if val.len() >= st_len {
-            let prefix_len = leb.saturating_add(st_len);
-            val.reserve_exact(prefix_len);
-            push_leb(&mut val, st_len);
-            val.extend_from_slice(&st);
-            drop(st);
-            val.rotate_right(prefix_len);
-            val
-        } else {
-            st.reserve_exact(leb.saturating_add(val.len()));
-            push_leb(&mut st, st_len);
-            st.rotate_right(leb);
-            st.extend_from_slice(&val);
-            drop(val);
-            st
-        }
+        take_column_raw(&mut self.st_buf, &mut self.val_buf)
     }
 
     fn finish_chunk(&mut self) -> Chunk {
@@ -1537,20 +1659,28 @@ impl ArityStaging {
         (self.staged_len, self.staged_cap)
     }
 
-    fn adds_bytes(&self, add: usize) -> usize {
-        arity_adds_bytes(self.staged_len, self.staged_cap, add)
-    }
-
-    fn push_value(&mut self, arity: usize) {
+    fn push_value_bounded(&mut self, arity: usize, cap_limit: usize) {
         let len = leb_len(arity);
         let next = self.staged_len.saturating_add(len);
         let flushes_now = next >= CHUNK_TARGET;
-        reserve_staged(&mut self.buf, &mut self.staged_cap, next, flushes_now);
+        reserve_staged_bounded(
+            &mut self.buf,
+            &mut self.staged_cap,
+            next,
+            flushes_now,
+            cap_limit,
+        );
         push_leb(&mut self.buf, arity);
         self.staged_len = next;
     }
 
-    fn push_backfill_and_value(&mut self, prev_arity: usize, count: usize, cur_arity: usize) {
+    fn push_backfill_and_value_bounded(
+        &mut self,
+        prev_arity: usize,
+        count: usize,
+        cur_arity: usize,
+        cap_limit: usize,
+    ) {
         let mut prev_enc = [0u8; 10];
         let mut prev_len = 0usize;
         let mut v = prev_arity;
@@ -1570,7 +1700,13 @@ impl ArityStaging {
             .saturating_add(leb_len(cur_arity));
         let next = self.staged_len.saturating_add(add);
         let flushes_now = next >= CHUNK_TARGET;
-        reserve_staged(&mut self.buf, &mut self.staged_cap, next, flushes_now);
+        reserve_staged_bounded(
+            &mut self.buf,
+            &mut self.staged_cap,
+            next,
+            flushes_now,
+            cap_limit,
+        );
         if prev_len == 1 {
             if let Some(&b) = prev_enc.first() {
                 self.buf.resize(self.buf.len().saturating_add(count), b);
@@ -1590,7 +1726,7 @@ impl ArityStaging {
             self.staged_len = 0;
             self.staged_cap = 0;
         } else {
-            self.staged_cap = staged_target_cap(self.staged_cap, next, false);
+            self.staged_cap = staged_target_cap_bounded(self.staged_cap, next, false, CHUNK_TARGET);
             self.staged_len = next;
         }
     }
@@ -1634,12 +1770,12 @@ impl ArityBuilder {
     }
 
     fn push_value(&mut self, arity: usize) {
-        self.staging.push_value(arity);
+        self.staging.push_value_bounded(arity, CHUNK_TARGET);
     }
 
     fn push_backfill_and_value(&mut self, prev_arity: usize, count: usize, cur_arity: usize) {
         self.staging
-            .push_backfill_and_value(prev_arity, count, cur_arity);
+            .push_backfill_and_value_bounded(prev_arity, count, cur_arity, CHUNK_TARGET);
     }
 
     fn pass_bytes(&mut self, add: usize) {
@@ -2766,118 +2902,298 @@ impl Packed {
     }
 }
 
-/// Per-column streaming chunk sizer used by [`Packed::sized`]: runs real [`Chunk::compress`]
-/// through the same [`ColumnStaging`] boundaries and capacity grants as [`ColumnBuilder`],
-/// dropping each compressed chunk immediately and keeping only its scalar resident byte count.
+/// Compact scalar mirror of one column's unflushed [`ColumnBuilder`] window (`st_len + val_len <
+/// CHUNK_TARGET` and `st_cap + val_cap <= CHUNK_TARGET`, so every field fits in `u16`).
+#[derive(Clone, Copy, Default)]
+struct WindowState {
+    st_len: u16,
+    val_len: u16,
+    st_cap: u16,
+    val_cap: u16,
+}
+
+impl WindowState {
+    fn as_tuple(&self) -> (usize, usize, usize, usize) {
+        (
+            usize::from(self.st_len),
+            usize::from(self.val_len),
+            usize::from(self.st_cap),
+            usize::from(self.val_cap),
+        )
+    }
+
+    fn cap_u16(v: usize) -> u16 {
+        u16::try_from(v).unwrap_or(u16::MAX)
+    }
+
+    fn pass_row(&mut self, st_add: usize, val_add: usize) {
+        let next_st = usize::from(self.st_len).saturating_add(st_add);
+        let next_val = usize::from(self.val_len).saturating_add(val_add);
+        if next_st.saturating_add(next_val) >= CHUNK_TARGET {
+            *self = Self::default();
+        } else {
+            let (new_st_cap, new_val_cap) = column_target_caps(
+                usize::from(self.st_cap),
+                usize::from(self.val_cap),
+                next_st,
+                next_val,
+                false,
+                CHUNK_TARGET,
+            );
+            self.st_len = Self::cap_u16(next_st);
+            self.val_len = Self::cap_u16(next_val);
+            self.st_cap = Self::cap_u16(new_st_cap);
+            self.val_cap = Self::cap_u16(new_val_cap);
+        }
+    }
+
+    fn pass_new(backfill_nulls: usize, st_add: usize, val_add: usize) -> Self {
+        let mut s = Self::default();
+        let next_st = backfill_nulls.saturating_add(st_add);
+        if next_st.saturating_add(val_add) < CHUNK_TARGET {
+            let (new_st_cap, new_val_cap) =
+                column_target_caps(0, 0, next_st, val_add, false, CHUNK_TARGET);
+            s.st_len = Self::cap_u16(next_st);
+            s.val_len = Self::cap_u16(val_add);
+            s.st_cap = Self::cap_u16(new_st_cap);
+            s.val_cap = Self::cap_u16(new_val_cap);
+        }
+        s
+    }
+
+    fn full_granted(&self, next_st: usize, next_val: usize) -> usize {
+        let (new_st_cap, new_val_cap) = column_target_caps(
+            usize::from(self.st_cap),
+            usize::from(self.val_cap),
+            next_st,
+            next_val,
+            true,
+            CHUNK_TARGET,
+        );
+        new_st_cap
+            .saturating_add(new_val_cap)
+            .saturating_add(CHUNK_HEAD)
+            .saturating_add(leb_len(next_st))
+    }
+
+    fn ends(&self) -> usize {
+        if self.st_len > 0 {
+            let st_len = usize::from(self.st_len);
+            let val_len = usize::from(self.val_len);
+            CHUNK_HEAD
+                .saturating_add(leb_len(st_len))
+                .saturating_add(st_len)
+                .saturating_add(val_len)
+                .saturating_sub(self.staged_cap_sum())
+        } else {
+            0
+        }
+    }
+
+    fn staged_cap_sum(&self) -> usize {
+        usize::from(self.st_cap).saturating_add(usize::from(self.val_cap))
+    }
+}
+
+/// Per-column streaming chunk sizer used by [`Packed::sized`]: runs real [`Chunk::compress`] at
+/// [`ColumnBuilder`]'s exact [`CHUNK_TARGET`] boundaries while keeping physical staging buffers
+/// within the caller's page budget and mirroring [`ColumnBuilder`]'s grant window in `window`.
 #[derive(Default)]
 struct ColumnStage {
-    staging: ColumnStaging,
+    st_buf: Vec<u8>,
+    val_buf: Vec<u8>,
+    window: WindowState,
     chunks_resident: usize,
-    /// Peak payload grant (`chunks_resident + staged_grant_before_flush` or finalize grant)
-    /// observed for this column across all rows (excluding `COLUMN_HEAD`).
-    peak_grant: usize,
 }
 
 impl ColumnStage {
     fn window_state(&self) -> (usize, usize, usize, usize) {
-        self.staging.window_state()
+        self.window.as_tuple()
     }
 
     fn live_bytes(&self) -> usize {
-        self.staging
-            .st_cap
-            .saturating_add(self.staging.val_cap)
+        self.st_buf
+            .capacity()
+            .saturating_add(self.val_buf.capacity())
             .saturating_add(std::mem::size_of::<Self>())
     }
 
-    fn new_with_row(backfill_nulls: usize, st: u64, st_len: usize, val: &[u8]) -> (Self, usize) {
-        let peak = column_adds_new(backfill_nulls, st_len, val.len()).saturating_sub(COLUMN_HEAD);
-        let mut stage = Self {
-            staging: ColumnStaging::new_with_row(backfill_nulls, st, st_len, val),
-            chunks_resident: 0,
-            peak_grant: peak,
+    fn post_flush_cap(&self, st_add: usize, val_add: usize, cap_limit: usize) -> usize {
+        let next_st = self.st_buf.len().saturating_add(st_add);
+        let next_val = self.val_buf.len().saturating_add(val_add);
+        if next_st.saturating_add(next_val) >= CHUNK_TARGET {
+            0
+        } else {
+            let (st_cap, val_cap) = column_target_caps(
+                self.st_buf.capacity(),
+                self.val_buf.capacity(),
+                next_st,
+                next_val,
+                false,
+                cap_limit,
+            );
+            st_cap.saturating_add(val_cap)
+        }
+    }
+
+    fn post_flush_cap_new(
+        backfill_nulls: usize,
+        st_add: usize,
+        val_add: usize,
+        cap_limit: usize,
+    ) -> usize {
+        let next_st = backfill_nulls.saturating_add(st_add);
+        if next_st.saturating_add(val_add) >= CHUNK_TARGET {
+            0
+        } else {
+            let (st_cap, val_cap) = column_target_caps(0, 0, next_st, val_add, false, cap_limit);
+            st_cap.saturating_add(val_cap)
+        }
+    }
+
+    fn new_with_row(
+        backfill_nulls: usize,
+        st: u64,
+        st_len: usize,
+        val: &[u8],
+        buf_budget: usize,
+    ) -> (Self, usize) {
+        let mut stage = Self::default();
+        let next_st = backfill_nulls.saturating_add(st_len);
+        let next_val = val.len();
+        let flushes_now = next_st.saturating_add(next_val) >= CHUNK_TARGET;
+        reserve_column_pair(
+            &mut stage.st_buf,
+            &mut stage.val_buf,
+            (0, 0),
+            (next_st, next_val),
+            flushes_now,
+            buf_budget.min(CHUNK_TARGET),
+        );
+        if backfill_nulls > 0 {
+            stage.st_buf.resize(backfill_nulls, 0);
+        }
+        push_sqlite_varint(&mut stage.st_buf, st);
+        stage.val_buf.extend_from_slice(val);
+        let saved = if flushes_now {
+            let staged_granted = stage.window.full_granted(next_st, next_val);
+            let after =
+                Chunk::compress(take_column_raw(&mut stage.st_buf, &mut stage.val_buf)).resident();
+            stage.chunks_resident = stage.chunks_resident.saturating_add(after);
+            staged_granted.saturating_sub(after)
+        } else {
+            stage.window = WindowState::pass_new(backfill_nulls, st_len, next_val);
+            0
         };
-        let saved = stage.flush_if_full();
         (stage, saved)
     }
 
-    fn push_value(&mut self, st: u64, st_len: usize, val: &[u8]) -> usize {
-        let delta = self.staging.adds_row(st_len, val.len());
-        let before = self
-            .chunks_resident
-            .saturating_add(self.staging.st_cap)
-            .saturating_add(self.staging.val_cap);
-        self.peak_grant = self.peak_grant.max(before.saturating_add(delta));
-        self.staging.push_value(st, st_len, val);
-        self.flush_if_full()
-    }
-
-    fn push_null(&mut self) -> usize {
-        let delta = self.staging.adds_row(1, 0);
-        let before = self
-            .chunks_resident
-            .saturating_add(self.staging.st_cap)
-            .saturating_add(self.staging.val_cap);
-        self.peak_grant = self.peak_grant.max(before.saturating_add(delta));
-        self.staging.push_nulls(1);
-        self.flush_if_full()
-    }
-
-    fn flush_if_full(&mut self) -> usize {
-        if !self.staging.is_full() {
-            return 0;
+    fn push_value(&mut self, st: u64, st_len: usize, val: &[u8], buf_budget: usize) -> usize {
+        let next_st = self.st_buf.len().saturating_add(st_len);
+        let next_val = self.val_buf.len().saturating_add(val.len());
+        let flushes_now = next_st.saturating_add(next_val) >= CHUNK_TARGET;
+        let cur_caps = (self.st_buf.capacity(), self.val_buf.capacity());
+        reserve_column_pair(
+            &mut self.st_buf,
+            &mut self.val_buf,
+            cur_caps,
+            (next_st, next_val),
+            flushes_now,
+            buf_budget.min(CHUNK_TARGET),
+        );
+        push_sqlite_varint(&mut self.st_buf, st);
+        self.val_buf.extend_from_slice(val);
+        if flushes_now {
+            let staged_granted = self.window.full_granted(next_st, next_val);
+            let after =
+                Chunk::compress(take_column_raw(&mut self.st_buf, &mut self.val_buf)).resident();
+            self.chunks_resident = self.chunks_resident.saturating_add(after);
+            self.window = WindowState::default();
+            staged_granted.saturating_sub(after)
+        } else {
+            self.window.pass_row(st_len, val.len());
+            0
         }
-        let staged_granted = self.staging.full_granted();
-        let after = self.staging.finish_chunk().resident();
-        self.chunks_resident = self.chunks_resident.saturating_add(after);
-        staged_granted.saturating_sub(after)
+    }
+
+    fn push_null(&mut self, buf_budget: usize) -> usize {
+        let next_st = self.st_buf.len().saturating_add(1);
+        let next_val = self.val_buf.len();
+        let flushes_now = next_st.saturating_add(next_val) >= CHUNK_TARGET;
+        let cur_caps = (self.st_buf.capacity(), self.val_buf.capacity());
+        reserve_column_pair(
+            &mut self.st_buf,
+            &mut self.val_buf,
+            cur_caps,
+            (next_st, next_val),
+            flushes_now,
+            buf_budget.min(CHUNK_TARGET),
+        );
+        self.st_buf.push(0);
+        if flushes_now {
+            let staged_granted = self.window.full_granted(next_st, next_val);
+            let after =
+                Chunk::compress(take_column_raw(&mut self.st_buf, &mut self.val_buf)).resident();
+            self.chunks_resident = self.chunks_resident.saturating_add(after);
+            self.window = WindowState::default();
+            staged_granted.saturating_sub(after)
+        } else {
+            self.window.pass_row(1, 0);
+            0
+        }
     }
 
     fn ends(&self) -> usize {
-        self.staging.ends()
-    }
-
-    fn peak_before_opaque(&self) -> usize {
-        COLUMN_HEAD.saturating_add(self.peak_grant)
+        self.window.ends()
     }
 
     /// Finalizes any remaining staged rows into a compressed chunk, returning
-    /// `(final_col_resident, peak_col_grant)` both including `COLUMN_HEAD`.
-    fn finish(mut self) -> (usize, usize) {
-        let end = self.staging.ends();
-        let end_grant = self
-            .chunks_resident
-            .saturating_add(self.staging.st_cap)
-            .saturating_add(self.staging.val_cap)
-            .saturating_add(end);
-        self.peak_grant = self.peak_grant.max(end_grant);
-        if self.staging.staged_rows > 0 {
-            let after = self.staging.finish_chunk().resident();
+    /// `(final_col_resident, flushed_chunks_pre_done, end_col_grant)` where `final_col_resident`
+    /// and `end_col_grant` include `COLUMN_HEAD` and `flushed_chunks_pre_done` excludes it.
+    fn finish(mut self) -> (usize, usize, usize) {
+        let flushed_pre_done = self.chunks_resident;
+        let end_grant = COLUMN_HEAD
+            .saturating_add(flushed_pre_done)
+            .saturating_add(self.window.staged_cap_sum())
+            .saturating_add(self.window.ends());
+        if !self.st_buf.is_empty() {
+            let after =
+                Chunk::compress(take_column_raw(&mut self.st_buf, &mut self.val_buf)).resident();
             self.chunks_resident = self.chunks_resident.saturating_add(after);
         }
-        let final_col = COLUMN_HEAD.saturating_add(self.chunks_resident);
-        let peak_col = COLUMN_HEAD.saturating_add(self.peak_grant.max(self.chunks_resident));
-        (final_col, peak_col)
+        let col_final = COLUMN_HEAD.saturating_add(self.chunks_resident);
+        (col_final, flushed_pre_done, end_grant)
     }
 }
 
 /// Streaming variable-arity chunk sizer used by [`Packed::sized`]: runs real [`Chunk::compress`]
-/// through [`ArityStaging`] and drops each chunk immediately, keeping only scalar byte counts.
+/// through [`ArityStaging`] while bounding physical staging to `buf_budget` and mirroring
+/// [`ArityBuilder`]'s `CHUNK_TARGET` grant capacity in `virtual_cap`.
 #[derive(Default)]
 struct ArityStage {
     staging: ArityStaging,
+    virtual_cap: usize,
     chunks_resident: usize,
-    peak_grant: usize,
     active: bool,
 }
 
 impl ArityStage {
     fn window_state(&self) -> (usize, usize) {
-        self.staging.window_state()
+        (self.staging.staged_len, self.virtual_cap)
     }
 
     fn live_bytes(&self) -> usize {
-        self.staging.staged_cap
+        self.staging.buf.capacity()
+    }
+
+    fn granted_before_row(&self) -> usize {
+        if self.active {
+            VEC_HEAD
+                .saturating_add(self.chunks_resident)
+                .saturating_add(self.virtual_cap)
+        } else {
+            0
+        }
     }
 
     fn push_backfill_and_value(
@@ -2885,25 +3201,34 @@ impl ArityStage {
         prev_arity: usize,
         count: usize,
         cur_arity: usize,
+        buf_budget: usize,
     ) -> usize {
         self.active = true;
         let add = count
             .saturating_mul(leb_len(prev_arity))
             .saturating_add(leb_len(cur_arity));
-        let delta = self.staging.adds_bytes(add);
-        self.peak_grant = self.peak_grant.max(VEC_HEAD.saturating_add(delta));
-        self.staging
-            .push_backfill_and_value(prev_arity, count, cur_arity);
+        let next = self.staging.staged_len.saturating_add(add);
+        let flushes_now = next >= CHUNK_TARGET;
+        let next_virtual_cap =
+            staged_target_cap_bounded(self.virtual_cap, next, flushes_now, CHUNK_TARGET);
+        self.staging.push_backfill_and_value_bounded(
+            prev_arity,
+            count,
+            cur_arity,
+            buf_budget.min(CHUNK_TARGET),
+        );
+        self.virtual_cap = next_virtual_cap;
         self.flush_if_full()
     }
 
-    fn push_value(&mut self, arity: usize) -> usize {
-        let delta = self.staging.adds_bytes(leb_len(arity));
-        let before = VEC_HEAD
-            .saturating_add(self.chunks_resident)
-            .saturating_add(self.staging.staged_cap);
-        self.peak_grant = self.peak_grant.max(before.saturating_add(delta));
-        self.staging.push_value(arity);
+    fn push_value(&mut self, arity: usize, buf_budget: usize) -> usize {
+        let next = self.staging.staged_len.saturating_add(leb_len(arity));
+        let flushes_now = next >= CHUNK_TARGET;
+        let next_virtual_cap =
+            staged_target_cap_bounded(self.virtual_cap, next, flushes_now, CHUNK_TARGET);
+        self.staging
+            .push_value_bounded(arity, buf_budget.min(CHUNK_TARGET));
+        self.virtual_cap = next_virtual_cap;
         self.flush_if_full()
     }
 
@@ -2911,33 +3236,38 @@ impl ArityStage {
         if !self.staging.is_full() {
             return 0;
         }
-        let staged_granted = self.staging.full_granted();
+        let staged_granted = self.virtual_cap.saturating_add(CHUNK_HEAD);
         let after = self.staging.finish_chunk().resident();
         self.chunks_resident = self.chunks_resident.saturating_add(after);
+        self.virtual_cap = 0;
         staged_granted.saturating_sub(after)
     }
 
     fn ends(&self) -> usize {
-        self.staging.ends()
+        if self.staging.staged_len > 0 {
+            CHUNK_HEAD
+                .saturating_add(self.staging.staged_len)
+                .saturating_sub(self.virtual_cap)
+        } else {
+            0
+        }
     }
 
-    /// Finalizes any remaining arities, returning `(final_arity_resident, peak_arity_grant)`.
+    /// Finalizes any remaining arities, returning `(final_arity_resident, end_arity_grant)`.
     fn finish(mut self) -> (usize, usize) {
         if !self.active {
             return (0, 0);
         }
-        let end = self.staging.ends();
         let end_grant = VEC_HEAD
             .saturating_add(self.chunks_resident)
-            .saturating_add(self.staging.staged_cap)
-            .saturating_add(end);
-        self.peak_grant = self.peak_grant.max(end_grant);
+            .saturating_add(self.virtual_cap)
+            .saturating_add(self.ends());
         if self.staging.staged_len > 0 {
             let after = self.staging.finish_chunk().resident();
             self.chunks_resident = self.chunks_resident.saturating_add(after);
         }
         let final_arity = VEC_HEAD.saturating_add(self.chunks_resident);
-        (final_arity, self.peak_grant.max(final_arity))
+        (final_arity, end_grant)
     }
 }
 
@@ -2958,6 +3288,18 @@ impl PassGroup {
             capped_end: None,
             active_live: 0,
         }
+    }
+
+    #[cfg(test)]
+    fn live_heap_bytes(&self) -> usize {
+        let vec_bytes = self
+            .active
+            .capacity()
+            .saturating_mul(std::mem::size_of::<ColumnStage>());
+        self.active.iter().fold(vec_bytes, |acc, c| {
+            acc.saturating_add(c.st_buf.capacity())
+                .saturating_add(c.val_buf.capacity())
+        })
     }
 
     fn pop_last(&mut self) -> Option<usize> {
@@ -2995,8 +3337,7 @@ impl PassGroup {
                 let (cur_live, post_live) = match self.active.get(idx) {
                     Some(col) => (
                         col.live_bytes(),
-                        col.staging
-                            .post_flush_cap(st_len, val.len())
+                        col.post_flush_cap(st_len, val.len(), CHUNK_TARGET)
                             .saturating_add(col_struct_bytes),
                     ),
                     None => return,
@@ -3014,14 +3355,19 @@ impl PassGroup {
                     }
                     projected = projected.saturating_sub(dropped_live);
                 }
+                let used_elsewhere = other_live
+                    .saturating_add(self.active_live.saturating_sub(cur_live))
+                    .saturating_add(col_struct_bytes);
+                let buf_budget = PAGE_SIZE.saturating_sub(used_elsewhere);
                 if let Some(col) = self.active.get_mut(idx) {
                     self.active_live = self.active_live.saturating_sub(cur_live);
-                    col.push_value(st, st_len, val);
+                    col.push_value(st, st_len, val, buf_budget);
                     self.active_live = self.active_live.saturating_add(col.live_bytes());
                 }
             } else if idx == self.active.len() {
-                let post_live = ColumnStaging::post_flush_cap_new(row_idx, st_len, val.len())
-                    .saturating_add(col_struct_bytes);
+                let post_live =
+                    ColumnStage::post_flush_cap_new(row_idx, st_len, val.len(), CHUNK_TARGET)
+                        .saturating_add(col_struct_bytes);
                 let projected = other_live
                     .saturating_add(self.active_live)
                     .saturating_add(post_live);
@@ -3029,8 +3375,12 @@ impl PassGroup {
                     self.capped_end = Some(c);
                     return;
                 }
+                let used_elsewhere = other_live
+                    .saturating_add(self.active_live)
+                    .saturating_add(col_struct_bytes);
+                let buf_budget = PAGE_SIZE.saturating_sub(used_elsewhere);
                 self.active.reserve_exact(1);
-                let (col, _) = ColumnStage::new_with_row(row_idx, st, st_len, val);
+                let (col, _) = ColumnStage::new_with_row(row_idx, st, st_len, val, buf_budget);
                 self.active_live = self.active_live.saturating_add(col.live_bytes());
                 self.active.push(col);
             }
@@ -3042,8 +3392,7 @@ impl PassGroup {
             let (cur_live, post_live) = match self.active.get(idx) {
                 Some(col) => (
                     col.live_bytes(),
-                    col.staging
-                        .post_flush_cap(1, 0)
+                    col.post_flush_cap(1, 0, CHUNK_TARGET)
                         .saturating_add(col_struct_bytes),
                 ),
                 None => break,
@@ -3061,11 +3410,15 @@ impl PassGroup {
                 }
                 projected = projected.saturating_sub(dropped_live);
             }
+            let used_elsewhere = other_live
+                .saturating_add(self.active_live.saturating_sub(cur_live))
+                .saturating_add(col_struct_bytes);
+            let buf_budget = PAGE_SIZE.saturating_sub(used_elsewhere);
             let Some(col) = self.active.get_mut(idx) else {
                 break;
             };
             self.active_live = self.active_live.saturating_sub(cur_live);
-            col.push_null();
+            col.push_null(buf_budget);
             self.active_live = self.active_live.saturating_add(col.live_bytes());
             idx = idx.saturating_add(1);
         }
@@ -3080,20 +3433,29 @@ struct OpaqueSwitch {
     switch_row: usize,
     max_width: usize,
     finished_cols_count: usize,
-    finished_cols_peak: usize,
-    arity_peak: usize,
+    finished_cols_flushed: usize,
+    cols_staged_at_switch: usize,
+    arity_at_switch: usize,
+    exact_pre_split_peak: usize,
+    multipass_non_flushed_peak: usize,
     opaque_equiv_at_switch: usize,
 }
 
 enum ExactSizePayload {
     Columnar {
         group: PassGroup,
+        /// Exact scalar `(st_len, val_len, st_cap, val_cap)` for every column `0..max_width`,
+        /// allocated lazily once `single_pass` flips to `false` so multi-pass computes row-wise
+        /// peaks instead of summing staggered per-column peaks across rows.
+        windows: Vec<WindowState>,
         max_width: usize,
         uniform_arity: Option<usize>,
         arities: ArityStage,
         opaque_equiv: usize,
         payload_granted: usize,
         single_pass: bool,
+        exact_pre_split_peak: usize,
+        multipass_non_flushed_peak: usize,
     },
     Opaque {
         bytes: usize,
@@ -3119,12 +3481,15 @@ impl Default for ExactPass0 {
             peak_single_pass: 0,
             payload: ExactSizePayload::Columnar {
                 group: PassGroup::new(0),
+                windows: Vec::new(),
                 max_width: 0,
                 uniform_arity: None,
                 arities: ArityStage::default(),
                 opaque_equiv: 0,
                 payload_granted: 0,
                 single_pass: true,
+                exact_pre_split_peak: 0,
+                multipass_non_flushed_peak: 0,
             },
         }
     }
@@ -3140,15 +3505,40 @@ impl ExactPass0 {
             .saturating_add(self.coding.prev.capacity());
         match &self.payload {
             ExactSizePayload::Opaque { .. } => base,
-            ExactSizePayload::Columnar { group, arities, .. } => base
-                .saturating_add(group.active_live)
+            ExactSizePayload::Columnar {
+                group,
+                windows,
+                arities,
+                ..
+            } => base
+                .saturating_add(group.live_heap_bytes())
+                .saturating_add(
+                    windows
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<WindowState>()),
+                )
                 .saturating_add(arities.live_bytes()),
+        }
+    }
+
+    fn coding_live_after(&self, key: &[u8]) -> usize {
+        if self.coding.n == 0 {
+            key.len().saturating_mul(2)
+        } else {
+            let prev_cap = self.coding.prev.capacity();
+            let prev_after = if key.len() <= prev_cap {
+                prev_cap
+            } else {
+                prev_cap.saturating_mul(2).max(key.len())
+            };
+            self.coding.first.capacity().saturating_add(prev_after)
         }
     }
 
     fn push(&mut self, key: &[u8], row: &[u8]) {
         let n = self.coding.n;
         let key_bytes = self.coding.entry_bytes(key);
+        let coding_live = self.coding_live_after(key);
         let row_opaque = leb_len(row.len()).saturating_add(row.len());
         let mut switch_to_opaque: Option<ExactSizePayload> = None;
 
@@ -3166,12 +3556,15 @@ impl ExactPass0 {
             }
             ExactSizePayload::Columnar {
                 group,
+                windows,
                 max_width,
                 uniform_arity,
                 arities,
                 opaque_equiv,
                 payload_granted,
                 single_pass,
+                exact_pre_split_peak,
+                multipass_non_flushed_peak,
             } => match validate_canonical_record(row) {
                 Some(k) => {
                     *max_width = (*max_width).max(k);
@@ -3189,6 +3582,7 @@ impl ExactPass0 {
                         None
                     };
 
+                    let col_struct_bytes = std::mem::size_of::<ColumnStage>();
                     if *single_pass {
                         let arity_post_live = match arity_add_bytes {
                             Some(add) => {
@@ -3196,29 +3590,49 @@ impl ExactPass0 {
                                 if next >= CHUNK_TARGET {
                                     0
                                 } else {
-                                    staged_target_cap(arities.staging.staged_cap, next, false)
+                                    staged_target_cap_bounded(
+                                        arities.live_bytes(),
+                                        next,
+                                        false,
+                                        CHUNK_TARGET,
+                                    )
                                 }
                             }
                             None => arities.live_bytes(),
                         };
                         let new_width = group.active.len().max(k);
-                        let mut projected_cols =
-                            new_width.saturating_mul(std::mem::size_of::<ColumnStage>());
+                        let mut projected_cols = new_width.saturating_mul(col_struct_bytes);
                         for_each_canonical_field(row, |c, _st, st_len, val| {
                             let cap = match group.active.get(c) {
-                                Some(col) => col.staging.post_flush_cap(st_len, val.len()),
-                                None => ColumnStaging::post_flush_cap_new(n, st_len, val.len()),
+                                Some(col) => col.post_flush_cap(st_len, val.len(), CHUNK_TARGET),
+                                None => ColumnStage::post_flush_cap_new(
+                                    n,
+                                    st_len,
+                                    val.len(),
+                                    CHUNK_TARGET,
+                                ),
                             };
                             projected_cols = projected_cols.saturating_add(cap);
                         });
                         for col in group.active.get(k..).unwrap_or(&[]) {
-                            projected_cols =
-                                projected_cols.saturating_add(col.staging.post_flush_cap(1, 0));
+                            projected_cols = projected_cols.saturating_add(col.post_flush_cap(
+                                1,
+                                0,
+                                CHUNK_TARGET,
+                            ));
                         }
-                        let fits = arity_post_live.saturating_add(projected_cols) <= PAGE_SIZE
+                        let total_projected = coding_live
+                            .saturating_add(arity_post_live)
+                            .saturating_add(projected_cols);
+                        let fits = total_projected <= PAGE_SIZE
                             || (arity_post_live == 0 && new_width <= 1);
                         if !fits {
                             *single_pass = false;
+                            *exact_pre_split_peak = self.peak_single_pass;
+                            windows.reserve_exact(group.active.len());
+                            for col in &group.active {
+                                windows.push(col.window);
+                            }
                         }
                     }
 
@@ -3245,18 +3659,30 @@ impl ExactPass0 {
                                 .reserve_exact(k.saturating_sub(group.active.len()));
                         }
                         let had = group.active.len();
+                        let arity_live_now = arities.live_bytes();
                         let mut saved = 0usize;
                         for_each_canonical_field(row, |c, st, st_len, val| {
                             if let Some(col) = group.active.get_mut(c) {
                                 let before_live = col.live_bytes();
-                                saved = saved.saturating_add(col.push_value(st, st_len, val));
+                                let used_elsewhere = coding_live
+                                    .saturating_add(arity_live_now)
+                                    .saturating_add(group.active_live.saturating_sub(before_live))
+                                    .saturating_add(col_struct_bytes);
+                                let buf_budget = PAGE_SIZE.saturating_sub(used_elsewhere);
+                                saved = saved
+                                    .saturating_add(col.push_value(st, st_len, val, buf_budget));
                                 group.active_live = group
                                     .active_live
                                     .saturating_sub(before_live)
                                     .saturating_add(col.live_bytes());
                             } else {
+                                let used_elsewhere = coding_live
+                                    .saturating_add(arity_live_now)
+                                    .saturating_add(group.active_live)
+                                    .saturating_add(col_struct_bytes);
+                                let buf_budget = PAGE_SIZE.saturating_sub(used_elsewhere);
                                 let (col, col_saved) =
-                                    ColumnStage::new_with_row(n, st, st_len, val);
+                                    ColumnStage::new_with_row(n, st, st_len, val, buf_budget);
                                 saved = saved.saturating_add(col_saved);
                                 group.active_live =
                                     group.active_live.saturating_add(col.live_bytes());
@@ -3265,46 +3691,106 @@ impl ExactPass0 {
                         });
                         for col in group.active.get_mut(k..had).unwrap_or(&mut []) {
                             let before_live = col.live_bytes();
-                            saved = saved.saturating_add(col.push_null());
+                            let used_elsewhere = coding_live
+                                .saturating_add(arity_live_now)
+                                .saturating_add(group.active_live.saturating_sub(before_live))
+                                .saturating_add(col_struct_bytes);
+                            let buf_budget = PAGE_SIZE.saturating_sub(used_elsewhere);
+                            saved = saved.saturating_add(col.push_null(buf_budget));
                             group.active_live = group
                                 .active_live
                                 .saturating_sub(before_live)
                                 .saturating_add(col.live_bytes());
                         }
+                        let arity_budget =
+                            PAGE_SIZE.saturating_sub(coding_live.saturating_add(group.active_live));
                         if n == 0 {
                             *uniform_arity = Some(k);
                         } else {
                             match *uniform_arity {
                                 Some(u) if u != k => {
                                     *uniform_arity = None;
-                                    saved = saved
-                                        .saturating_add(arities.push_backfill_and_value(u, n, k));
+                                    saved = saved.saturating_add(arities.push_backfill_and_value(
+                                        u,
+                                        n,
+                                        k,
+                                        arity_budget,
+                                    ));
                                 }
                                 Some(_) => {}
                                 None => {
-                                    saved = saved.saturating_add(arities.push_value(k));
+                                    saved =
+                                        saved.saturating_add(arities.push_value(k, arity_budget));
                                 }
                             }
                         }
                         self.live_granted = self.live_granted.saturating_sub(saved);
                         *payload_granted = payload_granted.saturating_sub(saved);
                     } else {
+                        let payload_add = columnar_adds(
+                            n,
+                            windows,
+                            WindowState::as_tuple,
+                            *uniform_arity,
+                            arities.window_state(),
+                            row,
+                            k,
+                        );
+                        let cols_non_flushed = windows.iter().fold(0usize, |acc, w| {
+                            acc.saturating_add(COLUMN_HEAD)
+                                .saturating_add(w.staged_cap_sum())
+                        });
+                        let keys_before = self
+                            .coding
+                            .at
+                            .saturating_add(self.restarts.saturating_mul(RESTART));
+                        let non_flushed = keys_before
+                            .saturating_add(key_bytes)
+                            .saturating_add(arities.granted_before_row())
+                            .saturating_add(cols_non_flushed)
+                            .saturating_add(payload_add);
+                        *multipass_non_flushed_peak =
+                            (*multipass_non_flushed_peak).max(non_flushed);
+
+                        if windows.len() < k {
+                            windows.reserve_exact(k.saturating_sub(windows.len()));
+                        }
+                        let had = windows.len();
+                        for_each_canonical_field(row, |c, _st, st_len, val| {
+                            if let Some(w) = windows.get_mut(c) {
+                                w.pass_row(st_len, val.len());
+                            } else {
+                                windows.push(WindowState::pass_new(n, st_len, val.len()));
+                            }
+                        });
+                        for w in windows.get_mut(k..had).unwrap_or(&mut []) {
+                            w.pass_row(1, 0);
+                        }
+
+                        let windows_live = windows
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<WindowState>());
+                        let arity_budget =
+                            PAGE_SIZE.saturating_sub(coding_live.saturating_add(windows_live));
                         if n == 0 {
                             *uniform_arity = Some(k);
                         } else {
                             match *uniform_arity {
                                 Some(u) if u != k => {
                                     *uniform_arity = None;
-                                    arities.push_backfill_and_value(u, n, k);
+                                    arities.push_backfill_and_value(u, n, k, arity_budget);
                                 }
                                 Some(_) => {}
                                 None => {
-                                    arities.push_value(k);
+                                    arities.push_value(k, arity_budget);
                                 }
                             }
                         }
                         let arity_live = arities.live_bytes();
-                        group.push_row_budgeted(n, row, k, arity_live, arity_live > 0);
+                        let other_live = coding_live
+                            .saturating_add(windows_live)
+                            .saturating_add(arity_live);
+                        group.push_row_budgeted(n, row, k, other_live, arity_live > 0);
                     }
                 }
                 None => {
@@ -3322,16 +3808,23 @@ impl ExactPass0 {
                             multipass_switch: None,
                         });
                     } else {
-                        let finished_cols_peak = group
+                        let finished_cols_flushed = group
                             .active
                             .iter()
-                            .fold(0usize, |acc, c| acc.saturating_add(c.peak_before_opaque()));
+                            .fold(0usize, |acc, c| acc.saturating_add(c.chunks_resident));
+                        let cols_staged_at_switch = windows.iter().fold(0usize, |acc, w| {
+                            acc.saturating_add(COLUMN_HEAD)
+                                .saturating_add(w.staged_cap_sum())
+                        });
                         let switch = OpaqueSwitch {
                             switch_row: n,
                             max_width: *max_width,
                             finished_cols_count: group.active.len(),
-                            finished_cols_peak,
-                            arity_peak: arities.peak_grant,
+                            finished_cols_flushed,
+                            cols_staged_at_switch,
+                            arity_at_switch: arities.granted_before_row(),
+                            exact_pre_split_peak: *exact_pre_split_peak,
+                            multipass_non_flushed_peak: *multipass_non_flushed_peak,
                             opaque_equiv_at_switch: target,
                         };
                         switch_to_opaque = Some(ExactSizePayload::Opaque {
@@ -3369,19 +3862,25 @@ fn exact_packed_sized(
         Ok(())
     })?;
 
-    let ends_base = pass0
-        .coding
+    let ExactPass0 {
+        coding,
+        restarts,
+        live_granted,
+        peak_single_pass,
+        payload,
+    } = pass0;
+    let ends_base = coding
         .first
         .len()
-        .saturating_add(pass0.coding.prev.len())
+        .saturating_add(coding.prev.len())
         .saturating_add(VEC_HEAD.saturating_mul(PACKED_VECS));
-    let keys_and_ends = pass0
-        .coding
+    let keys_and_ends = coding
         .at
-        .saturating_add(pass0.restarts.saturating_mul(RESTART))
+        .saturating_add(restarts.saturating_mul(RESTART))
         .saturating_add(ends_base);
+    drop(coding);
 
-    match pass0.payload {
+    match payload {
         ExactSizePayload::Opaque {
             bytes,
             single_pass_granted,
@@ -3389,15 +3888,13 @@ fn exact_packed_sized(
         } => {
             let opaque_final = keys_and_ends.saturating_add(bytes);
             if let Some(granted) = single_pass_granted {
-                let peak = pass0
-                    .peak_single_pass
-                    .max(granted.saturating_add(ends_base));
+                let peak = peak_single_pass.max(granted.saturating_add(ends_base));
                 return Ok((opaque_final.max(peak), read));
             }
             let Some(sw) = multipass_switch else {
                 return Ok((opaque_final, read));
             };
-            let mut cols_peak = sw.finished_cols_peak;
+            let mut total_cols_flushed = sw.finished_cols_flushed;
             let mut group_start = sw.finished_cols_count;
             #[cfg(test)]
             let mut pass_num = 1usize;
@@ -3412,14 +3909,14 @@ fn exact_packed_sized(
                         });
                         group.push_row_budgeted(row_idx, row, k, 0, false);
                         #[cfg(test)]
-                        observe_pass_row(pass_num, group.active_live);
+                        observe_pass_row(pass_num, group.live_heap_bytes());
                     }
                     row_idx = row_idx.saturating_add(1);
                     Ok(())
                 })?;
                 let finished = group.active.len();
                 for col in group.active {
-                    cols_peak = cols_peak.saturating_add(col.peak_before_opaque());
+                    total_cols_flushed = total_cols_flushed.saturating_add(col.chunks_resident);
                 }
                 if finished == 0 {
                     break;
@@ -3430,20 +3927,31 @@ fn exact_packed_sized(
                     pass_num = pass_num.saturating_add(1);
                 }
             }
-            let columnar_payload_peak = sw.arity_peak.saturating_add(cols_peak);
+            let columnar_row_peak = sw.exact_pre_split_peak.max(
+                sw.multipass_non_flushed_peak
+                    .saturating_add(total_cols_flushed),
+            );
+            let payload_granted_at_switch = sw
+                .arity_at_switch
+                .saturating_add(sw.cols_staged_at_switch)
+                .saturating_add(total_cols_flushed);
             let opaque_after_switch = bytes.saturating_sub(sw.opaque_equiv_at_switch);
-            let peak = keys_and_ends
-                .saturating_add(columnar_payload_peak.max(sw.opaque_equiv_at_switch))
+            let end_peak = keys_and_ends
+                .saturating_add(payload_granted_at_switch.max(sw.opaque_equiv_at_switch))
                 .saturating_add(opaque_after_switch);
-            Ok((opaque_final.max(peak), read))
+            Ok((opaque_final.max(columnar_row_peak).max(end_peak), read))
         }
         ExactSizePayload::Columnar {
             group,
+            windows,
             max_width,
             arities,
             single_pass,
+            exact_pre_split_peak,
+            multipass_non_flushed_peak,
             ..
         } => {
+            drop(windows);
             if single_pass {
                 let cols_ends = group
                     .active
@@ -3452,12 +3960,10 @@ fn exact_packed_sized(
                 let end_total = ends_base
                     .saturating_add(cols_ends)
                     .saturating_add(arities.ends());
-                let peak_grant = pass0
-                    .peak_single_pass
-                    .max(pass0.live_granted.saturating_add(end_total));
+                let peak_grant = peak_single_pass.max(live_granted.saturating_add(end_total));
                 let mut cols_final = 0usize;
                 for col in group.active {
-                    let (col_final, _) = col.finish();
+                    let (col_final, _, _) = col.finish();
                     cols_final = cols_final.saturating_add(col_final);
                 }
                 let (arity_final, _) = arities.finish();
@@ -3468,14 +3974,16 @@ fn exact_packed_sized(
             }
 
             let mut cols_final = 0usize;
-            let mut cols_peak = 0usize;
+            let mut cols_flushed_pre_done = 0usize;
+            let mut cols_end_grant = 0usize;
             let mut group_start = group.active.len();
             for col in group.active {
-                let (col_final, col_peak) = col.finish();
+                let (col_final, col_flushed, col_end) = col.finish();
                 cols_final = cols_final.saturating_add(col_final);
-                cols_peak = cols_peak.saturating_add(col_peak);
+                cols_flushed_pre_done = cols_flushed_pre_done.saturating_add(col_flushed);
+                cols_end_grant = cols_end_grant.saturating_add(col_end);
             }
-            let (arity_final, arity_peak) = arities.finish();
+            let (arity_final, arity_end_grant) = arities.finish();
 
             #[cfg(test)]
             let mut pass_num = 1usize;
@@ -3489,15 +3997,16 @@ fn exact_packed_sized(
                     });
                     deferred.push_row_budgeted(row_idx, row, k, 0, false);
                     #[cfg(test)]
-                    observe_pass_row(pass_num, deferred.active_live);
+                    observe_pass_row(pass_num, deferred.live_heap_bytes());
                     row_idx = row_idx.saturating_add(1);
                     Ok(())
                 })?;
                 let finished = deferred.active.len();
                 for col in deferred.active {
-                    let (col_final, col_peak) = col.finish();
+                    let (col_final, col_flushed, col_end) = col.finish();
                     cols_final = cols_final.saturating_add(col_final);
-                    cols_peak = cols_peak.saturating_add(col_peak);
+                    cols_flushed_pre_done = cols_flushed_pre_done.saturating_add(col_flushed);
+                    cols_end_grant = cols_end_grant.saturating_add(col_end);
                 }
                 if finished == 0 {
                     break;
@@ -3512,10 +4021,12 @@ fn exact_packed_sized(
             let final_resident = keys_and_ends
                 .saturating_add(cols_final)
                 .saturating_add(arity_final);
-            let peak_grant = keys_and_ends
-                .saturating_add(cols_peak)
-                .saturating_add(arity_peak);
-            Ok((final_resident.max(peak_grant), read))
+            let end_peak = keys_and_ends
+                .saturating_add(cols_end_grant)
+                .saturating_add(arity_end_grant);
+            let row_peak = exact_pre_split_peak
+                .max(multipass_non_flushed_peak.saturating_add(cols_flushed_pre_done));
+            Ok((final_resident.max(end_peak).max(row_peak), read))
         }
     }
 }
@@ -7094,5 +7605,220 @@ mod tests {
             opaque_wide.push((vec![i], rec_2x2k.clone()));
         }
         check_multipass("multipass_columnar_to_opaque", &opaque_wide);
+    }
+
+    /// W3C-2d R7 (AC-CB.2.2, `wide_sql`): multi-pass `Packed::sized` must compute a row-wise peak
+    /// grant instead of summing independent staggered per-column peaks across rows, so a refused
+    /// 8-column table with one 64,000 B blob on row `c+1` resumes in one shot at 128 KiB free
+    /// where a fresh control copy succeeds.
+    #[test]
+    fn w3c2d_r7_staggered_wide_sql_resumes_at_128kib() {
+        use crate::io::MemoryIO;
+        use crate::storage::versioned::{
+            columns_sql::Rebuy,
+            memory::{Capped, Source},
+        };
+        use crate::{ConnectOpts, Connection, Database, SqliteDialect, Value};
+
+        let run_sum = |c: &Arc<Connection>| {
+            let mut rows = 0usize;
+            let mut stmt = c.prepare("SELECT SUM(id) FROM t").unwrap();
+            stmt.run_with_row_callback(|row| {
+                let values: Vec<_> = row.get_values().cloned().collect();
+                assert_eq!(values, vec![Value::from_i64(24 * 25 / 2)]);
+                rows += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rows, 1);
+        };
+        let setup = || {
+            let budget = Arc::new(Capped::new(1 << 30));
+            let db = Database::open_file(
+                Arc::new(MemoryIO::new()),
+                ":memory:",
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            let c = db
+                .connect(
+                    ConnectOpts::new()
+                        .with_versioned_storage()
+                        .with_memory(budget.clone()),
+                )
+                .unwrap();
+            c.versioned_storage().unwrap().set_copy_rebuy(Rebuy::Room);
+            let cols = (0..8)
+                .map(|c| format!("v{c} BLOB"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            c.execute(format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, {cols}) COLUMNAR"
+            ))
+            .unwrap();
+            let payloads = (0..8)
+                .map(|c| {
+                    format!(
+                        "zeroblob(CASE WHEN value = {} THEN 64000 ELSE 1200 END)",
+                        c + 1
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            c.execute(format!(
+                "INSERT INTO t SELECT value, {payloads} FROM generate_series(1, 24)"
+            ))
+            .unwrap();
+            (db, c, budget)
+        };
+        let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            let now = budget.room().unwrap();
+            if now > free {
+                budget.take("other use", now - free).unwrap();
+                *outstanding += now - free;
+            } else {
+                let refund = (*outstanding).min(free - now);
+                budget.give(refund);
+                *outstanding -= refund;
+            }
+        };
+
+        let (_cdb, control, cb) = setup();
+        let (_tdb, test, tb) = setup();
+        let sc = control.versioned_storage().unwrap();
+        let st = test.versioned_storage().unwrap();
+        let mut normal = 0u64;
+        let mut tight = 0u64;
+        run_sum(&control);
+        run_sum(&test);
+        limit_room(&tb, &mut tight, 1_000);
+        run_sum(&test);
+        let waiting = st.copy_waiting();
+        assert_eq!(waiting.len(), 1);
+        let requested = waiting[0].bytes;
+        let room = 128 * 1024;
+        limit_room(&cb, &mut normal, room);
+        run_sum(&control);
+        let built = sc.copy_held();
+        assert!(built.0 > 0, "fresh build must succeed with 128 KiB free");
+        assert!(
+            requested >= built.0 && requested <= room,
+            "staggered wide_sql waiting_bytes={requested} outside [built={}, room={room}]",
+            built.0
+        );
+        limit_room(&tb, &mut tight, room);
+        let rebuys_before = st.copy_counts().rebuys;
+        run_sum(&test);
+        assert!(
+            st.copy_counts().rebuys > rebuys_before && st.copy_waiting().is_empty(),
+            "refused staggered wide_sql copy did not resume in 1 shot at {room} B free: waiting={:?}",
+            st.copy_waiting()
+        );
+        assert_eq!(st.copy_held(), built);
+    }
+
+    /// W3C-2d R7 (AC-CB.1.1, CLAUDE.md §2, `split-buffers`): when a column accumulates 1,025
+    /// NULLs (`st_buf`) followed by a 2,049 B blob (`val_buf`) without crossing `PAGE_SIZE`,
+    /// combined staging capacity and total live heap in `Packed::sized` must stay `<= PAGE_SIZE`
+    /// across all 1,026 rows and every pass while preserving exact sizing and rebuild round-trip.
+    #[test]
+    fn w3c2d_r7_split_buffers_sized_stays_within_page_size() {
+        use crate::storage::versioned::memory::Capped;
+        use crate::types::{ImmutableRecord, Value};
+
+        let rows: Rowset = (0..1_026usize)
+            .map(|i| {
+                let vals: Vec<Value> = (0..8)
+                    .map(|_| {
+                        if i == 1_025 {
+                            Value::from_blob(vec![7u8; 2_049])
+                        } else {
+                            Value::Null
+                        }
+                    })
+                    .collect();
+                let rec = ImmutableRecord::from_values(vals.iter(), vals.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                ((i as u64).to_be_bytes().to_vec(), rec)
+            })
+            .collect();
+
+        let check_split = |label: &str, rows: &Rowset| {
+            let mut max_live = 0usize;
+            let mut max_pass = 0usize;
+            let (need, read) = exact_packed_sized(rows, |pass, live| {
+                max_pass = max_pass.max(pass);
+                max_live = max_live.max(live);
+            })
+            .unwrap();
+            assert_eq!(sized::<Packed>(rows).unwrap(), (need, read), "{label}");
+            assert_eq!(read.rows, 1_026, "{label}");
+            assert!(
+                max_live <= PAGE_SIZE,
+                "{label}: split-buffers retained heap {max_live} exceeded PAGE_SIZE ({PAGE_SIZE}) across {} passes",
+                max_pass + 1
+            );
+
+            let actual = Packed::make(rows).unwrap().resident();
+            assert!(
+                need >= actual,
+                "{label}: sized {need} < actual resident {actual}"
+            );
+            let room = Arc::new(Capped::new(as_u64(need)));
+            let copy = Columns::<Packed>::new(
+                Arc::new(Feed::new(7, room.clone(), Box::new(|| 0))),
+                room.clone(),
+            );
+            copy.rebuild(1, rows, 0)
+                .expect("rebuild at split-buffers sized budget must succeed");
+            assert_eq!(copy.blocks_resident(), actual, "{label}");
+            assert_eq!(copy.granted(), actual, "{label}");
+            assert_eq!(copy.scan(1, rows).unwrap().0, *rows, "{label}");
+            drop(copy);
+            assert_eq!(room.held(), 0, "{label}");
+        };
+
+        // 1. Exact `split-buffers` (8 cols: 1,025 NULLs then 2,049 B blob).
+        check_split("split_8col_nulls_then_blob", &rows);
+
+        // 2. Single-pass 1-column `split-buffers` (1,025 NULLs then 2,049 B blob).
+        let rows_1col: Rowset = (0..1_026usize)
+            .map(|i| {
+                let val = if i == 1_025 {
+                    Value::from_blob(vec![7u8; 2_049])
+                } else {
+                    Value::Null
+                };
+                let rec = ImmutableRecord::from_values([val].iter(), 1)
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                ((i as u64).to_be_bytes().to_vec(), rec)
+            })
+            .collect();
+        check_split("split_1col_nulls_then_blob", &rows_1col);
+
+        // 3. Reverse order (8 cols: 2,049 B blob on row 0, then 1,025 NULLs colliding with val_cap).
+        let rows_rev: Rowset = (0..1_026usize)
+            .map(|i| {
+                let vals: Vec<Value> = (0..8)
+                    .map(|_| {
+                        if i == 0 {
+                            Value::from_blob(vec![7u8; 2_049])
+                        } else {
+                            Value::Null
+                        }
+                    })
+                    .collect();
+                let rec = ImmutableRecord::from_values(vals.iter(), vals.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                ((i as u64).to_be_bytes().to_vec(), rec)
+            })
+            .collect();
+        check_split("split_8col_blob_then_nulls", &rows_rev);
     }
 }
