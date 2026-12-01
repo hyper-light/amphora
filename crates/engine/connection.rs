@@ -982,31 +982,44 @@ struct BulkFallbackTarget<'a> {
     columns: &'a [&'a str],
     expected_width: usize,
     has_rowid: bool,
+    is_btree_table: bool,
 }
 
-/// Explicit transaction/savepoint ownership for [`Connection::bulk_insert_rows`] fallback paths.
-enum BulkFallbackTxnScope {
+enum BulkFallbackTxnKind {
     /// API opened its own transaction because the caller was in autocommit mode.
     OwnedTx,
     /// Caller already owned an explicit transaction; API opened a savepoint inside it.
     CallerSavepoint,
 }
 
+/// Explicit transaction/savepoint ownership for [`Connection::bulk_insert_rows`] fallback paths.
+struct BulkFallbackTxnScope {
+    kind: BulkFallbackTxnKind,
+    total_changes_before: i64,
+}
+
 impl BulkFallbackTxnScope {
     fn begin(conn: &Arc<Connection>) -> Result<Self> {
-        if conn.get_auto_commit() {
+        let total_changes_before = conn.total_changes();
+        let kind = if conn.get_auto_commit() {
             conn.execute("BEGIN")?;
-            Ok(Self::OwnedTx)
+            BulkFallbackTxnKind::OwnedTx
         } else {
             conn.execute("SAVEPOINT __amphora_bulk_insert_sp")?;
-            Ok(Self::CallerSavepoint)
-        }
+            BulkFallbackTxnKind::CallerSavepoint
+        };
+        Ok(Self {
+            kind,
+            total_changes_before,
+        })
     }
 
     fn commit(self, conn: &Arc<Connection>) -> Result<()> {
-        let res = match self {
-            Self::OwnedTx => conn.execute("COMMIT"),
-            Self::CallerSavepoint => conn.execute("RELEASE SAVEPOINT __amphora_bulk_insert_sp"),
+        let res = match self.kind {
+            BulkFallbackTxnKind::OwnedTx => conn.execute("COMMIT"),
+            BulkFallbackTxnKind::CallerSavepoint => {
+                conn.execute("RELEASE SAVEPOINT __amphora_bulk_insert_sp")
+            }
         };
         match res {
             Ok(()) => Ok(()),
@@ -1018,22 +1031,26 @@ impl BulkFallbackTxnScope {
     }
 
     fn rollback(self, conn: &Arc<Connection>) -> Result<()> {
-        let res = match self {
-            Self::OwnedTx => {
+        let res = match self.kind {
+            BulkFallbackTxnKind::OwnedTx => {
                 if !conn.get_auto_commit() {
-                    conn.execute("ROLLBACK")?;
+                    conn.execute("ROLLBACK")
+                } else {
+                    Ok(())
                 }
-                Ok(())
             }
-            Self::CallerSavepoint => {
+            BulkFallbackTxnKind::CallerSavepoint => {
                 if !conn.get_auto_commit() {
-                    conn.execute("ROLLBACK TO SAVEPOINT __amphora_bulk_insert_sp")?;
-                    conn.execute("RELEASE SAVEPOINT __amphora_bulk_insert_sp")?;
+                    conn.execute("ROLLBACK TO SAVEPOINT __amphora_bulk_insert_sp")
+                        .and_then(|()| conn.execute("RELEASE SAVEPOINT __amphora_bulk_insert_sp"))
+                } else {
+                    Ok(())
                 }
-                Ok(())
             }
         };
         conn.set_changes(0);
+        conn.total_changes
+            .store(self.total_changes_before, Ordering::SeqCst);
         res
     }
 }
@@ -3052,39 +3069,55 @@ impl Connection {
             BulkEligibility::Ineligible
         };
 
-        // Check MVCC mixed explicit + NULL rowids before committing to fast path.
+        let has_non_transactional_rowid = is_mvcc
+            || (self.versioned_for(database_id).is_some() && self.db.dialect().name() != "sqlite");
         let plan_opt = match eligibility {
             BulkEligibility::Eligible(plan) => {
-                let mixed_mvcc = is_mvcc && {
-                    let rowid_in_idx = match &plan.rowid_input {
-                        BulkRowidInput::ExplicitRowid { input_idx } => Some((*input_idx, false)),
-                        BulkRowidInput::RowidAlias {
-                            input_idx: Some(idx),
-                            forbids_null,
-                            ..
-                        } => Some((*idx, *forbids_null)),
-                        _ => None,
-                    };
-                    if let Some((idx, forbids_null)) = rowid_in_idx {
-                        if forbids_null {
-                            false
+                let (saw_explicit_rowid, saw_auto_rowid) = match &plan.rowid_input {
+                    BulkRowidInput::Auto => (false, true),
+                    BulkRowidInput::ExplicitRowid { input_idx } => {
+                        let mut saw_explicit = false;
+                        let mut saw_null = false;
+                        for row in rows {
+                            match row.as_ref().get(*input_idx) {
+                                Some(Value::Null) => saw_null = true,
+                                Some(_) => saw_explicit = true,
+                                None => {}
+                            }
+                        }
+                        (saw_explicit, saw_null)
+                    }
+                    BulkRowidInput::RowidAlias {
+                        input_idx: Some(idx),
+                        forbids_null,
+                        ..
+                    } => {
+                        if *forbids_null {
+                            (true, false)
                         } else {
                             let mut saw_explicit = false;
                             let mut saw_null = false;
                             for row in rows {
-                                match row.as_ref().get(idx) {
+                                match row.as_ref().get(*idx) {
                                     Some(Value::Null) => saw_null = true,
                                     Some(_) => saw_explicit = true,
                                     None => {}
                                 }
                             }
-                            saw_explicit && saw_null
+                            (saw_explicit, saw_null)
                         }
-                    } else {
-                        false
                     }
+                    BulkRowidInput::RowidAlias {
+                        input_idx: None, ..
+                    } => (true, false),
                 };
-                if mixed_mvcc {
+                let mixed_mvcc = is_mvcc && saw_explicit_rowid && saw_auto_rowid;
+                let has_stage2_conflict = plan.indices.iter().any(|idx| idx.unique)
+                    || (matches!(opts.fk_check_mode, crate::FkCheckMode::PerRow)
+                        && plan.child_fks.iter().any(|fk| !fk.deferred));
+                if mixed_mvcc
+                    || (has_non_transactional_rowid && saw_auto_rowid && has_stage2_conflict)
+                {
                     None
                 } else {
                     Some(plan)
@@ -3115,6 +3148,13 @@ impl Connection {
                 None,
                 ProgramBuilderOpts::new(num_cursors, 0, 0),
             );
+            if database_id == crate::MAIN_DB_ID {
+                program.write_target = Some(crate::row_changes::WriteTarget {
+                    counter: self.db.row_changes.counter(&plan.table.name),
+                    changes: self.db.row_changes.clone(),
+                    sign: 1,
+                });
+            }
             program.prologue();
             program.begin_write_on_database(database_id, target_schema.schema_version)?;
             emit_bulk_insert_program_body(
@@ -3150,6 +3190,7 @@ impl Connection {
                 columns: col_slice,
                 expected_width,
                 has_rowid,
+                is_btree_table: resolved_table.btree().is_some(),
             },
             rows,
             opts.fk_check_mode,
@@ -3276,6 +3317,14 @@ impl Connection {
         match run_res {
             Ok(total_inserted) => {
                 scope.commit(self)?;
+                if target.database_id == crate::MAIN_DB_ID && target.is_btree_table {
+                    crate::row_changes::WriteTarget {
+                        counter: self.db.row_changes.counter(target.table_name),
+                        changes: self.db.row_changes.clone(),
+                        sign: 1,
+                    }
+                    .fold(total_inserted);
+                }
                 self.set_changes(total_inserted);
                 let inserted_u64 = u64::try_from(total_inserted.max(0)).unwrap_or(0);
                 let last_rowid = if target.has_rowid && inserted_u64 > 0 {

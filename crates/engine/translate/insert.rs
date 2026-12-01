@@ -4617,8 +4617,12 @@ fn try_emit_bulk_insert(
         } => Some((*idx, *forbids_null)),
         _ => None,
     };
+    let has_non_transactional_rowid = ctx.is_mvcc
+        || (ctx.connection.versioned_for(ctx.database_id).is_some()
+            && ctx.connection.dialect().name() != "sqlite");
     let mut mvcc_saw_explicit_rowid = false;
     let mut mvcc_saw_nullable_rowid = false;
+    let mut saw_literal_auto_rowid = matches!(plan.rowid_input, BulkRowidInput::Auto);
 
     for row in rows {
         if row.len() != plan.input_width {
@@ -4629,14 +4633,17 @@ fn try_emit_bulk_insert(
                 return Ok(false);
             }
         }
-        if ctx.is_mvcc {
+        if has_non_transactional_rowid {
             if let Some((idx, forbids_null)) = rowid_in_idx {
                 if !forbids_null {
                     if let Some(expr) = row.get(idx) {
                         match expr.as_ref() {
                             Expr::Variable(_) => mvcc_saw_nullable_rowid = true,
                             other => match eval_pure_constant_expr(other) {
-                                Some(crate::Value::Null) => mvcc_saw_nullable_rowid = true,
+                                Some(crate::Value::Null) => {
+                                    mvcc_saw_nullable_rowid = true;
+                                    saw_literal_auto_rowid = true;
+                                }
                                 Some(_) => mvcc_saw_explicit_rowid = true,
                                 None => return Ok(false),
                             },
@@ -4647,6 +4654,12 @@ fn try_emit_bulk_insert(
         }
     }
     if ctx.is_mvcc && mvcc_saw_explicit_rowid && mvcc_saw_nullable_rowid {
+        return Ok(false);
+    }
+    if has_non_transactional_rowid
+        && saw_literal_auto_rowid
+        && plan.indices.iter().any(|idx| idx.unique)
+    {
         return Ok(false);
     }
 

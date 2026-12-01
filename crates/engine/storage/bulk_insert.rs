@@ -223,73 +223,56 @@ pub(crate) enum BulkEligibility {
 
 // --- Pure constant expression evaluation (non-recursive) ---
 
-/// Evaluates a pure SQL literal (with optional unary `+`/`-` and parentheses) to a `Value`.
-/// Returns `None` for any volatile literal (`CURRENT_TIMESTAMP`, etc.), column, function, or
-/// compound expression so callers fail closed.
+/// Evaluates a bare SQL literal (or a single direct unary `+`/`-` applied to a numeric or null
+/// literal, optionally wrapped in outer parentheses) to a `Value` matching
+/// `translate/expr/translator.rs` 1:1.
+///
+/// Nested unary signs (`-(-0x8000000000000000)`, `-(+9223372036854775808)`), parenthesized
+/// operands under unary `+/-`, hex overflow literals, volatile keywords, and compound expressions
+/// return `None` so callers fail closed to standard VDBE translation.
 pub(crate) fn eval_pure_constant_expr(expr: &Expr) -> Option<Value> {
     let mut cur = expr;
-    let mut neg_count: usize = 0;
-    let mut saw_unary_sign = false;
-    loop {
-        match cur {
-            Expr::Parenthesized(items) => {
-                if items.len() != 1 {
-                    return None;
-                }
-                cur = items.first()?;
-            }
-            Expr::Unary(UnaryOperator::Positive, inner) => {
-                saw_unary_sign = true;
-                cur = inner.as_ref();
-            }
-            Expr::Unary(UnaryOperator::Negative, inner) => {
-                saw_unary_sign = true;
-                neg_count = neg_count.checked_add(1)?;
-                cur = inner.as_ref();
-            }
-            Expr::Literal(lit) => {
-                let negate = neg_count % 2 == 1;
-                return eval_pure_literal(lit, negate, saw_unary_sign);
-            }
-            _ => return None,
+    while let Expr::Parenthesized(items) = cur {
+        if items.len() != 1 {
+            return None;
         }
+        cur = items.first()?;
     }
-}
 
-fn eval_pure_literal(lit: &Literal, negate: bool, saw_unary_sign: bool) -> Option<Value> {
-    match lit {
-        Literal::Numeric(raw) => {
-            if negate {
+    match cur {
+        Expr::Literal(lit) => eval_bare_literal(lit),
+        Expr::Unary(UnaryOperator::Positive, inner) => match inner.as_ref() {
+            Expr::Literal(lit @ (Literal::Numeric(_) | Literal::Null)) => eval_bare_literal(lit),
+            _ => None,
+        },
+        Expr::Unary(UnaryOperator::Negative, inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Numeric(raw)) => {
                 // Match translator.rs UnaryOperator::Negative so `-9223372036854775808` becomes
-                // exact `i64::MIN` instead of promoting through `f64`.
+                // exact `i64::MIN` and `-0x8000000000000000` fails closed to standard ParseError.
                 let mut prefixed = String::new();
                 let needed = raw.len().checked_add(1)?;
                 prefixed.try_reserve_exact(needed).ok()?;
                 prefixed.push('-');
                 prefixed.push_str(raw);
                 parse_numeric_literal(&prefixed).ok()
-            } else {
-                parse_numeric_literal(raw).ok()
             }
-        }
-        Literal::String(s) => {
-            if saw_unary_sign {
-                return None;
-            }
-            Some(Value::from_text(sanitize_string(s)))
-        }
+            Expr::Literal(Literal::Null) => Some(Value::Null),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn eval_bare_literal(lit: &Literal) -> Option<Value> {
+    match lit {
+        Literal::Numeric(raw) => parse_numeric_literal(raw).ok(),
+        Literal::String(s) => Some(Value::from_text(sanitize_string(s))),
         Literal::Blob(s) => {
-            if saw_unary_sign {
-                return None;
-            }
             let bytes = ast::blob_literal_bytes(s).try_collect().ok()?;
             Some(Value::Blob(bytes))
         }
         Literal::Null => Some(Value::Null),
-        Literal::True => {
-            let v = if negate { -1_i64 } else { 1_i64 };
-            Some(Value::from_i64(v))
-        }
+        Literal::True => Some(Value::from_i64(1)),
         Literal::False => Some(Value::from_i64(0)),
         // Volatile date/time keywords and non-value keywords must fail closed.
         Literal::CurrentDate
@@ -541,6 +524,11 @@ fn compile_check_constraint(check: &CheckConstraint, table: &BTreeTable) -> Opti
                         stack.push(CompileTask::Visit(inner.as_ref()));
                     }
                     Expr::Unary(op, inner) => {
+                        if matches!(op, UnaryOperator::Negative)
+                            && matches!(inner.as_ref(), Expr::Literal(Literal::Numeric(_)))
+                        {
+                            return None;
+                        }
                         let emit_op = match op {
                             UnaryOperator::Positive => None,
                             UnaryOperator::Negative => Some(CheckOp::UnaryNeg),
@@ -1493,6 +1481,19 @@ enum BulkExecPhase {
     Finalize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoRowidSource {
+    Unprobed,
+    DialectNextRowid,
+    MvccAllocator,
+    TableMax,
+}
+
+enum AutoRowidOutcome {
+    Assigned(i64),
+    Paused,
+}
+
 #[derive(Debug)]
 pub(crate) struct OpBulkInsertState {
     table_cursor_id: CursorID,
@@ -1509,10 +1510,8 @@ pub(crate) struct OpBulkInsertState {
     rowids: Vec<i64>,
     /// Running max rowid discovered from the table cursor when auto-generating rowids.
     running_max: Option<i64>,
-    /// True when `PostgresDialect` on `VersionedCursor` numbers auto rowids via `next_rowid`.
-    use_dialect_next_rowid: bool,
-    /// True once the initial `dialect.next_rowid` value cached in `running_max` has been consumed.
-    dialect_first_used: bool,
+    /// Auto-rowid allocation backend probed lazily on the first row needing an auto rowid.
+    auto_rowid_source: AutoRowidSource,
     /// Prefix length `0..active_len` still eligible to participate in Stage 2 checks.
     active_len: usize,
     /// Sorted row indices (`0..active_len`) for table insertion (ascending `rowid`).
@@ -1529,7 +1528,7 @@ pub(crate) struct OpBulkInsertState {
     check_stack: Vec<Value>,
     /// Scratch buffer for row values when building table/index/FK records.
     scratch_vals: Vec<Value>,
-    /// Row index where Stage 1 paused to resolve a random rowid (`i64::MAX` overflow fallback).
+    /// Row index where Stage 1 paused to probe auto-rowid source or resolve a random rowid.
     stage1_resume_row: usize,
     /// Tracks whether `MvCursor::start_new_rowid()` currently holds the allocator lock.
     holding_mvcc_rowid_lock: bool,
@@ -1547,8 +1546,7 @@ impl OpBulkInsertState {
             raw_rowids: Vec::new(),
             rowids: Vec::new(),
             running_max: None,
-            use_dialect_next_rowid: false,
-            dialect_first_used: false,
+            auto_rowid_source: AutoRowidSource::Unprobed,
             active_len: 0,
             table_order: Vec::new(),
             index_orders: Vec::new(),
@@ -1888,8 +1886,6 @@ impl OpBulkInsertState {
                 .map_err(|_| LimboError::OutOfMemory)?;
         }
 
-        let mut any_needs_auto_rowid = matches!(data.rowid_input, BulkRowidInput::Auto);
-
         match (&data.source, direct_values) {
             (BulkBatchSource::Template { cells, .. }, None) => {
                 for row_idx in 0..num_rows {
@@ -1930,10 +1926,9 @@ impl OpBulkInsertState {
                             BulkRowidInput::RowidAlias {
                                 input_idx,
                                 default_value,
-                                forbids_null,
                                 ..
                             } => {
-                                let val = if let Some(in_idx) = input_idx {
+                                if let Some(in_idx) = input_idx {
                                     let src_idx = row_base
                                         .checked_add(*in_idx)
                                         .ok_or(LimboError::OutOfMemory)?;
@@ -1944,19 +1939,10 @@ impl OpBulkInsertState {
                                     }
                                 } else {
                                     default_value.clone()
-                                };
-                                if matches!(val, Value::Null) && !*forbids_null {
-                                    any_needs_auto_rowid = true;
                                 }
-                                val
                             }
                             BulkRowidInput::Auto => Value::Null,
                         };
-                        if matches!(data.rowid_input, BulkRowidInput::ExplicitRowid { .. })
-                            && matches!(raw_rid, Value::Null)
-                        {
-                            any_needs_auto_rowid = true;
-                        }
                         self.raw_rowids.push(raw_rid);
                     }
                 }
@@ -1997,10 +1983,9 @@ impl OpBulkInsertState {
                             BulkRowidInput::RowidAlias {
                                 input_idx,
                                 default_value,
-                                forbids_null,
                                 ..
                             } => {
-                                let val = if let Some(in_idx) = input_idx {
+                                if let Some(in_idx) = input_idx {
                                     let src_idx = row_base
                                         .checked_add(*in_idx)
                                         .ok_or(LimboError::OutOfMemory)?;
@@ -2012,19 +1997,10 @@ impl OpBulkInsertState {
                                     std::mem::replace(cell, Value::Null)
                                 } else {
                                     default_value.clone()
-                                };
-                                if matches!(val, Value::Null) && !*forbids_null {
-                                    any_needs_auto_rowid = true;
                                 }
-                                val
                             }
                             BulkRowidInput::Auto => Value::Null,
                         };
-                        if matches!(data.rowid_input, BulkRowidInput::ExplicitRowid { .. })
-                            && matches!(raw_rid, Value::Null)
-                        {
-                            any_needs_auto_rowid = true;
-                        }
                         self.raw_rowids.push(raw_rid);
                     }
                 }
@@ -2040,13 +2016,9 @@ impl OpBulkInsertState {
         self.rowids
             .try_reserve_exact(num_rows)
             .map_err(|_| LimboError::OutOfMemory)?;
+        self.auto_rowid_source = AutoRowidSource::Unprobed;
         self.stage1_resume_row = 0;
-
-        if any_needs_auto_rowid {
-            self.phase = BulkExecPhase::FetchInitialMaxRowid(MaxRowidStep::Start);
-        } else {
-            self.phase = BulkExecPhase::PrepareAndSort;
-        }
+        self.phase = BulkExecPhase::PrepareAndSort;
         Ok(())
     }
 
@@ -2063,7 +2035,7 @@ impl OpBulkInsertState {
             .is_some();
         match step {
             MaxRowidStep::Start => {
-                // Check VersionedCursor + dialect.next_rowid first (matches op_new_rowid).
+                // Probe VersionedCursor + dialect.next_rowid first (matches op_new_rowid).
                 let cursor_slot = state
                     .cursors
                     .get_mut(data.table_cursor_id)
@@ -2081,8 +2053,9 @@ impl OpBulkInsertState {
                         .dialect()
                         .next_rowid(root_page, &mut || versioned.largest_rowid())?
                     {
-                        self.use_dialect_next_rowid = true;
+                        self.auto_rowid_source = AutoRowidSource::DialectNextRowid;
                         self.running_max = Some(first);
+                        self.rowids.push(first);
                         self.phase = BulkExecPhase::PrepareAndSort;
                         return Ok(IOResult::Done(()));
                     }
@@ -2109,37 +2082,22 @@ impl OpBulkInsertState {
                                     });
                                 return Ok(IOResult::Done(()));
                             }
-                            IOResult::Done(NextRowidResult::Next {
-                                new_rowid,
-                                prev_rowid,
-                            }) => {
-                                if matches!(data.rowid_input, BulkRowidInput::Auto) {
-                                    // Pre-allocate all remaining auto rowids from the MVCC allocator.
-                                    self.rowids.push(new_rowid);
-                                    for _ in 1..self.num_rows {
-                                        let Some((next, _)) = mvcc_cursor.allocate_next_rowid()
-                                        else {
-                                            mvcc_cursor.end_new_rowid();
-                                            self.running_max = Some(i64::MAX);
-                                            self.phase = BulkExecPhase::PrepareAndSort;
-                                            return Ok(IOResult::Done(()));
-                                        };
-                                        self.rowids.push(next);
-                                    }
-                                    mvcc_cursor.end_new_rowid();
-                                    self.phase = BulkExecPhase::PrepareAndSort;
-                                    return Ok(IOResult::Done(()));
-                                } else {
-                                    mvcc_cursor.end_new_rowid();
-                                    self.running_max = prev_rowid;
-                                    self.phase = BulkExecPhase::PrepareAndSort;
-                                    return Ok(IOResult::Done(()));
-                                }
+                            IOResult::Done(NextRowidResult::Next { new_rowid, .. }) => {
+                                mvcc_cursor.end_new_rowid();
+                                self.auto_rowid_source = AutoRowidSource::MvccAllocator;
+                                self.rowids.push(new_rowid);
+                                self.phase = BulkExecPhase::PrepareAndSort;
+                                return Ok(IOResult::Done(()));
                             }
                             IOResult::Done(NextRowidResult::FindRandom) => {
                                 mvcc_cursor.end_new_rowid();
+                                self.auto_rowid_source = AutoRowidSource::MvccAllocator;
                                 self.running_max = Some(i64::MAX);
-                                self.phase = BulkExecPhase::PrepareAndSort;
+                                self.phase = BulkExecPhase::AssignRandomRowid {
+                                    row_idx: self.stage1_resume_row,
+                                    attempts: 0,
+                                    candidate: None,
+                                };
                                 return Ok(IOResult::Done(()));
                             }
                         }
@@ -2189,41 +2147,69 @@ impl OpBulkInsertState {
                     }
                 };
                 if init_mvcc_allocator {
-                    let cursor_slot = state
-                        .cursors
-                        .get_mut(data.table_cursor_id)
-                        .and_then(|c| c.as_mut());
-                    let Some(cursor) = cursor_slot else {
-                        return Err(LimboError::InternalError(
-                            "bulk insert table cursor missing".into(),
-                        ));
-                    };
-                    let btree = cursor.as_btree_mut() as &mut dyn Any;
-                    if let Some(mvcc_cursor) = btree.downcast_mut::<MvCursor>() {
+                    let first = {
+                        let cursor_slot = state
+                            .cursors
+                            .get_mut(data.table_cursor_id)
+                            .and_then(|c| c.as_mut());
+                        let Some(cursor) = cursor_slot else {
+                            return Err(LimboError::InternalError(
+                                "bulk insert table cursor missing".into(),
+                            ));
+                        };
+                        let btree = cursor.as_btree_mut() as &mut dyn Any;
+                        let Some(mvcc_cursor) = btree.downcast_mut::<MvCursor>() else {
+                            return Err(LimboError::InternalError(
+                                "bulk insert expected MvCursor for allocator init".into(),
+                            ));
+                        };
                         mvcc_cursor.initialize_max_rowid(current_max)?;
-                        if matches!(data.rowid_input, BulkRowidInput::Auto) {
-                            let mut all_allocated = true;
-                            for _ in 0..self.num_rows {
-                                match mvcc_cursor.allocate_next_rowid() {
-                                    Some((next, _)) => self.rowids.push(next),
-                                    None => {
-                                        all_allocated = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            self.release_mvcc_rowid_lock(state, data.table_cursor_id);
-                            if !all_allocated {
-                                self.running_max = Some(i64::MAX);
-                            }
+                        mvcc_cursor.allocate_next_rowid()
+                    };
+                    self.release_mvcc_rowid_lock(state, data.table_cursor_id);
+                    self.auto_rowid_source = AutoRowidSource::MvccAllocator;
+                    match first {
+                        Some((rid, _)) => {
+                            self.rowids.push(rid);
                             self.phase = BulkExecPhase::PrepareAndSort;
-                            return Ok(IOResult::Done(()));
+                        }
+                        None => {
+                            self.running_max = Some(i64::MAX);
+                            self.phase = BulkExecPhase::AssignRandomRowid {
+                                row_idx: self.stage1_resume_row,
+                                attempts: 0,
+                                candidate: None,
+                            };
                         }
                     }
-                    self.release_mvcc_rowid_lock(state, data.table_cursor_id);
+                    return Ok(IOResult::Done(()));
                 }
-                self.running_max = current_max;
-                self.phase = BulkExecPhase::PrepareAndSort;
+                self.running_max = match (self.running_max, current_max) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                self.auto_rowid_source = AutoRowidSource::TableMax;
+                match self.running_max {
+                    None => {
+                        self.running_max = Some(1);
+                        self.rowids.push(1);
+                        self.phase = BulkExecPhase::PrepareAndSort;
+                    }
+                    Some(max) => match max.checked_add(1) {
+                        Some(next) => {
+                            self.running_max = Some(next);
+                            self.rowids.push(next);
+                            self.phase = BulkExecPhase::PrepareAndSort;
+                        }
+                        None => {
+                            self.phase = BulkExecPhase::AssignRandomRowid {
+                                row_idx: self.stage1_resume_row,
+                                attempts: 0,
+                                candidate: None,
+                            };
+                        }
+                    },
+                }
                 Ok(IOResult::Done(()))
             }
         }
@@ -2238,62 +2224,42 @@ impl OpBulkInsertState {
         let digits = program.connection.fp_digits();
         let ignore_checks = program.connection.check_constraints_ignored();
 
-        // Stage 1: Arrival-order affinity conversion, rowid assignment, NOT NULL, and CHECK.
+        // Stage 1: Arrival-order affinity conversion, lazy per-row rowid assignment, NOT NULL, CHECK.
         let start_row = self.stage1_resume_row;
         for row_idx in start_row..self.num_rows {
             Self::check_interrupted(program)?;
 
-            // 1. Apply column affinities to stored (non-rowid-alias) columns first.
-            {
-                let row_vals = self.row_slice_mut(row_idx)?;
-                for (val, col) in row_vals.iter_mut().zip(data.columns.iter()) {
-                    if !col.is_rowid_alias {
-                        apply_affinity_value(val, col.affinity, digits);
-                    }
-                }
-            }
-
-            // 2. Assign / validate rowid (matches translate/insert.rs order: before column NOT NULL).
             let rowid = if row_idx < self.rowids.len() {
                 *self.rowids.get(row_idx).ok_or_else(|| {
-                    LimboError::InternalError("bulk insert preallocated rowid missing".into())
+                    LimboError::InternalError("bulk insert resumed rowid missing".into())
                 })?
             } else {
+                // 1. Apply column affinities to stored (non-rowid-alias) columns once per row.
+                {
+                    let row_vals = self.row_slice_mut(row_idx)?;
+                    for (val, col) in row_vals.iter_mut().zip(data.columns.iter()) {
+                        if !col.is_rowid_alias {
+                            apply_affinity_value(val, col.affinity, digits);
+                        }
+                    }
+                }
+
+                // 2. Assign / validate rowid (matches translate/insert.rs order: before column NOT NULL).
                 match &data.rowid_input {
                     BulkRowidInput::Auto => {
-                        match self.allocate_sequential_rowid(program, state, data)? {
-                            Some(rid) => {
-                                self.rowids.push(rid);
-                                rid
-                            }
-                            None => {
-                                self.stage1_resume_row = row_idx;
-                                self.phase = BulkExecPhase::AssignRandomRowid {
-                                    row_idx,
-                                    attempts: 0,
-                                    candidate: None,
-                                };
-                                return Ok(());
-                            }
+                        match self.allocate_auto_rowid_or_pause(program, state, data, row_idx)? {
+                            AutoRowidOutcome::Assigned(rid) => rid,
+                            AutoRowidOutcome::Paused => return Ok(()),
                         }
                     }
                     BulkRowidInput::ExplicitRowid { .. } => {
                         let raw = self.raw_rowids.get(row_idx).cloned().unwrap_or(Value::Null);
                         if matches!(raw, Value::Null) {
-                            match self.allocate_sequential_rowid(program, state, data)? {
-                                Some(rid) => {
-                                    self.rowids.push(rid);
-                                    rid
-                                }
-                                None => {
-                                    self.stage1_resume_row = row_idx;
-                                    self.phase = BulkExecPhase::AssignRandomRowid {
-                                        row_idx,
-                                        attempts: 0,
-                                        candidate: None,
-                                    };
-                                    return Ok(());
-                                }
+                            match self
+                                .allocate_auto_rowid_or_pause(program, state, data, row_idx)?
+                            {
+                                AutoRowidOutcome::Assigned(rid) => rid,
+                                AutoRowidOutcome::Paused => return Ok(()),
                             }
                         } else if let Some(int_rid) = coerce_value_to_integer(&raw) {
                             self.running_max =
@@ -2331,20 +2297,11 @@ impl OpBulkInsertState {
                                 self.active_len = row_idx;
                                 break;
                             }
-                            match self.allocate_sequential_rowid(program, state, data)? {
-                                Some(rid) => {
-                                    self.rowids.push(rid);
-                                    rid
-                                }
-                                None => {
-                                    self.stage1_resume_row = row_idx;
-                                    self.phase = BulkExecPhase::AssignRandomRowid {
-                                        row_idx,
-                                        attempts: 0,
-                                        candidate: None,
-                                    };
-                                    return Ok(());
-                                }
+                            match self
+                                .allocate_auto_rowid_or_pause(program, state, data, row_idx)?
+                            {
+                                AutoRowidOutcome::Assigned(rid) => rid,
+                                AutoRowidOutcome::Paused => return Ok(()),
                             }
                         } else if let Some(int_rid) = coerce_value_to_integer(&raw) {
                             self.running_max =
@@ -2562,53 +2519,103 @@ impl OpBulkInsertState {
         Ok(())
     }
 
-    fn allocate_sequential_rowid(
+    fn allocate_auto_rowid_or_pause(
         &mut self,
         program: &Program,
         state: &mut ProgramState,
         data: &BulkInsertData,
-    ) -> Result<Option<i64>> {
-        if self.use_dialect_next_rowid {
-            if !self.dialect_first_used {
-                self.dialect_first_used = true;
-                if let Some(first) = self.running_max {
-                    return Ok(Some(first));
-                }
+        row_idx: usize,
+    ) -> Result<AutoRowidOutcome> {
+        match self.auto_rowid_source {
+            AutoRowidSource::Unprobed => {
+                self.stage1_resume_row = row_idx;
+                self.phase = BulkExecPhase::FetchInitialMaxRowid(MaxRowidStep::Start);
+                Ok(AutoRowidOutcome::Paused)
             }
-            let cursor_slot = state
-                .cursors
-                .get_mut(data.table_cursor_id)
-                .and_then(|c| c.as_mut());
-            let Some(cursor) = cursor_slot else {
-                return Err(LimboError::InternalError(
-                    "bulk insert table cursor missing".into(),
-                ));
-            };
-            let btree = cursor.as_btree_mut() as &mut dyn Any;
-            if let Some(versioned) = btree.downcast_mut::<VersionedCursor>() {
+            AutoRowidSource::DialectNextRowid => {
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(data.table_cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert table cursor missing".into(),
+                    ));
+                };
+                let btree = cursor.as_btree_mut() as &mut dyn Any;
+                let Some(versioned) = btree.downcast_mut::<VersionedCursor>() else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert expected VersionedCursor for dialect next_rowid".into(),
+                    ));
+                };
                 let root_page = versioned.root_page();
-                if let Some(next) = program
+                let Some(next) = program
                     .connection
                     .dialect()
                     .next_rowid(root_page, &mut || versioned.largest_rowid())?
-                {
-                    self.running_max = Some(next);
-                    return Ok(Some(next));
+                else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert dialect next_rowid returned None unexpectedly".into(),
+                    ));
+                };
+                self.running_max = Some(next);
+                self.rowids.push(next);
+                Ok(AutoRowidOutcome::Assigned(next))
+            }
+            AutoRowidSource::MvccAllocator => {
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(data.table_cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert table cursor missing".into(),
+                    ));
+                };
+                let btree = cursor.as_btree_mut() as &mut dyn Any;
+                let Some(mvcc_cursor) = btree.downcast_mut::<MvCursor>() else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert expected MvCursor for MVCC rowid allocation".into(),
+                    ));
+                };
+                match mvcc_cursor.allocate_next_rowid() {
+                    Some((next, _)) => {
+                        self.rowids.push(next);
+                        Ok(AutoRowidOutcome::Assigned(next))
+                    }
+                    None => {
+                        self.stage1_resume_row = row_idx;
+                        self.phase = BulkExecPhase::AssignRandomRowid {
+                            row_idx,
+                            attempts: 0,
+                            candidate: None,
+                        };
+                        Ok(AutoRowidOutcome::Paused)
+                    }
                 }
             }
-        }
-        match self.running_max {
-            None => {
-                self.running_max = Some(1);
-                Ok(Some(1))
-            }
-            Some(max) => match max.checked_add(1) {
-                Some(next) => {
-                    self.running_max = Some(next);
-                    Ok(Some(next))
+            AutoRowidSource::TableMax => {
+                let next_opt = match self.running_max {
+                    None => Some(1),
+                    Some(max) => max.checked_add(1),
+                };
+                match next_opt {
+                    Some(next) => {
+                        self.running_max = Some(next);
+                        self.rowids.push(next);
+                        Ok(AutoRowidOutcome::Assigned(next))
+                    }
+                    None => {
+                        self.stage1_resume_row = row_idx;
+                        self.phase = BulkExecPhase::AssignRandomRowid {
+                            row_idx,
+                            attempts: 0,
+                            candidate: None,
+                        };
+                        Ok(AutoRowidOutcome::Paused)
+                    }
                 }
-                None => Ok(None),
-            },
+            }
         }
     }
 

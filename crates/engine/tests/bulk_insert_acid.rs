@@ -2107,3 +2107,655 @@ fn r2_omitted_pk_default_failed_last_insert_rowid_and_many_index_capacity() {
         }
     }
 }
+
+/// Do: insert 4 seed rows, run `ANALYZE`, prepare a `SELECT`, and insert 36 more rows via SQL
+/// `BulkInsert`, eligible `Connection::bulk_insert_rows` (`used_fast_path == true`), and fallback
+/// `Connection::bulk_insert_rows` (`used_fast_path == false`, both `PostBatch` and `PerRow`),
+/// plus rolled-back failing batches across WAL, PagerMvcc, and Versioned storage.
+/// Expect: failed/rolled-back batches leave `changes_since_analyze("t") == 0`; successful batches
+/// bump `changes_since_analyze("t") == 36` in one fold, trigger prepared-statement reprepare, and
+/// update `EXPLAIN QUERY PLAN FORMAT=JSON` `output_rows` from `4` to `40`.
+#[test]
+fn r3_bulk_insert_updates_changes_since_analyze_and_planner_estimates() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        SqlBulk,
+        ApiFastPath,
+        ApiFallbackPostBatch,
+        ApiFallbackPerRow,
+    }
+
+    for mode in STORAGE_MODES {
+        for case in [
+            Case::SqlBulk,
+            Case::ApiFastPath,
+            Case::ApiFallbackPostBatch,
+            Case::ApiFallbackPerRow,
+        ] {
+            let ctx = format!("{mode:?}/{case:?}");
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4)")
+                .unwrap();
+            conn.execute("ANALYZE").unwrap();
+            if matches!(case, Case::ApiFallbackPostBatch | Case::ApiFallbackPerRow) {
+                conn.execute("CREATE INDEX p ON t(v) WHERE v > 0").unwrap();
+            }
+            assert_eq!(conn.changes_since_analyze("t"), 0, "{ctx}: post-ANALYZE");
+
+            let mut sel = conn.prepare("SELECT count(*) FROM t WHERE v > 0").unwrap();
+            let init_q = sel.run_collect_rows().unwrap();
+            assert_rows_typed(&init_q, &[vec![int(4)]], &format!("{ctx}: initial count"));
+            sel.reset().unwrap();
+
+            // Rolled-back failing batch (row 0 valid, row 1 collides on PK 1) must NOT bump
+            // `changes_since_analyze("t")`.
+            let bad_batch = vec![[int(500), int(500)], [int(1), int(1)]];
+            match case {
+                Case::SqlBulk => {
+                    let err = conn
+                        .execute("INSERT INTO t VALUES (500, 500), (1, 1)")
+                        .unwrap_err();
+                    assert_unique_err(err, "t.id", &format!("{ctx}: bad sql batch"));
+                }
+                Case::ApiFastPath | Case::ApiFallbackPostBatch => {
+                    let err = conn
+                        .bulk_insert_rows("t", None, &bad_batch, BulkInsertOpts::default())
+                        .unwrap_err();
+                    assert_unique_err(err, "t.id", &format!("{ctx}: bad api postbatch"));
+                }
+                Case::ApiFallbackPerRow => {
+                    let err = conn
+                        .bulk_insert_rows(
+                            "t",
+                            None,
+                            &bad_batch,
+                            BulkInsertOpts {
+                                fk_check_mode: FkCheckMode::PerRow,
+                            },
+                        )
+                        .unwrap_err();
+                    assert_unique_err(err, "t.id", &format!("{ctx}: bad api perrow"));
+                }
+            }
+            assert_eq!(
+                conn.changes_since_analyze("t"),
+                0,
+                "{ctx}: rolled-back batch must not bump changes_since_analyze"
+            );
+
+            let folds_before = conn.row_change_folds();
+            let batch: Vec<[Value; 2]> = (5_i64..=40).map(|i| [int(i), int(i)]).collect();
+            match case {
+                Case::SqlBulk => {
+                    let values: Vec<String> = (5_i64..=40).map(|i| format!("({i},{i})")).collect();
+                    let sql = format!("INSERT INTO t VALUES {}", values.join(","));
+                    assert!(
+                        explain_has_bulk_insert(conn, &sql),
+                        "{ctx}: SQL INSERT must emit BulkInsert"
+                    );
+                    conn.execute(&sql).unwrap();
+                }
+                Case::ApiFastPath => {
+                    let out = conn
+                        .bulk_insert_rows("t", None, &batch, BulkInsertOpts::default())
+                        .unwrap();
+                    assert!(out.used_fast_path, "{ctx}");
+                    assert_eq!(out.rows_inserted, 36, "{ctx}");
+                }
+                Case::ApiFallbackPostBatch => {
+                    let out = conn
+                        .bulk_insert_rows("t", None, &batch, BulkInsertOpts::default())
+                        .unwrap();
+                    assert!(!out.used_fast_path, "{ctx}");
+                    assert_eq!(out.rows_inserted, 36, "{ctx}");
+                }
+                Case::ApiFallbackPerRow => {
+                    let out = conn
+                        .bulk_insert_rows(
+                            "t",
+                            None,
+                            &batch,
+                            BulkInsertOpts {
+                                fk_check_mode: FkCheckMode::PerRow,
+                            },
+                        )
+                        .unwrap();
+                    assert!(!out.used_fast_path, "{ctx}");
+                    assert_eq!(out.rows_inserted, 36, "{ctx}");
+                }
+            }
+
+            assert_eq!(
+                conn.changes_since_analyze("t"),
+                36,
+                "{ctx}: changes_since_analyze must reflect 36 inserted rows"
+            );
+            assert_eq!(
+                conn.row_change_folds(),
+                folds_before + 1,
+                "{ctx}: batch must fold row changes once"
+            );
+
+            let q = sel.run_collect_rows().unwrap();
+            assert_rows_typed(&q, &[vec![int(40)]], &format!("{ctx}: count after insert"));
+            assert!(
+                sel.metrics().reprepares >= 1,
+                "{ctx}: prepared SELECT must reprepare after table moved from 4 to 40 rows, got {}",
+                sel.metrics().reprepares
+            );
+
+            let plan_rows = query(conn, "EXPLAIN QUERY PLAN FORMAT=JSON SELECT id FROM t");
+            let plan_json = match &plan_rows[0][0] {
+                Value::Text(t) => t.as_str().to_string(),
+                other => panic!("{ctx}: expected JSON plan text, got {other:?}"),
+            };
+            assert!(
+                plan_json.contains("\"output_rows\":40"),
+                "{ctx}: planner JSON must estimate output_rows:40, got {plan_json}"
+            );
+            assert_integrity_ok(conn, &ctx);
+        }
+    }
+}
+
+/// Do: fail auto-rowid multi-row `INSERT` and `Connection::bulk_insert_rows` batches at row 0 and
+/// row 1 (`NOT NULL`, `CHECK`, `UNIQUE`, and `PerRow` `FK`) with trailing unvisited rows across
+/// WAL, PagerMvcc, and Versioned storage and SQLite 3.54.1 / PostgreSQL 19 dialects.
+/// Expect: subsequent auto-rowid `INSERT` allocates the EXACT same next `rowid` as an equivalent
+/// single-row / prefix-only failure — trailing unvisited rows NEVER consume MVCC or dialect rowids.
+#[test]
+fn r3_mvcc_and_all_modes_abort_does_not_burn_trailing_auto_rowids() {
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("{dialect:?}/{mode:?}");
+
+            // 1. NOT NULL failure at row 0: single-row vs 3-row SQL BulkInsert vs 3-row API.
+            let run_nn = |kind: &str| -> i64 {
+                let db = open_db(dialect, mode);
+                let conn = &db.conn;
+                conn.execute("CREATE TABLE t(v INTEGER NOT NULL)").unwrap();
+                conn.execute("INSERT INTO t VALUES (11)").unwrap();
+                match kind {
+                    "single" => {
+                        let err = conn.execute("INSERT INTO t VALUES (NULL)").unwrap_err();
+                        assert_not_null_err(err, "t.v", &format!("{ctx}/{kind}"));
+                    }
+                    "sql_row0" => {
+                        let sql = "INSERT INTO t VALUES (NULL), (13), (14)";
+                        assert!(
+                            explain_has_bulk_insert(conn, sql),
+                            "{ctx}/{kind}: NOT NULL table keeps BulkInsert fast path"
+                        );
+                        let err = conn.execute(sql).unwrap_err();
+                        assert_not_null_err(err, "t.v", &format!("{ctx}/{kind}"));
+                    }
+                    "api_row0" => {
+                        let err = conn
+                            .bulk_insert_rows(
+                                "t",
+                                None,
+                                &[[Value::Null], [int(13)], [int(14)]],
+                                BulkInsertOpts::default(),
+                            )
+                            .unwrap_err();
+                        assert_not_null_err(err, "t.v", &format!("{ctx}/{kind}"));
+                    }
+                    "prefix_row1" => {
+                        conn.execute("BEGIN").unwrap();
+                        conn.execute("INSERT INTO t VALUES (12)").unwrap();
+                        let err = conn.execute("INSERT INTO t VALUES (NULL)").unwrap_err();
+                        assert_not_null_err(err, "t.v", &format!("{ctx}/{kind}"));
+                        conn.execute("ROLLBACK").unwrap();
+                    }
+                    "sql_row1" => {
+                        let sql = "INSERT INTO t VALUES (12), (NULL), (14)";
+                        assert!(
+                            explain_has_bulk_insert(conn, sql),
+                            "{ctx}/{kind}: NOT NULL table keeps BulkInsert fast path"
+                        );
+                        let err = conn.execute(sql).unwrap_err();
+                        assert_not_null_err(err, "t.v", &format!("{ctx}/{kind}"));
+                    }
+                    "api_row1" => {
+                        let err = conn
+                            .bulk_insert_rows(
+                                "t",
+                                None,
+                                &[[int(12)], [Value::Null], [int(14)]],
+                                BulkInsertOpts::default(),
+                            )
+                            .unwrap_err();
+                        assert_not_null_err(err, "t.v", &format!("{ctx}/{kind}"));
+                    }
+                    _ => unreachable!(),
+                }
+                conn.execute("INSERT INTO t VALUES (15)").unwrap();
+                scalar_i64(conn, "SELECT rowid FROM t WHERE v = 15")
+            };
+
+            let single_nn = run_nn("single");
+            assert_eq!(
+                run_nn("sql_row0"),
+                single_nn,
+                "{ctx}: SQL row-0 NOT NULL must match single-row next rowid"
+            );
+            assert_eq!(
+                run_nn("api_row0"),
+                single_nn,
+                "{ctx}: API row-0 NOT NULL must match single-row next rowid"
+            );
+            let prefix_row1_nn = run_nn("prefix_row1");
+            assert_eq!(
+                run_nn("sql_row1"),
+                prefix_row1_nn,
+                "{ctx}: SQL row-1 NOT NULL must match 2-row prefix next rowid"
+            );
+            assert_eq!(
+                run_nn("api_row1"),
+                prefix_row1_nn,
+                "{ctx}: API row-1 NOT NULL must match 2-row prefix next rowid"
+            );
+            if matches!(mode, StorageMode::PagerMvcc) {
+                assert_eq!(single_nn, 3, "{ctx}: MVCC row-0 NOT NULL next rowid");
+                assert_eq!(prefix_row1_nn, 4, "{ctx}: MVCC row-1 NOT NULL next rowid");
+            }
+
+            // 2. CHECK failure at row 0: single-row vs 3-row SQL BulkInsert.
+            let run_chk = |multi: bool| -> i64 {
+                let db = open_db(dialect, mode);
+                let conn = &db.conn;
+                conn.execute("CREATE TABLE c(v INTEGER CHECK (v > 0))")
+                    .unwrap();
+                conn.execute("INSERT INTO c VALUES (11)").unwrap();
+                let sql = if multi {
+                    "INSERT INTO c VALUES (-1), (13), (14)"
+                } else {
+                    "INSERT INTO c VALUES (-1)"
+                };
+                if multi {
+                    assert!(
+                        explain_has_bulk_insert(conn, sql),
+                        "{ctx}: CHECK table keeps BulkInsert fast path"
+                    );
+                }
+                let err = conn.execute(sql).unwrap_err();
+                assert_check_err(err, "v > 0", &format!("{ctx}/chk multi={multi}"));
+                conn.execute("INSERT INTO c VALUES (15)").unwrap();
+                scalar_i64(conn, "SELECT rowid FROM c WHERE v = 15")
+            };
+            assert_eq!(
+                run_chk(true),
+                run_chk(false),
+                "{ctx}: row-0 CHECK failure must not burn trailing auto rowids"
+            );
+
+            // 3. Secondary UNIQUE failure at row 0 (existing conflict) and row 1 (intra-batch).
+            let run_uniq = |kind: &str| -> i64 {
+                let db = open_db(dialect, mode);
+                let conn = &db.conn;
+                conn.execute("CREATE TABLE u(k INTEGER UNIQUE, v INTEGER)")
+                    .unwrap();
+                conn.execute("INSERT INTO u VALUES (10, 1)").unwrap();
+                match kind {
+                    "single_r0" => {
+                        let err = conn.execute("INSERT INTO u VALUES (10, 2)").unwrap_err();
+                        assert_unique_err(err, "u.k", &format!("{ctx}/{kind}"));
+                    }
+                    "sql_r0" => {
+                        let err = conn
+                            .execute("INSERT INTO u VALUES (10, 2), (20, 3), (30, 4)")
+                            .unwrap_err();
+                        assert_unique_err(err, "u.k", &format!("{ctx}/{kind}"));
+                    }
+                    "api_r0" => {
+                        let err = conn
+                            .bulk_insert_rows(
+                                "u",
+                                None,
+                                &[[int(10), int(2)], [int(20), int(3)], [int(30), int(4)]],
+                                BulkInsertOpts::default(),
+                            )
+                            .unwrap_err();
+                        assert_unique_err(err, "u.k", &format!("{ctx}/{kind}"));
+                    }
+                    "prefix_r1" => {
+                        conn.execute("BEGIN").unwrap();
+                        conn.execute("INSERT INTO u VALUES (20, 2)").unwrap();
+                        let err = conn.execute("INSERT INTO u VALUES (20, 3)").unwrap_err();
+                        assert_unique_err(err, "u.k", &format!("{ctx}/{kind}"));
+                        conn.execute("ROLLBACK").unwrap();
+                    }
+                    "sql_r1" => {
+                        let err = conn
+                            .execute("INSERT INTO u VALUES (20, 2), (20, 3), (30, 4)")
+                            .unwrap_err();
+                        assert_unique_err(err, "u.k", &format!("{ctx}/{kind}"));
+                    }
+                    _ => unreachable!(),
+                }
+                conn.execute("INSERT INTO u VALUES (40, 5)").unwrap();
+                scalar_i64(conn, "SELECT rowid FROM u WHERE k = 40")
+            };
+            let single_u = run_uniq("single_r0");
+            assert_eq!(
+                run_uniq("sql_r0"),
+                single_u,
+                "{ctx}: SQL row-0 UNIQUE must not burn trailing auto rowids"
+            );
+            assert_eq!(
+                run_uniq("api_r0"),
+                single_u,
+                "{ctx}: API row-0 UNIQUE must not burn trailing auto rowids"
+            );
+            assert_eq!(
+                run_uniq("sql_r1"),
+                run_uniq("prefix_r1"),
+                "{ctx}: SQL row-1 intra-batch UNIQUE must not burn trailing auto rowids"
+            );
+
+            // 4. PerRow FK failure at row 0 with auto rowids must not burn trailing rowids.
+            let run_fk_per_row = |single: bool| -> i64 {
+                let db = open_db(dialect, mode);
+                let conn = &db.conn;
+                conn.execute("PRAGMA foreign_keys = ON").unwrap();
+                conn.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)")
+                    .unwrap();
+                conn.execute("INSERT INTO p VALUES (1)").unwrap();
+                conn.execute("CREATE TABLE c(pid INTEGER REFERENCES p(id))")
+                    .unwrap();
+                conn.execute("INSERT INTO c VALUES (1)").unwrap();
+                let batch: Vec<[Value; 1]> = if single {
+                    vec![[int(99)]]
+                } else {
+                    vec![[int(99)], [int(1)], [int(1)]]
+                };
+                let err = conn
+                    .bulk_insert_rows(
+                        "c",
+                        None,
+                        &batch,
+                        BulkInsertOpts {
+                            fk_check_mode: FkCheckMode::PerRow,
+                        },
+                    )
+                    .unwrap_err();
+                assert_fk_err(err, &format!("{ctx}/fk single={single}"));
+                conn.execute("INSERT INTO c VALUES (1)").unwrap();
+                scalar_i64(conn, "SELECT max(rowid) FROM c")
+            };
+            assert_eq!(
+                run_fk_per_row(false),
+                run_fk_per_row(true),
+                "{ctx}: PerRow FK failure at row 0 must not burn trailing auto rowids"
+            );
+        }
+    }
+}
+
+/// Do: fail `Connection::bulk_insert_rows` with immediate FK violations (`PerRow` and `PostBatch`),
+/// deferred FK failure at autocommit `COMMIT`, and `ON CONFLICT FAIL` rollback on both eligible
+/// and fallback tables across WAL, PagerMvcc, and Versioned storage and both dialects.
+/// Expect: eligible and fallback paths leave identical `changes() == 0`, identical unchanged
+/// `total_changes()` (zero rolled-back rows counted, matching SQLite 3.54.1), identical
+/// `last_insert_rowid()`, identical `get_auto_commit()`, and zero partial rows.
+#[test]
+fn r3_api_bulk_insert_fallback_and_fast_path_match_total_changes_on_fk_rollback() {
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            for fk_mode in [FkCheckMode::PerRow, FkCheckMode::PostBatch] {
+                for in_explicit_tx in [false, true] {
+                    let ctx = format!("{dialect:?}/{mode:?}/{fk_mode:?}/tx={in_explicit_tx}");
+                    let run = |fallback: bool| -> (i64, i64, i64, bool) {
+                        let db = open_db(dialect, mode);
+                        let conn = &db.conn;
+                        conn.execute("PRAGMA foreign_keys = ON").unwrap();
+                        conn.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)")
+                            .unwrap();
+                        conn.execute("INSERT INTO p VALUES (1)").unwrap();
+                        conn.execute(
+                            "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))",
+                        )
+                        .unwrap();
+                        if fallback {
+                            conn.execute("CREATE INDEX c_positive ON c(pid) WHERE pid > 0")
+                                .unwrap();
+                        }
+                        conn.execute("INSERT INTO c VALUES (9, 1)").unwrap();
+                        let total_before = conn.total_changes();
+                        if in_explicit_tx {
+                            conn.execute("BEGIN").unwrap();
+                        }
+
+                        let err = conn
+                            .bulk_insert_rows(
+                                "c",
+                                None,
+                                &[[int(20), int(1)], [int(21), int(99)]],
+                                BulkInsertOpts {
+                                    fk_check_mode: fk_mode,
+                                },
+                            )
+                            .unwrap_err();
+                        assert_fk_err(err, &format!("{ctx} fallback={fallback}"));
+
+                        let state = (
+                            conn.changes(),
+                            conn.total_changes() - total_before,
+                            conn.last_insert_rowid(),
+                            conn.get_auto_commit(),
+                        );
+                        if in_explicit_tx {
+                            conn.execute("COMMIT").unwrap();
+                        }
+                        assert_rows_typed(
+                            &query(conn, "SELECT id, pid FROM c ORDER BY id"),
+                            &[vec![int(9), int(1)]],
+                            &format!("{ctx} fallback={fallback}: rolled back rows"),
+                        );
+                        assert_integrity_ok(conn, &ctx);
+                        state
+                    };
+
+                    let eligible = run(false);
+                    let fallback = run(true);
+                    assert_eq!(
+                        eligible, fallback,
+                        "{ctx}: eligible vs fallback (changes, delta_total_changes, last_rowid, autocommit)"
+                    );
+                    assert_eq!(eligible.0, 0, "{ctx}: changes must be 0");
+                    assert_eq!(
+                        eligible.1, 0,
+                        "{ctx}: rolled-back batch must add 0 to total_changes()"
+                    );
+                    let expected_last = match fk_mode {
+                        FkCheckMode::PerRow => 20,
+                        FkCheckMode::PostBatch => 21,
+                    };
+                    assert_eq!(eligible.2, expected_last, "{ctx}: last_insert_rowid");
+                    assert_eq!(eligible.3, !in_explicit_tx, "{ctx}: autocommit preserved");
+                }
+            }
+
+            // Deferred FK failure at autocommit COMMIT: eligible and fallback must both leave
+            // total_changes() unchanged.
+            let run_deferred = |fallback: bool| -> (i64, i64) {
+                let db = open_db(dialect, mode);
+                let conn = &db.conn;
+                conn.execute("PRAGMA foreign_keys = ON").unwrap();
+                conn.execute("CREATE TABLE dp(id INTEGER PRIMARY KEY)")
+                    .unwrap();
+                conn.execute("INSERT INTO dp VALUES (1)").unwrap();
+                conn.execute(
+                    "CREATE TABLE dc(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES dp(id) DEFERRABLE INITIALLY DEFERRED)",
+                )
+                .unwrap();
+                if fallback {
+                    conn.execute("CREATE INDEX dc_pos ON dc(pid) WHERE pid > 0")
+                        .unwrap();
+                }
+                let total_before = conn.total_changes();
+                let err = conn
+                    .bulk_insert_rows(
+                        "dc",
+                        None,
+                        &[[int(10), int(1)], [int(11), int(99)]],
+                        BulkInsertOpts::default(),
+                    )
+                    .unwrap_err();
+                assert_fk_err(err, &format!("{dialect:?}/{mode:?}/deferred fb={fallback}"));
+                assert_eq!(scalar_i64(conn, "SELECT count(*) FROM dc"), 0);
+                (conn.changes(), conn.total_changes() - total_before)
+            };
+            let def_el = run_deferred(false);
+            let def_fb = run_deferred(true);
+            assert_eq!(def_el, (0, 0), "{dialect:?}/{mode:?}: deferred eligible");
+            assert_eq!(def_fb, (0, 0), "{dialect:?}/{mode:?}: deferred fallback");
+
+            // ON CONFLICT FAIL fallback rollback (SQLite dialect): total_changes() must stay unchanged.
+            if matches!(dialect, DialectKind::Sqlite) {
+                let db = open_db(dialect, mode);
+                let conn = &db.conn;
+                conn.execute(
+                    "CREATE TABLE f(id INTEGER PRIMARY KEY, v INTEGER NOT NULL ON CONFLICT FAIL)",
+                )
+                .unwrap();
+                conn.execute("INSERT INTO f VALUES (1, 10)").unwrap();
+                let total_before = conn.total_changes();
+                let err = conn
+                    .bulk_insert_rows(
+                        "f",
+                        None,
+                        &[[int(2), int(20)], [int(3), Value::Null]],
+                        BulkInsertOpts::default(),
+                    )
+                    .unwrap_err();
+                assert_not_null_err(
+                    err,
+                    "f.v",
+                    &format!("{dialect:?}/{mode:?}/on_conflict_fail"),
+                );
+                assert_eq!(conn.changes(), 0);
+                assert_eq!(conn.total_changes(), total_before);
+                assert_eq!(scalar_i64(conn, "SELECT count(*) FROM f"), 1);
+            }
+        }
+    }
+}
+
+/// Do: execute multi-row `INSERT` statements containing nested unary signs, parenthesized unary
+/// operators, hex overflow literals (`-0x8000000000000000`, `-(-0x8000000000000000)`), and
+/// `i64::MIN`-boundary decimal literals (`-(+9223372036854775808)`, `-(-(-9223372036854775808))`,
+/// `(+(-(+9223372036854775808)))`, `-(0x8000000000000000)`), plus valid direct literals and
+/// hex-overflow `CHECK` constraints across WAL, PagerMvcc, and Versioned storage.
+/// Expect: every multi-row `INSERT` matches single-row standard VDBE error/value/type 100%,
+/// nested/overflow forms never bypass `ParseError("hex literal too big")` or change `real`/`integer`
+/// storage class, while direct positive controls stay on `BulkInsert` with exact values.
+#[test]
+fn r3_nested_unary_signed_and_hex_boundary_literals_match_standard_vdbe() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("{mode:?}");
+        let db = open_db(DialectKind::Sqlite, mode);
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE t(v)").unwrap();
+
+        // 1. Hex overflow literals MUST fail at prepare/execute with ParseError and insert 0 rows.
+        for expr in ["-0x8000000000000000", "-(-0x8000000000000000)"] {
+            let sql = format!("INSERT INTO t VALUES ({expr}), (0)");
+            let err = conn.execute(&sql).unwrap_err();
+            match err {
+                LimboError::ParseError(msg) => assert!(
+                    msg.contains("hex literal too big"),
+                    "{ctx} `{expr}`: expected hex literal too big, got {msg}"
+                ),
+                other => panic!("{ctx} `{expr}`: expected ParseError, got {other:?}"),
+            }
+            assert_eq!(
+                scalar_i64(conn, "SELECT count(*) FROM t"),
+                0,
+                "{ctx} `{expr}`: must insert 0 rows"
+            );
+        }
+
+        // 2. Hex overflow inside a CHECK constraint must also fail closed to ParseError.
+        conn.execute("CREATE TABLE chk_hex(v INTEGER CHECK (v > -0x8000000000000000))")
+            .unwrap();
+        let err = conn
+            .execute("INSERT INTO chk_hex VALUES (1), (2)")
+            .unwrap_err();
+        match err {
+            LimboError::ParseError(msg) => assert!(
+                msg.contains("hex literal too big"),
+                "{ctx} CHECK hex overflow: got {msg}"
+            ),
+            other => panic!("{ctx} CHECK hex overflow: expected ParseError, got {other:?}"),
+        }
+        assert_eq!(scalar_i64(conn, "SELECT count(*) FROM chk_hex"), 0, "{ctx}");
+        conn.execute("DROP TABLE chk_hex").unwrap();
+
+        // 3. Nested unary / parenthesized boundary expressions MUST produce identical value and
+        // `typeof(v)` as single-row standard VDBE (`translate/expr/translator.rs`).
+        let boundary_exprs = [
+            "-(+9223372036854775808)",
+            "-(-(-9223372036854775808))",
+            "(+(-(+9223372036854775808)))",
+            "-(9223372036854775808)",
+            "-(0x8000000000000000)",
+            "-(+0x8000000000000000)",
+        ];
+        for expr in boundary_exprs {
+            conn.execute("DELETE FROM t").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES ({expr})"))
+                .unwrap();
+            let single = query(conn, "SELECT typeof(v), v FROM t");
+
+            conn.execute("DELETE FROM t").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES ({expr}), (0)"))
+                .unwrap();
+            let multi = query(conn, "SELECT typeof(v), v FROM t ORDER BY rowid LIMIT 1");
+
+            assert_rows_typed(
+                &multi,
+                &single,
+                &format!("{ctx} `{expr}`: multi-row must match single-row standard VDBE"),
+            );
+            assert_eq!(
+                scalar_i64(conn, "SELECT count(*) FROM t"),
+                2,
+                "{ctx} `{expr}`: both rows inserted"
+            );
+        }
+
+        // 4. Positive controls: direct signed/hex boundary literals stay on BulkInsert fast path
+        // and preserve exact integer storage class and values.
+        conn.execute("DELETE FROM t").unwrap();
+        let pos_sql = "INSERT INTO t VALUES \
+            (-9223372036854775808), \
+            (-1), \
+            (+1), \
+            (0x7fffffffffffffff), \
+            (-0x7fffffffffffffff), \
+            (0x8000000000000000)";
+        assert!(
+            explain_has_bulk_insert(conn, pos_sql),
+            "{ctx}: direct signed/hex boundary literals must stay on BulkInsert"
+        );
+        conn.execute(pos_sql).unwrap();
+        assert_rows_typed(
+            &query(conn, "SELECT typeof(v), v FROM t ORDER BY rowid"),
+            &[
+                vec![text("integer"), int(i64::MIN)],
+                vec![text("integer"), int(-1)],
+                vec![text("integer"), int(1)],
+                vec![text("integer"), int(i64::MAX)],
+                vec![text("integer"), int(-i64::MAX)],
+                vec![text("integer"), int(i64::MIN)],
+            ],
+            &format!("{ctx}: positive control literals"),
+        );
+        assert_integrity_ok(conn, &ctx);
+    }
+}
