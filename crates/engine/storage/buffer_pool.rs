@@ -8,7 +8,9 @@ use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::{Buffer, LimboError, IO};
 
-use std::ptr::NonNull;
+pub use arena::ArenaBuffer;
+
+crate::assert::assert_send_sync!(ArenaBuffer);
 
 /// Slots per dynamic VM slab: derived from one lock-free `AtomicU64` allocation word.
 const DYNAMIC_SLAB_SLOTS: usize = u64::BITS as usize;
@@ -23,6 +25,42 @@ const UNREGISTERED_START: u32 = 2;
 /// Minimum alignment required by `UringIO::register_fixed_buffer` (logical block size).
 const FIXED_BUFFER_MIN_ALIGN: usize = 512;
 
+crate::thread::thread_local! {
+    /// Last page size applied to this thread's `TEMP_BUFFER_CACHE`, matching
+    /// `TempBufferCache::new`'s initial `DEFAULT_PAGE_SIZE`. Kept in lockstep inside
+    /// `BufferPool::reinit_temp_buffer_cache` so idempotent same-size finalization preserves
+    /// cached temporary buffers.
+    static TEMP_BUFFER_CACHE_PAGE_SIZE: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(BufferPool::DEFAULT_PAGE_SIZE) };
+}
+
+#[cfg(not(test))]
+#[inline]
+fn host_page_size() -> Option<usize> {
+    os_page_size()
+}
+
+#[cfg(test)]
+crate::thread::thread_local! {
+    /// Optional per-thread host page-size override for deterministic unit tests:
+    /// `None` uses `os_page_size()`, `Some(None)` simulates an unavailable OS query, and
+    /// `Some(Some(n))` simulates an `n`-byte OS page host.
+    static TEST_OS_PAGE_SIZE_OVERRIDE: std::cell::Cell<Option<Option<usize>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn host_page_size() -> Option<usize> {
+    let overridden = TEST_OS_PAGE_SIZE_OVERRIDE
+        .try_with(std::cell::Cell::get)
+        .ok()
+        .flatten();
+    match overridden {
+        Some(value) => value,
+        None => os_page_size(),
+    }
+}
+
 #[inline]
 fn align_up(value: usize, align: usize) -> Option<usize> {
     if align == 0 {
@@ -33,86 +71,6 @@ fn align_up(value: usize, align: usize) -> Option<usize> {
         Some(value)
     } else {
         value.checked_add(align.checked_sub(rem)?)
-    }
-}
-
-#[derive(Debug)]
-/// A buffer allocated from a VM slab or registered primary arena managed by [`BufferPool`].
-pub struct ArenaBuffer {
-    /// Owning slab or registered primary arena. Keeping this `Arc` alive ensures the backing
-    /// virtual memory mapping stays valid until after `ArenaBuffer::drop` releases the slot.
-    slab: Arc<Slab>,
-    /// Pointer to the start of this slot inside `slab`'s mapping.
-    ptr: NonNull<u8>,
-    /// Registered `io_uring` fixed-buffer index (`< UNREGISTERED_START`), or `UNREGISTERED_START`
-    /// for dynamic unregistered slabs.
-    arena_id: u32,
-    /// Slot index within `slab`.
-    slot_idx: u32,
-    /// Logical length requested by the caller (`<= slab.slot_size`).
-    len: usize,
-}
-
-// SAFETY: `ptr` points to a disjoint slot inside `self.slab`'s live mapping, kept valid by
-// `self.slab: Arc<Slab>` until `ArenaBuffer::drop` finishes. Callers synchronize shared mutable
-// access to `Buffer` externally.
-unsafe impl Sync for ArenaBuffer {}
-unsafe impl Send for ArenaBuffer {}
-crate::assert::assert_send_sync!(ArenaBuffer);
-
-impl ArenaBuffer {
-    fn new(slab: Arc<Slab>, ptr: NonNull<u8>, len: usize, arena_id: u32, slot_idx: u32) -> Self {
-        ArenaBuffer {
-            slab,
-            ptr,
-            arena_id,
-            slot_idx,
-            len,
-        }
-    }
-
-    #[inline(always)]
-    /// Returns the `id` of the underlying arena only if it was registered with `io_uring`.
-    pub const fn fixed_id(&self) -> Option<u32> {
-        if self.arena_id < UNREGISTERED_START {
-            Some(self.arena_id)
-        } else {
-            None
-        }
-    }
-
-    /// The requested size of the allocation (`<= slab.slot_size`).
-    pub const fn logical_len(&self) -> usize {
-        self.len
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.ptr` is valid for `self.len` bytes for the lifetime of `self`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.logical_len()) }
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.ptr` is valid for `self.len` bytes and uniquely borrowed via `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.logical_len()) }
-    }
-}
-
-impl Drop for ArenaBuffer {
-    fn drop(&mut self) {
-        self.slab.free_slot(self.slot_idx);
-    }
-}
-
-impl std::ops::Deref for ArenaBuffer {
-    type Target = [u8];
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-
-impl std::ops::DerefMut for ArenaBuffer {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.as_mut_slice()
     }
 }
 
@@ -322,24 +280,33 @@ impl BufferPool {
     }
 
     fn reinit_temp_buffer_cache(page_size: usize) {
-        if page_size != Self::DEFAULT_PAGE_SIZE {
+        let _ = TEMP_BUFFER_CACHE_PAGE_SIZE.try_with(|configured| {
+            if configured.get() == page_size {
+                return;
+            }
             let _ = TEMP_BUFFER_CACHE.try_with(|cache| {
                 if let Ok(mut cache) = cache.try_borrow_mut() {
                     cache.reinit_cache(page_size);
+                    configured.set(page_size);
                 }
             });
-        }
+        });
     }
 
     fn build_pools(&self, page_size: usize) -> crate::Result<InitializedPools> {
         let wal_frame_size = page_size
             .checked_add(WAL_FRAME_HEADER_SIZE)
             .ok_or(LimboError::IntegerOverflow)?;
-        let page_align = os_page_size();
-        let page_slab_bytes =
-            dynamic_slab_mapped_len(page_size, page_align).ok_or(LimboError::IntegerOverflow)?;
-        let wal_slab_bytes = dynamic_slab_mapped_len(wal_frame_size, page_align)
+        let page_raw = DYNAMIC_SLAB_SLOTS
+            .checked_mul(page_size)
             .ok_or(LimboError::IntegerOverflow)?;
+        let wal_raw = DYNAMIC_SLAB_SLOTS
+            .checked_mul(wal_frame_size)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if let Some(page_align) = host_page_size() {
+            let _ = align_up(page_raw, page_align).ok_or(LimboError::IntegerOverflow)?;
+            let _ = align_up(wal_raw, page_align).ok_or(LimboError::IntegerOverflow)?;
+        }
 
         // Attempt `io_uring` fixed-buffer registration only when an IO handle is attached.
         // If the backend rejects registration (macOS, Windows, SyscallIO, MemoryIO, or
@@ -366,11 +333,11 @@ impl BufferPool {
             wal_frame_size,
             page_pool: SizePool {
                 primary: page_primary,
-                dynamic: SlabClass::new(page_size, page_slab_bytes, Arc::clone(&self.budget)),
+                dynamic: SlabClass::new(page_size, Arc::clone(&self.budget)),
             },
             wal_frame_pool: SizePool {
                 primary: wal_primary,
-                dynamic: SlabClass::new(wal_frame_size, wal_slab_bytes, Arc::clone(&self.budget)),
+                dynamic: SlabClass::new(wal_frame_size, Arc::clone(&self.budget)),
             },
         })
     }
@@ -391,14 +358,16 @@ impl BufferPool {
 
     #[cfg(test)]
     fn page_slab_mapped_len(&self) -> Option<usize> {
-        self.pools.get().map(|p| p.page_pool.dynamic.mapped_len)
+        self.pools
+            .get()
+            .and_then(|p| p.page_pool.dynamic.mapped_len())
     }
 
     #[cfg(test)]
     fn wal_frame_slab_mapped_len(&self) -> Option<usize> {
         self.pools
             .get()
-            .map(|p| p.wal_frame_pool.dynamic.mapped_len)
+            .and_then(|p| p.wal_frame_pool.dynamic.mapped_len())
     }
 
     #[cfg(test)]
@@ -502,12 +471,13 @@ impl MappedBudget {
 ///    so OS purging (`madvise` / `DiscardVirtualMemory`) and `munmap`/`VirtualFree` run outside
 ///    the lock with exclusive ownership.
 /// 4. `standby` holds at most one already-purged empty slab, invisible to `state.read()`.
-///    Reactivation removes it from `standby` under `state.write()`, runs `arena::reactivate`
-///    exclusively outside `state`, claims a slot, and publishes it to `active`.
+///    Reactivation removes it from `standby` under `state.write()`, runs `Slab::reactivate`
+///    exclusively outside `state`, claims a slot, and publishes it to `active`. If the OS refuses
+///    to purge a drained slab, `on_slab_empty` drops and unmaps it immediately instead of retaining
+///    an unpurged resident slab in `standby`.
 #[derive(Debug)]
 struct SlabClass {
     slot_size: usize,
-    mapped_len: usize,
     budget: Arc<MappedBudget>,
     /// Performance hint pointing at the lowest active slab index likely to hold a free slot.
     first_free_hint: AtomicUsize,
@@ -528,10 +498,9 @@ struct SlabTable {
 }
 
 impl SlabClass {
-    fn new(slot_size: usize, mapped_len: usize, budget: Arc<MappedBudget>) -> Arc<Self> {
+    fn new(slot_size: usize, budget: Arc<MappedBudget>) -> Arc<Self> {
         Arc::new(Self {
             slot_size,
-            mapped_len,
             budget,
             first_free_hint: AtomicUsize::new(0),
             grow: Mutex::new(()),
@@ -541,6 +510,11 @@ impl SlabClass {
             #[cfg(test)]
             standby_reactivations: AtomicUsize::new(0),
         })
+    }
+
+    fn mapped_len(&self) -> Option<usize> {
+        let page_align = host_page_size()?;
+        dynamic_slab_mapped_len(self.slot_size, page_align)
     }
 
     fn alloc(self: &Arc<Self>, len: usize) -> Option<Buffer> {
@@ -574,16 +548,15 @@ impl SlabClass {
         };
 
         let slab = if let Some(slab) = standby {
-            // SAFETY: `slab` was removed from `table.standby` under `state.write()` and has not
-            // been published to `table.active`; this thread owns it exclusively.
-            unsafe { arena::reactivate(slab.base, slab.mapped_len) };
+            slab.reactivate();
             #[cfg(test)]
             self.standby_reactivations.fetch_add(1, Ordering::Relaxed);
             slab
         } else {
+            let mapped_len = self.mapped_len()?;
             Slab::try_new_dynamic(
                 self.slot_size,
-                self.mapped_len,
+                mapped_len,
                 Arc::clone(&self.budget),
                 Arc::downgrade(self),
             )?
@@ -674,9 +647,12 @@ impl SlabClass {
             return;
         }
 
-        // SAFETY: `removed` was extracted from `table.active` under `state.write()` with
-        // `is_all_free() == true` and is unreachable from any other thread until published.
-        unsafe { arena::purge(removed.base, removed.mapped_len) };
+        if !removed.purge().succeeded() {
+            // OS refused reclamation: drop/unmap immediately so an unpurged resident slab is
+            // never pinned in `standby`.
+            drop(removed);
+            return;
+        }
         #[cfg(test)]
         self.standby_purges.fetch_add(1, Ordering::Relaxed);
 
@@ -796,29 +772,13 @@ impl SlotAllocator {
 #[derive(Debug)]
 struct Slab {
     arena_id: u32,
-    base: NonNull<u8>,
-    mapped_len: usize,
+    mapping: arena::Mapping,
     slot_size: usize,
     slots: SlotAllocator,
-    budget: Arc<MappedBudget>,
     /// Owning [`SlabClass`] for dynamic slabs (`None` for `io_uring`-registered primary arenas).
     owner: Option<Weak<SlabClass>>,
     /// Best-effort index in `SlabTable::active` for first-fit hint pullback on full->non-full.
     index_hint: AtomicUsize,
-}
-
-// SAFETY: `base` points to an unaliased OS VM mapping owned exclusively by `Slab` and unmapped
-// only in `Slab::drop` after the final `Arc<Slab>` drops. All mutable fields are atomic.
-unsafe impl Send for Slab {}
-unsafe impl Sync for Slab {}
-
-impl Drop for Slab {
-    fn drop(&mut self) {
-        // SAFETY: `self.base` was allocated by `arena::alloc(self.mapped_len)` and this `Drop`
-        // runs only when no `Arc<Slab>` (including any live `ArenaBuffer`) remains.
-        unsafe { arena::dealloc(self.base, self.mapped_len) };
-        self.budget.release(self.mapped_len);
-    }
 }
 
 impl Slab {
@@ -837,29 +797,16 @@ impl Slab {
         let rounded_slots = align_up(min_slots, DYNAMIC_SLAB_SLOTS)?;
         let rounded_slots_u32 = u32::try_from(rounded_slots).ok()?;
         let raw_bytes = rounded_slots.checked_mul(slot_size)?;
-        let align = os_page_size().max(FIXED_BUFFER_MIN_ALIGN);
+        let align = host_page_size()?.max(FIXED_BUFFER_MIN_ALIGN);
         let mapped_len = align_up(raw_bytes, align)?;
         if mapped_len > BufferPool::MAX_ARENA_SIZE {
             return None;
         }
-        if !budget.try_reserve(mapped_len) {
-            return None;
-        }
-        // SAFETY: `mapped_len` is non-zero and OS-page-aligned.
-        let Some(base) = (unsafe { arena::alloc(mapped_len) }) else {
-            budget.release(mapped_len);
-            return None;
-        };
-        let Ok(id) = io.register_fixed_buffer(base, mapped_len) else {
-            // SAFETY: `base` was just allocated with `mapped_len` and never exposed.
-            unsafe { arena::dealloc(base, mapped_len) };
-            budget.release(mapped_len);
-            return None;
-        };
+        let mapping = arena::Mapping::alloc(mapped_len, budget)?;
+        let id = io
+            .register_fixed_buffer(mapping.base(), mapping.mapped_len())
+            .ok()?;
         if id >= UNREGISTERED_START {
-            // SAFETY: `base` was just allocated with `mapped_len` and never exposed.
-            unsafe { arena::dealloc(base, mapped_len) };
-            budget.release(mapped_len);
             return None;
         }
         tracing::trace!(
@@ -867,11 +814,9 @@ impl Slab {
         );
         Some(Arc::new(Self {
             arena_id: id,
-            base,
-            mapped_len,
+            mapping,
             slot_size,
             slots: SlotAllocator::MultiWord(AtomicSlotBitmap::new(rounded_slots_u32)),
-            budget,
             owner: None,
             index_hint: AtomicUsize::new(0),
         }))
@@ -883,21 +828,12 @@ impl Slab {
         budget: Arc<MappedBudget>,
         owner: Weak<SlabClass>,
     ) -> Option<Arc<Self>> {
-        if !budget.try_reserve(mapped_len) {
-            return None;
-        }
-        // SAFETY: `mapped_len` is non-zero and rounded to `os_page_size()`.
-        let Some(base) = (unsafe { arena::alloc(mapped_len) }) else {
-            budget.release(mapped_len);
-            return None;
-        };
+        let mapping = arena::Mapping::alloc(mapped_len, budget)?;
         Some(Arc::new(Self {
             arena_id: UNREGISTERED_START,
-            base,
-            mapped_len,
+            mapping,
             slot_size,
             slots: SlotAllocator::SingleWord(AtomicU64::new(ALL_SLOTS_FREE)),
-            budget,
             owner: Some(owner),
             index_hint: AtomicUsize::new(0),
         }))
@@ -916,24 +852,22 @@ impl Slab {
             let _ = slab.slots.free_one(slot_idx);
             return None;
         };
-        let Some(end) = offset.checked_add(logical_len) else {
+        let Some(buf) =
+            slab.mapping
+                .alloc_buffer(slab, offset, logical_len, slab.arena_id, slot_idx)
+        else {
             let _ = slab.slots.free_one(slot_idx);
             return None;
         };
-        if end > slab.mapped_len {
-            let _ = slab.slots.free_one(slot_idx);
-            return None;
-        }
-        // SAFETY: `offset + logical_len <= slab.mapped_len`, `slab.base` is live for the lifetime
-        // of the cloned `Arc<Slab>`, and `slot_idx` was atomically claimed via `alloc_one()`.
-        let ptr = unsafe { NonNull::new_unchecked(slab.base.as_ptr().add(offset)) };
-        Some(Buffer::new_pooled(ArenaBuffer::new(
-            Arc::clone(slab),
-            ptr,
-            logical_len,
-            slab.arena_id,
-            slot_idx,
-        )))
+        Some(Buffer::new_pooled(buf))
+    }
+
+    fn purge(&self) -> arena::PurgeOutcome {
+        self.mapping.purge()
+    }
+
+    fn reactivate(&self) {
+        self.mapping.reactivate();
     }
 
     fn free_slot(&self, slot_idx: u32) {
@@ -953,23 +887,309 @@ impl Slab {
     }
 }
 
-#[cfg(all(unix, not(miri)))]
+/// Encapsulates all platform virtual-memory operations (`mmap`/`munmap`/`madvise`,
+/// `VirtualAlloc`/`VirtualFree`/`DiscardVirtualMemory`, portable Miri/wasm fallback) and pooled
+/// slot slice access (`CLAUDE.md §12`). Zero `unsafe` exists outside this module in production
+/// `buffer_pool.rs`.
 mod arena {
-    use libc::{mmap, munmap, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
-    use std::ffi::c_void;
+    use super::{MappedBudget, Slab, UNREGISTERED_START};
+    use crate::sync::{Arc, Mutex};
     use std::ptr::NonNull;
 
-    /// Allocate `len` bytes of OS-page-aligned anonymous virtual memory.
-    /// Returns `None` on OS allocation failure instead of panicking.
-    ///
-    /// # Safety
-    /// Caller must ensure `len > 0` and eventually release the mapping via [`dealloc`].
-    pub unsafe fn alloc(len: usize) -> Option<NonNull<u8>> {
-        if len == 0 {
-            return None;
+    /// Result of requesting the OS to reclaim physical backing pages for an idle standby slab.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PurgeOutcome {
+        /// Physical pages were marked immediately reclaimable (`MADV_FREE_REUSABLE`,
+        /// `MADV_DONTNEED`, or Windows `DiscardVirtualMemory`).
+        Reclaimed,
+        /// Windows fallback: physical pages were marked discardable via `VirtualAlloc(MEM_RESET)`
+        /// and must be paired with `VirtualAlloc(MEM_RESET_UNDO)` on reactivation.
+        #[cfg(any(all(windows, not(miri)), test))]
+        Reset,
+        /// The OS refused page reclamation; caller must drop/unmap the slab rather than retain
+        /// an unpurged resident mapping in standby.
+        Refused,
+    }
+
+    impl PurgeOutcome {
+        pub(super) const fn succeeded(self) -> bool {
+            match self {
+                Self::Reclaimed => true,
+                #[cfg(any(all(windows, not(miri)), test))]
+                Self::Reset => true,
+                Self::Refused => false,
+            }
         }
-        // SAFETY: anonymous private mapping with null address hint and `fd = -1`, `offset = 0`.
-        // `MADV_HUGEPAGE` is intentionally omitted so sub-2 MiB slabs reclaim cleanly on Linux.
+    }
+
+    /// Explicit OS backing-page lifecycle state of a [`Mapping`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum PurgeState {
+        /// Active read/write slab; no reactivation call needed before use.
+        Active,
+        /// Purged via `MADV_FREE_REUSABLE`, `MADV_DONTNEED`, or `DiscardVirtualMemory`.
+        Reclaimed,
+        /// Windows only: purged via `VirtualAlloc(MEM_RESET)`; requires `MEM_RESET_UNDO` on
+        /// reactivation (never paired with `DiscardVirtualMemory`).
+        #[cfg(any(all(windows, not(miri)), test))]
+        Reset,
+    }
+
+    impl PurgeState {
+        #[cfg(any(all(windows, not(miri)), test))]
+        const fn after_purge(self, outcome: PurgeOutcome) -> Self {
+            match outcome {
+                PurgeOutcome::Reclaimed => Self::Reclaimed,
+                PurgeOutcome::Reset => Self::Reset,
+                PurgeOutcome::Refused => self,
+            }
+        }
+
+        #[cfg(any(all(windows, not(miri)), test))]
+        const fn needs_windows_reset_undo(self) -> bool {
+            matches!(self, Self::Reset)
+        }
+    }
+
+    /// Two-stage Windows purge state transition: try `DiscardVirtualMemory` first (`Reclaimed`),
+    /// fall back to `VirtualAlloc(MEM_RESET)` (`Reset`), or return `Refused` without changing state.
+    #[cfg(any(all(windows, not(miri)), test))]
+    pub(super) fn windows_purge_transition(
+        state: PurgeState,
+        discard_succeeded: bool,
+        try_mem_reset: impl FnOnce() -> bool,
+    ) -> (PurgeState, PurgeOutcome) {
+        let outcome = if discard_succeeded {
+            PurgeOutcome::Reclaimed
+        } else if try_mem_reset() {
+            PurgeOutcome::Reset
+        } else {
+            PurgeOutcome::Refused
+        };
+        (state.after_purge(outcome), outcome)
+    }
+
+    /// Windows reactivation state transition: invoke `MEM_RESET_UNDO` strictly when the mapping
+    /// was purged via `MEM_RESET` (`PurgeState::Reset`), never after `DiscardVirtualMemory`.
+    #[cfg(any(all(windows, not(miri)), test))]
+    pub(super) fn windows_reactivate_transition(
+        state: PurgeState,
+        run_reset_undo: impl FnOnce(),
+    ) -> PurgeState {
+        if state.needs_windows_reset_undo() {
+            run_reset_undo();
+        }
+        PurgeState::Active
+    }
+
+    #[cfg(test)]
+    crate::thread::thread_local! {
+        /// Thread-local one-shot purge refusal injector for deterministic unit tests.
+        static FAIL_NEXT_PURGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_next_purge(fail: bool) {
+        let _ = FAIL_NEXT_PURGE.try_with(|flag| flag.set(fail));
+    }
+
+    #[cfg(test)]
+    fn take_fail_next_purge() -> bool {
+        FAIL_NEXT_PURGE
+            .try_with(|flag| flag.replace(false))
+            .unwrap_or(false)
+    }
+
+    #[derive(Debug)]
+    /// A buffer allocated from a VM slab or registered primary arena managed by
+    /// [`super::BufferPool`].
+    pub struct ArenaBuffer {
+        /// Owning slab or registered primary arena. Keeping this `Arc` alive ensures the backing
+        /// virtual memory mapping stays valid until after `ArenaBuffer::drop` releases the slot.
+        slab: Arc<Slab>,
+        /// Pointer to the start of this slot inside `slab`'s mapping.
+        ptr: NonNull<u8>,
+        /// Registered `io_uring` fixed-buffer index (`< UNREGISTERED_START`), or
+        /// `UNREGISTERED_START` for dynamic unregistered slabs.
+        arena_id: u32,
+        /// Slot index within `slab`.
+        slot_idx: u32,
+        /// Logical length requested by the caller (`<= slab.slot_size`).
+        len: usize,
+    }
+
+    // SAFETY: `ptr` points to a disjoint slot inside `self.slab`'s live mapping, kept valid by
+    // `self.slab: Arc<Slab>` until `ArenaBuffer::drop` finishes. Callers synchronize shared mutable
+    // access to `Buffer` externally.
+    unsafe impl Sync for ArenaBuffer {}
+    // SAFETY: Ownership of the claimed slot moves with `ArenaBuffer`; `self.slab: Arc<Slab>` is
+    // `Send + Sync` and keeps the mapping valid across threads until drop.
+    unsafe impl Send for ArenaBuffer {}
+
+    impl ArenaBuffer {
+        fn new(
+            slab: Arc<Slab>,
+            ptr: NonNull<u8>,
+            len: usize,
+            arena_id: u32,
+            slot_idx: u32,
+        ) -> Self {
+            ArenaBuffer {
+                slab,
+                ptr,
+                arena_id,
+                slot_idx,
+                len,
+            }
+        }
+
+        #[inline(always)]
+        /// Returns the `id` of the underlying arena only if it was registered with `io_uring`.
+        pub const fn fixed_id(&self) -> Option<u32> {
+            if self.arena_id < UNREGISTERED_START {
+                Some(self.arena_id)
+            } else {
+                None
+            }
+        }
+
+        /// The requested size of the allocation (`<= slab.slot_size`).
+        pub const fn logical_len(&self) -> usize {
+            self.len
+        }
+
+        pub fn as_slice(&self) -> &[u8] {
+            // SAFETY: `self.ptr` is valid for `self.len` bytes for the lifetime of `self`.
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.logical_len()) }
+        }
+
+        pub fn as_mut_slice(&mut self) -> &mut [u8] {
+            // SAFETY: `self.ptr` is valid for `self.len` bytes and uniquely borrowed via `&mut self`.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.logical_len()) }
+        }
+    }
+
+    impl Drop for ArenaBuffer {
+        fn drop(&mut self) {
+            self.slab.free_slot(self.slot_idx);
+        }
+    }
+
+    impl std::ops::Deref for ArenaBuffer {
+        type Target = [u8];
+        fn deref(&self) -> &Self::Target {
+            self.as_slice()
+        }
+    }
+
+    impl std::ops::DerefMut for ArenaBuffer {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.as_mut_slice()
+        }
+    }
+
+    /// RAII owner of a single OS virtual-memory slab mapping and its [`MappedBudget`] charge.
+    #[derive(Debug)]
+    pub(super) struct Mapping {
+        base: NonNull<u8>,
+        len: usize,
+        budget: Arc<MappedBudget>,
+        purge_state: Mutex<PurgeState>,
+    }
+
+    // SAFETY: `base..base+len` is an unaliased OS virtual-memory mapping owned exclusively by this
+    // `Mapping` and released only in `Mapping::drop`. Mutable lifecycle state is synchronized by
+    // `purge_state: Mutex<PurgeState>` and `budget: Arc<MappedBudget>`.
+    unsafe impl Send for Mapping {}
+    // SAFETY: Shared references only compute disjoint slot addresses inside `base..base+len` or
+    // serialize purge/reactivate transitions under `purge_state`; callers enforce zero live slots
+    // via `SlabClass`'s ownership protocol before invoking `purge` or `reactivate`.
+    unsafe impl Sync for Mapping {}
+
+    impl Mapping {
+        /// Reserve `len` bytes from `budget` and allocate an OS-page-aligned anonymous mapping.
+        /// Releases the budget reservation automatically if the OS allocation fails.
+        pub(super) fn alloc(len: usize, budget: Arc<MappedBudget>) -> Option<Self> {
+            if len == 0 || !budget.try_reserve(len) {
+                return None;
+            }
+            let Some(base) = os_alloc(len) else {
+                budget.release(len);
+                return None;
+            };
+            Some(Self {
+                base,
+                len,
+                budget,
+                purge_state: Mutex::new(PurgeState::Active),
+            })
+        }
+
+        pub(super) const fn base(&self) -> NonNull<u8> {
+            self.base
+        }
+
+        pub(super) const fn mapped_len(&self) -> usize {
+            self.len
+        }
+
+        /// Construct an [`ArenaBuffer`] for a claimed slot at `[offset..offset+logical_len)`.
+        pub(super) fn alloc_buffer(
+            &self,
+            slab: &Arc<Slab>,
+            offset: usize,
+            logical_len: usize,
+            arena_id: u32,
+            slot_idx: u32,
+        ) -> Option<ArenaBuffer> {
+            let end = offset.checked_add(logical_len)?;
+            if end > self.len {
+                return None;
+            }
+            // SAFETY: `offset + logical_len <= self.len`, `self.base` stays live for the lifetime
+            // of the cloned `Arc<Slab>`, and `slot_idx` was uniquely claimed from `slab.slots`.
+            let ptr = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(offset)) };
+            Some(ArenaBuffer::new(
+                Arc::clone(slab),
+                ptr,
+                logical_len,
+                arena_id,
+                slot_idx,
+            ))
+        }
+
+        /// Request immediate OS physical-page reclamation for this idle mapping.
+        pub(super) fn purge(&self) -> PurgeOutcome {
+            let mut state = self.purge_state.lock();
+            #[cfg(test)]
+            if take_fail_next_purge() {
+                return PurgeOutcome::Refused;
+            }
+            let (next_state, outcome) = os_purge(self.base, self.len, *state);
+            *state = next_state;
+            outcome
+        }
+
+        /// Reactivate a previously purged standby mapping before exposing any slot for I/O.
+        pub(super) fn reactivate(&self) {
+            let mut state = self.purge_state.lock();
+            *state = os_reactivate(self.base, self.len, *state);
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            os_dealloc(self.base, self.len);
+            self.budget.release(self.len);
+        }
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    fn os_alloc(len: usize) -> Option<NonNull<u8>> {
+        use libc::{mmap, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
+
+        // SAFETY: anonymous private mapping with null address hint and `fd = -1`, `offset = 0`,
+        // `len > 0`. `MADV_HUGEPAGE` is omitted so sub-2 MiB slabs reclaim cleanly on Linux.
         let ptr = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -987,97 +1207,94 @@ mod arena {
         NonNull::new(ptr.cast::<u8>())
     }
 
-    /// Release an anonymous virtual memory mapping created by [`alloc`].
-    ///
-    /// # Safety
-    /// `ptr` must have been returned by [`alloc(len)`] and no live references may remain.
-    pub unsafe fn dealloc(ptr: NonNull<u8>, len: usize) {
-        // SAFETY: `ptr..ptr+len` is a valid mapping returned by `alloc` with zero live users.
-        let result = unsafe { munmap(ptr.as_ptr().cast::<c_void>(), len) };
+    #[cfg(all(unix, not(miri)))]
+    fn os_dealloc(ptr: NonNull<u8>, len: usize) {
+        use std::ffi::c_void;
+
+        // SAFETY: `ptr..ptr+len` is a live mapping returned by `os_alloc(len)` and `Mapping::drop`
+        // runs only once no live `Arc<Slab>` or `ArenaBuffer` remains.
+        let result = unsafe { libc::munmap(ptr.as_ptr().cast::<c_void>(), len) };
         if result != 0 {
             tracing::warn!("munmap({len}) failed: {}", std::io::Error::last_os_error());
         }
     }
 
-    /// Advise the OS that physical backing pages for an idle standby slab can be reclaimed
-    /// immediately while preserving its virtual address reservation.
-    ///
-    /// # Safety
-    /// `ptr` must be OS-page-aligned, `len` a multiple of `os_page_size()`, and no thread may
-    /// read or write `ptr..ptr+len` concurrently.
-    pub unsafe fn purge(ptr: NonNull<u8>, len: usize) {
+    #[cfg(all(unix, not(miri)))]
+    fn os_purge(ptr: NonNull<u8>, len: usize, state: PurgeState) -> (PurgeState, PurgeOutcome) {
+        use std::ffi::c_void;
+
         #[cfg(target_vendor = "apple")]
         {
-            // SAFETY: caller guarantees exclusive access and OS-page alignment.
-            // `MADV_FREE_REUSABLE` immediately deducts physical pages from XNU `phys_footprint`.
+            // SAFETY: `ptr..ptr+len` is an OS-page-aligned mapping owned exclusively by the caller
+            // with zero live slots. `MADV_FREE_REUSABLE` immediately deducts pages from XNU
+            // `phys_footprint`.
             let rc = unsafe {
                 libc::madvise(ptr.as_ptr().cast::<c_void>(), len, libc::MADV_FREE_REUSABLE)
             };
-            if rc != 0 {
+            if rc == 0 {
+                (PurgeState::Reclaimed, PurgeOutcome::Reclaimed)
+            } else {
                 tracing::debug!(
                     "madvise(MADV_FREE_REUSABLE, {len}) failed: {}",
                     std::io::Error::last_os_error()
                 );
+                (state, PurgeOutcome::Refused)
             }
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            // SAFETY: caller guarantees exclusive access and OS-page alignment.
-            // `MADV_DONTNEED` on Linux/non-Apple Unix drops anonymous physical pages immediately.
+            // SAFETY: `ptr..ptr+len` is an OS-page-aligned mapping owned exclusively by the caller
+            // with zero live slots. `MADV_DONTNEED` drops anonymous physical pages immediately.
             let rc =
                 unsafe { libc::madvise(ptr.as_ptr().cast::<c_void>(), len, libc::MADV_DONTNEED) };
-            if rc != 0 {
+            if rc == 0 {
+                (PurgeState::Reclaimed, PurgeOutcome::Reclaimed)
+            } else {
                 tracing::debug!(
                     "madvise(MADV_DONTNEED, {len}) failed: {}",
                     std::io::Error::last_os_error()
                 );
+                (state, PurgeOutcome::Refused)
             }
         }
     }
 
-    /// Re-activate a previously purged standby slab before handing any slot out for reading or
-    /// writing (required on Apple platforms to pair `MADV_FREE_REUSABLE` with `MADV_FREE_REUSE`).
-    ///
-    /// # Safety
-    /// `ptr..ptr+len` must be a live mapping owned exclusively by the caller.
-    pub unsafe fn reactivate(ptr: NonNull<u8>, len: usize) {
+    #[cfg(all(unix, not(miri)))]
+    fn os_reactivate(ptr: NonNull<u8>, len: usize, state: PurgeState) -> PurgeState {
         #[cfg(target_vendor = "apple")]
         {
-            // SAFETY: caller guarantees exclusive access and OS-page alignment.
-            let rc =
-                unsafe { libc::madvise(ptr.as_ptr().cast::<c_void>(), len, libc::MADV_FREE_REUSE) };
-            if rc != 0 {
-                tracing::debug!(
-                    "madvise(MADV_FREE_REUSE, {len}) failed: {}",
-                    std::io::Error::last_os_error()
-                );
+            use std::ffi::c_void;
+
+            if matches!(state, PurgeState::Reclaimed) {
+                // SAFETY: `ptr..ptr+len` is an OS-page-aligned mapping owned exclusively by the
+                // caller; `MADV_FREE_REUSE` pairs with `MADV_FREE_REUSABLE`.
+                let rc = unsafe {
+                    libc::madvise(ptr.as_ptr().cast::<c_void>(), len, libc::MADV_FREE_REUSE)
+                };
+                if rc != 0 {
+                    tracing::debug!(
+                        "madvise(MADV_FREE_REUSE, {len}) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
             }
+            PurgeState::Active
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            let _ = (ptr, len);
+            let _ = (ptr, len, state);
+            PurgeState::Active
         }
     }
-}
 
-#[cfg(all(windows, not(miri)))]
-mod arena {
-    use std::ffi::c_void;
-    use std::ptr::NonNull;
-    use windows_sys::Win32::System::Memory::{
-        DiscardVirtualMemory, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
-        PAGE_READWRITE,
-    };
+    #[cfg(all(windows, not(miri)))]
+    fn os_alloc(len: usize) -> Option<NonNull<u8>> {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+        };
 
-    /// Allocate `len` bytes of page-aligned committed virtual memory via `VirtualAlloc`.
-    ///
-    /// # Safety
-    /// Caller must ensure `len > 0` and eventually release the mapping via [`dealloc`].
-    pub unsafe fn alloc(len: usize) -> Option<NonNull<u8>> {
-        if len == 0 {
-            return None;
-        }
-        // SAFETY: reserving and committing fresh anonymous read/write pages with null base hint.
+        // SAFETY: reserving and committing fresh anonymous read/write pages with null base hint
+        // and `len > 0`.
         let ptr = unsafe {
             VirtualAlloc(
                 std::ptr::null(),
@@ -1096,78 +1313,109 @@ mod arena {
         NonNull::new(ptr.cast::<u8>())
     }
 
-    /// Release a mapping created by [`alloc`] via `VirtualFree(MEM_RELEASE)`.
-    ///
-    /// # Safety
-    /// `ptr` must have been returned by [`alloc`] and no live references may remain.
-    pub unsafe fn dealloc(ptr: NonNull<u8>, _len: usize) {
-        // SAFETY: `dwSize` must be 0 when passing `MEM_RELEASE`; no live users remain.
+    #[cfg(all(windows, not(miri)))]
+    fn os_dealloc(ptr: NonNull<u8>, _len: usize) {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+
+        // SAFETY: `ptr` was returned by `VirtualAlloc`, `dwSize == 0` is required with
+        // `MEM_RELEASE`, and `Mapping::drop` runs only once no live references remain.
         let ok = unsafe { VirtualFree(ptr.as_ptr().cast::<c_void>(), 0, MEM_RELEASE) };
         if ok == 0 {
             tracing::warn!("VirtualFree failed: {}", std::io::Error::last_os_error());
         }
     }
 
-    /// Mark an idle standby slab's committed pages discardable by Windows memory management.
-    ///
-    /// # Safety
-    /// `ptr` must be OS-page-aligned, `len` a multiple of `os_page_size()`, and no thread may
-    /// read or write `ptr..ptr+len` concurrently.
-    pub unsafe fn purge(ptr: NonNull<u8>, len: usize) {
-        // SAFETY: caller guarantees exclusive access and OS-page alignment.
+    #[cfg(all(windows, not(miri)))]
+    fn os_purge(ptr: NonNull<u8>, len: usize, state: PurgeState) -> (PurgeState, PurgeOutcome) {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Memory::{
+            DiscardVirtualMemory, VirtualAlloc, MEM_RESET, PAGE_READWRITE,
+        };
+
+        // SAFETY: `ptr..ptr+len` is an OS-page-aligned committed mapping owned exclusively by the
+        // caller with zero live slots.
         let rc = unsafe { DiscardVirtualMemory(ptr.as_ptr().cast::<c_void>(), len) };
-        if rc != 0 {
-            tracing::debug!("DiscardVirtualMemory({len}) failed with Win32 error {rc}");
+        let discard_ok = rc == 0;
+        if !discard_ok {
+            tracing::debug!(
+                "DiscardVirtualMemory({len}) failed with Win32 error {rc}; falling back to VirtualAlloc(MEM_RESET)"
+            );
         }
+        windows_purge_transition(state, discard_ok, || {
+            // SAFETY: `ptr..ptr+len` is an OS-page-aligned committed mapping owned exclusively by
+            // the caller; `MEM_RESET` marks pages discardable while preserving the reservation.
+            let reset = unsafe {
+                VirtualAlloc(
+                    ptr.as_ptr().cast::<c_void>(),
+                    len,
+                    MEM_RESET,
+                    PAGE_READWRITE,
+                )
+            };
+            if reset.is_null() {
+                tracing::debug!(
+                    "VirtualAlloc(MEM_RESET, {len}) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                false
+            } else {
+                true
+            }
+        })
     }
 
-    /// Windows `DiscardVirtualMemory` pages stay committed `PAGE_READWRITE` and need no
-    /// reactivation call before writing.
-    ///
-    /// # Safety
-    /// `ptr..ptr+len` must be a live mapping owned exclusively by the caller.
-    pub unsafe fn reactivate(_ptr: NonNull<u8>, _len: usize) {}
-}
+    #[cfg(all(windows, not(miri)))]
+    fn os_reactivate(ptr: NonNull<u8>, len: usize, state: PurgeState) -> PurgeState {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_RESET_UNDO, PAGE_READWRITE};
 
-#[cfg(any(not(any(unix, windows)), miri))]
-mod arena {
-    use std::ptr::NonNull;
+        windows_reactivate_transition(state, || {
+            // SAFETY: `state == PurgeState::Reset` guarantees this mapping was purged via
+            // `MEM_RESET` (never `DiscardVirtualMemory`), and the caller owns it exclusively.
+            let undo = unsafe {
+                VirtualAlloc(
+                    ptr.as_ptr().cast::<c_void>(),
+                    len,
+                    MEM_RESET_UNDO,
+                    PAGE_READWRITE,
+                )
+            };
+            if undo.is_null() {
+                tracing::debug!(
+                    "VirtualAlloc(MEM_RESET_UNDO, {len}) returned null: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        })
+    }
 
-    /// Portable fallback allocator for wasm32 and Miri.
-    ///
-    /// # Safety
-    /// Caller must ensure `len > 0` and eventually release via [`dealloc(ptr, len)`].
-    pub unsafe fn alloc(len: usize) -> Option<NonNull<u8>> {
-        if len == 0 {
-            return None;
-        }
+    #[cfg(any(not(any(unix, windows)), miri))]
+    fn os_alloc(len: usize) -> Option<NonNull<u8>> {
         let layout = std::alloc::Layout::from_size_align(len, std::mem::align_of::<u8>()).ok()?;
-        // SAFETY: `layout` has non-zero size and valid alignment.
+        // SAFETY: `layout` has non-zero size (`len > 0` checked by `Mapping::alloc`) and valid
+        // alignment.
         NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
     }
 
-    /// Release an allocation created by [`alloc`].
-    ///
-    /// # Safety
-    /// `ptr` must have been returned by [`alloc(len)`] and no live references may remain.
-    pub unsafe fn dealloc(ptr: NonNull<u8>, len: usize) {
+    #[cfg(any(not(any(unix, windows)), miri))]
+    fn os_dealloc(ptr: NonNull<u8>, len: usize) {
         if let Ok(layout) = std::alloc::Layout::from_size_align(len, std::mem::align_of::<u8>()) {
-            // SAFETY: `ptr` and `layout` match the original `alloc_zeroed` call.
+            // SAFETY: `ptr` and `layout` match the original `os_alloc(len)` call and no live
+            // references remain.
             unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
         }
     }
 
-    /// No-op on targets without OS virtual memory advising.
-    ///
-    /// # Safety
-    /// Caller holds exclusive access to `ptr..ptr+len`.
-    pub unsafe fn purge(_ptr: NonNull<u8>, _len: usize) {}
+    #[cfg(any(not(any(unix, windows)), miri))]
+    fn os_purge(_ptr: NonNull<u8>, _len: usize, _state: PurgeState) -> (PurgeState, PurgeOutcome) {
+        (PurgeState::Reclaimed, PurgeOutcome::Reclaimed)
+    }
 
-    /// No-op on targets without OS virtual memory advising.
-    ///
-    /// # Safety
-    /// Caller holds exclusive access to `ptr..ptr+len`.
-    pub unsafe fn reactivate(_ptr: NonNull<u8>, _len: usize) {}
+    #[cfg(any(not(any(unix, windows)), miri))]
+    fn os_reactivate(_ptr: NonNull<u8>, _len: usize, _state: PurgeState) -> PurgeState {
+        PurgeState::Active
+    }
 }
 
 /// Shuttle tests for concurrent buffer pool operations.
@@ -1930,9 +2178,8 @@ mod shuttle_tests {
         );
     }
 
-    /// Test the race between ArenaBuffer::drop upgrading Weak<Arena> while
-    /// the Arena might be getting dropped. This exercises the weak reference
-    /// pattern used for buffer deallocation.
+    /// Test the race between `ArenaBuffer::drop` releasing a slot while the owning `BufferPool`
+    /// and its `SlabClass` are being dropped concurrently.
     #[test]
     fn shuttle_weak_reference_upgrade_during_drop() {
         shuttle::check_random(
@@ -1957,7 +2204,7 @@ mod shuttle_tests {
 
                 // Thread 1: drop buffer1, freeing its slot
                 let h1 = thread::spawn(move || {
-                    // Buffer drop will try to upgrade Weak<Arena> and call free()
+                    // Buffer drop releases the slot and may upgrade `Weak<SlabClass>`.
                     drop(buf1);
                 });
 
@@ -2164,17 +2411,15 @@ mod shuttle_tests {
         );
     }
 
-    /// Test concurrent access through inner_mut().
-    /// Multiple threads calling get_page() and get_wal_frame() simultaneously
-    /// access different PoolInner fields through the unsynchronized inner_mut().
+    /// Test concurrent page, WAL-frame, and generic allocations across both size classes.
     #[test]
-    fn shuttle_concurrent_inner_mut_access() {
+    fn shuttle_concurrent_page_and_wal_allocations() {
         shuttle::check_random(
             || {
                 let pool = create_test_pool();
                 let mut handles = vec![];
 
-                // Threads calling get_page (accesses page_arena through inner_mut)
+                // Threads calling get_page concurrently
                 for page_thread_id in 0..2u8 {
                     let pool = Arc::clone(&pool);
                     let h = thread::spawn(move || {
@@ -2193,7 +2438,7 @@ mod shuttle_tests {
                     handles.push(h);
                 }
 
-                // Threads calling get_wal_frame (accesses wal_frame_arena through inner_mut)
+                // Threads calling get_wal_frame concurrently
                 for wal_thread_id in 0..2u8 {
                     let pool = Arc::clone(&pool);
                     let h = thread::spawn(move || {
@@ -2559,6 +2804,7 @@ mod slab_pool_tests {
     use crate::io::{Clock, File, MemoryIO, OpenFlags};
     use crate::{MonotonicInstant, WallClockInstant};
     use rustc_hash::FxHashSet as HashSet;
+    use std::ptr::NonNull;
     use std::sync::atomic::AtomicU32;
     use std::sync::mpsc;
 
@@ -2629,17 +2875,18 @@ mod slab_pool_tests {
         }
 
         fn register_fixed_buffer(&self, ptr: NonNull<u8>, len: usize) -> crate::Result<u32> {
+            let host_page = os_page_size().expect("supported test host must report OS page size");
             assert!(
                 len.is_multiple_of(FIXED_BUFFER_MIN_ALIGN),
                 "fixed buffer len {len} must be 512-byte aligned"
             );
             assert!(
-                len.is_multiple_of(os_page_size()),
+                len.is_multiple_of(host_page),
                 "fixed buffer len {len} must be OS-page aligned"
             );
             #[cfg(any(unix, windows))]
             assert_eq!(
-                (ptr.as_ptr() as usize) % os_page_size(),
+                (ptr.as_ptr() as usize) % host_page,
                 0,
                 "fixed buffer ptr must be OS-page aligned"
             );
@@ -2992,7 +3239,7 @@ mod slab_pool_tests {
     /// to `os_page_size()` and reclaim to standby.
     #[test]
     fn g1_non_default_page_sizes_align_slabs_to_os_page_size() {
-        let host_page = os_page_size();
+        let host_page = os_page_size().expect("supported test host must report OS page size");
         for page_size in [4096usize, 8192, 16384, 65536] {
             let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
             let pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
@@ -3044,7 +3291,8 @@ mod slab_pool_tests {
     #[test]
     fn g1_budget_cap_and_edge_cases_never_panic() {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        let one_page_slab = dynamic_slab_mapped_len(4096, os_page_size()).unwrap();
+        let host_page = os_page_size().expect("supported test host must report OS page size");
+        let one_page_slab = dynamic_slab_mapped_len(4096, host_page).unwrap();
         let pool = BufferPool::begin_init_capped(&io, BufferPool::TEST_ARENA_SIZE, one_page_slab);
 
         assert!(matches!(
@@ -3408,5 +3656,237 @@ mod slab_pool_tests {
                 Err(LimboError::InvalidArgument(_))
             ));
         }
+    }
+
+    struct FailNextPurgeGuard;
+
+    impl FailNextPurgeGuard {
+        fn arm() -> Self {
+            arena::set_fail_next_purge(true);
+            Self
+        }
+    }
+
+    impl Drop for FailNextPurgeGuard {
+        fn drop(&mut self) {
+            arena::set_fail_next_purge(false);
+        }
+    }
+
+    struct OsPageSizeOverrideGuard;
+
+    impl OsPageSizeOverrideGuard {
+        fn set(override_value: Option<usize>) -> Self {
+            TEST_OS_PAGE_SIZE_OVERRIDE.with(|slot| slot.set(Some(override_value)));
+            Self
+        }
+    }
+
+    impl Drop for OsPageSizeOverrideGuard {
+        fn drop(&mut self) {
+            TEST_OS_PAGE_SIZE_OVERRIDE.with(|slot| slot.set(None));
+        }
+    }
+
+    /// G1 + no-hidden-flow-control: when OS purge returns `PurgeOutcome::Refused`, `SlabClass`
+    /// drops/unmaps the slab immediately instead of retaining an unpurged resident slab in
+    /// `standby`; and Windows two-stage purge pairs `MEM_RESET_UNDO` strictly with `MEM_RESET`
+    /// (never `DiscardVirtualMemory`).
+    #[test]
+    fn g1_purge_refusal_drops_unpurged_slab_and_windows_reset_state_pairing() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+        pool.finalize_with_page_size(65536).unwrap();
+        let one_slab = pool.page_slab_mapped_len().unwrap();
+
+        let pages: Vec<Buffer> = (0..DYNAMIC_SLAB_SLOTS)
+            .map(|i| {
+                let buf = pool.get_page();
+                assert!(buf.is_pooled());
+                buf.as_mut_slice().fill(i as u8);
+                buf
+            })
+            .collect();
+        assert_eq!(pool.page_slab_counts(), (1, 0));
+        assert_eq!(pool.mapped_bytes(), one_slab);
+
+        {
+            let _fail_purge = FailNextPurgeGuard::arm();
+            drop(pages);
+        }
+        assert_eq!(
+            pool.page_slab_counts(),
+            (0, 0),
+            "refused purge must never retain an unpurged slab in standby"
+        );
+        assert_eq!(
+            pool.mapped_bytes(),
+            0,
+            "refused purge must drop/unmap the slab immediately"
+        );
+        assert_eq!(pool.page_standby_counters(), (0, 0));
+
+        // Subsequent normal drain succeeds and retains one purged standby slab.
+        let page = pool.get_page();
+        assert!(page.is_pooled());
+        drop(page);
+        assert_eq!(pool.page_slab_counts(), (0, 1));
+        assert_eq!(pool.mapped_bytes(), one_slab);
+        assert_eq!(pool.page_standby_counters(), (1, 0));
+
+        // Windows two-stage purge & reactivation state-machine pairing:
+        // 1. DiscardVirtualMemory succeeds -> Reclaimed; MEM_RESET and MEM_RESET_UNDO never called.
+        let mut reset_called = false;
+        let (state, outcome) =
+            arena::windows_purge_transition(arena::PurgeState::Active, true, || {
+                reset_called = true;
+                true
+            });
+        assert_eq!(outcome, arena::PurgeOutcome::Reclaimed);
+        assert!(outcome.succeeded());
+        assert_eq!(state, arena::PurgeState::Reclaimed);
+        assert!(!reset_called);
+
+        let mut undo_calls = 0usize;
+        let next = arena::windows_reactivate_transition(state, || undo_calls += 1);
+        assert_eq!(next, arena::PurgeState::Active);
+        assert_eq!(
+            undo_calls, 0,
+            "MEM_RESET_UNDO must never be called after DiscardVirtualMemory"
+        );
+
+        // 2. DiscardVirtualMemory fails, MEM_RESET succeeds -> Reset; reactivation calls
+        //    MEM_RESET_UNDO strictly once and transitions back to Active.
+        let (state, outcome) =
+            arena::windows_purge_transition(arena::PurgeState::Active, false, || true);
+        assert_eq!(outcome, arena::PurgeOutcome::Reset);
+        assert!(outcome.succeeded());
+        assert_eq!(state, arena::PurgeState::Reset);
+
+        let next = arena::windows_reactivate_transition(state, || undo_calls += 1);
+        assert_eq!(next, arena::PurgeState::Active);
+        assert_eq!(undo_calls, 1, "MEM_RESET_UNDO must pair with MEM_RESET");
+
+        let repeated = arena::windows_reactivate_transition(next, || undo_calls += 1);
+        assert_eq!(repeated, arena::PurgeState::Active);
+        assert_eq!(
+            undo_calls, 1,
+            "already-active slab must not repeat MEM_RESET_UNDO"
+        );
+
+        // 3. Both DiscardVirtualMemory and MEM_RESET fail -> Refused; state stays Active.
+        let (state, outcome) =
+            arena::windows_purge_transition(arena::PurgeState::Active, false, || false);
+        assert_eq!(outcome, arena::PurgeOutcome::Refused);
+        assert!(!outcome.succeeded());
+        assert_eq!(state, arena::PurgeState::Active);
+
+        let next = arena::windows_reactivate_transition(state, || undo_calls += 1);
+        assert_eq!(next, arena::PurgeState::Active);
+        assert_eq!(undo_calls, 1);
+    }
+
+    /// G1 + no-picked-constants: when the host OS page size is unavailable, dynamic slab mapping
+    /// cleanly refuses to map (falling back to temporary heap buffers with zero mapped bytes)
+    /// instead of fabricating a 4 KiB page size and undercharging `MappedBudget`. Once the OS
+    /// query succeeds, subsequent allocations map properly aligned slabs.
+    #[test]
+    fn g1_unknown_os_page_size_refuses_slab_mapping_until_query_succeeds() {
+        std::thread::spawn(|| {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+
+            {
+                let _unknown = OsPageSizeOverrideGuard::set(None);
+                pool.finalize_with_page_size(4096).unwrap();
+
+                let page = pool.get_page();
+                let frame = pool.get_wal_frame();
+                assert!(!page.is_pooled() && page.is_heap());
+                assert!(!frame.is_pooled() && frame.is_heap());
+                assert_eq!(page.len(), 4096);
+                assert_eq!(frame.len(), 4096 + WAL_FRAME_HEADER_SIZE);
+                assert_eq!(
+                    pool.mapped_bytes(),
+                    0,
+                    "unavailable OS page size must never map or undercharge a slab"
+                );
+                assert_eq!(pool.page_slab_counts(), (0, 0));
+                assert_eq!(pool.wal_frame_slab_counts(), (0, 0));
+            }
+
+            // Once the host reports a valid page size (e.g. 64 KiB Linux arm64), the same pool
+            // maps a properly rounded slab and charges the exact aligned extent.
+            {
+                let _page_64k = OsPageSizeOverrideGuard::set(Some(65536));
+                let frame = pool.get_wal_frame();
+                assert!(frame.is_pooled() && !frame.is_heap());
+                let expected =
+                    (DYNAMIC_SLAB_SLOTS * (4096 + WAL_FRAME_HEADER_SIZE)).div_ceil(65536) * 65536;
+                assert_eq!(pool.mapped_bytes(), expected);
+                drop(frame);
+                assert_eq!(pool.wal_frame_slab_counts(), (0, 1));
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// G1 + minimize-state-stores: idempotent same-size `finalize_with_page_size` preserves
+    /// `TEMP_BUFFER_CACHE` entries on the calling thread, while newly participating threads and
+    /// genuine page-size switches reinitialize their thread-local cache to the requested size.
+    #[test]
+    fn g1_idempotent_finalize_preserves_temp_buffer_cache() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+
+        let pool_t1 = Arc::clone(&pool);
+        std::thread::spawn(move || {
+            let size = 8192usize;
+            pool_t1.finalize_with_page_size(size).unwrap();
+
+            for (len, marker) in [(size, 17u8), (size + WAL_FRAME_HEADER_SIZE, 19u8)] {
+                let buf = Buffer::new_temporary(len);
+                buf.as_mut_slice()[0] = marker;
+            }
+
+            // Idempotent same-size retry must NOT evict cached temporary buffers.
+            pool_t1.finalize_with_page_size(size).unwrap();
+
+            let page = Buffer::new_temporary(size);
+            let frame = Buffer::new_temporary(size + WAL_FRAME_HEADER_SIZE);
+            assert_eq!(
+                (page.as_slice()[0], frame.as_slice()[0]),
+                (17, 19),
+                "idempotent same-size finalize must preserve TEMP_BUFFER_CACHE entries"
+            );
+            drop(page);
+            drop(frame);
+
+            // Finalizing a different pool with 4096 on the same thread DOES switch TLS cache size.
+            let pool_4k = BufferPool::default();
+            pool_4k.finalize_with_page_size(4096).unwrap();
+            let b4k = Buffer::new_temporary(4096);
+            b4k.as_mut_slice()[0] = 29;
+            drop(b4k);
+            let b4k_reused = Buffer::new_temporary(4096);
+            assert_eq!(b4k_reused.as_slice()[0], 29);
+        })
+        .join()
+        .unwrap();
+
+        // A fresh thread joining the already-finalized 8192 pool must still reinit its TLS cache
+        // from 4096 to 8192.
+        let pool_t2 = Arc::clone(&pool);
+        std::thread::spawn(move || {
+            pool_t2.finalize_with_page_size(8192).unwrap();
+            let b8k = Buffer::new_temporary(8192);
+            b8k.as_mut_slice()[0] = 23;
+            drop(b8k);
+            let b8k_reused = Buffer::new_temporary(8192);
+            assert_eq!(b8k_reused.as_slice()[0], 23);
+        })
+        .join()
+        .unwrap();
     }
 }

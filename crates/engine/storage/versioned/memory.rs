@@ -220,16 +220,36 @@ pub fn machine_bytes() -> Result<u64> {
     )))
 }
 
-/// Portable minimum virtual memory page size when a target has no OS page-size query
-/// (e.g. wasm32) or the query returns an invalid value.
-const FALLBACK_OS_PAGE_SIZE: usize = 4096;
+/// The host kernel's virtual memory page size in bytes, queried at runtime
+/// (`sysconf(_SC_PAGESIZE)` on Unix, `GetSystemInfo().dwPageSize` on Windows).
+///
+/// Caches only a validated positive power-of-two value returned by the OS (`0` means uncached),
+/// so a transient OS query failure is never cached and will be retried on subsequent calls.
+/// Returns `None` if the OS query fails, returns an invalid value, or is unsupported on this target.
+pub fn os_page_size() -> Option<usize> {
+    static CACHED_OS_PAGE_SIZE: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    os_page_size_with(&CACHED_OS_PAGE_SIZE, query_os_page_size)
+}
 
-/// The host kernel's virtual memory page size in bytes, queried once at runtime
-/// (`sysconf(_SC_PAGESIZE)` on Unix, `GetSystemInfo().dwPageSize` on Windows,
-/// portable `4096` fallback elsewhere). Always a positive power of two.
-pub fn os_page_size() -> usize {
-    static OS_PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *OS_PAGE_SIZE.get_or_init(query_os_page_size)
+fn os_page_size_with(
+    cache: &std::sync::atomic::AtomicUsize,
+    query: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    let cached = cache.load(std::sync::atomic::Ordering::Acquire);
+    if cached != 0 {
+        return Some(cached);
+    }
+    let queried = query().filter(|&n| n.is_power_of_two())?;
+    match cache.compare_exchange(
+        0,
+        queried,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => Some(queried),
+        Err(existing) => Some(existing),
+    }
 }
 
 #[cfg(unix)]
@@ -237,14 +257,11 @@ pub fn os_page_size() -> usize {
     unsafe_code,
     reason = "sysconf is libc's; CLAUDE.md §12 names this file"
 )]
-fn query_os_page_size() -> usize {
+fn query_os_page_size() -> Option<usize> {
     // SAFETY: sysconf reads a process-invariant system constant by name; it takes no pointer and
-    // touches no memory of ours. Values <= 0 or non-powers-of-two fall back cleanly.
+    // touches no memory of ours. Values <= 0 or non-powers-of-two return None.
     let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(raw)
-        .ok()
-        .filter(|&n| n.is_power_of_two())
-        .unwrap_or(FALLBACK_OS_PAGE_SIZE)
+    usize::try_from(raw).ok().filter(|&n| n.is_power_of_two())
 }
 
 #[cfg(windows)]
@@ -252,7 +269,7 @@ fn query_os_page_size() -> usize {
     unsafe_code,
     reason = "GetSystemInfo is Win32's; CLAUDE.md §12 names this file"
 )]
-fn query_os_page_size() -> usize {
+fn query_os_page_size() -> Option<usize> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
     // SAFETY: SYSTEM_INFO is a plain output-only Win32 struct, fully initialized by
     // GetSystemInfo before `dwPageSize` is read.
@@ -262,12 +279,11 @@ fn query_os_page_size() -> usize {
     usize::try_from(info.dwPageSize)
         .ok()
         .filter(|&n| n.is_power_of_two())
-        .unwrap_or(FALLBACK_OS_PAGE_SIZE)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn query_os_page_size() -> usize {
-    FALLBACK_OS_PAGE_SIZE
+fn query_os_page_size() -> Option<usize> {
+    None
 }
 
 #[cfg(test)]
@@ -298,7 +314,7 @@ mod tests {
     /// G1: `os_page_size()` returns the runtime host page size as a positive power of two.
     #[test]
     fn g1_os_page_size_is_a_positive_power_of_two() {
-        let page_size = os_page_size();
+        let page_size = os_page_size().expect("supported host must report OS page size");
         assert!(page_size > 0);
         assert!(
             page_size.is_power_of_two(),
@@ -306,7 +322,7 @@ mod tests {
         );
         assert_eq!(
             os_page_size(),
-            page_size,
+            Some(page_size),
             "os_page_size must be stable across calls"
         );
         #[cfg(unix)]
@@ -319,5 +335,36 @@ mod tests {
             #[cfg(target_arch = "aarch64")]
             assert_eq!(page_size, 16384);
         }
+    }
+
+    /// G1 + no-picked-constants: failed or invalid OS page-size queries return `None`, never
+    /// cache a hardcoded fallback (such as 4096), and retry until the OS reports a valid
+    /// positive power-of-two page size.
+    #[test]
+    fn g1_os_page_size_never_caches_fallback_on_query_failure() {
+        let cache = std::sync::atomic::AtomicUsize::new(0);
+
+        assert_eq!(os_page_size_with(&cache, || None), None);
+        assert_eq!(cache.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        assert_eq!(os_page_size_with(&cache, || Some(0)), None);
+        assert_eq!(cache.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        assert_eq!(os_page_size_with(&cache, || Some(12345)), None);
+        assert_eq!(cache.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        assert_eq!(os_page_size_with(&cache, || Some(16384)), Some(16384));
+        assert_eq!(cache.load(std::sync::atomic::Ordering::Acquire), 16384);
+
+        let mut called_after_cache = false;
+        let cached = os_page_size_with(&cache, || {
+            called_after_cache = true;
+            None
+        });
+        assert_eq!(cached, Some(16384));
+        assert!(
+            !called_after_cache,
+            "validated OS page size must be served from cache without re-querying"
+        );
     }
 }
