@@ -115,18 +115,20 @@ pub trait Engine: Send + 'static {
 
     /// Opens a connection dedicated to the background checkpointer, from any thread.
     ///
-    /// None (default): uses [`Engine::opener`], sizing any [`crate::db::Db`] opened directly or
-    /// through a wrapper to [`crate::db::CHECKPOINTER_PAGES`]. Engines that supply a custom
-    /// checkpointer connection (for example, via [`crate::db::Db::checkpointer_opener`] or custom
-    /// sizing) override this method and take precedence.
+    /// None (default): opens via [`Engine::opener`]; when `Self::Reader` is [`crate::db::Db`],
+    /// resizes that returned connection to [`crate::db::CHECKPOINTER_PAGES`] without thread-local
+    /// side effects (safe across worker threads and auxiliary opens). Engines with custom wrapper
+    /// `Reader` types that want checkpointer sizing (for example, via
+    /// [`crate::db::Db::checkpointer_opener`]) or custom checkpointer configuration override this
+    /// method and take precedence.
     fn checkpointer_opener(&self) -> Option<Opener<Self::Reader>> {
         None
     }
 
     /// Private page-cache size in pages kept by each reader opened via [`Engine::opener`], if
-    /// known: used by [`Config::for_engine`] and [`Store::start`] to size default memory-limited
-    /// reader concurrency from the effective reader cache instead of assuming unshared
-    /// [`crate::db::READER_PAGES`].
+    /// known: used by [`Config::for_engine`] to size memory-limited reader concurrency from the
+    /// effective reader cache instead of assuming unshared [`crate::db::READER_PAGES`].
+    /// [`Store::start`] honors [`Config::readers`] verbatim and does not consult this method.
     fn reader_pages(&self) -> Option<i64> {
         None
     }
@@ -321,7 +323,10 @@ pub struct Config {
     /// Rows that make a commit at once, however many more wait. A commit of fewer rows still ends
     /// where its engine's commit is full (decision 23).
     pub commit_rows: usize,
-    /// Reading connections, at most.
+    /// Reading connections, at most. Honored verbatim by [`Store::start`] and [`Store::start_with`]
+    /// for the life of the store (preserved across [`ForReaders::Release`] and
+    /// [`ForReaders::Again`]). Defaults to [`reader_room`] for unshared readers; construct with
+    /// [`Config::for_engine`] to size from an engine's [`Engine::reader_pages`].
     pub readers: usize,
     /// How often the checkpointer looks at the log while the log is within its bound.
     pub checkpoint_every: Duration,
@@ -360,7 +365,9 @@ impl Default for Config {
 
 impl Config {
     /// Default configuration with memory-limited reader concurrency sized for `engine`'s effective
-    /// private reader cache ([`Engine::reader_pages`]).
+    /// private reader cache ([`Engine::reader_pages`]), falling back to [`reader_room`] when the
+    /// engine does not report one. The resulting [`Config::readers`] value is authoritative for
+    /// the life of the store (preserved across [`ForReaders::Release`] and [`ForReaders::Again`]).
     #[must_use]
     pub fn for_engine<E: Engine>(engine: &E) -> Self {
         let readers = engine
@@ -425,32 +432,16 @@ fn machine_readers_for(reader_pages: i64) -> usize {
     )
 }
 
-/// Resolves a store's reader concurrency cap: when `configured` is still at the unshared default
-/// (`default_unshared`) and the engine's effective reader cache size is known, derives concurrency
-/// from `effective_reader_pages`; explicit overrides and unshared engines keep `configured`.
-fn resolve_readers(
-    configured: usize,
-    default_unshared: usize,
-    effective_reader_pages: Option<i64>,
-    cores: Option<usize>,
-    memory: Option<u64>,
-) -> usize {
-    match effective_reader_pages {
-        Some(pages) if configured == default_unshared => reader_room_for(cores, memory, pages),
-        _ => configured,
-    }
-}
-
-/// Opens a background checkpointer connection for `engine`, returning the opened connection and
-/// any observed private reader cache size when opened via the default [`Engine::opener`] path.
-fn open_checkpointer<E: Engine>(
-    engine: &E,
-    open: &Opener<E::Reader>,
-) -> (anyhow::Result<E::Reader>, Option<i64>) {
+/// Opens a background checkpointer connection for `engine`.
+fn open_checkpointer<E: Engine>(engine: &E, open: &Opener<E::Reader>) -> anyhow::Result<E::Reader> {
     if let Some(checkpointer_open) = engine.checkpointer_opener() {
-        (checkpointer_open(), None)
+        checkpointer_open()
     } else {
-        crate::db::open_store_checkpointer(|| open())
+        let reader = open()?;
+        if let Some(db) = (&reader as &dyn std::any::Any).downcast_ref::<crate::db::Db>() {
+            db.keep_pages(crate::db::CHECKPOINTER_PAGES)?;
+        }
+        Ok(reader)
     }
 }
 
@@ -2063,24 +2054,10 @@ impl<E: Engine> Store<E> {
         let meter: Arc<Meter> = Arc::default();
         let watchers: Arc<Mutex<Vec<Watcher>>> = Arc::default();
         let sends: Arc<Sends> = Arc::default();
-        let initial_readers = engine.opener().map(|open| {
-            let (opened_checkpointer, observed_reader_pages) = open_checkpointer(&engine, &open);
-            (open, opened_checkpointer, observed_reader_pages)
-        });
-        let observed_reader_pages = initial_readers
-            .as_ref()
-            .and_then(|(_, _, observed)| *observed);
-        let effective_reader_pages = engine.reader_pages().or(observed_reader_pages);
-        let resolved_readers = resolve_readers(
-            config.readers,
-            machine_readers(),
-            effective_reader_pages,
-            std::thread::available_parallelism().ok().map(usize::from),
-            crate::memory::limit(),
-        );
         let readers: Arc<Readers<E::Reader>> =
-            Arc::new(Readers::new(resolved_readers, meter.clone()));
-        if let Some((open, opened_checkpointer, _)) = initial_readers {
+            Arc::new(Readers::new(config.readers, meter.clone()));
+        if let Some(open) = engine.opener() {
+            let opened_checkpointer = open_checkpointer(&engine, &open);
             let wake_restart = Arc::clone(&wake);
             readers.start(
                 open,
@@ -2559,7 +2536,7 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                     ForReaders::Release => env.readers.release(),
                     ForReaders::Again => {
                         if let Some(open) = engine.opener() {
-                            let (opened_checkpointer, _) = open_checkpointer(&engine, &open);
+                            let opened_checkpointer = open_checkpointer(&engine, &open);
                             let wake_restart = Arc::clone(&env.wake);
                             env.readers.start(
                                 open,
@@ -3156,10 +3133,12 @@ mod tests {
         }
     }
 
-    /// W3E-3b R2 (P3 #3 — `wrapped`, `no-bolt-ons`): a custom `Store` engine wrapping `Db` sizes
-    /// its background checkpointer to `CHECKPOINTER_PAGES` (`200`) both via the default
-    /// `Engine::opener` path (no `Any` downcast) and via explicit `Engine::checkpointer_opener`,
-    /// while an explicit custom `checkpointer_opener` takes full precedence over the default.
+    /// W3E-3b R2/R3 (`wrapped`, `no-bolt-ons`, `RULES.md` 2026-12-01T17:32Z): a custom `Store`
+    /// engine wrapping `Db` controls its background checkpointer via explicit
+    /// `Engine::checkpointer_opener` (`ExplicitDbCheckpointer` -> `200`, `ExplicitCustom(500)` ->
+    /// `500`), while an opaque custom wrapper omitting `Engine::checkpointer_opener` inherits its
+    /// ordinary opener's sizing (`READER_PAGES` under `Sharing::Off`, `SHARED_READER_PAGES` under
+    /// `Sharing::Pool`) without thread-local side effects.
     #[test]
     fn w3e3b_r2_wrapped_db_engine_checkpointer_sizing_default_and_explicit() {
         let min_pages = amphora_engine::storage::sqlite3_ondisk::CacheSize::MIN;
@@ -3258,7 +3237,7 @@ mod tests {
                 crate::db::Sharing::Off,
                 CheckpointerMode::DefaultOpener,
                 crate::db::READER_PAGES,
-                min_pages,
+                crate::db::READER_PAGES,
             ),
             (
                 "off-explicit-cp.db",
@@ -3348,64 +3327,10 @@ mod tests {
             1
         );
 
-        // `resolve_readers` scales default unshared concurrency for a shared engine and preserves
-        // explicit caller configurations and unshared engines.
-        let unshared_default = reader_room(Some(64), Some(128 << 20));
-        assert_eq!(unshared_default, 4);
-        assert_eq!(
-            resolve_readers(
-                unshared_default,
-                unshared_default,
-                Some(crate::db::SHARED_READER_PAGES),
-                Some(64),
-                Some(128 << 20),
-            ),
-            40
-        );
-        assert_eq!(
-            resolve_readers(
-                unshared_default,
-                unshared_default,
-                Some(crate::db::READER_PAGES),
-                Some(64),
-                Some(128 << 20),
-            ),
-            4
-        );
-        assert_eq!(
-            resolve_readers(
-                3,
-                unshared_default,
-                Some(crate::db::SHARED_READER_PAGES),
-                Some(64),
-                Some(128 << 20),
-            ),
-            3
-        );
-        assert_eq!(
-            resolve_readers(
-                12,
-                unshared_default,
-                Some(crate::db::SHARED_READER_PAGES),
-                Some(64),
-                Some(128 << 20),
-            ),
-            12
-        );
-        assert_eq!(
-            resolve_readers(
-                unshared_default,
-                unshared_default,
-                None,
-                Some(64),
-                Some(128 << 20),
-            ),
-            4
-        );
-
-        // `Config::for_engine` uses `Engine::reader_pages()` directly.
-        struct SharedEngine(crate::db::Db);
-        impl Engine for SharedEngine {
+        // `Config::for_engine` uses `Engine::reader_pages()` directly: scaling shared engines via
+        // `reader_room_for(..., SHARED_READER_PAGES)` and keeping unshared engines at `reader_room(...)`.
+        struct DbSizedEngine(crate::db::Db);
+        impl Engine for DbSizedEngine {
             type Row = String;
             type Reader = crate::db::Db;
             fn key(row: &String) -> &str {
@@ -3431,15 +3356,21 @@ mod tests {
             &crate::db::Sharing::Pool(pool),
         )
         .unwrap();
-        let engine = SharedEngine(shared_db);
-        let cfg = Config::for_engine(&engine);
+        let shared_engine = DbSizedEngine(shared_db);
+        let shared_cfg = Config::for_engine(&shared_engine);
         assert_eq!(
-            cfg.readers,
+            shared_cfg.readers,
             machine_readers_for(crate::db::SHARED_READER_PAGES)
         );
+        let unshared_db =
+            crate::db::Db::open_sharing(&dir.path().join("unshared.db"), &crate::db::Sharing::Off)
+                .unwrap();
+        let unshared_engine = DbSizedEngine(unshared_db);
+        let unshared_cfg = Config::for_engine(&unshared_engine);
+        assert_eq!(unshared_cfg.readers, machine_readers());
         // Explicit `Config { readers: 2, .. }` on a shared Db-backed Store stays at 2.
         let store = Store::start(
-            engine,
+            shared_engine,
             Config {
                 readers: 2,
                 ..Config::default()
@@ -3447,5 +3378,531 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.readers(), 2);
+    }
+
+    /// W3E-3b R3 (rev-w3e3b-r2-codex P2 #1 `explicit`, P2 #2 `resized`, P2 #3 `replace`,
+    /// `no-hidden-config`, `check-your-boundaries`, `minimize-state-stores`):
+    /// `Store::start` honors `Config::readers` verbatim even when it numerically equals
+    /// `machine_readers()`, while `Config::for_engine(&engine)` explicitly derives sizing from
+    /// `Engine::reader_pages()`.
+    #[test]
+    fn w3e3b_r3_explicit_readers_cap_equal_to_default_is_honored_verbatim() {
+        let default_readers = machine_readers();
+        // Advertise a reader cache large enough that `reader_room_for(..., huge_pages) == 1`
+        // whenever `default_readers > 1` on this host's real memory reading.
+        let huge_pages = i64::try_from(crate::db::default_pages(crate::memory::limit()))
+            .unwrap_or(i64::MAX)
+            .max(1);
+
+        struct LargeReaderEngine(i64);
+        impl Engine for LargeReaderEngine {
+            type Row = String;
+            type Reader = ();
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(row: &String) -> usize {
+                row.len()
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+            fn opener(&self) -> Option<Opener<()>> {
+                Some(Arc::new(|| Ok(())))
+            }
+            fn reader_pages(&self) -> Option<i64> {
+                Some(self.0)
+            }
+        }
+
+        let engine = LargeReaderEngine(huge_pages);
+        let for_engine = Config::for_engine(&engine);
+        assert_eq!(
+            for_engine.readers,
+            machine_readers_for(huge_pages),
+            "Config::for_engine must derive concurrency from Engine::reader_pages()"
+        );
+        if default_readers > 1 && crate::memory::limit().is_some() {
+            assert_eq!(
+                for_engine.readers, 1,
+                "control: huge_pages must yield a smaller derived cap than default_readers"
+            );
+        }
+
+        // Explicitly configuring `readers: machine_readers()` must NEVER be rewritten by `Store::start`.
+        let explicit = Config {
+            readers: default_readers,
+            ..Config::default()
+        };
+        let store = Store::start(engine, explicit).unwrap();
+        assert_eq!(
+            store.readers(),
+            default_readers,
+            "Store::start must honor explicit Config::readers equal to machine_readers() verbatim"
+        );
+
+        // Verify actual concurrent admission matches `default_readers` when > 1.
+        if default_readers >= 2 {
+            let entered = Arc::new(std::sync::Barrier::new(2));
+            let release = Arc::new(std::sync::Barrier::new(2));
+            let far = Instant::now() + Duration::from_secs(10);
+            std::thread::scope(|s| {
+                let (st, entered_bg, release_bg) =
+                    (&store, Arc::clone(&entered), Arc::clone(&release));
+                s.spawn(move || {
+                    st.read_committed(
+                        far,
+                        |_| {
+                            entered_bg.wait();
+                            release_bg.wait();
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                });
+                entered.wait();
+                // Second concurrent reader must be admitted immediately (not capped to 1).
+                let second = store.read_committed(
+                    Instant::now() + Duration::from_secs(2),
+                    |_| Ok(42usize),
+                    |_| Ok(0usize),
+                );
+                release.wait();
+                assert_eq!(
+                    second.unwrap(),
+                    42,
+                    "second concurrent checkout must succeed under explicit readers={default_readers}"
+                );
+            });
+        }
+
+        // Resized shared-Db adapter (`opener()` overrides cache_size back to `READER_PAGES`):
+        // `Store::start` keeps `Config::default().readers` verbatim and does not silently sample
+        // `Db::peer_opener` before the adapter finishes resizing.
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(crate::db::SharedPages::new(4096));
+        let resized_db = crate::db::Db::open_sharing(
+            &dir.path().join("resized.db"),
+            &crate::db::Sharing::Pool(pool),
+        )
+        .unwrap();
+        struct ResizedSharedEngine(crate::db::Db);
+        impl Engine for ResizedSharedEngine {
+            type Row = String;
+            type Reader = crate::db::Db;
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(row: &String) -> usize {
+                row.len()
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+            fn opener(&self) -> Option<Opener<crate::db::Db>> {
+                let open = self.0.opener();
+                Some(Arc::new(move || {
+                    let db = open()?;
+                    db.keep_pages(crate::db::READER_PAGES)?;
+                    Ok(db)
+                }))
+            }
+        }
+        let resized_engine = ResizedSharedEngine(resized_db);
+        // Opaque engine omits `Engine::reader_pages()`, so `Config::for_engine` conservatively
+        // falls back to unshared `machine_readers()`.
+        assert_eq!(Config::for_engine(&resized_engine).readers, default_readers);
+        let resized_store = Store::start(resized_engine, Config::default()).unwrap();
+        assert_eq!(resized_store.readers(), default_readers);
+        let far = Instant::now() + Duration::from_secs(10);
+        let observed_pages = resized_store
+            .read_committed(far, |r| r.cache_pages(), |w| w.0.cache_pages())
+            .unwrap();
+        assert_eq!(observed_pages, crate::db::READER_PAGES);
+    }
+
+    /// W3E-3b R3 (rev-w3e3b-r2-codex P3 `thread` & `auxiliary`, `no-bolt-ons`):
+    /// direct-`Db` engines without an explicit `checkpointer_opener` still receive a
+    /// `CHECKPOINTER_PAGES` (`200`) checkpointer even when `opener()` runs on a worker thread,
+    /// and never leak checkpointer sizing into unrelated auxiliary `Db` opens inside `opener()`.
+    #[test]
+    fn w3e3b_r3_direct_db_checkpointer_works_on_worker_thread_and_isolates_auxiliary_opens() {
+        let min_pages = crate::db::CHECKPOINTER_PAGES;
+        let far = Instant::now() + Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+
+        let primary_path = dir.path().join("primary.db");
+        let aux_path = dir.path().join("auxiliary.db");
+        let primary_db =
+            crate::db::Db::open_sharing(&primary_path, &crate::db::Sharing::Off).unwrap();
+        let aux_db = crate::db::Db::open_sharing(&aux_path, &crate::db::Sharing::Off).unwrap();
+
+        // Case 1 (`thread`): `opener()` opens the direct `Db` on a spawned worker thread.
+        let (cp_tx, cp_rx) = mpsc::channel();
+        static WORKER_CP: Mutex<Option<mpsc::Sender<i64>>> = Mutex::new(None);
+        struct WorkerReportingEngine(crate::db::Db);
+        impl Engine for WorkerReportingEngine {
+            type Row = String;
+            type Reader = crate::db::Db;
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(row: &String) -> usize {
+                row.len()
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+            fn opener(&self) -> Option<Opener<crate::db::Db>> {
+                let open = self.0.opener();
+                Some(Arc::new(move || {
+                    let open = Arc::clone(&open);
+                    std::thread::spawn(move || open())
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("worker opener panicked"))?
+                }))
+            }
+            fn checkpoint(reader: &mut crate::db::Db) -> anyhow::Result<Checkpointed> {
+                reader.checkpoint()
+            }
+            fn uncopied(reader: &mut crate::db::Db) -> anyhow::Result<Option<Checkpointed>> {
+                let pages = reader.cache_pages()?;
+                if let Some(tx) = locked(&WORKER_CP).take() {
+                    let _ = tx.send(pages);
+                }
+                Ok(Some(reader.uncopied()))
+            }
+        }
+        *locked(&WORKER_CP) = Some(cp_tx);
+        let store = Store::start(
+            WorkerReportingEngine(primary_db),
+            Config {
+                checkpoint_every: Duration::from_millis(5),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let reader_pages = store
+            .read(None, far, |r| r.cache_pages(), |w| w.0.cache_pages())
+            .unwrap();
+        assert_eq!(reader_pages, crate::db::READER_PAGES);
+        let cp_pages = cp_rx
+            .recv_timeout(far.saturating_duration_since(Instant::now()))
+            .expect("worker-thread checkpointer did not report");
+        assert_eq!(
+            cp_pages, min_pages,
+            "worker-thread direct-Db checkpointer must be sized to {min_pages}, got {cp_pages}"
+        );
+        drop(store);
+
+        // Case 2 (`auxiliary`): `opener()` opens an unrelated auxiliary unshared `Db` on the
+        // calling thread before returning the primary `Db`.
+        static AUX_CP: Mutex<Option<mpsc::Sender<i64>>> = Mutex::new(None);
+        let (aux_cp_tx, aux_cp_rx) = mpsc::channel();
+        let aux_observed = Arc::new(Mutex::new(Vec::<i64>::new()));
+        struct AuxOpenerEngine {
+            primary: crate::db::Db,
+            aux_opener: Opener<crate::db::Db>,
+            aux_observed: Arc<Mutex<Vec<i64>>>,
+        }
+        impl Engine for AuxOpenerEngine {
+            type Row = String;
+            type Reader = crate::db::Db;
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(row: &String) -> usize {
+                row.len()
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+            fn opener(&self) -> Option<Opener<crate::db::Db>> {
+                let primary_open = self.primary.opener();
+                let aux_open = Arc::clone(&self.aux_opener);
+                let aux_observed = Arc::clone(&self.aux_observed);
+                Some(Arc::new(move || {
+                    let aux = aux_open()?;
+                    let aux_pages = aux.cache_pages()?;
+                    locked(&aux_observed).push(aux_pages);
+                    primary_open()
+                }))
+            }
+            fn checkpoint(reader: &mut crate::db::Db) -> anyhow::Result<Checkpointed> {
+                reader.checkpoint()
+            }
+            fn uncopied(reader: &mut crate::db::Db) -> anyhow::Result<Option<Checkpointed>> {
+                let pages = reader.cache_pages()?;
+                if let Some(tx) = locked(&AUX_CP).take() {
+                    let _ = tx.send(pages);
+                }
+                Ok(Some(reader.uncopied()))
+            }
+        }
+        let primary2 =
+            crate::db::Db::open_sharing(&dir.path().join("primary2.db"), &crate::db::Sharing::Off)
+                .unwrap();
+        *locked(&AUX_CP) = Some(aux_cp_tx);
+        let store2 = Store::start(
+            AuxOpenerEngine {
+                primary: primary2,
+                aux_opener: aux_db.opener(),
+                aux_observed: Arc::clone(&aux_observed),
+            },
+            Config {
+                checkpoint_every: Duration::from_millis(5),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let primary_reader_pages = store2
+            .read(None, far, |r| r.cache_pages(), |w| w.primary.cache_pages())
+            .unwrap();
+        assert_eq!(primary_reader_pages, crate::db::READER_PAGES);
+        let cp2_pages = aux_cp_rx
+            .recv_timeout(far.saturating_duration_since(Instant::now()))
+            .expect("auxiliary-open checkpointer did not report");
+        assert_eq!(
+            cp2_pages, min_pages,
+            "primary checkpointer must still be {min_pages}, got {cp2_pages}"
+        );
+        let seen_aux = locked(&aux_observed).clone();
+        assert!(
+            !seen_aux.is_empty() && seen_aux.iter().all(|&p| p == crate::db::READER_PAGES),
+            "auxiliary unshared Db opened inside opener() must keep READER_PAGES ({}), observed {:?}",
+            crate::db::READER_PAGES,
+            seen_aux
+        );
+        drop(store2);
+    }
+
+    /// W3E-3b R3 (rev-w3e3b-r2-codex P2 #3 `replace`, `minimize-state-stores`):
+    /// replacing a shared `Db` with an unshared `Db` via `ForReaders::Release` -> `Again`
+    /// preserves the explicit `Config::readers` cap and sizes the replacement checkpointer to
+    /// `CHECKPOINTER_PAGES` (`200`) while replacement ordinary readers keep `READER_PAGES` (`2000`).
+    #[test]
+    fn w3e3b_r3_file_replacement_preserves_explicit_readers_cap_and_sizes_replacement_checkpointer()
+    {
+        let min_pages = crate::db::CHECKPOINTER_PAGES;
+        let far = Instant::now() + Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+
+        let pool = Arc::new(crate::db::SharedPages::new(4096));
+        let gen1 = crate::db::Db::open_sharing(
+            &dir.path().join("gen1.db"),
+            &crate::db::Sharing::Pool(pool),
+        )
+        .unwrap();
+        gen1.exec("CREATE TABLE marker (v TEXT NOT NULL); INSERT INTO marker VALUES ('gen1')")
+            .unwrap();
+
+        let gen2 =
+            crate::db::Db::open_sharing(&dir.path().join("gen2.db"), &crate::db::Sharing::Off)
+                .unwrap();
+        gen2.exec("CREATE TABLE marker (v TEXT NOT NULL); INSERT INTO marker VALUES ('gen2')")
+            .unwrap();
+
+        static REPLACE_CP: Mutex<Option<mpsc::Sender<(String, i64)>>> = Mutex::new(None);
+
+        enum Phase {
+            Gen1,
+            ReleaseNow,
+            SwapAndAgain,
+            Gen2,
+        }
+        struct ReplacingEngine {
+            db: crate::db::Db,
+            replacement: Option<crate::db::Db>,
+            phase: Phase,
+        }
+        impl Engine for ReplacingEngine {
+            type Row = String;
+            type Reader = crate::db::Db;
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(row: &String) -> usize {
+                row.len()
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+            fn opener(&self) -> Option<Opener<crate::db::Db>> {
+                Some(self.db.opener())
+            }
+            fn checkpoint(reader: &mut crate::db::Db) -> anyhow::Result<Checkpointed> {
+                reader.checkpoint()
+            }
+            fn uncopied(reader: &mut crate::db::Db) -> anyhow::Result<Option<Checkpointed>> {
+                let mut marker = String::new();
+                reader.query("SELECT v FROM marker", [], |row| {
+                    marker = row.get::<String>(0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    Ok(false)
+                })?;
+                let pages = reader.cache_pages()?;
+                if let Some(tx) = locked(&REPLACE_CP).as_ref() {
+                    let _ = tx.send((marker, pages));
+                }
+                Ok(Some(reader.uncopied()))
+            }
+            fn upkeep(&mut self, _quiet: bool) -> anyhow::Result<Upkept> {
+                match self.phase {
+                    Phase::Gen1 | Phase::Gen2 => Ok(Upkept::default()),
+                    Phase::ReleaseNow => {
+                        self.phase = Phase::SwapAndAgain;
+                        Ok(Upkept {
+                            again_in: Some(Duration::ZERO),
+                            readers: ForReaders::Release,
+                        })
+                    }
+                    Phase::SwapAndAgain => {
+                        if let Some(next) = self.replacement.take() {
+                            self.db = next;
+                        }
+                        self.phase = Phase::Gen2;
+                        Ok(Upkept {
+                            again_in: None,
+                            readers: ForReaders::Again,
+                        })
+                    }
+                }
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        *locked(&REPLACE_CP) = Some(tx);
+        let cap = 2usize;
+        let store = Store::start(
+            ReplacingEngine {
+                db: gen1,
+                replacement: Some(gen2),
+                phase: Phase::Gen1,
+            },
+            Config {
+                readers: cap,
+                checkpoint_every: Duration::from_millis(5),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(store.readers(), cap);
+
+        // Confirm gen1 reader is shared (200 pages) and reads 'gen1'.
+        let (m1, p1) = store
+            .read_committed(
+                far,
+                |r| {
+                    let mut m = String::new();
+                    r.query("SELECT v FROM marker", [], |row| {
+                        m = row.get::<String>(0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                        Ok(false)
+                    })?;
+                    Ok((m, r.cache_pages()?))
+                },
+                |_| Err(anyhow::anyhow!("expected read on reader pool, not writer")),
+            )
+            .unwrap();
+        assert_eq!(m1, "gen1");
+        assert_eq!(p1, crate::db::SHARED_READER_PAGES);
+
+        // Trigger Release on turn 1, then Swap + Again on turn 2.
+        store
+            .run(far, |e| {
+                e.phase = Phase::ReleaseNow;
+                Ok(())
+            })
+            .unwrap();
+        // Second turn runs upkeep after Release has completed, swapping to gen2 and returning Again.
+        store.run(far, |_| Ok(())).unwrap();
+        // Wait until writer completes the upkeep after turn 2 by running one more turn.
+        store
+            .run(far, |e| {
+                assert!(matches!(e.phase, Phase::Gen2));
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.readers(),
+            cap,
+            "explicit Config::readers cap must stay {cap} across ForReaders::Release -> Again"
+        );
+
+        // Replacement ordinary readers read 'gen2' and keep READER_PAGES (2,000).
+        let (m2, p2) = store
+            .read_committed(
+                far,
+                |r| {
+                    let mut m = String::new();
+                    r.query("SELECT v FROM marker", [], |row| {
+                        m = row.get::<String>(0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                        Ok(false)
+                    })?;
+                    Ok((m, r.cache_pages()?))
+                },
+                |_| Err(anyhow::anyhow!("expected read on reader pool, not writer")),
+            )
+            .unwrap();
+        assert_eq!(m2, "gen2");
+        assert_eq!(p2, crate::db::READER_PAGES);
+
+        // Verify actual concurrency enforcement on the replacement file: 2 concurrent readers
+        // hold both slots while a 3rd times out with `Refused::Timeout`.
+        let entered = Arc::new(std::sync::Barrier::new(cap + 1));
+        let release = Arc::new(std::sync::Barrier::new(cap + 1));
+        std::thread::scope(|s| {
+            for _ in 0..cap {
+                let (st, entered, release) = (&store, Arc::clone(&entered), Arc::clone(&release));
+                s.spawn(move || {
+                    let (m, p) = st
+                        .read_committed(
+                            far,
+                            |r| {
+                                let mut m = String::new();
+                                r.query("SELECT v FROM marker", [], |row| {
+                                    m = row.get::<String>(0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                                    Ok(false)
+                                })?;
+                                let p = r.cache_pages()?;
+                                entered.wait();
+                                release.wait();
+                                Ok((m, p))
+                            },
+                            |_| Err(anyhow::anyhow!("expected read on reader pool, not writer")),
+                        )
+                        .unwrap();
+                    assert_eq!(m, "gen2");
+                    assert_eq!(p, crate::db::READER_PAGES);
+                });
+            }
+            entered.wait();
+            let third = store.read_committed(
+                Instant::now() + Duration::from_millis(50),
+                |_| Ok(()),
+                |_| Ok(()),
+            );
+            release.wait();
+            let err = third.expect_err("3rd concurrent reader must be refused under cap=2");
+            assert_eq!(err.downcast_ref::<Refused>(), Some(&Refused::Timeout));
+        });
+
+        // Replacement checkpointer runs on 'gen2' and keeps CHECKPOINTER_PAGES (200).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let gen2_cp_pages = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (marker, pages) = rx
+                .recv_timeout(remaining)
+                .expect("replacement checkpointer did not report gen2 before deadline");
+            if marker == "gen2" {
+                break pages;
+            }
+        };
+        assert_eq!(
+            gen2_cp_pages, min_pages,
+            "replacement checkpointer must use CHECKPOINTER_PAGES ({min_pages}), got {gen2_cp_pages}"
+        );
+        *locked(&REPLACE_CP) = None;
+        drop(store);
     }
 }

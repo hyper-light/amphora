@@ -2147,6 +2147,8 @@ impl Database {
         }
         let changed = Changed::default();
         *locked(&changed.published)? = read_published(&db)?;
+        let local = Local { db, restoring };
+        let config = store::Config::for_engine(&local);
         let database = Self {
             application: None,
             cluster: None,
@@ -2156,10 +2158,7 @@ impl Database {
                 path: OnceLock::new(),
                 // Every request is admitted by its charge to the memory budget's room for queues
                 // (MB.1), so its store charges its commands nothing more (`Local::row_bytes`).
-                writer: Writer::Local(
-                    Store::start(Local { db, restoring }, store::Config::default())
-                        .map_err(unavailable)?,
-                ),
+                writer: Writer::Local(Store::start(local, config).map_err(unavailable)?),
                 changed: Arc::new(changed),
                 restoring: AtomicBool::new(restoring),
                 admitted: Arc::new(AtomicUsize::new(0)),
@@ -3785,6 +3784,12 @@ impl Engine for Local {
     }
     fn opener(&self) -> Option<Opener<Db>> {
         Some(self.db.opener())
+    }
+    fn checkpointer_opener(&self) -> Option<Opener<Db>> {
+        Some(self.db.checkpointer_opener())
+    }
+    fn reader_pages(&self) -> Option<i64> {
+        Some(self.db.reader_pages())
     }
     fn checkpoint(reader: &mut Db) -> anyhow::Result<Checkpointed> {
         reader.checkpoint()
@@ -5688,5 +5693,97 @@ mod records_reads {
             .get("f", b"k", Consistency::Linearizable, until())
             .unwrap();
         assert_eq!(row.expect("the row").value, b"v");
+    }
+
+    /// W3E-3b R3: `Local` exposes `Engine::reader_pages()` (`200` shared / `2,000` unshared) and
+    /// `Engine::checkpointer_opener()` (`200`), and `Database` sizes its `Store` via
+    /// `store::Config::for_engine(&local)`.
+    #[test]
+    fn w3e3b_r3_local_engine_exposes_reader_pages_and_checkpointer_opener() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(crate::db::SharedPages::new(4096));
+        let shared_db = Db::open_sharing(
+            &dir.path().join("shared.db"),
+            &crate::db::Sharing::Pool(pool),
+        )
+        .unwrap();
+        let shared_local = Local {
+            db: shared_db,
+            restoring: false,
+        };
+        assert_eq!(
+            Engine::reader_pages(&shared_local),
+            Some(crate::db::SHARED_READER_PAGES)
+        );
+        let shared_cp = Engine::checkpointer_opener(&shared_local)
+            .expect("Local must expose explicit checkpointer_opener");
+        assert_eq!(
+            shared_cp().unwrap().cache_pages().unwrap(),
+            crate::db::CHECKPOINTER_PAGES
+        );
+        assert_eq!(
+            store::Config::for_engine(&shared_local).readers,
+            store::reader_room_for(
+                std::thread::available_parallelism().ok().map(usize::from),
+                crate::memory::limit(),
+                crate::db::SHARED_READER_PAGES,
+            )
+        );
+
+        let unshared_db =
+            Db::open_sharing(&dir.path().join("unshared.db"), &crate::db::Sharing::Off).unwrap();
+        let unshared_local = Local {
+            db: unshared_db,
+            restoring: false,
+        };
+        assert_eq!(
+            Engine::reader_pages(&unshared_local),
+            Some(crate::db::READER_PAGES)
+        );
+        let unshared_cp = Engine::checkpointer_opener(&unshared_local)
+            .expect("Local must expose explicit checkpointer_opener under Sharing::Off");
+        assert_eq!(
+            unshared_cp().unwrap().cache_pages().unwrap(),
+            crate::db::CHECKPOINTER_PAGES
+        );
+        let unshared_reader = Engine::opener(&unshared_local).unwrap()().unwrap();
+        assert_eq!(
+            unshared_reader.cache_pages().unwrap(),
+            crate::db::READER_PAGES
+        );
+        assert_eq!(
+            store::Config::for_engine(&unshared_local).readers,
+            store::Config::default().readers
+        );
+
+        // `Database::from_db` wires `store::Config::for_engine(&local)` into its `Store`.
+        let until = Instant::now() + Duration::from_secs(10);
+        let shared_db2 = Db::open_sharing(
+            &dir.path().join("shared_database.db"),
+            &crate::db::Sharing::Pool(Arc::new(crate::db::SharedPages::new(4096))),
+        )
+        .unwrap();
+        let shared_database = Database::from_db(shared_db2, until).unwrap();
+        let Writer::Local(shared_store) = &shared_database.shared.writer else {
+            panic!("expected Writer::Local");
+        };
+        assert_eq!(
+            shared_store.readers(),
+            store::reader_room_for(
+                std::thread::available_parallelism().ok().map(usize::from),
+                crate::memory::limit(),
+                crate::db::SHARED_READER_PAGES,
+            )
+        );
+        let unshared_db2 = Db::open_sharing(
+            &dir.path().join("unshared_database.db"),
+            &crate::db::Sharing::Off,
+        )
+        .unwrap();
+        let unshared_database = Database::from_db(unshared_db2, until).unwrap();
+        let Writer::Local(unshared_store) = &unshared_database.shared.writer else {
+            panic!("expected Writer::Local");
+        };
+        assert_eq!(unshared_store.readers(), store::Config::default().readers);
     }
 }

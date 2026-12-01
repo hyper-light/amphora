@@ -9552,14 +9552,6 @@ mod ptrmap_tests {
             .unwrap();
         writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
 
-        let scanner = db.connect(crate::ConnectOpts::new()).unwrap();
-        scanner
-            .execute(format!(
-                "PRAGMA cache_size = {}",
-                crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES
-            ))
-            .unwrap();
-
         // Warm a 600-row random/strided point working set (~600 distinct leaf lookups across `hot`
         // spanning > 200 pages so the hot reader misses its own 200-page L1 PageCache and relies
         // on SharedPages L2 hits!).
@@ -9582,35 +9574,160 @@ mod ptrmap_tests {
             }
         }
 
-        // Now interleave 10 full-table sequential scans of `cold` with repeated point reads of the
-        // hot working set, measuring `hot_reader`'s `SharedPages` hit rate (`1 - file_reads / misses`).
-        let mut total_hot_l1_misses = 0u64;
-        let mut total_hot_file_reads = 0u64;
-        for _ in 0..10 {
-            let scan_rows = scanner
-                .prepare("SELECT count(*), sum(length(v)) FROM cold WHERE v LIKE '%zzz%'")
-                .unwrap()
-                .run_collect_rows()
-                .unwrap();
-            assert_eq!(
-                scan_rows,
-                vec![vec![crate::Value::from_i64(0), crate::Value::Null]]
-            );
-
-            let l1_misses_before = hot_reader.get_pager().page_cache_misses();
-            let file_reads_before = hot_reader.get_pager().page_file_reads();
-            for &id in &hot_ids {
-                let rows = hot_reader
-                    .prepare(format!("SELECT length(v) FROM hot WHERE id = {id}"))
-                    .unwrap()
-                    .run_collect_rows()
-                    .unwrap();
-                assert_eq!(rows, vec![vec![crate::Value::from_i64(300)]]);
+        // Now run full-table sequential scans of `cold` and repeated point reads of `hot`
+        // concurrently across two synchronized threads (zero wall-clock sleeps), measuring
+        // `hot_reader`'s `SharedPages` hit rate (`1 - file_reads / misses`) and verifying
+        // genuine overlap (`overlapped_hot_reads > 0`).
+        struct SyncState {
+            scan_active: bool,
+            overlapped_seen: bool,
+            aborted: bool,
+        }
+        struct AbortOnDrop<'a> {
+            sync: &'a (std::sync::Mutex<SyncState>, std::sync::Condvar),
+            hot_done: Option<&'a AtomicBool>,
+        }
+        impl Drop for AbortOnDrop<'_> {
+            fn drop(&mut self) {
+                if let Some(done) = self.hot_done {
+                    done.store(true, Ordering::Release);
+                }
+                let (lock, cvar) = self.sync;
+                if let Ok(mut state) = lock.lock() {
+                    state.aborted = true;
+                    cvar.notify_all();
+                }
             }
-            total_hot_l1_misses += hot_reader.get_pager().page_cache_misses() - l1_misses_before;
-            total_hot_file_reads += hot_reader.get_pager().page_file_reads() - file_reads_before;
         }
 
+        let sync = (
+            std::sync::Mutex::new(SyncState {
+                scan_active: false,
+                overlapped_seen: false,
+                aborted: false,
+            }),
+            std::sync::Condvar::new(),
+        );
+        let in_scan = AtomicBool::new(false);
+        let hot_done = AtomicBool::new(false);
+
+        let mut total_hot_l1_misses = 0u64;
+        let mut total_hot_file_reads = 0u64;
+        let mut overlapped_hot_reads = 0u64;
+
+        let scans_done = std::thread::scope(|s| {
+            let db_scan = Arc::clone(&db);
+            let sync_ref = &sync;
+            let in_scan_ref = &in_scan;
+            let hot_done_ref = &hot_done;
+            let scanner_handle = s.spawn(move || {
+                let _abort = AbortOnDrop {
+                    sync: sync_ref,
+                    hot_done: None,
+                };
+                let scanner = db_scan.connect(crate::ConnectOpts::new()).unwrap();
+                scanner
+                    .execute(format!(
+                        "PRAGMA cache_size = {}",
+                        crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES
+                    ))
+                    .unwrap();
+
+                // First scan: pause mid-scan past the 200-page cache window to deterministically
+                // overlap with `hot_reader`, then finish the full scan concurrently.
+                let mut scanned_rows = 0u64;
+                let mut stmt = scanner.prepare("SELECT length(v) FROM cold").unwrap();
+                stmt.run_with_row_callback(|row| {
+                    assert_eq!(row.get_value(0), &crate::Value::from_i64(200));
+                    scanned_rows += 1;
+                    if scanned_rows == 5_000 {
+                        in_scan_ref.store(true, Ordering::Release);
+                        let mut state = sync_ref.0.lock().unwrap();
+                        state.scan_active = true;
+                        sync_ref.1.notify_all();
+                        while !state.overlapped_seen && !state.aborted {
+                            state = sync_ref.1.wait(state).unwrap();
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                in_scan_ref.store(false, Ordering::Release);
+                assert_eq!(scanned_rows, 20_000);
+                let mut completed_scans = 1u64;
+
+                // Keep running full-table cold scans concurrently until at least 10 total scans
+                // complete AND `hot_reader` finishes all 10 hot rounds.
+                while completed_scans < 10 || !hot_done_ref.load(Ordering::Acquire) {
+                    in_scan_ref.store(true, Ordering::Release);
+                    let scan_rows = scanner
+                        .prepare("SELECT count(*), sum(length(v)) FROM cold WHERE v LIKE '%zzz%'")
+                        .unwrap()
+                        .run_collect_rows()
+                        .unwrap();
+                    in_scan_ref.store(false, Ordering::Release);
+                    assert_eq!(
+                        scan_rows,
+                        vec![vec![crate::Value::from_i64(0), crate::Value::Null]]
+                    );
+                    completed_scans += 1;
+                }
+                completed_scans
+            });
+
+            {
+                let _finish_hot = AbortOnDrop {
+                    sync: &sync,
+                    hot_done: Some(&hot_done),
+                };
+                let mut state = sync.0.lock().unwrap();
+                while !state.scan_active && !state.aborted {
+                    state = sync.1.wait(state).unwrap();
+                }
+                assert!(!state.aborted, "scanner aborted before entering cold scan");
+                drop(state);
+
+                let mut notified_overlap = false;
+                for _ in 0..10 {
+                    let l1_misses_before = hot_reader.get_pager().page_cache_misses();
+                    let file_reads_before = hot_reader.get_pager().page_file_reads();
+                    for &id in &hot_ids {
+                        let scan_before = in_scan.load(Ordering::Acquire);
+                        let rows = hot_reader
+                            .prepare(format!("SELECT length(v) FROM hot WHERE id = {id}"))
+                            .unwrap()
+                            .run_collect_rows()
+                            .unwrap();
+                        assert_eq!(rows, vec![vec![crate::Value::from_i64(300)]]);
+                        if scan_before && in_scan.load(Ordering::Acquire) {
+                            overlapped_hot_reads += 1;
+                            if !notified_overlap {
+                                let mut state = sync.0.lock().unwrap();
+                                state.overlapped_seen = true;
+                                sync.1.notify_all();
+                                notified_overlap = true;
+                            }
+                        }
+                    }
+                    total_hot_l1_misses +=
+                        hot_reader.get_pager().page_cache_misses() - l1_misses_before;
+                    total_hot_file_reads +=
+                        hot_reader.get_pager().page_file_reads() - file_reads_before;
+                }
+                hot_done.store(true, Ordering::Release);
+            }
+
+            scanner_handle.join().unwrap()
+        });
+
+        assert!(
+            scans_done >= 10,
+            "scanner must complete at least 10 full cold scans (completed {scans_done})"
+        );
+        assert!(
+            overlapped_hot_reads > 0,
+            "hot point reads must overlap with active cold scans (overlapped_hot_reads=0)"
+        );
         assert!(
             total_hot_l1_misses > 500,
             "hot working set must exercise SharedPages L2 (only {total_hot_l1_misses} L1 misses)"

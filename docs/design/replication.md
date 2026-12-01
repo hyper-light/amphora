@@ -1651,9 +1651,13 @@ decision 5 amendment and decision 46), each reader opened via `Machine::reader()
 connection in `Flushing::start`, which also caps its checkpointer connection at `db::CHECKPOINTER_PAGES` = 200 pages)
 before calling `account.pool.charge(pages)`:
 - **Shared replica (`SharedPages` attached):** charges 200 pages (800 KiB) per reader. Under the same quarter-of-memory
-  process pool (`db::process_pages()`), the derived reader budget scales 10x: up to 5,242 readers on a 16 GiB machine
-  (4 GiB pool), 327 where the system does not report memory (256 MiB fallback pool), and 20 at the 16 MiB floor (4,032
-  chargeable pages, up from 2).
+  process pool (`db::process_pages()`), the derived reader budget scales 10x where the pool's byte limit
+  (`pool_bytes(memory) = memory / 4`) permits: up to 5,242 readers on a 16 GiB machine (4 GiB pool byte limit,
+  1,048,512 chargeable pages), 327 where the system does not report memory (256 MiB fallback pool, 65,472 chargeable
+  pages), and 20 at a 64 MiB process limit (16 MiB pool byte room matching the `MIN_PROCESS_PAGES = 4,096` slot floor,
+  4,032 chargeable pages, up from 2 at 2,000 pages). Below 64 MiB, the quarter-of-memory byte limit governs below the
+  4,096-slot floor (store.md, decision 46): at a 16 MiB process limit (4 MiB pool byte room, 960 chargeable pages),
+  4 shared 200-page readers fit, whereas 2,000-page unshared readers exceed the 4 MiB byte room.
 - **Unshared fallback (`Sharing::Off`, packed logs, or databases where `share_pages_in` declined):** continues to
   charge `db::READER_PAGES` (2,000 pages, 8 MiB) per reader.
 - **Late sharing attachment:** if `Db::share_pages_in` attaches a pool later, already-open idle readers retain their

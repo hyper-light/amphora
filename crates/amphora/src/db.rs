@@ -3,7 +3,6 @@
 //! writer do with it ([`Db::flusher`], [`Db::checkpoint`], [`Db::restart_log`]). An engine on Turso
 //! keeps a [`Db`] for its writer and gives readers their own.
 
-use std::cell::Cell;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,60 +124,6 @@ fn reader_cache_pages(conn: &Connection) -> i64 {
     } else {
         READER_PAGES
     }
-}
-
-#[derive(Clone, Copy)]
-struct StoreCheckpointerScope {
-    active: bool,
-    reader_pages: Option<i64>,
-}
-
-thread_local! {
-    static STORE_CHECKPOINTER: Cell<StoreCheckpointerScope> = const {
-        Cell::new(StoreCheckpointerScope {
-            active: false,
-            reader_pages: None,
-        })
-    };
-}
-
-/// Runs `f` while opening a store's default checkpointer connection (when an engine does not
-/// supply [`crate::store::Engine::checkpointer_opener`]). Any [`Db::opener`] invoked synchronously
-/// inside `f` sizes that connection to [`CHECKPOINTER_PAGES`] and reports its effective ordinary
-/// reader cache size (`SHARED_READER_PAGES` when shared, else `READER_PAGES`).
-pub(crate) fn open_store_checkpointer<R>(
-    f: impl FnOnce() -> anyhow::Result<R>,
-) -> (anyhow::Result<R>, Option<i64>) {
-    struct Reset(StoreCheckpointerScope);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            STORE_CHECKPOINTER.with(|cell| cell.set(self.0));
-        }
-    }
-    let prev = STORE_CHECKPOINTER.with(|cell| {
-        cell.replace(StoreCheckpointerScope {
-            active: true,
-            reader_pages: None,
-        })
-    });
-    let _reset = Reset(prev);
-    let opened = f();
-    let observed = STORE_CHECKPOINTER.with(|cell| cell.get().reader_pages);
-    (opened, observed)
-}
-
-fn record_store_checkpointer_open(effective_reader_pages: i64) -> bool {
-    STORE_CHECKPOINTER.with(|cell| {
-        let mut scope = cell.get();
-        if !scope.active {
-            return false;
-        }
-        scope.reader_pages = Some(scope.reader_pages.map_or(effective_reader_pages, |prev| {
-            prev.max(effective_reader_pages)
-        }));
-        cell.set(scope);
-        true
-    })
 }
 
 /// A connection of `db`. A statement of it that finds the database busy (another connection
@@ -707,17 +652,7 @@ impl Db {
                 backup: None,
                 lock: None,
             };
-            let keep = match fixed_pages {
-                Some(pages) => pages,
-                None => {
-                    let effective = reader_cache_pages(&r.conn);
-                    if record_store_checkpointer_open(effective) {
-                        CHECKPOINTER_PAGES
-                    } else {
-                        effective
-                    }
-                }
-            };
+            let keep = fixed_pages.unwrap_or_else(|| reader_cache_pages(&r.conn));
             r.keep_pages(keep)?;
             Ok(r)
         })

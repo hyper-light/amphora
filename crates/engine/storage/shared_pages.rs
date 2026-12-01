@@ -518,8 +518,9 @@ impl<K: Copy + Eq + std::hash::Hash> IndexedFifo<K> {
 
 /// Cached WAL `(generation, frame)` version(s) currently resident in `Shard::map` for a single
 /// `(file, page)`. Holds one version inline on the common path with zero heap allocation and
-/// promotes to a boxed hash set for O(1) insertion and removal when multiple snapshot versions
-/// coexist concurrently.
+/// promotes to a boxed hash set for expected amortized O(1) insertion and removal when multiple
+/// snapshot versions coexist concurrently (`remove` may call `shrink_to_fit()` and rehash
+/// survivors when occupancy crosses the 1/4 contraction threshold).
 enum PageFrames {
     One((u32, u64)),
     Many(Box<FxHashSet<(u32, u64)>>),
