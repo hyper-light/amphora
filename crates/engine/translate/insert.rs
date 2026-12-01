@@ -963,6 +963,7 @@ pub fn translate_insert(
         effective_on_conflict: ctx.on_conflict,
         connection,
         table_references: &mut table_references,
+        use_seek: UseSeekCursors::new(table_allows_idx_insert_use_seek(program, &ctx, resolver)),
     };
 
     // Populate register-to-affinity map so partial index WHERE clauses get
@@ -995,6 +996,7 @@ pub fn translate_insert(
         &constraints,
         &mut preflight_ctx,
     )?;
+    let use_seek = preflight_ctx.use_seek;
 
     // Apply record affinities in the physical register order (PK-first for WITHOUT ROWID).
     let mut record_columns: Vec<_> = insertion.col_mappings.iter().collect();
@@ -1050,7 +1052,14 @@ pub fn translate_insert(
     let statement_replace = matches!(ctx.on_conflict, ResolveType::Replace);
     let skip_replace_indexes = has_ddl_replace && !statement_replace;
     if !ctx.table.has_rowid || has_upsert || !statement_replace {
-        emit_commit_phase(program, resolver, &insertion, &ctx, skip_replace_indexes)?;
+        emit_commit_phase(
+            program,
+            resolver,
+            &insertion,
+            &ctx,
+            skip_replace_indexes,
+            &use_seek,
+        )?;
     }
 
     resolver.register_affinities.clear();
@@ -1507,6 +1516,7 @@ fn emit_commit_phase(
     insertion: &Insertion,
     ctx: &InsertEmitCtx,
     skip_replace_indexes: bool,
+    use_seek: &UseSeekCursors,
 ) -> Result<()> {
     if !ctx.table.has_rowid {
         let indexes = without_rowid_index_cursors(ctx, resolver)?;
@@ -1572,7 +1582,9 @@ fn emit_commit_phase(
             record_reg,
             unpacked_start: Some(idx_start_reg),
             unpacked_count: Some((num_cols + 1) as u32),
-            flags: IdxInsertFlags::new().nchange(true),
+            flags: IdxInsertFlags::new()
+                .nchange(true)
+                .use_seek(use_seek.can_use_seek(idx_cursor_id)),
         });
 
         if let Some(lbl) = commit_skip_label {
@@ -3174,6 +3186,7 @@ fn emit_pk_uniqueness_check(
     // emit Halt for every case *except* when upsert handles the conflict
     'emit_halt: {
         if preflight.on_replace {
+            preflight.use_seek.invalidate_all();
             // copy the conflicting rowid into the key register and delete the existing row inline
             program.emit_insn(Insn::Copy {
                 src_reg: insertion.key_register(),
@@ -3377,6 +3390,7 @@ fn emit_unique_index_check(
             // Amphora: no upsert covers this constraint and REPLACE settles it: delete the
             // conflicting row. With an upsert, the commit phase writes every index entry, so none
             // is written here (the unify audit's E4).
+            preflight.use_seek.invalidate_all();
             program.emit_insn(Insn::IdxRowId {
                 cursor_id: idx_cursor_id,
                 dest: ctx.conflict_rowid_reg,
@@ -3406,6 +3420,9 @@ fn emit_unique_index_check(
 
         // continue preflight with next constraint
         program.preassign_label_to_next_insn(next_check);
+        if !preflight.on_replace && index_allows_idx_insert_use_seek(index, ctx.table) {
+            preflight.use_seek.record_positioned(idx_cursor_id);
+        }
     } else {
         // No UPSERT: probe for conflicts.
         let ok = program.allocate_label();
@@ -3416,6 +3433,7 @@ fn emit_unique_index_check(
             num_regs: num_cols,
         });
         if preflight.on_replace {
+            preflight.use_seek.invalidate_all();
             // REPLACE: delete conflicting row immediately, then insert eagerly.
             program.emit_insn(Insn::IdxRowId {
                 cursor_id: idx_cursor_id,
@@ -3463,6 +3481,8 @@ fn emit_unique_index_check(
                 unpacked_count: Some((num_cols + 1) as u32),
                 flags: IdxInsertFlags::new().nchange(true),
             });
+        } else if index_allows_idx_insert_use_seek(index, ctx.table) {
+            preflight.use_seek.record_positioned(idx_cursor_id);
         }
         // For non-REPLACE cases (ABORT/FAIL/IGNORE/ROLLBACK), index inserts are
         // deferred to the commit phase after all constraint checks pass.
@@ -3830,6 +3850,143 @@ struct ConstraintsToCheck {
     upsert_catch_all_position: Option<usize>,
 }
 
+/// Index cursors provably positioned by an eligible `NoConflict` probe in preflight with no
+/// intervening cursor or B-tree mutation, allowing `IdxInsertFlags::USE_SEEK` in commit.
+struct UseSeekCursors {
+    eligible: bool,
+    positioned: Vec<usize>,
+}
+
+impl UseSeekCursors {
+    fn new(eligible: bool) -> Self {
+        Self {
+            eligible,
+            positioned: Vec::new(),
+        }
+    }
+
+    fn record_positioned(&mut self, cursor_id: usize) {
+        if self.eligible && !self.positioned.contains(&cursor_id) {
+            self.positioned.push(cursor_id);
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        self.eligible = false;
+        self.positioned.clear();
+    }
+
+    fn can_use_seek(&self, cursor_id: usize) -> bool {
+        self.eligible && self.positioned.contains(&cursor_id)
+    }
+}
+
+fn is_mutating_fk_action(action: ast::RefAct) -> bool {
+    match action {
+        ast::RefAct::Cascade | ast::RefAct::SetNull | ast::RefAct::SetDefault => true,
+        ast::RefAct::NoAction | ast::RefAct::Restrict => false,
+    }
+}
+
+fn fk_has_mutating_action(fk: &crate::schema::ForeignKey) -> bool {
+    is_mutating_fk_action(fk.on_delete) || is_mutating_fk_action(fk.on_update)
+}
+
+/// Table- and statement-level fail-closed guard for `IdxInsertFlags::USE_SEEK`.
+///
+/// Excludes `WITHOUT ROWID`, subprograms (trigger/FK action bodies), statement-level or
+/// table/column/index DDL `ON CONFLICT REPLACE`, tables with any trigger (main/attached/TEMP,
+/// BEFORE/AFTER, INSERT/DELETE/UPDATE), and tables participating in mutating FK actions
+/// (`CASCADE` / `SET NULL` / `SET DEFAULT`) on either the child or parent side.
+fn table_allows_idx_insert_use_seek(
+    program: &ProgramBuilder,
+    ctx: &InsertEmitCtx,
+    resolver: &Resolver,
+) -> bool {
+    if !ctx.table.has_rowid || program.flags.is_subprogram() || program.trigger.is_some() {
+        return false;
+    }
+    if matches!(ctx.on_conflict, ResolveType::Replace)
+        || matches!(ctx.statement_on_conflict, Some(ResolveType::Replace))
+    {
+        return false;
+    }
+    if ctx.table.rowid_alias_conflict_clause == Some(ResolveType::Replace)
+        || ctx
+            .table
+            .unique_sets
+            .iter()
+            .any(|u| u.conflict_clause == Some(ResolveType::Replace))
+        || ctx
+            .table
+            .columns()
+            .iter()
+            .any(|c| c.notnull_conflict_clause == Some(ResolveType::Replace))
+    {
+        return false;
+    }
+    if ctx
+        .table
+        .foreign_keys
+        .iter()
+        .any(|fk| fk_has_mutating_action(fk))
+    {
+        return false;
+    }
+    let table_name = ctx.table.name.as_str();
+    let schema_disallows = resolver.with_schema(ctx.database_id, |schema| {
+        let has_ddl_replace_index = schema
+            .get_indices(table_name)
+            .any(|idx| idx.on_conflict == Some(ResolveType::Replace));
+        let has_trigger = schema.get_triggers_for_table(table_name).next().is_some();
+        let has_parent_mutating_fk = schema.tables.values().any(|t| {
+            t.btree().is_some_and(|bt| {
+                bt.foreign_keys.iter().any(|fk| {
+                    fk.parent_table.eq_ignore_ascii_case(table_name) && fk_has_mutating_action(fk)
+                })
+            })
+        });
+        has_ddl_replace_index || has_trigger || has_parent_mutating_fk
+    });
+    if schema_disallows {
+        return false;
+    }
+    if ctx.database_id != crate::TEMP_DB_ID && resolver.has_temp_database() {
+        let has_temp_trigger = resolver.with_schema(crate::TEMP_DB_ID, |schema| {
+            schema.get_triggers_for_table(table_name).any(|trigger| {
+                match trigger.target_database_id {
+                    Some(target_db) => target_db == ctx.database_id,
+                    None => schema.get_table(&trigger.table_name).is_none(),
+                }
+            })
+        });
+        if has_temp_trigger {
+            return false;
+        }
+    }
+    true
+}
+
+/// Index-level fail-closed guard for `IdxInsertFlags::USE_SEEK`.
+///
+/// Requires a public standard B-tree unique index with no `WHERE` predicate, no expression
+/// columns, and no generated columns so `NoConflict` and `IdxInsert` always probe and
+/// insert the exact same column key values (`op_idx_insert` falls back to seeking on `NULL`).
+fn index_allows_idx_insert_use_seek(index: &Index, table: &BTreeTable) -> bool {
+    index.unique
+        && index.where_clause.is_none()
+        && index.index_method.is_none()
+        && index.state == crate::schema::IndexState::Public
+        && !index.columns.is_empty()
+        && index.columns.iter().all(|ic| {
+            ic.expr.is_none()
+                && table
+                    .columns()
+                    .get(ic.pos_in_table)
+                    .is_some_and(|col| !col.is_generated())
+        })
+}
+
 /// Context for preflight constraint checks
 struct PreflightCtx<'a, 'b> {
     /// UPSERT action handlers (target, label, upsert clause)
@@ -3844,6 +4001,8 @@ struct PreflightCtx<'a, 'b> {
     connection: &'a Arc<Connection>,
     /// Table references for expression evaluation
     table_references: &'b mut TableReferences,
+    /// Unique index cursors positioned by an eligible `NoConflict` probe.
+    use_seek: UseSeekCursors,
 }
 
 fn build_constraints_to_check(
