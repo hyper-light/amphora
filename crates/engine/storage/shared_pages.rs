@@ -30,8 +30,9 @@ use crate::storage::buffer_pool::BufferPool;
 use crate::storage::optimistic_pages::{Frames, SharedPageReads};
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, RwLock, Weak};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
@@ -224,6 +225,42 @@ struct Shard {
     bytes: usize,
     hand: usize,
     added: u64,
+    /// Pages missed once and not kept, by `(file, page)` alone, no image: ARC's ghost list
+    /// (Megiddo & Modha, FAST 2003), whose second miss is proof of reuse ([`SharedPages::admit`]).
+    ghosts: FxHashSet<(u64, u64)>,
+    /// `ghosts` oldest first, at most [`SharedPages::per_shard`] long, the oldest forgotten for a
+    /// new one (ARC bounds its ghost list by the cache's pages). A page admitted since keeps its
+    /// place here until it is forgotten: `ghosts.len() <= ghost_order.len()`.
+    ghost_order: VecDeque<(u64, u64)>,
+}
+
+impl Shard {
+    /// Remembers `page` as a ghost, forgetting the oldest while `most` are remembered.
+    fn leave_ghost(&mut self, page: (u64, u64), most: usize) {
+        if self.ghosts.contains(&page) {
+            return;
+        }
+        while self.ghost_order.len() >= most {
+            let Some(oldest) = self.ghost_order.pop_front() else {
+                break;
+            };
+            self.ghosts.remove(&oldest);
+        }
+        if most > 0 {
+            self.ghosts.insert(page);
+            self.ghost_order.push_back(page);
+        }
+    }
+
+    /// Whether an image of `page` is kept at any version.
+    fn keeps_page(&self, page: (u64, u64)) -> bool {
+        self.latest_frame.contains_key(&page)
+            || self.map.contains_key(&Key {
+                file: page.0,
+                page: page.1,
+                version: Version::File,
+            })
+    }
 }
 
 /// A shard alone on its 128-byte cache-line boundary (Apple Silicon 128-byte L1/L2 cache lines and
@@ -629,6 +666,41 @@ impl SharedPages {
         found
     }
 
+    /// Amphora (W3E-2): whether an image of `key`, `bytes` long, read from the file or the log on a
+    /// miss is to be kept. Yes while its shard has room for it beside what it keeps, so a page one
+    /// connection read is the next one's without a read (decision 42). Past that, where keeping it
+    /// would evict another, only a page in use (an image of it kept at another version) or missed
+    /// before (its ghost, which this takes) is kept; a first miss leaves a ghost, the page alone
+    /// with no image (ARC's ghost list, Megiddo & Modha, FAST 2003; admission only where it would
+    /// evict, TinyLFU's rule, Einziger, Friedman & Manes, ACM ToS 2017). So a scan's pages read
+    /// once fill free room only and never displace a page read again. A shard remembers as many
+    /// ghosts as it keeps images ([`SharedPages::shard_limit`]).
+    pub fn admit(&self, key: &Key, bytes: usize) -> bool {
+        let Some(cell) = self.shard(key.file, key.page) else {
+            return false;
+        };
+        let page = (key.file, key.page);
+        let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
+        let room = |shard: &Shard| {
+            shard.map.len() < limit
+                && shard
+                    .bytes
+                    .checked_add(bytes)
+                    .is_some_and(|after| after <= most)
+        };
+        // Room is read under the shard's read lock, so a miss while it has room takes no more of
+        // its write lock than the insert after the read does.
+        if room(&cell.shard.read()) {
+            return true;
+        }
+        let mut shard = cell.shard.write();
+        if shard.ghosts.remove(&page) || room(&shard) || shard.keeps_page(page) {
+            return true;
+        }
+        shard.leave_ghost(page, limit);
+        false
+    }
+
     /// The image of `key`, if one is kept, as a buffer of its own (`copy_into`'s lookup).
     #[cfg(test)]
     pub fn get(&self, key: &Key) -> Option<Arc<Buffer>> {
@@ -791,6 +863,7 @@ impl SharedPages {
         if let Some(frames) = shard.latest_frame.get(&(file, page)) {
             frames.collect_older(target, &mut evicted_frames);
         }
+        let mut superseded = false;
         for &(old_gen, old_frame) in &evicted_frames {
             let old_key = Key {
                 file,
@@ -800,15 +873,21 @@ impl SharedPages {
                     frame: old_frame,
                 },
             };
-            Self::remove(&mut shard, &old_key);
+            superseded |= Self::remove(&mut shard, &old_key);
             if let Some(front) = self.front_made() {
                 front.forget(&old_key);
             }
         }
         if Self::remove(&mut shard, &file_key) {
+            superseded = true;
             if let Some(front) = self.front_made() {
                 front.forget(&file_key);
             }
+        }
+        // A page whose kept image a newer version replaced was in use: its new version is kept on
+        // its first miss (`admit`).
+        if superseded {
+            shard.leave_ghost((file, page), self.shard_limit());
         }
         self.sync_non_empty(idx, &mut shard);
     }
@@ -1961,6 +2040,75 @@ mod tests {
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.bytes(), 0);
         assert_eq!(pool.non_empty_shards.load(Ordering::Acquire), 0);
+        assert_shard_invariants(&pool);
+    }
+
+    /// A miss as the pager takes one: kept only where the pool admits it.
+    fn miss(pool: &SharedPages, key: Key, byte: u8) {
+        if pool.admit(&key, 4096) {
+            pool.insert(key, buffer(byte));
+        }
+    }
+
+    /// W3E-2 (AC-MB.1.2, CLAUDE.md §2): a full shard keeps a page on its second miss, not its
+    /// first, and while it has room keeps a page on its first (decision 42). Do: in a pool of a
+    /// page a shard, miss page 9, then page 73 (its shard's) once, then again. Expect: page 9 kept
+    /// on its first miss; page 73's first miss keeps nothing and evicts nothing, 9 still found;
+    /// its second keeps it, in 9's place, found with its bytes.
+    #[test]
+    fn w3e2_a_full_shard_keeps_a_page_on_its_second_miss_not_its_first() {
+        let pool = SharedPages::new(SHARDS);
+        let (first, other) = (9, 9 + SHARDS as u64);
+        miss(&pool, file(first), 1);
+        assert_eq!(pool.len(), 1, "a shard with room keeps a first miss");
+        miss(&pool, file(other), 2);
+        assert_eq!(pool.len(), 1, "a full shard's first miss keeps no image");
+        assert_eq!(pool.bytes(), 4096);
+        assert!(pool.take_count(&file(other)).is_none());
+        assert_eq!(
+            pool.take_count(&file(first))
+                .expect("not evicted")
+                .as_slice()[0],
+            1
+        );
+        miss(&pool, file(other), 2);
+        let image = pool
+            .take_count(&file(other))
+            .expect("kept on its second miss");
+        assert_eq!(image.as_slice(), vec![2u8; 4096].as_slice());
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.bytes(), 4096);
+        assert_shard_invariants(&pool);
+    }
+
+    /// W3E-2 (AC-MB.1.2, CLAUDE.md §2): a scan read once, or twice over more pages a shard than
+    /// it keeps, displaces nothing from a full pool. Do: fill a pool of four pages a shard with a
+    /// hot set; miss ten times as many cold pages once each, as a full scan reads them; then scan
+    /// them all again. Expect: the pool keeps the hot set alone after each scan, every hot page
+    /// found with its bytes, no cold page kept, its bytes the hot set's.
+    #[test]
+    fn w3e2_a_cold_scan_of_a_full_pool_keeps_and_evicts_nothing() {
+        let pool = SharedPages::new(SHARDS * 4);
+        let hot: Vec<u64> = (0..SHARDS as u64 * 4).collect();
+        for &page in &hot {
+            miss(&pool, file(page), 1);
+        }
+        assert_eq!(pool.len(), hot.len(), "the hot set fills the pool");
+        let cold = (SHARDS as u64 * 4)..(SHARDS as u64 * 44);
+        for _ in 0..2 {
+            for page in cold.clone() {
+                miss(&pool, file(page), 2);
+            }
+            assert_eq!(pool.len(), hot.len(), "the scan kept no cold page");
+            assert_eq!(pool.bytes(), hot.len() * 4096);
+        }
+        for &page in &hot {
+            let image = pool.take_count(&file(page)).expect("a hot page stays");
+            assert_eq!(image.as_slice()[0], 1);
+        }
+        assert!(cold
+            .into_iter()
+            .all(|page| pool.take_count(&file(page)).is_none()));
         assert_shard_invariants(&pool);
     }
 }
