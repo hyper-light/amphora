@@ -108,41 +108,65 @@ pub struct Key {
     pub version: Version,
 }
 
+/// Access hint for [`SharedPages::admit_and_insert_with_hint`] (PostgreSQL `BAS_BULKREAD` scan
+/// resistance, `src/backend/storage/buffer/freelist.c`): distinguishes point/index/small-working-
+/// set reads from a single read transaction that has already missed past its own cache capacity.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ReadHint {
+    /// Normal page miss: eligible for trial admission, ghost promotion, and passive working-set
+    /// CLOCK aging.
+    #[default]
+    Normal,
+    /// Bulk sequential scan miss (read transaction missed past its own cache capacity): hits still
+    /// serve from the pool, while misses stay inside the trial window without promoting from
+    /// `ghosts`, polluting `ghosts`, or aging promoted pages.
+    Scan,
+}
+
 /// Lifecycle states of a cached page entry (no impossible `(visited, on_trial)` pairs):
-/// - `ENTRY_ON_TRIAL`: kept on a first miss, not yet read since insertion.
-/// - `ENTRY_PROMOTED_COLD`: proven reused (or inserted directly / ghost hit), not read since the
-///   CLOCK hand last passed; eligible for CLOCK eviction but never trial eviction.
-/// - `ENTRY_PROMOTED_HOT`: read since insertion and since the CLOCK hand last passed; CLOCK cools
-///   it to `ENTRY_PROMOTED_COLD` (never back to `ENTRY_ON_TRIAL`).
+/// - `ENTRY_ON_TRIAL`: kept on a normal first miss, not yet read since insertion; leaves a ghost
+///   when evicted cold from `trial`.
+/// - `ENTRY_PROMOTED_COLD`: proven reused (or inserted directly), not read since the CLOCK hand
+///   last passed; eligible for CLOCK eviction and passive working-set aging when unreferenced.
+/// - `ENTRY_PROMOTED_HOT`: read since insertion (or ghost-promoted) and since the CLOCK hand last
+///   passed; CLOCK cools it to `ENTRY_PROMOTED_COLD` (never back to trial).
+/// - `ENTRY_ON_SCAN_TRIAL`: kept on a bulk-scan miss (`ReadHint::Scan`), not yet read since
+///   insertion; leaves no ghost when evicted cold from `trial`.
 const ENTRY_ON_TRIAL: u8 = 0;
 const ENTRY_PROMOTED_COLD: u8 = 1;
 const ENTRY_PROMOTED_HOT: u8 = 2;
+const ENTRY_ON_SCAN_TRIAL: u8 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryPlacement {
+    Trial,
+    ScanTrial,
+    PromotedCold,
+    PromotedHot,
+}
 
 /// An image kept, its lifecycle state, and its key's place in its shard's ring.
 struct Entry {
     buffer: Arc<Buffer>,
-    /// Encodes `ENTRY_ON_TRIAL` / `ENTRY_PROMOTED_COLD` / `ENTRY_PROMOTED_HOT`. Updated under the
-    /// shard's read lock only when not already `ENTRY_PROMOTED_HOT`, so hot pages are not dirtied
-    /// on repeated reads.
+    /// Encodes `ENTRY_ON_TRIAL` / `ENTRY_PROMOTED_COLD` / `ENTRY_PROMOTED_HOT` /
+    /// `ENTRY_ON_SCAN_TRIAL`. Updated under the shard's read lock only when not already
+    /// `ENTRY_PROMOTED_HOT`, so hot pages are not dirtied on repeated reads.
     state: AtomicU8,
     at: usize,
 }
 
 impl Entry {
     #[inline]
-    fn new_on_trial(buffer: Arc<Buffer>, at: usize) -> Self {
+    fn new(buffer: Arc<Buffer>, at: usize, placement: EntryPlacement) -> Self {
+        let state = match placement {
+            EntryPlacement::Trial => ENTRY_ON_TRIAL,
+            EntryPlacement::ScanTrial => ENTRY_ON_SCAN_TRIAL,
+            EntryPlacement::PromotedCold => ENTRY_PROMOTED_COLD,
+            EntryPlacement::PromotedHot => ENTRY_PROMOTED_HOT,
+        };
         Self {
             buffer,
-            state: AtomicU8::new(ENTRY_ON_TRIAL),
-            at,
-        }
-    }
-
-    #[inline]
-    fn new_promoted(buffer: Arc<Buffer>, at: usize) -> Self {
-        Self {
-            buffer,
-            state: AtomicU8::new(ENTRY_PROMOTED_COLD),
+            state: AtomicU8::new(state),
             at,
         }
     }
@@ -156,11 +180,19 @@ impl Entry {
 
     #[inline]
     fn is_on_trial(&self) -> bool {
+        matches!(
+            self.state.load(Ordering::Relaxed),
+            ENTRY_ON_TRIAL | ENTRY_ON_SCAN_TRIAL
+        )
+    }
+
+    #[inline]
+    fn leaves_ghost_on_trial_evict(&self) -> bool {
         self.state.load(Ordering::Relaxed) == ENTRY_ON_TRIAL
     }
 
     /// Gives a hot entry a CLOCK second chance (`PromotedHot` -> `PromotedCold`), never demoting
-    /// it back to `OnTrial`. Returns `true` if spared, `false` if eligible for eviction.
+    /// it back to trial. Returns `true` if spared, `false` if eligible for eviction.
     #[inline]
     fn clock_second_chance(&self) -> bool {
         if self.state.load(Ordering::Relaxed) == ENTRY_PROMOTED_HOT {
@@ -410,6 +442,24 @@ impl<K: Copy + Eq + std::hash::Hash> IndexedFifo<K> {
         self.free_slots.shrink_to_fit();
     }
 
+    /// Compacts when empty with retained capacity or when live entries drop strictly below `1/4`
+    /// of allocated slots (Cormen, Leiserson, Rivest & Stein, §17.4 dynamic tables: O(1)
+    /// amortized cost without thrashing).
+    fn compact_if_sparse(&mut self) {
+        if self.index.is_empty() {
+            if self.index.capacity() > 0
+                || self.nodes.capacity() > 0
+                || self.free_slots.capacity() > 0
+            {
+                self.clear_and_shrink();
+            }
+            return;
+        }
+        if self.index.len().saturating_mul(4) < self.nodes.len() {
+            self.compact_to_fit();
+        }
+    }
+
     #[cfg(test)]
     fn assert_invariants(&self) {
         use rustc_hash::FxHashSet;
@@ -592,10 +642,11 @@ impl Shard {
                 .is_some_and(|after| after <= most)
     }
 
-    /// Drains at most `max_steps` oldest trial entries past `most`, removing any entry still
-    /// `OnTrial` and leaving its ghost. Promoted entries leave `trial` without being evicted from
-    /// `map`. Returns the number of trial entries popped.
-    fn drain_trial_excess(&mut self, most: usize, max_steps: usize) -> usize {
+    /// Drains at most `max_steps` oldest trial entries past `most`, removing any entry still on
+    /// trial. Leaves a ghost only when both `allow_ghosts` and the evicted entry's placement allow
+    /// ghost recording (`ENTRY_ON_TRIAL`). Promoted entries leave `trial` without being evicted
+    /// from `map`. Returns the number of trial entries popped.
+    fn drain_trial_excess(&mut self, most: usize, max_steps: usize, allow_ghosts: bool) -> usize {
         let steps = self.trial.len().saturating_sub(most).min(max_steps);
         let mut popped = 0usize;
         for _ in 0..steps {
@@ -603,8 +654,13 @@ impl Shard {
                 break;
             };
             popped = popped.saturating_add(1);
-            let cold = self.map.get(&oldest).is_some_and(Entry::is_on_trial);
-            if cold && SharedPages::remove(self, &oldest) {
+            let (cold, leave_ghost) = match self.map.get(&oldest) {
+                Some(entry) if entry.is_on_trial() => {
+                    (true, allow_ghosts && entry.leaves_ghost_on_trial_evict())
+                }
+                _ => (false, false),
+            };
+            if cold && SharedPages::remove(self, &oldest) && leave_ghost {
                 let bound = self.ghost_bound();
                 self.leave_ghost((oldest.file, oldest.page), bound);
             }
@@ -647,7 +703,7 @@ impl Shard {
         key: Key,
         buffer: Arc<Buffer>,
         per_shard: usize,
-        on_trial: bool,
+        placement: EntryPlacement,
     ) -> bool {
         let need = buffer.len();
         let at = match self.free_slots.pop() {
@@ -667,14 +723,7 @@ impl Shard {
         };
         *place = Some(key);
         self.bytes = self.bytes.saturating_add(need);
-        self.map.insert(
-            key,
-            if on_trial {
-                Entry::new_on_trial(buffer, at)
-            } else {
-                Entry::new_promoted(buffer, at)
-            },
-        );
+        self.map.insert(key, Entry::new(buffer, at, placement));
         if let Version::Frame { generation, frame } = key.version {
             self.latest_frame
                 .entry((key.file, key.page))
@@ -685,16 +734,63 @@ impl Shard {
         true
     }
 
-    /// Resets ring and empty trial storage once `map` holds no images.
-    #[inline]
-    fn clear_ring_if_empty(&mut self) {
+    /// Resets empty shard storage and compacts sparse rings/maps when live entries fall strictly
+    /// below `1/4` of `ring.len()` (Cormen §17.4 dynamic table contraction: O(1) amortized).
+    fn compact_sparse(&mut self) {
         if self.map.is_empty() {
             self.ring.clear();
             self.free_slots.clear();
             self.hand = 0;
+            if self.map.capacity() > 0 {
+                self.map.shrink_to_fit();
+            }
+            if self.latest_frame.capacity() > 0 {
+                self.latest_frame.shrink_to_fit();
+            }
+            if self.ring.capacity() > 0 {
+                self.ring.shrink_to_fit();
+            }
+            if self.free_slots.capacity() > 0 {
+                self.free_slots.shrink_to_fit();
+            }
             if self.trial.is_empty() {
                 self.trial.clear_and_shrink();
             }
+            self.ghosts.compact_if_sparse();
+            return;
+        }
+        if self.map.len().saturating_mul(4) < self.ring.len() {
+            let mut new_hand = 0usize;
+            let mut write = 0usize;
+            for read in 0..self.ring.len() {
+                if read == self.hand {
+                    new_hand = write;
+                }
+                if let Some(Some(key)) = self.ring.get(read).copied() {
+                    if let Some(entry) = self.map.get_mut(&key) {
+                        entry.at = write;
+                        if let Some(slot) = self.ring.get_mut(write) {
+                            *slot = Some(key);
+                        }
+                        write = write.saturating_add(1);
+                    }
+                }
+            }
+            self.ring.truncate(write);
+            self.ring.shrink_to_fit();
+            self.free_slots.clear();
+            self.free_slots.shrink_to_fit();
+            self.hand = if new_hand < write { new_hand } else { 0 };
+            self.map.shrink_to_fit();
+            self.latest_frame.shrink_to_fit();
+            self.trial.compact_to_fit();
+            self.ghosts.compact_to_fit();
+        } else {
+            if self.latest_frame.is_empty() && self.latest_frame.capacity() > 0 {
+                self.latest_frame.shrink_to_fit();
+            }
+            self.trial.compact_if_sparse();
+            self.ghosts.compact_if_sparse();
         }
     }
 }
@@ -898,7 +994,7 @@ impl SharedPages {
             let ghost_cap = if most == 0 { 0 } else { shard.ghost_bound() };
             shard.ghosts.trim_to(ghost_cap);
             shard.ghosts.compact_to_fit();
-            shard.clear_ring_if_empty();
+            shard.compact_sparse();
         }
     }
 
@@ -1063,21 +1159,62 @@ impl SharedPages {
         found
     }
 
+    /// Advances `shard.hand` by strictly one ring slot (O(1)) when promoted pages exceed
+    /// `trial_limit`: cools `ENTRY_PROMOTED_HOT -> ENTRY_PROMOTED_COLD`, and evicts an already
+    /// `ENTRY_PROMOTED_COLD` entry only when `Arc::strong_count == 1` (no live connection cache
+    /// holds the buffer; Decision 42), leaving its ghost.
+    fn passive_clock_age_step(shard: &mut Shard, trial_limit: usize) {
+        let promoted = shard.map.len().saturating_sub(shard.trial.len());
+        if promoted <= trial_limit || shard.ring.is_empty() {
+            return;
+        }
+        let len = shard.ring.len();
+        let at = if shard.hand < len { shard.hand } else { 0 };
+        shard.hand = match at.checked_add(1) {
+            Some(next) if next < len => next,
+            _ => 0,
+        };
+        let Some(Some(key)) = shard.ring.get(at).copied() else {
+            return;
+        };
+        let evict = match shard.map.get(&key) {
+            Some(entry) if entry.is_on_trial() => false,
+            Some(entry) if entry.clock_second_chance() => false,
+            Some(entry) => Arc::strong_count(&entry.buffer) == 1,
+            None => false,
+        };
+        if evict && Self::remove(shard, &key) {
+            let bound = shard.ghost_bound();
+            shard.leave_ghost((key.file, key.page), bound);
+        }
+    }
+
     /// Amphora (W3E-2): atomically decides whether to admit `buffer` as `key` (read on a miss by a
     /// connection whose own cache keeps `window` pages) and inserts it under one shard write lock.
     /// Returns `true` iff `buffer` itself was retained by the pool (so the caller should mark its
     /// page `shared`).
+    pub fn admit_and_insert(&self, key: Key, buffer: Arc<Buffer>, window: usize) -> bool {
+        self.admit_and_insert_with_hint(key, buffer, window, ReadHint::Normal)
+    }
+
+    /// Amphora (W3E-2, W3E-3b): [`Self::admit_and_insert`] with an explicit [`ReadHint`].
     ///
     /// A page already present promotes the existing entry without duplicating `trial` and returns
-    /// `false` (this caller's `buffer` is not shared). A page in use at another version or whose
-    /// ghost is present is inserted off trial, evicting by CLOCK as needed. A first miss is kept
-    /// on trial while its shard has room (2Q's `A1in`, Johnson & Shasha, VLDB 1994), draining at
-    /// most two oldest trial entries past the reader's slice (including when a full shard holds
-    /// excess cold trial entries beyond the reader's slice, without ever evicting promoted hot
-    /// entries) so scans keep a window without wiping larger readers in one burst; when the shard
-    /// still lacks room it leaves a ghost and is refused (TinyLFU, Einziger, Friedman & Manes,
-    /// ACM ToS 2017; ARC ghost bound, Megiddo & Modha, FAST 2003).
-    pub fn admit_and_insert(&self, key: Key, buffer: Arc<Buffer>, window: usize) -> bool {
+    /// `false` (this caller's `buffer` is not shared). Under [`ReadHint::Normal`], a page in use
+    /// at another version or whose ghost is present is inserted off trial as `PromotedHot`,
+    /// evicting by CLOCK as needed; a first miss enters `trial` bounded by `window`'s shard slice
+    /// (2Q's `A1in`, Johnson & Shasha, VLDB 1994; ARC ghost bound, Megiddo & Modha, FAST 2003),
+    /// and admitted misses perform one O(1) passive CLOCK aging step when promoted entries exceed
+    /// `trial_limit`. Under [`ReadHint::Scan`], misses stay strictly inside `trial` without
+    /// consuming or polluting `ghosts` and without aging promoted pages (PostgreSQL `BAS_BULKREAD`
+    /// principle).
+    pub fn admit_and_insert_with_hint(
+        &self,
+        key: Key,
+        buffer: Arc<Buffer>,
+        window: usize,
+        hint: ReadHint,
+    ) -> bool {
         // A miss refused here inserts nothing, so it reads a following pool's limit as an insert
         // does: a full pool refusing misses still sees its limit fall (AC-MB.1.1).
         self.follow_limit();
@@ -1094,49 +1231,61 @@ impl SharedPages {
         }
         let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
         if need > most {
-            shard.clear_ring_if_empty();
+            shard.compact_sparse();
             return false;
         }
-        if shard.ghosts.remove(&page) || shard.keeps_page(page) {
+        // On trial at most what the shard may keep: a key past that would hold no image.
+        let trial_limit = window.div_ceil(SHARDS).max(1).min(limit);
+        if hint == ReadHint::Normal && (shard.ghosts.remove(&page) || shard.keeps_page(page)) {
+            Self::passive_clock_age_step(&mut shard, trial_limit);
             if !Self::evict_to(&mut shard, need, most) {
                 shard.trim_ghosts();
-                shard.clear_ring_if_empty();
+                shard.compact_sparse();
                 return false;
             }
             if shard.map.len() >= limit && (!Self::victim(&mut shard) || shard.map.len() >= limit) {
                 shard.trim_ghosts();
-                shard.clear_ring_if_empty();
+                shard.compact_sparse();
                 return false;
             }
-            let kept = shard.insert_entry(key, buffer, self.per_shard, false);
+            let kept = shard.insert_entry(key, buffer, self.per_shard, EntryPlacement::PromotedHot);
             shard.trim_ghosts();
-            shard.clear_ring_if_empty();
+            shard.compact_sparse();
             return kept;
         }
-        // On trial at most what the shard may keep: a key past that would hold no image.
-        let trial_limit = window.div_ceil(SHARDS).max(1).min(limit);
+        let allow_ghosts = hint == ReadHint::Normal;
         // 1 replacement + at most 1 contraction step: minimal integer step that strictly shrinks
         // an oversized trial window while keeping lock hold time O(1) per miss.
         let mut trial_steps: usize = 2;
         if !shard.has_room(need, limit, most) && shard.trial.len() > trial_limit {
-            let popped = shard.drain_trial_excess(trial_limit, trial_steps);
+            let popped = shard.drain_trial_excess(trial_limit, trial_steps, allow_ghosts);
             trial_steps = trial_steps.saturating_sub(popped);
         }
         if !shard.has_room(need, limit, most) {
-            let bound = shard.ghost_bound();
-            shard.leave_ghost(page, bound);
-            shard.clear_ring_if_empty();
+            if allow_ghosts {
+                let bound = shard.ghost_bound();
+                shard.leave_ghost(page, bound);
+            }
+            shard.compact_sparse();
             return false;
         }
-        if !shard.insert_entry(key, buffer, self.per_shard, true) {
+        if hint == ReadHint::Normal {
+            Self::passive_clock_age_step(&mut shard, trial_limit);
+        }
+        let placement = if hint == ReadHint::Scan {
+            EntryPlacement::ScanTrial
+        } else {
+            EntryPlacement::Trial
+        };
+        if !shard.insert_entry(key, buffer, self.per_shard, placement) {
             shard.trim_ghosts();
-            shard.clear_ring_if_empty();
+            shard.compact_sparse();
             return false;
         }
         shard.trial.push_back_unique(key);
-        let _ = shard.drain_trial_excess(trial_limit, trial_steps);
+        let _ = shard.drain_trial_excess(trial_limit, trial_steps, allow_ghosts);
         shard.trim_ghosts();
-        shard.clear_ring_if_empty();
+        shard.compact_sparse();
         true
     }
 
@@ -1201,16 +1350,16 @@ impl SharedPages {
         }
         let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
         if need > most || !Self::evict_to(&mut shard, need, most) {
-            shard.clear_ring_if_empty();
+            shard.compact_sparse();
             return;
         }
         if shard.map.len() >= limit && (!Self::victim(&mut shard) || shard.map.len() >= limit) {
-            shard.clear_ring_if_empty();
+            shard.compact_sparse();
             return;
         }
-        let _ = shard.insert_entry(key, buffer, self.per_shard, false);
+        let _ = shard.insert_entry(key, buffer, self.per_shard, EntryPlacement::PromotedCold);
         shard.trim_ghosts();
-        shard.clear_ring_if_empty();
+        shard.compact_sparse();
     }
 
     /// Evicts by CLOCK the first image the hand meets not read since it last passed, its slot kept
@@ -1286,7 +1435,7 @@ impl SharedPages {
             let bound = shard.ghost_bound();
             shard.leave_ghost((file, page), bound);
         }
-        shard.clear_ring_if_empty();
+        shard.compact_sparse();
     }
 
     /// Drops every cached WAL frame of `file` at or below `max_frame` in `generation` (plus any
@@ -1326,7 +1475,7 @@ impl SharedPages {
             if !gone.is_empty() {
                 shard.trim_ghosts();
             }
-            shard.clear_ring_if_empty();
+            shard.compact_sparse();
         }
         if let Some(front) = self.front_made() {
             front.forget_where(|key| {
@@ -1374,7 +1523,7 @@ impl SharedPages {
             if !gone.is_empty() {
                 shard.trim_ghosts();
             }
-            shard.clear_ring_if_empty();
+            shard.compact_sparse();
         }
         if let Some(front) = self.front_made() {
             front.forget_where(|key| {
@@ -1397,7 +1546,7 @@ impl SharedPages {
             if let Some(front) = self.front_made() {
                 front.forget(key);
             }
-            shard.clear_ring_if_empty();
+            shard.compact_sparse();
         }
     }
 
@@ -1474,7 +1623,7 @@ impl SharedPages {
             if shard.ghosts.is_empty() {
                 shard.ghosts.clear_and_shrink();
             }
-            shard.clear_ring_if_empty();
+            shard.compact_sparse();
         }
         if let Some(front) = self.front_made() {
             front.forget_where(&matches);
@@ -2680,7 +2829,9 @@ mod tests {
                 let mut shard = cell.shard.write();
                 shard.ring.push(Some(key));
                 shard.bytes = 4096;
-                shard.map.insert(key, Entry::new_promoted(buffer(9), 0));
+                shard
+                    .map
+                    .insert(key, Entry::new(buffer(9), 0, EntryPlacement::PromotedCold));
                 if let Version::Frame { generation, frame } = key.version {
                     shard
                         .latest_frame
@@ -3129,5 +3280,193 @@ mod tests {
             assert_eq!(pool.take_count(&s0(16)).unwrap().as_slice()[0], 2);
             assert_shard_invariants(&pool);
         }
+    }
+
+    /// W3E-3b (AC-MB.1.2, Cormen §17.4): cold drifted pages promoted during an earlier burst and
+    /// then unreferenced for two full CLOCK revolutions (with `Arc::strong_count == 1`) are
+    /// passively evicted without reaching the pool's hard byte cap, and the shard's ring, free
+    /// list, and hash maps compact below peak capacity.
+    #[test]
+    fn w3e3b_passive_clock_aging_evicts_cold_drifted_pages_and_compacts_shard_maps() {
+        let pool = SharedPages::with_reads((1 << 30) / 4096, SharedPageReads::Locked);
+        let s0 = |index: u64| file(index * SHARDS as u64);
+        let window = 200usize;
+        let trial_limit = window.div_ceil(SHARDS);
+        assert_eq!(trial_limit, 4);
+
+        // Burst 1: promote 64 pages on shard 0, all initially hot (`ENTRY_PROMOTED_HOT`) and
+        // unreferenced outside `SharedPages` (`Arc::strong_count == 1`).
+        for i in 0..64u64 {
+            pool.insert(s0(i), buffer((i % 251 + 1) as u8));
+            assert!(pool.take_count(&s0(i)).is_some());
+        }
+        assert_eq!(pool.len(), 64);
+
+        let shard_cell = pool.shard(0, 0).unwrap();
+        let (peak_ring_len, peak_ring_cap, peak_map_cap) = {
+            let shard = shard_cell.shard.read();
+            (
+                shard.ring.len(),
+                shard.ring.capacity(),
+                shard.map.capacity(),
+            )
+        };
+        assert_eq!(peak_ring_len, 64);
+
+        // Drive three full CLOCK revolutions of new normal misses on shard 0 without touching the
+        // earlier burst `0..64`: revolution 1 cools HOT -> COLD, revolution 2 evicts COLD entries
+        // with `strong_count == 1` down to `trial_limit`, and Cormen §17.4 compacts the shard.
+        for i in 1000..1260u64 {
+            let _ = miss_by(&pool, s0(i), 99, window);
+        }
+
+        let surviving_burst = (0..64u64)
+            .filter(|&i| pool.take_count(&s0(i)).is_some())
+            .count();
+        assert!(
+            surviving_burst <= trial_limit,
+            "passive CLOCK aging left {surviving_burst} of 64 cold drifted pages (expected <= {trial_limit})"
+        );
+        assert!(
+            pool.len() <= trial_limit * 2,
+            "pool retained {} pages after drift (expected <= {})",
+            pool.len(),
+            trial_limit * 2
+        );
+        {
+            let shard = shard_cell.shard.read();
+            assert!(
+                shard.ring.len() < peak_ring_len,
+                "ring.len() did not compact: {} vs peak {peak_ring_len}",
+                shard.ring.len()
+            );
+            assert!(
+                shard.ring.capacity() < peak_ring_cap,
+                "ring.capacity() did not shrink: {} vs peak {peak_ring_cap}",
+                shard.ring.capacity()
+            );
+            assert!(
+                shard.map.capacity() < peak_map_cap,
+                "map.capacity() did not shrink: {} vs peak {peak_map_cap}",
+                shard.map.capacity()
+            );
+        }
+        assert_shard_invariants(&pool);
+    }
+
+    /// W3E-3b (Decision 42): a promoted page whose `Arc<Buffer>` is still held by a live
+    /// connection (`Arc::strong_count > 1`) is preserved through passive CLOCK revolutions, while
+    /// unreferenced drifted peers are evicted; once the live holder drops its reference, a later
+    /// revolution evicts it cleanly.
+    #[test]
+    fn w3e3b_decision42_live_holder_preserved_by_passive_aging_and_evicted_after_release() {
+        let pool = SharedPages::with_reads((1 << 30) / 4096, SharedPageReads::Locked);
+        let s0 = |index: u64| file(index * SHARDS as u64);
+        let window = 200usize;
+        let trial_limit = window.div_ceil(SHARDS);
+
+        for i in 0..48u64 {
+            pool.insert(s0(i), buffer((i + 1) as u8));
+            assert!(pool.take_count(&s0(i)).is_some());
+        }
+        // Hold live references to 8 pages (`Arc::strong_count == 2`), exceeding `trial_limit`
+        // so preservation depends strictly on the live `strong_count > 1` guard.
+        let held: Vec<(u64, Arc<Buffer>)> = (0..8u64)
+            .map(|i| (i, pool.take_count(&s0(i)).expect("held page resident")))
+            .collect();
+        for (_, buf) in &held {
+            assert_eq!(Arc::strong_count(buf), 2);
+        }
+
+        for i in 2000..2260u64 {
+            let _ = miss_by(&pool, s0(i), 77, window);
+        }
+        for &(i, ref buf) in &held {
+            let got = pool
+                .take_count(&s0(i))
+                .expect("live-held Decision 42 buffer must stay preserved during passive aging");
+            assert!(Arc::ptr_eq(&got, buf));
+            assert_eq!(got.as_slice()[0], (i + 1) as u8);
+        }
+        let unreferenced_left = (8..48u64)
+            .filter(|&i| pool.take_count(&s0(i)).is_some())
+            .count();
+        assert_eq!(
+            unreferenced_left, 0,
+            "all unreferenced drifted pages past held set should be passively evicted, left {unreferenced_left}"
+        );
+
+        // Release all live holders (`strong_count -> 1`) and run two more revolutions: now passive
+        // CLOCK aging reclaims them down to `trial_limit`.
+        drop(held);
+        for i in 3000..3120u64 {
+            let _ = miss_by(&pool, s0(i), 88, window);
+        }
+        let held_remaining = (0..8u64)
+            .filter(|&i| pool.take_count(&s0(i)).is_some())
+            .count();
+        assert!(
+            held_remaining <= trial_limit,
+            "released pages should be passively evicted down to <= {trial_limit}, left {held_remaining}"
+        );
+        assert_shard_invariants(&pool);
+    }
+
+    /// W3E-3b (PostgreSQL `BAS_BULKREAD` principle): `ReadHint::Scan` misses never promote from
+    /// `ghosts`, never pollute `ghosts` on trial eviction, and never age promoted hot pages,
+    /// while concurrent hits on a live trial entry still promote genuine reuse.
+    #[test]
+    fn w3e3b_scan_hint_never_promotes_from_ghosts_or_ages_promoted_pages() {
+        let pool = SharedPages::with_reads((1 << 30) / 4096, SharedPageReads::Locked);
+        let s0 = |index: u64| file(index * SHARDS as u64);
+        let window = 200usize;
+        let trial_limit = window.div_ceil(SHARDS);
+        assert_eq!(trial_limit, 4);
+
+        // Pre-populate 32 hot promoted pages on shard 0 so `ghost_bound == 32` (large enough to
+        // ghost an entire 24-page scan if ghosts were written).
+        for i in 0..32u64 {
+            pool.insert(s0(i), buffer((i + 1) as u8));
+            assert!(pool.take_count(&s0(i)).is_some());
+        }
+        // Also seed a ghost for cold page `100` to prove `ReadHint::Scan` does not promote it.
+        let _ = miss_by(&pool, s0(100), 10, window);
+        for i in 101..105u64 {
+            let _ = miss_by(&pool, s0(i), 11, window);
+        }
+        assert!(pool.take_count(&s0(100)).is_none(), "100 evicted to ghost");
+
+        // Run 20 passes of a 24-page sequential scan (`100..124`) with `ReadHint::Scan`.
+        for _ in 0..20 {
+            for i in 100..124u64 {
+                let _ = pool.admit_and_insert_with_hint(s0(i), buffer(55), window, ReadHint::Scan);
+            }
+        }
+        // Zero scan pages promoted: only the 32 hot pages + <= `trial_limit` scan trial pages remain.
+        assert!(
+            pool.len() <= 32 + trial_limit,
+            "ReadHint::Scan promoted cold pages: pool.len() = {} (expected <= {})",
+            pool.len(),
+            32 + trial_limit
+        );
+        // Every one of the 32 promoted hot pages survived 480 scan misses untouched.
+        for i in 0..32u64 {
+            let got = pool
+                .take_count(&s0(i))
+                .expect("ReadHint::Scan must never passively evict promoted hot pages");
+            assert_eq!(got.as_slice()[0], (i + 1) as u8);
+        }
+
+        // Concurrent reuse: a hit (`take_count`) while a scan page is live in `trial` still promotes it.
+        let live_scan_page = s0(123);
+        assert!(pool.take_count(&live_scan_page).is_some());
+        for i in 200..220u64 {
+            let _ = pool.admit_and_insert_with_hint(s0(i), buffer(66), window, ReadHint::Scan);
+        }
+        assert!(
+            pool.take_count(&live_scan_page).is_some(),
+            "concurrent hit on live scan-trial page must still promote it"
+        );
+        assert_shard_invariants(&pool);
     }
 }

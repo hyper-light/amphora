@@ -13,6 +13,7 @@ pub use amphora_engine::LogFormat;
 use amphora_engine::busy::BusyWake;
 use amphora_engine::storage::log_segments::SegmentId;
 use amphora_engine::storage::optimistic_pages::SharedPageReads;
+use amphora_engine::storage::sqlite3_ondisk::CacheSize;
 use amphora_engine::{
     Buffer, CheckpointMode, Completion, CompletionError, ConnectOpts, Connection, Database,
     DatabaseOpts, Dialect, IO, IOExt, LimboError, LogBefore, OpenFlags, OpenOptions, PlatformIO,
@@ -31,11 +32,16 @@ pub use amphora_engine::storage::shared_pages::{Charge, SharedPages};
 /// How long opening waits for another process's hold on the file to go.
 const LOCK_WAIT: Duration = Duration::from_secs(15);
 /// Pages each connection keeps in memory, by what it does (docs/design/store.md, decision 5): the
-/// writer keeps the inner pages of its indexes; a reader 2,000 (8 MiB, Turso's own default), since
-/// it forgets only what commits wrote (decision 18), so its cache serves the reads after them; the
-/// checkpointer next to nothing.
+/// writer keeps the inner pages of its indexes; an unshared reader (`Sharing::Off`) 2,000 (8 MiB,
+/// Turso's own default), since it forgets only what commits wrote (decision 18), so its cache
+/// serves the reads after them; a shared reader (`Sharing::Process`/`Pool`, where `SharedPages`
+/// serves as the zero-copy L2 cache; decision 42) and the checkpointer keep the engine's
+/// structural minimum (`MINIMUM_PAGE_CACHE_SIZE_IN_PAGES = 200`, `page_cache.rs`: B-tree cursor
+/// depth + balance siblings + state machine minimum).
 pub const WRITER_PAGES: i64 = 1024;
 pub const READER_PAGES: i64 = 2000;
+pub const SHARED_READER_PAGES: i64 = CacheSize::MIN;
+pub const CHECKPOINTER_PAGES: i64 = CacheSize::MIN;
 
 /// The bytes of a page of Amphora's databases (the engine's default page size): what a pool's page
 /// budget is counted in.
@@ -110,6 +116,14 @@ fn connect_opts() -> ConnectOpts {
     ConnectOpts::new().with_memory(Arc::new(crate::memory::StorageMemory(
         crate::memory::process(),
     )))
+}
+
+fn reader_cache_pages(conn: &Connection) -> i64 {
+    if conn.get_pager().db_file.shared_pages().is_some() {
+        SHARED_READER_PAGES
+    } else {
+        READER_PAGES
+    }
 }
 
 /// A connection of `db`. A statement of it that finds the database busy (another connection
@@ -557,11 +571,9 @@ impl Db {
         pages.ok_or_else(|| anyhow::anyhow!("PRAGMA cache_size answered no row"))
     }
 
-    /// Another connection on the same database, for reading or checkpointing: each read sees what
-    /// was committed before it; its checkpoints flush.
-    pub fn reader(&self) -> anyhow::Result<Self> {
+    fn open_peer(&self, pages: Option<i64>) -> anyhow::Result<Self> {
         self.ensure_unfenced()?;
-        let r = Self {
+        let peer = Self {
             io: self.io.clone(),
             db: self.db.clone(),
             conn: connect(&self.db).map_err(fail)?,
@@ -573,8 +585,22 @@ impl Db {
             backup: None,
             lock: None,
         };
-        r.keep_pages(READER_PAGES)?;
-        Ok(r)
+        let keep = pages.unwrap_or_else(|| reader_cache_pages(&peer.conn));
+        peer.keep_pages(keep)?;
+        Ok(peer)
+    }
+
+    /// Another connection on the same database, for reading: each read sees what was committed
+    /// before it. Uses [`SHARED_READER_PAGES`] when `SharedPages` is attached, else
+    /// [`READER_PAGES`].
+    pub fn reader(&self) -> anyhow::Result<Self> {
+        self.open_peer(None)
+    }
+
+    /// Another connection on the same database sized for background checkpointing
+    /// ([`CHECKPOINTER_PAGES`], even when `Sharing::Off`).
+    pub fn checkpointer(&self) -> anyhow::Result<Self> {
+        self.open_peer(Some(CHECKPOINTER_PAGES))
     }
 
     /// Opens readers on this database from any thread.
@@ -604,7 +630,7 @@ impl Db {
                 backup: None,
                 lock: None,
             };
-            r.keep_pages(READER_PAGES)?;
+            r.keep_pages(reader_cache_pages(&r.conn))?;
             Ok(r)
         })
     }
@@ -3112,5 +3138,98 @@ mod tests {
             })
             .unwrap();
         assert_eq!(names, vec!["alpha".to_string()]);
+    }
+
+    /// W3E-3b: shared-mode `Db::reader()` and `Db::opener()` size private L1 `PageCache` to
+    /// `CacheSize::MIN` (`MINIMUM_PAGE_CACHE_SIZE_IN_PAGES = 200`), while `Sharing::Off` retains
+    /// `READER_PAGES` (`2000`).
+    #[test]
+    fn w3e3b_shared_readers_use_minimum_page_cache_while_unshared_keeps_reader_pages() {
+        let min_pages = amphora_engine::storage::sqlite3_ondisk::CacheSize::MIN;
+        let dir = tempfile::tempdir().unwrap();
+
+        // Sharing::Off keeps READER_PAGES (2000) for readers while checkpointer uses CHECKPOINTER_PAGES (200).
+        let unshared = Db::open(&dir.path().join("off.db")).unwrap();
+        assert_eq!(
+            unshared.reader().unwrap().cache_pages().unwrap(),
+            READER_PAGES
+        );
+        assert_eq!(
+            unshared.opener()().unwrap().cache_pages().unwrap(),
+            READER_PAGES
+        );
+        assert_eq!(
+            unshared.checkpointer().unwrap().cache_pages().unwrap(),
+            CHECKPOINTER_PAGES
+        );
+
+        // Enabling sharing later via `share_pages_in` switches new readers/openers to `min_pages`.
+        let late_pool = Arc::new(SharedPages::new(4096));
+        unshared.share_pages_in(&late_pool).unwrap();
+        assert_eq!(unshared.reader().unwrap().cache_pages().unwrap(), min_pages);
+        assert_eq!(
+            unshared.opener()().unwrap().cache_pages().unwrap(),
+            min_pages
+        );
+
+        // Sharing::Pool uses `min_pages`.
+        let pool = Arc::new(SharedPages::new(4096));
+        let pooled = Db::open_sharing(&dir.path().join("pool.db"), &Sharing::Pool(pool)).unwrap();
+        assert_eq!(pooled.reader().unwrap().cache_pages().unwrap(), min_pages);
+        assert_eq!(pooled.opener()().unwrap().cache_pages().unwrap(), min_pages);
+
+        // Sharing::Process uses `min_pages`.
+        let process = Db::open_sharing(&dir.path().join("proc.db"), &Sharing::Process).unwrap();
+        assert_eq!(process.reader().unwrap().cache_pages().unwrap(), min_pages);
+        assert_eq!(
+            process.opener()().unwrap().cache_pages().unwrap(),
+            min_pages
+        );
+    }
+
+    /// W3E-3b: 20 back-to-back full-table `LIKE` scans over a 20,000-row table through a shared
+    /// `Db::reader()` keep `SharedPages` strictly bounded (not promoting the whole table).
+    #[test]
+    fn w3e3b_twenty_like_scans_on_shared_db_reader_keep_pool_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(SharedPages::new((1 << 30) / 4096));
+        let mut writer = Db::open_sharing(
+            &dir.path().join("scans.db"),
+            &Sharing::Pool(Arc::clone(&pool)),
+        )
+        .unwrap();
+        writer
+            .exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+            .unwrap();
+        writer
+            .exec(
+                "INSERT INTO t(id, v) \
+                 WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 20000) \
+                 SELECT x, hex(zeroblob(100)) FROM n",
+            )
+            .unwrap();
+        writer.flusher()().unwrap();
+        let _ = writer.checkpoint().unwrap();
+
+        let reader = writer.reader().unwrap();
+        for _ in 0..20 {
+            let mut count = -1i64;
+            reader
+                .query(
+                    "SELECT count(*), sum(length(v)) FROM t WHERE v LIKE '%zzz%'",
+                    [],
+                    |row| {
+                        count = row.get::<i64>(0).unwrap();
+                        Ok(false)
+                    },
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        assert!(
+            pool.len() <= 2 * 256,
+            "20 LIKE scans promoted {} pages in SharedPages (expected <= 512)",
+            pool.len()
+        );
     }
 }

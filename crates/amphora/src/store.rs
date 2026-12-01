@@ -1198,7 +1198,15 @@ impl<R: Send + 'static> Readers<R> {
             bound,
         } = checkpointing;
         *locked(&self.open) = Some(open.clone());
-        let checkpointer = match open() {
+        let opened_checkpointer = open().and_then(|mut reader| {
+            if let Some(db) =
+                (&mut reader as &mut dyn std::any::Any).downcast_mut::<crate::db::Db>()
+            {
+                db.keep_pages(crate::db::CHECKPOINTER_PAGES)?;
+            }
+            Ok(reader)
+        });
+        let checkpointer = match opened_checkpointer {
             Ok(mut reader) => {
                 let (tx, rx) = mpsc::channel::<()>();
                 let (restart, meter) = (self.restart.clone(), self.meter.clone());
@@ -2967,5 +2975,94 @@ mod tests {
         drop(store_b);
         assert_eq!(budget.queue_hooks_len(), 0);
         assert_eq!(budget.held(crate::memory::Use::Queues), 0);
+    }
+
+    /// W3E-3b: `Store`'s checkpointer ALWAYS uses `CacheSize::MIN` (`200` pages) even when the
+    /// database is opened with `Sharing::Off` (where pool readers keep `READER_PAGES = 2000`),
+    /// and uses `200` pages for both checkpointer and readers under `Sharing::Pool`.
+    #[test]
+    fn w3e3b_store_checkpointer_uses_minimum_page_cache_even_with_sharing_off() {
+        let min_pages = amphora_engine::storage::sqlite3_ondisk::CacheSize::MIN;
+        let far = Instant::now() + Duration::from_secs(10);
+
+        static OBSERVED: Mutex<Option<mpsc::Sender<i64>>> = Mutex::new(None);
+
+        struct DbEngine {
+            db: crate::db::Db,
+        }
+
+        impl Engine for DbEngine {
+            type Row = String;
+            type Reader = crate::db::Db;
+
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+
+            fn row_bytes(row: &String) -> usize {
+                row.len()
+            }
+
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+
+            fn opener(&self) -> Option<Opener<crate::db::Db>> {
+                Some(self.db.opener())
+            }
+
+            fn checkpoint(reader: &mut crate::db::Db) -> anyhow::Result<Checkpointed> {
+                reader.checkpoint()
+            }
+
+            fn uncopied(reader: &mut crate::db::Db) -> anyhow::Result<Option<Checkpointed>> {
+                let pages = reader.cache_pages()?;
+                if let Some(tx) = locked(&OBSERVED).take() {
+                    let _ = tx.send(pages);
+                }
+                Ok(Some(reader.uncopied()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, sharing, expected_reader_pages) in [
+            ("off.db", crate::db::Sharing::Off, crate::db::READER_PAGES),
+            (
+                "pool.db",
+                crate::db::Sharing::Pool(Arc::new(crate::db::SharedPages::new(4096))),
+                min_pages,
+            ),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            *locked(&OBSERVED) = Some(tx);
+            let db = crate::db::Db::open_sharing(&dir.path().join(name), &sharing).unwrap();
+            let config = Config {
+                checkpoint_every: Duration::from_millis(5),
+                ..Config::default()
+            };
+            let store = Store::start(DbEngine { db }, config).unwrap();
+
+            let reader_pages = store
+                .read(
+                    None,
+                    far,
+                    |reader| reader.cache_pages(),
+                    |engine| engine.db.cache_pages(),
+                )
+                .unwrap();
+            assert_eq!(
+                reader_pages, expected_reader_pages,
+                "{name}: reader cache_pages mismatch"
+            );
+
+            let observed = rx
+                .recv_timeout(far.saturating_duration_since(Instant::now()))
+                .expect("checkpointer did not invoke uncopied before deadline");
+            assert_eq!(
+                observed, min_pages,
+                "{name}: checkpointer cache_pages must be {min_pages}, got {observed}"
+            );
+            drop(store);
+        }
     }
 }

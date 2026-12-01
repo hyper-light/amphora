@@ -50,7 +50,7 @@ use super::btree::{
 use super::page_cache::{
     CacheError, CacheResizeResult, PageCache, PageCacheKey, SharedLookup, SpillResult,
 };
-use super::shared_pages::Version;
+use super::shared_pages::{ReadHint, Version};
 use super::sqlite3_ondisk::{
     begin_write_btree_page, read_btree_cell, read_u32, BTreeCell, FREELIST_LEAF_PTR_SIZE,
     FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
@@ -151,6 +151,7 @@ pub struct SharedPublish {
     pub shared: Arc<crate::storage::shared_pages::SharedPages>,
     pub key: crate::storage::shared_pages::Key,
     pub window: usize,
+    pub hint: ReadHint,
     pub wal: Weak<dyn Wal>,
 }
 
@@ -175,9 +176,12 @@ impl SharedPublish {
         if self.is_superseded(wal.as_ref()) {
             return false;
         }
-        let admitted = self
-            .shared
-            .admit_and_insert(self.key, buffer.clone(), self.window);
+        let admitted = self.shared.admit_and_insert_with_hint(
+            self.key,
+            buffer.clone(),
+            self.window,
+            self.hint,
+        );
         if admitted && self.is_superseded(wal.as_ref()) {
             self.shared.forget_key(&self.key);
         }
@@ -1250,12 +1254,14 @@ impl Page {
         shared: Arc<crate::storage::shared_pages::SharedPages>,
         key: crate::storage::shared_pages::Key,
         window: usize,
+        hint: ReadHint,
         wal: Weak<dyn Wal>,
     ) {
         self.get().publish = Some(Box::new(SharedPublish {
             shared,
             key,
             window,
+            hint,
             wal,
         }));
     }
@@ -1996,6 +2002,10 @@ pub struct Pager {
     /// Amphora (W3E): last `Wal::wal_prune_epoch` observed by this pager so `end_read_tx` skips
     /// WAL-frame pruning with one lock-free atomic load when no backfill or generation switch ran.
     wal_prune_epoch: AtomicU64,
+    /// Amphora (W3E-3b): `SharedPages` cold misses recorded within the current read transaction;
+    /// once strictly past `page_cache.capacity()`, subsequent misses carry [`ReadHint::Scan`]
+    /// (PostgreSQL `BAS_BULKREAD` principle).
+    tx_shared_misses: AtomicUsize,
     #[cfg(test)]
     spill_yield: SpillYieldHook,
     /// Test-only: yields once in `cache_insert` for an armed page, as a spill in flight makes it.
@@ -2400,6 +2410,7 @@ impl Pager {
             has_wal_frames: AtomicBool::new(false),
             shared_registered: AtomicBool::new(shared_registered),
             wal_prune_epoch: AtomicU64::new(wal_prune_epoch),
+            tx_shared_misses: AtomicUsize::new(0),
             #[cfg(test)]
             spill_yield: SpillYieldHook::new(),
             #[cfg(test)]
@@ -3840,9 +3851,32 @@ impl Pager {
             .store(cache.has_wal_frames(), Ordering::Release);
     }
 
+    /// Amphora (W3E-3b): resets per-read-transaction cold-miss scan tracking when a read
+    /// transaction starts or finishes.
+    #[inline]
+    fn reset_tx_shared_misses(&self) {
+        if self.tx_shared_misses.load(Ordering::Relaxed) != 0 {
+            self.tx_shared_misses.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Amphora (W3E-3b): counts a reader `SharedPages` miss in the active read transaction without
+    /// wrapping on overflow.
+    #[inline]
+    fn record_tx_shared_miss(&self) -> usize {
+        let cap = usize::MAX >> 1;
+        if self.tx_shared_misses.load(Ordering::Relaxed) >= cap {
+            return usize::MAX;
+        }
+        self.tx_shared_misses
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
     #[inline(always)]
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     pub fn begin_read_tx(&self) -> Result<()> {
+        self.reset_tx_shared_misses();
         let Some(wal) = self.wal.as_ref() else {
             return Ok(());
         };
@@ -4080,6 +4114,7 @@ impl Pager {
                 .into());
             }
             if wal.holds_read_lock() {
+                self.reset_tx_shared_misses();
                 wal.end_read_tx();
             }
             complete_commit();
@@ -4128,6 +4163,7 @@ impl Pager {
                     };
 
                     wal.end_write_tx();
+                    self.reset_tx_shared_misses();
                     wal.end_read_tx();
 
                     tracing::debug!("commit_tx: schema_did_change={schema_did_change}");
@@ -4201,6 +4237,7 @@ impl Pager {
         } else {
             self.rollback(schema_did_change, connection, is_write);
         }
+        self.reset_tx_shared_misses();
         wal.end_read_tx();
     }
 
@@ -4209,6 +4246,7 @@ impl Pager {
             return;
         };
         self.reset_internal_states();
+        self.reset_tx_shared_misses();
         if wal.holds_read_lock() {
             wal.end_read_tx();
         }
@@ -4216,6 +4254,7 @@ impl Pager {
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     pub fn end_read_tx(&self) {
+        self.reset_tx_shared_misses();
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
@@ -4276,6 +4315,7 @@ impl Pager {
             self.cleanup_read_tx();
         }
         if wal.holds_read_lock() {
+            self.reset_tx_shared_misses();
             wal.end_read_tx();
         }
     }
@@ -5195,6 +5235,12 @@ impl Pager {
         // newer committed frame published back into `SharedPages`. Admission and insertion run
         // atomically in `finish_read_page` once I/O succeeds (`SharedPages::admit_and_insert`).
         if own_after.is_none() {
+            let window = self.page_cache.read().capacity();
+            let hint = if self.record_tx_shared_miss() > window {
+                ReadHint::Scan
+            } else {
+                ReadHint::Normal
+            };
             let current = match (frame, version) {
                 (Some(frame_ref), Version::Frame { generation, frame }) => {
                     let current = !wal.is_frame_superseded(page_no, frame_ref);
@@ -5210,7 +5256,8 @@ impl Pager {
                 page.set_publish(
                     shared.pages().clone(),
                     key,
-                    self.page_cache.read().capacity(),
+                    window,
+                    hint,
                     Arc::downgrade(wal),
                 );
             }
@@ -9367,6 +9414,360 @@ mod ptrmap_tests {
                 }
             }
         }
+    }
+
+    /// W3E-3b (AC-MB.1.2, CLAUDE.md §2): 20 back-to-back full-table sequential `LIKE` scans over
+    /// a 20,000-row table must keep `SharedPages::len()` strictly bounded even when `SharedPages`
+    /// already holds a promoted working set (large `ghost_bound`), never ghost-promoting the cold
+    /// table on scans #2..#20.
+    #[test]
+    fn w3e3b_twenty_full_table_like_scans_keep_shared_pages_strictly_bounded() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        for path in [PagePath::Plain, PagePath::Today] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("like_scans.db");
+            let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+            let db = crate::Database::open_file_with_flags(
+                io,
+                db_path.to_str().unwrap(),
+                OpenFlags::default(),
+                crate::DatabaseOpts::new(),
+                None,
+                Arc::new(crate::SqliteDialect),
+            )
+            .unwrap();
+            let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(
+                (1 << 30) / 4096,
+            ));
+            db.share_pages_in(&pool).unwrap();
+
+            let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+            writer
+                .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+                .unwrap();
+            writer
+                .execute(
+                    "INSERT INTO t SELECT value, hex(zeroblob(100)) FROM generate_series(1, 20000)",
+                )
+                .unwrap();
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+            // Pre-populate a separate promoted working set in the same pool so `ghost_bound`
+            // exceeds the table's pages per shard (~17/shard), matching real 10k K0 conditions
+            // where Scan #1's trial evictions would otherwise fit entirely inside `ghosts`.
+            let peer = crate::storage::shared_pages::SharedFile::join(pool.clone());
+            let promoted_peer_pages = 1_536usize;
+            for p in 1..=(promoted_peer_pages as u64) {
+                let key = peer.key(p, crate::storage::shared_pages::Version::File);
+                pool.insert(key, Arc::new(Buffer::new(vec![1u8; 4096])));
+                assert!(pool.take_count(&key).is_some());
+            }
+
+            let reader = db.connect(crate::ConnectOpts::new()).unwrap();
+            reader
+                .execute(format!(
+                    "PRAGMA cache_size = {}",
+                    crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES
+                ))
+                .unwrap();
+            reader.get_pager().set_page_path(path);
+
+            let table_pages = match &writer
+                .prepare("PRAGMA page_count")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+            {
+                crate::Value::Numeric(crate::numeric::Numeric::Integer(n)) => *n as usize,
+                other => panic!("unexpected page_count: {other:?}"),
+            };
+            assert!(
+                table_pages > 1000,
+                "expected > 1000 table pages for 20,000 rows, got {table_pages}"
+            );
+
+            // 20 back-to-back full-table sequential LIKE scans matching zero rows.
+            for scan_no in 0..20 {
+                let rows = reader
+                    .prepare("SELECT count(*), sum(length(v)) FROM t WHERE v LIKE '%zzz%'")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                assert_eq!(
+                    rows,
+                    vec![vec![crate::Value::from_i64(0), crate::Value::Null]],
+                    "{path:?} scan #{scan_no}"
+                );
+            }
+
+            // Drop the pre-populated peer set so `pool.len()` measures ONLY pages retained from `t`.
+            drop(peer);
+            let trial_window_bound = 2 * 256usize;
+            assert!(
+                pool.len() <= trial_window_bound,
+                "{path:?}: 20 LIKE scans promoted {} of {table_pages} cold pages (bound <= {trial_window_bound})",
+                pool.len()
+            );
+        }
+    }
+
+    /// W3E-3b (AC-MB.1.2): a hot random/point working set accessed repeatedly while concurrent
+    /// sequential full-table scans run stays resident in `SharedPages` with >= 95% hit rate.
+    #[test]
+    fn w3e3b_hot_working_set_retains_high_hit_rate_during_concurrent_sequential_scans() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hot_vs_scan.db");
+        let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+        let db = crate::Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(
+            (1 << 30) / 4096,
+        ));
+        db.share_pages_in(&pool).unwrap();
+
+        let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+        writer
+            .execute(
+                "CREATE TABLE hot (id INTEGER PRIMARY KEY, v TEXT NOT NULL); \
+                 INSERT INTO hot SELECT value, hex(zeroblob(150)) FROM generate_series(1, 5000); \
+                 CREATE TABLE cold (id INTEGER PRIMARY KEY, v TEXT NOT NULL); \
+                 INSERT INTO cold SELECT value, hex(zeroblob(100)) FROM generate_series(1, 20000);",
+            )
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+        let scanner = db.connect(crate::ConnectOpts::new()).unwrap();
+        scanner
+            .execute(format!(
+                "PRAGMA cache_size = {}",
+                crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES
+            ))
+            .unwrap();
+
+        // Warm a 600-row random/strided point working set (~600 distinct leaf lookups across `hot`
+        // spanning > 200 pages so the hot reader misses its own 200-page L1 PageCache and relies
+        // on SharedPages L2 hits!).
+        let hot_reader = db.connect(crate::ConnectOpts::new()).unwrap();
+        hot_reader
+            .execute(format!(
+                "PRAGMA cache_size = {}",
+                crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES
+            ))
+            .unwrap();
+        let hot_ids: Vec<i64> = (1..=5000i64).step_by(8).collect();
+        for _ in 0..3 {
+            for &id in &hot_ids {
+                let rows = hot_reader
+                    .prepare(format!("SELECT length(v) FROM hot WHERE id = {id}"))
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                assert_eq!(rows, vec![vec![crate::Value::from_i64(300)]]);
+            }
+        }
+
+        // Now interleave 10 full-table sequential scans of `cold` with repeated point reads of the
+        // hot working set, measuring `hot_reader`'s `SharedPages` hit rate (`1 - file_reads / misses`).
+        let mut total_hot_l1_misses = 0u64;
+        let mut total_hot_file_reads = 0u64;
+        for _ in 0..10 {
+            let scan_rows = scanner
+                .prepare("SELECT count(*), sum(length(v)) FROM cold WHERE v LIKE '%zzz%'")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(
+                scan_rows,
+                vec![vec![crate::Value::from_i64(0), crate::Value::Null]]
+            );
+
+            let l1_misses_before = hot_reader.get_pager().page_cache_misses();
+            let file_reads_before = hot_reader.get_pager().page_file_reads();
+            for &id in &hot_ids {
+                let rows = hot_reader
+                    .prepare(format!("SELECT length(v) FROM hot WHERE id = {id}"))
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                assert_eq!(rows, vec![vec![crate::Value::from_i64(300)]]);
+            }
+            total_hot_l1_misses += hot_reader.get_pager().page_cache_misses() - l1_misses_before;
+            total_hot_file_reads += hot_reader.get_pager().page_file_reads() - file_reads_before;
+        }
+
+        assert!(
+            total_hot_l1_misses > 500,
+            "hot working set must exercise SharedPages L2 (only {total_hot_l1_misses} L1 misses)"
+        );
+        let shared_hits = total_hot_l1_misses.saturating_sub(total_hot_file_reads);
+        let hit_pct = (shared_hits * 100) / total_hot_l1_misses;
+        assert!(
+            hit_pct >= 95,
+            "hot working set SharedPages hit rate dropped to {hit_pct}% ({shared_hits}/{total_hot_l1_misses}, file_reads={total_hot_file_reads})"
+        );
+        // Cold table (~1,100 pages) must not have promoted into SharedPages alongside `hot` (~450 pages).
+        assert!(
+            pool.len() <= 900,
+            "cold scans polluted SharedPages to {} pages",
+            pool.len()
+        );
+    }
+
+    /// W3E-3b (Decision 42): a live connection holding a shared `Arc<Buffer>` from `SharedPages`
+    /// keeps seeing its exact committed bytes while passive aging/scans run and while a writer
+    /// CoW-copies (`Pager::add_dirty` -> `unshare`) and mutates the page.
+    #[test]
+    fn w3e3b_decision42_live_reader_buffer_preserved_and_cow_copied_on_write() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("decision42_cow.db");
+        let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+        let db = crate::Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(
+            (1 << 30) / 4096,
+        ));
+        db.share_pages_in(&pool).unwrap();
+
+        let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+        writer
+            .execute(
+                "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT NOT NULL); \
+                 INSERT INTO kv VALUES (1, 'original-v1'); \
+                 CREATE TABLE cold (id INTEGER PRIMARY KEY, v TEXT NOT NULL); \
+                 INSERT INTO cold SELECT value, hex(zeroblob(100)) FROM generate_series(1, 20000);",
+            )
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+        let kv_root = match &writer
+            .prepare("SELECT rootpage FROM sqlite_schema WHERE name = 'kv'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()[0][0]
+        {
+            crate::Value::Numeric(crate::numeric::Numeric::Integer(n)) => *n as usize,
+            other => panic!("unexpected rootpage: {other:?}"),
+        };
+
+        // Reader A loads `kv_root` through `SharedPages` (`PagePath::Plain`, `take_count`),
+        // holding a live `Arc<Buffer>` inside its `PageCache` (`strong_count >= 2`, `is_shared()`).
+        let reader_a = db.connect(crate::ConnectOpts::new()).unwrap();
+        reader_a
+            .execute(format!(
+                "PRAGMA cache_size = {}",
+                crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES
+            ))
+            .unwrap();
+        reader_a.get_pager().set_page_path(PagePath::Plain);
+        reader_a.execute("BEGIN").unwrap();
+        let seen_before = reader_a
+            .prepare("SELECT v FROM kv WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()[0][0]
+            .to_string();
+        assert_eq!(seen_before, "original-v1");
+
+        let shared_page_a = reader_a
+            .get_pager()
+            .cache_get(kv_root)
+            .unwrap()
+            .expect("kv_root cached in reader_a");
+        assert!(shared_page_a.is_shared());
+        let buf_a = shared_page_a
+            .get()
+            .buffer()
+            .cloned()
+            .expect("loaded buffer");
+        let bytes_snapshot = buf_a.as_slice().to_vec();
+
+        // Another connection scans the 20,000-row cold table repeatedly while Reader A holds `buf_a`.
+        let scanner = db.connect(crate::ConnectOpts::new()).unwrap();
+        scanner
+            .execute(format!(
+                "PRAGMA cache_size = {}",
+                crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES
+            ))
+            .unwrap();
+        for _ in 0..5 {
+            let _ = scanner
+                .prepare("SELECT count(*) FROM cold WHERE v LIKE '%zzz%'")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+        }
+
+        // Fresh writer reads `kv` (taking the shared buffer from `SharedPages`), then updates it:
+        // `Pager::add_dirty` must CoW-copy (`unshare`) so `buf_a` is never mutated!
+        let writer2 = db.connect(crate::ConnectOpts::new()).unwrap();
+        writer2.get_pager().set_page_path(PagePath::Plain);
+        assert_eq!(
+            writer2
+                .prepare("SELECT v FROM kv WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "original-v1"
+        );
+        writer2
+            .execute("UPDATE kv SET v = 'mutated-v2' WHERE id = 1")
+            .unwrap();
+
+        assert_eq!(
+            buf_a.as_slice(),
+            bytes_snapshot.as_slice(),
+            "writer mutated shared Arc<Buffer> in place instead of CoW-copying"
+        );
+        assert_eq!(
+            reader_a
+                .prepare("SELECT v FROM kv WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "original-v1"
+        );
+        reader_a.execute("COMMIT").unwrap();
+
+        let fresh = db.connect(crate::ConnectOpts::new()).unwrap();
+        assert_eq!(
+            fresh
+                .prepare("SELECT v FROM kv WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "mutated-v2"
+        );
     }
 
     /// Cache-hit fast path: `read_page_nonblock` must return `Done` with no
