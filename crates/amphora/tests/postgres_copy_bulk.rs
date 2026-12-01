@@ -399,14 +399,12 @@ fn copy_csv_quoted_escapes_embedded_newlines_crlf_header_and_null_semantics() {
     let csv = concat!(
         "id,note\r\n",
         "1,\"alpha, \"\"beta\"\"\"\r\n",
-        "2,\"line1\nline2\r\nline3\"\n",
-        "3,\n",
+        "2,\"line1\nline2\r\nline3\"\r\n",
+        "3,\r\n",
         "4,\"\"\r\n",
-        "5,a\\.\n",
-        "6,\\.b\n",
-        "7,\"\\.\"\n",
-        "\\.\n",
-        "999,ignored_after_eoc\n",
+        "5,a\\.\r\n",
+        "6,\\.b\r\n",
+        "7,\"\\.\"\r\n",
     );
     let msgs = run_copy_chunked(
         &mut session,
@@ -1142,4 +1140,346 @@ fn copy_csv_and_binary_over_extended_protocol_with_byte_pacing() {
             vec![Some("3".into()), Some("from_binary".into())],
         ]
     );
+}
+
+#[test]
+fn copy_pg19_csv_contract_marker_quoted_segments_mixed_eol_physical_line_and_text_delimiter() {
+    let _guard = db_slot();
+    let (_dir, mut session) = open_session(None);
+
+    // 1. CSV `\.` is literal data, not EOF, under both 1-byte and full-buffer chunks.
+    for (suffix, chunk_size) in [("one", 1usize), ("full", 4096usize)] {
+        let tbl = format!("review_marker_{suffix}");
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg(&format!("CREATE TABLE {tbl} (v text)")),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            &format!("COPY {tbl} FROM STDIN WITH (FORMAT csv)"),
+            b"before\n\\.\nafter\n",
+            chunk_size,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 3"], "chunk={chunk_size}");
+        let rows = data_rows(&drive(
+            &mut session,
+            &query_msg(&format!("SELECT v FROM {tbl}")),
+        ));
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("before".into())],
+                vec![Some("\\.".into())],
+                vec![Some("after".into())],
+            ],
+            "chunk={chunk_size}"
+        );
+    }
+
+    // 2. CSV quoted segments inside unquoted text and surrounding whitespace.
+    for (suffix, chunk_size) in [("one", 1usize), ("full", 4096usize)] {
+        let tbl = format!("review_quoted_{suffix}");
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg(&format!("CREATE TABLE {tbl} (v text)")),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            &format!("COPY {tbl} FROM STDIN WITH (FORMAT csv)"),
+            b"pre\"mid,part\"post\n \"north\" \n",
+            chunk_size,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 2"], "chunk={chunk_size}");
+        let rows = data_rows(&drive(
+            &mut session,
+            &query_msg(&format!("SELECT v FROM {tbl}")),
+        ));
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("premid,partpost".into())],
+                vec![Some(" north ".into())],
+            ],
+            "chunk={chunk_size}"
+        );
+    }
+
+    // 3. CSV rejects mixed unquoted line endings with 22P04 and commits zero rows.
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("CREATE TABLE review_mixed_eol (v text)"),
+        )),
+        vec!["CREATE TABLE"]
+    );
+    for payload in [
+        &b"first\r\nsecond\n"[..],
+        &b"first\nsecond\r\n"[..],
+        &b"first\r\nsecond\r"[..],
+    ] {
+        for chunk_size in [1, payload.len()] {
+            let msgs = run_copy_chunked(
+                &mut session,
+                "COPY review_mixed_eol FROM STDIN WITH (FORMAT csv)",
+                payload,
+                chunk_size,
+            );
+            let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+            assert_eq!(
+                error_field(&err.1, b'C').as_deref(),
+                Some("22P04"),
+                "payload={payload:?} chunk={chunk_size}"
+            );
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+        }
+    }
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM review_mixed_eol"),
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 4. CSV CONTEXT line numbers track physical lines across embedded newlines.
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("CREATE TABLE review_physical_line (v text, n int)"),
+        )),
+        vec!["CREATE TABLE"]
+    );
+    let phys_payload = b"v,n\n\"north\nsouth\",1\ninvalid,word\n";
+    for chunk_size in [1, phys_payload.len()] {
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY review_physical_line FROM STDIN WITH (FORMAT csv, HEADER MATCH)",
+            phys_payload,
+            chunk_size,
+        );
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(
+            error_field(&err.1, b'C').as_deref(),
+            Some("22P02"),
+            "chunk={chunk_size}"
+        );
+        assert_eq!(
+            error_field(&err.1, b'W').as_deref(),
+            Some("COPY review_physical_line, line 4, column n: \"word\""),
+            "chunk={chunk_size}"
+        );
+    }
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM review_physical_line"),
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 5. Text DELIMITER rejects lowercase/digit/backslash/dot with 22023; CSV accepts them.
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("CREATE TABLE review_delim (v text)"),
+        )),
+        vec!["CREATE TABLE"]
+    );
+    for ch in ['a', 'z', '0', '9', '\\', '.'] {
+        let msgs = drive(
+            &mut session,
+            &query_msg(&format!(
+                "COPY review_delim FROM STDIN WITH (FORMAT text, DELIMITER '{ch}')"
+            )),
+        );
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("22023"), "{ch}");
+        assert_eq!(
+            error_field(&err.1, b'M').as_deref(),
+            Some(format!("COPY delimiter cannot be \"{ch}\"").as_str()),
+            "{ch}"
+        );
+    }
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY review_delim FROM STDIN WITH (FORMAT csv, DELIMITER 'a')",
+        b"ok\n",
+        1,
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 1"]);
+
+    // 6. Unquoted FORMAT CSV folds to lowercase and succeeds; quoted FORMAT 'CSV' refuses 22023.
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY review_delim FROM STDIN WITH (FORMAT CSV)",
+        b"upper_unquoted\n",
+        1,
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 1"]);
+    let msgs = drive(
+        &mut session,
+        &query_msg("COPY review_delim FROM STDIN WITH (FORMAT 'CSV')"),
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("22023"));
+    assert_eq!(
+        error_field(&err.1, b'M').as_deref(),
+        Some("COPY format \"CSV\" not recognized")
+    );
+}
+
+#[test]
+fn copy_omitted_column_defaults_apply_in_text_csv_and_binary() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("defaults.db");
+
+    {
+        let eng = amphora_engine::Database::open_file(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            Arc::new(PostgresDialect::new()),
+        )
+        .unwrap();
+        let conn = eng
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(amphora_engine::storage::versioned::memory::machine()),
+            )
+            .unwrap();
+        conn.execute("CREATE TABLE def_t (v text, n int DEFAULT 7)")
+            .unwrap();
+        conn.execute("CREATE TABLE def_nn (v text, n int NOT NULL DEFAULT 7)")
+            .unwrap();
+    }
+
+    let database = Database::open(
+        path.to_str().unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    let executor = database
+        .session(
+            SessionRole {
+                name: "ada",
+                superuser: true,
+            },
+            "UTC",
+            303,
+        )
+        .unwrap();
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id: 303,
+            cancel_key: [3; 32],
+            scram_nonce: [5; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(executor))));
+    scram_login(&mut session);
+
+    let bin_hello = encode_binary_copy(b"", &[vec![Some(b"bin_one".to_vec())]]);
+    let bin_full = encode_binary_copy(b"", &[vec![Some(b"bin_full".to_vec())]]);
+
+    for tbl in ["def_t", "def_nn"] {
+        assert_eq!(
+            command_tags(&run_copy_chunked(
+                &mut session,
+                &format!("COPY {tbl} (v) FROM STDIN WITH (FORMAT text)"),
+                b"text_one\n",
+                1,
+            )),
+            vec!["COPY 1"],
+            "{tbl} text 1B"
+        );
+        assert_eq!(
+            command_tags(&run_copy_chunked(
+                &mut session,
+                &format!("COPY {tbl} (v) FROM STDIN WITH (FORMAT text)"),
+                b"text_full\n",
+                64,
+            )),
+            vec!["COPY 1"],
+            "{tbl} text full"
+        );
+        assert_eq!(
+            command_tags(&run_copy_chunked(
+                &mut session,
+                &format!("COPY {tbl} (v) FROM STDIN WITH (FORMAT csv)"),
+                b"csv_one\n",
+                1,
+            )),
+            vec!["COPY 1"],
+            "{tbl} csv 1B"
+        );
+        assert_eq!(
+            command_tags(&run_copy_chunked(
+                &mut session,
+                &format!("COPY {tbl} (v) FROM STDIN WITH (FORMAT csv)"),
+                b"csv_full\n",
+                64,
+            )),
+            vec!["COPY 1"],
+            "{tbl} csv full"
+        );
+        assert_eq!(
+            command_tags(&run_copy_chunked(
+                &mut session,
+                &format!("COPY {tbl} (v) FROM STDIN WITH (FORMAT binary)"),
+                &bin_hello,
+                1,
+            )),
+            vec!["COPY 1"],
+            "{tbl} binary 1B"
+        );
+        assert_eq!(
+            command_tags(&run_copy_chunked(
+                &mut session,
+                &format!("COPY {tbl} (v) FROM STDIN WITH (FORMAT binary)"),
+                &bin_full,
+                bin_full.len(),
+            )),
+            vec!["COPY 1"],
+            "{tbl} binary full"
+        );
+
+        let rows = data_rows(&drive(
+            &mut session,
+            &query_msg(&format!("SELECT v, n FROM {tbl} ORDER BY v ASC LIMIT 100")),
+        ));
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("bin_full".into()), Some("7".into())],
+                vec![Some("bin_one".into()), Some("7".into())],
+                vec![Some("csv_full".into()), Some("7".into())],
+                vec![Some("csv_one".into()), Some("7".into())],
+                vec![Some("text_full".into()), Some("7".into())],
+                vec![Some("text_one".into()), Some("7".into())],
+            ],
+            "{tbl}"
+        );
+    }
+
+    // Explicitly supplying NULL for a NOT NULL DEFAULT column must still fail 23502.
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY def_nn (v, n) FROM STDIN WITH (FORMAT csv)",
+        b"explicit_null,\n",
+        1,
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23502"));
 }

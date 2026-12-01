@@ -95,12 +95,13 @@ impl Executor {
         id: NodeId,
         out: &mut Vec<u8>,
     ) -> Result<Box<CopyIn>, PgError> {
-        let spec = {
+        let mut spec = {
             let session = self.analysis(None);
             copy_in(tree, id, &session)
                 .map_err(|e| refusal(e, sql))?
                 .ok_or_else(|| PgError::error(SqlState::INTERNAL_ERROR, "not a COPY"))?
         };
+        self.allow_omitted_defaults(&mut spec)?;
         let own = self.block == Block::None;
         if own {
             self.begin()?;
@@ -114,6 +115,55 @@ impl Executor {
         started
     }
 
+    /// Defers `NOT NULL` checks for columns omitted from `COPY`'s column list that declare a
+    /// `DEFAULT` so the engine applies the default expression during `INSERT` (still enforcing
+    /// `NOT NULL` if the default evaluates to `NULL`).
+    fn allow_omitted_defaults(&self, spec: &mut Spec) -> Result<(), PgError> {
+        let has_omitted_not_null = spec
+            .columns
+            .iter()
+            .enumerate()
+            .any(|(idx, col)| col.not_null && !spec.fields.contains(&idx));
+        if !has_omitted_not_null {
+            return Ok(());
+        }
+        let mut stmt = self.prepare(
+            "SELECT attname, atthasdef FROM pg_attribute WHERE attrelid = ?1 AND attnum > 0 AND attisdropped = 0 ORDER BY attnum",
+        )?;
+        stmt.bind_at(
+            NonZero::<usize>::MIN,
+            amphora_engine::Value::Numeric(amphora_engine::Numeric::Integer(i64::from(
+                spec.relation,
+            ))),
+        )
+        .map_err(engine)?;
+        let rows = stmt.run_collect_rows().map_err(engine)?;
+        for row in rows {
+            let Some(amphora_engine::Value::Text(name)) = row.first() else {
+                continue;
+            };
+            let has_default = matches!(
+                row.get(1),
+                Some(amphora_engine::Value::Numeric(
+                    amphora_engine::Numeric::Integer(1)
+                ))
+            );
+            if !has_default {
+                continue;
+            }
+            if let Some((idx, col)) = spec
+                .columns
+                .iter_mut()
+                .enumerate()
+                .find(|(_, col)| col.name == name.as_str())
+                && !spec.fields.contains(&idx)
+            {
+                col.not_null = false;
+            }
+        }
+        Ok(())
+    }
+
     fn copy_started(
         &mut self,
         spec: &Spec,
@@ -121,17 +171,34 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<Box<CopyIn>, PgError> {
         let names: Vec<String> = spec
-            .columns
+            .fields
             .iter()
-            .map(|column| format!("\"{}\"", column.name.replace('"', "\"\"")))
-            .collect();
-        let binds: Vec<String> = (1..=spec.columns.len()).map(|n| format!("?{n}")).collect();
-        let text = format!(
-            "INSERT INTO \"{}\"({}) VALUES ({})",
-            spec.relname.replace('"', "\"\""),
-            names.join(", "),
-            binds.join(", ")
-        );
+            .map(|&at| {
+                spec.columns
+                    .get(at)
+                    .map(|column| format!("\"{}\"", column.name.replace('"', "\"\"")))
+                    .ok_or_else(|| {
+                        PgError::error(
+                            SqlState::INTERNAL_ERROR,
+                            "a column of the copied table is missing",
+                        )
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+        let binds: Vec<String> = (1..=spec.fields.len()).map(|n| format!("?{n}")).collect();
+        let text = if names.is_empty() {
+            format!(
+                "INSERT INTO \"{}\" DEFAULT VALUES",
+                spec.relname.replace('"', "\"\"")
+            )
+        } else {
+            format!(
+                "INSERT INTO \"{}\"({}) VALUES ({})",
+                spec.relname.replace('"', "\"\""),
+                names.join(", "),
+                binds.join(", ")
+            )
+        };
         let insert = self.prepare(&text)?;
         // ReceiveCopyBegin: overall format byte and per-column format codes (0 = text/csv, 1 = binary).
         let overall = spec.format.wire_format();
@@ -376,7 +443,19 @@ impl Executor {
 
     fn copy_insert(&mut self, copy: &mut CopyIn, row: &[Option<Value>]) -> Result<(), PgError> {
         copy.insert.reset().map_err(engine)?;
-        for (at, (column, value)) in copy.spec.columns.iter().zip(row).enumerate() {
+        for (at, &col_idx) in copy.spec.fields.iter().enumerate() {
+            let column = copy.spec.columns.get(col_idx).ok_or_else(|| {
+                PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "a column of the copied table is missing",
+                )
+            })?;
+            let value = row.get(col_idx).ok_or_else(|| {
+                PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "a column value of the copied row is missing",
+                )
+            })?;
             let stored = match value {
                 None => amphora_engine::Value::Null,
                 Some(value) => to_engine(column.type_oid, value).map_err(engine)?,

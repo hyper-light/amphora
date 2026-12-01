@@ -526,7 +526,7 @@ fn validate_single_ascii_byte(
         )
         .at(location));
     }
-    if forbid_text_special && (byte == b'\\' || byte == b'.') {
+    if forbid_text_special && matches!(byte, b'\\' | b'.' | b'a'..=b'z' | b'0'..=b'9') {
         return Err(Error::new(
             sqlstate::INVALID_PARAMETER_VALUE,
             format!("COPY delimiter cannot be \"{value}\""),
@@ -843,16 +843,26 @@ impl Lines {
     }
 }
 
-/// CSV-format streaming line framing (`CopyReadLineText` with `csv_mode = true`).
+/// Explicit quote/escape scanner state for streaming CSV record framing (`CopyReadLineText`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CsvScanState {
+    OutsideQuote,
+    InsideQuote,
+    /// Immediately after `escape` (when `escape != quote`) inside a quoted segment.
+    InsideQuoteEscaped,
+}
+
+/// CSV-format streaming line framing (`CopyReadLineText` with `csv_mode = true`, REL_19_0
+/// copyfromparse.c:1661-1728).
 struct CsvLines {
     held: Vec<u8>,
     at: usize,
     scan: usize,
     quote: u8,
     escape: u8,
-    in_quote: bool,
-    last_was_esc: bool,
-    eoc_checked: bool,
+    eol: Eol,
+    scan_state: CsvScanState,
+    embedded_lines: u64,
     ended: bool,
     number: u64,
 }
@@ -865,9 +875,9 @@ impl CsvLines {
             scan: 0,
             quote,
             escape,
-            in_quote: false,
-            last_was_esc: false,
-            eoc_checked: false,
+            eol: Eol::Unknown,
+            scan_state: CsvScanState::OutsideQuote,
+            embedded_lines: 0,
             ended: false,
             number: 0,
         }
@@ -898,15 +908,32 @@ impl CsvLines {
     }
 
     fn number(&self) -> u64 {
-        self.number
+        self.number.saturating_add(self.embedded_lines)
+    }
+
+    /// Embedded EOL byte counted toward physical `cur_lineno` inside quoted CSV fields
+    /// (`copyfromparse.c:1661-1668`: `eol_type == EOL_NL ? '\n' : '\r'`).
+    const fn embedded_eol(&self) -> u8 {
+        if matches!(self.eol, Eol::Nl) {
+            b'\n'
+        } else {
+            b'\r'
+        }
+    }
+
+    fn finish_line_number(&mut self) {
+        self.number = self
+            .number
+            .saturating_add(1)
+            .saturating_add(self.embedded_lines);
+        self.embedded_lines = 0;
     }
 
     fn reset_line_state(&mut self, next: usize) {
         self.at = next;
         self.scan = next;
-        self.in_quote = false;
-        self.last_was_esc = false;
-        self.eoc_checked = false;
+        self.scan_state = CsvScanState::OutsideQuote;
+        self.embedded_lines = 0;
         if self.at >= self.held.len() {
             self.held.clear();
             self.at = 0;
@@ -919,45 +946,6 @@ impl CsvLines {
             return Ok(Read::End);
         }
         let start = self.at;
-        // Standalone `\.` at line start ends CSV COPY FROM STDIN (copy2.sql:270-275).
-        if !self.eoc_checked {
-            let Some(&first) = self.held.get(start) else {
-                if eof {
-                    self.ended = true;
-                    self.number = self.number.saturating_add(1);
-                    return Ok(Read::End);
-                }
-                return Ok(Read::More);
-            };
-            if first == b'\\' && self.quote != b'\\' {
-                let Some(&second) = self.held.get(start.saturating_add(1)) else {
-                    if !eof {
-                        return Ok(Read::More);
-                    }
-                    self.eoc_checked = true;
-                    return self.scan_record(start, eof);
-                };
-                if second == b'.' {
-                    match self.held.get(start.saturating_add(2)).copied() {
-                        None if !eof => return Ok(Read::More),
-                        None | Some(b'\n' | b'\r') => {
-                            self.ended = true;
-                            self.number = self.number.saturating_add(1);
-                            self.held.clear();
-                            self.at = 0;
-                            self.scan = 0;
-                            return Ok(Read::End);
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-            self.eoc_checked = true;
-        }
-        self.scan_record(start, eof)
-    }
-
-    fn scan_record(&mut self, start: usize, eof: bool) -> Result<Read, Error> {
         let mut i = self.scan.max(start);
         loop {
             let Some(&c) = self.held.get(i) else {
@@ -965,64 +953,89 @@ impl CsvLines {
                 if !eof {
                     return Ok(Read::More);
                 }
-                if self.in_quote {
-                    self.number = self.number.saturating_add(1);
-                    self.in_quote = false;
-                    self.last_was_esc = false;
+                if self.scan_state != CsvScanState::OutsideQuote {
+                    self.finish_line_number();
+                    self.scan_state = CsvScanState::OutsideQuote;
                     return Err(bad_format("unterminated CSV quoted field".to_owned()));
                 }
                 if i == start {
                     self.ended = true;
-                    self.number = self.number.saturating_add(1);
+                    self.finish_line_number();
                     return Ok(Read::End);
                 }
-                self.number = self.number.saturating_add(1);
+                self.finish_line_number();
                 let line = self.held.get(start..i).unwrap_or_default().to_vec();
                 self.reset_line_state(i);
                 return Ok(Read::Line(line));
             };
-            if self.in_quote {
-                if self.escape == self.quote {
-                    if c == self.quote {
-                        self.in_quote = false;
+            match self.scan_state {
+                CsvScanState::InsideQuoteEscaped => {
+                    if c == self.embedded_eol() {
+                        self.embedded_lines = self.embedded_lines.saturating_add(1);
                     }
-                } else if self.last_was_esc {
-                    self.last_was_esc = false;
-                } else if c == self.escape {
-                    self.last_was_esc = true;
-                } else if c == self.quote {
-                    self.in_quote = false;
-                }
-                i = i.saturating_add(1);
-                continue;
-            }
-            match c {
-                b'\n' => {
-                    self.number = self.number.saturating_add(1);
-                    let line = self.held.get(start..i).unwrap_or_default().to_vec();
-                    self.reset_line_state(i.saturating_add(1));
-                    return Ok(Read::Line(line));
-                }
-                b'\r' => {
-                    let next = self.held.get(i.saturating_add(1)).copied();
-                    if next.is_none() && !eof {
-                        self.scan = i;
-                        return Ok(Read::More);
-                    }
-                    let advance = if next == Some(b'\n') { 2 } else { 1 };
-                    self.number = self.number.saturating_add(1);
-                    let line = self.held.get(start..i).unwrap_or_default().to_vec();
-                    self.reset_line_state(i.saturating_add(advance));
-                    return Ok(Read::Line(line));
-                }
-                byte if byte == self.quote => {
-                    self.in_quote = true;
-                    self.last_was_esc = false;
+                    self.scan_state = CsvScanState::InsideQuote;
                     i = i.saturating_add(1);
                 }
-                _ => {
+                CsvScanState::InsideQuote => {
+                    if c == self.embedded_eol() {
+                        self.embedded_lines = self.embedded_lines.saturating_add(1);
+                    }
+                    if self.escape != self.quote && c == self.escape {
+                        self.scan_state = CsvScanState::InsideQuoteEscaped;
+                    } else if c == self.quote {
+                        self.scan_state = CsvScanState::OutsideQuote;
+                    }
                     i = i.saturating_add(1);
                 }
+                CsvScanState::OutsideQuote => match c {
+                    b'\n' => {
+                        if matches!(self.eol, Eol::Cr | Eol::CrNl) {
+                            self.finish_line_number();
+                            return Err(bad_format("unquoted newline found in data".to_owned()));
+                        }
+                        self.eol = Eol::Nl;
+                        self.finish_line_number();
+                        let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                        self.reset_line_state(i.saturating_add(1));
+                        return Ok(Read::Line(line));
+                    }
+                    b'\r' => {
+                        let next = self.held.get(i.saturating_add(1)).copied();
+                        if matches!(self.eol, Eol::Unknown | Eol::CrNl) && next.is_none() && !eof {
+                            self.scan = i;
+                            return Ok(Read::More);
+                        }
+                        match (self.eol, next) {
+                            (Eol::Unknown | Eol::CrNl, Some(b'\n')) => {
+                                self.eol = Eol::CrNl;
+                                self.finish_line_number();
+                                let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                                self.reset_line_state(i.saturating_add(2));
+                                return Ok(Read::Line(line));
+                            }
+                            (Eol::CrNl | Eol::Nl, _) => {
+                                self.finish_line_number();
+                                return Err(bad_format(
+                                    "unquoted carriage return found in data".to_owned(),
+                                ));
+                            }
+                            (Eol::Unknown | Eol::Cr, _) => {
+                                self.eol = Eol::Cr;
+                                self.finish_line_number();
+                                let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                                self.reset_line_state(i.saturating_add(1));
+                                return Ok(Read::Line(line));
+                            }
+                        }
+                    }
+                    byte if byte == self.quote => {
+                        self.scan_state = CsvScanState::InsideQuote;
+                        i = i.saturating_add(1);
+                    }
+                    _ => {
+                        i = i.saturating_add(1);
+                    }
+                },
             }
         }
     }
@@ -1921,8 +1934,16 @@ fn split_text(line: &[u8], delimiter: u8, null: &[u8]) -> RawFields {
     }
 }
 
-/// CSV-format field splitter (`CopyReadAttributesCSV`): unquoted fields equal to `null` become
-/// `None`; quoted fields are never NULL (`""` -> empty string even when `null` is `""`).
+/// Mode of PostgreSQL's 2-state CSV field parser (`CopyReadAttributesCSV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CsvFieldMode {
+    NotInQuote,
+    InQuote,
+}
+
+/// CSV-format field splitter (`CopyReadAttributesCSV`, REL_19_0 copyfromparse.c:2185-2255):
+/// toggles between unquoted and quoted modes on `quote`; unquoted fields equal to `null` become
+/// `None`; any quote seen in the field suppresses NULL matching (`""` -> empty string).
 fn split_csv(
     line: &[u8],
     delimiter: u8,
@@ -1934,68 +1955,41 @@ fn split_csv(
     let mut at = 0usize;
     loop {
         let mut field = Vec::new();
-        let saw_quote;
+        let mut saw_quote = false;
         let mut ended = false;
-        if line.get(at) == Some(&quote) {
-            saw_quote = true;
+        let mut mode = CsvFieldMode::NotInQuote;
+        while let Some(&c) = line.get(at) {
             at = at.saturating_add(1);
-            let mut closed = false;
-            while let Some(&c) = line.get(at) {
-                at = at.saturating_add(1);
-                if escape == quote {
+            match mode {
+                CsvFieldMode::NotInQuote => {
+                    if c == delimiter {
+                        ended = true;
+                        break;
+                    }
                     if c == quote {
-                        if line.get(at) == Some(&quote) {
-                            field.push(quote);
-                            at = at.saturating_add(1);
-                        } else {
-                            closed = true;
-                            break;
-                        }
+                        saw_quote = true;
+                        mode = CsvFieldMode::InQuote;
                     } else {
                         field.push(c);
                     }
-                } else if c == escape {
-                    if let Some(&next) = line.get(at)
+                }
+                CsvFieldMode::InQuote => {
+                    if c == escape
+                        && let Some(&next) = line.get(at)
                         && (next == quote || next == escape)
                     {
                         field.push(next);
                         at = at.saturating_add(1);
+                    } else if c == quote {
+                        mode = CsvFieldMode::NotInQuote;
                     } else {
                         field.push(c);
                     }
-                } else if c == quote {
-                    closed = true;
-                    break;
-                } else {
-                    field.push(c);
                 }
             }
-            if !closed {
-                return Err(bad_format("unterminated CSV quoted field".to_owned()));
-            }
-            match line.get(at).copied() {
-                None => {}
-                Some(c) if c == delimiter => {
-                    at = at.saturating_add(1);
-                    ended = true;
-                }
-                Some(_) => {
-                    return Err(bad_format("unterminated CSV quoted field".to_owned()));
-                }
-            }
-        } else {
-            saw_quote = false;
-            while let Some(&c) = line.get(at) {
-                at = at.saturating_add(1);
-                if c == delimiter {
-                    ended = true;
-                    break;
-                }
-                if c == quote {
-                    return Err(bad_format("unterminated CSV quoted field".to_owned()));
-                }
-                field.push(c);
-            }
+        }
+        if mode == CsvFieldMode::InQuote {
+            return Err(bad_format("unterminated CSV quoted field".to_owned()));
         }
         if !saw_quote && field.as_slice() == null {
             fields.push(None);
@@ -2348,12 +2342,10 @@ mod tests {
         let payload = concat!(
             "a,b\r\n",
             "1,\"hello, \"\"world\"\"\"\r\n",
-            "2,\"line1\n\nline2\r\nline3\"\n",
-            "3,\n",
+            "2,\"line1\n\nline2\r\nline3\"\r\n",
+            "3,\r\n",
             "4,\"\"\r\n",
-            "5,\"\"\"\"\n",
-            "\\.\n",
-            "99,ignored\n",
+            "5,\"\"\"\"\r\n",
         )
         .as_bytes();
 
@@ -2373,19 +2365,19 @@ mod tests {
                     ]
                 ),
                 (
-                    3,
+                    4,
                     vec![
                         Some(Value::Int4(2)),
                         Some(Value::Text("line1\n\nline2\r\nline3".into()))
                     ]
                 ),
-                (4, vec![Some(Value::Int4(3)), None]),
+                (5, vec![Some(Value::Int4(3)), None]),
                 (
-                    5,
+                    6,
                     vec![Some(Value::Int4(4)), Some(Value::Text(String::new()))]
                 ),
                 (
-                    6,
+                    7,
                     vec![Some(Value::Int4(5)), Some(Value::Text("\"".into()))]
                 ),
             ]
@@ -2436,13 +2428,22 @@ mod tests {
         assert_eq!(err_unterm.error.sqlstate, sqlstate::BAD_COPY_FILE_FORMAT);
         assert!(err_unterm.context.contains("COPY t, line 1"));
 
-        let err_trailing_after_quote =
-            feed_all(&plain_csv, b"1,\"abc\"def\n", 1, &session).unwrap_err();
+        let trailing_after_quote = feed_all(&plain_csv, b"1,\"abc\"def\n", 1, &session).unwrap();
         assert_eq!(
-            err_trailing_after_quote.error.sqlstate,
+            trailing_after_quote,
+            vec![(
+                1,
+                vec![Some(Value::Int4(1)), Some(Value::Text("abcdef".into()))]
+            )]
+        );
+
+        let err_unterm_mid =
+            feed_all(&plain_csv, b"1,\"abc\"def\"unterm\n", 1, &session).unwrap_err();
+        assert_eq!(
+            err_unterm_mid.error.sqlstate,
             sqlstate::BAD_COPY_FILE_FORMAT
         );
-        assert!(err_trailing_after_quote.context.contains("COPY t, line 1"));
+        assert!(err_unterm_mid.context.contains("COPY t, line 1"));
 
         let err_header_mismatch = feed_all(&spec, b"a,wrong\n1,x\n", 1, &session).unwrap_err();
         assert_eq!(
@@ -2983,5 +2984,375 @@ mod tests {
         let refused = feed_all(&spec, &non_null, 1, &session).unwrap_err();
         assert_eq!(refused.error.sqlstate, sqlstate::FEATURE_NOT_SUPPORTED);
         assert_eq!(refused.context, "COPY t, line 1, column v");
+    }
+
+    #[test]
+    fn pg19_csv_backslash_dot_marker_is_literal_data_not_eof() {
+        let cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::TEXT,
+            typmod: -1,
+            not_null: false,
+        }];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+
+        let csv_spec = parse_copy("COPY t FROM STDIN WITH (FORMAT csv)", cols.clone()).unwrap();
+        let payload = b"before\n\\.\nafter\n";
+        let expected = vec![
+            (1, vec![Some(Value::Text("before".into()))]),
+            (2, vec![Some(Value::Text("\\.".into()))]),
+            (3, vec![Some(Value::Text("after".into()))]),
+        ];
+        for chunk in [1, 5, payload.len()] {
+            assert_eq!(
+                feed_all(&csv_spec, payload, chunk, &session).unwrap(),
+                expected,
+                "chunk={chunk}"
+            );
+        }
+        // Standalone `\.` without trailing newline is also literal CSV data.
+        for chunk in [1, 2] {
+            assert_eq!(
+                feed_all(&csv_spec, b"\\.", chunk, &session).unwrap(),
+                vec![(1, vec![Some(Value::Text("\\.".into()))])],
+                "eof marker chunk={chunk}"
+            );
+        }
+
+        // FORMAT text keeps `\.` as the end-of-copy marker.
+        let text_spec = parse_copy("COPY t FROM STDIN WITH (FORMAT text)", cols).unwrap();
+        for chunk in [1, 5, payload.len()] {
+            assert_eq!(
+                feed_all(&text_spec, payload, chunk, &session).unwrap(),
+                vec![(1, vec![Some(Value::Text("before".into()))])],
+                "text chunk={chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn pg19_csv_quoted_segments_match_copy_read_attributes_csv() {
+        let cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::TEXT,
+            typmod: -1,
+            not_null: false,
+        }];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+
+        let csv_spec = parse_copy("COPY t FROM STDIN WITH (FORMAT csv)", cols.clone()).unwrap();
+        let payload = b"pre\"mid,part\"post\n \"north\" \n\"a\"\"b\"c\"d\"\n";
+        let expected = vec![
+            (1, vec![Some(Value::Text("premid,partpost".into()))]),
+            (2, vec![Some(Value::Text(" north ".into()))]),
+            (3, vec![Some(Value::Text("a\"bcd".into()))]),
+        ];
+        for chunk in [1, 5, payload.len()] {
+            assert_eq!(
+                feed_all(&csv_spec, payload, chunk, &session).unwrap(),
+                expected,
+                "chunk={chunk}"
+            );
+        }
+
+        // Any quote inside a field sets saw_quote and suppresses NULL matching.
+        let null_spec = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, NULL 'NA')",
+            cols.clone(),
+        )
+        .unwrap();
+        let null_payload = b"NA\n\"NA\"\nN\"A\"\n\"\"\n";
+        let expected_nulls = vec![
+            (1, vec![None]),
+            (2, vec![Some(Value::Text("NA".into()))]),
+            (3, vec![Some(Value::Text("NA".into()))]),
+            (4, vec![Some(Value::Text(String::new()))]),
+        ];
+        for chunk in [1, null_payload.len()] {
+            assert_eq!(
+                feed_all(&null_spec, null_payload, chunk, &session).unwrap(),
+                expected_nulls,
+                "null chunk={chunk}"
+            );
+        }
+
+        // Custom ESCAPE != QUOTE inside mid-field quotes.
+        let esc_spec = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, QUOTE '\"', ESCAPE '\\')",
+            cols,
+        )
+        .unwrap();
+        let esc_payload = b"pre\"a\\\"b\\\\c\\d\"post\n";
+        for chunk in [1, esc_payload.len()] {
+            assert_eq!(
+                feed_all(&esc_spec, esc_payload, chunk, &session).unwrap(),
+                vec![(1, vec![Some(Value::Text("prea\"b\\c\\dpost".into()))])],
+                "escape chunk={chunk}"
+            );
+        }
+
+        // Unterminated mid-field quote still fails 22P04.
+        for bad in [&b"pre\"unterm\n"[..], &b"\"abc\"def\"open\n"[..]] {
+            for chunk in [1, bad.len()] {
+                let err = feed_all(&csv_spec, bad, chunk, &session).unwrap_err();
+                assert_eq!(err.error.sqlstate, sqlstate::BAD_COPY_FILE_FORMAT);
+                assert_eq!(err.error.message, "unterminated CSV quoted field");
+            }
+        }
+    }
+
+    #[test]
+    fn pg19_csv_rejects_mixed_unquoted_eols_and_allows_embedded_quoted_eols() {
+        let cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::TEXT,
+            typmod: -1,
+            not_null: false,
+        }];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+
+        let csv_spec = parse_copy("COPY t FROM STDIN WITH (FORMAT csv)", cols).unwrap();
+        let bad_cases: &[(&[u8], &str, &str)] = &[
+            (
+                b"first\r\nsecond\n",
+                "unquoted newline found in data",
+                "COPY t, line 2",
+            ),
+            (
+                b"first\nsecond\r\n",
+                "unquoted carriage return found in data",
+                "COPY t, line 2",
+            ),
+            (
+                b"first\r\nsecond\r",
+                "unquoted carriage return found in data",
+                "COPY t, line 2",
+            ),
+            (
+                b"first\rsecond\n",
+                "unquoted newline found in data",
+                "COPY t, line 2",
+            ),
+            (
+                b"first\nsecond\r",
+                "unquoted carriage return found in data",
+                "COPY t, line 2",
+            ),
+            (
+                b"first\rsecond\r\n",
+                "unquoted newline found in data",
+                "COPY t, line 3",
+            ),
+        ];
+        for (payload, expected_msg, expected_ctx) in bad_cases {
+            for chunk in [1, 2, payload.len()] {
+                let err = feed_all(&csv_spec, payload, chunk, &session).unwrap_err();
+                assert_eq!(
+                    err.error.sqlstate,
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "payload={payload:?} chunk={chunk}"
+                );
+                assert_eq!(
+                    err.error.message, *expected_msg,
+                    "payload={payload:?} chunk={chunk}"
+                );
+                assert_eq!(
+                    err.context, *expected_ctx,
+                    "payload={payload:?} chunk={chunk}"
+                );
+            }
+        }
+
+        // Embedded LF, CR, and CRLF inside quoted fields are legal under consistent record EOLs.
+        let crlf_with_embedded = b"\"a\nb\"\r\n\"c\rd\"\r\n\"e\r\nf\"\r\n";
+        let lf_with_embedded = b"\"a\rb\"\n\"c\r\nd\"\n\"e\nf\"\n";
+        for (payload, want) in [
+            (&crlf_with_embedded[..], vec!["a\nb", "c\rd", "e\r\nf"]),
+            (&lf_with_embedded[..], vec!["a\rb", "c\r\nd", "e\nf"]),
+        ] {
+            for chunk in [1, 2, payload.len()] {
+                let rows = feed_all(&csv_spec, payload, chunk, &session).unwrap();
+                let got: Vec<&str> = rows
+                    .iter()
+                    .map(|(_, vals)| match &vals[0] {
+                        Some(Value::Text(s)) => s.as_str(),
+                        other => panic!("unexpected {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(got, want, "chunk={chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn pg19_csv_context_tracks_physical_line_numbers_across_embedded_newlines() {
+        let cols = vec![
+            Column {
+                name: "v".into(),
+                type_oid: type_oid::TEXT,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "n".into(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: false,
+            },
+        ];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+
+        let header_spec =
+            parse_copy("COPY t FROM STDIN WITH (FORMAT csv, HEADER match)", cols).unwrap();
+
+        let cases: &[(&[u8], &str, &str)] = &[
+            (
+                b"v,n\n\"north\nsouth\",1\ninvalid,word\n",
+                sqlstate::INVALID_TEXT_REPRESENTATION,
+                "COPY t, line 4, column n: \"word\"",
+            ),
+            (
+                b"v,n\n\"north\nsouth\",word\n",
+                sqlstate::INVALID_TEXT_REPRESENTATION,
+                "COPY t, line 3, column n: \"word\"",
+            ),
+            (
+                b"v,n\n\"a\nb\nc\",1\n\"d\ne\",2\nbad,word\n",
+                sqlstate::INVALID_TEXT_REPRESENTATION,
+                "COPY t, line 7, column n: \"word\"",
+            ),
+            (
+                b"v,n\r\n\"north\r\nsouth\",1\r\ninvalid,word\r\n",
+                sqlstate::INVALID_TEXT_REPRESENTATION,
+                "COPY t, line 4, column n: \"word\"",
+            ),
+            (
+                b"v,n\n\"a\nb",
+                sqlstate::BAD_COPY_FILE_FORMAT,
+                "COPY t, line 3",
+            ),
+        ];
+        for (payload, expected_state, expected_ctx) in cases {
+            for chunk in [1, 2, payload.len()] {
+                let err = feed_all(&header_spec, payload, chunk, &session).unwrap_err();
+                assert_eq!(
+                    err.error.sqlstate, *expected_state,
+                    "payload={payload:?} chunk={chunk}"
+                );
+                assert_eq!(
+                    err.context, *expected_ctx,
+                    "payload={payload:?} chunk={chunk}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pg19_text_delimiter_rejects_backslash_dot_lowercase_and_digits_only_in_non_csv() {
+        let cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::TEXT,
+            typmod: -1,
+            not_null: false,
+        }];
+        let forbidden = "\\.abcdefghijklmnopqrstuvwxyz0123456789";
+        for ch in forbidden.chars() {
+            let text_sql = format!("COPY t FROM STDIN WITH (FORMAT text, DELIMITER '{ch}')");
+            let err = parse_copy(&text_sql, cols.clone()).expect_err(&text_sql);
+            assert_eq!(
+                err.sqlstate,
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "{text_sql}: {err:?}"
+            );
+            assert_eq!(
+                err.message,
+                format!("COPY delimiter cannot be \"{ch}\""),
+                "{text_sql}"
+            );
+
+            // Default implicit FORMAT text must apply the same rule.
+            let default_sql = format!("COPY t FROM STDIN WITH (DELIMITER '{ch}')");
+            let err = parse_copy(&default_sql, cols.clone()).expect_err(&default_sql);
+            assert_eq!(err.sqlstate, sqlstate::INVALID_PARAMETER_VALUE);
+
+            // CSV mode allows all of these characters as delimiter.
+            let csv_sql = format!("COPY t FROM STDIN WITH (FORMAT csv, DELIMITER '{ch}')");
+            let spec = parse_copy(&csv_sql, cols.clone()).expect(&csv_sql);
+            assert!(
+                matches!(spec.format, CopyFormat::Csv { delimiter, .. } if delimiter == ch as u8),
+                "{csv_sql}: {:?}",
+                spec.format
+            );
+        }
+
+        // Uppercase ASCII letters and punctuation remain allowed in FORMAT text.
+        for ch in ['A', 'Z', '|', ',', ';', ':', '!'] {
+            let sql = format!("COPY t FROM STDIN WITH (FORMAT text, DELIMITER '{ch}')");
+            let spec = parse_copy(&sql, cols.clone()).expect(&sql);
+            assert!(
+                matches!(spec.format, CopyFormat::Text { delimiter, .. } if delimiter == ch as u8),
+                "{sql}: {:?}",
+                spec.format
+            );
+        }
+    }
+
+    #[test]
+    fn pg19_format_option_unquoted_folds_and_quoted_uppercase_refuses_22023() {
+        let cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::TEXT,
+            typmod: -1,
+            not_null: false,
+        }];
+        assert!(matches!(
+            parse_copy("COPY t FROM STDIN WITH (FORMAT CSV)", cols.clone())
+                .unwrap()
+                .format,
+            CopyFormat::Csv { .. }
+        ));
+        assert!(matches!(
+            parse_copy("COPY t FROM STDIN WITH (FORMAT TEXT)", cols.clone())
+                .unwrap()
+                .format,
+            CopyFormat::Text { .. }
+        ));
+        assert_eq!(
+            parse_copy("COPY t FROM STDIN WITH (FORMAT BINARY)", cols.clone())
+                .unwrap()
+                .format,
+            CopyFormat::Binary
+        );
+
+        for quoted in ["CSV", "TEXT", "BINARY"] {
+            let sql = format!("COPY t FROM STDIN WITH (FORMAT '{quoted}')");
+            let err = parse_copy(&sql, cols.clone()).expect_err(&sql);
+            assert_eq!(err.sqlstate, sqlstate::INVALID_PARAMETER_VALUE, "{sql}");
+            assert_eq!(
+                err.message,
+                format!("COPY format \"{quoted}\" not recognized"),
+                "{sql}"
+            );
+        }
     }
 }
