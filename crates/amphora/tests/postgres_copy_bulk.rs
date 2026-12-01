@@ -946,14 +946,21 @@ fn copy_hostile_binary_and_csv_over_wire_return_error_and_keep_session_clean() {
     huge_field_len.extend_from_slice(&2i16.to_be_bytes());
     huge_field_len.extend_from_slice(&i32::MAX.to_be_bytes());
 
-    let mut trunc_after_row = BINARY_SIG.to_vec();
-    trunc_after_row.extend_from_slice(&0u32.to_be_bytes());
-    trunc_after_row.extend_from_slice(&0u32.to_be_bytes());
-    trunc_after_row.extend_from_slice(&2i16.to_be_bytes());
-    trunc_after_row.extend_from_slice(&4i32.to_be_bytes());
-    trunc_after_row.extend_from_slice(&1i32.to_be_bytes());
-    trunc_after_row.extend_from_slice(&(-1i32).to_be_bytes());
-    trunc_after_row.push(0xff);
+    let mut incomplete_header = BINARY_SIG.to_vec();
+    incomplete_header.extend_from_slice(&[0u8; 3]);
+
+    let mut incomplete_field_len = BINARY_SIG.to_vec();
+    incomplete_field_len.extend_from_slice(&0u32.to_be_bytes());
+    incomplete_field_len.extend_from_slice(&0u32.to_be_bytes());
+    incomplete_field_len.extend_from_slice(&2i16.to_be_bytes());
+    incomplete_field_len.extend_from_slice(&[0x00, 0x00, 0x00]);
+
+    let mut incomplete_field_val = BINARY_SIG.to_vec();
+    incomplete_field_val.extend_from_slice(&0u32.to_be_bytes());
+    incomplete_field_val.extend_from_slice(&0u32.to_be_bytes());
+    incomplete_field_val.extend_from_slice(&2i16.to_be_bytes());
+    incomplete_field_val.extend_from_slice(&4i32.to_be_bytes());
+    incomplete_field_val.extend_from_slice(&[0x00, 0x00, 0x00]);
 
     let mut trailing_after_trailer = encode_binary_copy(b"", &[]);
     trailing_after_trailer.push(0x42);
@@ -969,12 +976,14 @@ fn copy_hostile_binary_and_csv_over_wire_return_error_and_keep_session_clean() {
 
     let binary_cases: &[(&str, Vec<u8>, &str)] = &[
         ("bad signature", bad_sig, "22P04"),
+        ("incomplete header", incomplete_header, "22P04"),
         ("critical flag", crit_flag, "22P04"),
         ("u32::MAX ext len", u32max_ext, "22P04"),
         ("wrong column count", wrong_cols, "22P04"),
         ("field_len == -2", neg_field_len, "22P04"),
         ("field_len == i32::MAX", huge_field_len, "22P04"),
-        ("truncated tuple count after row", trunc_after_row, "22P04"),
+        ("incomplete field length", incomplete_field_len, "22P04"),
+        ("incomplete field value", incomplete_field_val, "22P04"),
         ("trailing after -1", trailing_after_trailer, "22P04"),
         ("5-byte int4", extra_int4_byte, "22P03"),
     ];
@@ -1701,7 +1710,35 @@ fn copy_pg19_r3_contract_error_ordering_binary_eof_empty_match_options_and_newli
         assert_eq!(command_tags(&msgs), vec!["COPY 1"], "complete {suffix}");
     }
 
-    // Stray byte after row or after \xff\xff still fails 22P04 with 0 rows committed.
+    // 1-byte EOF at TupleCount returns COPY 1 (PG19 CopyFromBinaryOneRow), while incomplete
+    // header/field-length/field-value and trailing bytes after \xff\xff still fail 22P04.
+    let mut short_count_row = eof_between;
+    short_count_row.push(0xff);
+    for (suffix, chunk_size) in [("one", 1usize), ("full", short_count_row.len())] {
+        let t_short = format!("bin_short_{suffix}");
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg(&format!("CREATE TABLE {t_short} (v int)")),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            &format!("COPY {t_short} FROM STDIN WITH (FORMAT binary)"),
+            &short_count_row,
+            chunk_size,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 1"], "short-count {suffix}");
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg(&format!("SELECT v FROM {t_short}")),
+            )),
+            vec![vec![Some("7".into())]]
+        );
+    }
+
     assert_eq!(
         command_tags(&drive(
             &mut session,
@@ -1709,12 +1746,17 @@ fn copy_pg19_r3_contract_error_ordering_binary_eof_empty_match_options_and_newli
         )),
         vec!["CREATE TABLE"]
     );
-    let mut stray_row = eof_between;
-    stray_row.push(0xff);
+    let incomplete_hdr = bin_header[..14].to_vec();
+    let mut incomplete_flen = bin_header.clone();
+    incomplete_flen.extend_from_slice(&one_int[..5]);
+    let mut incomplete_fval = bin_header;
+    incomplete_fval.extend_from_slice(&one_int[..one_int.len() - 1]);
     let mut trailing_after_eof = complete_bin;
     trailing_after_eof.push(0x00);
     for (label, payload) in [
-        ("stray tuple byte", stray_row),
+        ("incomplete header", incomplete_hdr),
+        ("incomplete field length", incomplete_flen),
+        ("incomplete field value", incomplete_fval),
         ("after trailer", trailing_after_eof),
     ] {
         for chunk_size in [1, payload.len()] {
@@ -1904,5 +1946,312 @@ fn copy_pg19_r3_contract_error_ordering_binary_eof_empty_match_options_and_newli
             )),
             vec![vec![Some("a\"b".into())]]
         );
+    }
+}
+
+#[test]
+fn copy_pg19_r4_quote_eol_header_skip_open_quote_short_count_eof_and_binary_default() {
+    let _guard = db_slot();
+    let budget = Budget::new(Box::new(FixedLimit(32 * 1024)));
+    let (_dir, mut session) = open_session(Some(Arc::clone(&budget)));
+
+    // 1. quote-is-cr and quote-is-lf fail 22P04 with 0 rows committed across 1B and full chunks.
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("CREATE TABLE r4_quote_bad (v text)"),
+        )),
+        vec!["CREATE TABLE"]
+    );
+    for (opts, payloads) in [
+        (
+            r"FORMAT csv, QUOTE E'\r'",
+            [&b"one\rtwo"[..], &b"one\r\ntwo\r\n"[..]],
+        ),
+        (
+            r"FORMAT csv, QUOTE E'\n'",
+            [&b"one\ntwo"[..], &b"one\ntwo\n"[..]],
+        ),
+    ] {
+        for payload in payloads {
+            for chunk_size in [1, payload.len()] {
+                let msgs = run_copy_chunked(
+                    &mut session,
+                    &format!("COPY r4_quote_bad FROM STDIN WITH ({opts})"),
+                    payload,
+                    chunk_size,
+                );
+                let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap_or_else(|| {
+                    panic!("opts={opts} payload={payload:?} chunk={chunk_size}: {msgs:?}")
+                });
+                assert_eq!(
+                    error_field(&err.1, b'C').as_deref(),
+                    Some("22P04"),
+                    "opts={opts} payload={payload:?} chunk={chunk_size}"
+                );
+                assert_eq!(
+                    error_field(&err.1, b'M').as_deref(),
+                    Some("unterminated CSV quoted field"),
+                    "opts={opts} payload={payload:?} chunk={chunk_size}"
+                );
+                assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+                assert_eq!(budget.held(Use::Sessions), 0);
+            }
+        }
+    }
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM r4_quote_bad")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // Positive controls: QUOTE E'\n' with CRLF records and QUOTE E'\r' with LF records succeed.
+    for (name, opts, payload) in [
+        (
+            "lf_crlf",
+            r"FORMAT csv, QUOTE E'\n'",
+            &b"one\r\ntwo\r\n"[..],
+        ),
+        ("cr_lf", r"FORMAT csv, QUOTE E'\r'", &b"one\ntwo\n"[..]),
+    ] {
+        for (suffix, chunk_size) in [("one", 1usize), ("full", payload.len())] {
+            let tbl = format!("r4_qok_{name}_{suffix}");
+            assert_eq!(
+                command_tags(&drive(
+                    &mut session,
+                    &query_msg(&format!("CREATE TABLE {tbl} (v text)")),
+                )),
+                vec!["CREATE TABLE"]
+            );
+            let msgs = run_copy_chunked(
+                &mut session,
+                &format!("COPY {tbl} FROM STDIN WITH ({opts})"),
+                payload,
+                chunk_size,
+            );
+            assert_eq!(command_tags(&msgs), vec!["COPY 2"], "{tbl}");
+            assert_eq!(
+                data_rows(&drive(
+                    &mut session,
+                    &query_msg(&format!("SELECT v FROM {tbl}"))
+                )),
+                vec![vec![Some("one".into())], vec![Some("two".into())]],
+                "{tbl}"
+            );
+            assert_eq!(budget.held(Use::Sessions), 0);
+        }
+    }
+
+    // 2. header-skip-open-quote: HEADER true / HEADER N returns COPY 0 on open quote at EOF;
+    //    HEADER MATCH and post-header data lines still fail 22P04; physical lines stay exact.
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("CREATE TABLE r4_hdr (v int)"),
+        )),
+        vec!["CREATE TABLE"]
+    );
+    for (opts, payload) in [
+        ("FORMAT csv, HEADER true", &b"\"unclosed"[..]),
+        ("FORMAT csv, HEADER true", &b"heading \"draft"[..]),
+        ("FORMAT csv, HEADER '2'", &b"h1\nh2 \"draft"[..]),
+        ("FORMAT csv, HEADER '3'", &b"h1 \"open"[..]),
+    ] {
+        for chunk_size in [1, payload.len()] {
+            let msgs = run_copy_chunked(
+                &mut session,
+                &format!("COPY r4_hdr FROM STDIN WITH ({opts})"),
+                payload,
+                chunk_size,
+            );
+            assert_eq!(
+                command_tags(&msgs),
+                vec!["COPY 0"],
+                "opts={opts} payload={payload:?} chunk={chunk_size}: {msgs:?}"
+            );
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+            assert_eq!(budget.held(Use::Sessions), 0);
+        }
+    }
+    for (opts, payload) in [
+        ("FORMAT csv, HEADER MATCH", &b"\"unclosed"[..]),
+        ("FORMAT csv, HEADER true", &b"h1\n\"unclosed"[..]),
+    ] {
+        for chunk_size in [1, payload.len()] {
+            let msgs = run_copy_chunked(
+                &mut session,
+                &format!("COPY r4_hdr FROM STDIN WITH ({opts})"),
+                payload,
+                chunk_size,
+            );
+            let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+            assert_eq!(
+                error_field(&err.1, b'C').as_deref(),
+                Some("22P04"),
+                "opts={opts} payload={payload:?} chunk={chunk_size}"
+            );
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+        }
+    }
+    for chunk_size in [1, 32] {
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY r4_hdr FROM STDIN WITH (FORMAT csv, HEADER '2')",
+            b"header\n\"two\nlines\"\nbad\n",
+            chunk_size,
+        );
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("22P02"));
+        assert_eq!(
+            error_field(&err.1, b'W').as_deref(),
+            Some("COPY r4_hdr, line 4, column v: \"bad\"")
+        );
+    }
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM r4_hdr")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 3. short-count-at-eof: 1-byte EOF at binary TupleCount returns COPY 1 (or COPY 0 after header),
+    //    while incomplete header/field-length/field-value and trailing after trailer still fail 22P04.
+    let mut bin_header = BINARY_SIG.to_vec();
+    bin_header.extend_from_slice(&0u32.to_be_bytes());
+    bin_header.extend_from_slice(&0u32.to_be_bytes());
+    let one_int: &[u8] = &[0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x07];
+    let trailer: &[u8] = &[0xff, 0xff];
+
+    let mut short_after_row = bin_header.clone();
+    short_after_row.extend_from_slice(one_int);
+    short_after_row.push(0xff);
+
+    let mut short_after_hdr = bin_header.clone();
+    short_after_hdr.push(0x00);
+
+    for (suffix, chunk_size) in [("one", 1usize), ("full", short_after_row.len())] {
+        let tbl = format!("r4_bin_short_{suffix}");
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg(&format!("CREATE TABLE {tbl} (v int)")),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            &format!("COPY {tbl} FROM STDIN WITH (FORMAT binary)"),
+            &short_after_row,
+            chunk_size,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 1"], "{tbl}: {msgs:?}");
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg(&format!("SELECT v FROM {tbl}"))
+            )),
+            vec![vec![Some("7".into())]],
+            "{tbl}"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+
+        let msgs = run_copy_chunked(
+            &mut session,
+            &format!("COPY {tbl} FROM STDIN WITH (FORMAT binary)"),
+            &short_after_hdr,
+            chunk_size,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 0"], "{tbl} hdr-short");
+        assert_eq!(budget.held(Use::Sessions), 0);
+    }
+
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("CREATE TABLE r4_bin_bad (v int)"),
+        )),
+        vec!["CREATE TABLE"]
+    );
+    let incomplete_header = bin_header[..14].to_vec();
+    let mut incomplete_field_len = bin_header.clone();
+    incomplete_field_len.extend_from_slice(&one_int[..5]);
+    let mut incomplete_field_val = bin_header.clone();
+    incomplete_field_val.extend_from_slice(&one_int[..one_int.len() - 1]);
+    let mut byte_after_trailer = bin_header;
+    byte_after_trailer.extend_from_slice(one_int);
+    byte_after_trailer.extend_from_slice(trailer);
+    byte_after_trailer.push(b'a');
+    for (label, payload) in [
+        ("incomplete-header", incomplete_header),
+        ("incomplete-field-length", incomplete_field_len),
+        ("incomplete-field-value", incomplete_field_val),
+        ("byte-after-trailer", byte_after_trailer),
+    ] {
+        for chunk_size in [1, payload.len()] {
+            let msgs = run_copy_chunked(
+                &mut session,
+                "COPY r4_bin_bad FROM STDIN WITH (FORMAT binary)",
+                &payload,
+                chunk_size,
+            );
+            let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+            assert_eq!(
+                error_field(&err.1, b'C').as_deref(),
+                Some("22P04"),
+                "{label} chunk={chunk_size}"
+            );
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+            assert_eq!(budget.held(Use::Sessions), 0);
+        }
+    }
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM r4_bin_bad")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 4. binary-default-option: FORMAT binary + DEFAULT returns 42601; non-binary DEFAULT returns 0A000.
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("CREATE TABLE r4_opt (v int)"),
+        )),
+        vec!["CREATE TABLE"]
+    );
+    for (sql, expected_state) in [
+        (
+            "COPY r4_opt FROM STDIN WITH (FORMAT binary, DEFAULT 'D')",
+            "42601",
+        ),
+        (
+            "COPY r4_opt FROM STDIN WITH (DEFAULT 'D', FORMAT binary)",
+            "42601",
+        ),
+        (
+            "COPY r4_opt FROM STDIN WITH (FORMAT csv, DEFAULT 'D')",
+            "0A000",
+        ),
+        (
+            "COPY r4_opt FROM STDIN WITH (FORMAT text, DEFAULT 'D')",
+            "0A000",
+        ),
+        (
+            "COPY r4_opt FROM STDIN WITH (FORMAT csv, FORCE_NULL (v), DEFAULT 'D')",
+            "0A000",
+        ),
+    ] {
+        let msgs = drive(&mut session, &query_msg(sql));
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(
+            error_field(&err.1, b'C').as_deref(),
+            Some(expected_state),
+            "{sql}"
+        );
+        assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
     }
 }

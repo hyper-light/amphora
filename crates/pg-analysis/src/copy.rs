@@ -188,6 +188,7 @@ fn process_options(tree: &Tree, options: &[NodeId]) -> Result<(CopyFormat, bool)
     let mut header: Option<(HeaderMode, i32)> = None;
     let mut quote: Option<(String, i32)> = None;
     let mut escape: Option<(String, i32)> = None;
+    let mut default: Option<i32> = None;
     let mut force_null: Option<i32> = None;
     let mut force_not_null: Option<i32> = None;
     let mut force_quote: Option<i32> = None;
@@ -288,12 +289,20 @@ fn process_options(tree: &Tree, options: &[NodeId]) -> Result<(CopyFormat, bool)
                 }
                 force_quote = Some(*location);
             }
-            "default"
-            | "convert_selectively"
-            | "encoding"
-            | "on_error"
-            | "log_verbosity"
-            | "reject_limit" => {
+            "default" => {
+                if default.is_some() {
+                    return Err(twice());
+                }
+                if arg.is_none() {
+                    return Err(Error::new(
+                        sqlstate::SYNTAX_ERROR,
+                        "default requires a parameter".to_owned(),
+                    )
+                    .at(*location));
+                }
+                default = Some(*location);
+            }
+            "convert_selectively" | "encoding" | "on_error" | "log_verbosity" | "reject_limit" => {
                 return Err(Error::unsupported(&format!("COPY's {defname}")));
             }
             other => {
@@ -322,6 +331,13 @@ fn process_options(tree: &Tree, options: &[NodeId]) -> Result<(CopyFormat, bool)
             return Err(Error::new(
                 sqlstate::SYNTAX_ERROR,
                 "cannot specify NULL in BINARY mode".to_owned(),
+            )
+            .at(loc));
+        }
+        if let Some(loc) = default {
+            return Err(Error::new(
+                sqlstate::SYNTAX_ERROR,
+                "cannot specify DEFAULT in BINARY mode".to_owned(),
             )
             .at(loc));
         }
@@ -391,6 +407,9 @@ fn process_options(tree: &Tree, options: &[NodeId]) -> Result<(CopyFormat, bool)
     let freeze = freeze.unwrap_or(false);
     if is_binary {
         return Ok((CopyFormat::Binary, freeze));
+    }
+    if let Some(loc) = default {
+        return Err(Error::unsupported("COPY's default").at(loc));
     }
 
     let delim_byte = match delimiter {
@@ -892,6 +911,40 @@ enum CsvScanState {
     InsideQuoteEscaped,
 }
 
+/// Pure single-byte CSV quote/escape transition (`CopyReadLineText`, REL_19_0 copyfromparse.c:1643-1648).
+const fn next_csv_scan_state(state: CsvScanState, c: u8, quote: u8, escape: u8) -> CsvScanState {
+    match state {
+        CsvScanState::OutsideQuote => {
+            if c == quote {
+                CsvScanState::InsideQuote
+            } else {
+                CsvScanState::OutsideQuote
+            }
+        }
+        CsvScanState::InsideQuote => {
+            if escape != quote && c == escape {
+                CsvScanState::InsideQuoteEscaped
+            } else if c == quote {
+                CsvScanState::OutsideQuote
+            } else {
+                CsvScanState::InsideQuote
+            }
+        }
+        CsvScanState::InsideQuoteEscaped => CsvScanState::InsideQuote,
+    }
+}
+
+/// What a CSV line read produced (`CopyReadLine` with `is_csv = true`).
+enum CsvRead {
+    /// A line ended by EOL, or reached EOF outside quotes.
+    Line(Vec<u8>),
+    /// Reached EOF while still inside a quoted field: skipped by `HEADER true`/`HEADER N`,
+    /// rejected with `22P04` by `HEADER MATCH` and data rows.
+    UnterminatedAtEof(Vec<u8>),
+    More,
+    End,
+}
+
 /// CSV-format streaming line framing (`CopyReadLineText` with `csv_mode = true`, REL_19_0
 /// copyfromparse.c:1661-1728).
 struct CsvLines {
@@ -981,9 +1034,9 @@ impl CsvLines {
         }
     }
 
-    fn next_line(&mut self, eof: bool) -> Result<Read, Error> {
+    fn next_line(&mut self, eof: bool) -> Result<CsvRead, Error> {
         if self.ended {
-            return Ok(Read::End);
+            return Ok(CsvRead::End);
         }
         let start = self.at;
         let mut i = self.scan.max(start);
@@ -991,91 +1044,82 @@ impl CsvLines {
             let Some(&c) = self.held.get(i) else {
                 self.scan = i;
                 if !eof {
-                    return Ok(Read::More);
+                    return Ok(CsvRead::More);
                 }
                 if self.scan_state != CsvScanState::OutsideQuote {
+                    self.ended = true;
                     self.finish_line_number();
-                    self.scan_state = CsvScanState::OutsideQuote;
-                    return Err(bad_format("unterminated CSV quoted field".to_owned()));
+                    let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                    self.reset_line_state(i);
+                    return Ok(CsvRead::UnterminatedAtEof(line));
                 }
                 if i == start {
                     self.ended = true;
                     self.finish_line_number();
-                    return Ok(Read::End);
+                    return Ok(CsvRead::End);
                 }
                 self.finish_line_number();
                 let line = self.held.get(start..i).unwrap_or_default().to_vec();
                 self.reset_line_state(i);
-                return Ok(Read::Line(line));
+                return Ok(CsvRead::Line(line));
             };
-            match self.scan_state {
-                CsvScanState::InsideQuoteEscaped => {
-                    if c == self.embedded_eol() {
-                        self.embedded_lines = self.embedded_lines.saturating_add(1);
-                    }
-                    self.scan_state = CsvScanState::InsideQuote;
-                    i = i.saturating_add(1);
+            // PG19 CopyReadLineText (copyfromparse.c:1643-1731): advance quote/escape state before
+            // EOL matching so QUOTE E'\r'/E'\n' toggle quoting; defer committing `scan_state` if a
+            // closing `\r` needs 1-byte CRLF lookahead so chunk boundaries stay re-entrant.
+            let next_state = next_csv_scan_state(self.scan_state, c, self.quote, self.escape);
+            if next_state != CsvScanState::OutsideQuote {
+                if c == self.embedded_eol() {
+                    self.embedded_lines = self.embedded_lines.saturating_add(1);
                 }
-                CsvScanState::InsideQuote => {
-                    if c == self.embedded_eol() {
-                        self.embedded_lines = self.embedded_lines.saturating_add(1);
-                    }
-                    if self.escape != self.quote && c == self.escape {
-                        self.scan_state = CsvScanState::InsideQuoteEscaped;
-                    } else if c == self.quote {
-                        self.scan_state = CsvScanState::OutsideQuote;
-                    }
-                    i = i.saturating_add(1);
-                }
-                CsvScanState::OutsideQuote => match c {
-                    b'\n' => {
-                        if matches!(self.eol, Eol::Cr | Eol::CrNl) {
-                            self.finish_line_number();
-                            return Err(bad_format("unquoted newline found in data".to_owned()));
-                        }
-                        self.eol = Eol::Nl;
+                self.scan_state = next_state;
+                i = i.saturating_add(1);
+                continue;
+            }
+            match c {
+                b'\n' => {
+                    if matches!(self.eol, Eol::Cr | Eol::CrNl) {
                         self.finish_line_number();
-                        let line = self.held.get(start..i).unwrap_or_default().to_vec();
-                        self.reset_line_state(i.saturating_add(1));
-                        return Ok(Read::Line(line));
+                        return Err(bad_format("unquoted newline found in data".to_owned()));
                     }
-                    b'\r' => {
-                        let next = self.held.get(i.saturating_add(1)).copied();
-                        if matches!(self.eol, Eol::Unknown | Eol::CrNl) && next.is_none() && !eof {
-                            self.scan = i;
-                            return Ok(Read::More);
+                    self.eol = Eol::Nl;
+                    self.finish_line_number();
+                    let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                    self.reset_line_state(i.saturating_add(1));
+                    return Ok(CsvRead::Line(line));
+                }
+                b'\r' => {
+                    let next = self.held.get(i.saturating_add(1)).copied();
+                    if matches!(self.eol, Eol::Unknown | Eol::CrNl) && next.is_none() && !eof {
+                        self.scan = i;
+                        return Ok(CsvRead::More);
+                    }
+                    match (self.eol, next) {
+                        (Eol::Unknown | Eol::CrNl, Some(b'\n')) => {
+                            self.eol = Eol::CrNl;
+                            self.finish_line_number();
+                            let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                            self.reset_line_state(i.saturating_add(2));
+                            return Ok(CsvRead::Line(line));
                         }
-                        match (self.eol, next) {
-                            (Eol::Unknown | Eol::CrNl, Some(b'\n')) => {
-                                self.eol = Eol::CrNl;
-                                self.finish_line_number();
-                                let line = self.held.get(start..i).unwrap_or_default().to_vec();
-                                self.reset_line_state(i.saturating_add(2));
-                                return Ok(Read::Line(line));
-                            }
-                            (Eol::CrNl | Eol::Nl, _) => {
-                                self.finish_line_number();
-                                return Err(bad_format(
-                                    "unquoted carriage return found in data".to_owned(),
-                                ));
-                            }
-                            (Eol::Unknown | Eol::Cr, _) => {
-                                self.eol = Eol::Cr;
-                                self.finish_line_number();
-                                let line = self.held.get(start..i).unwrap_or_default().to_vec();
-                                self.reset_line_state(i.saturating_add(1));
-                                return Ok(Read::Line(line));
-                            }
+                        (Eol::CrNl | Eol::Nl, _) => {
+                            self.finish_line_number();
+                            return Err(bad_format(
+                                "unquoted carriage return found in data".to_owned(),
+                            ));
+                        }
+                        (Eol::Unknown | Eol::Cr, _) => {
+                            self.eol = Eol::Cr;
+                            self.finish_line_number();
+                            let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                            self.reset_line_state(i.saturating_add(1));
+                            return Ok(CsvRead::Line(line));
                         }
                     }
-                    byte if byte == self.quote => {
-                        self.scan_state = CsvScanState::InsideQuote;
-                        i = i.saturating_add(1);
-                    }
-                    _ => {
-                        i = i.saturating_add(1);
-                    }
-                },
+                }
+                _ => {
+                    self.scan_state = CsvScanState::OutsideQuote;
+                    i = i.saturating_add(1);
+                }
             }
         }
     }
@@ -1279,15 +1323,11 @@ impl BinaryReader {
                     let avail = self.available();
                     if avail < 2 {
                         if eof {
-                            // PG19 CopyFromBinaryOneRow treats clean EOF at a tuple boundary as normal EOF.
-                            if avail == 0 {
-                                self.state = BinaryState::Done;
-                                return Ok(Event::End);
-                            }
-                            return Err(Refused {
-                                error: bad_format("unexpected EOF in COPY data".to_owned()),
-                                context: spec.at_line(self.number.saturating_add(1)),
-                            });
+                            // PG19 CopyFromBinaryOneRow / CopyGetInt16 treats any short read
+                            // (< 2 bytes) at a tuple-count boundary as clean EOF.
+                            self.consume(avail);
+                            self.state = BinaryState::Done;
+                            return Ok(Event::End);
                         }
                         self.state = BinaryState::TupleCount;
                         return Ok(Event::More);
@@ -1630,12 +1670,31 @@ impl Reader {
                 let read = lines.next_line(eof);
                 let number = lines.number();
                 match read {
-                    Ok(Read::More) => return Ok(Event::More),
-                    Ok(Read::End) => {
+                    Ok(CsvRead::More) => return Ok(Event::More),
+                    Ok(CsvRead::End) => {
                         handle_header_eof(spec, header_pending, number)?;
                         return Ok(Event::End);
                     }
-                    Ok(Read::Line(line)) => {
+                    Ok(CsvRead::UnterminatedAtEof(line)) => match *header_pending {
+                        HeaderMode::Skip(remaining) => {
+                            *header_pending = NonZeroU32::new(remaining.get().saturating_sub(1))
+                                .map_or(HeaderMode::None, HeaderMode::Skip);
+                            spec.validate_header(number, &line, HeaderMode::Skip(remaining))?;
+                        }
+                        HeaderMode::None | HeaderMode::Match => {
+                            if let Some(error) = invalid_encoding(&line) {
+                                return Err(Refused {
+                                    error,
+                                    context: spec.at_line(number),
+                                });
+                            }
+                            return Err(Refused {
+                                error: bad_format("unterminated CSV quoted field".to_owned()),
+                                context: spec.at_line(number),
+                            });
+                        }
+                    },
+                    Ok(CsvRead::Line(line)) => {
                         if consume_pending_header(spec, header_pending, number, &line)? {
                             continue;
                         }
@@ -2861,11 +2920,6 @@ mod tests {
                 sqlstate::BAD_COPY_FILE_FORMAT,
             ),
             (
-                "truncated tuple count",
-                trunc_tuple_count,
-                sqlstate::BAD_COPY_FILE_FORMAT,
-            ),
-            (
                 "truncated field len",
                 trunc_field_len,
                 sqlstate::BAD_COPY_FILE_FORMAT,
@@ -2873,11 +2927,6 @@ mod tests {
             (
                 "truncated field data",
                 trunc_field_data,
-                sqlstate::BAD_COPY_FILE_FORMAT,
-            ),
-            (
-                "truncated tuple count after row",
-                trunc_after_row,
                 sqlstate::BAD_COPY_FILE_FORMAT,
             ),
             (
@@ -2912,6 +2961,21 @@ mod tests {
             let whole = feed_all(&spec, payload, payload.len().max(1), &session).unwrap_err();
             let by_one = feed_all(&spec, payload, 1, &session).unwrap_err();
             assert_eq!(whole.error.sqlstate, *expected_state, "{label}: {whole:?}");
+            assert_eq!(by_one, whole, "{label}: 1-byte chunk mismatch");
+        }
+
+        // PG19 CopyFromBinaryOneRow / CopyGetInt16 treats 1-byte EOF at TupleCount as clean EOF.
+        for (label, payload, expected_rows) in [
+            ("short tuple count after header", trunc_tuple_count, vec![]),
+            (
+                "short tuple count after row",
+                trunc_after_row,
+                vec![(1, vec![Some(Value::Int4(7)), None])],
+            ),
+        ] {
+            let whole = feed_all(&spec, &payload, payload.len(), &session).unwrap();
+            let by_one = feed_all(&spec, &payload, 1, &session).unwrap();
+            assert_eq!(whole, expected_rows, "{label}");
             assert_eq!(by_one, whole, "{label}: 1-byte chunk mismatch");
         }
     }
@@ -3518,20 +3582,19 @@ mod tests {
             );
         }
 
-        // 1 stray byte in TupleCount (after header or after complete tuple) still fails 22P04.
-        let mut stray_after_hdr = header.clone();
-        stray_after_hdr.push(0x00);
-        let mut stray_after_row = no_trailer;
-        stray_after_row.push(0xff);
-        for (label, payload) in [
-            ("stray after header", stray_after_hdr),
-            ("stray after row", stray_after_row),
+        // PG19 CopyFromBinaryOneRow treats 1-byte EOF in TupleCount as clean EOF.
+        let mut short_after_hdr = header.clone();
+        short_after_hdr.push(0x00);
+        let mut short_after_row = no_trailer;
+        short_after_row.push(0xff);
+        for (label, payload, want) in [
+            ("short count after header", short_after_hdr, Vec::new()),
+            ("short count after row", short_after_row, expected_one),
         ] {
             for chunk in [1, payload.len()] {
-                let err = feed_all(&spec, &payload, chunk, &session).unwrap_err();
                 assert_eq!(
-                    err.error.sqlstate,
-                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    feed_all(&spec, &payload, chunk, &session).unwrap(),
+                    want,
                     "{label} chunk={chunk}"
                 );
             }
@@ -3858,6 +3921,280 @@ mod tests {
                 vec!["a\"b", "c\r\nd", "e\rtail"],
                 "escape-cr quoted chunk={chunk}"
             );
+        }
+    }
+
+    #[test]
+    fn pg19_r4_quote_eol_header_skip_open_quote_short_count_eof_and_binary_default() {
+        let int_cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::INT4,
+            typmod: -1,
+            not_null: false,
+        }];
+        let text_cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::TEXT,
+            typmod: -1,
+            not_null: false,
+        }];
+        let int_rel = StubRelations {
+            columns: int_cols.clone(),
+        };
+        let text_rel = StubRelations {
+            columns: text_cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| int_rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let int_session = test_session(&int_rel, &path, &tz);
+        let text_session = test_session(&text_rel, &path, &tz);
+
+        // 1. quote-is-cr and quote-is-lf: quote state transitions before EOL handling (CopyReadLineText).
+        let quote_cr = parse_copy(
+            r"COPY t FROM STDIN WITH (FORMAT csv, QUOTE E'\r')",
+            text_cols.clone(),
+        )
+        .unwrap();
+        for payload in [&b"one\rtwo"[..], &b"one\r\ntwo\r\n"[..]] {
+            for chunk in [1, 3, payload.len()] {
+                let err = feed_all(&quote_cr, payload, chunk, &text_session).unwrap_err();
+                assert_eq!(
+                    err.error.sqlstate,
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "quote-is-cr payload={payload:?} chunk={chunk}"
+                );
+                assert_eq!(
+                    err.error.message, "unterminated CSV quoted field",
+                    "quote-is-cr payload={payload:?} chunk={chunk}"
+                );
+            }
+        }
+        // Positive PG19 control: QUOTE E'\r' with LF record terminators loads both rows.
+        for chunk in [1, 16] {
+            assert_eq!(
+                feed_all(&quote_cr, b"one\ntwo\n", chunk, &text_session).unwrap(),
+                vec![
+                    (1, vec![Some(Value::Text("one".into()))]),
+                    (2, vec![Some(Value::Text("two".into()))]),
+                ],
+                "quote-is-cr lf-records chunk={chunk}"
+            );
+        }
+
+        let quote_lf = parse_copy(
+            r"COPY t FROM STDIN WITH (FORMAT csv, QUOTE E'\n')",
+            text_cols.clone(),
+        )
+        .unwrap();
+        for payload in [&b"one\ntwo"[..], &b"one\ntwo\n"[..]] {
+            for chunk in [1, 3, payload.len()] {
+                let err = feed_all(&quote_lf, payload, chunk, &text_session).unwrap_err();
+                assert_eq!(
+                    err.error.sqlstate,
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "quote-is-lf payload={payload:?} chunk={chunk}"
+                );
+                assert_eq!(
+                    err.error.message, "unterminated CSV quoted field",
+                    "quote-is-lf payload={payload:?} chunk={chunk}"
+                );
+            }
+        }
+        // Positive PG19 control: QUOTE E'\n' with CRLF or CR record terminators loads both rows.
+        for payload in [&b"one\r\ntwo\r\n"[..], &b"one\rtwo\r"[..]] {
+            for chunk in [1, 3, payload.len()] {
+                assert_eq!(
+                    feed_all(&quote_lf, payload, chunk, &text_session).unwrap(),
+                    vec![
+                        (1, vec![Some(Value::Text("one".into()))]),
+                        (2, vec![Some(Value::Text("two".into()))]),
+                    ],
+                    "quote-is-lf non-lf-records payload={payload:?} chunk={chunk}"
+                );
+            }
+        }
+
+        // 2. header-skip-open-quote: HEADER true / HEADER N skips raw line without rejecting
+        //    unterminated quotes at EOF, while HEADER MATCH and data rows still fail 22P04.
+        let hdr_true = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, HEADER true)",
+            int_cols.clone(),
+        )
+        .unwrap();
+        for payload in [
+            &b"\"unclosed"[..],
+            &b"heading \"draft"[..],
+            &b"heading \"draft\nmore"[..],
+        ] {
+            for chunk in [1, payload.len()] {
+                assert_eq!(
+                    feed_all(&hdr_true, payload, chunk, &int_session).unwrap(),
+                    Vec::new(),
+                    "header-skip-open-quote payload={payload:?} chunk={chunk}"
+                );
+            }
+        }
+        // Skipped header with invalid UTF-8 still fails 22021.
+        for chunk in [1, 32] {
+            let err = feed_all(&hdr_true, b"heading \"draft\xff", chunk, &int_session).unwrap_err();
+            assert_eq!(
+                err.error.sqlstate,
+                sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
+                "header-skip-open-quote invalid utf8 chunk={chunk}"
+            );
+        }
+        // Data row after valid skipped header with unclosed quote still fails 22P04 at line 2.
+        for chunk in [1, 16] {
+            let err = feed_all(&hdr_true, b"h1\n\"unclosed", chunk, &int_session).unwrap_err();
+            assert_eq!(err.error.sqlstate, sqlstate::BAD_COPY_FILE_FORMAT);
+            assert_eq!(err.error.message, "unterminated CSV quoted field");
+            assert_eq!(err.context, "COPY t, line 2");
+        }
+        let hdr_two = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, HEADER '2')",
+            int_cols.clone(),
+        )
+        .unwrap();
+        for payload in [&b"h1\nh2 \"draft"[..], &b"h1 \"open"[..]] {
+            for chunk in [1, payload.len()] {
+                assert_eq!(
+                    feed_all(&hdr_two, payload, chunk, &int_session).unwrap(),
+                    Vec::new(),
+                    "header-two-open-quote payload={payload:?} chunk={chunk}"
+                );
+            }
+        }
+        // Physical line tracking across embedded header newlines stays exact.
+        for chunk in [1, 32] {
+            let err = feed_all(
+                &hdr_two,
+                b"header\n\"two\nlines\"\nbad\n",
+                chunk,
+                &int_session,
+            )
+            .unwrap_err();
+            assert_eq!(err.error.sqlstate, sqlstate::INVALID_TEXT_REPRESENTATION);
+            assert_eq!(err.context, "COPY t, line 4, column v: \"bad\"");
+        }
+        // HEADER MATCH with unclosed quote still fails 22P04.
+        let hdr_match = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, HEADER MATCH)",
+            int_cols.clone(),
+        )
+        .unwrap();
+        for payload in [&b"\"unclosed"[..], &b"heading \"draft"[..]] {
+            for chunk in [1, payload.len()] {
+                let err = feed_all(&hdr_match, payload, chunk, &int_session).unwrap_err();
+                assert_eq!(
+                    err.error.sqlstate,
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "header-match-open-quote payload={payload:?} chunk={chunk}"
+                );
+                assert_eq!(err.error.message, "unterminated CSV quoted field");
+                assert_eq!(err.context, "COPY t, line 1");
+            }
+        }
+
+        // 3. short-count-at-eof: 1-byte EOF at binary TupleCount returns clean End and consumes the byte.
+        let bin_spec =
+            parse_copy("COPY t FROM STDIN WITH (FORMAT binary)", int_cols.clone()).unwrap();
+        let mut header = BINARY_SIGNATURE.to_vec();
+        header.extend_from_slice(&0u32.to_be_bytes());
+        header.extend_from_slice(&0u32.to_be_bytes());
+        let one_int: &[u8] = &[0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x07];
+        let trailer: &[u8] = &[0xff, 0xff];
+
+        let mut short_after_row = header.clone();
+        short_after_row.extend_from_slice(one_int);
+        short_after_row.push(0xff);
+        for chunk in [1, 7, short_after_row.len()] {
+            assert_eq!(
+                feed_all(&bin_spec, &short_after_row, chunk, &int_session).unwrap(),
+                vec![(1, vec![Some(Value::Int4(7))])],
+                "short-count-at-eof after row chunk={chunk}"
+            );
+        }
+        let mut short_after_hdr = header.clone();
+        short_after_hdr.push(0x00);
+        for chunk in [1, short_after_hdr.len()] {
+            assert_eq!(
+                feed_all(&bin_spec, &short_after_hdr, chunk, &int_session).unwrap(),
+                Vec::new(),
+                "short-count-at-eof after header chunk={chunk}"
+            );
+        }
+        // Verify trailing 1 byte is consumed so buffered_bytes() drops to 0 on Event::End.
+        let mut reader = bin_spec.reader();
+        reader.push(&short_after_row);
+        assert!(matches!(
+            reader.next_row(&bin_spec, &int_session, false).unwrap(),
+            Event::Row { number: 1, .. }
+        ));
+        assert_eq!(reader.buffered_bytes(), 1);
+        assert_eq!(
+            reader.next_row(&bin_spec, &int_session, true).unwrap(),
+            Event::End
+        );
+        assert_eq!(reader.buffered_bytes(), 0);
+
+        // Strictly truncated header, field length, field value, and byte after trailer stay 22P04.
+        let incomplete_header = header[..14].to_vec();
+        let mut incomplete_field_len = header.clone();
+        incomplete_field_len.extend_from_slice(&one_int[..5]);
+        let mut incomplete_field_val = header.clone();
+        incomplete_field_val.extend_from_slice(&one_int[..one_int.len() - 1]);
+        let mut byte_after_trailer = header;
+        byte_after_trailer.extend_from_slice(one_int);
+        byte_after_trailer.extend_from_slice(trailer);
+        byte_after_trailer.push(b'a');
+        for (label, payload) in [
+            ("incomplete-header", incomplete_header),
+            ("incomplete-field-length", incomplete_field_len),
+            ("incomplete-field-value", incomplete_field_val),
+            ("byte-after-trailer", byte_after_trailer),
+        ] {
+            for chunk in [1, payload.len()] {
+                let err = feed_all(&bin_spec, &payload, chunk, &int_session).unwrap_err();
+                assert_eq!(
+                    err.error.sqlstate,
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "{label} chunk={chunk}"
+                );
+            }
+        }
+
+        // 4. binary-default-option: FORMAT binary + DEFAULT returns 42601 in any option order,
+        //    while non-binary DEFAULT keeps returning 0A000.
+        for sql in [
+            "COPY t FROM STDIN WITH (FORMAT binary, DEFAULT 'D')",
+            "COPY t FROM STDIN WITH (DEFAULT 'D', FORMAT binary)",
+            "COPY t FROM STDIN WITH (FORMAT binary, QUOTE '\"', DEFAULT 'D')",
+        ] {
+            let err = parse_copy(sql, int_cols.clone()).expect_err(sql);
+            assert_eq!(err.sqlstate, sqlstate::SYNTAX_ERROR, "{sql}: {err:?}");
+            assert_eq!(
+                err.message, "cannot specify DEFAULT in BINARY mode",
+                "{sql}"
+            );
+        }
+        for sql in [
+            "COPY t FROM STDIN WITH (FORMAT csv, DEFAULT 'D')",
+            "COPY t FROM STDIN WITH (FORMAT text, DEFAULT 'D')",
+            "COPY t FROM STDIN WITH (FORMAT csv, FORCE_NULL 'v', DEFAULT 'D')",
+        ] {
+            let err = parse_copy(sql, text_cols.clone()).expect_err(sql);
+            assert_eq!(
+                err.sqlstate,
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "{sql}: {err:?}"
+            );
+        }
+        for sql in [
+            "COPY t FROM STDIN WITH (FORMAT csv, DEFAULT 'a', DEFAULT 'b')",
+            "COPY t FROM STDIN WITH (FORMAT csv, DEFAULT)",
+        ] {
+            let err = parse_copy(sql, text_cols.clone()).expect_err(sql);
+            assert_eq!(err.sqlstate, sqlstate::SYNTAX_ERROR, "{sql}: {err:?}");
         }
     }
 }
