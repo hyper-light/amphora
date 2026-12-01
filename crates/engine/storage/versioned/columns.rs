@@ -32,7 +32,9 @@ use super::page::PAGE_SIZE;
 use super::redo::Op;
 use super::version::Ts;
 use crate::error::LimboError;
+use crate::storage::sqlite3_ondisk::{read_varint, varint_len, write_varint};
 use crate::sync::{Arc, Mutex, RwLock};
+use crate::types::SerialType;
 use crate::Result;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -201,6 +203,16 @@ impl Grant {
         }
         Ok(())
     }
+
+    /// Gives `bytes` back to the source (e.g. saved bytes after a block or staged column chunk
+    /// compresses smaller than its uncompressed reservation).
+    fn give(&mut self, bytes: usize) {
+        let back = bytes.min(self.bytes);
+        if back > 0 {
+            self.bytes = self.bytes.saturating_sub(back);
+            self.room.give(as_u64(back));
+        }
+    }
 }
 
 impl Drop for Grant {
@@ -222,15 +234,42 @@ pub type Rowset = Vec<(Vec<u8>, Vec<u8>)>;
 /// What a block's rows are handed to: each row's position, key and row; false stops.
 pub type RowVisit<'a> = dyn FnMut(usize, &[u8], &[u8]) -> Result<bool> + 'a;
 
+/// What a block's keys are handed to: each row's position and key; false stops.
+pub type KeyVisit<'a> = dyn FnMut(usize, &[u8]) -> Result<bool> + 'a;
+
+/// One decoded value yielded by a projected column read on a [`Block`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColumnValue<'a> {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(&'a [u8]),
+    Blob(&'a [u8]),
+}
+
+/// What a projected column read hands each row's value to, in row order (`0..block.len()`).
+pub type ColumnVisit<'a> = dyn FnMut(usize, ColumnValue<'_>) -> Result<()> + 'a;
+
 /// What a read of rows hands each row to, in key order: its key and row.
 pub type RowSink<'a> = dyn FnMut(&[u8], &[u8]) -> Result<()> + 'a;
 
 /// A block made a row at a time, its rows pushed in key order.
 pub trait Making<B>: Default {
-    /// The bytes [`Making::push`] of `key` and `row` next adds to the block's resident bytes,
-    /// from the format alone: what the row is granted before it's kept (AC-CB.1.1).
+    /// The bytes [`Making::push`] of `key` and `row` next adds to the block's resident bytes
+    /// (exact for uncompressed formats; uncompressed upper bound before compression for
+    /// compressed formats): what the row is granted before it's kept (AC-CB.1.1).
     fn adds(&self, key: &[u8], row: &[u8]) -> usize;
     fn push(&mut self, key: &[u8], row: &[u8]);
+    /// Flushes any staging buffers that reached their format chunk boundary, returning the exact
+    /// byte reduction to give back to the caller's [`Grant`].
+    fn flush_full(&mut self) -> usize {
+        0
+    }
+    /// Compresses in-flight staging buffers that strictly shrink, returning the exact byte
+    /// reduction to give back to the caller's [`Grant`] when budget pressure hits mid-build.
+    fn compact(&mut self) -> usize {
+        0
+    }
     /// The row counted as pushed, its bytes not kept: how a block not made is sized.
     fn pass(&mut self, key: &[u8], row: &[u8]);
     /// The bytes [`Making::done`] adds past its rows'.
@@ -250,12 +289,13 @@ pub trait Block: Send + Sync + Sized {
         let mut making = Self::Making::default();
         for (key, row) in rows {
             making.push(key, row);
+            making.flush_full();
         }
         making.done()
     }
-    /// The bytes `make(rows)` keeps resident, from the format alone, before it's made: what the
-    /// block is granted before it's built (AC-CB.1.1). Equal to the made block's
-    /// [`Block::resident`].
+    /// Upper bound on the bytes `make(rows)` keeps resident, from the format alone, before it's
+    /// made (AC-CB.1.1). Equal to [`Block::resident`] for uncompressed blocks; compressed blocks
+    /// return the exact saved bytes to their [`Grant`] on finalize.
     fn bytes(rows: &[(Vec<u8>, Vec<u8>)]) -> usize {
         let mut making = Self::Making::default();
         let mut n = 0usize;
@@ -275,6 +315,32 @@ pub trait Block: Send + Sync + Sized {
     fn rank(&self, key: &[u8]) -> Result<usize>;
     /// Each row in order, with its position, while `f` returns true.
     fn rows(&self, f: &mut RowVisit<'_>) -> Result<()>;
+    /// Number of columns if this block stores rows in column-major form (`Some(width)`), else
+    /// `None` (row-major opaque rows, read via [`Block::rows`]).
+    fn column_width(&self) -> Option<usize> {
+        None
+    }
+    /// Whether every row in a column-major block has the full `column_width()` columns.
+    fn uniform_arity(&self) -> bool {
+        false
+    }
+    /// Visits every key of the block in order, without touching or decompressing any value column.
+    fn visit_keys(&self, f: &mut KeyVisit<'_>) -> Result<()> {
+        self.rows(&mut |i, k, _| f(i, k))
+    }
+    /// Decompresses and visits ONLY column `col`'s values in row order (`0..self.len()`).
+    /// Returns `Ok(true)` if served in column-major form (visiting nothing when `col >= width`),
+    /// or `Ok(false)` if this block is row-major and callers should fall back to [`Block::rows`].
+    fn visit_column(&self, col: usize, f: &mut ColumnVisit<'_>) -> Result<bool> {
+        let _ = (col, f);
+        Ok(false)
+    }
+    /// Visits each row's column count (arity) for variable-arity column-major blocks. Returns
+    /// `Ok(false)` for row-major blocks.
+    fn visit_arities(&self, f: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<bool> {
+        let _ = f;
+        Ok(false)
+    }
     /// The bytes it keeps resident.
     fn resident(&self) -> usize;
 }
@@ -408,9 +474,10 @@ fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
 }
 
 /// Prototype B's block: the key column front-coded (each key the length it shares with the one
-/// before and the rest), and the row column, lengths as LEB128, each in its own buffer, so a block
-/// made a row at a time writes each where it stays (encoded, the row column follows the key
-/// column in one body); its first and last keys whole, for finding a key's block.
+/// before and the rest), and either column-major LZ4-compressed SQLite record columns (each
+/// column independently chunked at [`LZ4_WINDOW`] and compressed iff smaller than raw) or an
+/// opaque row-major payload for non-record rows; its first and last keys whole, for finding a
+/// key's block.
 ///
 /// A key whose entry starts a page or more past the last restart's is a restart: written whole
 /// (sharing nothing) and its place kept, so [`Block::rank`] bisects the restarts and reads at most
@@ -419,12 +486,477 @@ fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
 /// read back finds the same ones; they cost 16 bytes a page of keys, as the pool's slots do.
 pub struct Packed {
     keys: Vec<u8>,
-    values: Vec<u8>,
+    payload: Payload,
     n: usize,
     first: Vec<u8>,
     last: Vec<u8>,
     /// Each restart's entry: where it starts in the key column and its key's position.
     restarts: Vec<(usize, usize)>,
+    #[cfg(test)]
+    column_decompressions: Vec<std::sync::atomic::AtomicU64>,
+}
+
+/// Exact LZ4 Block Format Specification maximum match offset (`u16::MAX` = 65,535 bytes;
+/// <https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md>). Flushing column staging at
+/// this boundary keeps LZ4's full sliding window while bounding peak build memory.
+const LZ4_WINDOW: usize = u16::MAX as usize;
+
+/// Leading little-endian `u32` uncompressed byte length written by
+/// `lz4_flex::block::compress_prepend_size`.
+const LZ4_SIZE_PREFIX: usize = std::mem::size_of::<u32>();
+
+/// LZ4 Block Format Specification constants: 16-bit LE match offset, 4-bit nibble overflow
+/// sentinel (`15`), and minimum match length (`MINMATCH = 4`).
+const LZ4_MATCH_OFFSET_BYTES: usize = std::mem::size_of::<u16>();
+const LZ4_NIBBLE_MAX: usize = 0x0f;
+const LZ4_MIN_MATCH: usize = 4;
+
+/// Wire minimum bytes for one encoded [`Chunk`] (`tag(1) + leb(len>=1)(1) + payload(>=1)`) and
+/// one column stream in a non-empty block (`leb(chunks>=1)(1) + MIN_CHUNK_WIRE_BYTES`).
+const MIN_CHUNK_WIRE_BYTES: usize = 3;
+const MIN_COLUMN_WIRE_BYTES: usize = 1 + MIN_CHUNK_WIRE_BYTES;
+
+/// Wire tag distinguishing v2 columnar/LZ4 [`Packed`] blocks from legacy v1 blocks. `[0x80, 0x00]`
+/// is a non-canonical LEB128 sequence that `push_leb` never emits, so it can never collide with
+/// any v1 block's leading row count.
+const PACKED_V2_TAG: [u8; 4] = [0x80, 0x00, b'P', 2];
+
+/// One stored chunk of a column or arity stream: stored LZ4-compressed (with 4-byte LE
+/// uncompressed length prepended) if and only if strictly smaller than its raw bytes.
+#[derive(Clone, Debug)]
+enum Chunk {
+    Raw(Vec<u8>),
+    Lz4(Vec<u8>),
+}
+
+/// Overhead of one [`Chunk`] slot inside a `Vec<Chunk>`.
+const CHUNK_HEAD: usize = std::mem::size_of::<Chunk>();
+
+impl Chunk {
+    fn compress(mut raw: Vec<u8>) -> Self {
+        if u32::try_from(raw.len()).is_ok() {
+            let mut compressed = lz4_flex::block::compress_prepend_size(&raw);
+            if compressed.len() < raw.len() {
+                compressed.shrink_to_fit();
+                return Self::Lz4(compressed);
+            }
+        }
+        raw.shrink_to_fit();
+        Self::Raw(raw)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Raw(b) | Self::Lz4(b) => b,
+        }
+    }
+
+    fn resident(&self) -> usize {
+        CHUNK_HEAD.saturating_add(self.as_bytes().len())
+    }
+
+    fn decompress_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        match self {
+            Self::Raw(b) => {
+                out.clear();
+                out.try_reserve(b.len())
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                out.extend_from_slice(b);
+                Ok(())
+            }
+            Self::Lz4(b) => {
+                let raw_len = validate_lz4_chunk(b)?;
+                let compressed = b
+                    .get(LZ4_SIZE_PREFIX..)
+                    .ok_or_else(|| corrupt("truncated lz4 payload"))?;
+                out.clear();
+                out.try_reserve(raw_len)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                out.resize(raw_len, 0);
+                let n = lz4_flex::block::decompress_into(compressed, out)
+                    .map_err(|_| corrupt("invalid lz4 block"))?;
+                if n != raw_len {
+                    return Err(corrupt("lz4 decoded length mismatch"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Raw(b) => {
+                out.push(0);
+                push_leb(out, b.len());
+                out.extend_from_slice(b);
+            }
+            Self::Lz4(b) => {
+                out.push(1);
+                push_leb(out, b.len());
+                out.extend_from_slice(b);
+            }
+        }
+    }
+
+    fn parse<'a>(bytes: &'a [u8], at: &mut usize, is_column_chunk: bool) -> Result<(u8, &'a [u8])> {
+        let tag = *take(bytes, at, 1)?
+            .first()
+            .ok_or_else(|| corrupt("missing chunk encoding tag"))?;
+        let len = read_leb(bytes, at)?;
+        let data = take(bytes, at, len)?;
+        match tag {
+            0 => validate_raw_chunk(data, is_column_chunk)?,
+            1 => {
+                validate_lz4_chunk(data)?;
+            }
+            _ => return Err(corrupt("unknown chunk encoding tag")),
+        }
+        Ok((tag, data))
+    }
+
+    fn from_parsed(tag: u8, data: &[u8]) -> Result<Self> {
+        match tag {
+            0 => Ok(Self::Raw(data.to_vec())),
+            1 => Ok(Self::Lz4(data.to_vec())),
+            _ => Err(corrupt("unknown chunk encoding tag")),
+        }
+    }
+}
+
+fn validate_raw_chunk(data: &[u8], is_column_chunk: bool) -> Result<()> {
+    if data.is_empty() {
+        return Err(corrupt("empty chunk payload"));
+    }
+    if is_column_chunk {
+        let mut p = 0usize;
+        let st_len = read_leb(data, &mut p)?;
+        if st_len == 0 {
+            return Err(corrupt("empty column chunk serial types"));
+        }
+        let end = p
+            .checked_add(st_len)
+            .ok_or_else(|| corrupt("column chunk serial types overflow"))?;
+        if end > data.len() {
+            return Err(corrupt("column chunk serial types past end"));
+        }
+    }
+    Ok(())
+}
+
+fn read_lz4_ext_len(compressed: &[u8], at: &mut usize, base: usize, what: &str) -> Result<usize> {
+    let mut len = base;
+    loop {
+        let &extra = compressed.get(*at).ok_or_else(|| corrupt(what))?;
+        *at = at
+            .checked_add(1)
+            .ok_or_else(|| corrupt("lz4 offset overflow"))?;
+        len = len
+            .checked_add(usize::from(extra))
+            .ok_or_else(|| corrupt("lz4 length overflow"))?;
+        if extra != u8::MAX {
+            return Ok(len);
+        }
+    }
+}
+
+/// Validates a size-prepended LZ4 block in `O(data.len())` with zero heap allocation, returning
+/// its verified uncompressed length. Rejects truncated headers/payloads, bogus uncompressed
+/// lengths, invalid back-reference offsets, dangling matches, and decoded-size mismatches before
+/// any allocation.
+fn validate_lz4_chunk(data: &[u8]) -> Result<usize> {
+    let prefix = data
+        .get(..LZ4_SIZE_PREFIX)
+        .ok_or_else(|| corrupt("truncated lz4 size header"))?;
+    let prefix_arr: [u8; 4] = prefix
+        .try_into()
+        .map_err(|_| corrupt("truncated lz4 size header"))?;
+    let raw_len = usize::try_from(u32::from_le_bytes(prefix_arr))
+        .map_err(|_| corrupt("lz4 uncompressed size exceeds address space"))?;
+    let compressed = data
+        .get(LZ4_SIZE_PREFIX..)
+        .ok_or_else(|| corrupt("truncated lz4 payload"))?;
+    if raw_len <= data.len() {
+        return Err(corrupt("lz4 uncompressed size not larger than compressed"));
+    }
+    // LZ4 Block Format Specification: each extra match-length byte adds at most `u8::MAX` (255)
+    // output bytes, so no valid LZ4 block can expand beyond `compressed.len() * u8::MAX`.
+    let max_possible = compressed.len().saturating_mul(usize::from(u8::MAX));
+    if raw_len > max_possible {
+        return Err(corrupt("lz4 uncompressed size exceeds format bound"));
+    }
+    let mut at = 0usize;
+    let mut out_pos = 0usize;
+    let mut ended_on_literals = false;
+    while let Some(&token) = compressed.get(at) {
+        at = at
+            .checked_add(1)
+            .ok_or_else(|| corrupt("lz4 offset overflow"))?;
+        let lit_nibble = usize::from(token.checked_shr(4).unwrap_or(0));
+        let lit_len = if lit_nibble == LZ4_NIBBLE_MAX {
+            read_lz4_ext_len(
+                compressed,
+                &mut at,
+                lit_nibble,
+                "truncated lz4 literal length",
+            )?
+        } else {
+            lit_nibble
+        };
+        let lit_end = at
+            .checked_add(lit_len)
+            .ok_or_else(|| corrupt("lz4 literal range overflow"))?;
+        if lit_end > compressed.len() {
+            return Err(corrupt("truncated lz4 literals"));
+        }
+        at = lit_end;
+        out_pos = out_pos
+            .checked_add(lit_len)
+            .ok_or_else(|| corrupt("lz4 output length overflow"))?;
+        if out_pos > raw_len {
+            return Err(corrupt("lz4 output exceeds declared size"));
+        }
+        if at == compressed.len() {
+            ended_on_literals = true;
+            break;
+        }
+        let off_end = at
+            .checked_add(LZ4_MATCH_OFFSET_BYTES)
+            .ok_or_else(|| corrupt("lz4 offset overflow"))?;
+        let off_slice = compressed
+            .get(at..off_end)
+            .ok_or_else(|| corrupt("truncated lz4 match offset"))?;
+        let off_arr: [u8; 2] = off_slice
+            .try_into()
+            .map_err(|_| corrupt("truncated lz4 match offset"))?;
+        at = off_end;
+        let offset = usize::from(u16::from_le_bytes(off_arr));
+        if offset == 0 || offset > out_pos {
+            return Err(corrupt("invalid lz4 match offset"));
+        }
+        let match_nibble = usize::from(token & 0x0f);
+        let base_match = match_nibble
+            .checked_add(LZ4_MIN_MATCH)
+            .ok_or_else(|| corrupt("lz4 match length overflow"))?;
+        let match_len = if match_nibble == LZ4_NIBBLE_MAX {
+            read_lz4_ext_len(
+                compressed,
+                &mut at,
+                base_match,
+                "truncated lz4 match length",
+            )?
+        } else {
+            base_match
+        };
+        out_pos = out_pos
+            .checked_add(match_len)
+            .ok_or_else(|| corrupt("lz4 output length overflow"))?;
+        if out_pos > raw_len {
+            return Err(corrupt("lz4 output exceeds declared size"));
+        }
+        if at >= compressed.len() {
+            return Err(corrupt("lz4 block ended after match"));
+        }
+    }
+    if !ended_on_literals || out_pos != raw_len {
+        return Err(corrupt("lz4 decoded length mismatch"));
+    }
+    Ok(raw_len)
+}
+
+/// One column's compressed chunk sequence inside a column-major [`Packed`] block.
+struct ColumnStream {
+    chunks: Vec<Chunk>,
+}
+
+/// Overhead of one [`ColumnStream`] slot inside `Vec<ColumnStream>`.
+const COLUMN_HEAD: usize = std::mem::size_of::<ColumnStream>();
+
+impl ColumnStream {
+    fn resident(&self) -> usize {
+        self.chunks
+            .iter()
+            .fold(COLUMN_HEAD, |n, c| n.saturating_add(c.resident()))
+    }
+}
+
+/// How a [`Packed`] block stores its row values.
+enum Payload {
+    /// Row-major LEB128 length-prefixed opaque payloads (legacy v1 blocks and non-record KV rows).
+    Opaque(Vec<u8>),
+    /// Column-major streams for canonical SQLite records: each column independently LZ4-compressed
+    /// when smaller than raw, plus an optional arity stream when rows vary in column count.
+    Columnar {
+        columns: Vec<ColumnStream>,
+        arities: Option<Vec<Chunk>>,
+    },
+}
+
+/// Minimal SQLite record header size (`calc_header_size`) for `serial_types_bytes` of serial type
+/// varints (SQLite File Format §2.1). Fixed-point converges in at most two steps because adding at
+/// most one varint byte (<= 8) can cross at most one 7-bit SQLite varint length boundary.
+fn calc_record_header_size(serial_types_bytes: usize) -> Result<usize> {
+    let min_header = serial_types_bytes
+        .checked_add(1)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let first = serial_types_bytes
+        .checked_add(varint_len(as_u64(min_header)))
+        .ok_or(LimboError::IntegerOverflow)?;
+    let header = serial_types_bytes
+        .checked_add(varint_len(as_u64(first)))
+        .ok_or(LimboError::IntegerOverflow)?;
+    let check = serial_types_bytes
+        .checked_add(varint_len(as_u64(header)))
+        .ok_or(LimboError::IntegerOverflow)?;
+    if check != header {
+        return Err(corrupt("record header size did not converge"));
+    }
+    Ok(header)
+}
+
+/// Byte size of a SQLite record value for serial type `st`, or `None` for invalid/reserved types.
+fn serial_type_size(st: u64) -> Option<usize> {
+    match st {
+        0 | 8 | 9 => Some(0),
+        1 => Some(1),
+        2 => Some(2),
+        3 => Some(3),
+        4 => Some(4),
+        5 => Some(6),
+        6 | 7 => Some(8),
+        10 | 11 => None,
+        n => {
+            let payload = n.checked_sub(12)?.checked_div(2)?;
+            usize::try_from(payload).ok()
+        }
+    }
+}
+
+fn push_sqlite_varint(out: &mut Vec<u8>, value: u64) {
+    let mut buf = [0u8; 9];
+    let n = write_varint(&mut buf, value);
+    if let Some(slice) = buf.get(..n) {
+        out.extend_from_slice(slice);
+    }
+}
+
+/// Returns `Some(column_count)` iff `row` is a canonical SQLite binary record whose header size,
+/// serial-type varints, and value payload lengths are minimal and exact (guaranteeing exact
+/// byte-for-byte reconstruction).
+fn validate_canonical_record(row: &[u8]) -> Option<usize> {
+    let (header_u64, hv_len) = read_varint(row).ok()?;
+    if hv_len != varint_len(header_u64) {
+        return None;
+    }
+    let header_size = usize::try_from(header_u64).ok()?;
+    if hv_len > header_size || header_size > row.len() {
+        return None;
+    }
+    let st_bytes_len = header_size.checked_sub(hv_len)?;
+    if calc_record_header_size(st_bytes_len).ok()? != header_size {
+        return None;
+    }
+    let mut hdr = row.get(hv_len..header_size)?;
+    let mut body_rem = row.len().checked_sub(header_size)?;
+    let mut cols = 0usize;
+    while !hdr.is_empty() {
+        let (st, st_len) = read_varint(hdr).ok()?;
+        if st_len != varint_len(st) || !SerialType::u64_is_valid_serial_type(st) {
+            return None;
+        }
+        let val_len = serial_type_size(st)?;
+        body_rem = body_rem.checked_sub(val_len)?;
+        hdr = hdr.get(st_len..)?;
+        cols = cols.checked_add(1)?;
+    }
+    if body_rem == 0 {
+        Some(cols)
+    } else {
+        None
+    }
+}
+
+/// Walks every `(col_idx, serial_type, st_varint_len, value_bytes)` of a row already validated by
+/// [`validate_canonical_record`].
+fn for_each_canonical_field<'a>(row: &'a [u8], mut f: impl FnMut(usize, u64, usize, &'a [u8])) {
+    let Ok((header_u64, hv_len)) = read_varint(row) else {
+        return;
+    };
+    let Ok(header_size) = usize::try_from(header_u64) else {
+        return;
+    };
+    let (Some(mut hdr), Some(mut body)) = (row.get(hv_len..header_size), row.get(header_size..))
+    else {
+        return;
+    };
+    let mut c = 0usize;
+    while !hdr.is_empty() {
+        let Ok((st, st_len)) = read_varint(hdr) else {
+            return;
+        };
+        let Some(val_len) = serial_type_size(st) else {
+            return;
+        };
+        let (Some(val), Some(next_body), Some(next_hdr)) =
+            (body.get(..val_len), body.get(val_len..), hdr.get(st_len..))
+        else {
+            return;
+        };
+        f(c, st, st_len, val);
+        hdr = next_hdr;
+        body = next_body;
+        c = c.saturating_add(1);
+    }
+}
+
+fn decode_column_value<'a>(st: u64, raw: &'a [u8]) -> Result<ColumnValue<'a>> {
+    match st {
+        0 => Ok(ColumnValue::Null),
+        8 => Ok(ColumnValue::Int(0)),
+        9 => Ok(ColumnValue::Int(1)),
+        1 => {
+            let b = *raw.first().ok_or_else(|| corrupt("short i8 value"))?;
+            Ok(ColumnValue::Int(i64::from(i8::from_be_bytes([b]))))
+        }
+        2 => {
+            let arr: [u8; 2] = raw.try_into().map_err(|_| corrupt("short i16 value"))?;
+            Ok(ColumnValue::Int(i64::from(i16::from_be_bytes(arr))))
+        }
+        3 => {
+            let [b0, b1, b2]: [u8; 3] = raw.try_into().map_err(|_| corrupt("short i24 value"))?;
+            let sign = if b0 & 0x80 != 0 { 0xff } else { 0x00 };
+            Ok(ColumnValue::Int(i64::from(i32::from_be_bytes([
+                sign, b0, b1, b2,
+            ]))))
+        }
+        4 => {
+            let arr: [u8; 4] = raw.try_into().map_err(|_| corrupt("short i32 value"))?;
+            Ok(ColumnValue::Int(i64::from(i32::from_be_bytes(arr))))
+        }
+        5 => {
+            let [b0, b1, b2, b3, b4, b5]: [u8; 6] =
+                raw.try_into().map_err(|_| corrupt("short i48 value"))?;
+            let sign = if b0 & 0x80 != 0 { 0xff } else { 0x00 };
+            Ok(ColumnValue::Int(i64::from_be_bytes([
+                sign, sign, b0, b1, b2, b3, b4, b5,
+            ])))
+        }
+        6 => {
+            let arr: [u8; 8] = raw.try_into().map_err(|_| corrupt("short i64 value"))?;
+            Ok(ColumnValue::Int(i64::from_be_bytes(arr)))
+        }
+        7 => {
+            let arr: [u8; 8] = raw.try_into().map_err(|_| corrupt("short f64 value"))?;
+            let f = f64::from_be_bytes(arr);
+            if f.is_nan() {
+                Ok(ColumnValue::Null)
+            } else {
+                Ok(ColumnValue::Real(f))
+            }
+        }
+        10 | 11 => Err(corrupt("reserved serial type")),
+        n if n & 1 == 0 => Ok(ColumnValue::Blob(raw)),
+        _ => Ok(ColumnValue::Text(raw)),
+    }
 }
 
 /// One restart's bytes in [`Packed::restarts`].
@@ -460,7 +992,7 @@ impl Coding {
         let restart = is_restart(self.last, self.at);
         let shared = if restart { 0 } else { common(&self.prev, k) };
         let rest = k.get(shared..).unwrap_or(&[]);
-        (shared, rest, restart.then_some(self.at))
+        (shared, rest, if restart { Some(self.at) } else { None })
     }
 
     /// The bytes key `k`'s entry takes: its lengths, its rest and its restart's slot if any.
@@ -492,22 +1024,358 @@ impl Coding {
     }
 }
 
+/// Incremental builder for one column's chunked stream inside [`PackedMaking`].
+#[derive(Default)]
+struct ColumnBuilder {
+    chunks: Vec<Chunk>,
+    st_buf: Vec<u8>,
+    val_buf: Vec<u8>,
+    st_len: usize,
+    val_len: usize,
+    staged_rows: usize,
+}
+
+impl ColumnBuilder {
+    fn adds_row(&self, st_add: usize, val_add: usize) -> usize {
+        let prev = self.st_len.saturating_add(self.val_len);
+        let new_st = self.st_len.saturating_add(st_add);
+        let new_val = self.val_len.saturating_add(val_add);
+        let flush_meta = if prev < LZ4_WINDOW && new_st.saturating_add(new_val) >= LZ4_WINDOW {
+            CHUNK_HEAD.saturating_add(leb_len(new_st))
+        } else {
+            0
+        };
+        st_add.saturating_add(val_add).saturating_add(flush_meta)
+    }
+
+    fn adds_new(backfill_nulls: usize, st_add: usize, val_add: usize) -> usize {
+        let new_st = backfill_nulls.saturating_add(st_add);
+        let flush_meta = if new_st.saturating_add(val_add) >= LZ4_WINDOW {
+            CHUNK_HEAD.saturating_add(leb_len(new_st))
+        } else {
+            0
+        };
+        COLUMN_HEAD
+            .saturating_add(new_st)
+            .saturating_add(val_add)
+            .saturating_add(flush_meta)
+    }
+
+    fn push_value(&mut self, st: u64, st_len: usize, val: &[u8]) {
+        push_sqlite_varint(&mut self.st_buf, st);
+        self.val_buf.extend_from_slice(val);
+        self.st_len = self.st_len.saturating_add(st_len);
+        self.val_len = self.val_len.saturating_add(val.len());
+        self.staged_rows = self.staged_rows.saturating_add(1);
+    }
+
+    fn push_nulls(&mut self, count: usize) {
+        if count > 0 {
+            self.st_buf
+                .resize(self.st_buf.len().saturating_add(count), 0);
+            self.st_len = self.st_len.saturating_add(count);
+            self.staged_rows = self.staged_rows.saturating_add(count);
+        }
+    }
+
+    fn pass_row(&mut self, st_add: usize, val_add: usize) {
+        self.st_len = self.st_len.saturating_add(st_add);
+        self.val_len = self.val_len.saturating_add(val_add);
+        self.staged_rows = self.staged_rows.saturating_add(1);
+        if self.st_len.saturating_add(self.val_len) >= LZ4_WINDOW {
+            self.st_len = 0;
+            self.val_len = 0;
+            self.staged_rows = 0;
+        }
+    }
+
+    fn pass_new(backfill_nulls: usize, st_add: usize, val_add: usize) -> Self {
+        let mut c = Self::default();
+        let new_st = backfill_nulls.saturating_add(st_add);
+        if new_st.saturating_add(val_add) < LZ4_WINDOW {
+            c.st_len = new_st;
+            c.val_len = val_add;
+            c.staged_rows = backfill_nulls.saturating_add(1);
+        }
+        c
+    }
+
+    fn build_raw(&self) -> Vec<u8> {
+        let total = leb_len(self.st_buf.len())
+            .saturating_add(self.st_buf.len())
+            .saturating_add(self.val_buf.len());
+        let mut raw = Vec::with_capacity(total);
+        push_leb(&mut raw, self.st_buf.len());
+        raw.extend_from_slice(&self.st_buf);
+        raw.extend_from_slice(&self.val_buf);
+        raw
+    }
+
+    fn clear_staging(&mut self) {
+        if self.st_buf.capacity() > LZ4_WINDOW {
+            self.st_buf = Vec::new();
+        } else {
+            self.st_buf.clear();
+        }
+        if self.val_buf.capacity() > LZ4_WINDOW {
+            self.val_buf = Vec::new();
+        } else {
+            self.val_buf.clear();
+        }
+        self.st_len = 0;
+        self.val_len = 0;
+        self.staged_rows = 0;
+    }
+
+    fn take_raw(&mut self) -> Vec<u8> {
+        let raw = self.build_raw();
+        self.clear_staging();
+        raw
+    }
+
+    fn flush_full(&mut self) -> usize {
+        if self.staged_rows == 0 || self.st_len.saturating_add(self.val_len) < LZ4_WINDOW {
+            return 0;
+        }
+        let staged_granted = self
+            .st_len
+            .saturating_add(self.val_len)
+            .saturating_add(CHUNK_HEAD)
+            .saturating_add(leb_len(self.st_len));
+        let raw = self.take_raw();
+        let chunk = Chunk::compress(raw);
+        let after = chunk.resident();
+        self.chunks.push(chunk);
+        staged_granted.saturating_sub(after)
+    }
+
+    fn compact(&mut self) -> usize {
+        if self.staged_rows == 0 {
+            return 0;
+        }
+        let staged_granted = self.st_len.saturating_add(self.val_len);
+        let chunk = Chunk::compress(self.build_raw());
+        let after = chunk.resident();
+        if after >= staged_granted {
+            return 0;
+        }
+        self.clear_staging();
+        self.chunks.push(chunk);
+        staged_granted.saturating_sub(after)
+    }
+
+    fn ends(&self) -> usize {
+        if self.staged_rows > 0 {
+            CHUNK_HEAD.saturating_add(leb_len(self.st_len))
+        } else {
+            0
+        }
+    }
+
+    fn done(mut self) -> ColumnStream {
+        if self.staged_rows > 0 {
+            let raw = self.take_raw();
+            self.chunks.push(Chunk::compress(raw));
+        }
+        self.chunks.shrink_to_fit();
+        ColumnStream {
+            chunks: self.chunks,
+        }
+    }
+}
+
+/// Incremental builder for the optional variable-arity LEB128 stream.
+#[derive(Default)]
+struct ArityBuilder {
+    chunks: Vec<Chunk>,
+    buf: Vec<u8>,
+    staged_len: usize,
+}
+
+impl ArityBuilder {
+    fn adds_bytes(&self, add: usize) -> usize {
+        let prev = self.staged_len;
+        let next = prev.saturating_add(add);
+        let flush_meta = if prev < LZ4_WINDOW && next >= LZ4_WINDOW {
+            CHUNK_HEAD
+        } else {
+            0
+        };
+        add.saturating_add(flush_meta)
+    }
+
+    fn push_value(&mut self, arity: usize) {
+        let len = leb_len(arity);
+        push_leb(&mut self.buf, arity);
+        self.staged_len = self.staged_len.saturating_add(len);
+    }
+
+    fn pass_bytes(&mut self, add: usize) {
+        self.staged_len = self.staged_len.saturating_add(add);
+        if self.staged_len >= LZ4_WINDOW {
+            self.staged_len = 0;
+        }
+    }
+
+    fn flush_full(&mut self) -> usize {
+        if self.staged_len < LZ4_WINDOW {
+            return 0;
+        }
+        let staged_granted = self.staged_len.saturating_add(CHUNK_HEAD);
+        let raw = std::mem::take(&mut self.buf);
+        self.staged_len = 0;
+        let chunk = Chunk::compress(raw);
+        let after = chunk.resident();
+        self.chunks.push(chunk);
+        staged_granted.saturating_sub(after)
+    }
+
+    fn compact(&mut self) -> usize {
+        if self.staged_len == 0 {
+            return 0;
+        }
+        let staged_granted = self.staged_len;
+        let chunk = Chunk::compress(self.buf.clone());
+        let after = chunk.resident();
+        if after >= staged_granted {
+            return 0;
+        }
+        self.buf = Vec::new();
+        self.staged_len = 0;
+        self.chunks.push(chunk);
+        staged_granted.saturating_sub(after)
+    }
+
+    fn ends(&self) -> usize {
+        if self.staged_len > 0 {
+            CHUNK_HEAD
+        } else {
+            0
+        }
+    }
+
+    fn done(mut self) -> Vec<Chunk> {
+        if self.staged_len > 0 {
+            let raw = std::mem::take(&mut self.buf);
+            self.chunks.push(Chunk::compress(raw));
+        }
+        self.chunks.shrink_to_fit();
+        self.chunks
+    }
+}
+
+/// Active build state for [`PackedMaking`]'s value payload.
+enum MakingPayload {
+    /// Column-major mode while every pushed row is a canonical SQLite record.
+    Columnar {
+        columns: Vec<ColumnBuilder>,
+        /// Common arity of all rows pushed so far, or `None` once arity varied.
+        uniform_arity: Option<usize>,
+        arities: ArityBuilder,
+        /// Equivalent row-major LEB128-prefixed byte length of rows pushed so far (used only if
+        /// a subsequent non-canonical row forces a fallback to [`MakingPayload::Opaque`]).
+        opaque_equiv: usize,
+        /// Exact bytes currently granted for this columnar payload (excluding keys/restarts/ends).
+        payload_granted: usize,
+    },
+    /// Row-major opaque mode (at least one pushed row was not a canonical SQLite record).
+    Opaque { values: Vec<u8> },
+}
+
+impl Default for MakingPayload {
+    fn default() -> Self {
+        Self::Columnar {
+            columns: Vec::new(),
+            uniform_arity: None,
+            arities: ArityBuilder::default(),
+            opaque_equiv: 0,
+            payload_granted: 0,
+        }
+    }
+}
+
 /// A [`Packed`] block made a row at a time.
 #[derive(Default)]
 pub struct PackedMaking {
     keys: Vec<u8>,
-    values: Vec<u8>,
+    payload: MakingPayload,
     restarts: Vec<(usize, usize)>,
     coding: Coding,
+    /// Deferred error from an in-flight fallback transition, surfaced by [`Making::done`].
+    error: Option<LimboError>,
+}
+
+impl PackedMaking {
+    /// Computes the exact payload byte delta for pushing a canonical SQLite record of `k` columns
+    /// into columnar state.
+    fn columnar_adds(
+        n: usize,
+        columns: &[ColumnBuilder],
+        uniform_arity: Option<usize>,
+        arities: &ArityBuilder,
+        row: &[u8],
+        k: usize,
+    ) -> usize {
+        let mut add = 0usize;
+        for_each_canonical_field(row, |c, _st, st_len, val| {
+            let delta = match columns.get(c) {
+                Some(col) => col.adds_row(st_len, val.len()),
+                None => ColumnBuilder::adds_new(n, st_len, val.len()),
+            };
+            add = add.saturating_add(delta);
+        });
+        // Existing columns past `k` receive a 1-byte NULL serial type (`0x00`).
+        for col in columns.get(k..).unwrap_or(&[]) {
+            add = add.saturating_add(col.adds_row(1, 0));
+        }
+        if n > 0 {
+            match uniform_arity {
+                Some(u) if u != k => {
+                    let arity_bytes = n.saturating_mul(leb_len(u)).saturating_add(leb_len(k));
+                    add = add
+                        .saturating_add(VEC_HEAD)
+                        .saturating_add(arities.adds_bytes(arity_bytes));
+                }
+                Some(_) => {}
+                None => {
+                    add = add.saturating_add(arities.adds_bytes(leb_len(k)));
+                }
+            }
+        }
+        add
+    }
 }
 
 impl Making<Packed> for PackedMaking {
     fn adds(&self, key: &[u8], row: &[u8]) -> usize {
-        self.coding
-            .entry_bytes(key)
-            .saturating_add(leb_len(row.len()))
-            .saturating_add(row.len())
+        let key_bytes = self.coding.entry_bytes(key);
+        let row_opaque = leb_len(row.len()).saturating_add(row.len());
+        match &self.payload {
+            MakingPayload::Opaque { .. } => key_bytes.saturating_add(row_opaque),
+            MakingPayload::Columnar {
+                columns,
+                uniform_arity,
+                arities,
+                opaque_equiv,
+                payload_granted,
+            } => match validate_canonical_record(row) {
+                Some(k) => key_bytes.saturating_add(Self::columnar_adds(
+                    self.coding.n,
+                    columns,
+                    *uniform_arity,
+                    arities,
+                    row,
+                    k,
+                )),
+                None => {
+                    let target = opaque_equiv.saturating_add(row_opaque);
+                    let extra = target.saturating_sub(*payload_granted);
+                    key_bytes.saturating_add(extra)
+                }
+            },
+        }
     }
+
     fn push(&mut self, key: &[u8], row: &[u8]) {
         let (shared, rest, restart) = self.coding.entry(key);
         if let Some(at) = restart {
@@ -516,51 +1384,534 @@ impl Making<Packed> for PackedMaking {
         push_leb(&mut self.keys, shared);
         push_leb(&mut self.keys, rest.len());
         self.keys.extend_from_slice(rest);
-        push_leb(&mut self.values, row.len());
-        self.values.extend_from_slice(row);
+        let n = self.coding.n;
+        let row_opaque = leb_len(row.len()).saturating_add(row.len());
+        let fallback_to_opaque = match &mut self.payload {
+            MakingPayload::Opaque { values } => {
+                push_leb(values, row.len());
+                values.extend_from_slice(row);
+                false
+            }
+            MakingPayload::Columnar {
+                columns,
+                uniform_arity,
+                arities,
+                opaque_equiv,
+                payload_granted,
+            } => match validate_canonical_record(row) {
+                Some(k) => {
+                    let add = Self::columnar_adds(n, columns, *uniform_arity, arities, row, k);
+                    *payload_granted = payload_granted.saturating_add(add);
+                    *opaque_equiv = opaque_equiv.saturating_add(row_opaque);
+                    while columns.len() < k {
+                        let mut col = ColumnBuilder::default();
+                        col.push_nulls(n);
+                        columns.push(col);
+                    }
+                    for_each_canonical_field(row, |c, st, st_len, val| {
+                        if let Some(col) = columns.get_mut(c) {
+                            col.push_value(st, st_len, val);
+                        }
+                    });
+                    for col in columns.get_mut(k..).unwrap_or(&mut []) {
+                        col.push_nulls(1);
+                    }
+                    if n == 0 {
+                        *uniform_arity = Some(k);
+                    } else {
+                        match *uniform_arity {
+                            Some(u) if u != k => {
+                                *uniform_arity = None;
+                                for _ in 0..n {
+                                    arities.push_value(u);
+                                }
+                                arities.push_value(k);
+                            }
+                            Some(_) => {}
+                            None => {
+                                arities.push_value(k);
+                            }
+                        }
+                    }
+                    false
+                }
+                None => true,
+            },
+        };
+        if fallback_to_opaque {
+            let prev = std::mem::replace(
+                &mut self.payload,
+                MakingPayload::Opaque { values: Vec::new() },
+            );
+            let mut values = Vec::new();
+            if let MakingPayload::Columnar {
+                columns,
+                uniform_arity,
+                arities,
+                opaque_equiv,
+                ..
+            } = prev
+            {
+                if n > 0 {
+                    values.reserve(opaque_equiv.saturating_add(row_opaque));
+                    let cols: Vec<ColumnStream> =
+                        columns.into_iter().map(ColumnBuilder::done).collect();
+                    let arity_chunks = uniform_arity.is_none().then(|| arities.done());
+                    if let Err(err) = reconstruct_columnar_into_opaque(
+                        n,
+                        &cols,
+                        arity_chunks.as_deref(),
+                        &mut values,
+                    ) {
+                        self.error.get_or_insert(err);
+                    }
+                }
+            }
+            push_leb(&mut values, row.len());
+            values.extend_from_slice(row);
+            self.payload = MakingPayload::Opaque { values };
+        }
         self.coding.advance(key);
     }
-    fn pass(&mut self, key: &[u8], _row: &[u8]) {
+
+    fn flush_full(&mut self) -> usize {
+        let MakingPayload::Columnar {
+            columns,
+            arities,
+            payload_granted,
+            ..
+        } = &mut self.payload
+        else {
+            return 0;
+        };
+        let mut saved = 0usize;
+        for col in columns {
+            saved = saved.saturating_add(col.flush_full());
+        }
+        saved = saved.saturating_add(arities.flush_full());
+        *payload_granted = payload_granted.saturating_sub(saved);
+        saved
+    }
+
+    fn compact(&mut self) -> usize {
+        let MakingPayload::Columnar {
+            columns,
+            arities,
+            payload_granted,
+            ..
+        } = &mut self.payload
+        else {
+            return 0;
+        };
+        let mut saved = 0usize;
+        for col in columns {
+            saved = saved.saturating_add(col.compact());
+        }
+        saved = saved.saturating_add(arities.compact());
+        *payload_granted = payload_granted.saturating_sub(saved);
+        saved
+    }
+
+    fn pass(&mut self, key: &[u8], row: &[u8]) {
+        let n = self.coding.n;
+        let row_opaque = leb_len(row.len()).saturating_add(row.len());
+        let to_opaque = match &mut self.payload {
+            MakingPayload::Opaque { .. } => false,
+            MakingPayload::Columnar {
+                columns,
+                uniform_arity,
+                arities,
+                opaque_equiv,
+                payload_granted,
+            } => match validate_canonical_record(row) {
+                Some(k) => {
+                    let add = Self::columnar_adds(n, columns, *uniform_arity, arities, row, k);
+                    *payload_granted = payload_granted.saturating_add(add);
+                    *opaque_equiv = opaque_equiv.saturating_add(row_opaque);
+                    let had = columns.len();
+                    for_each_canonical_field(row, |c, _st, st_len, val| {
+                        if let Some(col) = columns.get_mut(c) {
+                            col.pass_row(st_len, val.len());
+                        } else {
+                            columns.push(ColumnBuilder::pass_new(n, st_len, val.len()));
+                        }
+                    });
+                    for col in columns.get_mut(k..had).unwrap_or(&mut []) {
+                        col.pass_row(1, 0);
+                    }
+                    if n == 0 {
+                        *uniform_arity = Some(k);
+                    } else {
+                        match *uniform_arity {
+                            Some(u) if u != k => {
+                                *uniform_arity = None;
+                                let arity_bytes =
+                                    n.saturating_mul(leb_len(u)).saturating_add(leb_len(k));
+                                arities.pass_bytes(arity_bytes);
+                            }
+                            Some(_) => {}
+                            None => arities.pass_bytes(leb_len(k)),
+                        }
+                    }
+                    false
+                }
+                None => true,
+            },
+        };
+        if to_opaque {
+            self.payload = MakingPayload::Opaque { values: Vec::new() };
+        }
         self.coding.advance(key);
     }
+
     fn ends(&self) -> usize {
-        self.coding
+        let base = self
+            .coding
             .first
             .len()
             .saturating_add(self.coding.prev.len())
-            .saturating_add(VEC_HEAD.saturating_mul(PACKED_VECS))
+            .saturating_add(VEC_HEAD.saturating_mul(PACKED_VECS));
+        match &self.payload {
+            MakingPayload::Opaque { .. } => base,
+            MakingPayload::Columnar {
+                columns, arities, ..
+            } => {
+                let cols_end = columns
+                    .iter()
+                    .fold(0usize, |n, c| n.saturating_add(c.ends()));
+                base.saturating_add(cols_end).saturating_add(arities.ends())
+            }
+        }
     }
+
     fn len(&self) -> usize {
         self.coding.n
     }
+
     fn done(self) -> Result<Packed> {
         let Self {
             mut keys,
-            mut values,
+            payload,
             mut restarts,
             coding,
+            error,
         } = self;
+        if let Some(err) = error {
+            return Err(err);
+        }
         keys.shrink_to_fit();
-        values.shrink_to_fit();
         restarts.shrink_to_fit();
-        Ok(Packed {
+        let payload = match payload {
+            MakingPayload::Opaque { mut values } => {
+                values.shrink_to_fit();
+                Payload::Opaque(values)
+            }
+            MakingPayload::Columnar {
+                columns,
+                uniform_arity,
+                arities,
+                ..
+            } => {
+                let mut cols: Vec<ColumnStream> =
+                    columns.into_iter().map(ColumnBuilder::done).collect();
+                cols.shrink_to_fit();
+                let arity_chunks = if coding.n > 0 && uniform_arity.is_none() {
+                    Some(arities.done())
+                } else {
+                    None
+                };
+                Payload::Columnar {
+                    columns: cols,
+                    arities: arity_chunks,
+                }
+            }
+        };
+        Ok(Packed::from_parts(
             keys,
-            values,
-            n: coding.n,
-            first: coding.first,
-            last: coding.prev,
+            payload,
+            coding.n,
+            coding.first,
+            coding.prev,
             restarts,
-        })
+        ))
     }
 }
 
-/// The `Vec`s a [`Packed`] holds: its key and row columns, first and last keys, and restarts.
+/// The top-level `Vec`s a [`Packed`] holds: its key column, payload/column vector, first and last
+/// keys, and restarts.
 const PACKED_VECS: usize = 5;
 
-/// The restarts of the `n`-key front-coded column `keys`, each handed to `f` with its key's
-/// position: every entry the rule of [`Coding`] makes one that shares nothing. A column written
-/// before restarts were kept has none forced, and its entries that share nothing are restarts.
-fn restarts_of(keys: &[u8], n: usize, mut f: impl FnMut(usize, usize)) -> Result<()> {
+/// Streaming cursor decoding one column chunk at a time without inflating the whole column.
+struct ColumnCursor<'a> {
+    chunks: &'a [Chunk],
+    next_chunk: usize,
+    buf: Vec<u8>,
+    st_pos: usize,
+    st_end: usize,
+    val_pos: usize,
+    #[cfg(test)]
+    counter: Option<&'a std::sync::atomic::AtomicU64>,
+}
+
+impl<'a> ColumnCursor<'a> {
+    fn new(
+        stream: &'a ColumnStream,
+        #[cfg(test)] counter: Option<&'a std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        Self {
+            chunks: &stream.chunks,
+            next_chunk: 0,
+            buf: Vec::new(),
+            st_pos: 0,
+            st_end: 0,
+            val_pos: 0,
+            #[cfg(test)]
+            counter,
+        }
+    }
+
+    fn load_next_chunk(&mut self) -> Result<bool> {
+        if self.val_pos != self.buf.len() {
+            return Err(corrupt("column chunk has trailing unconsumed value bytes"));
+        }
+        let Some(chunk) = self.chunks.get(self.next_chunk) else {
+            return Ok(false);
+        };
+        self.next_chunk = self
+            .next_chunk
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        chunk.decompress_into(&mut self.buf)?;
+        #[cfg(test)]
+        if let Some(c) = self.counter {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut at = 0usize;
+        let st_len = read_leb(&self.buf, &mut at)?;
+        if st_len == 0 {
+            return Err(corrupt("empty column chunk serial types"));
+        }
+        let st_end = at
+            .checked_add(st_len)
+            .ok_or_else(|| corrupt("column chunk serial types overflow"))?;
+        if st_end > self.buf.len() {
+            return Err(corrupt("column chunk serial types past end"));
+        }
+        self.st_pos = at;
+        self.st_end = st_end;
+        self.val_pos = st_end;
+        Ok(true)
+    }
+
+    fn next_field(&mut self) -> Result<Option<(u64, &[u8])>> {
+        if self.st_pos == self.st_end && !self.load_next_chunk()? {
+            return Ok(None);
+        }
+        let hdr = self
+            .buf
+            .get(self.st_pos..self.st_end)
+            .ok_or_else(|| corrupt("column chunk header past end"))?;
+        let (st, st_len) = read_varint(hdr)?;
+        if !SerialType::u64_is_valid_serial_type(st) {
+            return Err(corrupt("reserved serial type in column chunk"));
+        }
+        self.st_pos = self
+            .st_pos
+            .checked_add(st_len)
+            .ok_or_else(|| corrupt("column chunk header overflow"))?;
+        let val_len =
+            serial_type_size(st).ok_or_else(|| corrupt("invalid serial type in column chunk"))?;
+        let val_end = self
+            .val_pos
+            .checked_add(val_len)
+            .ok_or_else(|| corrupt("column chunk value overflow"))?;
+        let val = self
+            .buf
+            .get(self.val_pos..val_end)
+            .ok_or_else(|| corrupt("column chunk value past end"))?;
+        self.val_pos = val_end;
+        Ok(Some((st, val)))
+    }
+
+    fn finish_eof(&mut self) -> Result<()> {
+        if self.st_pos != self.st_end
+            || self.val_pos != self.buf.len()
+            || self.next_chunk != self.chunks.len()
+        {
+            return Err(corrupt("column stream length does not match row count"));
+        }
+        Ok(())
+    }
+}
+
+/// Streaming cursor decoding LEB128 row arities one chunk at a time.
+struct ArityCursor<'a> {
+    chunks: &'a [Chunk],
+    next_chunk: usize,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a> ArityCursor<'a> {
+    fn new(chunks: &'a [Chunk]) -> Self {
+        Self {
+            chunks,
+            next_chunk: 0,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    fn next_arity(&mut self) -> Result<Option<usize>> {
+        if self.pos == self.buf.len() {
+            let Some(chunk) = self.chunks.get(self.next_chunk) else {
+                return Ok(None);
+            };
+            self.next_chunk = self
+                .next_chunk
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?;
+            chunk.decompress_into(&mut self.buf)?;
+            self.pos = 0;
+            if self.buf.is_empty() {
+                return Err(corrupt("empty arity chunk"));
+            }
+        }
+        Ok(Some(read_leb(&self.buf, &mut self.pos)?))
+    }
+
+    fn finish_eof(&self) -> Result<()> {
+        if self.pos != self.buf.len() || self.next_chunk != self.chunks.len() {
+            return Err(corrupt("arity stream length does not match row count"));
+        }
+        Ok(())
+    }
+}
+
+/// Reconstructs one canonical SQLite record from per-column `(serial_type, raw_bytes)` into `out`.
+fn assemble_canonical_record(fields: &[(u64, Vec<u8>)], out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
+    let st_bytes_len = fields
+        .iter()
+        .fold(0usize, |n, (st, _)| n.saturating_add(varint_len(*st)));
+    let header_size = calc_record_header_size(st_bytes_len)?;
+    let val_bytes_len = fields
+        .iter()
+        .fold(0usize, |n, (_, v)| n.saturating_add(v.len()));
+    out.reserve(header_size.saturating_add(val_bytes_len));
+    push_sqlite_varint(out, as_u64(header_size));
+    for (st, _) in fields {
+        push_sqlite_varint(out, *st);
+    }
+    for (_, v) in fields {
+        out.extend_from_slice(v);
+    }
+    Ok(())
+}
+
+/// Reconstructs canonical SQLite records row-by-row from per-column chunk streams and optional
+/// row arities, shared by [`reconstruct_columnar_into_opaque`] and [`Packed::rows`].
+struct ColumnarRowReader<'a> {
+    cursors: Vec<ColumnCursor<'a>>,
+    arity_cursor: Option<ArityCursor<'a>>,
+    width: usize,
+    fields: Vec<(u64, Vec<u8>)>,
+    row_buf: Vec<u8>,
+}
+
+impl<'a> ColumnarRowReader<'a> {
+    fn new(
+        columns: &'a [ColumnStream],
+        arities: Option<&'a [Chunk]>,
+        #[cfg(test)] counters: Option<&'a [std::sync::atomic::AtomicU64]>,
+    ) -> Self {
+        #[cfg(test)]
+        let cursors = columns
+            .iter()
+            .enumerate()
+            .map(|(c, s)| ColumnCursor::new(s, counters.and_then(|arr| arr.get(c))))
+            .collect();
+        #[cfg(not(test))]
+        let cursors = columns.iter().map(ColumnCursor::new).collect();
+        Self {
+            cursors,
+            arity_cursor: arities.map(ArityCursor::new),
+            width: columns.len(),
+            fields: Vec::with_capacity(columns.len()),
+            row_buf: Vec::new(),
+        }
+    }
+
+    fn next_row(&mut self) -> Result<&[u8]> {
+        let arity = match &mut self.arity_cursor {
+            Some(ac) => ac
+                .next_arity()?
+                .ok_or_else(|| corrupt("arity stream ended before row count"))?,
+            None => self.width,
+        };
+        if arity > self.width {
+            return Err(corrupt("row arity exceeds column count"));
+        }
+        self.fields.clear();
+        for (c, cur) in self.cursors.iter_mut().enumerate() {
+            let (st, val) = cur
+                .next_field()?
+                .ok_or_else(|| corrupt("column stream ended before row count"))?;
+            if c < arity {
+                self.fields.push((st, val.to_vec()));
+            } else if st != 0 {
+                return Err(corrupt("non-null value past row arity"));
+            }
+        }
+        assemble_canonical_record(&self.fields, &mut self.row_buf)?;
+        Ok(&self.row_buf)
+    }
+
+    fn finish_eof(mut self) -> Result<()> {
+        for cur in &mut self.cursors {
+            cur.finish_eof()?;
+        }
+        if let Some(ac) = self.arity_cursor {
+            ac.finish_eof()?;
+        }
+        Ok(())
+    }
+}
+
+/// Reconstructs all `n` rows from column streams into row-major LEB128-prefixed `out`.
+fn reconstruct_columnar_into_opaque(
+    n: usize,
+    columns: &[ColumnStream],
+    arities: Option<&[Chunk]>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    if columns.is_empty() {
+        for _ in 0..n {
+            push_leb(out, 1);
+            out.push(1);
+        }
+        return Ok(());
+    }
+    let mut reader = ColumnarRowReader::new(
+        columns,
+        arities,
+        #[cfg(test)]
+        None,
+    );
+    for _ in 0..n {
+        let row = reader.next_row()?;
+        push_leb(out, row.len());
+        out.extend_from_slice(row);
+    }
+    reader.finish_eof()
+}
+
+/// Returns the number of bytes consumed by reading `n` front-coded keys from `keys`, handing each
+/// restart's byte offset and row index to `f`.
+fn restarts_of_len(keys: &[u8], n: usize, mut f: impl FnMut(usize, usize)) -> Result<usize> {
     let mut at = 0usize;
     let mut last: Option<usize> = None;
     let mut prev = 0usize;
@@ -575,6 +1926,14 @@ fn restarts_of(keys: &[u8], n: usize, mut f: impl FnMut(usize, usize)) -> Result
             f(start, i);
         }
     }
+    Ok(at)
+}
+
+/// The restarts of the `n`-key front-coded column `keys`, each handed to `f` with its key's
+/// position: every entry the rule of [`Coding`] makes one that shares nothing. A column written
+/// before restarts were kept has none forced, and its entries that share nothing are restarts.
+fn restarts_of(keys: &[u8], n: usize, f: impl FnMut(usize, usize)) -> Result<()> {
+    restarts_of_len(keys, n, f)?;
     Ok(())
 }
 
@@ -592,9 +1951,82 @@ fn front_coded(shared: usize, rest: usize, prev: usize) -> Result<usize> {
         .ok_or_else(|| corrupt("a key longer than memory"))
 }
 
+/// Header slices and validated resident size returned by [`Packed::parse_v2`].
+struct V2Header<'a> {
+    n: usize,
+    keys: &'a [u8],
+    first: &'a [u8],
+    last: &'a [u8],
+    resident: usize,
+}
+
+/// Events emitted by [`Packed::parse_v2`] so [`Packed::known_size_v2`] and [`Packed::decode_v2`]
+/// share one zero-allocation boundary parser.
+enum V2Event<'a> {
+    Restart(usize, usize),
+    Opaque(&'a [u8]),
+    ColumnStart,
+    ColumnChunk(u8, &'a [u8]),
+    ArityChunk(u8, &'a [u8]),
+}
+
 impl Packed {
+    fn from_parts(
+        keys: Vec<u8>,
+        payload: Payload,
+        n: usize,
+        first: Vec<u8>,
+        last: Vec<u8>,
+        restarts: Vec<(usize, usize)>,
+    ) -> Self {
+        #[cfg(test)]
+        let column_decompressions = match &payload {
+            Payload::Columnar { columns, .. } => (0..columns.len())
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            Payload::Opaque(_) => Vec::new(),
+        };
+        Self {
+            keys,
+            payload,
+            n,
+            first,
+            last,
+            restarts,
+            #[cfg(test)]
+            column_decompressions,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn column_decompressions(&self, col: usize) -> u64 {
+        self.column_decompressions
+            .get(col)
+            .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn column_has_lz4(&self, col: usize) -> bool {
+        match &self.payload {
+            Payload::Columnar { columns, .. } => columns
+                .get(col)
+                .is_some_and(|s| s.chunks.iter().any(|c| matches!(c, Chunk::Lz4(_)))),
+            Payload::Opaque(_) => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn column_all_raw(&self, col: usize) -> bool {
+        match &self.payload {
+            Payload::Columnar { columns, .. } => columns.get(col).is_some_and(|s| {
+                !s.chunks.is_empty() && s.chunks.iter().all(|c| matches!(c, Chunk::Raw(_)))
+            }),
+            Payload::Opaque(_) => false,
+        }
+    }
+
     /// Each key in order, with its position, while `f` returns true.
-    fn keys(&self, f: &mut dyn FnMut(usize, &[u8]) -> Result<bool>) -> Result<()> {
+    fn keys(&self, f: &mut KeyVisit<'_>) -> Result<()> {
         let mut at = 0usize;
         let mut key: Vec<u8> = Vec::new();
         for i in 0..self.n {
@@ -611,21 +2043,55 @@ impl Packed {
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&PACKED_V2_TAG);
         push_leb(out, self.n);
         push_leb(out, self.keys.len());
-        push_leb(out, self.keys.len().saturating_add(self.values.len()));
         out.extend_from_slice(&self.keys);
-        out.extend_from_slice(&self.values);
         push_leb(out, self.first.len());
         out.extend_from_slice(&self.first);
         push_leb(out, self.last.len());
         out.extend_from_slice(&self.last);
+        match &self.payload {
+            Payload::Opaque(values) => {
+                out.push(0);
+                push_leb(out, values.len());
+                out.extend_from_slice(values);
+            }
+            Payload::Columnar { columns, arities } => {
+                out.push(1);
+                push_leb(out, columns.len());
+                for col in columns {
+                    push_leb(out, col.chunks.len());
+                    for chunk in &col.chunks {
+                        chunk.encode(out);
+                    }
+                }
+                match arities {
+                    None => out.push(0),
+                    Some(chunks) => {
+                        out.push(1);
+                        push_leb(out, chunks.len());
+                        for chunk in chunks {
+                            chunk.encode(out);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The bytes the block encoded at `at` keeps resident once decoded, read from its lengths and
-    /// its key column alone: what it is granted before it's decoded (AC-CB.1.1). `at` is left
-    /// where it was.
+    /// headers alone (validating every boundary and LZ4 chunk without inflating them): what it is
+    /// granted before it's decoded (AC-CB.1.1). `at` is left where it was.
     fn known_size(bytes: &[u8], at: usize) -> Result<usize> {
+        let end = at.checked_add(PACKED_V2_TAG.len());
+        if end.and_then(|e| bytes.get(at..e)) == Some(&PACKED_V2_TAG) {
+            return Self::known_size_v2(bytes, at);
+        }
+        Self::known_size_v1(bytes, at)
+    }
+
+    fn known_size_v1(bytes: &[u8], at: usize) -> Result<usize> {
         let mut at = at;
         let n = read_leb(bytes, &mut at)?;
         let values_at = read_leb(bytes, &mut at)?;
@@ -647,7 +2113,150 @@ impl Packed {
             .saturating_add(VEC_HEAD.saturating_mul(PACKED_VECS)))
     }
 
+    /// Zero-allocation boundary parser shared by [`Packed::known_size_v2`] and
+    /// [`Packed::decode_v2`]. Validates every length, key restart, column/chunk count, and raw/LZ4
+    /// chunk before handing events to `on_event`.
+    fn parse_v2<'a>(
+        bytes: &'a [u8],
+        at: &mut usize,
+        mut on_event: impl FnMut(V2Event<'a>) -> Result<()>,
+    ) -> Result<V2Header<'a>> {
+        if take(bytes, at, PACKED_V2_TAG.len())? != PACKED_V2_TAG {
+            return Err(corrupt("invalid v2 block tag"));
+        }
+        let n = read_leb(bytes, at)?;
+        let kl = read_leb(bytes, at)?;
+        let keys = take(bytes, at, kl)?;
+        let fl = read_leb(bytes, at)?;
+        let first = take(bytes, at, fl)?;
+        let ll = read_leb(bytes, at)?;
+        let last = take(bytes, at, ll)?;
+        let mut restarts = 0usize;
+        let mut restart_err: Option<LimboError> = None;
+        if restarts_of_len(keys, n, |pos, i| {
+            restarts = restarts.saturating_add(1);
+            if restart_err.is_none() {
+                if let Err(err) = on_event(V2Event::Restart(pos, i)) {
+                    restart_err = Some(err);
+                }
+            }
+        })? != keys.len()
+        {
+            return Err(corrupt("trailing bytes in key column"));
+        }
+        if let Some(err) = restart_err {
+            return Err(err);
+        }
+        let kind = *take(bytes, at, 1)?
+            .first()
+            .ok_or_else(|| corrupt("missing block payload kind"))?;
+        let payload_bytes = match kind {
+            0 => {
+                let vl = read_leb(bytes, at)?;
+                if n == 0 && vl != 0 {
+                    return Err(corrupt("empty opaque block with non-empty values"));
+                }
+                let values = take(bytes, at, vl)?;
+                on_event(V2Event::Opaque(values))?;
+                vl
+            }
+            1 => {
+                let col_count = read_leb(bytes, at)?;
+                if n == 0 && col_count != 0 {
+                    return Err(corrupt("empty block with nonzero column count"));
+                }
+                let max_cols = bytes
+                    .len()
+                    .saturating_sub(*at)
+                    .checked_div(MIN_COLUMN_WIRE_BYTES)
+                    .unwrap_or(0);
+                if col_count > max_cols {
+                    return Err(corrupt("column count exceeds remaining bytes"));
+                }
+                let mut total = 0usize;
+                for _ in 0..col_count {
+                    let chunk_count = read_leb(bytes, at)?;
+                    if chunk_count == 0 {
+                        return Err(corrupt("column with zero chunks in non-empty block"));
+                    }
+                    let max_chunks = bytes
+                        .len()
+                        .saturating_sub(*at)
+                        .checked_div(MIN_CHUNK_WIRE_BYTES)
+                        .unwrap_or(0);
+                    if chunk_count > max_chunks {
+                        return Err(corrupt("chunk count exceeds remaining bytes"));
+                    }
+                    on_event(V2Event::ColumnStart)?;
+                    total = total.saturating_add(COLUMN_HEAD);
+                    for _ in 0..chunk_count {
+                        let (tag, data) = Chunk::parse(bytes, at, true)?;
+                        total = total.saturating_add(CHUNK_HEAD).saturating_add(data.len());
+                        on_event(V2Event::ColumnChunk(tag, data))?;
+                    }
+                }
+                let has_arities = *take(bytes, at, 1)?
+                    .first()
+                    .ok_or_else(|| corrupt("missing arities flag"))?;
+                match has_arities {
+                    0 => {}
+                    1 => {
+                        if n == 0 || col_count == 0 {
+                            return Err(corrupt("arities present without columns"));
+                        }
+                        let chunk_count = read_leb(bytes, at)?;
+                        if chunk_count == 0 {
+                            return Err(corrupt("arities with zero chunks"));
+                        }
+                        let max_chunks = bytes
+                            .len()
+                            .saturating_sub(*at)
+                            .checked_div(MIN_CHUNK_WIRE_BYTES)
+                            .unwrap_or(0);
+                        if chunk_count > max_chunks {
+                            return Err(corrupt("arity chunk count exceeds remaining bytes"));
+                        }
+                        total = total.saturating_add(VEC_HEAD);
+                        for _ in 0..chunk_count {
+                            let (tag, data) = Chunk::parse(bytes, at, false)?;
+                            total = total.saturating_add(CHUNK_HEAD).saturating_add(data.len());
+                            on_event(V2Event::ArityChunk(tag, data))?;
+                        }
+                    }
+                    _ => return Err(corrupt("invalid arities flag")),
+                }
+                total
+            }
+            _ => return Err(corrupt("unknown block payload kind")),
+        };
+        let resident = kl
+            .saturating_add(payload_bytes)
+            .saturating_add(fl)
+            .saturating_add(ll)
+            .saturating_add(restarts.saturating_mul(RESTART))
+            .saturating_add(VEC_HEAD.saturating_mul(PACKED_VECS));
+        Ok(V2Header {
+            n,
+            keys,
+            first,
+            last,
+            resident,
+        })
+    }
+
+    fn known_size_v2(bytes: &[u8], mut at: usize) -> Result<usize> {
+        Ok(Self::parse_v2(bytes, &mut at, |_| Ok(()))?.resident)
+    }
+
     fn decode(bytes: &[u8], at: &mut usize) -> Result<Self> {
+        let end = at.checked_add(PACKED_V2_TAG.len());
+        if end.and_then(|e| bytes.get(*at..e)) == Some(&PACKED_V2_TAG) {
+            return Self::decode_v2(bytes, at);
+        }
+        Self::decode_v1(bytes, at)
+    }
+
+    fn decode_v1(bytes: &[u8], at: &mut usize) -> Result<Self> {
         let n = read_leb(bytes, at)?;
         let values_at = read_leb(bytes, at)?;
         let len = read_leb(bytes, at)?;
@@ -663,14 +2272,61 @@ impl Packed {
         let mut restarts = Vec::new();
         restarts_of(keys, n, |at, i| restarts.push((at, i)))?;
         restarts.shrink_to_fit();
-        Ok(Self {
-            keys: keys.to_vec(),
-            values: values.to_vec(),
+        Ok(Self::from_parts(
+            keys.to_vec(),
+            Payload::Opaque(values.to_vec()),
             n,
             first,
             last,
             restarts,
-        })
+        ))
+    }
+
+    fn decode_v2(bytes: &[u8], at: &mut usize) -> Result<Self> {
+        let mut restarts = Vec::new();
+        let mut opaque: Option<Vec<u8>> = None;
+        let mut columns: Vec<ColumnStream> = Vec::new();
+        let mut arities: Option<Vec<Chunk>> = None;
+        let hdr = Self::parse_v2(bytes, at, |ev| {
+            match ev {
+                V2Event::Restart(pos, i) => restarts.push((pos, i)),
+                V2Event::Opaque(v) => opaque = Some(v.to_vec()),
+                V2Event::ColumnStart => columns.push(ColumnStream { chunks: Vec::new() }),
+                V2Event::ColumnChunk(tag, data) => {
+                    if let Some(col) = columns.last_mut() {
+                        col.chunks.push(Chunk::from_parsed(tag, data)?);
+                    }
+                }
+                V2Event::ArityChunk(tag, data) => {
+                    arities
+                        .get_or_insert_with(Vec::new)
+                        .push(Chunk::from_parsed(tag, data)?);
+                }
+            }
+            Ok(())
+        })?;
+        restarts.shrink_to_fit();
+        let payload = match opaque {
+            Some(values) => Payload::Opaque(values),
+            None => {
+                for col in &mut columns {
+                    col.chunks.shrink_to_fit();
+                }
+                columns.shrink_to_fit();
+                if let Some(chunks) = &mut arities {
+                    chunks.shrink_to_fit();
+                }
+                Payload::Columnar { columns, arities }
+            }
+        };
+        Ok(Self::from_parts(
+            hdr.keys.to_vec(),
+            payload,
+            hdr.n,
+            hdr.first.to_vec(),
+            hdr.last.to_vec(),
+            restarts,
+        ))
     }
 
     /// Restart `r`'s key, written whole.
@@ -744,19 +2400,134 @@ impl Block for Packed {
         }
         Ok(end)
     }
+
     fn rows(&self, f: &mut RowVisit<'_>) -> Result<()> {
-        let mut vat = 0usize;
-        let bytes = &self.values;
-        self.keys(&mut |i, k| {
-            let len = read_leb(bytes, &mut vat)?;
-            let v = take(bytes, &mut vat, len)?;
-            f(i, k, v)
-        })
+        match &self.payload {
+            Payload::Opaque(bytes) => {
+                let mut vat = 0usize;
+                self.keys(&mut |i, k| {
+                    let len = read_leb(bytes, &mut vat)?;
+                    let v = take(bytes, &mut vat, len)?;
+                    f(i, k, v)
+                })
+            }
+            Payload::Columnar { columns, arities } => {
+                if self.n == 0 {
+                    return Ok(());
+                }
+                if columns.is_empty() {
+                    return self.keys(&mut |i, k| f(i, k, &[1]));
+                }
+                let mut reader = ColumnarRowReader::new(
+                    columns,
+                    arities.as_deref(),
+                    #[cfg(test)]
+                    Some(&self.column_decompressions),
+                );
+                let mut stopped = false;
+                self.keys(&mut |i, k| {
+                    let row = reader.next_row()?;
+                    let keep_going = f(i, k, row)?;
+                    if !keep_going {
+                        stopped = true;
+                    }
+                    Ok(keep_going)
+                })?;
+                if !stopped {
+                    reader.finish_eof()?;
+                }
+                Ok(())
+            }
+        }
     }
+
+    fn column_width(&self) -> Option<usize> {
+        match &self.payload {
+            Payload::Columnar { columns, .. } => Some(columns.len()),
+            Payload::Opaque(_) => None,
+        }
+    }
+
+    fn uniform_arity(&self) -> bool {
+        match &self.payload {
+            Payload::Columnar { arities, .. } => arities.is_none(),
+            Payload::Opaque(_) => false,
+        }
+    }
+
+    fn visit_keys(&self, f: &mut KeyVisit<'_>) -> Result<()> {
+        self.keys(f)
+    }
+
+    fn visit_column(&self, col: usize, f: &mut ColumnVisit<'_>) -> Result<bool> {
+        let Payload::Columnar { columns, .. } = &self.payload else {
+            return Ok(false);
+        };
+        let Some(stream) = columns.get(col) else {
+            return Ok(true);
+        };
+        let mut cursor = ColumnCursor::new(
+            stream,
+            #[cfg(test)]
+            self.column_decompressions.get(col),
+        );
+        for i in 0..self.n {
+            let (st, raw) = cursor
+                .next_field()?
+                .ok_or_else(|| corrupt("column stream ended before row count"))?;
+            let val = decode_column_value(st, raw)?;
+            f(i, val)?;
+        }
+        cursor.finish_eof()?;
+        Ok(true)
+    }
+
+    fn visit_arities(&self, f: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<bool> {
+        let Payload::Columnar { columns, arities } = &self.payload else {
+            return Ok(false);
+        };
+        match arities {
+            None => {
+                let width = columns.len();
+                for i in 0..self.n {
+                    f(i, width)?;
+                }
+            }
+            Some(chunks) => {
+                let mut cursor = ArityCursor::new(chunks);
+                for i in 0..self.n {
+                    let arity = cursor
+                        .next_arity()?
+                        .ok_or_else(|| corrupt("arity stream ended before row count"))?;
+                    if arity > columns.len() {
+                        return Err(corrupt("row arity exceeds column count"));
+                    }
+                    f(i, arity)?;
+                }
+                cursor.finish_eof()?;
+            }
+        }
+        Ok(true)
+    }
+
     fn resident(&self) -> usize {
+        let payload_bytes = match &self.payload {
+            Payload::Opaque(values) => values.len(),
+            Payload::Columnar { columns, arities } => {
+                let cols = columns
+                    .iter()
+                    .fold(0usize, |n, c| n.saturating_add(c.resident()));
+                let arity = arities.as_ref().map_or(0, |chunks| {
+                    chunks
+                        .iter()
+                        .fold(VEC_HEAD, |n, c| n.saturating_add(c.resident()))
+                });
+                cols.saturating_add(arity)
+            }
+        };
         self.keys
             .len()
-            .saturating_add(self.values.len())
+            .saturating_add(payload_bytes)
             .saturating_add(self.first.len())
             .saturating_add(self.last.len())
             .saturating_add(self.restarts.len().saturating_mul(RESTART))
@@ -801,8 +2572,10 @@ fn next_generation() -> u64 {
 
 impl<B: Block> Generation<B> {
     /// The generation of `rows` cut in blocks of `size`, read a row at a time: each row's bytes
-    /// taken from `room` before it is kept, and each block's ends before it is made; refused, what
-    /// it took goes back with the blocks made (AC-CB.1.2). With it, what it read.
+    /// taken from `room` before it is kept (compressing staged column chunks as they fill or on
+    /// budget pressure, and returning exact saved bytes when a block finishes), and each block's
+    /// ends before it is made; refused, what it took goes back with the blocks made (AC-CB.1.2).
+    /// With it, what it read.
     fn new(made: Ts, rows: &dyn Rows, size: usize, room: &Arc<dyn Source>) -> Result<(Self, Read)> {
         // Declared before the blocks, so the blocks go first when a refusal returns early.
         let mut grant = Grant::new(room.clone());
@@ -810,22 +2583,78 @@ impl<B: Block> Generation<B> {
         let mut making = B::Making::default();
         let mut read = Read::default();
         let size = size.max(1);
+        let mut block_granted = 0usize;
+        let finish_block = |mut making: B::Making,
+                            grant: &mut Grant,
+                            block_granted: &mut usize,
+                            blocks: &mut Vec<B>|
+         -> Result<()> {
+            let mut end = making.ends();
+            if let Err(err) = grant.take(end) {
+                if matches!(err, LimboError::MemoryBudget(_)) {
+                    // Compact staged chunks before giving up on the block's final overhead.
+                    let saved = making.compact();
+                    if saved > 0 {
+                        grant.give(saved);
+                        *block_granted = block_granted.saturating_sub(saved);
+                        end = making.ends();
+                        grant.take(end)?;
+                    } else {
+                        return Err(err);
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+            *block_granted = block_granted.saturating_add(end);
+            let block = making.done()?;
+            let actual = block.resident();
+            if actual < *block_granted {
+                grant.give(block_granted.saturating_sub(actual));
+            } else if actual > *block_granted {
+                grant.take(actual.saturating_sub(*block_granted))?;
+            }
+            *block_granted = 0;
+            blocks.push(block);
+            Ok(())
+        };
         rows.each(&mut |key, row| {
             read.add(key, row);
-            grant.take(making.adds(key, row))?;
+            let add = making.adds(key, row);
+            if let Err(err) = grant.take(add) {
+                if matches!(err, LimboError::MemoryBudget(_)) {
+                    let saved = making.compact();
+                    if saved > 0 {
+                        grant.give(saved);
+                        block_granted = block_granted.saturating_sub(saved);
+                        let retry_add = making.adds(key, row);
+                        grant.take(retry_add)?;
+                        block_granted = block_granted.saturating_add(retry_add);
+                    } else {
+                        return Err(err);
+                    }
+                } else {
+                    return Err(err);
+                }
+            } else {
+                block_granted = block_granted.saturating_add(add);
+            }
             making.push(key, row);
+            let saved = making.flush_full();
+            if saved > 0 {
+                grant.give(saved);
+                block_granted = block_granted.saturating_sub(saved);
+            }
             if making.len() >= size {
                 let full = std::mem::take(&mut making);
-                grant.take(full.ends())?;
-                blocks.push(full.done()?);
+                finish_block(full, &mut grant, &mut block_granted, &mut blocks)?;
             }
             Ok(())
         })?;
         // The rows past the last full block; an empty table's generation still has a block, for
         // its deltas to be filed under.
         if !making.is_empty() || blocks.is_empty() {
-            grant.take(making.ends())?;
-            blocks.push(making.done()?);
+            finish_block(making, &mut grant, &mut block_granted, &mut blocks)?;
         }
         let g = Self {
             grant,
@@ -1510,9 +3339,41 @@ impl Shelf for FileShelf {
     }
 }
 
-const SHELF_MAGIC: &[u8; 4] = b"ACC1";
+const SHELF_MAGIC_V1: &[u8; 4] = b"ACC1";
+const SHELF_MAGIC_V2: &[u8; 4] = b"ACC2";
 
 impl Columns<Packed> {
+    #[cfg(test)]
+    pub(crate) fn total_column_decompressions(&self, col: usize) -> u64 {
+        let st = self.state.read();
+        let sum = |g: &Option<Generation<Packed>>| {
+            g.as_ref().map_or(0u64, |gen| {
+                gen.blocks
+                    .iter()
+                    .fold(0u64, |n, b| n.saturating_add(b.column_decompressions(col)))
+            })
+        };
+        sum(&st.current).saturating_add(sum(&st.previous))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_column_has_lz4(&self, col: usize) -> bool {
+        self.state
+            .read()
+            .current
+            .as_ref()
+            .is_some_and(|g| g.blocks.iter().any(|b| b.column_has_lz4(col)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_column_all_raw(&self, col: usize) -> bool {
+        self.state
+            .read()
+            .current
+            .as_ref()
+            .is_some_and(|g| !g.blocks.is_empty() && g.blocks.iter().all(|b| b.column_all_raw(col)))
+    }
+
     /// Writes the current generation and its deltas, with every commit applied up to `ts` (call
     /// with the database's newest commit, none in flight: at a checkpoint or a close).
     pub fn persist(&self, ts: Ts, shelf: &dyn Shelf, now: u64) -> Result<()> {
@@ -1524,7 +3385,7 @@ impl Columns<Packed> {
         if st.behind.is_some() {
             return Ok(());
         }
-        let mut out = SHELF_MAGIC.to_vec();
+        let mut out = SHELF_MAGIC_V2.to_vec();
         out.extend_from_slice(&ts.to_le_bytes());
         out.extend_from_slice(&g.made.to_le_bytes());
         push_leb(&mut out, g.blocks.len());
@@ -1568,7 +3429,8 @@ impl Columns<Packed> {
             return Ok(None);
         };
         let mut at = 0usize;
-        if take(&bytes, &mut at, SHELF_MAGIC.len())? != SHELF_MAGIC {
+        let magic = take(&bytes, &mut at, SHELF_MAGIC_V2.len())?;
+        if magic != SHELF_MAGIC_V1 && magic != SHELF_MAGIC_V2 {
             return Err(corrupt("not a column copy's file"));
         }
         let u64_at = |at: &mut usize| -> Result<u64> {
@@ -1582,6 +3444,9 @@ impl Columns<Packed> {
         }
         let made = u64_at(&mut at)?;
         let n = read_leb(&bytes, &mut at)?;
+        if n > bytes.len().saturating_sub(at) {
+            return Err(corrupt("block count exceeds remaining bytes"));
+        }
         let mut grant = Grant::new(room.clone());
         let mut blocks = Vec::new();
         for _ in 0..n {
@@ -1598,18 +3463,26 @@ impl Columns<Packed> {
             delta_versions: 0,
         };
         let versions = read_leb(&bytes, &mut at)?;
+        if versions > bytes.len().saturating_sub(at) {
+            return Err(corrupt("delta version count exceeds remaining bytes"));
+        }
         for _ in 0..versions {
             let vts = u64_at(&mut at)?;
             let kl = read_leb(&bytes, &mut at)?;
             let key = take(&bytes, &mut at, kl)?.to_vec();
             let flag = take(&bytes, &mut at, 1)?;
-            let value = if flag == [1] {
-                let vl = read_leb(&bytes, &mut at)?;
-                Some(take(&bytes, &mut at, vl)?.to_vec())
-            } else {
-                None
+            let value = match flag {
+                [1] => {
+                    let vl = read_leb(&bytes, &mut at)?;
+                    Some(take(&bytes, &mut at, vl)?.to_vec())
+                }
+                [0] => None,
+                _ => return Err(corrupt("invalid delta presence flag")),
             };
             g.apply(vts, Change { key, value })?;
+        }
+        if at != bytes.len() {
+            return Err(corrupt("trailing bytes in column copy file"));
         }
         let copy = Self::new(feed, room);
         copy.state.write().current = Some(g);
@@ -2393,18 +4266,520 @@ mod tests {
                 restarts_of(keys, n, |_, _| {}),
                 Err(LimboError::Corrupt(_))
             ));
-            let block = Packed {
-                keys: keys.to_vec(),
-                values: Vec::new(),
+            let block = Packed::from_parts(
+                keys.to_vec(),
+                Payload::Opaque(Vec::new()),
                 n,
-                first: Vec::new(),
-                last: Vec::new(),
-                restarts: Vec::new(),
-            };
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
             assert!(matches!(
                 block.keys(&mut |_, _| Ok(true)),
                 Err(LimboError::Corrupt(_))
             ));
         }
+    }
+
+    /// W3C-2d (AC-CB.1.1, AC-CB.1.2, CLAUDE.md §2): a wide-row SQLite-record table (`body` 600B +
+    /// JSON `doc` + ints/floats) packed into `Packed` blocks shrinks >= 3x vs uncompressed
+    /// row-major bytes, returns exact saved bytes to `Grant` so `source.held() == resident()`,
+    /// round-trips losslessly through `scan` and `persist`/`reopen`, leaks 0 bytes on drop, and
+    /// leaks 0 bytes on mid-build `MemoryBudget` refusal.
+    #[test]
+    fn w3c2d_wide_rows_compress_columnar_and_return_exact_grant() {
+        use crate::storage::versioned::memory::Capped;
+        use crate::types::{ImmutableRecord, Value};
+
+        let n = 2_000i64;
+        let rows: Rowset = (0..n)
+            .map(|i| {
+                let mut key = i.to_be_bytes();
+                key[0] ^= 0x80;
+                let body = format!(
+                    "article-{:04}: {} {}",
+                    i % 32,
+                    "the quick brown fox jumps over the lazy dog; ".repeat(12),
+                    i % 17
+                );
+                let doc = format!(
+                    r#"{{"id":{},"grp":{},"status":"{}","tags":["alpha","beta","gamma"],"note":"{}"}}"#,
+                    i,
+                    i % 10,
+                    if i % 3 == 0 { "active" } else { "pending" },
+                    "payload-segment-".repeat(8),
+                );
+                let values = [
+                    Value::Null,
+                    Value::from_i64(i % 10),
+                    Value::from_f64((i % 997) as f64 * 0.01 + 0.1),
+                    Value::from_i64(i % 100),
+                    Value::from_text(body),
+                    Value::from_text(doc),
+                ];
+                let rec = ImmutableRecord::from_values(values.iter(), values.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                (key.to_vec(), rec)
+            })
+            .collect();
+
+        let uncompressed_values: usize = rows.iter().map(|(_, v)| leb_len(v.len()) + v.len()).sum();
+        let block = Packed::make(&rows).unwrap();
+        assert!(
+            block.resident() * 3 <= uncompressed_values,
+            "expected >= 3x compression on wide rows: resident={} uncompressed_values={}",
+            block.resident(),
+            uncompressed_values
+        );
+
+        let room = Arc::new(Capped::new(u64::MAX / 2));
+        let feed = Arc::new(Feed::new(7, room.clone(), Box::new(|| 0)));
+        let copy = Columns::<Packed>::new(feed, room.clone());
+        copy.rebuild(1, &rows, 0).unwrap();
+        assert_eq!(copy.blocks_resident(), block.resident());
+        assert_eq!(copy.granted(), copy.blocks_resident());
+        assert_eq!(room.held(), as_u64(copy.blocks_resident()));
+
+        let (got, counts) = copy.scan(1, &rows).unwrap();
+        assert_eq!(counts.fallbacks, 0);
+        assert_eq!(got, rows);
+
+        let shelf = MemShelf::default();
+        copy.persist(1, &shelf, 0).unwrap();
+        let room2 = Arc::new(Capped::new(u64::MAX / 2));
+        let feed2 = Arc::new(Feed::new(7, room2.clone(), Box::new(|| 0)));
+        let reopened = Columns::<Packed>::reopen(feed2, room2.clone(), &shelf, 1)
+            .unwrap()
+            .expect("reopen current");
+        assert_eq!(reopened.blocks_resident(), copy.blocks_resident());
+        assert_eq!(reopened.granted(), reopened.blocks_resident());
+        assert_eq!(room2.held(), as_u64(reopened.blocks_resident()));
+        let (got2, _) = reopened.scan(1, &rows).unwrap();
+        assert_eq!(got2, rows);
+
+        drop(reopened);
+        assert_eq!(room2.held(), 0);
+        drop(copy);
+        assert_eq!(room.held(), 0);
+
+        // Mid-build MemoryBudget refusals at multiple caps (pre-flush, post-flush, and near
+        // compressed resident) must return Err(MemoryBudget) and leak 0 bytes.
+        for cap in [
+            as_u64(block.resident() / 4),
+            as_u64(block.resident() / 2),
+            as_u64(block.resident().saturating_sub(1)),
+        ] {
+            let tight = Arc::new(Capped::new(cap));
+            let feed_tight = Arc::new(Feed::new(7, tight.clone(), Box::new(|| 0)));
+            let copy_tight = Columns::<Packed>::new(feed_tight, tight.clone());
+            let refused = copy_tight.rebuild(1, &rows, 0);
+            assert!(
+                matches!(refused, Err(LimboError::MemoryBudget(_))),
+                "expected MemoryBudget refusal at cap={cap}, got {refused:?}"
+            );
+            assert_eq!(tight.held(), 0, "refused build leaked bytes at cap={cap}");
+        }
+
+        // A budget strictly smaller than uncompressed row-major size (and smaller than
+        // Packed::bytes upper bound) still succeeds via flush_full/compact grant-return,
+        // holding exact compressed resident bytes and returning 0 on drop.
+        let half_uncompressed = as_u64(uncompressed_values / 2);
+        assert!(half_uncompressed < as_u64(Packed::bytes(&rows)));
+        let fitted = Arc::new(Capped::new(half_uncompressed));
+        let feed_fitted = Arc::new(Feed::new(7, fitted.clone(), Box::new(|| 0)));
+        let copy_fitted = Columns::<Packed>::new(feed_fitted, fitted.clone());
+        copy_fitted.rebuild(1, &rows, 0).unwrap();
+        assert_eq!(copy_fitted.granted(), copy_fitted.blocks_resident());
+        assert_eq!(fitted.held(), as_u64(copy_fitted.blocks_resident()));
+        assert_eq!(copy_fitted.scan(1, &rows).unwrap().0, rows);
+        drop(copy_fitted);
+        assert_eq!(fitted.held(), 0);
+    }
+
+    /// W3C-2d (CLAUDE.md §1, §6, `check-your-boundaries`): hostile/corrupt v2 wire headers,
+    /// truncated payloads, bogus 4 GiB uncompressed lengths, invalid LZ4 back-references, and
+    /// oversized column/chunk counts all return `Err(LimboError::Corrupt(_))` without panic or OOM.
+    #[test]
+    fn w3c2d_corrupt_lz4_headers_and_payloads_return_corrupt_without_oom() {
+        use crate::types::{ImmutableRecord, Value};
+
+        let rows: Rowset = (0..64i64)
+            .map(|i| {
+                let values = [
+                    Value::from_i64(i),
+                    Value::from_text(format!(
+                        "compressible-body-segment-{:02}-{}",
+                        i % 4,
+                        "abc".repeat(40)
+                    )),
+                ];
+                let rec = ImmutableRecord::from_values(values.iter(), values.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                (i.to_be_bytes().to_vec(), rec)
+            })
+            .collect();
+        let block = Packed::make(&rows).unwrap();
+        assert!(
+            block.column_has_lz4(1),
+            "wide text column must be LZ4-compressed"
+        );
+
+        let mut encoded = Vec::new();
+        block.encode(&mut encoded);
+        assert_eq!(Packed::known_size(&encoded, 0).unwrap(), block.resident());
+        let mut at = 0;
+        let roundtrip = Packed::decode(&encoded, &mut at).unwrap();
+        assert_eq!(at, encoded.len());
+        assert_eq!(roundtrip.resident(), block.resident());
+
+        // 1. Every truncation fails cleanly as Corrupt on both known_size and decode.
+        for cut in 0..encoded.len() {
+            assert!(
+                matches!(
+                    Packed::known_size(&encoded[..cut], 0),
+                    Err(LimboError::Corrupt(_))
+                ),
+                "known_size accepted truncation at {cut}"
+            );
+            assert!(
+                matches!(
+                    Packed::decode(&encoded[..cut], &mut 0),
+                    Err(LimboError::Corrupt(_))
+                ),
+                "decode accepted truncation at {cut}"
+            );
+        }
+
+        // Helper building a minimal v2 block header with 1 row and custom payload bytes.
+        let v2_prefix = || {
+            let mut out = PACKED_V2_TAG.to_vec();
+            push_leb(&mut out, 1); // n = 1
+                                   // keys: 1 key [0x01] -> shared=0, rest_len=1, byte=1
+            let keys = [0u8, 1, 1];
+            push_leb(&mut out, keys.len());
+            out.extend_from_slice(&keys);
+            push_leb(&mut out, 1);
+            out.push(1); // first
+            push_leb(&mut out, 1);
+            out.push(1); // last
+            out
+        };
+
+        // 2. Hostile LZ4 chunk with u32::MAX (4 GiB) declared uncompressed size -> Corrupt, no OOM.
+        {
+            let mut bad = v2_prefix();
+            bad.push(1); // kind = Columnar
+            push_leb(&mut bad, 1); // col_count = 1
+            push_leb(&mut bad, 1); // chunk_count = 1
+            bad.push(1); // enc = Lz4
+            let mut lz4_bomb = Vec::new();
+            lz4_bomb.extend_from_slice(&u32::MAX.to_le_bytes());
+            lz4_bomb.extend_from_slice(&[0x10, b'x']);
+            push_leb(&mut bad, lz4_bomb.len());
+            bad.extend_from_slice(&lz4_bomb);
+            bad.push(0); // has_arities = 0
+            assert!(matches!(
+                Packed::known_size(&bad, 0),
+                Err(LimboError::Corrupt(_))
+            ));
+            assert!(matches!(
+                Packed::decode(&bad, &mut 0),
+                Err(LimboError::Corrupt(_))
+            ));
+        }
+
+        // 3. LZ4 chunk claiming raw_len <= data.len() -> Corrupt.
+        {
+            let mut bad = v2_prefix();
+            bad.push(1);
+            push_leb(&mut bad, 1);
+            push_leb(&mut bad, 1);
+            bad.push(1); // Lz4
+            let mut small_raw = Vec::new();
+            small_raw.extend_from_slice(&4u32.to_le_bytes());
+            small_raw.extend_from_slice(&[0x40, 1, 2, 3, 4]);
+            push_leb(&mut bad, small_raw.len());
+            bad.extend_from_slice(&small_raw);
+            bad.push(0);
+            assert!(matches!(
+                Packed::decode(&bad, &mut 0),
+                Err(LimboError::Corrupt(_))
+            ));
+        }
+
+        // 4. LZ4 chunk with zero match offset / out-of-bounds offset / wrong decoded len -> Corrupt.
+        let bad_lz4_payloads: &[(&str, &[u8])] = &[
+            // raw_len = 20, token 0x10 (1 lit, 4 match), lit 'a', offset=0 (invalid!)
+            ("zero_offset", &[20, 0, 0, 0, 0x10, b'a', 0x00, 0x00]),
+            // raw_len = 20, token 0x10, lit 'a', offset=5 > out_pos=1 (invalid!)
+            ("oob_offset", &[20, 0, 0, 0, 0x10, b'a', 0x05, 0x00]),
+            // raw_len = 20, token 0x50 (5 literals), only 2 bytes follow (truncated!)
+            ("trunc_lit", &[20, 0, 0, 0, 0x50, b'a', b'b']),
+            // raw_len = 12, valid 1 lit + match(off=1, len=4) = 5 bytes != 12 (mismatch!)
+            ("len_mismatch", &[12, 0, 0, 0, 0x10, b'a', 0x01, 0x00]),
+            // raw_len = 20, valid match ending block without trailing literals (invalid per LZ4 spec!)
+            (
+                "trailing_match",
+                &[20, 0, 0, 0, 0x1f, b'a', 0x01, 0x00, 0x00],
+            ),
+            // truncated 4-byte size prefix
+            ("short_prefix", &[1, 2, 3]),
+        ];
+        for (name, payload) in bad_lz4_payloads {
+            let mut bad = v2_prefix();
+            bad.push(1);
+            push_leb(&mut bad, 1);
+            push_leb(&mut bad, 1);
+            bad.push(1); // Lz4
+            push_leb(&mut bad, payload.len());
+            bad.extend_from_slice(payload);
+            bad.push(0);
+            assert!(
+                matches!(Packed::decode(&bad, &mut 0), Err(LimboError::Corrupt(_))),
+                "bad lz4 case {name} must return Corrupt"
+            );
+            assert!(
+                matches!(Packed::known_size(&bad, 0), Err(LimboError::Corrupt(_))),
+                "known_size bad lz4 case {name} must return Corrupt"
+            );
+        }
+
+        // 5. Bogus huge col_count / chunk_count / unknown kind / unknown enc_tag /
+        // arities with zero columns / non-empty opaque payload on 0-row block -> Corrupt.
+        {
+            let mut bad_cols = v2_prefix();
+            bad_cols.push(1);
+            push_leb(&mut bad_cols, usize::MAX >> 2);
+            assert!(matches!(
+                Packed::decode(&bad_cols, &mut 0),
+                Err(LimboError::Corrupt(_))
+            ));
+
+            let mut bad_chunks = v2_prefix();
+            bad_chunks.push(1);
+            push_leb(&mut bad_chunks, 1);
+            push_leb(&mut bad_chunks, usize::MAX >> 2);
+            assert!(matches!(
+                Packed::decode(&bad_chunks, &mut 0),
+                Err(LimboError::Corrupt(_))
+            ));
+
+            let mut bad_kind = v2_prefix();
+            bad_kind.push(99);
+            assert!(matches!(
+                Packed::decode(&bad_kind, &mut 0),
+                Err(LimboError::Corrupt(_))
+            ));
+
+            let mut bad_enc = v2_prefix();
+            bad_enc.push(1);
+            push_leb(&mut bad_enc, 1);
+            push_leb(&mut bad_enc, 1);
+            bad_enc.push(7); // unknown encoding
+            push_leb(&mut bad_enc, 2);
+            bad_enc.extend_from_slice(&[1, 0]);
+            bad_enc.push(0);
+            assert!(matches!(
+                Packed::decode(&bad_enc, &mut 0),
+                Err(LimboError::Corrupt(_))
+            ));
+
+            // col_count = 0 with has_arities = 1 must be rejected.
+            let mut bad_zero_col_arities = v2_prefix();
+            bad_zero_col_arities.push(1); // Columnar
+            push_leb(&mut bad_zero_col_arities, 0); // col_count = 0
+            bad_zero_col_arities.push(1); // has_arities = 1
+            push_leb(&mut bad_zero_col_arities, 1); // 1 arity chunk
+            bad_zero_col_arities.push(0); // Raw
+            push_leb(&mut bad_zero_col_arities, 1);
+            bad_zero_col_arities.push(0);
+            assert!(matches!(
+                Packed::known_size(&bad_zero_col_arities, 0),
+                Err(LimboError::Corrupt(_))
+            ));
+            assert!(matches!(
+                Packed::decode(&bad_zero_col_arities, &mut 0),
+                Err(LimboError::Corrupt(_))
+            ));
+
+            // 0-row opaque block with non-empty values must be rejected.
+            let mut bad_empty_opaque = PACKED_V2_TAG.to_vec();
+            push_leb(&mut bad_empty_opaque, 0); // n = 0
+            push_leb(&mut bad_empty_opaque, 0); // keys len = 0
+            push_leb(&mut bad_empty_opaque, 0); // first len = 0
+            push_leb(&mut bad_empty_opaque, 0); // last len = 0
+            bad_empty_opaque.push(0); // Opaque
+            push_leb(&mut bad_empty_opaque, 1);
+            bad_empty_opaque.push(0xAA);
+            assert!(matches!(
+                Packed::known_size(&bad_empty_opaque, 0),
+                Err(LimboError::Corrupt(_))
+            ));
+            assert!(matches!(
+                Packed::decode(&bad_empty_opaque, &mut 0),
+                Err(LimboError::Corrupt(_))
+            ));
+        }
+
+        // 5b. Valid LZ4 wrapper around corrupt column internals (reserved serial type 10,
+        // truncated i64 value, or wrong row count) returns Corrupt on read without panic.
+        for (name, inner_raw) in [
+            ("reserved_st", {
+                let mut v = vec![64u8];
+                v.extend(std::iter::repeat_n(10u8, 64));
+                v
+            }),
+            ("truncated_i64", {
+                let mut v = vec![32u8];
+                v.extend(std::iter::repeat_n(6u8, 32));
+                v.extend_from_slice(&[0u8; 4]);
+                v
+            }),
+            ("extra_rows", {
+                let mut v = vec![64u8];
+                v.extend(std::iter::repeat_n(0u8, 64));
+                v
+            }),
+        ] {
+            let compressed = lz4_flex::block::compress_prepend_size(&inner_raw);
+            assert!(compressed.len() < inner_raw.len(), "{name} must compress");
+            let mut wire = v2_prefix();
+            wire.push(1);
+            push_leb(&mut wire, 1);
+            push_leb(&mut wire, 1);
+            wire.push(1); // Lz4
+            push_leb(&mut wire, compressed.len());
+            wire.extend_from_slice(&compressed);
+            wire.push(0);
+            let blk = Packed::decode(&wire, &mut 0).unwrap();
+            assert!(
+                matches!(
+                    blk.visit_column(0, &mut |_, _| Ok(())),
+                    Err(LimboError::Corrupt(_))
+                ),
+                "corrupt inner LZ4 case {name} must return Corrupt on visit_column"
+            );
+            assert!(
+                matches!(
+                    blk.rows(&mut |_, _, _| Ok(true)),
+                    Err(LimboError::Corrupt(_))
+                ),
+                "corrupt inner LZ4 case {name} must return Corrupt on rows"
+            );
+        }
+
+        // 6. Shelf with trailing junk bytes -> Corrupt.
+        let shelf = MemShelf::default();
+        let copy = Columns::<Packed>::new(
+            Arc::new(Feed::new(
+                0,
+                crate::storage::versioned::memory::capped(u64::MAX),
+                Box::new(|| 0),
+            )),
+            crate::storage::versioned::memory::machine(),
+        );
+        copy.rebuild(1, &rows, 0).unwrap();
+        copy.persist(1, &shelf, 0).unwrap();
+        let mut shelf_bytes = shelf.get().unwrap().unwrap();
+        shelf_bytes.push(0xAA);
+        shelf.put(&shelf_bytes).unwrap();
+        let feed2 = Arc::new(Feed::new(
+            0,
+            crate::storage::versioned::memory::capped(u64::MAX),
+            Box::new(|| 0),
+        ));
+        assert!(matches!(
+            Columns::<Packed>::reopen(
+                feed2,
+                crate::storage::versioned::memory::machine(),
+                &shelf,
+                1
+            ),
+            Err(LimboError::Corrupt(_))
+        ));
+    }
+
+    /// W3C-2d: variable-arity canonical SQLite records (0-col, 2-col, 5-col, late column addition)
+    /// and mid-block canonical-to-opaque transitions round-trip byte-for-byte with exact grant
+    /// accounting.
+    #[test]
+    fn w3c2d_variable_arity_and_mixed_canonical_opaque_roundtrip_and_budget() {
+        use crate::storage::versioned::memory::Capped;
+        use crate::types::{ImmutableRecord, Value};
+
+        // 1. Variable-arity SQLite records (0, 2, 4 columns mixed).
+        let mut var_rows: Rowset = Vec::new();
+        for i in 0..300i64 {
+            let rec = match i % 3 {
+                0 => vec![1u8], // 0-column canonical SQLite record
+                1 => ImmutableRecord::from_values(
+                    [Value::from_i64(i), Value::from_text(format!("s{i}"))].iter(),
+                    2,
+                )
+                .unwrap()
+                .get_payload()
+                .to_vec(),
+                _ => ImmutableRecord::from_values(
+                    [
+                        Value::from_i64(i),
+                        Value::Null,
+                        Value::from_f64(-0.0),
+                        Value::from_blob(vec![u8::try_from(i % 251).unwrap(); 16]),
+                    ]
+                    .iter(),
+                    4,
+                )
+                .unwrap()
+                .get_payload()
+                .to_vec(),
+            };
+            var_rows.push((i.to_be_bytes().to_vec(), rec));
+        }
+
+        let room = Arc::new(Capped::new(u64::MAX / 2));
+        let feed = Arc::new(Feed::new(3, room.clone(), Box::new(|| 0)));
+        let copy = Columns::<Packed>::new(feed, room.clone());
+        copy.rebuild(1, &var_rows, 0).unwrap();
+        assert_eq!(copy.granted(), copy.blocks_resident());
+        assert_eq!(room.held(), as_u64(copy.blocks_resident()));
+        let (got, _) = copy.scan(1, &var_rows).unwrap();
+        assert_eq!(got, var_rows);
+
+        let shelf = MemShelf::default();
+        copy.persist(1, &shelf, 0).unwrap();
+        let room2 = Arc::new(Capped::new(u64::MAX / 2));
+        let reopened = Columns::<Packed>::reopen(
+            Arc::new(Feed::new(3, room2.clone(), Box::new(|| 0))),
+            room2.clone(),
+            &shelf,
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reopened.scan(1, &var_rows).unwrap().0, var_rows);
+        assert_eq!(room2.held(), as_u64(reopened.blocks_resident()));
+        drop(reopened);
+        assert_eq!(room2.held(), 0);
+        drop(copy);
+        assert_eq!(room.held(), 0);
+
+        // 2. Canonical records followed by a non-canonical opaque row in the same block.
+        let mut mixed_rows = var_rows[..20].to_vec();
+        mixed_rows.push((999i64.to_be_bytes().to_vec(), vec![0xff, 0x00, 0x42, 0x99]));
+        let room3 = Arc::new(Capped::new(u64::MAX / 2));
+        let copy3 = Columns::<Packed>::new(
+            Arc::new(Feed::new(4, room3.clone(), Box::new(|| 0))),
+            room3.clone(),
+        );
+        copy3.rebuild(1, &mixed_rows, 0).unwrap();
+        assert_eq!(copy3.granted(), copy3.blocks_resident());
+        assert_eq!(room3.held(), as_u64(copy3.blocks_resident()));
+        assert_eq!(copy3.scan(1, &mixed_rows).unwrap().0, mixed_rows);
+        drop(copy3);
+        assert_eq!(room3.held(), 0);
     }
 }

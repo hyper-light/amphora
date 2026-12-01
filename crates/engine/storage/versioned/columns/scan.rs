@@ -29,9 +29,10 @@
 //! Values compare as SQLite orders them under the BINARY collation: NULL first, then integers and
 //! reals by value, then text bytewise, then blobs bytewise.
 
-use super::{as_u64, Block, Columns, Rows, Rowset};
+use super::{as_u64, Block, ColumnValue, Columns, Rows, Rowset};
 use crate::error::LimboError;
 use crate::numeric::Numeric;
+use crate::storage::versioned::cursor::key_rowid;
 use crate::storage::versioned::memory::Source;
 use crate::storage::versioned::version::Ts;
 use crate::sync::{Arc, Mutex};
@@ -149,11 +150,28 @@ impl Wanted {
     }
 }
 
+/// Schema transform applied to canonical SQLite records when projecting columns directly from a
+/// column-major [`Block`] without reconstructing whole row records.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordTransform<'a> {
+    /// Column index replaced with the row's key (`INTEGER PRIMARY KEY`).
+    pub rowid_alias: Option<usize>,
+    /// Column indices with REAL affinity whose integers widen to `Cell::Real`.
+    pub reals: &'a [usize],
+}
+
 /// How a row's bytes become its columns.
 pub trait Decode: Send + Sync {
     /// Row `row` (keyed `key`)'s columns into `out`, which comes empty: a cell for each column the
     /// row has, NULL for one not `wanted`, whose bytes need not be read.
     fn decode(&self, key: &[u8], row: &[u8], wanted: &Wanted, out: &mut Vec<Cell>) -> Result<()>;
+
+    /// If this decoder reads canonical SQLite records directly (optionally substituting a rowid
+    /// alias and/or widening integers in REAL-affinity columns), returns that transform so
+    /// column-major [`Block`]s can project and decompress only `wanted` columns.
+    fn record_transform(&self) -> Option<RecordTransform<'_>> {
+        None
+    }
 }
 
 /// Rows as SQLite record payloads, the format the engine writes a table's rows in.
@@ -179,6 +197,13 @@ impl Decode for Records {
             });
         }
         Ok(())
+    }
+
+    fn record_transform(&self) -> Option<RecordTransform<'_>> {
+        Some(RecordTransform {
+            rowid_alias: None,
+            reals: &[],
+        })
     }
 }
 
@@ -470,6 +495,324 @@ impl Vector {
     }
 }
 
+/// Allocates a validity bitmap of `total` bits with the leading `ones` bits set (`0..ones`).
+fn init_valid_all_ones(total: usize, ones: usize) -> Vec<u64> {
+    let mut words = vec![0u64; total.div_ceil(word_bits())];
+    let full = ones.checked_div(word_bits()).unwrap_or(0);
+    let rem = ones.checked_rem(word_bits()).unwrap_or(0);
+    for w in words.iter_mut().take(full) {
+        *w = u64::MAX;
+    }
+    if rem > 0 {
+        if let Some(w) = words.get_mut(full) {
+            if let Some(mask) = 1u64.checked_shl(u32::try_from(rem).unwrap_or(0)) {
+                *w = mask.saturating_sub(1);
+            }
+        }
+    }
+    words
+}
+
+fn set_valid_bit(words: &mut Vec<u64>, i: usize) {
+    let w = i.checked_div(word_bits()).unwrap_or(0);
+    let b = i.checked_rem(word_bits()).unwrap_or(0);
+    if w >= words.len() {
+        words.resize(w.saturating_add(1), 0);
+    }
+    if let (Some(word), Some(bit)) = (
+        words.get_mut(w),
+        u32::try_from(b).ok().and_then(|s| 1u64.checked_shl(s)),
+    ) {
+        *word |= bit;
+    }
+}
+
+fn valid_bit_in(words: &[u64], i: usize) -> bool {
+    let w = i.checked_div(word_bits()).unwrap_or(0);
+    let b = i.checked_rem(word_bits()).unwrap_or(0);
+    match (
+        words.get(w),
+        u32::try_from(b).ok().and_then(|s| 1u64.checked_shl(s)),
+    ) {
+        (Some(&word), Some(bit)) => word & bit != 0,
+        _ => false,
+    }
+}
+
+/// Active typed buffer inside [`VectorBuilder`].
+enum BuilderData {
+    AllNull,
+    Int(Vec<i64>),
+    Real(Vec<f64>),
+    Text { bytes: Vec<u8>, offsets: Vec<usize> },
+    Mixed(Vec<Cell>),
+}
+
+/// Builds a column's [`Vector`] and [`Summary`] directly from a stream of [`ColumnValue`]s in one
+/// pass without allocating per-row `Cell` or `String` buffers for typed columns.
+struct VectorBuilder {
+    expected_rows: usize,
+    real_affinity: bool,
+    data: BuilderData,
+    valid: Option<Vec<u64>>,
+    summary: Summary,
+    seen: usize,
+}
+
+impl VectorBuilder {
+    fn new(expected_rows: usize, real_affinity: bool) -> Self {
+        Self {
+            expected_rows,
+            real_affinity,
+            data: BuilderData::AllNull,
+            valid: None,
+            summary: Summary {
+                min: None,
+                max: None,
+                nulls: 0,
+            },
+            seen: 0,
+        }
+    }
+
+    fn update_summary_cell(&mut self, cell: &Cell) {
+        if self
+            .summary
+            .min
+            .as_ref()
+            .is_none_or(|m| order(cell, m) == Ordering::Less)
+        {
+            self.summary.min = Some(cell.clone());
+        }
+        if self
+            .summary
+            .max
+            .as_ref()
+            .is_none_or(|m| order(cell, m) == Ordering::Greater)
+        {
+            self.summary.max = Some(cell.clone());
+        }
+    }
+
+    fn update_summary_text(&mut self, text: &[u8]) {
+        let lt = match &self.summary.min {
+            None => true,
+            Some(Cell::Text(m)) => text < m.as_slice(),
+            Some(m) => order(&Cell::Text(text.to_vec()), m) == Ordering::Less,
+        };
+        if lt {
+            self.summary.min = Some(Cell::Text(text.to_vec()));
+        }
+        let gt = match &self.summary.max {
+            None => true,
+            Some(Cell::Text(m)) => text > m.as_slice(),
+            Some(m) => order(&Cell::Text(text.to_vec()), m) == Ordering::Greater,
+        };
+        if gt {
+            self.summary.max = Some(Cell::Text(text.to_vec()));
+        }
+    }
+
+    fn promote_to_mixed(&mut self) {
+        let seen = self.seen;
+        let valid = self.valid.as_deref();
+        let is_valid = |i: usize| valid.is_none_or(|w| valid_bit_in(w, i));
+        let prev = std::mem::replace(&mut self.data, BuilderData::AllNull);
+        let mut cells = Vec::with_capacity(self.expected_rows.max(seen.saturating_add(1)));
+        match prev {
+            BuilderData::AllNull => cells.resize(seen, Cell::Null),
+            BuilderData::Int(v) => {
+                for (i, x) in v.into_iter().enumerate() {
+                    cells.push(if is_valid(i) {
+                        Cell::Int(x)
+                    } else {
+                        Cell::Null
+                    });
+                }
+            }
+            BuilderData::Real(v) => {
+                for (i, x) in v.into_iter().enumerate() {
+                    cells.push(if is_valid(i) {
+                        Cell::Real(x)
+                    } else {
+                        Cell::Null
+                    });
+                }
+            }
+            BuilderData::Text { bytes, offsets } => {
+                for i in 0..seen {
+                    if !is_valid(i) {
+                        cells.push(Cell::Null);
+                    } else {
+                        let s = offsets
+                            .get(i)
+                            .zip(offsets.get(i.saturating_add(1)))
+                            .and_then(|(&a, &b)| bytes.get(a..b))
+                            .unwrap_or(&[]);
+                        cells.push(Cell::Text(s.to_vec()));
+                    }
+                }
+            }
+            BuilderData::Mixed(v) => cells = v,
+        }
+        self.data = BuilderData::Mixed(cells);
+    }
+
+    fn push(&mut self, value: ColumnValue<'_>) -> Result<()> {
+        let value = match value {
+            ColumnValue::Int(x) if self.real_affinity => ColumnValue::Real(x as f64),
+            other => other,
+        };
+        let i = self.seen;
+        match value {
+            ColumnValue::Null => {
+                self.summary.nulls = self.summary.nulls.saturating_add(1);
+                let total = self.expected_rows.max(i.saturating_add(1));
+                let words = self
+                    .valid
+                    .get_or_insert_with(|| init_valid_all_ones(total, i));
+                let need_words = total.div_ceil(word_bits());
+                if words.len() < need_words {
+                    words.resize(need_words, 0);
+                }
+                match &mut self.data {
+                    BuilderData::AllNull => {}
+                    BuilderData::Int(v) => v.push(0),
+                    BuilderData::Real(v) => v.push(0.0),
+                    BuilderData::Text { bytes, offsets } => offsets.push(bytes.len()),
+                    BuilderData::Mixed(v) => v.push(Cell::Null),
+                }
+            }
+            ColumnValue::Int(x) => {
+                if let Some(words) = &mut self.valid {
+                    set_valid_bit(words, i);
+                }
+                self.update_summary_cell(&Cell::Int(x));
+                match &mut self.data {
+                    BuilderData::AllNull => {
+                        let mut v = Vec::with_capacity(self.expected_rows.max(i.saturating_add(1)));
+                        v.resize(i, 0);
+                        v.push(x);
+                        self.data = BuilderData::Int(v);
+                    }
+                    BuilderData::Int(v) => v.push(x),
+                    BuilderData::Mixed(v) => v.push(Cell::Int(x)),
+                    _ => {
+                        self.promote_to_mixed();
+                        if let BuilderData::Mixed(v) = &mut self.data {
+                            v.push(Cell::Int(x));
+                        }
+                    }
+                }
+            }
+            ColumnValue::Real(x) => {
+                if let Some(words) = &mut self.valid {
+                    set_valid_bit(words, i);
+                }
+                self.update_summary_cell(&Cell::Real(x));
+                match &mut self.data {
+                    BuilderData::AllNull => {
+                        let mut v = Vec::with_capacity(self.expected_rows.max(i.saturating_add(1)));
+                        v.resize(i, 0.0);
+                        v.push(x);
+                        self.data = BuilderData::Real(v);
+                    }
+                    BuilderData::Real(v) => v.push(x),
+                    BuilderData::Mixed(v) => v.push(Cell::Real(x)),
+                    _ => {
+                        self.promote_to_mixed();
+                        if let BuilderData::Mixed(v) = &mut self.data {
+                            v.push(Cell::Real(x));
+                        }
+                    }
+                }
+            }
+            ColumnValue::Text(t) => {
+                if crate::types::validate_utf8(t).is_none() {
+                    return Err(LimboError::Corrupt(
+                        "TEXT value contains invalid UTF-8".into(),
+                    ));
+                }
+                if let Some(words) = &mut self.valid {
+                    set_valid_bit(words, i);
+                }
+                self.update_summary_text(t);
+                match &mut self.data {
+                    BuilderData::AllNull => {
+                        let mut offsets = Vec::with_capacity(
+                            self.expected_rows
+                                .max(i.saturating_add(1))
+                                .saturating_add(1),
+                        );
+                        offsets.resize(i.saturating_add(1), 0);
+                        let mut bytes = Vec::new();
+                        bytes.extend_from_slice(t);
+                        offsets.push(bytes.len());
+                        self.data = BuilderData::Text { bytes, offsets };
+                    }
+                    BuilderData::Text { bytes, offsets } => {
+                        bytes.extend_from_slice(t);
+                        offsets.push(bytes.len());
+                    }
+                    BuilderData::Mixed(v) => v.push(Cell::Text(t.to_vec())),
+                    _ => {
+                        self.promote_to_mixed();
+                        if let BuilderData::Mixed(v) = &mut self.data {
+                            v.push(Cell::Text(t.to_vec()));
+                        }
+                    }
+                }
+            }
+            ColumnValue::Blob(b) => {
+                if let Some(words) = &mut self.valid {
+                    set_valid_bit(words, i);
+                }
+                let cell = Cell::Blob(b.to_vec());
+                self.update_summary_cell(&cell);
+                if !matches!(self.data, BuilderData::Mixed(_)) {
+                    self.promote_to_mixed();
+                }
+                if let BuilderData::Mixed(v) = &mut self.data {
+                    v.push(cell);
+                }
+            }
+        }
+        self.seen = self.seen.saturating_add(1);
+        Ok(())
+    }
+
+    fn push_cell(&mut self, cell: &Cell) -> Result<()> {
+        match cell {
+            Cell::Null => self.push(ColumnValue::Null),
+            Cell::Int(x) => self.push(ColumnValue::Int(*x)),
+            Cell::Real(x) => self.push(ColumnValue::Real(*x)),
+            Cell::Text(t) => self.push(ColumnValue::Text(t)),
+            Cell::Blob(b) => self.push(ColumnValue::Blob(b)),
+        }
+    }
+
+    fn finish(self) -> (Vector, Summary) {
+        let valid = self.valid.map(|mut words| {
+            words.resize(self.seen.div_ceil(word_bits()), 0);
+            Valid {
+                words,
+                len: self.seen,
+            }
+        });
+        let data = match self.data {
+            BuilderData::AllNull => Data::Int(vec![0; self.seen]),
+            BuilderData::Int(v) => Data::Int(v),
+            BuilderData::Real(v) => Data::Real(v),
+            BuilderData::Text { bytes, offsets } => Data::Text {
+                bytes,
+                offsets: Offsets::of(offsets),
+            },
+            BuilderData::Mixed(v) => Data::Mixed(v),
+        };
+        (Vector { data, valid }, self.summary)
+    }
+}
+
 /// A column's min/max summary in one granule: its least and greatest value that isn't null (None
 /// when every value is null), and how many are null.
 #[derive(Clone, Debug, PartialEq)]
@@ -560,6 +903,313 @@ impl Granule {
             last: rows.last().map(|(k, _)| k.clone()).unwrap_or_default(),
             rows: rows.len(),
             keys,
+            columns,
+            summaries,
+        })
+    }
+
+    /// Builds a granule covering `wanted` from an untouched column-major `block`, reusing any
+    /// already-decoded `wanted` columns (and keys) from `kept` without cloning unrelated cached
+    /// columns or decompressing unreferenced columns.
+    fn project_untouched<B: Block>(
+        block: &B,
+        width: usize,
+        tx: RecordTransform<'_>,
+        kept: Option<&Granule>,
+        wanted: &Wanted,
+    ) -> Result<Granule> {
+        let n = block.len();
+        if n == 0 {
+            return Ok(Granule {
+                first: Vec::new(),
+                last: Vec::new(),
+                rows: 0,
+                keys: KeyColumn::default(),
+                columns: Vec::new(),
+                summaries: Vec::new(),
+            });
+        }
+        let keys = match kept {
+            Some(old) => old.keys.clone(),
+            None => {
+                let mut kc = KeyColumn::default();
+                block.visit_keys(&mut |_, k| {
+                    kc.push(k);
+                    Ok(true)
+                })?;
+                kc
+            }
+        };
+        let mut columns: Vec<Option<Vector>> = Vec::new();
+        columns.resize_with(width, || None);
+        let mut summaries: Vec<Option<Summary>> = vec![None; width];
+        let mut arities_cache: Option<Vec<usize>> = None;
+        for &c in &wanted.0 {
+            if c >= width {
+                continue;
+            }
+            if let Some(old) = kept {
+                if let (Some(Some(vec)), Some(Some(sum))) =
+                    (old.columns.get(c), old.summaries.get(c))
+                {
+                    if let Some(slot) = columns.get_mut(c) {
+                        *slot = Some(vec.clone());
+                    }
+                    if let Some(slot) = summaries.get_mut(c) {
+                        *slot = Some(sum.clone());
+                    }
+                    continue;
+                }
+            }
+            let real_affinity = tx.reals.contains(&c);
+            let mut vb = VectorBuilder::new(n, real_affinity);
+            if tx.rowid_alias == Some(c) {
+                if block.uniform_arity() {
+                    for i in 0..n {
+                        let k = keys.get(i).ok_or_else(|| {
+                            LimboError::Corrupt("column copy: missing key during projection".into())
+                        })?;
+                        vb.push(ColumnValue::Int(key_rowid(k)?))?;
+                    }
+                } else {
+                    let arities = match &arities_cache {
+                        Some(a) => a,
+                        None => {
+                            let mut a = Vec::with_capacity(n);
+                            block.visit_arities(&mut |_, ar| {
+                                a.push(ar);
+                                Ok(())
+                            })?;
+                            arities_cache.insert(a)
+                        }
+                    };
+                    for i in 0..n {
+                        if arities.get(i).copied().unwrap_or(0) > c {
+                            let k = keys.get(i).ok_or_else(|| {
+                                LimboError::Corrupt(
+                                    "column copy: missing key during projection".into(),
+                                )
+                            })?;
+                            vb.push(ColumnValue::Int(key_rowid(k)?))?;
+                        } else {
+                            vb.push(ColumnValue::Null)?;
+                        }
+                    }
+                }
+            } else {
+                block.visit_column(c, &mut |_, val| vb.push(val))?;
+            }
+            let (vec, sum) = vb.finish();
+            if let Some(slot) = columns.get_mut(c) {
+                *slot = Some(vec);
+            }
+            if let Some(slot) = summaries.get_mut(c) {
+                *slot = Some(sum);
+            }
+        }
+        let first = kept.map_or_else(|| block.first().to_vec(), |o| o.first.clone());
+        let last = kept.map_or_else(|| block.last().to_vec(), |o| o.last.clone());
+        Ok(Granule {
+            first,
+            last,
+            rows: n,
+            keys,
+            columns,
+            summaries,
+        })
+    }
+
+    /// Builds a granule for a touched column-major block (with deltas at `<= s` and/or queued
+    /// rows), decompressing ONLY the columns in `wanted` and merging deltas/queued rows in key
+    /// order without touching unreferenced columns.
+    fn project_touched<B: Block>(
+        g: &super::Generation<B>,
+        j: usize,
+        s: Ts,
+        skip: &BTreeSet<Vec<u8>>,
+        fresh: BTreeMap<Vec<u8>, Vec<u8>>,
+        dec: &dyn Decode,
+        wanted: &Wanted,
+    ) -> Result<Granule> {
+        let Some(block) = g.blocks.get(j) else {
+            return Ok(Granule {
+                first: Vec::new(),
+                last: Vec::new(),
+                rows: 0,
+                keys: KeyColumn::default(),
+                columns: Vec::new(),
+                summaries: Vec::new(),
+            });
+        };
+        let block_width = block.column_width().unwrap_or(0);
+        let Some(tx) = dec.record_transform() else {
+            return Err(LimboError::InternalError(
+                "column copy: projected touched scan requires record transform".into(),
+            ));
+        };
+        let n = block.len();
+        let block_arities: Option<Vec<usize>> = if block.uniform_arity() {
+            None
+        } else {
+            let mut a = Vec::with_capacity(n);
+            block.visit_arities(&mut |_, ar| {
+                a.push(ar);
+                Ok(())
+            })?;
+            Some(a)
+        };
+        let mut block_cols: Vec<(usize, Vec<Cell>)> = Vec::new();
+        for &c in &wanted.0 {
+            if c >= block_width || tx.rowid_alias == Some(c) {
+                continue;
+            }
+            let mut cells = Vec::with_capacity(n);
+            block.visit_column(c, &mut |_, val| {
+                cells.push(match val {
+                    ColumnValue::Null => Cell::Null,
+                    ColumnValue::Int(x) => Cell::Int(x),
+                    ColumnValue::Real(x) => Cell::Real(x),
+                    ColumnValue::Text(t) => Cell::Text(t.to_vec()),
+                    ColumnValue::Blob(b) => Cell::Blob(b.to_vec()),
+                });
+                Ok(())
+            })?;
+            block_cols.push((c, cells));
+        }
+
+        struct TouchedMerge<'a> {
+            dec: &'a dyn Decode,
+            wanted: &'a Wanted,
+            fresh: std::iter::Peekable<std::collections::btree_map::IntoIter<Vec<u8>, Vec<u8>>>,
+            keys: KeyColumn,
+            width: usize,
+            builders: Vec<(usize, VectorBuilder)>,
+            tmp: Vec<Cell>,
+        }
+        impl TouchedMerge<'_> {
+            fn emit_raw(&mut self, k: &[u8], v: &[u8]) -> Result<()> {
+                self.tmp.clear();
+                self.dec.decode(k, v, self.wanted, &mut self.tmp)?;
+                self.width = self.width.max(self.tmp.len());
+                self.keys.push(k);
+                for (c, vb) in &mut self.builders {
+                    vb.push_cell(self.tmp.get(*c).unwrap_or(&Cell::Null))?;
+                }
+                Ok(())
+            }
+            fn drain_fresh_before(&mut self, bound: Option<&[u8]>) -> Result<()> {
+                while let Some((fk, _)) = self.fresh.peek() {
+                    if bound.is_some_and(|b| fk.as_slice() >= b) {
+                        break;
+                    }
+                    if let Some((fk, fv)) = self.fresh.next() {
+                        self.emit_raw(&fk, &fv)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut merge = TouchedMerge {
+            dec,
+            wanted,
+            fresh: fresh.into_iter().peekable(),
+            keys: KeyColumn::default(),
+            width: 0,
+            builders: wanted
+                .0
+                .iter()
+                .map(|&c| (c, VectorBuilder::new(n, tx.reals.contains(&c))))
+                .collect(),
+            tmp: Vec::new(),
+        };
+        let mut deltas = g.block_deltas(j).peekable();
+        block.visit_keys(&mut |i, k| {
+            let mut own: Option<&super::Versions> = None;
+            while let Some(((_, pos, dk), versions)) = deltas.peek() {
+                if *pos > i || (*pos == i && dk.as_slice() > k) {
+                    break;
+                }
+                if *pos == i && dk.as_slice() == k {
+                    own = Some(*versions);
+                } else if !skip.contains(dk.as_slice()) {
+                    if let Some(Some(row)) = super::at(versions, s) {
+                        merge.drain_fresh_before(Some(dk.as_slice()))?;
+                        merge.emit_raw(dk, row)?;
+                    }
+                }
+                deltas.next();
+            }
+            if !skip.contains(k) {
+                match own.and_then(|v| super::at(v, s)) {
+                    Some(Some(row)) => {
+                        merge.drain_fresh_before(Some(k))?;
+                        merge.emit_raw(k, row)?;
+                    }
+                    Some(None) => {}
+                    None => {
+                        merge.drain_fresh_before(Some(k))?;
+                        let row_arity = block_arities
+                            .as_ref()
+                            .map_or(block_width, |a| a.get(i).copied().unwrap_or(0));
+                        merge.width = merge.width.max(row_arity);
+                        merge.keys.push(k);
+                        for (c, vb) in &mut merge.builders {
+                            if tx.rowid_alias == Some(*c) {
+                                if row_arity > *c {
+                                    vb.push(ColumnValue::Int(key_rowid(k)?))?;
+                                } else {
+                                    vb.push(ColumnValue::Null)?;
+                                }
+                            } else if let Some((_, col_cells)) =
+                                block_cols.iter().find(|(bc, _)| bc == c)
+                            {
+                                vb.push_cell(col_cells.get(i).unwrap_or(&Cell::Null))?;
+                            } else {
+                                vb.push(ColumnValue::Null)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+        for ((_, _, dk), versions) in deltas {
+            if !skip.contains(dk.as_slice()) {
+                if let Some(Some(row)) = super::at(versions, s) {
+                    merge.drain_fresh_before(Some(dk.as_slice()))?;
+                    merge.emit_raw(dk, row)?;
+                }
+            }
+        }
+        merge.drain_fresh_before(None)?;
+        let mut columns: Vec<Option<Vector>> = Vec::new();
+        columns.resize_with(merge.width, || None);
+        let mut summaries: Vec<Option<Summary>> = vec![None; merge.width];
+        for (c, vb) in merge.builders {
+            if c >= merge.width {
+                continue;
+            }
+            let (vec, sum) = vb.finish();
+            if let Some(slot) = columns.get_mut(c) {
+                *slot = Some(vec);
+            }
+            if let Some(slot) = summaries.get_mut(c) {
+                *slot = Some(sum);
+            }
+        }
+        let rows = merge.keys.len();
+        let first = merge.keys.get(0).map(<[u8]>::to_vec).unwrap_or_default();
+        let last = rows
+            .checked_sub(1)
+            .and_then(|i| merge.keys.get(i))
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+        Ok(Granule {
+            first,
+            last,
+            rows,
+            keys: merge.keys,
             columns,
             summaries,
         })
@@ -5292,6 +5942,8 @@ impl<B: Block> Columns<B> {
                 .block_deltas(j)
                 .any(|(_, versions)| versions.iter().any(|(ts, _)| *ts <= s));
             let held = queued.get(&j);
+            let block = g.blocks.get(j);
+            let tx = dec.record_transform();
             let granule = if !touched && held.is_none() {
                 match cache.get(g.id, j) {
                     Some(c) if c.covers(wanted) => {
@@ -5299,11 +5951,25 @@ impl<B: Block> Columns<B> {
                         c
                     }
                     kept => {
-                        let wants =
-                            kept.map_or_else(|| wanted.clone(), |c| c.decoded().with(wanted));
-                        let mut block_rows = Vec::new();
-                        g.scan_block(j, s, &skip, &mut block_rows)?;
-                        let made = Arc::new(Granule::build(&block_rows, dec, &wants)?);
+                        let made = match (block, tx) {
+                            (Some(b), Some(tx)) if b.column_width().is_some() => {
+                                let width = b.column_width().unwrap_or(0);
+                                Arc::new(Granule::project_untouched(
+                                    b,
+                                    width,
+                                    tx,
+                                    kept.as_deref(),
+                                    wanted,
+                                )?)
+                            }
+                            _ => {
+                                let wants = kept
+                                    .map_or_else(|| wanted.clone(), |c| c.decoded().with(wanted));
+                                let mut block_rows = Vec::new();
+                                g.scan_block(j, s, &skip, &mut block_rows)?;
+                                Arc::new(Granule::build(&block_rows, dec, &wants)?)
+                            }
+                        };
                         if !cache.put(g.id, &live, g.blocks.len(), j, made.clone()) {
                             src.uncached = src.uncached.saturating_add(1);
                         }
@@ -5312,20 +5978,37 @@ impl<B: Block> Columns<B> {
                     }
                 }
             } else {
-                let mut block_rows = Vec::new();
-                g.scan_block(j, s, &skip, &mut block_rows)?;
-                if let Some(keys) = held {
-                    let mut fresh = Vec::new();
-                    for key in keys {
-                        if let Some(v) = rows.get(key)? {
-                            fresh.push((key.clone(), v));
-                        }
-                    }
-                    block_rows.extend(fresh);
-                    block_rows.sort_by(|a, b| a.0.cmp(&b.0));
-                }
                 src.changed = src.changed.saturating_add(1);
-                Arc::new(Granule::build(&block_rows, dec, wanted)?)
+                match (block, tx) {
+                    (Some(b), Some(_)) if b.column_width().is_some() => {
+                        let mut fresh = BTreeMap::new();
+                        if let Some(keys) = held {
+                            for key in keys {
+                                if let Some(v) = rows.get(key)? {
+                                    fresh.insert(key.clone(), v);
+                                }
+                            }
+                        }
+                        Arc::new(Granule::project_touched(
+                            g, j, s, &skip, fresh, dec, wanted,
+                        )?)
+                    }
+                    _ => {
+                        let mut block_rows = Vec::new();
+                        g.scan_block(j, s, &skip, &mut block_rows)?;
+                        if let Some(keys) = held {
+                            let mut fresh = Vec::new();
+                            for key in keys {
+                                if let Some(v) = rows.get(key)? {
+                                    fresh.push((key.clone(), v));
+                                }
+                            }
+                            block_rows.extend(fresh);
+                            block_rows.sort_by(|a, b| a.0.cmp(&b.0));
+                        }
+                        Arc::new(Granule::build(&block_rows, dec, wanted)?)
+                    }
+                }
             };
             let rows = granule.rows;
             if rows > 0 {
@@ -7598,5 +8281,395 @@ mod tests {
         cache.keep_live(&copy);
         assert!(cache.get(first, 0).is_some());
         assert_eq!(room.held(), as_u64(cache.resident()));
+    }
+
+    /// W3C-2d: projected scan over a column-major LZ4 `Packed` block decompresses ONLY the
+    /// columns in `wanted` (0 decompressions for `COUNT(*)`, only the requested column for
+    /// single-column queries, only missing columns on cache widening, and untouched wide columns
+    /// even with active deltas/queued rows) while returning bit-for-bit identical values across
+    /// all SQLite/PG types (`NULL`, all int widths, `-0.0` / `+0.0` / subnormals / infinities,
+    /// UTF-8 text, incompressible random blobs stored raw, mixed types, and trailing NULLs).
+    #[test]
+    fn w3c2d_projected_scan_decompresses_only_wanted_columns_and_preserves_all_types() {
+        let db = Database::open(Arc::new(Simulated::new(71, 1).unwrap()), 4_000, 1, cmp).unwrap();
+        let feed = Arc::new(Feed::new(
+            0,
+            crate::storage::versioned::memory::capped(u64::MAX),
+            Box::new(|| 0),
+        ));
+        db.keep_columns(feed.clone()).unwrap();
+        let copy = Columns::<Packed>::new(feed, crate::storage::versioned::memory::machine());
+
+        let int_edges: [Option<i64>; 16] = [
+            None,
+            Some(0),
+            Some(1),
+            Some(-1),
+            Some(i64::from(i8::MIN)),
+            Some(i64::from(i8::MAX)),
+            Some(i64::from(i16::MIN)),
+            Some(i64::from(i16::MAX)),
+            Some(-8_388_608),
+            Some(8_388_607),
+            Some(i64::from(i32::MIN)),
+            Some(i64::from(i32::MAX)),
+            Some(-140_737_488_355_328),
+            Some(140_737_488_355_327),
+            Some(i64::MIN),
+            Some(i64::MAX),
+        ];
+        let real_edges: [Option<f64>; 10] = [
+            Some(-0.0),
+            Some(0.0),
+            Some(f64::from_bits(1)), // least positive subnormal
+            Some(-f64::from_bits(1)),
+            Some(f64::MAX),
+            Some(f64::MIN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(9_007_199_254_740_993.0),
+            None,
+        ];
+
+        let mut prng = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u64 = || {
+            prng ^= prng << 13;
+            prng ^= prng >> 7;
+            prng ^= prng << 17;
+            prng
+        };
+
+        let n = 400u32;
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        for k in 0..n {
+            let idx = usize::try_from(k).unwrap();
+            let c0 = match int_edges[idx % int_edges.len()] {
+                Some(v) => Value::from_i64(v),
+                None => Value::Null,
+            };
+            let c1 = match real_edges[idx % real_edges.len()] {
+                Some(v) => Value::from_f64(v),
+                None => Value::Null,
+            };
+            let c2 = match idx % 4 {
+                0 => Value::from_text(String::new()),
+                1 => Value::from_text(format!(
+                    "emoji-🚀-日本語-{:02}-{}",
+                    idx % 8,
+                    "wide-body-".repeat(60)
+                )),
+                2 => Value::Null,
+                _ => Value::from_text(format!(
+                    "ascii-row-{:03}-{}",
+                    idx % 16,
+                    "payload ".repeat(75)
+                )),
+            };
+            let c3 = Value::from_text(format!(
+                r#"{{"k":{},"kind":"{}","meta":"{}"}}"#,
+                k,
+                if k % 2 == 0 { "even" } else { "odd" },
+                "json-block-".repeat(20)
+            ));
+            // Incompressible random blob of varying length (high entropy) -> stored Raw.
+            let words = 32 + usize::try_from(next_u64() % 31).unwrap();
+            let mut rnd = Vec::with_capacity(words * 8);
+            for _ in 0..words {
+                rnd.extend_from_slice(&next_u64().to_le_bytes());
+            }
+            let c4 = Value::from_blob(rnd);
+            let c5 = match idx % 5 {
+                0 => Value::Null,
+                1 => Value::from_i64(i64::from(k) - 200),
+                2 => Value::from_f64(-0.0),
+                3 => Value::from_text(format!("mix-{k}")),
+                _ => Value::from_blob(vec![u8::try_from(k % 251).unwrap(); 7]),
+            };
+            // Variable arity: odd rows omit trailing col 6 (trailing NULL).
+            let rec = if k % 2 == 0 {
+                let vals = [c0, c1, c2, c3, c4, c5, Value::from_i64(i64::from(k) * 3)];
+                ImmutableRecord::from_values(vals.iter(), vals.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec()
+            } else {
+                let vals = [c0, c1, c2, c3, c4, c5];
+                ImmutableRecord::from_values(vals.iter(), vals.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec()
+            };
+            db.put(&mut d, &mut t, 0, &k.to_be_bytes(), &rec).unwrap();
+        }
+        db.commit(t, &mut d, db.lane(), false).unwrap();
+        rebuild(&db, &copy);
+
+        // Compressible wide text/JSON columns use LZ4; incompressible random blobs stay Raw.
+        assert!(copy.current_column_has_lz4(2), "wide body text must be LZ4");
+        assert!(copy.current_column_has_lz4(3), "JSON doc text must be LZ4");
+        assert!(
+            copy.current_column_all_raw(4),
+            "incompressible random blob must stay Raw"
+        );
+
+        let snap = db.snapshot().unwrap();
+        let at = At {
+            db: &db,
+            snap: &snap,
+        };
+        let all_rows = at.all().unwrap();
+        let cache = Cache::new(crate::storage::versioned::memory::machine());
+
+        // Helper comparing two Granules bit-for-bit (including -0.0 vs +0.0 via f64::to_bits).
+        let assert_granule_bit_eq = |got: &Granule, want: &Granule, label: &str| {
+            assert_eq!(got.rows, want.rows, "{label}: rows");
+            assert_eq!(got.first, want.first, "{label}: first");
+            assert_eq!(got.last, want.last, "{label}: last");
+            assert_eq!(got.keys, want.keys, "{label}: keys");
+            assert_eq!(got.columns.len(), want.columns.len(), "{label}: width");
+            for c in 0..want.columns.len() {
+                assert_eq!(got.summary(c), want.summary(c), "{label}: summary col {c}");
+                match (got.column(c), want.column(c)) {
+                    (None, None) => {}
+                    (Some(gv), Some(wv)) => {
+                        assert_eq!(gv.valid, wv.valid, "{label}: valid col {c}");
+                        for i in 0..want.rows {
+                            match (gv.cell(i), wv.cell(i)) {
+                                (Cell::Real(a), Cell::Real(b)) => {
+                                    assert_eq!(
+                                        a.to_bits(),
+                                        b.to_bits(),
+                                        "{label}: real bits col {c} row {i}"
+                                    );
+                                }
+                                (a, b) => assert_eq!(a, b, "{label}: cell col {c} row {i}"),
+                            }
+                        }
+                    }
+                    (g, w) => panic!("{label}: col {c} presence mismatch: {g:?} vs {w:?}"),
+                }
+            }
+        };
+
+        // 1. COUNT(*) (empty Wanted): ZERO value columns decompressed.
+        let (placed_empty, _) = copy
+            .granules(
+                snap.start,
+                &at,
+                &Records,
+                &cache,
+                &KeyRange::default(),
+                &Wanted::default(),
+            )
+            .unwrap();
+        assert_eq!(placed_empty.len(), 1);
+        for c in 0..7 {
+            assert_eq!(
+                copy.total_column_decompressions(c),
+                0,
+                "COUNT(*) must decompress zero columns (col {c})"
+            );
+        }
+
+        // 2. Projected scan of ONLY col 0 (ints): ONLY col 0 decompressed; cols 1..7 stay 0.
+        let w0 = Wanted::of([0]);
+        let (placed0, _) = copy
+            .granules(snap.start, &at, &Records, &cache, &KeyRange::default(), &w0)
+            .unwrap();
+        assert!(copy.total_column_decompressions(0) > 0);
+        for c in 1..7 {
+            assert_eq!(
+                copy.total_column_decompressions(c),
+                0,
+                "projected [0] must not touch col {c}"
+            );
+        }
+        let ref0 = Granule::build(&all_rows, &Records, &w0).unwrap();
+        assert_granule_bit_eq(&placed0[0].granule, &ref0, "projected [0]");
+
+        // 3. Widening cache to [0, 1] (reals incl. -0.0): ONLY col 1 decompressed; col 0 NOT
+        // re-decompressed, cols 2..7 stay 0!
+        let c0_before = copy.total_column_decompressions(0);
+        let w01 = Wanted::of([0, 1]);
+        let (placed01, _) = copy
+            .granules(
+                snap.start,
+                &at,
+                &Records,
+                &cache,
+                &KeyRange::default(),
+                &w01,
+            )
+            .unwrap();
+        assert_eq!(
+            copy.total_column_decompressions(0),
+            c0_before,
+            "widening must not re-decompress already cached col 0"
+        );
+        assert!(copy.total_column_decompressions(1) > 0);
+        for c in 2..7 {
+            assert_eq!(
+                copy.total_column_decompressions(c),
+                0,
+                "widening [0, 1] must not touch col {c}"
+            );
+        }
+        let ref01 = Granule::build(&all_rows, &Records, &w01).unwrap();
+        assert_granule_bit_eq(&placed01[0].granule, &ref01, "widened [0, 1]");
+
+        // 3b. Fresh cache: read wide col [2], then narrow col [0]. Cache widens to hold [0, 2]
+        // without re-decompressing col 2 or touching unrelated cols 1, 3..7.
+        let cache_w = Cache::new(crate::storage::versioned::memory::machine());
+        let w2 = Wanted::of([2]);
+        let (placed_w2, _) = copy
+            .granules(
+                snap.start,
+                &at,
+                &Records,
+                &cache_w,
+                &KeyRange::default(),
+                &w2,
+            )
+            .unwrap();
+        let ref2 = Granule::build(&all_rows, &Records, &w2).unwrap();
+        assert_granule_bit_eq(&placed_w2[0].granule, &ref2, "fresh [2]");
+        let c2_after_first = copy.total_column_decompressions(2);
+        let c3_before = copy.total_column_decompressions(3);
+        let (placed_w0, _) = copy
+            .granules(
+                snap.start,
+                &at,
+                &Records,
+                &cache_w,
+                &KeyRange::default(),
+                &w0,
+            )
+            .unwrap();
+        assert_granule_bit_eq(&placed_w0[0].granule, &ref0, "narrow [0] after [2]");
+        assert_eq!(
+            copy.total_column_decompressions(2),
+            c2_after_first,
+            "narrow [0] must not re-decompress cached col 2"
+        );
+        assert_eq!(copy.total_column_decompressions(3), c3_before);
+        // Subsequent query for [0, 2] is a pure cache hit (zero decompressions).
+        let c0_after = copy.total_column_decompressions(0);
+        let (_, src_hit) = copy
+            .granules(
+                snap.start,
+                &at,
+                &Records,
+                &cache_w,
+                &KeyRange::default(),
+                &Wanted::of([0, 2]),
+            )
+            .unwrap();
+        assert_eq!(src_hit.cached, 1);
+        assert_eq!(copy.total_column_decompressions(0), c0_after);
+        assert_eq!(copy.total_column_decompressions(2), c2_after_first);
+
+        // 4. Verify every remaining column (text, JSON, raw random blob, mixed, trailing NULLs)
+        // bit-for-bit against Granule::build.
+        let wall = Wanted::of(0..7);
+        let (placed_all, _) = copy
+            .granules(
+                snap.start,
+                &at,
+                &Records,
+                &cache,
+                &KeyRange::default(),
+                &wall,
+            )
+            .unwrap();
+        let ref_all = Granule::build(&all_rows, &Records, &wall).unwrap();
+        assert_granule_bit_eq(&placed_all[0].granule, &ref_all, "all columns [0..7]");
+        db.close_snapshot(snap);
+
+        // 5. Touched block with applied deltas + queued un-applied write: projecting [0] STILL
+        // does NOT decompress wide body/doc/blob columns (cols 2, 3, 4)!
+        let mut t = db.begin().unwrap();
+        let updated = ImmutableRecord::from_values(
+            [
+                Value::from_i64(777_777),
+                Value::from_f64(-0.0),
+                Value::from_text("delta-body"),
+            ]
+            .iter(),
+            3,
+        )
+        .unwrap()
+        .get_payload()
+        .to_vec();
+        db.put(&mut d, &mut t, 0, &5u32.to_be_bytes(), &updated)
+            .unwrap();
+        db.remove(&mut d, &mut t, 0, &6u32.to_be_bytes()).unwrap();
+        db.commit(t, &mut d, db.lane(), false).unwrap();
+        copy.catch_up(1).unwrap();
+
+        // Also leave one change queued (not caught up).
+        let mut t = db.begin().unwrap();
+        let queued_rec = ImmutableRecord::from_values([Value::from_i64(-999)].iter(), 1)
+            .unwrap()
+            .get_payload()
+            .to_vec();
+        db.put(&mut d, &mut t, 0, &500u32.to_be_bytes(), &queued_rec)
+            .unwrap();
+        db.commit(t, &mut d, db.lane(), false).unwrap();
+
+        let snap2 = db.snapshot().unwrap();
+        let at2 = At {
+            db: &db,
+            snap: &snap2,
+        };
+        let rows2 = at2.all().unwrap();
+        let body_before = copy.total_column_decompressions(2);
+        let doc_before = copy.total_column_decompressions(3);
+        let blob_before = copy.total_column_decompressions(4);
+        let (placed_touched, src_touched) = copy
+            .granules(
+                snap2.start,
+                &at2,
+                &Records,
+                &cache,
+                &KeyRange::default(),
+                &w0,
+            )
+            .unwrap();
+        assert_eq!(src_touched.changed, 1);
+        assert_eq!(
+            copy.total_column_decompressions(2),
+            body_before,
+            "touched projected [0] must not decompress body col 2"
+        );
+        assert_eq!(
+            copy.total_column_decompressions(3),
+            doc_before,
+            "touched projected [0] must not decompress doc col 3"
+        );
+        assert_eq!(
+            copy.total_column_decompressions(4),
+            blob_before,
+            "touched projected [0] must not decompress blob col 4"
+        );
+        let ref_touched = Granule::build(&rows2, &Records, &w0).unwrap();
+        assert_granule_bit_eq(&placed_touched[0].granule, &ref_touched, "touched [0]");
+        db.close_snapshot(snap2);
+
+        // 6. Invalid UTF-8 in a canonical SQLite TEXT column returns Corrupt on projected read.
+        // Header size 2, serial type 17 (TEXT of length (17 - 13) / 2 = 2), invalid UTF-8 [0xFF, 0xFE].
+        let bad_utf8_rows = vec![(0u32.to_be_bytes().to_vec(), vec![2u8, 17, 0xFF, 0xFE])];
+        let bad_blk = Packed::make(&bad_utf8_rows).unwrap();
+        let bad_res = Granule::project_untouched(
+            &bad_blk,
+            bad_blk.column_width().unwrap(),
+            Records.record_transform().unwrap(),
+            None,
+            &Wanted::of([0]),
+        );
+        assert!(
+            matches!(bad_res, Err(LimboError::Corrupt(_))),
+            "invalid UTF-8 TEXT column must return Corrupt, got {bad_res:?}"
+        );
     }
 }

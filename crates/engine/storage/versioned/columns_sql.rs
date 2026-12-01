@@ -43,8 +43,8 @@
 
 use super::blink::Descender;
 use super::columns::scan::{
-    Agg, Cache, Cell, Counts, Data, Decode, Filter, KeyRange, Op, Placed, Plan, Query, Records,
-    Sources, Wanted,
+    Agg, Cache, Cell, Counts, Data, Decode, Filter, KeyRange, Op, Placed, Plan, Query,
+    RecordTransform, Records, Sources, Wanted,
 };
 use super::columns::{as_u64, sized, Block, Columns, Feed, Packed, RowSink, Rows, Rowset};
 use super::columns_path::{self, CopyScan, OnCopy, Scanned};
@@ -795,6 +795,13 @@ impl Decode for SqlRows<'_> {
             }
         }
         Ok(())
+    }
+
+    fn record_transform(&self) -> Option<RecordTransform<'_>> {
+        Some(RecordTransform {
+            rowid_alias: self.rowid_alias,
+            reals: self.reals,
+        })
     }
 }
 
@@ -4360,5 +4367,117 @@ mod tests {
             Some(Value::Numeric(Numeric::Integer(n))) => *n,
             other => panic!("no root page: {other:?}"),
         }
+    }
+
+    /// W3C-2d: end-to-end SQL on a wide `COLUMNAR` table (`body` 600B + `doc` JSON + ints/reals):
+    /// `Packed` shrinks >= 3x vs raw table payload with `resident == granted`, projected OLAP
+    /// queries (`COUNT(*)`, `GROUP BY`, range `SUM`) NEVER decompress `body` or `doc` (even after
+    /// live `UPDATE`/`DELETE`/`INSERT` deltas), and every SQL query matches the row loop
+    /// bit-for-bit.
+    #[test]
+    fn w3c2d_sql_wide_table_shrinks_packed_and_projects_only_queried_columns() {
+        let (_a, on) = connect();
+        let (_b, off) = connect();
+        let ddl = "CREATE TABLE wide (id INTEGER PRIMARY KEY, grp INTEGER, price REAL, \
+                   qty INTEGER, body TEXT, doc TEXT)";
+        for (c, declared) in [(&on, true), (&off, false)] {
+            create(c, ddl, declared);
+            c.execute(
+                "INSERT INTO wide SELECT value, value % 10, (value % 997) * 0.01 + 0.1, \
+                 value % 100, \
+                 'article-' || (value % 32) || ':' || replace(hex(zeroblob(280)), '00', 'ab'), \
+                 '{\"id\":' || value || ',\"tag\":\"' || (value % 7) || '\",\"pad\":\"' \
+                 || replace(hex(zeroblob(110)), '00', 'xy') || '\"}' \
+                 FROM generate_series(1, 2000)",
+            )
+            .unwrap();
+        }
+        slow_rows(&on);
+
+        let q_count = "SELECT COUNT(*) FROM wide";
+        let q_group = "SELECT grp, COUNT(*), AVG(price), MAX(qty) FROM wide GROUP BY grp";
+        let q_range = "SELECT SUM(qty), MIN(id), MAX(id) FROM wide WHERE id BETWEEN 100 AND 1900";
+        let q_wide = "SELECT COUNT(body), MIN(body), MAX(doc) FROM wide";
+
+        // Warm copy via COUNT(*) (rent, buy, read): must never decompress any value column!
+        let want_count = rows(&off, q_count);
+        for _ in 0..3 {
+            assert_eq!(bits(&rows(&on, q_count)), bits(&want_count));
+        }
+        let tree = match rows(
+            &on,
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'wide'",
+        )
+        .first()
+        .and_then(|r| r.first())
+        {
+            Some(Value::Numeric(Numeric::Integer(n))) => tree_of(*n).unwrap(),
+            other => panic!("no wide root page: {other:?}"),
+        };
+        let table_copy = copies(&on).kept(tree).expect("wide copy kept");
+        let (resident, granted) = copies(&on).held();
+        assert_eq!(resident, granted, "granted must match compressed resident");
+        // Raw table payload is > 2000 * 800B = 1.6 MB; columnar LZ4 must be >= 3x smaller.
+        assert!(
+            resident * 3 <= 2_000 * 800,
+            "expected >= 3x shrink on wide SQL table: resident={resident}"
+        );
+        assert!(table_copy.columns.current_column_has_lz4(4));
+        assert!(table_copy.columns.current_column_has_lz4(5));
+        for c in 0..6 {
+            assert_eq!(
+                table_copy.columns.total_column_decompressions(c),
+                0,
+                "COUNT(*) must decompress zero columns (col {c})"
+            );
+        }
+
+        // Projected GROUP BY & range SUM over grp/price/qty/id: body (4) and doc (5) untouched!
+        assert_eq!(bits(&rows(&on, q_group)), bits(&rows(&off, q_group)));
+        assert_eq!(bits(&rows(&on, q_range)), bits(&rows(&off, q_range)));
+        assert!(table_copy.columns.total_column_decompressions(1) > 0);
+        assert!(table_copy.columns.total_column_decompressions(2) > 0);
+        assert!(table_copy.columns.total_column_decompressions(3) > 0);
+        assert_eq!(
+            table_copy.columns.total_column_decompressions(0),
+            0,
+            "INTEGER PRIMARY KEY id must read from keys without decompressing col 0"
+        );
+        assert_eq!(
+            table_copy.columns.total_column_decompressions(4),
+            0,
+            "body col 4 must not decompress for int/real queries"
+        );
+        assert_eq!(
+            table_copy.columns.total_column_decompressions(5),
+            0,
+            "doc col 5 must not decompress for int/real queries"
+        );
+
+        // Live deltas (UPDATE/DELETE/INSERT): projected query STILL never touches body or doc!
+        for c in [&on, &off] {
+            c.execute("UPDATE wide SET qty = qty + 5 WHERE id % 29 = 0")
+                .unwrap();
+            c.execute("DELETE FROM wide WHERE id % 37 = 0").unwrap();
+            c.execute("INSERT INTO wide VALUES (2001, 4, -0.0, 99, 'new-body', '{\"id\":2001}')")
+                .unwrap();
+        }
+        assert_eq!(bits(&rows(&on, q_group)), bits(&rows(&off, q_group)));
+        assert_eq!(
+            table_copy.columns.total_column_decompressions(4),
+            0,
+            "body col 4 must not decompress even on delta-touched block"
+        );
+        assert_eq!(
+            table_copy.columns.total_column_decompressions(5),
+            0,
+            "doc col 5 must not decompress even on delta-touched block"
+        );
+
+        // Query actually reading body & doc answers identically and decompresses them now.
+        assert_eq!(bits(&rows(&on, q_wide)), bits(&rows(&off, q_wide)));
+        assert!(table_copy.columns.total_column_decompressions(4) > 0);
+        assert!(table_copy.columns.total_column_decompressions(5) > 0);
+        assert!(copies(&on).counts().copy > 0);
     }
 }
