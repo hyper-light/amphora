@@ -265,7 +265,11 @@ impl BufferPool {
             .unwrap_or_else(|| Buffer::new_temporary(pools.wal_frame_size))
     }
 
-    /// Finalize the pool for `page_size`. Idempotent across concurrent callers.
+    /// Finalize the pool for `page_size`.
+    ///
+    /// Idempotent when called again with the same `page_size`; returns
+    /// [`LimboError::InvalidArgument`] if `page_size == 0` or if the pool was already finalized
+    /// with a different page size.
     pub fn finalize_with_page_size(&self, page_size: usize) -> crate::Result<()> {
         if page_size == 0 {
             return Err(LimboError::InvalidArgument(
@@ -273,6 +277,51 @@ impl BufferPool {
             ));
         }
         tracing::trace!("finalize page size called with size {page_size}");
+        if let Some(existing) = self.pools.get() {
+            Self::check_matching_page_size(existing, page_size)?;
+            Self::reinit_temp_buffer_cache(page_size);
+            tracing::trace!("Buffer pool already initialized, skipping finalize");
+            return Ok(());
+        }
+
+        let init_result = {
+            let _guard = self.init_lock.lock();
+            if let Some(existing) = self.pools.get() {
+                Self::check_matching_page_size(existing, page_size)
+            } else {
+                let initialized = self.build_pools(page_size)?;
+                if self.pools.set(initialized).is_err() {
+                    match self.pools.get() {
+                        Some(existing) => Self::check_matching_page_size(existing, page_size),
+                        None => Err(LimboError::InternalError(
+                            "BufferPool initialization state unexpectedly raced".into(),
+                        )),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        init_result?;
+        Self::reinit_temp_buffer_cache(page_size);
+        Ok(())
+    }
+
+    fn check_matching_page_size(
+        existing: &InitializedPools,
+        requested: usize,
+    ) -> crate::Result<()> {
+        if existing.db_page_size == requested {
+            Ok(())
+        } else {
+            Err(LimboError::InvalidArgument(format!(
+                "BufferPool already finalized with page_size {}, cannot re-finalize with {requested}",
+                existing.db_page_size
+            )))
+        }
+    }
+
+    fn reinit_temp_buffer_cache(page_size: usize) {
         if page_size != Self::DEFAULT_PAGE_SIZE {
             let _ = TEMP_BUFFER_CACHE.try_with(|cache| {
                 if let Ok(mut cache) = cache.try_borrow_mut() {
@@ -280,20 +329,6 @@ impl BufferPool {
                 }
             });
         }
-        if self.pools.get().is_some() {
-            tracing::trace!("Buffer pool already initialized, skipping finalize");
-            return Ok(());
-        }
-
-        let _guard = self.init_lock.lock();
-        if self.pools.get().is_some() {
-            tracing::trace!("Buffer pool already initialized, skipping finalize");
-            return Ok(());
-        }
-
-        let initialized = self.build_pools(page_size)?;
-        let _ = self.pools.set(initialized);
-        Ok(())
     }
 
     fn build_pools(&self, page_size: usize) -> crate::Result<InitializedPools> {
@@ -459,13 +494,16 @@ impl MappedBudget {
 /// Ownership protocol (eliminates alloc-vs-purge/munmap races by construction):
 /// 1. `active` holds unpurged slabs ready for immediate read/write; `alloc` accesses `active`
 ///    and claims a slot strictly while holding `state.read()` (or `state.write()`).
-/// 2. `on_slab_empty` removes a slab from `active` only under `state.write()` after re-verifying
+/// 2. `grow` serializes slow-path slab reactivation and VM allocation when `active` has no free
+///    slots, so a concurrent burst maps at most one slab instead of one per thread. Fast-path
+///    allocations and `on_slab_empty` never acquire `grow`; lock order is strictly `grow -> state`.
+/// 3. `on_slab_empty` removes a slab from `active` only under `state.write()` after re-verifying
 ///    `is_all_free()`. Once removed, no live `ArenaBuffer` or concurrent allocator can reach it,
 ///    so OS purging (`madvise` / `DiscardVirtualMemory`) and `munmap`/`VirtualFree` run outside
 ///    the lock with exclusive ownership.
-/// 3. `standby` holds at most one already-purged empty slab, invisible to `state.read()`.
+/// 4. `standby` holds at most one already-purged empty slab, invisible to `state.read()`.
 ///    Reactivation removes it from `standby` under `state.write()`, runs `arena::reactivate`
-///    exclusively outside the lock, claims a slot, and publishes it to `active`.
+///    exclusively outside `state`, claims a slot, and publishes it to `active`.
 #[derive(Debug)]
 struct SlabClass {
     slot_size: usize,
@@ -473,6 +511,9 @@ struct SlabClass {
     budget: Arc<MappedBudget>,
     /// Performance hint pointing at the lowest active slab index likely to hold a free slot.
     first_free_hint: AtomicUsize,
+    /// Serializes slow-path slab growth (standby reactivation or fresh VM slab mapping).
+    /// Lock order: always acquire `grow` before `state`.
+    grow: Mutex<()>,
     state: RwLock<SlabTable>,
     #[cfg(test)]
     standby_purges: AtomicUsize,
@@ -493,6 +534,7 @@ impl SlabClass {
             mapped_len,
             budget,
             first_free_hint: AtomicUsize::new(0),
+            grow: Mutex::new(()),
             state: RwLock::new(SlabTable::default()),
             #[cfg(test)]
             standby_purges: AtomicUsize::new(0),
@@ -506,7 +548,7 @@ impl SlabClass {
             return None;
         }
 
-        // Fast path: shared read lock over active slabs in first-fit order.
+        // Fast path: shared read lock over active slabs in first-fit order (never touches `grow`).
         {
             let table = self.state.read();
             if let Some(buf) = self.try_alloc_from_active(&table.active, len) {
@@ -514,7 +556,15 @@ impl SlabClass {
             }
         }
 
-        // Slow path: re-check active slabs under write lock, then take standby if available.
+        // Slow path: single-flight growth so concurrent callers on an empty or full class pack
+        // into the single slab reactivated or mapped by the first grower.
+        let _grow = self.grow.lock();
+        {
+            let table = self.state.read();
+            if let Some(buf) = self.try_alloc_from_active(&table.active, len) {
+                return Some(buf);
+            }
+        }
         let standby = {
             let mut table = self.state.write();
             if let Some(buf) = self.try_alloc_from_active(&table.active, len) {
@@ -523,33 +573,30 @@ impl SlabClass {
             table.standby.take()
         };
 
-        if let Some(slab) = standby {
+        let slab = if let Some(slab) = standby {
             // SAFETY: `slab` was removed from `table.standby` under `state.write()` and has not
             // been published to `table.active`; this thread owns it exclusively.
             unsafe { arena::reactivate(slab.base, slab.mapped_len) };
             #[cfg(test)]
             self.standby_reactivations.fetch_add(1, Ordering::Relaxed);
-            let buf = Slab::try_alloc(&slab, len)?;
+            slab
+        } else {
+            Slab::try_new_dynamic(
+                self.slot_size,
+                self.mapped_len,
+                Arc::clone(&self.budget),
+                Arc::downgrade(self),
+            )?
+        };
+
+        let buf = Slab::try_alloc(&slab, len)?;
+        {
             let mut table = self.state.write();
             let idx = table.active.len();
             slab.index_hint.store(idx, Ordering::Relaxed);
             table.active.push(slab);
             self.first_free_hint.fetch_min(idx, Ordering::Release);
-            return Some(buf);
         }
-
-        let slab = Slab::try_new_dynamic(
-            self.slot_size,
-            self.mapped_len,
-            Arc::clone(&self.budget),
-            Arc::downgrade(self),
-        )?;
-        let buf = Slab::try_alloc(&slab, len)?;
-        let mut table = self.state.write();
-        let idx = table.active.len();
-        slab.index_hint.store(idx, Ordering::Relaxed);
-        table.active.push(slab);
-        self.first_free_hint.fetch_min(idx, Ordering::Release);
         Some(buf)
     }
 
@@ -3126,5 +3173,240 @@ mod slab_pool_tests {
             0,
             "all slabs must unmap once both pool and surviving buffers drop"
         );
+    }
+
+    /// G1 + CLAUDE.md §2: A simultaneous cold-start burst, standby-reactivation burst, or
+    /// full-slab overflow burst from 16 threads packs into strictly one new slab instead of
+    /// mapping redundant parallel slabs.
+    #[test]
+    fn g1_concurrent_cold_burst_packs_into_single_slab() {
+        const THREADS: usize = 16;
+        const TRIALS: usize = 12;
+        const PAGE_SIZE: usize = 4096;
+
+        // Cold-start burst: 16 threads on a fresh pool must map strictly 1 slab on 12/12 trials.
+        let mut excess_trials = 0usize;
+        for trial in 0..TRIALS {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+            pool.finalize_with_page_size(PAGE_SIZE).unwrap();
+            let one_slab = pool.page_slab_mapped_len().unwrap();
+            assert_eq!(pool.mapped_bytes(), 0);
+            assert_eq!(pool.page_slab_counts(), (0, 0));
+
+            let barrier = std::sync::Barrier::new(THREADS);
+            let held: Vec<(u32, Buffer)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..THREADS)
+                    .map(|tid| {
+                        let pool = &pool;
+                        let barrier = &barrier;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let buf = pool.get_page();
+                            let tag = (trial * 100 + tid) as u32;
+                            fill_sentinel(buf.as_mut_slice(), tag);
+                            (tag, buf)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            assert_eq!(held.len(), THREADS);
+            let ptrs: HashSet<usize> = held.iter().map(|(_, b)| b.as_ptr() as usize).collect();
+            assert_eq!(
+                ptrs.len(),
+                THREADS,
+                "trial {trial}: all buffers must be distinct"
+            );
+            for (tag, buf) in &held {
+                assert!(buf.is_pooled() && !buf.is_heap());
+                assert_eq!(buf.len(), PAGE_SIZE);
+                verify_sentinel(buf.as_slice(), *tag);
+            }
+
+            if pool.mapped_bytes() > one_slab {
+                excess_trials += 1;
+            }
+            assert_eq!(
+                pool.mapped_bytes(),
+                one_slab,
+                "trial {trial}: 16 concurrent cold pages mapped {} B instead of one slab ({one_slab} B)",
+                pool.mapped_bytes()
+            );
+            assert_eq!(pool.page_slab_counts(), (1, 0));
+
+            drop(held);
+            assert_eq!(pool.mapped_bytes(), one_slab);
+            assert_eq!(pool.page_slab_counts(), (0, 1));
+        }
+        assert_eq!(excess_trials, 0);
+
+        // Standby-reactivation burst: 16 threads waking a purged standby slab reuse that single
+        // slab without mapping any additional slabs.
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+        pool.finalize_with_page_size(PAGE_SIZE).unwrap();
+        let one_slab = pool.page_slab_mapped_len().unwrap();
+        drop(pool.get_page());
+        assert_eq!(pool.page_slab_counts(), (0, 1));
+        assert_eq!(pool.mapped_bytes(), one_slab);
+
+        for round in 0..4usize {
+            let (_, reactivations_before) = pool.page_standby_counters();
+            let barrier = std::sync::Barrier::new(THREADS);
+            let held: Vec<Buffer> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        let pool = &pool;
+                        let barrier = &barrier;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            pool.get_page()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert!(held.iter().all(|b| b.is_pooled() && !b.is_heap()));
+            assert_eq!(
+                pool.mapped_bytes(),
+                one_slab,
+                "standby round {round}: concurrent reactivation mapped excess slabs"
+            );
+            assert_eq!(pool.page_slab_counts(), (1, 0));
+            assert_eq!(pool.page_standby_counters().1, reactivations_before + 1);
+            drop(held);
+            assert_eq!(pool.page_slab_counts(), (0, 1));
+        }
+
+        // Full-slab overflow burst: with slab 0 full (64 live pages), 16 concurrent threads map
+        // strictly 1 overflow slab (2 slabs total).
+        let base_slab: Vec<Buffer> = (0..DYNAMIC_SLAB_SLOTS).map(|_| pool.get_page()).collect();
+        assert_eq!(pool.page_slab_counts(), (1, 0));
+        let barrier = std::sync::Barrier::new(THREADS);
+        let overflow: Vec<Buffer> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let pool = &pool;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        pool.get_page()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(overflow.iter().all(|b| b.is_pooled() && !b.is_heap()));
+        assert_eq!(pool.mapped_bytes(), 2 * one_slab);
+        assert_eq!(pool.page_slab_counts(), (2, 0));
+        drop(overflow);
+        drop(base_slab);
+        assert_eq!(pool.mapped_bytes(), one_slab);
+        assert_eq!(pool.page_slab_counts(), (0, 1));
+    }
+
+    /// G1 + CLAUDE.md §3: `finalize_with_page_size` is idempotent for the finalized page size,
+    /// refuses conflicting page sizes with `InvalidArgument` (both sequentially and concurrently),
+    /// and never clobbers the thread-local `TEMP_BUFFER_CACHE` on a rejected call.
+    #[test]
+    fn g1_conflicting_finalize_with_page_size_is_refused() {
+        // Sequential contract + TLS `TEMP_BUFFER_CACHE` preservation on a dedicated thread.
+        std::thread::spawn(|| {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+
+            // Overflowing page size fails without finalizing the pool.
+            assert!(matches!(
+                pool.finalize_with_page_size(usize::MAX),
+                Err(LimboError::IntegerOverflow)
+            ));
+
+            pool.finalize_with_page_size(8192).unwrap();
+            // Same-size retry is idempotent.
+            pool.finalize_with_page_size(8192).unwrap();
+
+            // Prime TLS TEMP_BUFFER_CACHE with a marked 8192-byte temporary buffer.
+            let tmp = Buffer::new_temporary(8192);
+            tmp.as_mut_slice()[0] = 0x5A;
+            drop(tmp);
+
+            for conflicting in [512usize, 4096, 65536] {
+                assert!(
+                    matches!(
+                        pool.finalize_with_page_size(conflicting),
+                        Err(LimboError::InvalidArgument(_))
+                    ),
+                    "expected InvalidArgument for conflicting page_size={conflicting}"
+                );
+            }
+
+            // Rejected conflicting calls must not have clobbered TLS TEMP_BUFFER_CACHE.
+            let reused = Buffer::new_temporary(8192);
+            assert_eq!(
+                reused.as_slice()[0],
+                0x5A,
+                "rejected finalize_with_page_size clobbered TLS TEMP_BUFFER_CACHE"
+            );
+            drop(reused);
+
+            assert_eq!(pool.get_page().len(), 8192);
+            assert_eq!(pool.get_wal_frame().len(), 8192 + WAL_FRAME_HEADER_SIZE);
+        })
+        .join()
+        .unwrap();
+
+        // Concurrent race between conflicting page sizes (512 vs 65536): exactly one wins and
+        // matches `get_page()`/`get_wal_frame()`, the other is refused with `InvalidArgument`.
+        for trial in 0..16usize {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let pool = BufferPool::begin_init(&io, BufferPool::DEFAULT_ARENA_SIZE);
+            let barrier = std::sync::Barrier::new(2);
+            let results = std::thread::scope(|scope| {
+                [512usize, 65536usize]
+                    .map(|size| {
+                        let pool = &pool;
+                        let barrier = &barrier;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let res = pool.finalize_with_page_size(size);
+                            (size, res, pool.get_page().len(), pool.get_wal_frame().len())
+                        })
+                    })
+                    .map(|h| h.join().unwrap())
+            });
+
+            let ok_count = results.iter().filter(|(_, res, _, _)| res.is_ok()).count();
+            let invalid_arg_count = results
+                .iter()
+                .filter(|(_, res, _, _)| matches!(res, Err(LimboError::InvalidArgument(_))))
+                .count();
+            assert_eq!(
+                ok_count, 1,
+                "trial {trial}: expected exactly one winning finalize"
+            );
+            assert_eq!(
+                invalid_arg_count, 1,
+                "trial {trial}: expected exactly one InvalidArgument refusal"
+            );
+
+            let (win_size, _, win_page, win_frame) =
+                results.iter().find(|(_, res, _, _)| res.is_ok()).unwrap();
+            let (lose_size, _, lose_page, lose_frame) =
+                results.iter().find(|(_, res, _, _)| res.is_err()).unwrap();
+            assert_ne!(win_size, lose_size);
+            assert_eq!(*win_page, *win_size);
+            assert_eq!(*win_frame, *win_size + WAL_FRAME_HEADER_SIZE);
+            assert_eq!(*lose_page, *win_size);
+            assert_eq!(*lose_frame, *win_size + WAL_FRAME_HEADER_SIZE);
+
+            // Follow-up idempotent and conflicting calls behave consistently.
+            pool.finalize_with_page_size(*win_size).unwrap();
+            assert!(matches!(
+                pool.finalize_with_page_size(*lose_size),
+                Err(LimboError::InvalidArgument(_))
+            ));
+        }
     }
 }
