@@ -1438,6 +1438,106 @@ mod tests {
     use crate::storage::versioned::disk::Simulated;
     use std::collections::BTreeMap;
 
+    /// The rows `sql` returns on `conn`.
+    fn sql_rows(conn: &Arc<crate::Connection>, sql: &str) -> Vec<Vec<crate::Value>> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let mut out = Vec::new();
+        stmt.run_with_row_callback(|row| {
+            out.push(row.get_values().cloned().collect());
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    /// W3C-2c, AC-NS.2.1, CLAUDE.md §2: rows committed on a connection whose B-trees are on the
+    /// versioned storage, then `PRAGMA wal_checkpoint(TRUNCATE)`, as the bench's settle runs it.
+    /// Expect: the pragma's one row, not busy; the redo log cut to nothing and no page left dirty;
+    /// every page buffer let go (no statement latches one); then every row read back as committed,
+    /// its pages read in again from the data file.
+    #[test]
+    fn w3c2c_wal_checkpoint_truncate_checkpoints_the_versioned_storage_and_lets_its_clean_pages_go()
+    {
+        let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::MemoryIO::new());
+        let db =
+            crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
+            .unwrap();
+        let wide = "x".repeat(PAGE_SIZE / 8);
+        let n = 64i64;
+        for i in 0..n {
+            conn.execute(format!("INSERT INTO t VALUES ({i}, '{wide}')"))
+                .unwrap();
+        }
+        let storage = conn.versioned_storage().unwrap();
+        let vdb = storage.db();
+        assert!(vdb.redo.logged() > 0);
+        assert!(vdb.v.pool.held().pages > 0);
+        let got = sql_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0][0], crate::Value::from_i64(0));
+        assert_eq!(vdb.redo.logged(), 0);
+        assert_eq!(vdb.v.pool.held().pages, 0);
+        let count = sql_rows(&conn, "SELECT count(*), sum(length(s)) FROM t");
+        let width = i64::try_from(wide.len()).unwrap();
+        assert_eq!(
+            count,
+            vec![vec![
+                crate::Value::from_i64(n),
+                crate::Value::from_i64(n * width)
+            ]]
+        );
+    }
+
+    /// W3C-2c, AC-NS.2.1, CLAUDE.md §2: rows committed on a versioned connection, then the API's
+    /// checkpoint ([`crate::Connection::checkpoint`]), `PASSIVE` and then `TRUNCATE`. Expect:
+    /// after `PASSIVE` the redo log cut to nothing and the pages kept; after `TRUNCATE` every page
+    /// buffer let go; then the rows read back as committed.
+    #[test]
+    fn w3c2c_connection_checkpoint_checkpoints_the_versioned_storage() {
+        let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::MemoryIO::new());
+        let db =
+            crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
+            .unwrap();
+        let wide = "y".repeat(PAGE_SIZE / 8);
+        let n = 64i64;
+        for i in 0..n {
+            conn.execute(format!("INSERT INTO t VALUES ({i}, '{wide}')"))
+                .unwrap();
+        }
+        let storage = conn.versioned_storage().unwrap();
+        let vdb = storage.db();
+        assert!(vdb.redo.logged() > 0);
+        let held = vdb.v.pool.held().pages;
+        assert!(held > 0);
+        conn.checkpoint(crate::CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+        assert_eq!(vdb.redo.logged(), 0);
+        assert_eq!(vdb.v.pool.held().pages, held);
+        conn.checkpoint(crate::CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+        assert_eq!(vdb.v.pool.held().pages, 0);
+        let width = i64::try_from(wide.len()).unwrap();
+        assert_eq!(
+            sql_rows(&conn, "SELECT count(*), sum(length(s)) FROM t"),
+            vec![vec![
+                crate::Value::from_i64(n),
+                crate::Value::from_i64(n * width)
+            ]]
+        );
+    }
+
     fn cmp() -> Comparator {
         Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
     }

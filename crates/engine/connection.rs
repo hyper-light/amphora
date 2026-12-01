@@ -3413,6 +3413,10 @@ impl Connection {
         // The guard also rejects new statements until the checkpoint finishes
         // and cleans up pager checkpoint state if we bail out mid-flight.
         let _checkpoint_guard = self.begin_explicit_checkpoint(self.pager.load().clone(), false)?;
+        // Amphora (W3C-2c, `AC-NS.2.1`): the main database's pages on the versioned storage.
+        if let Some(switch) = self.versioned_for(MAIN_DB_ID) {
+            switch.storage().checkpoint(mode)?;
+        }
         if let Some(mv_store) = self.mv_store().as_ref() {
             let mode = if self.experimental_mvcc_passive_checkpoint_enabled() {
                 assert!(

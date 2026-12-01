@@ -701,6 +701,14 @@ pub fn op_checkpoint(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
+    // Amphora (W3C-2c, `AC-NS.2.1`): a database on the versioned storage keeps its pages there,
+    // the pager only its header; its checkpoint runs once, as the instruction first runs (a
+    // resumed one holds the guard taken below).
+    if state.explicit_checkpoint_guard.is_none() {
+        if let Some(switch) = program.connection.versioned_for(*database) {
+            switch.storage().checkpoint(*checkpoint_mode)?;
+        }
+    }
 
     let pager = program.get_pager_from_database_index(database)?;
     if !pager.has_wal() {

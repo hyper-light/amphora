@@ -667,7 +667,7 @@ impl Pool {
     }
 
     fn frame(&self, i: usize) -> Result<&Frame> {
-        self.frame_at(i).ok_or_else(|| {
+        self.frame_at(i)?.ok_or_else(|| {
             LimboError::InternalError(format!(
                 "versioned storage: frame {i} past the pool's {}",
                 self.capacity
@@ -675,25 +675,33 @@ impl Pool {
         })
     }
 
-    /// Frame `i`, its run made if it wasn't; None past the capacity, or when the source refuses
-    /// the run's bytes.
-    fn frame_at(&self, i: usize) -> Option<&Frame> {
+    /// Frame `i`, its run made if it wasn't; None past the capacity. The source's refusal of the
+    /// run's bytes (`MemoryBudget`), or the allocator's of the room to list its frames
+    /// (`OutOfMemory`), is returned, the run unmade.
+    fn frame_at(&self, i: usize) -> Result<Option<&Frame>> {
         if i >= self.capacity {
-            return None;
+            return Ok(None);
         }
-        let k = i.checked_add(1)?.checked_ilog2()?;
+        let k = i
+            .checked_add(1)
+            .and_then(usize::checked_ilog2)
+            .ok_or(LimboError::IntegerOverflow)?;
         let start = run_start(k);
-        let cell = self.runs.get(usize::try_from(k).ok()?)?;
+        let at = i.checked_sub(start).ok_or(LimboError::IntegerOverflow)?;
+        let Some(cell) = usize::try_from(k).ok().and_then(|k| self.runs.get(k)) else {
+            return Ok(None);
+        };
         if let Some(run) = cell.get() {
-            return run.get(i.checked_sub(start)?);
+            return Ok(run.get(at));
         }
         let _making = self.growing.lock();
         if cell.get().is_none() {
             let end = run_start(k.saturating_add(1)).min(self.capacity);
-            let count = end.checked_sub(start)?;
-            let bytes = state_bytes().saturating_mul(u64::try_from(count).ok()?);
+            let count = end.checked_sub(start).ok_or(LimboError::IntegerOverflow)?;
+            let bytes = state_bytes()
+                .saturating_mul(u64::try_from(count).map_err(|_| LimboError::IntegerOverflow)?);
             if let Some(source) = &self.source {
-                source.take("a page pool's run of frames", bytes).ok()?;
+                source.take("a page pool's run of frames", bytes)?;
             }
             {
                 let mut empty = self.empty.lock();
@@ -702,7 +710,7 @@ impl Pool {
                     if let Some(source) = &self.source {
                         source.give(bytes);
                     }
-                    return None;
+                    return Err(LimboError::OutOfMemory);
                 }
             }
             if self.source.is_some() {
@@ -720,7 +728,7 @@ impl Pool {
             let _ = cell.set(run);
             self.made.store(end, Ordering::Release);
         }
-        cell.get()?.get(i.checked_sub(start)?)
+        Ok(cell.get().and_then(|run| run.get(at)))
     }
 
     /// The refusal of a page that left its frame as often as there are frames while it was asked
@@ -811,10 +819,18 @@ impl Pool {
 
     /// The next never-used frame, while the room grants its run, under its exclusive latch with
     /// its page buffer made: frames are used in order. One whose page the source refuses is
-    /// handed back ([`Pool::hand_back`]).
+    /// handed back ([`Pool::hand_back`]); a run of frames refused is refused alike.
     fn take_unused(&self) -> Result<Empty<'_>> {
         let mut u = self.unused.load(Ordering::Relaxed);
-        while u < self.capacity && self.frame_at(u).is_some() {
+        while u < self.capacity {
+            match self.frame_at(u) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(short @ (LimboError::MemoryBudget(_) | LimboError::OutOfMemory)) => {
+                    return Ok(Empty::Refused(short));
+                }
+                Err(e) => return Err(e),
+            }
             match self.unused.compare_exchange(
                 u,
                 u.saturating_add(1),
@@ -1079,8 +1095,9 @@ impl Pool {
     /// ([`Fit::target`]), read in one read into frames found for them. A page joins the run while
     /// it isn't resident, comes from the same file as `page` and has bytes there, and its stripe
     /// can be had without waiting; the run stops at the first that can't. The pool's budget bounds
-    /// it: a page read ahead takes only a frame never used, or one whose reference bit is clear
-    /// and which no one latches (one sweep at most, the bits left as they are), and a run holds at
+    /// it: a page read ahead takes only a clean frame CLOCK finds cold, a frame holding no page, or
+    /// one whose reference bit is clear and which no one latches (one sweep each at most, the bits
+    /// left as they are; [`Pool::cold_victim`]), and a run holds at
     /// most `capacity - 1` frames; so a run never evicts a page CLOCK hasn't found cold, never
     /// latches every frame, and holds no memory past the frames but the list of its buffers. A run
     /// shrinks to what the budget gives, down to `page` alone. Each page is checked against its
@@ -1187,20 +1204,35 @@ impl Pool {
         Ok(())
     }
 
-    /// A frame for a page read ahead: a never-used one while the room grants its run (as
-    /// [`Pool::victim`] takes one), else the next frame made from `at` whose reference bit is clear
-    /// and which no one latches, its bit left as it is; `looked` counts the frames a run has
-    /// looked at, one sweep of the frames made at most, and None after it. A source that refuses
-    /// a run of frames ends the read-ahead there, never the read.
+    /// A frame for a page read ahead, as [`Pool::victim`] takes one for a miss: a clean frame
+    /// CLOCK finds cold ([`Pool::reusable`]), so a sequential walk's runs go to the frames its
+    /// earlier runs left and the pool holds the walk's runs, not what it walked; else a listed or
+    /// never-used one while the room grants its page; else the next frame made from `at` holding
+    /// a page buffer whose reference bit is clear and which no one latches, its bit left as it is.
+    /// `looked` counts the frames a run has looked at, one sweep of the frames made at most, and
+    /// None after it. A source refusing a page or a run of frames ends the read-ahead there only
+    /// when no frame holding a page is cold, never the read.
     fn cold_victim(&self, at: &mut usize, looked: &mut usize) -> Result<Option<Latched<'_>>> {
-        match self.take_empty()? {
-            Empty::Taken(listed) => return Ok(Some(listed)),
-            // A source refusing a page to a frame made would refuse one to a frame of a new run.
-            Empty::Refused(_) => return Ok(None),
-            Empty::None => {}
-        }
-        if let Empty::Taken(fresh) = self.take_unused()? {
-            return Ok(Some(fresh));
+        let hot = match self.reusable()? {
+            Clean::Cold(cold) => return Ok(Some(cold)),
+            Clean::Hot => true,
+            Clean::None => false,
+        };
+        let taken = match self.take_empty()? {
+            Empty::Taken(listed) => Some(listed),
+            // A source refusing a page to a frame made would refuse one to a frame of a new run;
+            // a cold frame holding a page needs none.
+            Empty::Refused(_) => None,
+            Empty::None => match self.take_unused()? {
+                Empty::Taken(fresh) => Some(fresh),
+                Empty::Refused(_) | Empty::None => None,
+            },
+        };
+        if let Some(taken) = taken {
+            if hot {
+                self.age_clean()?;
+            }
+            return Ok(Some(taken));
         }
         let n = self.frames_made();
         while *looked < n {
@@ -1287,7 +1319,7 @@ impl Pool {
         }
         let n = self.frames_made();
         if n == 0 {
-            return Err(self.refused("a page pool's first frame"));
+            return Err(short.unwrap_or_else(|| self.refused("a page pool's first frame")));
         }
         if let Clean::Cold(cold) = self.clean_frame(true)? {
             return Ok(cold);
@@ -2391,5 +2423,108 @@ mod tests {
         let (mut at, mut looked) = (0, 0);
         assert!(pool.cold_victim(&mut at, &mut looked).unwrap().is_none());
         assert_eq!(pool.frames_made(), made);
+    }
+
+    /// W3C-2c (rev-w3c2a-r3-agy P3), CLAUDE.md §3: a shared pool without a disk whose source has
+    /// room for its first frame and page but not for its second run of frames' state, asked for a
+    /// second page; and a pool over a disk whose source has no room for its first run's state,
+    /// asked for a page. Expect: each refused for memory by the source, the refusal's limit the
+    /// source's (neither `DatabaseFull` nor a limit of the pool's own), and no run of frames made.
+    #[test]
+    fn w3c2c_a_run_of_frames_the_source_refuses_is_refused_for_memory() {
+        let limit = state_bytes() + page_bytes();
+        let pool = Pool::shared(Arc::new(Capped::new(limit)));
+        let first = pool.allocate().unwrap();
+        pool.write(first).unwrap()[0] = 1;
+        match pool.allocate() {
+            Err(LimboError::MemoryBudget(full)) => assert_eq!(full.limit, limit),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(pool.frames_made(), 1);
+        assert_eq!(pool.read(first).unwrap()[0], 1);
+        let limit = state_bytes() - 1;
+        let source = Arc::new(Capped::new(limit));
+        let pool = Pool::backed_in(Room::Shared(source.clone()), data_disk(1), 1).unwrap();
+        match pool.read(1) {
+            Err(LimboError::MemoryBudget(full)) => assert_eq!(full.limit, limit),
+            other => panic!("{:?}", other.map(|r| r.version())),
+        }
+        assert_eq!(pool.frames_made(), 0);
+        assert_eq!(source.held(), 0);
+    }
+
+    /// W3C-2c (rev-w3c2a-r3-agy P4), CLAUDE.md §2: a shared pool over a 2-page data file, both
+    /// pages read and let go, page 1 written (its frame dirty, which a sweep for a clean frame
+    /// passes) with its reference bit clear, the other frame listed empty, then its source left no
+    /// room for a page; a read-ahead asks for a frame. Expect: the frame holding page 1, CLOCK's
+    /// cold one, though the listed frame's page was refused, and no run of frames made.
+    #[test]
+    fn w3c2c_a_read_ahead_refused_a_page_buffer_still_reuses_a_cold_resident_frame() {
+        let limit = 1 << 20;
+        let source = Arc::new(Capped::new(limit));
+        let pool = Pool::backed_in(Room::Shared(source.clone()), data_disk(2), 2).unwrap();
+        pool.set_read_ahead(false);
+        assert!(holds(&pool.read(1).unwrap(), 1, 0));
+        assert!(holds(&pool.read(2).unwrap(), 2, 0));
+        pool.reclaim().unwrap();
+        pool.reclaim().unwrap();
+        assert_eq!(pool.held().pages, 0);
+        fill(1, 1)(&mut pool.write(1).unwrap());
+        let i = pool.slots.get(1).and_then(Slot::frame).unwrap();
+        pool.frame(i)
+            .unwrap()
+            .referenced
+            .store(false, Ordering::Relaxed);
+        assert_eq!(pool.held().pages, page_bytes());
+        source
+            .take("a test's squeeze", limit - source.held())
+            .unwrap();
+        let made = pool.frames_made();
+        let (mut at, mut looked) = (0, 0);
+        let Some((j, g)) = pool.cold_victim(&mut at, &mut looked).unwrap() else {
+            panic!("no frame for the read-ahead");
+        };
+        assert_eq!(j, i);
+        assert!(holds(&g, 1, 1));
+        drop(g);
+        assert_eq!(pool.frames_made(), made);
+    }
+
+    /// W3C-2c, AC-NS.2.1, CLAUDE.md §2: a sequential walk over a 256-page data file, as a column
+    /// copy's rebuild reads a table's rows, its read-ahead runs four pages each, in a pool whose
+    /// source has room for every page; then the walk again after a checkpoint's reclaim emptied
+    /// the frames. Expect: each page as written; never more pages held than the pool's rule allows
+    /// a walk of `pages` (it grows by a run at most each time every clean frame was used since it
+    /// last grew, so `pool` frames take `pool² / 2(run + 1)` pages walked: `pool` at most
+    /// `√(2(run + 1)·pages)`, and the run under way), never the file.
+    #[test]
+    fn w3c2c_a_sequential_walk_holds_its_runs_not_the_file() {
+        let pages = 256u64;
+        let run = 4u64;
+        let bound = (2 * (run + 1) * pages).isqrt() + run + 1;
+        let pool = Pool::backed_in(
+            Room::Shared(Arc::new(Capped::new(u64::MAX))),
+            data_disk(pages),
+            pages,
+        )
+        .unwrap();
+        pool.set_read_ahead(true);
+        pool.run_pages.store(run, Ordering::Relaxed);
+        for walk in 0..2 {
+            let mut most = 0u64;
+            for p in 1..=pages {
+                assert!(holds(&pool.read(p).unwrap(), p, 0), "walk {walk} page {p}");
+                most = most.max(pool.held().pages);
+            }
+            assert!(pool.counts().ahead > 0);
+            assert!(
+                most <= bound * page_bytes(),
+                "walk {walk}: {} pages held, {bound} the bound",
+                most / page_bytes()
+            );
+            pool.reclaim().unwrap();
+            pool.reclaim().unwrap();
+            assert_eq!(pool.held().pages, 0);
+        }
     }
 }
