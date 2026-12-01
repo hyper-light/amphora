@@ -2255,20 +2255,15 @@ impl BTreeCursor {
         self.seek_state = CursorSeekState::Start;
         self.going_upwards = false;
         tracing::trace!(root_page = self.root_page);
-        // The stack still holds the pinned root page from the last descent
-        // unless the cursor was invalidated, which clears the stack. Keep it
-        // and drop the pages below it, like SQLite's moveToRoot, instead of
-        // going through the page cache again. Unregistered cursors do not
-        // receive rollback invalidations, so verify the cached root matches
-        // the live pager cache before reusing it.
+        // Keep the pinned root page and drop pages below it only when the
+        // cached root still matches the live pager cache.
         if self.stack.holds_root(self.root_page)
-            && (self.is_registered_with_pager()
-                || self
-                    .stack
-                    .stack
-                    .first()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|root| self.page_matches_live_cache(root)))
+            && self
+                .stack
+                .stack
+                .first()
+                .and_then(Option::as_ref)
+                .is_some_and(|root| self.page_matches_live_cache(root))
         {
             self.stack.pop_to_root();
             self.external_balance_invalidated_fast_seek = false;
@@ -3299,12 +3294,6 @@ impl BTreeCursor {
     }
 
     #[inline]
-    fn is_registered_with_pager(&self) -> bool {
-        self.did_register
-            .load(crate::sync::atomic::Ordering::Relaxed)
-    }
-
-    #[inline]
     fn page_matches_live_cache(&self, page: &PageRef) -> bool {
         if !page.is_loaded() || page.is_locked() {
             return false;
@@ -3376,7 +3365,7 @@ impl BTreeCursor {
         let Ok(depth) = usize::try_from(self.stack.current_page) else {
             return Ok(CurrentIndexLeafSeek::SearchFromRoot);
         };
-        if !self.is_registered_with_pager() && !self.stack_pages_match_live_cache(depth) {
+        if !self.stack_pages_match_live_cache(depth) {
             self.invalidate_btree_cache();
             return Ok(CurrentIndexLeafSeek::SearchFromRoot);
         }
@@ -7175,7 +7164,7 @@ impl BTreeCursor {
         let Ok(depth) = usize::try_from(self.stack.current_page) else {
             return false;
         };
-        if !self.is_registered_with_pager() && !self.stack_pages_match_live_cache(depth) {
+        if !self.stack_pages_match_live_cache(depth) {
             return false;
         }
         let Some(leaf_page) = self.stack.stack.get(depth).and_then(Option::as_ref) else {
@@ -18219,6 +18208,181 @@ mod tests {
                 );
                 assert_eq!(
                     io.block(|| warm.seek_unpacked(&key, op)).unwrap(),
+                    SeekResult::Found
+                );
+                conn.execute("COMMIT").unwrap();
+            }
+        }
+
+        #[test]
+        fn late_registered_backing_cursor_invalidates_stale_pages_after_rollback_and_cache_clear() {
+            use crate::index_method::{
+                backing_btree::BackingBtreeIndexMethod, BackingIndex, IndexMethod,
+                IndexMethodConfiguration, IndexMethodContext,
+            };
+
+            let read_first_col = |cursor: &mut dyn CursorTrait, io: &Arc<dyn IO>| -> Option<i64> {
+                loop {
+                    match cursor.record().unwrap() {
+                        IOResult::Done(row) => {
+                            return row.and_then(|r| r.get_value(0).ok()?.to_owned().ok()?.as_int())
+                        }
+                        IOResult::IO(wait) => wait.wait(io.as_ref()).unwrap(),
+                    }
+                }
+            };
+
+            // 1. Late registration after SAVEPOINT rollback (both multi-level and single-leaf):
+            //    unregistered warm cursor caches stale rolled-back pages, then registers late.
+            for &(count, removed) in &[(240i64, 1i64), (10i64, 1i64)] {
+                let io = test_memory_io();
+                let db =
+                    Database::open_file(io.clone(), ":memory:", Arc::new(SqliteDialect)).unwrap();
+                let conn = db.connect(ConnectOpts::new()).unwrap();
+                conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)")
+                    .unwrap();
+                conn.execute("CREATE INDEX ix ON t(k, pad)").unwrap();
+                conn.execute("BEGIN").unwrap();
+                let pad = "x".repeat(120);
+                for k in 1..=count {
+                    conn.execute(format!("INSERT INTO t VALUES ({k}, {k}, '{pad}')"))
+                        .unwrap();
+                }
+                conn.execute("COMMIT").unwrap();
+
+                conn.execute("BEGIN").unwrap();
+                conn.execute("SAVEPOINT sp").unwrap();
+                conn.execute(format!("DELETE FROM t WHERE k > {}", count - removed))
+                    .unwrap();
+
+                let index = conn
+                    .with_schema_mut(|s| s.get_index("t", "ix").unwrap().clone())
+                    .unwrap();
+                let keys = IndexInfo::new_from_index(&index).unwrap().key_info;
+                let attachment = BackingBtreeIndexMethod
+                    .attach(&IndexMethodConfiguration {
+                        table_name: "t".into(),
+                        index_name: "ix".into(),
+                        columns: Default::default(),
+                        parameters: Default::default(),
+                    })
+                    .unwrap();
+                let ctx = IndexMethodContext::new(&conn, 0, &attachment.definition()).unwrap();
+                let store = ctx
+                    .backing_store(&BackingIndex::on_table(
+                        "t",
+                        "ix",
+                        vec!["k".into(), "pad".into()],
+                        keys.to_vec(),
+                    ))
+                    .unwrap()
+                    .unwrap();
+
+                let mut warm = store.open_cursor().unwrap();
+                io.block(|| warm.last()).unwrap();
+                assert!(
+                    warm.is_on_valid_rightmost_leaf(),
+                    "pre-rollback rightmost control (count={count})"
+                );
+                let key = [Register::Value(Value::from_i64(count))];
+                let op = SeekOp::GE { eq_only: true };
+                assert_eq!(
+                    io.block(|| warm.seek_unpacked(&key, op)).unwrap(),
+                    SeekResult::NotFound
+                );
+
+                conn.execute("ROLLBACK TO sp").unwrap();
+                conn.execute("RELEASE sp").unwrap();
+                assert_eq!(query_single_i64(&conn, "SELECT max(k) FROM t"), count);
+
+                warm.register_with_pager();
+                assert!(
+                    !warm.is_on_valid_rightmost_leaf(),
+                    "late-registered cursor must not treat rolled-back leaf as valid rightmost (count={count})"
+                );
+
+                let mut fresh = store.open_cursor().unwrap();
+                let expected = io.block(|| fresh.seek_unpacked(&key, op)).unwrap();
+                let actual = io.block(|| warm.seek_unpacked(&key, op)).unwrap();
+                assert_eq!(expected, SeekResult::Found);
+                assert_eq!(
+                    actual, expected,
+                    "late-registered cursor must see restored maximum after rollback (count={count})"
+                );
+                assert_eq!(read_first_col(warm.as_mut(), &io), Some(count));
+                assert!(
+                    warm.is_on_valid_rightmost_leaf(),
+                    "fresh root descent after recovery must restore rightmost predicate (count={count})"
+                );
+
+                // 2. Interior-range SearchCurrentLeaf fast-path after rollback + late registration.
+                let inner_key_val = count - 5;
+                conn.execute("SAVEPOINT sp_inner").unwrap();
+                conn.execute(format!("DELETE FROM t WHERE k = {inner_key_val}"))
+                    .unwrap();
+                let mut inner_warm = store.open_cursor().unwrap();
+                io.block(|| inner_warm.last()).unwrap();
+                let inner_key = [Register::Value(Value::from_i64(inner_key_val))];
+                assert_eq!(
+                    io.block(|| inner_warm.seek_unpacked(&inner_key, op))
+                        .unwrap(),
+                    SeekResult::NotFound
+                );
+                conn.execute("ROLLBACK TO sp_inner").unwrap();
+                conn.execute("RELEASE sp_inner").unwrap();
+                inner_warm.register_with_pager();
+                assert!(
+                    !inner_warm.is_on_valid_rightmost_leaf(),
+                    "late-registered cursor on rolled-back leaf must report !is_on_valid_rightmost_leaf (count={count})"
+                );
+                let mut inner_fresh = store.open_cursor().unwrap();
+                let inner_expected = io
+                    .block(|| inner_fresh.seek_unpacked(&inner_key, op))
+                    .unwrap();
+                let inner_actual = io
+                    .block(|| inner_warm.seek_unpacked(&inner_key, op))
+                    .unwrap();
+                assert_eq!(inner_expected, SeekResult::Found);
+                assert_eq!(
+                    inner_actual, inner_expected,
+                    "late-registered cursor must not reuse stale leaf on in-range seek (count={count})"
+                );
+                assert_eq!(
+                    read_first_col(inner_warm.as_mut(), &io),
+                    Some(inner_key_val)
+                );
+
+                // 3. move_to_root_nonblock via rewind() after rollback + late registration.
+                conn.execute("SAVEPOINT sp_min").unwrap();
+                conn.execute("DELETE FROM t WHERE k = 1").unwrap();
+                let mut root_warm = store.open_cursor().unwrap();
+                io.block(|| root_warm.rewind()).unwrap();
+                assert_eq!(read_first_col(root_warm.as_mut(), &io), Some(2));
+                conn.execute("ROLLBACK TO sp_min").unwrap();
+                conn.execute("RELEASE sp_min").unwrap();
+                root_warm.register_with_pager();
+                io.block(|| root_warm.rewind()).unwrap();
+                assert_eq!(
+                    read_first_col(root_warm.as_mut(), &io),
+                    Some(1),
+                    "late-registered cursor rewind must reload rolled-back root page (count={count})"
+                );
+
+                // 4. clear_page_cache(false) followed by late registration.
+                conn.execute("COMMIT").unwrap();
+                conn.execute("BEGIN").unwrap();
+                conn.execute("SELECT id FROM t LIMIT 1").unwrap();
+                let mut cleared_warm = store.open_cursor().unwrap();
+                io.block(|| cleared_warm.last()).unwrap();
+                assert!(cleared_warm.is_on_valid_rightmost_leaf());
+                conn.get_pager().clear_page_cache(false);
+                cleared_warm.register_with_pager();
+                assert!(
+                    !cleared_warm.is_on_valid_rightmost_leaf(),
+                    "late-registered cursor must reject cleared-cache pages (count={count})"
+                );
+                assert_eq!(
+                    io.block(|| cleared_warm.seek_unpacked(&key, op)).unwrap(),
                     SeekResult::Found
                 );
                 conn.execute("COMMIT").unwrap();
