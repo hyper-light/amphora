@@ -3407,17 +3407,19 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        // A read-only database's log is never checkpointed, as SQLite's `sqlite3WalCheckpoint`
+        // refuses one (`SQLITE_READONLY`), nor its versioned storage, which opens its files to
+        // write whatever the database's flags.
+        if self.db.is_readonly() {
+            return Err(LimboError::ReadOnly);
+        }
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
         // The guard also rejects new statements until the checkpoint finishes
         // and cleans up pager checkpoint state if we bail out mid-flight.
         let _checkpoint_guard = self.begin_explicit_checkpoint(self.pager.load().clone(), false)?;
-        // Amphora (W3C-2c, `AC-NS.2.1`): the main database's pages on the versioned storage.
-        if let Some(switch) = self.versioned_for(MAIN_DB_ID) {
-            switch.storage().checkpoint(mode)?;
-        }
-        if let Some(mv_store) = self.mv_store().as_ref() {
+        let result = if let Some(mv_store) = self.mv_store().as_ref() {
             let mode = if self.experimental_mvcc_passive_checkpoint_enabled() {
                 assert!(
                     matches!(
@@ -3446,7 +3448,7 @@ impl Connection {
             loop {
                 match ckpt_sm.step(&()) {
                     Ok(TransitionResult::Continue) => {}
-                    Ok(TransitionResult::Done(result)) => return Ok(result),
+                    Ok(TransitionResult::Done(result)) => break result,
                     Ok(TransitionResult::Io(iocompletions)) => {
                         if let Err(err) = iocompletions.wait(io.as_ref()) {
                             ckpt_sm.cleanup_after_external_io_error(err.clone())?;
@@ -3459,8 +3461,15 @@ impl Connection {
         } else {
             self.pager
                 .load()
-                .blocking_checkpoint(mode, self.get_sync_mode())
+                .blocking_checkpoint(mode, self.get_sync_mode())?
+        };
+        // Amphora (W3C-2c, `AC-NS.2.1`): the main database's pages on the versioned storage, once
+        // the pager's checkpoint (its header's) ended well, so what that refuses leaves the
+        // storage as it was.
+        if let Some(switch) = self.versioned_for(MAIN_DB_ID) {
+            switch.storage().checkpoint(mode)?;
         }
+        Ok(result)
     }
 
     /// Close a connection and checkpoint.

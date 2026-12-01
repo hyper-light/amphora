@@ -1440,14 +1440,319 @@ mod tests {
 
     /// The rows `sql` returns on `conn`.
     fn sql_rows(conn: &Arc<crate::Connection>, sql: &str) -> Vec<Vec<crate::Value>> {
-        let mut stmt = conn.prepare(sql).unwrap();
+        try_rows(conn, sql).unwrap()
+    }
+
+    /// The rows `sql` returns on `conn`, or its refusal.
+    fn try_rows(conn: &Arc<crate::Connection>, sql: &str) -> Result<Vec<Vec<crate::Value>>> {
+        let mut stmt = conn.prepare(sql)?;
         let mut out = Vec::new();
         stmt.run_with_row_callback(|row| {
             out.push(row.get_values().cloned().collect());
             Ok(())
-        })
+        })?;
+        Ok(out)
+    }
+
+    /// Table `table` made on `conn`, rows `ids` committed to it one statement each, each `wide`.
+    fn fill_rows(
+        conn: &Arc<crate::Connection>,
+        table: &str,
+        ids: std::ops::Range<i64>,
+        wide: &str,
+    ) {
+        conn.execute(format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, s TEXT)"
+        ))
         .unwrap();
-        out
+        insert_rows(conn, table, ids, wide);
+    }
+
+    fn insert_rows(
+        conn: &Arc<crate::Connection>,
+        table: &str,
+        ids: std::ops::Range<i64>,
+        wide: &str,
+    ) {
+        for i in ids {
+            conn.execute(format!("INSERT INTO {table} VALUES ({i}, '{wide}')"))
+                .unwrap();
+        }
+    }
+
+    /// The rows [`fill_rows`] and [`insert_rows`] commit for `ids`, as `SELECT id, length(s)`
+    /// reads them.
+    fn rows_of(ids: std::ops::Range<i64>, wide: &str) -> Vec<Vec<crate::Value>> {
+        let width = i64::try_from(wide.len()).unwrap();
+        ids.map(|i| vec![crate::Value::from_i64(i), crate::Value::from_i64(width)])
+            .collect()
+    }
+
+    /// An in-memory database on the versioned storage, rows `0..n` of `wide` committed to `t`.
+    fn versioned_rows(n: i64, wide: &str) -> (Arc<crate::Database>, Arc<crate::Connection>) {
+        let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::MemoryIO::new());
+        let db =
+            crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        fill_rows(&conn, "t", 0..n, wide);
+        (db, conn)
+    }
+
+    /// What a checkpoint of `storage` changes: its redo log's bytes and its page buffers'.
+    fn unsettled(storage: &crate::storage::versioned::switch::Storage) -> (u64, u64) {
+        let vdb = storage.db();
+        (vdb.redo.logged(), vdb.v.pool.held().pages)
+    }
+
+    /// Every file of `<path>-versioned` and its bytes.
+    fn versioned_files(path: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let dir = std::path::PathBuf::from(format!("{}-versioned", path.display()));
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| {
+                let at = entry.unwrap().path();
+                let bytes = std::fs::read(&at).unwrap();
+                (at, bytes)
+            })
+            .collect()
+    }
+
+    /// A file database at `path` on the versioned storage, opened with `flags`.
+    fn open_versioned_file(
+        path: &std::path::Path,
+        flags: crate::OpenFlags,
+    ) -> (Arc<crate::Database>, Arc<crate::Connection>) {
+        let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+        let db = crate::Database::open_file_with_flags(
+            io,
+            path.to_str().unwrap(),
+            flags,
+            crate::DatabaseOpts::new().with_attach(true),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        (db, conn)
+    }
+
+    /// W3C-2c (rev-w3c2c-agy P1), AC-NS.2.1, CLAUDE.md §3: rows committed on a versioned
+    /// connection, a `SELECT` of them stepped to its first row and left under way, then
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` on the same connection. Expect: the pragma refused
+    /// (`StatementsInProgress`), the redo log and the page buffers as they were (nothing
+    /// checkpointed, nothing let go); with the `SELECT` dropped, the pragma checkpoints: not busy,
+    /// the redo log cut to nothing and every page buffer let go.
+    #[test]
+    fn w3c2c_wal_checkpoint_beside_a_statement_under_way_is_refused_and_checkpoints_nothing() {
+        let (_db, conn) = versioned_rows(64, &"x".repeat(PAGE_SIZE / 8));
+        let storage = conn.versioned_storage().unwrap();
+        let mut select = conn.prepare("SELECT id FROM t").unwrap();
+        loop {
+            match select.step().unwrap() {
+                crate::StepResult::Row => break,
+                crate::StepResult::IO => select.get_pager().io.step().unwrap(),
+                other => panic!("{other:?}"),
+            }
+        }
+        let before = unsettled(&storage);
+        assert!(before.0 > 0 && before.1 > 0, "{before:?}");
+        match try_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)") {
+            Err(LimboError::StatementsInProgress(_)) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(unsettled(&storage), before);
+        drop(select);
+        let got = sql_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        assert_eq!(got[0][0], crate::Value::from_i64(0));
+        assert_eq!(unsettled(&storage), (0, 0));
+    }
+
+    /// W3C-2c (rev-w3c2c-agy P3), AC-NS.2.1, CLAUDE.md §3: rows committed on a versioned
+    /// connection, then `BEGIN` and `PRAGMA wal_checkpoint(TRUNCATE)` in the transaction. Expect:
+    /// the pragma refused (`TableLocked`), the redo log and the page buffers as they were, the
+    /// transaction still open.
+    #[test]
+    fn w3c2c_wal_checkpoint_inside_a_transaction_is_refused_and_checkpoints_nothing() {
+        let (_db, conn) = versioned_rows(64, &"x".repeat(PAGE_SIZE / 8));
+        let storage = conn.versioned_storage().unwrap();
+        conn.execute("BEGIN").unwrap();
+        let before = unsettled(&storage);
+        assert!(before.0 > 0 && before.1 > 0, "{before:?}");
+        match try_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)") {
+            Err(LimboError::TableLocked) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(unsettled(&storage), before);
+        assert!(!conn.get_auto_commit());
+        conn.execute("ROLLBACK").unwrap();
+    }
+
+    /// W3C-2c (rev-w3c2c-agy P3), AC-NS.2.1: rows committed on a versioned connection, then
+    /// `PRAGMA wal_checkpoint(FULL)`. Expect: not busy; the redo log cut to nothing and every page
+    /// buffer kept (only a `RESTART` or `TRUNCATE` lets clean pages go); the rows as committed.
+    #[test]
+    fn w3c2c_wal_checkpoint_full_cuts_the_redo_log_and_keeps_the_pages() {
+        let wide = "z".repeat(PAGE_SIZE / 8);
+        let (_db, conn) = versioned_rows(64, &wide);
+        let storage = conn.versioned_storage().unwrap();
+        let (logged, held) = unsettled(&storage);
+        assert!(logged > 0 && held > 0, "{logged} {held}");
+        let got = sql_rows(&conn, "PRAGMA wal_checkpoint(FULL)");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0][0], crate::Value::from_i64(0));
+        assert_eq!(unsettled(&storage), (0, held));
+        assert_eq!(
+            sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
+            rows_of(0..64, &wide)
+        );
+    }
+
+    /// W3C-2c (rev-w3c2c-agy P3), AC-NS.2.1: a file database on the versioned storage with a file
+    /// attached as `aux` (its trees on a versioned storage of its own) and a temporary table, rows
+    /// committed in `main` and `aux`; then `PRAGMA temp.wal_checkpoint(TRUNCATE)`, then
+    /// `PRAGMA aux.wal_checkpoint(TRUNCATE)`. Expect: the first leaves both storages' redo logs
+    /// and page buffers as they were; the second cuts `aux`'s redo log to nothing and lets its
+    /// pages go, `main`'s as they were; every row as committed.
+    #[test]
+    fn w3c2c_wal_checkpoint_of_temp_or_an_attached_database_checkpoints_only_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) =
+            open_versioned_file(&dir.path().join("main.db"), crate::OpenFlags::default());
+        let aux_path = dir.path().join("aux.db");
+        conn.execute(format!("ATTACH '{}' AS aux", aux_path.to_str().unwrap()))
+            .unwrap();
+        let wide = "w".repeat(PAGE_SIZE / 8);
+        fill_rows(&conn, "t", 0..64, &wide);
+        fill_rows(&conn, "aux.u", 100..164, &wide);
+        conn.execute("CREATE TEMP TABLE tt (x)").unwrap();
+        conn.execute("INSERT INTO tt VALUES (1)").unwrap();
+        let aux_index = sql_rows(&conn, "PRAGMA database_list")
+            .into_iter()
+            .find(|row| row[1] == crate::Value::build_text("aux"))
+            .and_then(|row| row[0].as_int())
+            .unwrap();
+        let main = conn.versioned_storage().unwrap();
+        let aux = conn
+            .versioned_for(usize::try_from(aux_index).unwrap())
+            .unwrap()
+            .storage()
+            .clone();
+        let (main_before, aux_before) = (unsettled(&main), unsettled(&aux));
+        assert!(main_before.0 > 0 && main_before.1 > 0, "{main_before:?}");
+        assert!(aux_before.0 > 0 && aux_before.1 > 0, "{aux_before:?}");
+        sql_rows(&conn, "PRAGMA temp.wal_checkpoint(TRUNCATE)");
+        assert_eq!(unsettled(&main), main_before);
+        assert_eq!(unsettled(&aux), aux_before);
+        let got = sql_rows(&conn, "PRAGMA aux.wal_checkpoint(TRUNCATE)");
+        assert_eq!(got[0][0], crate::Value::from_i64(0));
+        assert_eq!(unsettled(&aux), (0, 0));
+        assert_eq!(unsettled(&main), main_before);
+        assert_eq!(
+            sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
+            rows_of(0..64, &wide)
+        );
+        assert_eq!(
+            sql_rows(&conn, "SELECT id, length(s) FROM aux.u ORDER BY id"),
+            rows_of(100..164, &wide)
+        );
+    }
+
+    /// W3C-2c (rev-w3c2c-agy P2), AC-NS.2.1, CLAUDE.md §3: a file database on the versioned
+    /// storage with rows committed and its redo log not yet checkpointed, its files copied as a
+    /// crash leaves them, the copy opened read-only on the versioned storage and its rows read;
+    /// then `PRAGMA wal_checkpoint(TRUNCATE)` and [`crate::Connection::checkpoint`] on it.
+    /// Expect: the pragma's row the pager's for a read-only database, busy (`1, -1, -1`); the
+    /// API's checkpoint refused (`ReadOnly`); neither changes a byte of the storage's files, nor
+    /// its redo log or page buffers; the rows as committed.
+    #[test]
+    fn w3c2c_a_read_only_database_checkpoints_nothing_of_its_versioned_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ro.db");
+        let copy = dir.path().join("ro-copy.db");
+        let wide = "r".repeat(PAGE_SIZE / 8);
+        {
+            let (_db, conn) = open_versioned_file(&path, crate::OpenFlags::default());
+            fill_rows(&conn, "t", 0..64, &wide);
+            let (logged, _) = unsettled(&conn.versioned_storage().unwrap());
+            assert!(logged > 0);
+            std::fs::copy(&path, &copy).unwrap();
+            let wal = std::path::PathBuf::from(format!("{}-wal", path.display()));
+            if wal.exists() {
+                std::fs::copy(&wal, format!("{}-wal", copy.display())).unwrap();
+            }
+            let to = std::path::PathBuf::from(format!("{}-versioned", copy.display()));
+            std::fs::create_dir_all(&to).unwrap();
+            for (from, _) in versioned_files(&path) {
+                std::fs::copy(&from, to.join(from.file_name().unwrap())).unwrap();
+            }
+        }
+        let (_db, conn) = open_versioned_file(&copy, crate::OpenFlags::ReadOnly);
+        assert_eq!(
+            sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
+            rows_of(0..64, &wide)
+        );
+        let storage = conn.versioned_storage().unwrap();
+        let before = unsettled(&storage);
+        assert!(before.0 > 0 && before.1 > 0, "{before:?}");
+        let files = versioned_files(&copy);
+        let busy = [1, -1, -1].map(crate::Value::from_i64).to_vec();
+        assert_eq!(
+            sql_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)"),
+            vec![busy]
+        );
+        assert!(
+            versioned_files(&copy) == files,
+            "the pragma wrote the versioned files"
+        );
+        assert_eq!(unsettled(&storage), before);
+        match conn.checkpoint(crate::CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        }) {
+            Err(LimboError::ReadOnly) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            versioned_files(&copy) == files,
+            "the API wrote the versioned files"
+        );
+        assert_eq!(unsettled(&storage), before);
+        assert_eq!(
+            sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
+            rows_of(0..64, &wide)
+        );
+    }
+
+    /// W3C-2c (rev-w3c2c-agy P3), AC-NS.2.1, CLAUDE.md §3: a file database on the versioned
+    /// storage, rows committed, `PRAGMA wal_checkpoint(TRUNCATE)`, more rows committed, the
+    /// database closed and opened again. Expect: the pragma not busy, the redo log cut to nothing
+    /// and the page buffers let go; after the reopen every row committed before and after the
+    /// checkpoint as committed, and the database checks whole.
+    #[test]
+    fn w3c2c_rows_committed_around_a_truncating_checkpoint_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ckpt.db");
+        let wide = "c".repeat(PAGE_SIZE / 8);
+        {
+            let (_db, conn) = open_versioned_file(&path, crate::OpenFlags::default());
+            fill_rows(&conn, "t", 0..64, &wide);
+            let got = sql_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+            assert_eq!(got[0][0], crate::Value::from_i64(0));
+            assert_eq!(unsettled(&conn.versioned_storage().unwrap()), (0, 0));
+            insert_rows(&conn, "t", 64..80, &wide);
+        }
+        let (_db, conn) = open_versioned_file(&path, crate::OpenFlags::default());
+        assert_eq!(
+            sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
+            rows_of(0..80, &wide)
+        );
+        assert_eq!(
+            sql_rows(&conn, "PRAGMA integrity_check"),
+            vec![vec![crate::Value::build_text("ok")]]
+        );
     }
 
     /// W3C-2c, AC-NS.2.1, CLAUDE.md §2: rows committed on a connection whose B-trees are on the

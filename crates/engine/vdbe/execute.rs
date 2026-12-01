@@ -701,15 +701,6 @@ pub fn op_checkpoint(
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     }
-    // Amphora (W3C-2c, `AC-NS.2.1`): a database on the versioned storage keeps its pages there,
-    // the pager only its header; its checkpoint runs once, as the instruction first runs (a
-    // resumed one holds the guard taken below).
-    if state.explicit_checkpoint_guard.is_none() {
-        if let Some(switch) = program.connection.versioned_for(*database) {
-            switch.storage().checkpoint(*checkpoint_mode)?;
-        }
-    }
-
     let pager = program.get_pager_from_database_index(database)?;
     if !pager.has_wal() {
         set_not_in_wal_result(state, *dest);
@@ -725,11 +716,19 @@ pub fn op_checkpoint(
         // helper statement is alive on the connection would let a checkpoint
         // clobber a suspended statement that holds one (e.g. a pragma vtab
         // cursor's stored helper).
-        state.explicit_checkpoint_guard = Some(
-            program
-                .connection
-                .begin_explicit_checkpoint(pager.clone(), true)?,
-        );
+        let guard = program
+            .connection
+            .begin_explicit_checkpoint(pager.clone(), true)?;
+        // Amphora (W3C-2c, `AC-NS.2.1`): a database on the versioned storage keeps its pages
+        // there, the pager only its header. Its checkpoint runs under the guard, once (a resumed
+        // instruction holds the guard), and never for a read-only database: the storage opens its
+        // files to write whatever the database's flags.
+        if let Some(switch) = program.connection.versioned_for(*database) {
+            if !program.connection.is_readonly(*database) {
+                switch.storage().checkpoint(*checkpoint_mode)?;
+            }
+        }
+        state.explicit_checkpoint_guard = Some(guard);
     }
 
     // In autocommit mode, this statement can still hold an implicit read tx.
