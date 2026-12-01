@@ -676,6 +676,9 @@ impl SharedPages {
     /// once fill free room only and never displace a page read again. A shard remembers as many
     /// ghosts as it keeps images ([`SharedPages::shard_limit`]).
     pub fn admit(&self, key: &Key, bytes: usize) -> bool {
+        // A miss refused here inserts nothing, so it reads a following pool's limit as an insert
+        // does: a full pool refusing misses still sees its limit fall (AC-MB.1.1).
+        self.follow_limit();
         let Some(cell) = self.shard(key.file, key.page) else {
             return false;
         };
