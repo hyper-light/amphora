@@ -2883,6 +2883,11 @@ impl Packed {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static KEY_SIZER_REALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Front-coding key sizer for [`Packed::sized`]: retains `prev` only while the next key is not
 /// already a restart (guaranteeing `prev.capacity() <= PAGE_SIZE` for every key length), reuses
 /// spare capacity when it fits within the caller's remaining page budget, and keeps only
@@ -2891,6 +2896,7 @@ impl Packed {
 struct KeySizer {
     first_len: usize,
     last_len: usize,
+    max_prev_len: usize,
     prev: Vec<u8>,
     at: usize,
     last: Option<usize>,
@@ -2899,6 +2905,13 @@ struct KeySizer {
 }
 
 impl KeySizer {
+    fn with_hint(cap_hint: usize) -> Self {
+        Self {
+            prev: Vec::with_capacity(cap_hint.min(PAGE_SIZE)),
+            ..Self::default()
+        }
+    }
+
     fn entry<'a>(&self, k: &'a [u8]) -> (usize, &'a [u8], Option<usize>) {
         let restart = is_restart(self.last, self.at);
         let shared = if restart { 0 } else { common(&self.prev, k) };
@@ -2987,15 +3000,28 @@ impl KeySizer {
         }
         self.last_len = k.len();
         self.n = self.n.saturating_add(1);
+        #[cfg(test)]
+        let (before_ptr, before_cap) = (self.prev.as_ptr(), self.prev.capacity());
         if is_restart(self.last, self.at) {
             self.prev.clear();
             if target == 0 {
                 self.prev = Vec::new();
             }
         } else {
+            self.max_prev_len = self.max_prev_len.max(k.len());
             self.prev.clear();
             set_vec_cap(&mut self.prev, target);
             self.prev.extend_from_slice(k);
+        }
+        #[cfg(test)]
+        {
+            let (after_ptr, after_cap) = (self.prev.as_ptr(), self.prev.capacity());
+            if before_cap > 0
+                && after_cap > 0
+                && (after_cap != before_cap || after_ptr != before_ptr)
+            {
+                KEY_SIZER_REALLOCS.with(|c| c.set(c.get().saturating_add(1)));
+            }
         }
     }
 
@@ -3096,40 +3122,221 @@ impl PeakBuckets {
     fn max_val(&self) -> usize {
         self.bins.iter().copied().max().unwrap_or(0)
     }
+}
 
-    /// Greedily trims lower endpoints from `[0..num_bins)` while keeping every bucket `>= best_peak`
-    /// inside `[lo..=hi]`, continuing past the first shift-lowering span only while endpoints do
-    /// not exceed `trimmed_max.max(thresh)`. Returns `(lo, hi, trimmed_max)`.
-    fn trim_peak_span(
-        &self,
-        num_bins: usize,
-        window_shift: u32,
-        best_peak: usize,
-        thresh: usize,
-    ) -> (usize, usize, usize) {
-        let mut lo = 0usize;
-        let mut hi = num_bins.saturating_sub(1);
-        let mut trimmed_max = 0usize;
-        let step = 1usize.checked_shl(window_shift).unwrap_or(usize::MAX);
-        while lo < hi {
-            let lv = self.bins.get(lo).copied().unwrap_or(0);
-            let hv = self.bins.get(hi).copied().unwrap_or(0);
-            let min_end = lv.min(hv);
-            if min_end >= best_peak {
-                break;
-            }
-            let cur_len = hi.saturating_sub(lo).saturating_add(1).saturating_mul(step);
-            if bucket_shift_for_len(cur_len) < window_shift && min_end > trimmed_max.max(thresh) {
-                break;
-            }
-            trimmed_max = trimmed_max.max(min_end);
-            if lv <= hv {
-                lo = lo.saturating_add(1);
-            } else {
-                hi = hi.saturating_sub(1);
+const MASK_BITS: usize = std::mem::size_of::<u64>().saturating_mul(8);
+const MASK_SHIFT: u32 = u64::BITS.trailing_zeros();
+const MASK_BIT_MASK: usize = MASK_BITS.saturating_sub(1);
+const MASK_WORDS: usize = match PEAK_BUCKETS.checked_div(MASK_BITS) {
+    Some(n) => n,
+    None => 1,
+};
+/// Maximum height of the `PEAK_BUCKETS`-way compaction tree on the host pointer width.
+const MAX_COMPACT_DEPTH: usize = match usize::BITS.checked_sub(PEAK_BUCKETS.trailing_zeros()) {
+    Some(n) => n as usize,
+    None => 1,
+};
+
+/// Fixed-size bitmask over [`PEAK_BUCKETS`] bins with precomputed word prefix popcounts for
+/// `O(1)` membership and rank queries.
+#[derive(Clone, Copy)]
+struct ActiveMask {
+    words: [u64; MASK_WORDS],
+    prefix: [u16; MASK_WORDS],
+    count: u16,
+}
+
+impl ActiveMask {
+    const fn empty() -> Self {
+        Self {
+            words: [0; MASK_WORDS],
+            prefix: [0; MASK_WORDS],
+            count: 0,
+        }
+    }
+
+    fn from_words(words: [u64; MASK_WORDS]) -> Self {
+        let mut prefix = [0u16; MASK_WORDS];
+        let mut acc = 0u16;
+        for (dst, &w) in prefix.iter_mut().zip(&words) {
+            *dst = acc;
+            let ones = u16::try_from(w.count_ones()).unwrap_or(u16::MAX);
+            acc = acc.saturating_add(ones);
+        }
+        Self {
+            words,
+            prefix,
+            count: acc,
+        }
+    }
+
+    fn set_word_bit(words: &mut [u64; MASK_WORDS], bin: usize) {
+        let wi = bin.checked_shr(MASK_SHIFT).unwrap_or(MASK_WORDS);
+        let bit = u32::try_from(bin & MASK_BIT_MASK).unwrap_or(0);
+        if let Some(slot) = words.get_mut(wi) {
+            *slot |= 1u64.checked_shl(bit).unwrap_or(0);
+        }
+    }
+
+    fn contains(&self, bin: usize) -> bool {
+        let wi = bin.checked_shr(MASK_SHIFT).unwrap_or(MASK_WORDS);
+        let bit = u32::try_from(bin & MASK_BIT_MASK).unwrap_or(0);
+        self.words
+            .get(wi)
+            .is_some_and(|&w| (w & 1u64.checked_shl(bit).unwrap_or(0)) != 0)
+    }
+
+    fn rank(&self, bin: usize) -> usize {
+        let wi = bin.checked_shr(MASK_SHIFT).unwrap_or(MASK_WORDS);
+        let bit = u32::try_from(bin & MASK_BIT_MASK).unwrap_or(0);
+        let base = usize::from(self.prefix.get(wi).copied().unwrap_or(0));
+        let word = self.words.get(wi).copied().unwrap_or(0);
+        let below = 1u64.checked_shl(bit).unwrap_or(0).saturating_sub(1);
+        let in_word = usize::try_from((word & below).count_ones()).unwrap_or(0);
+        base.saturating_add(in_word)
+    }
+
+    fn lowest_bin(&self) -> Option<usize> {
+        for (wi, &w) in self.words.iter().enumerate() {
+            if w != 0 {
+                let tz = usize::try_from(w.trailing_zeros()).unwrap_or(0);
+                return Some(wi.saturating_mul(MASK_BITS).saturating_add(tz));
             }
         }
-        (lo, hi, trimmed_max)
+        None
+    }
+
+    fn highest_bin(&self) -> Option<usize> {
+        for (wi, &w) in self.words.iter().enumerate().rev() {
+            if w != 0 {
+                let lz = usize::try_from(w.leading_zeros()).unwrap_or(0);
+                let top = MASK_BIT_MASK.saturating_sub(lz);
+                return Some(wi.saturating_mul(MASK_BITS).saturating_add(top));
+            }
+        }
+        None
+    }
+
+    fn select(&self, target_rank: usize) -> Option<usize> {
+        let mut rem = target_rank;
+        for (wi, &w) in self.words.iter().enumerate() {
+            let ones = usize::try_from(w.count_ones()).unwrap_or(0);
+            if rem < ones {
+                let mut cur = w;
+                let mut k = rem;
+                while k > 0 {
+                    cur &= cur.saturating_sub(1);
+                    k = k.saturating_sub(1);
+                }
+                let tz = usize::try_from(cur.trailing_zeros()).unwrap_or(0);
+                return Some(wi.saturating_mul(MASK_BITS).saturating_add(tz));
+            }
+            rem = rem.saturating_sub(ones);
+        }
+        None
+    }
+}
+
+/// Partition of active bins (`val > best_exact`) at one coarse refinement level.
+enum ActiveSplit {
+    None,
+    All(ActiveMask),
+    Split {
+        primary: ActiveMask,
+        deferred: [u64; MASK_WORDS],
+        deferred_upper: usize,
+    },
+}
+
+/// Selects every bin exceeding `best_exact`; when more than [`HALF_PEAK_BUCKETS`] bins are active,
+/// splits into the highest-bound `HALF_PEAK_BUCKETS` bins (`primary`) and the remaining active
+/// bins (`deferred`) so both halves strictly lower `shift` while minimizing `deferred_upper`.
+fn partition_active_bins(bins: &[usize; PEAK_BUCKETS], best_exact: usize) -> ActiveSplit {
+    let mut all_words = [0u64; MASK_WORDS];
+    let mut active_count = 0usize;
+    let mut min_active = usize::MAX;
+    let mut max_active = 0usize;
+    for (b, &v) in bins.iter().enumerate() {
+        if v > best_exact {
+            ActiveMask::set_word_bit(&mut all_words, b);
+            active_count = active_count.saturating_add(1);
+            min_active = min_active.min(v);
+            max_active = max_active.max(v);
+        }
+    }
+    if active_count == 0 {
+        return ActiveSplit::None;
+    }
+    if active_count <= HALF_PEAK_BUCKETS {
+        return ActiveSplit::All(ActiveMask::from_words(all_words));
+    }
+
+    let mut lo = min_active;
+    let mut hi = max_active;
+    while lo < hi {
+        let diff = hi.saturating_sub(lo);
+        let mid = lo
+            .saturating_add(diff.checked_shr(1).unwrap_or(0))
+            .saturating_add(diff & 1);
+        let mut ge = 0usize;
+        for &v in bins {
+            if v >= mid {
+                ge = ge.saturating_add(1);
+            }
+        }
+        if ge >= HALF_PEAK_BUCKETS {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    let thresh = lo;
+
+    let mut primary_words = [0u64; MASK_WORDS];
+    let mut deferred_words = [0u64; MASK_WORDS];
+    let mut primary_count = 0usize;
+    let mut deferred_upper = 0usize;
+    for (b, &v) in bins.iter().enumerate() {
+        if v > thresh {
+            ActiveMask::set_word_bit(&mut primary_words, b);
+            primary_count = primary_count.saturating_add(1);
+        }
+    }
+    for (b, &v) in bins.iter().enumerate().rev() {
+        if v > best_exact && v <= thresh {
+            if v == thresh && primary_count < HALF_PEAK_BUCKETS {
+                ActiveMask::set_word_bit(&mut primary_words, b);
+                primary_count = primary_count.saturating_add(1);
+            } else {
+                ActiveMask::set_word_bit(&mut deferred_words, b);
+                deferred_upper = deferred_upper.max(v);
+            }
+        }
+    }
+    ActiveSplit::Split {
+        primary: ActiveMask::from_words(primary_words),
+        deferred: deferred_words,
+        deferred_upper,
+    }
+}
+
+/// One level on the iterative active-bin compaction DFS stack.
+#[derive(Clone, Copy)]
+struct CompactFrame {
+    active: ActiveMask,
+    deferred: [u64; MASK_WORDS],
+    deferred_upper: usize,
+    shift: u32,
+}
+
+impl CompactFrame {
+    const fn empty() -> Self {
+        Self {
+            active: ActiveMask::empty(),
+            deferred: [0; MASK_WORDS],
+            deferred_upper: 0,
+            shift: 0,
+        }
     }
 }
 
@@ -4237,24 +4444,105 @@ impl ExactPass0 {
     }
 }
 
-/// Row interval `[start, end)` mapped into `PEAK_BUCKETS` buckets of width `2^shift`.
+/// Row projection from `[start, end)` through `frames` into `PEAK_BUCKETS` bins of width
+/// `2^shift`. `[active_start, active_end)` bounds every row that survives `frames`.
 #[derive(Clone, Copy)]
-struct RowWindow {
+struct PeakWindow<'a> {
     start: usize,
     end: usize,
+    active_start: usize,
+    active_end: usize,
     shift: u32,
+    frames: &'a [CompactFrame],
 }
 
-impl RowWindow {
-    fn contains(&self, row_idx: usize) -> bool {
-        row_idx >= self.start && row_idx < self.end
+impl<'a> PeakWindow<'a> {
+    fn contiguous(start: usize, end: usize, shift: u32) -> Self {
+        Self {
+            start,
+            end,
+            active_start: start,
+            active_end: end,
+            shift,
+            frames: &[],
+        }
+    }
+
+    fn compacted(start: usize, end: usize, shift: u32, frames: &'a [CompactFrame]) -> Self {
+        let (active_start, active_end) = active_row_bounds(start, end, frames);
+        Self {
+            start,
+            end,
+            active_start,
+            active_end,
+            shift,
+            frames,
+        }
+    }
+
+    fn in_span(&self, row_idx: usize) -> bool {
+        row_idx >= self.active_start && row_idx < self.active_end
     }
 
     fn record(&self, buckets: &mut PeakBuckets, row_idx: usize, val: usize) {
-        if self.contains(row_idx) {
-            buckets.record_fixed(row_idx.saturating_sub(self.start), self.shift, val);
+        if !self.in_span(row_idx) {
+            return;
         }
+        let mut pos = row_idx.saturating_sub(self.start);
+        for frame in self.frames {
+            let bin = pos.checked_shr(frame.shift).unwrap_or(0);
+            if !frame.active.contains(bin) {
+                return;
+            }
+            let step = 1usize.checked_shl(frame.shift).unwrap_or(usize::MAX);
+            let off = pos & step.saturating_sub(1);
+            pos = frame.active.rank(bin).checked_shl(frame.shift).unwrap_or(0) | off;
+        }
+        buckets.record_fixed(pos, self.shift, val);
     }
+}
+
+fn active_row_bounds(
+    initial_start: usize,
+    initial_end: usize,
+    frames: &[CompactFrame],
+) -> (usize, usize) {
+    let Some(last) = frames.last() else {
+        return (initial_start, initial_end);
+    };
+    let (Some(lo_bin), Some(hi_bin)) = (last.active.lowest_bin(), last.active.highest_bin()) else {
+        return (initial_start, initial_start);
+    };
+    let step = 1usize.checked_shl(last.shift).unwrap_or(usize::MAX);
+    let low_mask = step.saturating_sub(1);
+    let mut min_pos = lo_bin.saturating_mul(step);
+    let mut max_pos = hi_bin.saturating_mul(step) | low_mask;
+
+    for frame in frames.iter().rev().skip(1) {
+        let f_step = 1usize.checked_shl(frame.shift).unwrap_or(usize::MAX);
+        let f_mask = f_step.saturating_sub(1);
+
+        let min_rank = min_pos.checked_shr(frame.shift).unwrap_or(0);
+        let min_off = min_pos & f_mask;
+        let min_b = frame.active.select(min_rank).unwrap_or(0);
+        min_pos = min_b.saturating_mul(f_step) | min_off;
+
+        let max_rank = max_pos.checked_shr(frame.shift).unwrap_or(0);
+        let max_off = max_pos & f_mask;
+        let max_b = frame
+            .active
+            .select(max_rank)
+            .or_else(|| frame.active.highest_bin())
+            .unwrap_or(PEAK_BUCKETS.saturating_sub(1));
+        max_pos = max_b.saturating_mul(f_step) | max_off;
+    }
+
+    let active_start = initial_start.saturating_add(min_pos).min(initial_end);
+    let active_end = initial_start
+        .saturating_add(max_pos)
+        .saturating_add(1)
+        .min(initial_end);
+    (active_start, active_end)
 }
 
 #[cfg(test)]
@@ -4278,7 +4566,7 @@ impl PassObserver<'_> {
 /// recording exact per-row pre-flush arity grants into `buckets` over `window`.
 fn run_arity_pass(
     rows: &dyn Rows,
-    window: RowWindow,
+    window: PeakWindow<'_>,
     is_switch: bool,
     buckets: &mut PeakBuckets,
     #[cfg(test)] obs: &mut PassObserver<'_>,
@@ -4287,7 +4575,7 @@ fn run_arity_pass(
     let mut uniform_arity: Option<usize> = None;
     let mut row_idx = 0usize;
     rows.each(&mut |_key, row| {
-        if row_idx < window.end {
+        if row_idx < window.active_end {
             let mut k = 0usize;
             for_each_canonical_field(row, |c, _, _, _| {
                 k = c.saturating_add(1);
@@ -4331,10 +4619,10 @@ struct ColumnGroupTotals {
 }
 
 /// Runs budgeted `PAGE_SIZE` column-group passes covering `[group_start..max_width)` over
-/// `0..window.end`, folding each clean group's per-row pre-flush maxima into `peaks.total`.
+/// `0..window.active_end`, folding each clean group's per-row pre-flush maxima into `peaks.total`.
 fn run_column_groups(
     rows: &dyn Rows,
-    window: RowWindow,
+    window: PeakWindow<'_>,
     cols: (usize, usize),
     is_switch: bool,
     peaks: &mut MultiPassPeaks,
@@ -4348,12 +4636,12 @@ fn run_column_groups(
         peaks.pass.clear();
         let mut row_idx = 0usize;
         rows.each(&mut |_key, row| {
-            if row_idx < window.end {
+            if row_idx < window.active_end {
                 let mut k = 0usize;
                 for_each_canonical_field(row, |c, _, _, _| {
                     k = c.saturating_add(1);
                 });
-                let in_window = window.contains(row_idx);
+                let in_window = window.in_span(row_idx);
                 let group_pre = group.push_row_budgeted(row_idx, row, k, 0, false, in_window);
                 window.record(&mut peaks.pass, row_idx, group_pre);
                 #[cfg(test)]
@@ -4393,96 +4681,187 @@ fn run_column_groups(
     Ok(totals)
 }
 
-/// Refines coarse buckets (`window.shift > 0`) whenever any bucket exceeds `floor`, trimming low
-/// endpoints into the narrowest span containing the peak tier without raising `outside_peak` above
-/// secondary peaks; strictly lowers `shift` each step with zero heap beyond `PAGE_SIZE`.
-fn refine_multipass_peak(
+/// Evaluates keys, variable arities, and column groups over `window` into `peaks.total`, using
+/// `key_cap_hint` to avoid repeated key-buffer growth while keeping row-end heap `<= PAGE_SIZE`.
+fn eval_refined_window(
     rows: &dyn Rows,
-    initial: RowWindow,
+    window: PeakWindow<'_>,
     spec: (usize, bool, usize),
     peaks: &mut MultiPassPeaks,
     #[cfg(test)] obs: &mut PassObserver<'_>,
-) -> Result<usize> {
-    let (max_width, has_var_arity, floor) = spec;
-    let mut window = initial;
-    let mut outside_peak = 0usize;
-    loop {
-        let best_peak = peaks.total.max_val();
-        let thresh = outside_peak.max(floor);
-        if window.shift == 0 || best_peak <= thresh {
-            return Ok(best_peak.max(outside_peak));
-        }
-        let len = window.end.saturating_sub(window.start);
-        if len <= 1 {
-            return Ok(best_peak.max(outside_peak));
-        }
-        let num_bins = len
-            .saturating_sub(1)
-            .checked_shr(window.shift)
-            .unwrap_or(0)
-            .saturating_add(1)
-            .min(PEAK_BUCKETS);
-        let (lo_b, hi_b, trimmed_max) =
-            peaks
-                .total
-                .trim_peak_span(num_bins, window.shift, best_peak, thresh);
-        let step = 1usize.checked_shl(window.shift).unwrap_or(usize::MAX);
-        let sub_start = window.start.saturating_add(lo_b.saturating_mul(step));
-        let sub_end = window
-            .start
-            .saturating_add(hi_b.saturating_add(1).saturating_mul(step))
-            .min(window.end);
-        let sub_shift = bucket_shift_for_len(sub_end.saturating_sub(sub_start));
-        if sub_shift >= window.shift {
-            return Ok(best_peak.max(outside_peak));
-        }
-        outside_peak = outside_peak.max(trimmed_max);
-        let sub = RowWindow {
-            start: sub_start,
-            end: sub_end,
-            shift: sub_shift,
-        };
-        peaks.total.clear();
-        peaks.pass.clear();
-        {
-            let mut keys = KeySizer::default();
-            let mut row_idx = 0usize;
-            rows.each(&mut |key, _row| {
-                if row_idx < sub.end {
-                    let keys_after = keys.granted_bytes().saturating_add(keys.entry_bytes(key));
-                    sub.record(&mut peaks.total, row_idx, keys_after);
-                    keys.advance(key, PAGE_SIZE);
-                    #[cfg(test)]
-                    obs.record(keys.live_heap_bytes());
-                }
-                row_idx = row_idx.saturating_add(1);
-                Ok(())
-            })?;
-            #[cfg(test)]
-            obs.next_pass();
-        }
-        if has_var_arity {
-            peaks.pass.clear();
-            let _ = run_arity_pass(
-                rows,
-                sub,
-                true,
-                &mut peaks.pass,
+) -> Result<()> {
+    let (max_width, has_var_arity, key_cap_hint) = spec;
+    peaks.total.clear();
+    peaks.pass.clear();
+    {
+        let mut keys = KeySizer::with_hint(key_cap_hint);
+        let mut row_idx = 0usize;
+        rows.each(&mut |key, _row| {
+            if row_idx < window.active_end {
+                let keys_after = keys.granted_bytes().saturating_add(keys.entry_bytes(key));
+                window.record(&mut peaks.total, row_idx, keys_after);
+                keys.advance(key, PAGE_SIZE);
                 #[cfg(test)]
-                obs,
-            )?;
-            peaks.fold_pass();
-        }
-        let _ = run_column_groups(
+                obs.record(keys.live_heap_bytes());
+            }
+            row_idx = row_idx.saturating_add(1);
+            Ok(())
+        })?;
+        #[cfg(test)]
+        obs.next_pass();
+    }
+    if has_var_arity {
+        peaks.pass.clear();
+        let _ = run_arity_pass(
             rows,
-            sub,
-            (0, max_width),
+            window,
             true,
-            peaks,
+            &mut peaks.pass,
             #[cfg(test)]
             obs,
         )?;
-        window = sub;
+        peaks.fold_pass();
+    }
+    let _ = run_column_groups(
+        rows,
+        window,
+        (0, max_width),
+        true,
+        peaks,
+        #[cfg(test)]
+        obs,
+    )?;
+    Ok(())
+}
+
+fn max_deferred_upper(frames: &[CompactFrame]) -> usize {
+    frames.iter().map(|f| f.deferred_upper).max().unwrap_or(0)
+}
+
+/// Refines every coarse bin (`initial.shift > 0`) whose upper bound exceeds `best_exact` via
+/// iterative active-bin bitmask compaction with zero heap overhead and bounded stack/pass budget
+/// (`MAX_COMPACT_DEPTH`). Always returns a sound upper bound (`>= max_row peak`).
+fn refine_multipass_peak(
+    rows: &dyn Rows,
+    initial: PeakWindow<'_>,
+    spec: (usize, bool, usize, usize),
+    peaks: &mut MultiPassPeaks,
+    #[cfg(test)] obs: &mut PassObserver<'_>,
+) -> Result<usize> {
+    let (max_width, has_var_arity, floor, key_cap_hint) = spec;
+    let mut best_exact = floor;
+    if initial.shift == 0 || initial.end <= initial.start {
+        return Ok(best_exact.max(peaks.total.max_val()));
+    }
+
+    let mut stack = [CompactFrame::empty(); MAX_COMPACT_DEPTH];
+    let mut depth = 0usize;
+    let mut cur_shift = initial.shift;
+    let mut evals = 0usize;
+
+    loop {
+        if cur_shift == 0 {
+            best_exact = best_exact.max(peaks.total.max_val());
+        } else {
+            let next_active = match partition_active_bins(&peaks.total.bins, best_exact) {
+                ActiveSplit::None => None,
+                ActiveSplit::All(primary) => Some((primary, [0u64; MASK_WORDS], 0usize)),
+                ActiveSplit::Split {
+                    primary,
+                    deferred,
+                    deferred_upper,
+                } => Some((primary, deferred, deferred_upper)),
+            };
+            if let Some((primary, deferred, deferred_upper)) = next_active {
+                let deferred_max = max_deferred_upper(stack.get(..depth).unwrap_or(&[]));
+                if evals >= MAX_COMPACT_DEPTH || depth >= MAX_COMPACT_DEPTH {
+                    return Ok(best_exact.max(peaks.total.max_val()).max(deferred_max));
+                }
+                let step = 1usize.checked_shl(cur_shift).unwrap_or(usize::MAX);
+                let next_len = usize::from(primary.count).saturating_mul(step);
+                let next_shift = bucket_shift_for_len(next_len);
+                if next_shift >= cur_shift {
+                    return Ok(best_exact
+                        .max(peaks.total.max_val())
+                        .max(deferred_max)
+                        .max(deferred_upper));
+                }
+                if let Some(slot) = stack.get_mut(depth) {
+                    *slot = CompactFrame {
+                        active: primary,
+                        deferred,
+                        deferred_upper,
+                        shift: cur_shift,
+                    };
+                }
+                depth = depth.saturating_add(1);
+                cur_shift = next_shift;
+                evals = evals.saturating_add(1);
+                let frames = stack.get(..depth).unwrap_or(&[]);
+                eval_refined_window(
+                    rows,
+                    PeakWindow::compacted(initial.start, initial.end, cur_shift, frames),
+                    (max_width, has_var_arity, key_cap_hint),
+                    peaks,
+                    #[cfg(test)]
+                    obs,
+                )?;
+                continue;
+            }
+        }
+
+        let mut resumed = false;
+        while depth > 0 {
+            let top_idx = depth.saturating_sub(1);
+            let deferred_info = stack.get_mut(top_idx).and_then(|top| {
+                if top.deferred_upper > 0 {
+                    let upper = top.deferred_upper;
+                    let words = top.deferred;
+                    top.deferred_upper = 0;
+                    top.deferred = [0u64; MASK_WORDS];
+                    Some((words, upper, top.shift))
+                } else {
+                    None
+                }
+            });
+            if let Some((words, upper, parent_shift)) = deferred_info {
+                if upper <= best_exact {
+                    depth = top_idx;
+                    continue;
+                }
+                let deferred_max = max_deferred_upper(stack.get(..top_idx).unwrap_or(&[]));
+                if evals >= MAX_COMPACT_DEPTH {
+                    return Ok(best_exact.max(upper).max(deferred_max));
+                }
+                let next_mask = ActiveMask::from_words(words);
+                let step = 1usize.checked_shl(parent_shift).unwrap_or(usize::MAX);
+                let next_len = usize::from(next_mask.count).saturating_mul(step);
+                let next_shift = bucket_shift_for_len(next_len);
+                if next_shift >= parent_shift {
+                    return Ok(best_exact.max(upper).max(deferred_max));
+                }
+                if let Some(top) = stack.get_mut(top_idx) {
+                    top.active = next_mask;
+                }
+                cur_shift = next_shift;
+                evals = evals.saturating_add(1);
+                let frames = stack.get(..depth).unwrap_or(&[]);
+                eval_refined_window(
+                    rows,
+                    PeakWindow::compacted(initial.start, initial.end, cur_shift, frames),
+                    (max_width, has_var_arity, key_cap_hint),
+                    peaks,
+                    #[cfg(test)]
+                    obs,
+                )?;
+                resumed = true;
+                break;
+            }
+            depth = top_idx;
+        }
+        if !resumed {
+            return Ok(best_exact);
+        }
     }
 }
 
@@ -4513,6 +4892,7 @@ fn exact_packed_sized(
     let total_rows = keys.n;
     let keys_total = keys.granted_bytes();
     let ends_base = keys.ends_base();
+    let key_cap_hint = keys.max_prev_len.min(PAGE_SIZE);
     let keys_and_ends = keys_total.saturating_add(ends_base);
     drop(keys);
 
@@ -4536,11 +4916,7 @@ fn exact_packed_sized(
             let Some(sw) = multipass_switch else {
                 return Ok((opaque_final, read));
             };
-            let window = RowWindow {
-                start: sw.split_row,
-                end: sw.switch_row,
-                shift: peaks.shift,
-            };
+            let window = PeakWindow::contiguous(sw.split_row, sw.switch_row, peaks.shift);
             if sw.pass0_group_clean {
                 peaks.fold_pass();
             } else {
@@ -4583,7 +4959,7 @@ fn exact_packed_sized(
             let multipass_peak = refine_multipass_peak(
                 rows,
                 window,
-                (sw.max_width, sw.has_var_arity, floor),
+                (sw.max_width, sw.has_var_arity, floor, key_cap_hint),
                 &mut peaks,
                 #[cfg(test)]
                 &mut obs,
@@ -4622,11 +4998,8 @@ fn exact_packed_sized(
                 return Ok((final_resident.max(peak_grant), read));
             }
 
-            let window = RowWindow {
-                start: split_row.unwrap_or(total_rows),
-                end: total_rows,
-                shift: peaks.shift,
-            };
+            let window =
+                PeakWindow::contiguous(split_row.unwrap_or(total_rows), total_rows, peaks.shift);
             let pass0_dirty =
                 group.popped_in_window || (arities_deferred && arities_contributed_to_pass);
             let has_var_arity = arities_deferred || arities.active;
@@ -4687,7 +5060,7 @@ fn exact_packed_sized(
             let multipass_peak = refine_multipass_peak(
                 rows,
                 window,
-                (max_width, has_var_arity, floor),
+                (max_width, has_var_arity, floor, key_cap_hint),
                 &mut peaks,
                 #[cfg(test)]
                 &mut obs,
@@ -9330,5 +9703,641 @@ mod tests {
             need >= peak && need >= resident,
             "mixed keys underestimate need={need} < peak={peak} / resident={resident}"
         );
+    }
+
+    /// W3C-2d R10 (`rev-w3c2d-r9-codex` P2 `multi_burst_sql-r9`): separated groups of wide values
+    /// (2 bursts, 3 bursts, 8 bursts, 64 bursts, dense all-bins-active >256-bin splits, opaque
+    /// switch, variable arity, and 256 KiB thread stack) must all refine every active bucket
+    /// without discarding secondary bursts into an unrefined coarse bound, so the SQL copy rebuilds
+    /// at 131,072 B free while keeping row-end retained heap `<= PAGE_SIZE` and zero underestimates.
+    #[test]
+    fn w3c2d_r10_multi_burst_sql_and_storage_separated_peaks_resume_at_128kib() {
+        use crate::io::MemoryIO;
+        use crate::storage::versioned::columns_sql::Rebuy;
+        use crate::storage::versioned::memory::{Capped, Source};
+        use crate::types::{ImmutableRecord, Value};
+        use crate::{ConnectOpts, Connection, Database, SqliteDialect};
+
+        let run_sql_burst_case = |label: &str, burst_starts: &[usize], max_waiting: u64| {
+            let setup = || {
+                let budget = Arc::new(Capped::new(1 << 30));
+                let db = Database::open_file(
+                    Arc::new(MemoryIO::new()),
+                    ":memory:",
+                    Arc::new(SqliteDialect),
+                )
+                .unwrap();
+                let c = db
+                    .connect(
+                        ConnectOpts::new()
+                            .with_versioned_storage()
+                            .with_memory(budget.clone()),
+                    )
+                    .unwrap();
+                c.versioned_storage().unwrap().set_copy_rebuy(Rebuy::Room);
+                let cols = (0..4)
+                    .map(|c| format!("v{c} BLOB"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                c.execute(format!(
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY, {cols}) COLUMNAR"
+                ))
+                .unwrap();
+                let payloads = (0..4)
+                    .map(|c| {
+                        let list = burst_starts
+                            .iter()
+                            .map(|s| format!("{}", s + c))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!(
+                            "CASE WHEN value IN ({list}) THEN zeroblob(64000) \
+                             WHEN value = 1 AND {c} < 2 THEN zeroblob(3000) ELSE NULL END"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                c.execute(format!(
+                    "INSERT INTO t SELECT value, {payloads} FROM generate_series(1, 4160)"
+                ))
+                .unwrap();
+                (db, c, budget)
+            };
+
+            let run_sum = |c: &Arc<Connection>| {
+                let mut rows = 0usize;
+                let mut stmt = c.prepare("SELECT SUM(id) FROM t").unwrap();
+                stmt.run_with_row_callback(|row| {
+                    let values: Vec<_> = row.get_values().cloned().collect();
+                    assert_eq!(values, vec![Value::from_i64(4160 * 4161 / 2)]);
+                    rows += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(rows, 1);
+            };
+
+            let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+                let now = budget.room().unwrap();
+                if now > free {
+                    budget.take("other use", now - free).unwrap();
+                    *outstanding += now - free;
+                } else {
+                    let refund = (*outstanding).min(free - now);
+                    budget.give(refund);
+                    *outstanding -= refund;
+                }
+            };
+
+            let (_cdb, control, cb) = setup();
+            let (_tdb, test, tb) = setup();
+            let sc = control.versioned_storage().unwrap();
+            let st = test.versioned_storage().unwrap();
+            let mut normal = 0u64;
+            let mut tight = 0u64;
+
+            run_sum(&control);
+            run_sum(&test);
+            limit_room(&tb, &mut tight, 1_000);
+            run_sum(&test);
+
+            let waiting = st.copy_waiting();
+            assert_eq!(waiting.len(), 1, "{label}: expected queued copy");
+            let requested = waiting[0].bytes;
+            let room = 131_072u64;
+
+            limit_room(&cb, &mut normal, room);
+            run_sum(&control);
+            let built = sc.copy_held();
+            assert!(built.0 > 0, "{label}: fresh build must succeed at {room} B");
+            assert!(
+                requested >= built.0 && requested <= max_waiting,
+                "{label}: waiting_bytes={requested} outside [built={}, {max_waiting}]",
+                built.0
+            );
+
+            limit_room(&tb, &mut tight, room);
+            let rebuys_before = st.copy_counts().rebuys;
+            for _ in 0..3 {
+                run_sum(&test);
+            }
+            assert!(
+                st.copy_counts().rebuys > rebuys_before && st.copy_waiting().is_empty(),
+                "{label}: refused copy stayed queued at {room} B free: waiting={:?}",
+                st.copy_waiting()
+            );
+            assert_eq!(st.copy_held(), built, "{label}");
+        };
+
+        // 1. Exact `multi_burst_sql-r9` 2-burst SQL repro, single-burst control, and 3-burst SQL.
+        run_sql_burst_case("sql-2-burst", &[129, 3905], 98_000);
+        run_sql_burst_case("sql-1-burst-control", &[3905], 98_000);
+        run_sql_burst_case("sql-3-burst", &[129, 2049, 3905], 105_000);
+
+        // 2. Storage-level multi-burst cases: 2, 3, 8, 64 separated bursts + dense >256-bin split
+        //    + reverse-column multi-burst + variable-arity + opaque switch.
+        let make_bursts = |nrows: usize,
+                           cols: usize,
+                           burst_starts: &[usize],
+                           blob_len: usize,
+                           reverse: bool|
+         -> Rowset {
+            let mut rows = Vec::with_capacity(nrows);
+            for r in 0..nrows {
+                let mut vals = vec![Value::Null; cols];
+                if r == 0 && cols >= 2 {
+                    vals[0] = Value::from_blob(vec![0u8; 3_000]);
+                    vals[1] = Value::from_blob(vec![0u8; 3_000]);
+                }
+                for &start in burst_starts {
+                    if r >= start && r < start + cols {
+                        let offset = r - start;
+                        let col = if reverse { cols - 1 - offset } else { offset };
+                        vals[col] = Value::from_blob(vec![0u8; blob_len]);
+                    }
+                }
+                let rec = ImmutableRecord::from_values(vals.iter(), vals.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                rows.push(((r as u64).to_be_bytes().to_vec(), rec));
+            }
+            rows
+        };
+
+        let verify_exact = |label: &str, rows: &Rowset, allow_slack: usize| {
+            let mut max_live = 0usize;
+            let (need, read) = exact_packed_sized(rows, |_, live| {
+                max_live = max_live.max(live);
+            })
+            .unwrap();
+            assert_eq!(sized::<Packed>(rows).unwrap(), (need, read), "{label}");
+            assert_eq!(read.rows, as_u64(rows.len()), "{label}");
+            assert!(
+                max_live <= PAGE_SIZE,
+                "{label}: live heap {max_live} > PAGE_SIZE ({PAGE_SIZE})"
+            );
+            let (peak, resident) = measure_uncapped_peak_grant(rows);
+            let exact = peak.max(resident);
+            assert!(
+                need >= exact,
+                "{label}: UNDERESTIMATE need={need} < exact={exact} (peak={peak}, resident={resident})"
+            );
+            assert!(
+                need <= exact.saturating_add(allow_slack),
+                "{label}: OVERESTIMATE need={need} > exact+slack={} (exact={exact})",
+                exact.saturating_add(allow_slack)
+            );
+            let cap = Arc::new(Capped::new(as_u64(need)));
+            let copy = Columns::<Packed>::new(
+                Arc::new(Feed::new(83, cap.clone(), Box::new(|| 0))),
+                cap.clone(),
+            );
+            copy.rebuild(1, rows, 0)
+                .unwrap_or_else(|e| panic!("{label}: rebuild at {need} failed: {e:?}"));
+            assert_eq!(copy.blocks_resident(), resident, "{label}");
+            assert_eq!(copy.scan(1, rows).unwrap().0, *rows, "{label}");
+            drop(copy);
+            assert_eq!(cap.held(), 0, "{label}");
+        };
+
+        let bursts_2 = make_bursts(4_160, 4, &[128, 3_904], 64_000, false);
+        verify_exact("storage-2-burst", &bursts_2, 0);
+
+        let bursts_3 = make_bursts(4_160, 4, &[128, 2_048, 3_904], 64_000, false);
+        verify_exact("storage-3-burst", &bursts_3, 0);
+
+        let starts_8: Vec<usize> = (0..8).map(|i| 16 + i * 512).collect();
+        let bursts_8 = make_bursts(4_160, 4, &starts_8, 64_000, false);
+        verify_exact("storage-8-burst", &bursts_8, 0);
+
+        let starts_64: Vec<usize> = (0..64).map(|i| 16 + i * 64).collect();
+        let bursts_64 = make_bursts(4_160, 4, &starts_64, 16_000, false);
+        verify_exact("storage-64-burst", &bursts_64, 0);
+
+        let bursts_reverse = make_bursts(4_160, 4, &[128, 3_904], 64_000, true);
+        verify_exact("storage-2-burst-reverse", &bursts_reverse, 0);
+
+        // Dense >HALF_PEAK_BUCKETS active-bin split test: 260 coarse bins all exceed floor,
+        // forcing `ActiveSplit::Split` and deferred-sibling backtracking on 4,160 rows.
+        let starts_dense: Vec<usize> = (1..260).map(|b| b * 16).collect();
+        let bursts_dense = make_bursts(4_160, 4, &starts_dense, 64_000, false);
+        verify_exact("storage-dense-260-bins-split", &bursts_dense, 0);
+
+        // Multi-burst + opaque switch after second burst.
+        let mut bursts_opaque = bursts_2;
+        bursts_opaque.push(((4_160u64).to_be_bytes().to_vec(), vec![0xff, 0x01, 0x02]));
+        verify_exact("storage-2-burst-opaque", &bursts_opaque, 0);
+
+        // Run multi-burst + dense-split sizing on a strict 256 KiB thread stack (zero recursion).
+        let stack_rows = bursts_dense;
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let (need, read) = sized::<Packed>(&stack_rows).unwrap();
+                assert_eq!(read.rows, as_u64(stack_rows.len()));
+                let (peak, resident) = measure_uncapped_peak_grant(&stack_rows);
+                assert_eq!(need, peak.max(resident));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// W3C-2d R10 (`rev-w3c2d-r9-codex` P4 `review-key_reallocs 1`): public `sized::<Packed>`
+    /// must bound `KeySizer::advance` reallocations to `<= 2` across Pass 0 AND every refinement
+    /// pass for 0-col, 1-integer-constant-col (`vec![2, 9]`), and 1-integer-varying-col rows with
+    /// 8,192 alternating 8B/9B keys while preserving `<= PAGE_SIZE` live heap and zero underestimates.
+    #[test]
+    fn w3c2d_r10_public_sized_key_reallocs_bounded_on_zero_and_one_col() {
+        use crate::types::{ImmutableRecord, Value};
+
+        let check_case = |label: &str, rows: &Rowset| {
+            KEY_SIZER_REALLOCS.with(|c| c.set(0));
+            let (need, read) = sized::<Packed>(rows).unwrap();
+            let reallocs = KEY_SIZER_REALLOCS.with(|c| c.get());
+            assert_eq!(read.rows, as_u64(rows.len()), "{label}");
+            assert!(
+                reallocs <= 2,
+                "{label}: public sized::<Packed> triggered {reallocs} KeySizer reallocs (> 2)"
+            );
+            let mut max_live = 0usize;
+            let (need2, _) = exact_packed_sized(rows, |_, live| {
+                max_live = max_live.max(live);
+            })
+            .unwrap();
+            assert_eq!(need, need2, "{label}");
+            assert!(
+                max_live <= PAGE_SIZE,
+                "{label}: live heap {max_live} > PAGE_SIZE ({PAGE_SIZE})"
+            );
+            let (peak, resident) = measure_uncapped_peak_grant(rows);
+            assert!(
+                need >= peak && need >= resident,
+                "{label}: underestimate need={need} < peak={peak} / resident={resident}"
+            );
+        };
+
+        let make_alt = |row_fn: &dyn Fn(u64) -> Vec<u8>| -> Rowset {
+            (0..8_192u64)
+                .map(|i| {
+                    let mut k = i.to_be_bytes().to_vec();
+                    if i % 2 == 1 {
+                        k.push(0);
+                    }
+                    (k, row_fn(i))
+                })
+                .collect()
+        };
+
+        // 0 columns (canonical empty record `[1]`).
+        let rows_0col = make_alt(&|_| vec![1]);
+        check_case("0-col-alternating-8b-9b", &rows_0col);
+
+        // 1 integer column constant `1` (canonical record `[2, 9]`, exact `review-key_reallocs 1`).
+        let rows_1col_const = make_alt(&|_| vec![2, 9]);
+        check_case("1-int-const-alternating-8b-9b", &rows_1col_const);
+
+        // 1 integer column varying `i` (forces multi-pass + refinement).
+        let rows_1col_var = make_alt(&|i| {
+            ImmutableRecord::from_values([Value::from_i64(i as i64)].iter(), 1)
+                .unwrap()
+                .get_payload()
+                .to_vec()
+        });
+        check_case("1-int-var-alternating-8b-9b", &rows_1col_var);
+
+        // Alternating 8B/9B keys preceded by a 16,384 B restart key.
+        let mut rows_large_prefix = rows_1col_const;
+        rows_large_prefix[0].0 = vec![0u8; 16_384];
+        check_case("1-int-large-restart-plus-alternating", &rows_large_prefix);
+    }
+
+    /// W3C-2d R10: verifies `ActiveMask` rank/select round-trips, `partition_active_bins`
+    /// optimality/disjointness (including ties and `usize::MAX`), `active_row_bounds` overflow
+    /// safety at `usize::MAX`, stack footprint bounds, later-pass `Interrupt` propagation during
+    /// compaction refinement, multi-level dense splits, and 64 seeded long multi-burst tables.
+    #[test]
+    fn w3c2d_r10_compaction_invariants_interrupts_and_seeded_multi_burst() {
+        use crate::storage::versioned::memory::Capped;
+        use crate::types::{ImmutableRecord, Value};
+
+        // 1. Bounded stack footprint (zero heap in MultiPassPeaks & DFS stack).
+        assert!(
+            std::mem::size_of::<MultiPassPeaks>() <= 2 * PAGE_SIZE + 16,
+            "MultiPassPeaks grew: {}",
+            std::mem::size_of::<MultiPassPeaks>()
+        );
+        assert!(
+            std::mem::size_of::<[CompactFrame; MAX_COMPACT_DEPTH]>() <= 3 * PAGE_SIZE,
+            "CompactFrame stack grew: {}",
+            std::mem::size_of::<[CompactFrame; MAX_COMPACT_DEPTH]>()
+        );
+
+        // 2. ActiveMask rank/select/lowest/highest round-trip on sparse and boundary bits.
+        let sample_bins = [
+            0usize,
+            1,
+            63,
+            64,
+            65,
+            127,
+            128,
+            255,
+            256,
+            PEAK_BUCKETS - 2,
+            PEAK_BUCKETS - 1,
+        ];
+        let mut words = [0u64; MASK_WORDS];
+        for &b in &sample_bins {
+            ActiveMask::set_word_bit(&mut words, b);
+        }
+        let mask = ActiveMask::from_words(words);
+        assert_eq!(usize::from(mask.count), sample_bins.len());
+        assert_eq!(mask.lowest_bin(), Some(0));
+        assert_eq!(mask.highest_bin(), Some(PEAK_BUCKETS - 1));
+        for (expected_rank, &b) in sample_bins.iter().enumerate() {
+            assert!(mask.contains(b));
+            assert_eq!(mask.rank(b), expected_rank);
+            assert_eq!(mask.select(expected_rank), Some(b));
+        }
+        assert!(!mask.contains(2));
+        assert_eq!(mask.select(sample_bins.len()), None);
+
+        // 3. partition_active_bins across None, All, and Split (ties, top-heavy, usize::MAX).
+        let verify_split = |label: &str, bins: &[usize; PEAK_BUCKETS], best_exact: usize| {
+            let expected_active: Vec<usize> = bins
+                .iter()
+                .enumerate()
+                .filter_map(|(b, &v)| (v > best_exact).then_some(b))
+                .collect();
+            match partition_active_bins(bins, best_exact) {
+                ActiveSplit::None => {
+                    assert!(expected_active.is_empty(), "{label}: missed active bins");
+                }
+                ActiveSplit::All(m) => {
+                    assert!(
+                        !expected_active.is_empty() && expected_active.len() <= HALF_PEAK_BUCKETS,
+                        "{label}: unexpected All for {} active",
+                        expected_active.len()
+                    );
+                    assert_eq!(usize::from(m.count), expected_active.len(), "{label}");
+                    for &b in &expected_active {
+                        assert!(m.contains(b), "{label}: missing bin {b}");
+                    }
+                }
+                ActiveSplit::Split {
+                    primary,
+                    deferred,
+                    deferred_upper,
+                } => {
+                    assert!(
+                        expected_active.len() > HALF_PEAK_BUCKETS,
+                        "{label}: unexpected Split for {} active",
+                        expected_active.len()
+                    );
+                    let def_mask = ActiveMask::from_words(deferred);
+                    assert_eq!(usize::from(primary.count), HALF_PEAK_BUCKETS, "{label}");
+                    assert_eq!(
+                        usize::from(primary.count) + usize::from(def_mask.count),
+                        expected_active.len(),
+                        "{label}"
+                    );
+                    let mut min_primary = usize::MAX;
+                    let mut max_deferred = 0usize;
+                    for (b, &v) in bins.iter().enumerate() {
+                        let in_p = primary.contains(b);
+                        let in_d = def_mask.contains(b);
+                        assert!(!(in_p && in_d), "{label}: overlapping bin {b}");
+                        if v > best_exact {
+                            assert!(in_p || in_d, "{label}: dropped active bin {b}");
+                        } else {
+                            assert!(!in_p && !in_d, "{label}: included inactive bin {b}");
+                        }
+                        if in_p {
+                            min_primary = min_primary.min(v);
+                        }
+                        if in_d {
+                            max_deferred = max_deferred.max(v);
+                        }
+                    }
+                    assert_eq!(deferred_upper, max_deferred, "{label}");
+                    assert!(
+                        min_primary >= deferred_upper && deferred_upper > best_exact,
+                        "{label}: non-optimal split min_primary={min_primary}, deferred_upper={deferred_upper}"
+                    );
+                }
+            }
+        };
+
+        verify_split("all-zero", &[0; PEAK_BUCKETS], 0);
+        let mut all_equal = [264_273usize; PEAK_BUCKETS];
+        verify_split("all-equal", &all_equal, 100_000);
+        all_equal[0] = usize::MAX;
+        all_equal[PEAK_BUCKETS - 1] = usize::MAX - 1;
+        verify_split("usize-max-extremes", &all_equal, 100_000);
+        let mut count_257 = [0usize; PEAK_BUCKETS];
+        for (i, slot) in count_257.iter_mut().enumerate().take(HALF_PEAK_BUCKETS + 1) {
+            *slot = if i == 0 { 300_000 } else { 200_000 };
+        }
+        verify_split("top-heavy-257", &count_257, 100_000);
+        let mut mono = [0usize; PEAK_BUCKETS];
+        for (i, slot) in mono.iter_mut().enumerate() {
+            *slot = 10_000 + i * 7;
+        }
+        verify_split("monotonic-all", &mono, 5_000);
+
+        // 4. active_row_bounds at usize::MAX with highest bit set at MAX_COMPACT_DEPTH.
+        let mut top_words = [0u64; MASK_WORDS];
+        ActiveMask::set_word_bit(&mut top_words, PEAK_BUCKETS - 1);
+        let top_frame = CompactFrame {
+            active: ActiveMask::from_words(top_words),
+            deferred: [0; MASK_WORDS],
+            deferred_upper: 0,
+            shift: u32::try_from(MAX_COMPACT_DEPTH).unwrap(),
+        };
+        let (lo_bound, hi_bound) = active_row_bounds(0, usize::MAX, &[top_frame]);
+        assert_eq!(hi_bound, usize::MAX);
+        assert!(lo_bound < hi_bound);
+
+        // 5. Later-pass LimboError::Interrupt propagation during compaction refinement.
+        struct InterruptOnPass {
+            rows: Rowset,
+            fail_on_pass: usize,
+            passes: std::cell::Cell<usize>,
+        }
+        impl Rows for InterruptOnPass {
+            fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+                self.rows.get(key)
+            }
+            fn all(&self) -> Result<Rowset> {
+                self.rows.all()
+            }
+            fn each(&self, f: &mut RowSink<'_>) -> Result<()> {
+                let p = self.passes.get() + 1;
+                self.passes.set(p);
+                if p == self.fail_on_pass {
+                    return Err(crate::LimboError::Interrupt);
+                }
+                self.rows.each(f)
+            }
+        }
+        let burst_rows: Rowset = (0..4_160usize)
+            .map(|r| {
+                let mut vals = vec![Value::Null; 4];
+                if r == 0 {
+                    vals[0] = Value::from_blob(vec![0u8; 3_000]);
+                    vals[1] = Value::from_blob(vec![0u8; 3_000]);
+                }
+                for start in [128usize, 3_904] {
+                    if r >= start && r < start + 4 {
+                        vals[r - start] = Value::from_blob(vec![0u8; 64_000]);
+                    }
+                }
+                let rec = ImmutableRecord::from_values(vals.iter(), vals.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                ((r as u64).to_be_bytes().to_vec(), rec)
+            })
+            .collect();
+        // First measure total passes, then inject Interrupt on the final refinement pass.
+        let counter = InterruptOnPass {
+            rows: burst_rows.clone(),
+            fail_on_pass: usize::MAX,
+            passes: std::cell::Cell::new(0),
+        };
+        let _ = sized::<Packed>(&counter).unwrap();
+        let total_passes = counter.passes.get();
+        assert!(
+            total_passes >= 5,
+            "expected refinement passes, got {total_passes}"
+        );
+        let failing = InterruptOnPass {
+            rows: burst_rows,
+            fail_on_pass: total_passes,
+            passes: std::cell::Cell::new(0),
+        };
+        assert!(matches!(
+            sized::<Packed>(&failing),
+            Err(crate::LimboError::Interrupt)
+        ));
+
+        // 6. Dense 100%-bursts-every-4-rows (1,040 bursts across 4,160 rows -> multi-level splits).
+        let dense_all: Rowset = (0..4_160usize)
+            .map(|r| {
+                let mut vals = vec![Value::Null; 4];
+                if r == 0 {
+                    vals[0] = Value::from_blob(vec![0u8; 3_000]);
+                    vals[1] = Value::from_blob(vec![0u8; 3_000]);
+                } else {
+                    vals[r % 4] = Value::from_blob(vec![0u8; 16_000]);
+                }
+                let rec = ImmutableRecord::from_values(vals.iter(), vals.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                ((r as u64).to_be_bytes().to_vec(), rec)
+            })
+            .collect();
+        let mut max_live = 0usize;
+        let (need, read) = exact_packed_sized(&dense_all, |_, live| {
+            max_live = max_live.max(live);
+        })
+        .unwrap();
+        assert_eq!(read.rows, 4_160);
+        assert!(max_live <= PAGE_SIZE);
+        let (peak, resident) = measure_uncapped_peak_grant(&dense_all);
+        assert_eq!(need, peak.max(resident));
+
+        // 7. 64 seeded long multi-burst tables (600..2,000 rows, 2..8 separated bursts,
+        //    variable arity, opaque switches, alternating keys) -> zero underestimates.
+        for seed in 0..64u64 {
+            let mut s =
+                0x5eed_10a0_c0de_0001_u64.wrapping_add(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s
+            };
+            let nrows = 600 + (next() as usize % 1_400);
+            let ncols = 3 + (next() as usize % 6);
+            let nbursts = 2 + (next() as usize % 7);
+            let var_arity = seed % 3 == 0;
+            let opaque_row = if seed % 4 == 0 {
+                Some(nrows - 1 - (next() as usize % 32))
+            } else {
+                None
+            };
+            let mut bursts = Vec::with_capacity(nbursts);
+            for _ in 0..nbursts {
+                bursts.push(2 + (next() as usize % nrows.saturating_sub(ncols + 4).max(1)));
+            }
+            let blob_len = 8_000 + (next() as usize % 24_000);
+            let mut rows = Vec::with_capacity(nrows);
+            for r in 0..nrows {
+                let mut k = (r as u64).to_be_bytes().to_vec();
+                if r % 2 == 1 {
+                    k.push(b'z');
+                }
+                if opaque_row == Some(r) {
+                    rows.push((k, vec![0xff, 0x01, 0x02, 0x03]));
+                    continue;
+                }
+                let width = if var_arity && r % 17 == 0 {
+                    ncols / 2
+                } else {
+                    ncols
+                };
+                let mut vals = vec![Value::Null; width];
+                if r == 0 && width >= 2 {
+                    vals[0] = Value::from_blob(vec![0u8; 3_000]);
+                    vals[1] = Value::from_blob(vec![0u8; 3_000]);
+                }
+                for &bstart in &bursts {
+                    if r >= bstart && r < bstart + width {
+                        let c = r - bstart;
+                        vals[c] = Value::from_blob(vec![(c as u8).wrapping_add(1); blob_len]);
+                    }
+                }
+                let rec = ImmutableRecord::from_values(vals.iter(), vals.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                rows.push((k, rec));
+            }
+            let mut live_peak = 0usize;
+            let (est, rd) = exact_packed_sized(&rows, |_, live| {
+                live_peak = live_peak.max(live);
+            })
+            .unwrap();
+            assert_eq!(rd.rows, as_u64(rows.len()), "multi-burst seed-{seed}");
+            assert!(
+                live_peak <= PAGE_SIZE,
+                "multi-burst seed-{seed}: live={live_peak} > PAGE_SIZE"
+            );
+            let (pk, res) = measure_uncapped_peak_grant(&rows);
+            let exact = pk.max(res);
+            assert!(
+                est >= exact,
+                "multi-burst seed-{seed}: UNDERESTIMATE est={est} < exact={exact}"
+            );
+            assert!(
+                est <= exact.saturating_add(PAGE_SIZE),
+                "multi-burst seed-{seed}: OVERESTIMATE est={est} > exact+PAGE_SIZE={}",
+                exact.saturating_add(PAGE_SIZE)
+            );
+            let cap = Arc::new(Capped::new(as_u64(est)));
+            let copy = Columns::<Packed>::new(
+                Arc::new(Feed::new(84, cap.clone(), Box::new(|| 0))),
+                cap.clone(),
+            );
+            copy.rebuild(1, &rows, 0)
+                .unwrap_or_else(|e| panic!("multi-burst seed-{seed}: rebuild at {est}: {e:?}"));
+            assert_eq!(copy.blocks_resident(), res, "multi-burst seed-{seed}");
+            drop(copy);
+            assert_eq!(cap.held(), 0, "multi-burst seed-{seed}");
+        }
     }
 }
