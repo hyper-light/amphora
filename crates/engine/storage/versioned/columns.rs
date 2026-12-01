@@ -489,7 +489,7 @@ fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
 
 /// Prototype B's block: the key column front-coded (each key the length it shares with the one
 /// before and the rest), and either column-major LZ4-compressed SQLite record columns (each
-/// column independently chunked at [`LZ4_WINDOW`] and compressed iff smaller than raw) or an
+/// column independently chunked at [`CHUNK_TARGET`] and compressed iff smaller than raw) or an
 /// opaque row-major payload for non-record rows; its first and last keys whole, for finding a
 /// key's block.
 ///
@@ -510,53 +510,20 @@ pub struct Packed {
     column_decompressions: Vec<std::sync::atomic::AtomicU64>,
 }
 
-/// Exact LZ4 Block Format Specification maximum match offset (`u16::MAX` = 65,535 bytes;
-/// <https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md>). Flushing column staging at
-/// this boundary keeps LZ4's full sliding window while bounding peak build memory.
-const LZ4_WINDOW: usize = u16::MAX as usize;
+/// Column and arity chunk flush target: one engine page ([`PAGE_SIZE`], a canonical format value;
+/// keeps LZ4 decompression L1-cache-resident and bounds peak build and sizing staging).
+const CHUNK_TARGET: usize = PAGE_SIZE;
 
 /// Leading little-endian `u32` uncompressed byte length written by
 /// `lz4_flex::block::compress_prepend_size`.
 const LZ4_SIZE_PREFIX: usize = std::mem::size_of::<u32>();
 
 /// LZ4 Block Format Specification constants (<https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md>):
-/// 1-byte sequence token, 16-bit LE match offset, 4-bit nibble overflow sentinel (`15`),
-/// minimum match length (`MINMATCH = 4`), maximum single length-extension byte (`255`),
-/// mandatory trailing literals (`5`), minimum match-to-end distance (`MFLIMIT = 12`), and
-/// minimum compressible independent block length (`MFLIMIT + 1 = 13`).
-const LZ4_TOKEN_BYTES: usize = std::mem::size_of::<u8>();
+/// 16-bit LE match offset, 4-bit nibble overflow sentinel (`15`), and minimum match length
+/// (`MINMATCH = 4`).
 const LZ4_MATCH_OFFSET_BYTES: usize = std::mem::size_of::<u16>();
 const LZ4_NIBBLE_MAX: usize = 0x0f;
 const LZ4_MIN_MATCH: usize = 4;
-const LZ4_LEN_EXT_MAX: usize = u8::MAX as usize;
-const LZ4_LAST_LITERALS: usize = 5;
-/// `lz4_flex::block::END_OFFSET` (`LAST_LITERALS + 1 = 6`): matches stop 6 bytes before the end.
-const LZ4_END_OFFSET: usize = LZ4_LAST_LITERALS.saturating_add(1);
-const LZ4_MFLIMIT: usize = 12;
-const LZ4_MIN_BLOCK: usize = LZ4_MFLIMIT.saturating_add(1);
-
-/// 12-bit direct-mapped hash table geometry (`4096` entries), multiplicative hash constant, and
-/// non-match step-acceleration shift (`INCREASE_STEPSIZE_BITSHIFT = 5`, `32` probes per step
-/// increment) matching `lz4_flex::block::{hashtable, compress}`.
-const LZ4_HASH_LOG: u32 = 12;
-const LZ4_HASH_ENTRIES: usize = 1usize.wrapping_shl(LZ4_HASH_LOG);
-const LZ4_HASH_PRIME: u32 = 2_654_435_761;
-const LZ4_STEP_SHIFT: u32 = 5;
-const LZ4_STEP_WINDOW: usize = 1usize.wrapping_shl(LZ4_STEP_SHIFT);
-
-/// IETF FNV-1a 64-bit hash parameters (`draft-eastlake-fnv`): offset basis and prime.
-const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
-
-/// Stack-resident direct-mapped recent-value tag table geometry for [`PackedSizer`]: exactly one
-/// engine page ([`PAGE_SIZE`]), `0` heap bytes.
-const RECENT_SLOTS: usize = PAGE_SIZE.wrapping_div(std::mem::size_of::<u64>());
-
-/// Domain discriminators mixed into 64-bit recent-value tags so column values, serial types, and
-/// variable arities never collide in the shared table.
-const TAG_DOMAIN_VAL: u8 = 0;
-const TAG_DOMAIN_ST: u8 = 1;
-const TAG_DOMAIN_ARITY: u8 = 2;
 
 /// Wire minimum bytes for one encoded [`Chunk`] (`tag(1) + leb(len>=1)(1) + payload(>=1)`) and
 /// one column stream in a non-empty block (`leb(chunks>=1)(1) + MIN_CHUNK_WIRE_BYTES`).
@@ -1125,60 +1092,106 @@ impl Coding {
     }
 }
 
-/// Incremental builder for one column's chunked stream inside [`PackedMaking`].
+/// Target staging capacity for `next_len` bytes when the buffer holds capacity `cur_cap`.
+/// Caps power-of-two growth at [`CHUNK_TARGET`] and reserves exact bytes when the chunk flushes
+/// immediately, preventing uncharged `Vec` doubling past `Grant`.
+fn staged_target_cap(cur_cap: usize, next_len: usize, flushes_now: bool) -> usize {
+    if next_len <= cur_cap {
+        cur_cap
+    } else if flushes_now || next_len >= CHUNK_TARGET {
+        next_len
+    } else {
+        next_len
+            .checked_next_power_of_two()
+            .map_or(CHUNK_TARGET, |p| p.min(CHUNK_TARGET))
+    }
+}
+
+fn reserve_staged(buf: &mut Vec<u8>, cur_cap: &mut usize, next_len: usize, flushes_now: bool) {
+    let target = staged_target_cap(*cur_cap, next_len, flushes_now);
+    if target > *cur_cap {
+        if let Some(extra) = target.checked_sub(buf.len()) {
+            buf.reserve_exact(extra);
+        }
+        *cur_cap = target;
+    }
+}
+
+/// Active staging buffer for one column's in-flight chunk, shared by [`ColumnBuilder`] and
+/// [`Packed::sized`] so both enforce identical [`CHUNK_TARGET`] boundaries and capacity grants.
 #[derive(Default)]
-struct ColumnBuilder {
-    chunks: Vec<Chunk>,
+struct ColumnStaging {
     st_buf: Vec<u8>,
     val_buf: Vec<u8>,
     st_len: usize,
     val_len: usize,
+    st_cap: usize,
+    val_cap: usize,
     staged_rows: usize,
 }
 
-fn column_adds_row(st_len: usize, val_len: usize, st_add: usize, val_add: usize) -> usize {
-    let prev = st_len.saturating_add(val_len);
+fn column_adds_row(
+    st_len: usize,
+    val_len: usize,
+    st_cap: usize,
+    val_cap: usize,
+    st_add: usize,
+    val_add: usize,
+) -> usize {
+    let prev_full = st_len.saturating_add(val_len) >= CHUNK_TARGET;
     let new_st = st_len.saturating_add(st_add);
     let new_val = val_len.saturating_add(val_add);
-    let flush_meta = if prev < LZ4_WINDOW && new_st.saturating_add(new_val) >= LZ4_WINDOW {
+    let flushes_now = new_st.saturating_add(new_val) >= CHUNK_TARGET;
+    let new_st_cap = staged_target_cap(st_cap, new_st, flushes_now);
+    let new_val_cap = staged_target_cap(val_cap, new_val, flushes_now);
+    let cap_delta = new_st_cap
+        .saturating_sub(st_cap)
+        .saturating_add(new_val_cap.saturating_sub(val_cap));
+    let flush_meta = if !prev_full && flushes_now {
         CHUNK_HEAD.saturating_add(leb_len(new_st))
     } else {
         0
     };
-    st_add.saturating_add(val_add).saturating_add(flush_meta)
+    cap_delta.saturating_add(flush_meta)
 }
 
 fn column_adds_new(backfill_nulls: usize, st_add: usize, val_add: usize) -> usize {
     let new_st = backfill_nulls.saturating_add(st_add);
-    let flush_meta = if new_st.saturating_add(val_add) >= LZ4_WINDOW {
+    let flushes_now = new_st.saturating_add(val_add) >= CHUNK_TARGET;
+    let new_st_cap = staged_target_cap(0, new_st, flushes_now);
+    let new_val_cap = staged_target_cap(0, val_add, flushes_now);
+    let flush_meta = if flushes_now {
         CHUNK_HEAD.saturating_add(leb_len(new_st))
     } else {
         0
     };
     COLUMN_HEAD
-        .saturating_add(new_st)
-        .saturating_add(val_add)
+        .saturating_add(new_st_cap)
+        .saturating_add(new_val_cap)
         .saturating_add(flush_meta)
 }
 
-fn arity_adds_bytes(staged_len: usize, add: usize) -> usize {
+fn arity_adds_bytes(staged_len: usize, staged_cap: usize, add: usize) -> usize {
     let next = staged_len.saturating_add(add);
-    let flush_meta = if staged_len < LZ4_WINDOW && next >= LZ4_WINDOW {
+    let flushes_now = next >= CHUNK_TARGET;
+    let new_cap = staged_target_cap(staged_cap, next, flushes_now);
+    let cap_delta = new_cap.saturating_sub(staged_cap);
+    let flush_meta = if staged_len < CHUNK_TARGET && flushes_now {
         CHUNK_HEAD
     } else {
         0
     };
-    add.saturating_add(flush_meta)
+    cap_delta.saturating_add(flush_meta)
 }
 
 /// Computes the exact payload byte delta for pushing a canonical SQLite record of `k` columns
-/// into columnar state (shared by [`PackedMaking`] and [`PackedSizer`]).
+/// into columnar state (shared by [`PackedMaking`] and [`Packed::sized`]).
 fn columnar_adds<C>(
     n: usize,
     columns: &[C],
-    lens: impl Fn(&C) -> (usize, usize),
+    state: impl Fn(&C) -> (usize, usize, usize, usize),
     uniform_arity: Option<usize>,
-    arity_staged: usize,
+    arity_state: (usize, usize),
     row: &[u8],
     k: usize,
 ) -> usize {
@@ -1186,8 +1199,8 @@ fn columnar_adds<C>(
     for_each_canonical_field(row, |c, _st, st_len, val| {
         let delta = match columns.get(c) {
             Some(col) => {
-                let (cur_st, cur_val) = lens(col);
-                column_adds_row(cur_st, cur_val, st_len, val.len())
+                let (cur_st, cur_val, st_cap, val_cap) = state(col);
+                column_adds_row(cur_st, cur_val, st_cap, val_cap, st_len, val.len())
             }
             None => column_adds_new(n, st_len, val.len()),
         };
@@ -1195,38 +1208,91 @@ fn columnar_adds<C>(
     });
     // Existing columns past `k` receive a 1-byte NULL serial type (`0x00`).
     for col in columns.get(k..).unwrap_or(&[]) {
-        let (cur_st, cur_val) = lens(col);
-        add = add.saturating_add(column_adds_row(cur_st, cur_val, 1, 0));
+        let (cur_st, cur_val, st_cap, val_cap) = state(col);
+        add = add.saturating_add(column_adds_row(cur_st, cur_val, st_cap, val_cap, 1, 0));
     }
     if n > 0 {
+        let (arity_len, arity_cap) = arity_state;
         match uniform_arity {
             Some(u) if u != k => {
                 let arity_bytes = n.saturating_mul(leb_len(u)).saturating_add(leb_len(k));
                 add = add
                     .saturating_add(VEC_HEAD)
-                    .saturating_add(arity_adds_bytes(arity_staged, arity_bytes));
+                    .saturating_add(arity_adds_bytes(arity_len, arity_cap, arity_bytes));
             }
             Some(_) => {}
             None => {
-                add = add.saturating_add(arity_adds_bytes(arity_staged, leb_len(k)));
+                add = add.saturating_add(arity_adds_bytes(arity_len, arity_cap, leb_len(k)));
             }
         }
     }
     add
 }
 
-impl ColumnBuilder {
-    fn window_lens(&self) -> (usize, usize) {
-        (self.st_len, self.val_len)
+impl ColumnStaging {
+    fn window_state(&self) -> (usize, usize, usize, usize) {
+        (self.st_len, self.val_len, self.st_cap, self.val_cap)
+    }
+
+    fn adds_row(&self, st_add: usize, val_add: usize) -> usize {
+        column_adds_row(
+            self.st_len,
+            self.val_len,
+            self.st_cap,
+            self.val_cap,
+            st_add,
+            val_add,
+        )
+    }
+
+    fn post_flush_cap(&self, st_add: usize, val_add: usize) -> usize {
+        let next_st = self.st_len.saturating_add(st_add);
+        let next_val = self.val_len.saturating_add(val_add);
+        if next_st.saturating_add(next_val) >= CHUNK_TARGET {
+            0
+        } else {
+            staged_target_cap(self.st_cap, next_st, false).saturating_add(staged_target_cap(
+                self.val_cap,
+                next_val,
+                false,
+            ))
+        }
+    }
+
+    fn post_flush_cap_new(backfill_nulls: usize, st_add: usize, val_add: usize) -> usize {
+        let next_st = backfill_nulls.saturating_add(st_add);
+        if next_st.saturating_add(val_add) >= CHUNK_TARGET {
+            0
+        } else {
+            staged_target_cap(0, next_st, false)
+                .saturating_add(staged_target_cap(0, val_add, false))
+        }
+    }
+
+    fn new_with_row(backfill_nulls: usize, st: u64, st_len: usize, val: &[u8]) -> Self {
+        let mut s = Self::default();
+        let next_st = backfill_nulls.saturating_add(st_len);
+        let next_val = val.len();
+        let flushes_now = next_st.saturating_add(next_val) >= CHUNK_TARGET;
+        reserve_staged(&mut s.st_buf, &mut s.st_cap, next_st, flushes_now);
+        reserve_staged(&mut s.val_buf, &mut s.val_cap, next_val, flushes_now);
+        if backfill_nulls > 0 {
+            s.st_buf.resize(backfill_nulls, 0);
+        }
+        push_sqlite_varint(&mut s.st_buf, st);
+        s.val_buf.extend_from_slice(val);
+        s.st_len = next_st;
+        s.val_len = next_val;
+        s.staged_rows = backfill_nulls.saturating_add(1);
+        s
     }
 
     fn push_value(&mut self, st: u64, st_len: usize, val: &[u8]) {
         let next_st = self.st_len.saturating_add(st_len);
         let next_val = self.val_len.saturating_add(val.len());
-        if next_st.saturating_add(next_val) >= LZ4_WINDOW {
-            self.st_buf.reserve_exact(st_len);
-            self.val_buf.reserve_exact(val.len());
-        }
+        let flushes_now = next_st.saturating_add(next_val) >= CHUNK_TARGET;
+        reserve_staged(&mut self.st_buf, &mut self.st_cap, next_st, flushes_now);
+        reserve_staged(&mut self.val_buf, &mut self.val_cap, next_val, flushes_now);
         push_sqlite_varint(&mut self.st_buf, st);
         self.val_buf.extend_from_slice(val);
         self.st_len = next_st;
@@ -1237,40 +1303,54 @@ impl ColumnBuilder {
     fn push_nulls(&mut self, count: usize) {
         if count > 0 {
             let next_st = self.st_len.saturating_add(count);
-            if next_st.saturating_add(self.val_len) >= LZ4_WINDOW {
-                self.st_buf.reserve_exact(count);
-            }
-            self.st_buf
-                .resize(self.st_buf.len().saturating_add(count), 0);
+            let flushes_now = next_st.saturating_add(self.val_len) >= CHUNK_TARGET;
+            reserve_staged(&mut self.st_buf, &mut self.st_cap, next_st, flushes_now);
+            self.st_buf.resize(next_st, 0);
             self.st_len = next_st;
             self.staged_rows = self.staged_rows.saturating_add(count);
         }
     }
 
     fn pass_row(&mut self, st_add: usize, val_add: usize) {
-        self.st_len = self.st_len.saturating_add(st_add);
-        self.val_len = self.val_len.saturating_add(val_add);
-        self.staged_rows = self.staged_rows.saturating_add(1);
-        if self.st_len.saturating_add(self.val_len) >= LZ4_WINDOW {
+        let next_st = self.st_len.saturating_add(st_add);
+        let next_val = self.val_len.saturating_add(val_add);
+        if next_st.saturating_add(next_val) >= CHUNK_TARGET {
             self.st_len = 0;
             self.val_len = 0;
+            self.st_cap = 0;
+            self.val_cap = 0;
             self.staged_rows = 0;
+        } else {
+            self.st_cap = staged_target_cap(self.st_cap, next_st, false);
+            self.val_cap = staged_target_cap(self.val_cap, next_val, false);
+            self.st_len = next_st;
+            self.val_len = next_val;
+            self.staged_rows = self.staged_rows.saturating_add(1);
         }
     }
 
     fn pass_new(backfill_nulls: usize, st_add: usize, val_add: usize) -> Self {
-        let mut c = Self::default();
+        let mut s = Self::default();
         let new_st = backfill_nulls.saturating_add(st_add);
-        if new_st.saturating_add(val_add) < LZ4_WINDOW {
-            c.st_len = new_st;
-            c.val_len = val_add;
-            c.staged_rows = backfill_nulls.saturating_add(1);
+        if new_st.saturating_add(val_add) < CHUNK_TARGET {
+            s.st_cap = staged_target_cap(0, new_st, false);
+            s.val_cap = staged_target_cap(0, val_add, false);
+            s.st_len = new_st;
+            s.val_len = val_add;
+            s.staged_rows = backfill_nulls.saturating_add(1);
         }
-        c
+        s
     }
 
     fn is_full(&self) -> bool {
-        self.staged_rows > 0 && self.st_len.saturating_add(self.val_len) >= LZ4_WINDOW
+        self.staged_rows > 0 && self.st_len.saturating_add(self.val_len) >= CHUNK_TARGET
+    }
+
+    fn full_granted(&self) -> usize {
+        self.st_cap
+            .saturating_add(self.val_cap)
+            .saturating_add(CHUNK_HEAD)
+            .saturating_add(leb_len(self.st_len))
     }
 
     /// Consumes both staging buffers into one contiguous `[leb(st_len), st_buf, val_buf]` chunk
@@ -1280,6 +1360,8 @@ impl ColumnBuilder {
         let mut val = std::mem::take(&mut self.val_buf);
         self.st_len = 0;
         self.val_len = 0;
+        self.st_cap = 0;
+        self.val_cap = 0;
         self.staged_rows = 0;
         let st_len = st.len();
         let leb = leb_len(st_len);
@@ -1305,16 +1387,19 @@ impl ColumnBuilder {
         Chunk::compress(self.take_raw())
     }
 
-    fn restore_staging_from_raw(&mut self, mut raw: Vec<u8>, saved_rows: usize) {
+    fn restore_from_raw(&mut self, mut raw: Vec<u8>, saved_rows: usize) {
         let mut at = 0usize;
         if let Ok(st_len) = read_leb(&raw, &mut at) {
             if let Some(val_start) = at.checked_add(st_len) {
                 if val_start <= raw.len() {
-                    let val = raw.split_off(val_start);
+                    let mut val = raw.split_off(val_start);
                     raw.drain(..at);
                     raw.shrink_to_fit();
+                    val.shrink_to_fit();
                     self.st_len = raw.len();
                     self.val_len = val.len();
+                    self.st_cap = raw.capacity();
+                    self.val_cap = val.capacity();
                     self.st_buf = raw;
                     self.val_buf = val;
                     self.staged_rows = saved_rows;
@@ -1323,62 +1408,15 @@ impl ColumnBuilder {
         }
     }
 
-    fn flush_full(&mut self) -> usize {
-        if !self.is_full() {
-            return 0;
-        }
-        let staged_granted = self
-            .st_len
-            .saturating_add(self.val_len)
-            .saturating_add(CHUNK_HEAD)
-            .saturating_add(leb_len(self.st_len));
-        let chunk = self.finish_chunk();
-        let after = chunk.resident();
-        self.chunks.push(chunk);
-        staged_granted.saturating_sub(after)
-    }
-
-    fn compact(&mut self) -> usize {
-        if self.staged_rows == 0 {
-            return 0;
-        }
-        let staged_granted = self.st_len.saturating_add(self.val_len);
-        let Some(max_chunk_bytes) = staged_granted.checked_sub(CHUNK_HEAD.saturating_add(1)) else {
-            return 0;
-        };
-        if max_chunk_bytes <= LZ4_SIZE_PREFIX {
-            return 0;
-        }
-        let saved_rows = self.staged_rows;
-        let raw = self.take_raw();
-        let max_total = max_chunk_bytes.min(raw.len().saturating_sub(1));
-        if let Some(compressed) = Chunk::compress_to_fit(&raw, max_total) {
-            drop(raw);
-            let chunk = Chunk::Lz4(compressed);
-            let after = chunk.resident();
-            self.chunks.push(chunk);
-            return staged_granted.saturating_sub(after);
-        }
-        self.restore_staging_from_raw(raw, saved_rows);
-        0
-    }
-
     fn ends(&self) -> usize {
         if self.staged_rows > 0 {
-            CHUNK_HEAD.saturating_add(leb_len(self.st_len))
+            CHUNK_HEAD
+                .saturating_add(leb_len(self.st_len))
+                .saturating_add(self.st_len)
+                .saturating_add(self.val_len)
+                .saturating_sub(self.st_cap.saturating_add(self.val_cap))
         } else {
             0
-        }
-    }
-
-    fn done(mut self) -> ColumnStream {
-        if self.staged_rows > 0 {
-            let chunk = self.finish_chunk();
-            self.chunks.push(chunk);
-        }
-        self.chunks.shrink_to_fit();
-        ColumnStream {
-            chunks: self.chunks,
         }
     }
 
@@ -1390,67 +1428,250 @@ impl ColumnBuilder {
     }
 }
 
-/// Incremental builder for the optional variable-arity LEB128 stream.
+/// Incremental builder for one column's chunked stream inside [`PackedMaking`].
 #[derive(Default)]
-struct ArityBuilder {
+struct ColumnBuilder {
     chunks: Vec<Chunk>,
-    buf: Vec<u8>,
-    staged_len: usize,
+    staging: ColumnStaging,
 }
 
-impl ArityBuilder {
-    fn push_value(&mut self, arity: usize) {
-        let len = leb_len(arity);
-        let next = self.staged_len.saturating_add(len);
-        if next >= LZ4_WINDOW {
-            self.buf.reserve_exact(len);
-        }
-        push_leb(&mut self.buf, arity);
-        self.staged_len = next;
+impl ColumnBuilder {
+    fn window_state(&self) -> (usize, usize, usize, usize) {
+        self.staging.window_state()
     }
 
-    fn pass_bytes(&mut self, add: usize) {
-        self.staged_len = self.staged_len.saturating_add(add);
-        if self.staged_len >= LZ4_WINDOW {
-            self.staged_len = 0;
+    fn new_with_row(backfill_nulls: usize, st: u64, st_len: usize, val: &[u8]) -> Self {
+        Self {
+            chunks: Vec::new(),
+            staging: ColumnStaging::new_with_row(backfill_nulls, st, st_len, val),
         }
     }
 
-    fn is_full(&self) -> bool {
-        self.staged_len >= LZ4_WINDOW
+    fn push_value(&mut self, st: u64, st_len: usize, val: &[u8]) {
+        self.staging.push_value(st, st_len, val);
     }
 
-    fn finish_chunk(&mut self) -> Chunk {
-        let raw = std::mem::take(&mut self.buf);
-        self.staged_len = 0;
-        Chunk::compress(raw)
+    fn push_nulls(&mut self, count: usize) {
+        self.staging.push_nulls(count);
+    }
+
+    fn pass_row(&mut self, st_add: usize, val_add: usize) {
+        self.staging.pass_row(st_add, val_add);
+    }
+
+    fn pass_new(backfill_nulls: usize, st_add: usize, val_add: usize) -> Self {
+        Self {
+            chunks: Vec::new(),
+            staging: ColumnStaging::pass_new(backfill_nulls, st_add, val_add),
+        }
     }
 
     fn flush_full(&mut self) -> usize {
-        if !self.is_full() {
+        if !self.staging.is_full() {
             return 0;
         }
-        let staged_granted = self.staged_len.saturating_add(CHUNK_HEAD);
-        let chunk = self.finish_chunk();
+        let staged_granted = self.staging.full_granted();
+        let chunk = self.staging.finish_chunk();
         let after = chunk.resident();
         self.chunks.push(chunk);
         staged_granted.saturating_sub(after)
     }
 
     fn compact(&mut self) -> usize {
-        if self.staged_len == 0 {
+        if self.staging.staged_rows == 0 {
             return 0;
         }
-        let staged_granted = self.staged_len;
+        let staged_granted = self.staging.st_cap.saturating_add(self.staging.val_cap);
         let Some(max_chunk_bytes) = staged_granted.checked_sub(CHUNK_HEAD.saturating_add(1)) else {
             return 0;
         };
-        let max_total = max_chunk_bytes.min(self.buf.len().saturating_sub(1));
-        let Some(compressed) = Chunk::compress_to_fit(&self.buf, max_total) else {
+        if max_chunk_bytes <= LZ4_SIZE_PREFIX {
+            return 0;
+        }
+        let saved_rows = self.staging.staged_rows;
+        let raw = self.staging.take_raw();
+        let max_total = max_chunk_bytes.min(raw.len().saturating_sub(1));
+        if let Some(compressed) = Chunk::compress_to_fit(&raw, max_total) {
+            drop(raw);
+            let chunk = Chunk::Lz4(compressed);
+            let after = chunk.resident();
+            self.chunks.push(chunk);
+            return staged_granted.saturating_sub(after);
+        }
+        self.staging.restore_from_raw(raw, saved_rows);
+        staged_granted.saturating_sub(self.staging.st_cap.saturating_add(self.staging.val_cap))
+    }
+
+    fn ends(&self) -> usize {
+        self.staging.ends()
+    }
+
+    fn done(mut self) -> ColumnStream {
+        if self.staging.staged_rows > 0 {
+            let chunk = self.staging.finish_chunk();
+            self.chunks.push(chunk);
+        }
+        self.chunks.shrink_to_fit();
+        ColumnStream {
+            chunks: self.chunks,
+        }
+    }
+
+    #[cfg(test)]
+    fn staging_capacity(&self) -> usize {
+        self.staging.staging_capacity()
+    }
+}
+
+/// Active staging buffer for the optional variable-arity LEB128 stream, shared by
+/// [`ArityBuilder`] and [`Packed::sized`].
+#[derive(Default)]
+struct ArityStaging {
+    buf: Vec<u8>,
+    staged_len: usize,
+    staged_cap: usize,
+}
+
+impl ArityStaging {
+    fn window_state(&self) -> (usize, usize) {
+        (self.staged_len, self.staged_cap)
+    }
+
+    fn adds_bytes(&self, add: usize) -> usize {
+        arity_adds_bytes(self.staged_len, self.staged_cap, add)
+    }
+
+    fn push_value(&mut self, arity: usize) {
+        let len = leb_len(arity);
+        let next = self.staged_len.saturating_add(len);
+        let flushes_now = next >= CHUNK_TARGET;
+        reserve_staged(&mut self.buf, &mut self.staged_cap, next, flushes_now);
+        push_leb(&mut self.buf, arity);
+        self.staged_len = next;
+    }
+
+    fn push_backfill_and_value(&mut self, prev_arity: usize, count: usize, cur_arity: usize) {
+        let mut prev_enc = [0u8; 10];
+        let mut prev_len = 0usize;
+        let mut v = prev_arity;
+        loop {
+            let low = u8::try_from(v & 0x7f).unwrap_or(0);
+            v = v.checked_shr(7).unwrap_or(0);
+            if let Some(slot) = prev_enc.get_mut(prev_len) {
+                *slot = if v == 0 { low } else { low | 0x80 };
+            }
+            prev_len = prev_len.saturating_add(1);
+            if v == 0 {
+                break;
+            }
+        }
+        let add = count
+            .saturating_mul(prev_len)
+            .saturating_add(leb_len(cur_arity));
+        let next = self.staged_len.saturating_add(add);
+        let flushes_now = next >= CHUNK_TARGET;
+        reserve_staged(&mut self.buf, &mut self.staged_cap, next, flushes_now);
+        if prev_len == 1 {
+            if let Some(&b) = prev_enc.first() {
+                self.buf.resize(self.buf.len().saturating_add(count), b);
+            }
+        } else if let Some(slice) = prev_enc.get(..prev_len) {
+            for _ in 0..count {
+                self.buf.extend_from_slice(slice);
+            }
+        }
+        push_leb(&mut self.buf, cur_arity);
+        self.staged_len = next;
+    }
+
+    fn pass_bytes(&mut self, add: usize) {
+        let next = self.staged_len.saturating_add(add);
+        if next >= CHUNK_TARGET {
+            self.staged_len = 0;
+            self.staged_cap = 0;
+        } else {
+            self.staged_cap = staged_target_cap(self.staged_cap, next, false);
+            self.staged_len = next;
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.staged_len >= CHUNK_TARGET
+    }
+
+    fn full_granted(&self) -> usize {
+        self.staged_cap.saturating_add(CHUNK_HEAD)
+    }
+
+    fn finish_chunk(&mut self) -> Chunk {
+        let raw = std::mem::take(&mut self.buf);
+        self.staged_len = 0;
+        self.staged_cap = 0;
+        Chunk::compress(raw)
+    }
+
+    fn ends(&self) -> usize {
+        if self.staged_len > 0 {
+            CHUNK_HEAD
+                .saturating_add(self.staged_len)
+                .saturating_sub(self.staged_cap)
+        } else {
+            0
+        }
+    }
+}
+
+/// Incremental builder for the optional variable-arity LEB128 stream.
+#[derive(Default)]
+struct ArityBuilder {
+    chunks: Vec<Chunk>,
+    staging: ArityStaging,
+}
+
+impl ArityBuilder {
+    fn window_state(&self) -> (usize, usize) {
+        self.staging.window_state()
+    }
+
+    fn push_value(&mut self, arity: usize) {
+        self.staging.push_value(arity);
+    }
+
+    fn push_backfill_and_value(&mut self, prev_arity: usize, count: usize, cur_arity: usize) {
+        self.staging
+            .push_backfill_and_value(prev_arity, count, cur_arity);
+    }
+
+    fn pass_bytes(&mut self, add: usize) {
+        self.staging.pass_bytes(add);
+    }
+
+    fn flush_full(&mut self) -> usize {
+        if !self.staging.is_full() {
+            return 0;
+        }
+        let staged_granted = self.staging.full_granted();
+        let chunk = self.staging.finish_chunk();
+        let after = chunk.resident();
+        self.chunks.push(chunk);
+        staged_granted.saturating_sub(after)
+    }
+
+    fn compact(&mut self) -> usize {
+        if self.staging.staged_len == 0 {
+            return 0;
+        }
+        let staged_granted = self.staging.staged_cap;
+        let Some(max_chunk_bytes) = staged_granted.checked_sub(CHUNK_HEAD.saturating_add(1)) else {
             return 0;
         };
-        self.buf = Vec::new();
-        self.staged_len = 0;
+        let max_total = max_chunk_bytes.min(self.staging.buf.len().saturating_sub(1));
+        let Some(compressed) = Chunk::compress_to_fit(&self.staging.buf, max_total) else {
+            return 0;
+        };
+        self.staging.buf = Vec::new();
+        self.staging.staged_len = 0;
+        self.staging.staged_cap = 0;
         let chunk = Chunk::Lz4(compressed);
         let after = chunk.resident();
         self.chunks.push(chunk);
@@ -1458,16 +1679,12 @@ impl ArityBuilder {
     }
 
     fn ends(&self) -> usize {
-        if self.staged_len > 0 {
-            CHUNK_HEAD
-        } else {
-            0
-        }
+        self.staging.ends()
     }
 
     fn done(mut self) -> Vec<Chunk> {
-        if self.staged_len > 0 {
-            let chunk = self.finish_chunk();
+        if self.staging.staged_len > 0 {
+            let chunk = self.staging.finish_chunk();
             self.chunks.push(chunk);
         }
         self.chunks.shrink_to_fit();
@@ -1522,7 +1739,7 @@ impl PackedMaking {
         match &self.payload {
             MakingPayload::Columnar {
                 columns, arities, ..
-            } => columns.iter().fold(arities.buf.capacity(), |n, c| {
+            } => columns.iter().fold(arities.staging.buf.capacity(), |n, c| {
                 n.saturating_add(c.staging_capacity())
             }),
             MakingPayload::Opaque { values } => values.capacity(),
@@ -1540,9 +1757,9 @@ impl PackedMaking {
         columnar_adds(
             n,
             columns,
-            ColumnBuilder::window_lens,
+            ColumnBuilder::window_state,
             uniform_arity,
-            arities.staged_len,
+            arities.window_state(),
             row,
             k,
         )
@@ -1606,17 +1823,18 @@ impl Making<Packed> for PackedMaking {
                     let add = Self::columnar_adds(n, columns, *uniform_arity, arities, row, k);
                     *payload_granted = payload_granted.saturating_add(add);
                     *opaque_equiv = opaque_equiv.saturating_add(row_opaque);
-                    while columns.len() < k {
-                        let mut col = ColumnBuilder::default();
-                        col.push_nulls(n);
-                        columns.push(col);
+                    if columns.len() < k {
+                        columns.reserve_exact(k.saturating_sub(columns.len()));
                     }
+                    let had = columns.len();
                     for_each_canonical_field(row, |c, st, st_len, val| {
                         if let Some(col) = columns.get_mut(c) {
                             col.push_value(st, st_len, val);
+                        } else {
+                            columns.push(ColumnBuilder::new_with_row(n, st, st_len, val));
                         }
                     });
-                    for col in columns.get_mut(k..).unwrap_or(&mut []) {
+                    for col in columns.get_mut(k..had).unwrap_or(&mut []) {
                         col.push_nulls(1);
                     }
                     if n == 0 {
@@ -1625,10 +1843,7 @@ impl Making<Packed> for PackedMaking {
                         match *uniform_arity {
                             Some(u) if u != k => {
                                 *uniform_arity = None;
-                                for _ in 0..n {
-                                    arities.push_value(u);
-                                }
-                                arities.push_value(k);
+                                arities.push_backfill_and_value(u, n, k);
                             }
                             Some(_) => {}
                             None => {
@@ -1656,7 +1871,7 @@ impl Making<Packed> for PackedMaking {
             } = prev
             {
                 if n > 0 {
-                    values.reserve(opaque_equiv.saturating_add(row_opaque));
+                    values.reserve_exact(opaque_equiv.saturating_add(row_opaque));
                     let cols: Vec<ColumnStream> =
                         columns.into_iter().map(ColumnBuilder::done).collect();
                     let arity_chunks = uniform_arity.is_none().then(|| arities.done());
@@ -2551,720 +2766,383 @@ impl Packed {
     }
 }
 
-fn fnv1a64_feed(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+/// Per-column streaming chunk sizer used by [`Packed::sized`]: runs real [`Chunk::compress`]
+/// through the same [`ColumnStaging`] boundaries and capacity grants as [`ColumnBuilder`],
+/// dropping each compressed chunk immediately and keeping only its scalar resident byte count.
+#[derive(Default)]
+struct ColumnStage {
+    staging: ColumnStaging,
+    chunks_resident: usize,
+    /// Peak payload grant (`chunks_resident + staged_grant_before_flush` or finalize grant)
+    /// observed for this column across all rows (excluding `COLUMN_HEAD`).
+    peak_grant: usize,
+}
+
+impl ColumnStage {
+    fn window_state(&self) -> (usize, usize, usize, usize) {
+        self.staging.window_state()
     }
-    hash
-}
 
-fn lz4_step(lit_run: usize) -> u8 {
-    let mut step = 1usize;
-    let mut covered = LZ4_STEP_WINDOW;
-    while lit_run >= covered && step < usize::from(u8::MAX) {
-        step = step.saturating_add(1);
-        covered = covered.saturating_add(step.saturating_mul(LZ4_STEP_WINDOW));
+    fn live_bytes(&self) -> usize {
+        self.staging
+            .st_cap
+            .saturating_add(self.staging.val_cap)
+            .saturating_add(std::mem::size_of::<Self>())
     }
-    u8::try_from(step).unwrap_or(u8::MAX)
-}
 
-fn lz4_match_guaranteed(s_insert: u8, s_probe: u8, len: usize) -> bool {
-    let min_span = LZ4_MIN_MATCH.saturating_sub(1);
-    if s_probe == 1 {
-        len >= usize::from(s_insert).saturating_add(min_span)
-    } else if s_insert == 1 {
-        len.min(LZ4_STEP_WINDOW) >= usize::from(s_probe).saturating_add(min_span)
-    } else {
-        false
-    }
-}
-
-/// 56-bit non-zero tag shifted into the upper 56 bits of a `u64`; the low 8 bits store the
-/// non-zero `lz4_flex` insert step (`1..=255`) inside [`PackedSizer::recent`].
-fn recent_tag(domain: u8, col_idx: usize, chunk_index: u32, payload: &[u8]) -> u64 {
-    let mut hash = fnv1a64_feed(FNV1A_64_OFFSET_BASIS, &[domain]);
-    hash = fnv1a64_feed(hash, &as_u64(col_idx).to_le_bytes());
-    hash = fnv1a64_feed(hash, &chunk_index.to_le_bytes());
-    hash = fnv1a64_feed(hash, &as_u64(payload.len()).to_le_bytes());
-    hash = fnv1a64_feed(hash, payload);
-    let upper = hash & !0xffu64;
-    if upper == 0 {
-        1u64.wrapping_shl(8)
-    } else {
-        upper
-    }
-}
-
-/// Probes `recent` for `tag` (upper 56 bits) at current `lz4_flex` probe step `s_probe`. Returns
-/// `true` only when a prior occurrence in the same chunk is guaranteed to be matched despite
-/// `lz4_flex`'s non-match step acceleration; otherwise records/tightens the entry's insert step.
-fn recent_probe(
-    recent: &mut [u64; RECENT_SLOTS],
-    tag: u64,
-    len: usize,
-    s_insert: u8,
-    s_probe: u8,
-) -> bool {
-    let mixed = tag.wrapping_shr(8) ^ tag.wrapping_shr(36);
-    let slot = usize::try_from(mixed.checked_rem(as_u64(RECENT_SLOTS)).unwrap_or(0)).unwrap_or(0);
-    if let Some(entry) = recent.get_mut(slot) {
-        let stored_tag = *entry & !0xffu64;
-        let stored_step = u8::try_from(*entry & 0xffu64).unwrap_or(u8::MAX);
-        if stored_tag == tag && stored_step > 0 {
-            if lz4_match_guaranteed(stored_step, s_probe, len) {
-                return true;
-            }
-            if s_insert < stored_step {
-                *entry = tag | u64::from(s_insert);
-            }
-            return false;
-        }
-        *entry = tag | u64::from(s_insert);
-    }
-    false
-}
-
-fn encode_leb(mut v: usize, out: &mut [u8; 10]) -> usize {
-    let mut n = 0usize;
-    loop {
-        let low = u8::try_from(v & 0x7f).unwrap_or(0);
-        v = v.checked_shr(7).unwrap_or(0);
-        if let Some(slot) = out.get_mut(n) {
-            *slot = if v == 0 { low } else { low | 0x80 };
-        }
-        n = n.saturating_add(1);
-        if v == 0 {
-            return n;
-        }
-    }
-}
-
-fn lz4_ext_len_bytes(n: usize) -> usize {
-    match n.checked_sub(LZ4_NIBBLE_MAX) {
-        Some(rem) => 1usize.saturating_add(rem.checked_div(LZ4_LEN_EXT_MAX).unwrap_or(0)),
-        None => 0,
-    }
-}
-
-fn lz4_match_bytes(match_bytes: usize) -> usize {
-    let Some(extra) = match_bytes.checked_sub(LZ4_MIN_MATCH) else {
-        return match_bytes;
-    };
-    LZ4_TOKEN_BYTES
-        .saturating_add(LZ4_MATCH_OFFSET_BYTES)
-        .saturating_add(lz4_ext_len_bytes(extra))
-}
-
-fn read_u32_le(input: &[u8], pos: usize) -> Option<u32> {
-    let end = pos.checked_add(LZ4_MIN_MATCH)?;
-    let arr: [u8; LZ4_MIN_MATCH] = input.get(pos..end)?.try_into().ok()?;
-    Some(u32::from_le_bytes(arr))
-}
-
-/// Estimates the raw LZ4 block size (excluding the 4-byte uncompressed-length prefix) for `input`
-/// with zero heap allocation using a stack-resident 12-bit hash table matching `lz4_flex`.
-fn lz4_block_size_est(input: &[u8]) -> usize {
-    let len = input.len();
-    if len < LZ4_MIN_BLOCK || u32::try_from(len).is_err() {
-        return len;
-    }
-    let mflimit = len.saturating_sub(LZ4_MFLIMIT);
-    let match_limit = len.saturating_sub(LZ4_END_OFFSET);
-    let hash_shift = u32::BITS.saturating_sub(LZ4_HASH_LOG);
-    let mut table = [0u16; LZ4_HASH_ENTRIES];
-    let mut out = 0usize;
-    let mut anchor = 0usize;
-    let mut pos = 0usize;
-
-    while pos <= mflimit {
-        let Some(seq) = read_u32_le(input, pos) else {
-            break;
+    fn new_with_row(backfill_nulls: usize, st: u64, st_len: usize, val: &[u8]) -> (Self, usize) {
+        let peak = column_adds_new(backfill_nulls, st_len, val.len()).saturating_sub(COLUMN_HEAD);
+        let mut stage = Self {
+            staging: ColumnStaging::new_with_row(backfill_nulls, st, st_len, val),
+            chunks_resident: 0,
+            peak_grant: peak,
         };
-        let h = usize::try_from(
-            seq.wrapping_mul(LZ4_HASH_PRIME)
-                .checked_shr(hash_shift)
-                .unwrap_or(0),
-        )
-        .unwrap_or(0);
-        let prev_tag = table.get(h).copied().unwrap_or(0);
-        let cur_tag = u16::try_from(pos & LZ4_WINDOW).unwrap_or(0);
-        if let Some(slot) = table.get_mut(h) {
-            *slot = cur_tag;
-        }
-        let delta = usize::from(cur_tag.wrapping_sub(prev_tag));
-        let matched = if delta > 0 {
-            pos.checked_sub(delta)
-                .filter(|&cand| read_u32_le(input, cand) == Some(seq))
-        } else {
-            None
-        };
-        if let Some(cand) = matched {
-            let lit_len = pos.saturating_sub(anchor);
-            let extra = common(
-                input
-                    .get(cand.saturating_add(LZ4_MIN_MATCH)..match_limit)
-                    .unwrap_or(&[]),
-                input
-                    .get(pos.saturating_add(LZ4_MIN_MATCH)..match_limit)
-                    .unwrap_or(&[]),
-            );
-            let match_len = LZ4_MIN_MATCH.saturating_add(extra);
-            out = out
-                .saturating_add(LZ4_TOKEN_BYTES)
-                .saturating_add(lz4_ext_len_bytes(lit_len))
-                .saturating_add(lit_len)
-                .saturating_add(LZ4_MATCH_OFFSET_BYTES)
-                .saturating_add(lz4_ext_len_bytes(extra));
-            pos = pos.saturating_add(match_len);
-            anchor = pos;
-        } else {
-            pos = pos.saturating_add(1);
-        }
+        let saved = stage.flush_if_full();
+        (stage, saved)
     }
-    let tail_lits = len.saturating_sub(anchor);
-    out.saturating_add(LZ4_TOKEN_BYTES)
-        .saturating_add(lz4_ext_len_bytes(tail_lits))
-        .saturating_add(tail_lits)
+
+    fn push_value(&mut self, st: u64, st_len: usize, val: &[u8]) -> usize {
+        let delta = self.staging.adds_row(st_len, val.len());
+        let before = self
+            .chunks_resident
+            .saturating_add(self.staging.st_cap)
+            .saturating_add(self.staging.val_cap);
+        self.peak_grant = self.peak_grant.max(before.saturating_add(delta));
+        self.staging.push_value(st, st_len, val);
+        self.flush_if_full()
+    }
+
+    fn push_null(&mut self) -> usize {
+        let delta = self.staging.adds_row(1, 0);
+        let before = self
+            .chunks_resident
+            .saturating_add(self.staging.st_cap)
+            .saturating_add(self.staging.val_cap);
+        self.peak_grant = self.peak_grant.max(before.saturating_add(delta));
+        self.staging.push_nulls(1);
+        self.flush_if_full()
+    }
+
+    fn flush_if_full(&mut self) -> usize {
+        if !self.staging.is_full() {
+            return 0;
+        }
+        let staged_granted = self.staging.full_granted();
+        let after = self.staging.finish_chunk().resident();
+        self.chunks_resident = self.chunks_resident.saturating_add(after);
+        staged_granted.saturating_sub(after)
+    }
+
+    fn ends(&self) -> usize {
+        self.staging.ends()
+    }
+
+    fn peak_before_opaque(&self) -> usize {
+        COLUMN_HEAD.saturating_add(self.peak_grant)
+    }
+
+    /// Finalizes any remaining staged rows into a compressed chunk, returning
+    /// `(final_col_resident, peak_col_grant)` both including `COLUMN_HEAD`.
+    fn finish(mut self) -> (usize, usize) {
+        let end = self.staging.ends();
+        let end_grant = self
+            .chunks_resident
+            .saturating_add(self.staging.st_cap)
+            .saturating_add(self.staging.val_cap)
+            .saturating_add(end);
+        self.peak_grant = self.peak_grant.max(end_grant);
+        if self.staging.staged_rows > 0 {
+            let after = self.staging.finish_chunk().resident();
+            self.chunks_resident = self.chunks_resident.saturating_add(after);
+        }
+        let final_col = COLUMN_HEAD.saturating_add(self.chunks_resident);
+        let peak_col = COLUMN_HEAD.saturating_add(self.peak_grant.max(self.chunks_resident));
+        (final_col, peak_col)
+    }
 }
 
-/// Zero-row-retention streaming size estimator for short byte tokens (column serial types or
-/// variable arities), folding adjacent 4-byte-word runs and probing `recent` for non-adjacent
-/// repeats within the current `LZ4_WINDOW` chunk.
-#[derive(Clone, Copy, Default)]
-struct WordStreamSizer {
-    est: u32,
-    run_total: u32,
-    lit_run: u32,
-    prev_word: u32,
-    chunk_index: u32,
-    pending: [u8; LZ4_MIN_MATCH],
-    pending_len: u8,
+/// Streaming variable-arity chunk sizer used by [`Packed::sized`]: runs real [`Chunk::compress`]
+/// through [`ArityStaging`] and drops each chunk immediately, keeping only scalar byte counts.
+#[derive(Default)]
+struct ArityStage {
+    staging: ArityStaging,
+    chunks_resident: usize,
+    peak_grant: usize,
+    active: bool,
 }
 
-impl WordStreamSizer {
-    fn flush_lit_run(&mut self) {
-        if self.lit_run > 0 {
-            let lits = usize::try_from(self.lit_run).unwrap_or(usize::MAX);
-            let ext = u32::try_from(lz4_ext_len_bytes(lits)).unwrap_or(u32::MAX);
-            self.est = self.est.saturating_add(ext);
-            self.lit_run = 0;
-        }
+impl ArityStage {
+    fn window_state(&self) -> (usize, usize) {
+        self.staging.window_state()
     }
 
-    fn run_repeat_est(&self) -> usize {
-        let repeat = usize::try_from(self.run_total)
-            .unwrap_or(usize::MAX)
-            .saturating_sub(LZ4_MIN_MATCH);
-        if repeat > 0 {
-            lz4_match_bytes(repeat)
-        } else {
-            0
-        }
+    fn live_bytes(&self) -> usize {
+        self.staging.staged_cap
     }
 
-    fn close_run(&mut self) {
-        let extra = u32::try_from(self.run_repeat_est()).unwrap_or(u32::MAX);
-        self.est = self.est.saturating_add(extra);
-        self.run_total = 0;
-    }
-
-    fn push_word_repeated(
+    fn push_backfill_and_value(
         &mut self,
-        domain: u8,
-        col_idx: usize,
-        word: [u8; LZ4_MIN_MATCH],
-        word_count: usize,
-        recent: &mut [u64; RECENT_SLOTS],
-    ) {
-        if word_count == 0 {
-            return;
-        }
-        let w = u32::from_le_bytes(word);
-        let word_bytes = u32::try_from(LZ4_MIN_MATCH).unwrap_or(4);
-        let lit_now = usize::try_from(self.lit_run).unwrap_or(usize::MAX);
-        let s_probe = lz4_step(lit_now);
-        let s_insert = lz4_step(lit_now.saturating_add(LZ4_MIN_MATCH.saturating_sub(1)));
-        if self.run_total > 0
-            && self.prev_word == w
-            && (self.run_total > word_bytes || s_probe == 1 || word_count > 1)
-        {
-            if self.run_total == word_bytes {
-                self.flush_lit_run();
-            }
-            let add = u32::try_from(word_count.saturating_mul(LZ4_MIN_MATCH)).unwrap_or(u32::MAX);
-            self.run_total = self.run_total.saturating_add(add);
-            return;
-        }
-        self.close_run();
-        let tag = recent_tag(domain, col_idx, self.chunk_index, &word);
-        if recent_probe(recent, tag, LZ4_MIN_MATCH, s_insert, s_probe) {
-            self.flush_lit_run();
-            let cost = u32::try_from(lz4_match_bytes(LZ4_MIN_MATCH)).unwrap_or(u32::MAX);
-            self.est = self.est.saturating_add(cost);
-        } else {
-            self.est = self.est.saturating_add(word_bytes);
-            self.lit_run = self.lit_run.saturating_add(word_bytes);
-        }
-        self.prev_word = w;
-        self.run_total = word_bytes;
-        if let Some(extra_words) = word_count.checked_sub(1).filter(|&n| n > 0) {
-            self.flush_lit_run();
-            let add = u32::try_from(extra_words.saturating_mul(LZ4_MIN_MATCH)).unwrap_or(u32::MAX);
-            self.run_total = self.run_total.saturating_add(add);
-        }
-    }
-
-    fn push_bytes(
-        &mut self,
-        domain: u8,
-        col_idx: usize,
-        bytes: &[u8],
-        recent: &mut [u64; RECENT_SLOTS],
-    ) {
-        for &b in bytes {
-            let idx = usize::from(self.pending_len);
-            if let Some(slot) = self.pending.get_mut(idx) {
-                *slot = b;
-            }
-            self.pending_len = self.pending_len.saturating_add(1);
-            if usize::from(self.pending_len) == LZ4_MIN_MATCH {
-                let word = self.pending;
-                self.pending_len = 0;
-                self.push_word_repeated(domain, col_idx, word, 1, recent);
-            }
-        }
-    }
-
-    fn push_repeated(
-        &mut self,
-        domain: u8,
-        col_idx: usize,
-        bytes: &[u8],
+        prev_arity: usize,
         count: usize,
-        recent: &mut [u64; RECENT_SLOTS],
-    ) {
-        if bytes.is_empty() || count == 0 {
-            return;
+        cur_arity: usize,
+    ) -> usize {
+        self.active = true;
+        let add = count
+            .saturating_mul(leb_len(prev_arity))
+            .saturating_add(leb_len(cur_arity));
+        let delta = self.staging.adds_bytes(add);
+        self.peak_grant = self.peak_grant.max(VEC_HEAD.saturating_add(delta));
+        self.staging
+            .push_backfill_and_value(prev_arity, count, cur_arity);
+        self.flush_if_full()
+    }
+
+    fn push_value(&mut self, arity: usize) -> usize {
+        let delta = self.staging.adds_bytes(leb_len(arity));
+        let before = VEC_HEAD
+            .saturating_add(self.chunks_resident)
+            .saturating_add(self.staging.staged_cap);
+        self.peak_grant = self.peak_grant.max(before.saturating_add(delta));
+        self.staging.push_value(arity);
+        self.flush_if_full()
+    }
+
+    fn flush_if_full(&mut self) -> usize {
+        if !self.staging.is_full() {
+            return 0;
         }
-        match bytes {
-            [b] => {
-                let mut rem = count;
-                if self.pending_len > 0 {
-                    let need = LZ4_MIN_MATCH.saturating_sub(usize::from(self.pending_len));
-                    let take = need.min(rem);
-                    for _ in 0..take {
-                        self.push_bytes(domain, col_idx, &[*b], recent);
-                    }
-                    rem = rem.saturating_sub(take);
-                }
-                let full_words = rem.checked_div(LZ4_MIN_MATCH).unwrap_or(0);
-                let tail = rem.checked_rem(LZ4_MIN_MATCH).unwrap_or(0);
-                self.push_word_repeated(domain, col_idx, [*b; LZ4_MIN_MATCH], full_words, recent);
-                for _ in 0..tail {
-                    self.push_bytes(domain, col_idx, &[*b], recent);
-                }
+        let staged_granted = self.staging.full_granted();
+        let after = self.staging.finish_chunk().resident();
+        self.chunks_resident = self.chunks_resident.saturating_add(after);
+        staged_granted.saturating_sub(after)
+    }
+
+    fn ends(&self) -> usize {
+        self.staging.ends()
+    }
+
+    /// Finalizes any remaining arities, returning `(final_arity_resident, peak_arity_grant)`.
+    fn finish(mut self) -> (usize, usize) {
+        if !self.active {
+            return (0, 0);
+        }
+        let end = self.staging.ends();
+        let end_grant = VEC_HEAD
+            .saturating_add(self.chunks_resident)
+            .saturating_add(self.staging.staged_cap)
+            .saturating_add(end);
+        self.peak_grant = self.peak_grant.max(end_grant);
+        if self.staging.staged_len > 0 {
+            let after = self.staging.finish_chunk().resident();
+            self.chunks_resident = self.chunks_resident.saturating_add(after);
+        }
+        let final_arity = VEC_HEAD.saturating_add(self.chunks_resident);
+        (final_arity, self.peak_grant.max(final_arity))
+    }
+}
+
+/// One column-group sizing pass bounding total active column staging to [`PAGE_SIZE`].
+struct PassGroup {
+    group_start: usize,
+    active: Vec<ColumnStage>,
+    /// Once set, columns `>= end` are deferred to a later pass.
+    capped_end: Option<usize>,
+    active_live: usize,
+}
+
+impl PassGroup {
+    fn new(group_start: usize) -> Self {
+        Self {
+            group_start,
+            active: Vec::new(),
+            capped_end: None,
+            active_live: 0,
+        }
+    }
+
+    fn pop_last(&mut self) -> Option<usize> {
+        let dropped = self.active.pop()?;
+        let live = dropped.live_bytes();
+        self.active_live = self.active_live.saturating_sub(live);
+        self.capped_end = Some(self.group_start.saturating_add(self.active.len()));
+        Some(live)
+    }
+
+    /// Pushes one canonical row's columns in `[group_start..)` while keeping
+    /// `other_live + active_live <= PAGE_SIZE` (preserving at least `1` column when
+    /// `!allow_empty` so every deferred pass strictly advances `group_start`).
+    fn push_row_budgeted(
+        &mut self,
+        row_idx: usize,
+        row: &[u8],
+        k: usize,
+        other_live: usize,
+        allow_empty: bool,
+    ) {
+        let min_len = if allow_empty { 0 } else { 1 };
+        let col_struct_bytes = std::mem::size_of::<ColumnStage>();
+        for_each_canonical_field(row, |c, st, st_len, val| {
+            if c < self.group_start {
+                return;
             }
-            [b0, b1] => {
-                let mut rem = count;
-                if rem <= 2 {
-                    for _ in 0..rem {
-                        self.push_bytes(domain, col_idx, bytes, recent);
-                    }
+            if let Some(end) = self.capped_end {
+                if c >= end {
                     return;
                 }
-                if self.pending_len == 2 || self.pending_len == 3 {
-                    self.push_bytes(domain, col_idx, bytes, recent);
-                    rem = rem.saturating_sub(1);
-                }
-                if self.pending_len == 0 {
-                    let full_words = rem.checked_div(2).unwrap_or(0);
-                    let tail = rem.checked_rem(2).unwrap_or(0);
-                    self.push_word_repeated(
-                        domain,
-                        col_idx,
-                        [*b0, *b1, *b0, *b1],
-                        full_words,
-                        recent,
-                    );
-                    for _ in 0..tail {
-                        self.push_bytes(domain, col_idx, bytes, recent);
-                    }
-                } else {
-                    let pre = rem.min(2);
-                    for _ in 0..pre {
-                        self.push_bytes(domain, col_idx, bytes, recent);
-                    }
-                    rem = rem.saturating_sub(pre);
-                    let full_words = rem.checked_div(2).unwrap_or(0);
-                    let tail = rem.checked_rem(2).unwrap_or(0);
-                    self.push_word_repeated(
-                        domain,
-                        col_idx,
-                        [*b1, *b0, *b1, *b0],
-                        full_words,
-                        recent,
-                    );
-                    for _ in 0..tail {
-                        self.push_bytes(domain, col_idx, bytes, recent);
-                    }
-                }
             }
-            _ => {
-                if count <= LZ4_MIN_MATCH {
-                    for _ in 0..count {
-                        self.push_bytes(domain, col_idx, bytes, recent);
+            let idx = c.saturating_sub(self.group_start);
+            if idx < self.active.len() {
+                let (cur_live, post_live) = match self.active.get(idx) {
+                    Some(col) => (
+                        col.live_bytes(),
+                        col.staging
+                            .post_flush_cap(st_len, val.len())
+                            .saturating_add(col_struct_bytes),
+                    ),
+                    None => return,
+                };
+                let mut projected = other_live
+                    .saturating_add(self.active_live)
+                    .saturating_sub(cur_live)
+                    .saturating_add(post_live);
+                while projected > PAGE_SIZE && self.active.len() > min_len {
+                    let Some(dropped_live) = self.pop_last() else {
+                        break;
+                    };
+                    if idx >= self.active.len() {
+                        return;
                     }
-                } else {
-                    self.push_bytes(domain, col_idx, bytes, recent);
-                    self.close_run();
-                    if self.pending_len > 0 {
-                        let p = u32::from(self.pending_len);
-                        self.est = self.est.saturating_add(p);
-                        self.lit_run = self.lit_run.saturating_add(p);
-                        self.pending_len = 0;
-                    }
-                    self.flush_lit_run();
-                    let repeat_bytes = count.saturating_sub(1).saturating_mul(bytes.len());
-                    let cost = u32::try_from(lz4_match_bytes(repeat_bytes)).unwrap_or(u32::MAX);
-                    self.est = self.est.saturating_add(cost);
+                    projected = projected.saturating_sub(dropped_live);
                 }
+                if let Some(col) = self.active.get_mut(idx) {
+                    self.active_live = self.active_live.saturating_sub(cur_live);
+                    col.push_value(st, st_len, val);
+                    self.active_live = self.active_live.saturating_add(col.live_bytes());
+                }
+            } else if idx == self.active.len() {
+                let post_live = ColumnStaging::post_flush_cap_new(row_idx, st_len, val.len())
+                    .saturating_add(col_struct_bytes);
+                let projected = other_live
+                    .saturating_add(self.active_live)
+                    .saturating_add(post_live);
+                if projected > PAGE_SIZE && self.active.len() >= min_len {
+                    self.capped_end = Some(c);
+                    return;
+                }
+                self.active.reserve_exact(1);
+                let (col, _) = ColumnStage::new_with_row(row_idx, st, st_len, val);
+                self.active_live = self.active_live.saturating_add(col.live_bytes());
+                self.active.push(col);
             }
-        }
-    }
+        });
 
-    fn current_est(&self) -> usize {
-        let pending_lits = usize::from(self.pending_len);
-        let tail_lits = usize::try_from(self.lit_run)
-            .unwrap_or(usize::MAX)
-            .saturating_add(pending_lits);
-        usize::try_from(self.est)
-            .unwrap_or(usize::MAX)
-            .saturating_add(self.run_repeat_est())
-            .saturating_add(pending_lits)
-            .saturating_add(lz4_ext_len_bytes(tail_lits))
-    }
-
-    fn reset_next_chunk(&mut self) {
-        let next = self.chunk_index.wrapping_add(1);
-        *self = Self {
-            chunk_index: next,
-            ..Self::default()
-        };
-    }
-}
-
-/// Zero-row-retention streaming size estimator for one column of a [`Packed`] block.
-///
-/// `Copy` guarantees at compile time that no per-column heap buffers are retained across rows.
-#[derive(Clone, Copy, Default)]
-struct ColumnSizer {
-    st_len: usize,
-    val_len: usize,
-    staged_rows: usize,
-    val_est: usize,
-    prev_val_hash: u64,
-    val_run_unit: usize,
-    val_run_first_cost: usize,
-    val_run_total: usize,
-    st: WordStreamSizer,
-    val_lit_run: u32,
-}
-
-impl ColumnSizer {
-    fn window_lens(&self) -> (usize, usize) {
-        (self.st_len, self.val_len)
-    }
-
-    fn add_val_lits(&mut self, lits: usize) {
-        let total = usize::try_from(self.val_lit_run)
-            .unwrap_or(usize::MAX)
-            .saturating_add(lits);
-        if let Ok(narrow) = u32::try_from(total) {
-            self.val_lit_run = narrow;
-        } else {
-            self.val_est = self.val_est.saturating_add(lz4_ext_len_bytes(total));
-            self.val_lit_run = 0;
-        }
-    }
-
-    fn flush_val_lit_run(&mut self) {
-        if self.val_lit_run > 0 {
-            let lits = usize::try_from(self.val_lit_run).unwrap_or(usize::MAX);
-            self.val_est = self.val_est.saturating_add(lz4_ext_len_bytes(lits));
-            self.val_lit_run = 0;
-        }
-    }
-
-    fn push_st_repeated(
-        &mut self,
-        col_idx: usize,
-        st: u64,
-        st_len: usize,
-        count: usize,
-        recent: &mut [u64; RECENT_SLOTS],
-    ) {
-        if count == 0 {
-            return;
-        }
-        let mut buf = [0u8; 9];
-        let n = write_varint(&mut buf, st);
-        let bytes = buf.get(..n).unwrap_or(&[]);
-        self.st
-            .push_repeated(TAG_DOMAIN_ST, col_idx, bytes, count, recent);
-        self.st_len = self.st_len.saturating_add(st_len.saturating_mul(count));
-        self.staged_rows = self.staged_rows.saturating_add(count);
-    }
-
-    fn val_run_est(&self) -> usize {
-        if self.val_run_total == 0 {
-            return 0;
-        }
-        let repeat = self.val_run_total.saturating_sub(self.val_run_unit);
-        let repeat_est = if self.val_run_unit <= LZ4_WINDOW {
-            lz4_match_bytes(repeat)
-        } else {
-            repeat
-        };
-        self.val_run_first_cost.saturating_add(repeat_est)
-    }
-
-    fn close_val_run(&mut self) {
-        self.val_est = self.val_est.saturating_add(self.val_run_est());
-        self.val_run_unit = 0;
-        self.val_run_first_cost = 0;
-        self.val_run_total = 0;
-    }
-
-    fn push_value(
-        &mut self,
-        col_idx: usize,
-        st: u64,
-        st_len: usize,
-        val: &[u8],
-        recent: &mut [u64; RECENT_SLOTS],
-    ) {
-        self.push_st_repeated(col_idx, st, st_len, 1, recent);
-        if val.is_empty() {
-            return;
-        }
-        let tag = recent_tag(TAG_DOMAIN_VAL, col_idx, self.st.chunk_index, val);
-        let lit_now = usize::try_from(self.val_lit_run).unwrap_or(usize::MAX);
-        let s_probe = lz4_step(lit_now);
-        let win_span = val.len().min(LZ4_STEP_WINDOW).saturating_sub(1);
-        let s_insert = lz4_step(lit_now.saturating_add(win_span));
-        let adjacent_match = self.val_run_total > 0
-            && self.val_run_unit == val.len()
-            && self.prev_val_hash == tag
-            && (self.val_run_total > self.val_run_unit || {
-                let lit_first = lit_now.saturating_sub(val.len());
-                let s_first = lz4_step(lit_first.saturating_add(win_span));
-                val.len() < LZ4_MIN_MATCH || lz4_match_guaranteed(s_first, s_probe, val.len())
-            });
-        if adjacent_match {
-            let prev_repeat = self.val_run_total.saturating_sub(self.val_run_unit);
-            let next_total = self.val_run_total.saturating_add(val.len());
-            let next_repeat = next_total.saturating_sub(self.val_run_unit);
-            if self.val_run_unit <= LZ4_WINDOW {
-                if next_repeat >= LZ4_MIN_MATCH {
-                    if prev_repeat < LZ4_MIN_MATCH {
-                        self.flush_val_lit_run();
-                    }
-                } else {
-                    self.add_val_lits(val.len());
-                }
-            } else {
-                self.add_val_lits(val.len());
-            }
-            self.val_run_total = next_total;
-        } else {
-            self.close_val_run();
-            let first_cost = if recent_probe(recent, tag, val.len(), s_insert, s_probe) {
-                if val.len() >= LZ4_MIN_MATCH {
-                    self.flush_val_lit_run();
-                    lz4_match_bytes(val.len())
-                } else {
-                    self.add_val_lits(val.len());
-                    val.len()
-                }
-            } else {
-                let est = lz4_block_size_est(val);
-                if est < val.len() {
-                    self.flush_val_lit_run();
-                    est
-                } else {
-                    self.add_val_lits(val.len());
-                    val.len()
-                }
+        let null_start = k.saturating_sub(self.group_start);
+        let mut idx = null_start;
+        while idx < self.active.len() {
+            let (cur_live, post_live) = match self.active.get(idx) {
+                Some(col) => (
+                    col.live_bytes(),
+                    col.staging
+                        .post_flush_cap(1, 0)
+                        .saturating_add(col_struct_bytes),
+                ),
+                None => break,
             };
-            self.prev_val_hash = tag;
-            self.val_run_unit = val.len();
-            self.val_run_first_cost = first_cost;
-            self.val_run_total = val.len();
-        }
-        self.val_len = self.val_len.saturating_add(val.len());
-    }
-
-    fn push_nulls(&mut self, col_idx: usize, count: usize, recent: &mut [u64; RECENT_SLOTS]) {
-        self.push_st_repeated(col_idx, 0, 1, count, recent);
-    }
-
-    fn current_chunk_resident(&self) -> usize {
-        if self.staged_rows == 0 {
-            return 0;
-        }
-        let leb = leb_len(self.st_len);
-        let raw_len = leb.saturating_add(self.st_len).saturating_add(self.val_len);
-        if u32::try_from(raw_len).is_err() {
-            return CHUNK_HEAD.saturating_add(raw_len);
-        }
-        let est_st = self.st.current_est();
-        let est_val = self
-            .val_est
-            .saturating_add(self.val_run_est())
-            .saturating_add(lz4_ext_len_bytes(
-                usize::try_from(self.val_lit_run).unwrap_or(usize::MAX),
-            ));
-        let tail = if self.val_len > 0 {
-            if self.val_run_unit <= LZ4_WINDOW
-                && self.val_run_total.saturating_sub(self.val_run_unit) >= LZ4_MFLIMIT
-            {
-                LZ4_END_OFFSET
-            } else {
-                LZ4_MFLIMIT
+            let mut projected = other_live
+                .saturating_add(self.active_live)
+                .saturating_sub(cur_live)
+                .saturating_add(post_live);
+            while projected > PAGE_SIZE && self.active.len() > min_len {
+                let Some(dropped_live) = self.pop_last() else {
+                    break;
+                };
+                if idx >= self.active.len() {
+                    break;
+                }
+                projected = projected.saturating_sub(dropped_live);
             }
-        } else if usize::try_from(self.st.run_total).unwrap_or(0) > LZ4_MFLIMIT {
-            LZ4_END_OFFSET
-        } else {
-            LZ4_MFLIMIT
-        };
-        let est_lz4 = LZ4_SIZE_PREFIX
-            .saturating_add(leb)
-            .saturating_add(est_st)
-            .saturating_add(est_val)
-            .saturating_add(LZ4_TOKEN_BYTES)
-            .saturating_add(tail);
-        CHUNK_HEAD.saturating_add(raw_len.min(est_lz4))
-    }
-
-    fn flush_if_full(&mut self) -> usize {
-        if self.staged_rows == 0 || self.st_len.saturating_add(self.val_len) < LZ4_WINDOW {
-            return 0;
+            let Some(col) = self.active.get_mut(idx) else {
+                break;
+            };
+            self.active_live = self.active_live.saturating_sub(cur_live);
+            col.push_null();
+            self.active_live = self.active_live.saturating_add(col.live_bytes());
+            idx = idx.saturating_add(1);
         }
-        let res = self.current_chunk_resident();
-        let mut next = Self::default();
-        next.st.chunk_index = self.st.chunk_index.wrapping_add(1);
-        *self = next;
-        res
+        if self.active.capacity() > self.active.len() {
+            self.active.shrink_to_fit();
+        }
     }
 }
 
-/// Zero-row-retention streaming size estimator for the optional variable-arity LEB128 stream.
-#[derive(Clone, Copy, Default)]
-struct AritySizer {
-    staged_len: usize,
-    stream: WordStreamSizer,
+/// Snapshot recorded when Pass 0 switches from multi-pass columnar to opaque mid-stream.
+struct OpaqueSwitch {
+    switch_row: usize,
+    max_width: usize,
+    finished_cols_count: usize,
+    finished_cols_peak: usize,
+    arity_peak: usize,
+    opaque_equiv_at_switch: usize,
 }
 
-impl AritySizer {
-    fn push_repeated(&mut self, arity: usize, count: usize, recent: &mut [u64; RECENT_SLOTS]) {
-        if count == 0 {
-            return;
-        }
-        let mut buf = [0u8; 10];
-        let unit = encode_leb(arity, &mut buf);
-        let bytes = buf.get(..unit).unwrap_or(&[]);
-        self.stream
-            .push_repeated(TAG_DOMAIN_ARITY, 0, bytes, count, recent);
-        self.staged_len = self.staged_len.saturating_add(unit.saturating_mul(count));
-    }
-
-    fn current_chunk_resident(&self) -> usize {
-        if self.staged_len == 0 {
-            return 0;
-        }
-        if u32::try_from(self.staged_len).is_err() {
-            return CHUNK_HEAD.saturating_add(self.staged_len);
-        }
-        let tail = if usize::try_from(self.stream.run_total).unwrap_or(0) > LZ4_MFLIMIT {
-            LZ4_END_OFFSET
-        } else {
-            LZ4_MFLIMIT
-        };
-        let est_lz4 = LZ4_SIZE_PREFIX
-            .saturating_add(self.stream.current_est())
-            .saturating_add(LZ4_TOKEN_BYTES)
-            .saturating_add(tail);
-        CHUNK_HEAD.saturating_add(self.staged_len.min(est_lz4))
-    }
-
-    fn flush_if_full(&mut self) -> usize {
-        if self.staged_len < LZ4_WINDOW {
-            return 0;
-        }
-        let res = self.current_chunk_resident();
-        self.staged_len = 0;
-        self.stream.reset_next_chunk();
-        res
-    }
-}
-
-enum SizePayload {
+enum ExactSizePayload {
     Columnar {
-        columns: Vec<ColumnSizer>,
-        col_chunks_resident: usize,
+        group: PassGroup,
+        max_width: usize,
         uniform_arity: Option<usize>,
-        arities: AritySizer,
-        arity_chunks_resident: usize,
+        arities: ArityStage,
         opaque_equiv: usize,
+        payload_granted: usize,
+        single_pass: bool,
     },
     Opaque {
         bytes: usize,
+        single_pass_granted: Option<usize>,
+        multipass_switch: Option<OpaqueSwitch>,
     },
 }
 
-struct PackedSizer {
+struct ExactPass0 {
     coding: Coding,
     restarts: usize,
-    payload: SizePayload,
-    peak_step: usize,
-    recent: [u64; RECENT_SLOTS],
+    live_granted: usize,
+    peak_single_pass: usize,
+    payload: ExactSizePayload,
 }
 
-impl Default for PackedSizer {
+impl Default for ExactPass0 {
     fn default() -> Self {
         Self {
             coding: Coding::default(),
             restarts: 0,
-            payload: SizePayload::Columnar {
-                columns: Vec::new(),
-                col_chunks_resident: 0,
+            live_granted: 0,
+            peak_single_pass: 0,
+            payload: ExactSizePayload::Columnar {
+                group: PassGroup::new(0),
+                max_width: 0,
                 uniform_arity: None,
-                arities: AritySizer::default(),
-                arity_chunks_resident: 0,
+                arities: ArityStage::default(),
                 opaque_equiv: 0,
+                payload_granted: 0,
+                single_pass: true,
             },
-            peak_step: 0,
-            recent: [0u64; RECENT_SLOTS],
         }
     }
 }
 
-impl PackedSizer {
+impl ExactPass0 {
     #[cfg(test)]
-    fn retained_heap_bytes(&self) -> usize {
+    fn live_heap_bytes(&self) -> usize {
         let base = self
             .coding
             .first
             .capacity()
             .saturating_add(self.coding.prev.capacity());
         match &self.payload {
-            SizePayload::Opaque { .. } => base,
-            SizePayload::Columnar { columns, .. } => base.saturating_add(
-                columns
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<ColumnSizer>()),
-            ),
+            ExactSizePayload::Opaque { .. } => base,
+            ExactSizePayload::Columnar { group, arities, .. } => base
+                .saturating_add(group.active_live)
+                .saturating_add(arities.live_bytes()),
         }
     }
 
@@ -3272,152 +3150,384 @@ impl PackedSizer {
         let n = self.coding.n;
         let key_bytes = self.coding.entry_bytes(key);
         let row_opaque = leb_len(row.len()).saturating_add(row.len());
-        let switch_to_opaque = match &mut self.payload {
-            SizePayload::Opaque { bytes } => {
+        let mut switch_to_opaque: Option<ExactSizePayload> = None;
+
+        match &mut self.payload {
+            ExactSizePayload::Opaque {
+                bytes,
+                single_pass_granted,
+                ..
+            } => {
                 *bytes = bytes.saturating_add(row_opaque);
-                None
+                if let Some(g) = single_pass_granted {
+                    *g = g.saturating_add(key_bytes).saturating_add(row_opaque);
+                    self.peak_single_pass = self.peak_single_pass.max(*g);
+                }
             }
-            SizePayload::Columnar {
-                columns,
-                col_chunks_resident,
+            ExactSizePayload::Columnar {
+                group,
+                max_width,
                 uniform_arity,
                 arities,
-                arity_chunks_resident,
                 opaque_equiv,
+                payload_granted,
+                single_pass,
             } => match validate_canonical_record(row) {
                 Some(k) => {
-                    let col_heads = columns.len().saturating_mul(COLUMN_HEAD);
-                    let arity_fixed = if uniform_arity.is_none() && n > 0 {
-                        VEC_HEAD.saturating_add(*arity_chunks_resident)
-                    } else {
-                        0
-                    };
-                    let committed = self
-                        .coding
-                        .at
-                        .saturating_add(self.restarts.saturating_mul(RESTART))
-                        .saturating_add(col_heads)
-                        .saturating_add(*col_chunks_resident)
-                        .saturating_add(arity_fixed);
-                    let row_add = key_bytes.saturating_add(columnar_adds(
-                        n,
-                        columns,
-                        ColumnSizer::window_lens,
-                        *uniform_arity,
-                        arities.staged_len,
-                        row,
-                        k,
-                    ));
-                    self.peak_step = self.peak_step.max(committed.saturating_add(row_add));
+                    *max_width = (*max_width).max(k);
                     *opaque_equiv = opaque_equiv.saturating_add(row_opaque);
 
-                    if columns.len() < k {
-                        columns.reserve_exact(k.saturating_sub(columns.len()));
-                        while columns.len() < k {
-                            let col_idx = columns.len();
-                            let mut col = ColumnSizer::default();
-                            col.push_nulls(col_idx, n, &mut self.recent);
-                            columns.push(col);
-                        }
-                    }
-                    for_each_canonical_field(row, |c, st, st_len, val| {
-                        if let Some(col) = columns.get_mut(c) {
-                            col.push_value(c, st, st_len, val, &mut self.recent);
-                        }
-                    });
-                    for (offset, col) in columns
-                        .get_mut(k..)
-                        .unwrap_or(&mut [])
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        col.push_nulls(k.saturating_add(offset), 1, &mut self.recent);
-                    }
-                    if n == 0 {
-                        *uniform_arity = Some(k);
-                    } else {
+                    let arity_add_bytes = if n > 0 {
                         match *uniform_arity {
                             Some(u) if u != k => {
-                                *uniform_arity = None;
-                                arities.push_repeated(u, n, &mut self.recent);
-                                arities.push_repeated(k, 1, &mut self.recent);
+                                Some(n.saturating_mul(leb_len(u)).saturating_add(leb_len(k)))
                             }
-                            Some(_) => {}
-                            None => arities.push_repeated(k, 1, &mut self.recent),
+                            Some(_) => None,
+                            None => Some(leb_len(k)),
+                        }
+                    } else {
+                        None
+                    };
+
+                    if *single_pass {
+                        let arity_post_live = match arity_add_bytes {
+                            Some(add) => {
+                                let next = arities.staging.staged_len.saturating_add(add);
+                                if next >= CHUNK_TARGET {
+                                    0
+                                } else {
+                                    staged_target_cap(arities.staging.staged_cap, next, false)
+                                }
+                            }
+                            None => arities.live_bytes(),
+                        };
+                        let new_width = group.active.len().max(k);
+                        let mut projected_cols =
+                            new_width.saturating_mul(std::mem::size_of::<ColumnStage>());
+                        for_each_canonical_field(row, |c, _st, st_len, val| {
+                            let cap = match group.active.get(c) {
+                                Some(col) => col.staging.post_flush_cap(st_len, val.len()),
+                                None => ColumnStaging::post_flush_cap_new(n, st_len, val.len()),
+                            };
+                            projected_cols = projected_cols.saturating_add(cap);
+                        });
+                        for col in group.active.get(k..).unwrap_or(&[]) {
+                            projected_cols =
+                                projected_cols.saturating_add(col.staging.post_flush_cap(1, 0));
+                        }
+                        let fits = arity_post_live.saturating_add(projected_cols) <= PAGE_SIZE
+                            || (arity_post_live == 0 && new_width <= 1);
+                        if !fits {
+                            *single_pass = false;
                         }
                     }
-                    for col in columns.iter_mut() {
-                        *col_chunks_resident =
-                            col_chunks_resident.saturating_add(col.flush_if_full());
+
+                    if *single_pass {
+                        let payload_add = columnar_adds(
+                            n,
+                            &group.active,
+                            ColumnStage::window_state,
+                            *uniform_arity,
+                            arities.window_state(),
+                            row,
+                            k,
+                        );
+                        let row_add = key_bytes.saturating_add(payload_add);
+                        self.peak_single_pass = self
+                            .peak_single_pass
+                            .max(self.live_granted.saturating_add(row_add));
+                        self.live_granted = self.live_granted.saturating_add(row_add);
+                        *payload_granted = payload_granted.saturating_add(payload_add);
+
+                        if group.active.len() < k {
+                            group
+                                .active
+                                .reserve_exact(k.saturating_sub(group.active.len()));
+                        }
+                        let had = group.active.len();
+                        let mut saved = 0usize;
+                        for_each_canonical_field(row, |c, st, st_len, val| {
+                            if let Some(col) = group.active.get_mut(c) {
+                                let before_live = col.live_bytes();
+                                saved = saved.saturating_add(col.push_value(st, st_len, val));
+                                group.active_live = group
+                                    .active_live
+                                    .saturating_sub(before_live)
+                                    .saturating_add(col.live_bytes());
+                            } else {
+                                let (col, col_saved) =
+                                    ColumnStage::new_with_row(n, st, st_len, val);
+                                saved = saved.saturating_add(col_saved);
+                                group.active_live =
+                                    group.active_live.saturating_add(col.live_bytes());
+                                group.active.push(col);
+                            }
+                        });
+                        for col in group.active.get_mut(k..had).unwrap_or(&mut []) {
+                            let before_live = col.live_bytes();
+                            saved = saved.saturating_add(col.push_null());
+                            group.active_live = group
+                                .active_live
+                                .saturating_sub(before_live)
+                                .saturating_add(col.live_bytes());
+                        }
+                        if n == 0 {
+                            *uniform_arity = Some(k);
+                        } else {
+                            match *uniform_arity {
+                                Some(u) if u != k => {
+                                    *uniform_arity = None;
+                                    saved = saved
+                                        .saturating_add(arities.push_backfill_and_value(u, n, k));
+                                }
+                                Some(_) => {}
+                                None => {
+                                    saved = saved.saturating_add(arities.push_value(k));
+                                }
+                            }
+                        }
+                        self.live_granted = self.live_granted.saturating_sub(saved);
+                        *payload_granted = payload_granted.saturating_sub(saved);
+                    } else {
+                        if n == 0 {
+                            *uniform_arity = Some(k);
+                        } else {
+                            match *uniform_arity {
+                                Some(u) if u != k => {
+                                    *uniform_arity = None;
+                                    arities.push_backfill_and_value(u, n, k);
+                                }
+                                Some(_) => {}
+                                None => {
+                                    arities.push_value(k);
+                                }
+                            }
+                        }
+                        let arity_live = arities.live_bytes();
+                        group.push_row_budgeted(n, row, k, arity_live, arity_live > 0);
                     }
-                    *arity_chunks_resident =
-                        arity_chunks_resident.saturating_add(arities.flush_if_full());
-                    None
                 }
-                None => Some(opaque_equiv.saturating_add(row_opaque)),
+                None => {
+                    let target = opaque_equiv.saturating_add(row_opaque);
+                    if *single_pass {
+                        let extra = target.saturating_sub(*payload_granted);
+                        let row_add = key_bytes.saturating_add(extra);
+                        self.peak_single_pass = self
+                            .peak_single_pass
+                            .max(self.live_granted.saturating_add(row_add));
+                        self.live_granted = self.live_granted.saturating_add(row_add);
+                        switch_to_opaque = Some(ExactSizePayload::Opaque {
+                            bytes: target,
+                            single_pass_granted: Some(self.live_granted),
+                            multipass_switch: None,
+                        });
+                    } else {
+                        let finished_cols_peak = group
+                            .active
+                            .iter()
+                            .fold(0usize, |acc, c| acc.saturating_add(c.peak_before_opaque()));
+                        let switch = OpaqueSwitch {
+                            switch_row: n,
+                            max_width: *max_width,
+                            finished_cols_count: group.active.len(),
+                            finished_cols_peak,
+                            arity_peak: arities.peak_grant,
+                            opaque_equiv_at_switch: target,
+                        };
+                        switch_to_opaque = Some(ExactSizePayload::Opaque {
+                            bytes: target,
+                            single_pass_granted: None,
+                            multipass_switch: Some(switch),
+                        });
+                    }
+                }
             },
-        };
-        if let Some(bytes) = switch_to_opaque {
-            self.payload = SizePayload::Opaque { bytes };
+        }
+        if let Some(next_payload) = switch_to_opaque {
+            self.payload = next_payload;
         }
         if self.coding.entry(key).2.is_some() {
             self.restarts = self.restarts.saturating_add(1);
         }
         self.coding.advance(key);
     }
+}
 
-    fn finish(self) -> usize {
-        let base = self
-            .coding
-            .at
-            .saturating_add(self.coding.first.len())
-            .saturating_add(self.coding.prev.len())
-            .saturating_add(self.restarts.saturating_mul(RESTART))
-            .saturating_add(VEC_HEAD.saturating_mul(PACKED_VECS));
-        let payload_resident = match self.payload {
-            SizePayload::Opaque { bytes } => bytes,
-            SizePayload::Columnar {
-                columns,
-                mut col_chunks_resident,
-                uniform_arity,
-                arities,
-                mut arity_chunks_resident,
-                ..
-            } => {
-                for col in &columns {
-                    col_chunks_resident =
-                        col_chunks_resident.saturating_add(col.current_chunk_resident());
-                }
-                let cols_total = columns
-                    .len()
-                    .saturating_mul(COLUMN_HEAD)
-                    .saturating_add(col_chunks_resident);
-                let arity_total = if self.coding.n > 0 && uniform_arity.is_none() {
-                    arity_chunks_resident =
-                        arity_chunks_resident.saturating_add(arities.current_chunk_resident());
-                    VEC_HEAD.saturating_add(arity_chunks_resident)
-                } else {
-                    0
-                };
-                cols_total.saturating_add(arity_total)
+/// Computes exact `Packed::sized(rows)` via budgeted column-group passes using real
+/// [`Chunk::compress`], keeping active live staging `<= PAGE_SIZE` after every row callback.
+fn exact_packed_sized(
+    rows: &dyn Rows,
+    #[cfg(test)] mut observe_pass_row: impl FnMut(usize, usize),
+) -> Result<(usize, Read)> {
+    let mut pass0 = ExactPass0::default();
+    let mut read = Read::default();
+    rows.each(&mut |key, row| {
+        read.add(key, row);
+        pass0.push(key, row);
+        #[cfg(test)]
+        observe_pass_row(0, pass0.live_heap_bytes());
+        Ok(())
+    })?;
+
+    let ends_base = pass0
+        .coding
+        .first
+        .len()
+        .saturating_add(pass0.coding.prev.len())
+        .saturating_add(VEC_HEAD.saturating_mul(PACKED_VECS));
+    let keys_and_ends = pass0
+        .coding
+        .at
+        .saturating_add(pass0.restarts.saturating_mul(RESTART))
+        .saturating_add(ends_base);
+
+    match pass0.payload {
+        ExactSizePayload::Opaque {
+            bytes,
+            single_pass_granted,
+            multipass_switch,
+        } => {
+            let opaque_final = keys_and_ends.saturating_add(bytes);
+            if let Some(granted) = single_pass_granted {
+                let peak = pass0
+                    .peak_single_pass
+                    .max(granted.saturating_add(ends_base));
+                return Ok((opaque_final.max(peak), read));
             }
-        };
-        let final_resident = base.saturating_add(payload_resident);
-        final_resident.max(self.peak_step)
+            let Some(sw) = multipass_switch else {
+                return Ok((opaque_final, read));
+            };
+            let mut cols_peak = sw.finished_cols_peak;
+            let mut group_start = sw.finished_cols_count;
+            #[cfg(test)]
+            let mut pass_num = 1usize;
+            while group_start < sw.max_width {
+                let mut group = PassGroup::new(group_start);
+                let mut row_idx = 0usize;
+                rows.each(&mut |_key, row| {
+                    if row_idx < sw.switch_row {
+                        let mut k = 0usize;
+                        for_each_canonical_field(row, |c, _, _, _| {
+                            k = c.saturating_add(1);
+                        });
+                        group.push_row_budgeted(row_idx, row, k, 0, false);
+                        #[cfg(test)]
+                        observe_pass_row(pass_num, group.active_live);
+                    }
+                    row_idx = row_idx.saturating_add(1);
+                    Ok(())
+                })?;
+                let finished = group.active.len();
+                for col in group.active {
+                    cols_peak = cols_peak.saturating_add(col.peak_before_opaque());
+                }
+                if finished == 0 {
+                    break;
+                }
+                group_start = group_start.saturating_add(finished);
+                #[cfg(test)]
+                {
+                    pass_num = pass_num.saturating_add(1);
+                }
+            }
+            let columnar_payload_peak = sw.arity_peak.saturating_add(cols_peak);
+            let opaque_after_switch = bytes.saturating_sub(sw.opaque_equiv_at_switch);
+            let peak = keys_and_ends
+                .saturating_add(columnar_payload_peak.max(sw.opaque_equiv_at_switch))
+                .saturating_add(opaque_after_switch);
+            Ok((opaque_final.max(peak), read))
+        }
+        ExactSizePayload::Columnar {
+            group,
+            max_width,
+            arities,
+            single_pass,
+            ..
+        } => {
+            if single_pass {
+                let cols_ends = group
+                    .active
+                    .iter()
+                    .fold(0usize, |acc, c| acc.saturating_add(c.ends()));
+                let end_total = ends_base
+                    .saturating_add(cols_ends)
+                    .saturating_add(arities.ends());
+                let peak_grant = pass0
+                    .peak_single_pass
+                    .max(pass0.live_granted.saturating_add(end_total));
+                let mut cols_final = 0usize;
+                for col in group.active {
+                    let (col_final, _) = col.finish();
+                    cols_final = cols_final.saturating_add(col_final);
+                }
+                let (arity_final, _) = arities.finish();
+                let final_resident = keys_and_ends
+                    .saturating_add(cols_final)
+                    .saturating_add(arity_final);
+                return Ok((final_resident.max(peak_grant), read));
+            }
+
+            let mut cols_final = 0usize;
+            let mut cols_peak = 0usize;
+            let mut group_start = group.active.len();
+            for col in group.active {
+                let (col_final, col_peak) = col.finish();
+                cols_final = cols_final.saturating_add(col_final);
+                cols_peak = cols_peak.saturating_add(col_peak);
+            }
+            let (arity_final, arity_peak) = arities.finish();
+
+            #[cfg(test)]
+            let mut pass_num = 1usize;
+            while group_start < max_width {
+                let mut deferred = PassGroup::new(group_start);
+                let mut row_idx = 0usize;
+                rows.each(&mut |_key, row| {
+                    let mut k = 0usize;
+                    for_each_canonical_field(row, |c, _, _, _| {
+                        k = c.saturating_add(1);
+                    });
+                    deferred.push_row_budgeted(row_idx, row, k, 0, false);
+                    #[cfg(test)]
+                    observe_pass_row(pass_num, deferred.active_live);
+                    row_idx = row_idx.saturating_add(1);
+                    Ok(())
+                })?;
+                let finished = deferred.active.len();
+                for col in deferred.active {
+                    let (col_final, col_peak) = col.finish();
+                    cols_final = cols_final.saturating_add(col_final);
+                    cols_peak = cols_peak.saturating_add(col_peak);
+                }
+                if finished == 0 {
+                    break;
+                }
+                group_start = group_start.saturating_add(finished);
+                #[cfg(test)]
+                {
+                    pass_num = pass_num.saturating_add(1);
+                }
+            }
+
+            let final_resident = keys_and_ends
+                .saturating_add(cols_final)
+                .saturating_add(arity_final);
+            let peak_grant = keys_and_ends
+                .saturating_add(cols_peak)
+                .saturating_add(arity_peak);
+            Ok((final_resident.max(peak_grant), read))
+        }
     }
 }
 
 impl Block for Packed {
     type Making = PackedMaking;
     fn sized(rows: &dyn Rows) -> Result<(usize, Read)> {
-        let mut sizer = PackedSizer::default();
-        let mut read = Read::default();
-        rows.each(&mut |key, row| {
-            read.add(key, row);
-            sizer.push(key, row);
-            Ok(())
-        })?;
-        Ok((sizer.finish(), read))
+        exact_packed_sized(
+            rows,
+            #[cfg(test)]
+            |_, _| {},
+        )
     }
     fn first(&self) -> &[u8] {
         &self.first
@@ -5930,12 +6040,12 @@ mod tests {
         assert_eq!(room3.held(), 0);
     }
 
-    /// W3C-2d R3 (AC-CB.1.1, CLAUDE.md §2, `build_budget`): flushing a `<= LZ4_WINDOW` column
+    /// W3C-2d R3/R6 (AC-CB.1.1, CLAUDE.md §2, `build_budget`): flushing a `>= CHUNK_TARGET` column
     /// chunk (`65,533 B` blobs in alternating columns under a `70 KiB` cap) must release its
     /// staging buffers completely after returning saved bytes to `Grant` (zero uncharged pinned
     /// staging capacity), keep `granted == resident`, round-trip losslessly, and return `0` on
-    /// drop. Also verifies `sized::<Packed>` reports compressed resident / single-row need rather
-    /// than uncompressed sum.
+    /// drop. Also verifies `sized::<Packed>` reports compressed resident / build-peak need rather
+    /// than uncompressed sum and that `Columns::<Packed>::rebuild` succeeds at `sized`.
     #[test]
     fn w3c2d_flush_full_releases_staging_capacity_within_build_budget() {
         use crate::storage::versioned::memory::Capped;
@@ -5985,15 +6095,24 @@ mod tests {
         assert_eq!(source.held(), 0);
 
         // `sized::<Packed>` on the 2-row giant-blob table reflects the single-row peak needed to
-        // build (~66 KB), NOT the 131 KB uncompressed total.
+        // build (~66 KB), NOT the 131 KB uncompressed total, and rebuilds Ok at `giant_need`.
         let (giant_need, _) = sized::<Packed>(&rows).unwrap();
         assert!(
             giant_need <= usize::try_from(cap).unwrap() && giant_need >= 65_533,
             "expected single-row build need ~66 KB, got {giant_need}"
         );
+        let giant_room = Arc::new(Capped::new(as_u64(giant_need)));
+        let giant_copy = Columns::<Packed>::new(
+            Arc::new(Feed::new(1, giant_room.clone(), Box::new(|| 0))),
+            giant_room.clone(),
+        );
+        giant_copy.rebuild(1, &rows, 0).unwrap();
+        assert_eq!(giant_copy.blocks_resident(), blk.resident());
+        drop(giant_copy);
+        assert_eq!(giant_room.held(), 0);
 
-        // `sized::<Packed>` on a 2,000-row compressible table equals compressed `resident()`
-        // (~16 KB), NOT the ~2 MB uncompressed sum.
+        // `sized::<Packed>` on a 2,000-row compressible table reports compressed `resident()` plus
+        // in-flight `PAGE_SIZE` column staging (<< ~2 MB uncompressed sum) and rebuilds Ok at it.
         let compressible: Rowset = (1..=2_000i64)
             .map(|id| {
                 let mut key = id.to_be_bytes();
@@ -6007,35 +6126,52 @@ mod tests {
             })
             .collect();
         let expected_res = Packed::make(&compressible).unwrap().resident();
-        let max_row = compressible
-            .iter()
-            .map(|(k, v)| k.len() + v.len() + CHUNK_HEAD + COLUMN_HEAD)
-            .max()
-            .unwrap();
+        let staging_slack = CHUNK_TARGET * 2 + 2_048;
         let (sized_need, read) = sized::<Packed>(&compressible).unwrap();
         assert_eq!(read.rows, 2_000);
         assert!(
-            sized_need >= expected_res && sized_need <= expected_res + max_row,
-            "sized::<Packed> must return compressed resident + single-row peak ({expected_res}..={}), not uncompressed ({sized_need})",
-            expected_res + max_row
+            sized_need >= expected_res && sized_need <= expected_res + staging_slack,
+            "sized::<Packed> must return compressed resident + bounded PAGE_SIZE staging ({expected_res}..={}), not uncompressed ({sized_need})",
+            expected_res + staging_slack
         );
+        let comp_room = Arc::new(Capped::new(as_u64(sized_need)));
+        let comp_copy = Columns::<Packed>::new(
+            Arc::new(Feed::new(2, comp_room.clone(), Box::new(|| 0))),
+            comp_room.clone(),
+        );
+        comp_copy.rebuild(1, &compressible, 0).unwrap();
+        assert_eq!(comp_copy.blocks_resident(), expected_res);
+        drop(comp_copy);
+        assert_eq!(comp_room.held(), 0);
     }
 
-    /// W3C-2d R4 (AC-CB.1.1, AC-CB.2.1, CLAUDE.md §2, `staging size`): `sized::<Packed>` must
-    /// keep ZERO row/value byte buffers across rows (`O(columns)` scalar state, `<= 2 KiB` live
-    /// retained heap on an 8-column × 8,000 B table), while estimating compressed need on
-    /// compressible tables, uncompressed raw size on incompressible random data, and zero retained
-    /// buffers across variable-arity and `Columnar -> Opaque` fallback rows.
+    /// W3C-2d R4/R6 (AC-CB.1.1, AC-CB.2.1, CLAUDE.md §2, `staging size`): exact `Chunk::compress`
+    /// `sized::<Packed>` keeps live staging bounded to `<= PAGE_SIZE` (`<= 2 KiB` on immediate-flush
+    /// 8×8,000 B tables) across every row and pass, computes exact compressed/raw resident + build
+    /// peak, guarantees `Columns::<Packed>::rebuild` succeeds at `sized`, and handles variable-arity
+    /// and `Columnar -> Opaque` transitions cleanly.
     #[test]
     fn w3c2d_sized_retains_zero_row_buffers_and_sizes_compressed_and_raw() {
+        use crate::storage::versioned::memory::Capped;
         use crate::types::{ImmutableRecord, Value};
 
-        // Compile-time proof that per-column and arity sizers cannot own heap buffers.
-        fn assert_copy<T: Copy>() {}
-        assert_copy::<ColumnSizer>();
-        assert_copy::<AritySizer>();
+        let run_sized_checked = |rows: &Rowset, max_live_limit: usize| -> (usize, Read, usize) {
+            let mut max_live = 0usize;
+            let mut max_pass = 0usize;
+            let (need, read) = exact_packed_sized(rows, |pass, live| {
+                max_pass = max_pass.max(pass);
+                max_live = max_live.max(live);
+                assert!(
+                    live <= max_live_limit,
+                    "pass {pass}: exact_packed_sized retained {live} B (limit {max_live_limit} B)"
+                );
+            })
+            .unwrap();
+            assert_eq!(sized::<Packed>(rows).unwrap(), (need, read));
+            (need, read, max_pass + 1)
+        };
 
-        // 0. Empty table and 0-column canonical rows match `Packed::make().resident()` exactly.
+        // 0. Empty table, 0-column canonical rows, and all-opaque rows match `resident()` exactly.
         let empty: Rowset = Vec::new();
         assert_eq!(
             sized::<Packed>(&empty).unwrap().0,
@@ -6046,36 +6182,33 @@ mod tests {
             sized::<Packed>(&zero_col).unwrap().0,
             Packed::make(&zero_col).unwrap().resident()
         );
+        let all_opaque: Rowset = (0u8..16)
+            .map(|i| (vec![i], vec![0xff, 0x00, i, 0x55]))
+            .collect();
+        assert_eq!(
+            sized::<Packed>(&all_opaque).unwrap().0,
+            Packed::make(&all_opaque).unwrap().resident()
+        );
 
-        // 1. Exact `staging.rs size` shape: 8 columns × 8,000 B blobs across 16 rows (crossing
-        // row 9's first `LZ4_WINDOW` rollover). Retained heap across every row before and after
-        // rollover must stay `O(columns)` (`<= 2 KiB`), never buffering 64–256 KiB of row data.
+        // 1. Exact `staging.rs size` shape: 8 columns × 8,000 B blobs across 16 rows. Every column
+        // flushes immediately at `CHUNK_TARGET` (`PAGE_SIZE`), so all 8 columns finish in 1 pass
+        // with `<= 2 KiB` retained live heap after every row.
         let wide_values = vec![Value::from_blob(vec![42u8; 8_000]); 8];
         let wide_rec = ImmutableRecord::from_values(wide_values.iter(), wide_values.len())
             .unwrap()
             .get_payload()
             .to_vec();
         let wide_rows: Rowset = (1u8..=16).map(|i| (vec![i], wide_rec.clone())).collect();
-        let mut sizer = PackedSizer::default();
-        for (idx, (k, v)) in wide_rows.iter().enumerate() {
-            sizer.push(k, v);
-            let retained = sizer.retained_heap_bytes();
-            assert!(
-                retained <= 2_048,
-                "row {idx}: Packed::sized retained {retained} B of heap (must be O(columns) <= 2048 B)"
-            );
-        }
-        let wide_est = sizer.finish();
-        let (wide_sized, wide_read) = sized::<Packed>(&wide_rows).unwrap();
-        assert_eq!(wide_sized, wide_est);
+        let (wide_sized, wide_read, wide_passes) = run_sized_checked(&wide_rows, 2_048);
+        assert_eq!(wide_passes, 1);
         assert_eq!(wide_read.rows, 16);
         assert!(
             wide_sized >= 64_000,
             "single-row peak on 8×8000 B row must be >= 64,000 B, got {wide_sized}"
         );
 
-        // 2. `retry`-like 2,000-row compressible table: `O(columns)` retained heap and accurate
-        // compressed resident + single-row peak estimate (NOT ~2 MB uncompressed).
+        // 2. `retry`-like 2,000-row compressible table: bounded `<= PAGE_SIZE + 512 B` live staging
+        // and tight compressed build budget (NOT ~2 MB uncompressed).
         let compressible: Rowset = (1..=2_000i64)
             .map(|id| {
                 let mut key = id.to_be_bytes();
@@ -6088,26 +6221,18 @@ mod tests {
                 (key.to_vec(), rec)
             })
             .collect();
-        let mut comp_sizer = PackedSizer::default();
-        for (k, v) in &compressible {
-            comp_sizer.push(k, v);
-            assert!(comp_sizer.retained_heap_bytes() <= 2_048);
-        }
-        let comp_est = comp_sizer.finish();
+        let (comp_est, comp_read, _) = run_sized_checked(&compressible, PAGE_SIZE + 512);
         let comp_actual = Packed::make(&compressible).unwrap().resident();
-        let max_row = compressible
-            .iter()
-            .map(|(k, v)| k.len() + v.len() + CHUNK_HEAD + COLUMN_HEAD)
-            .max()
-            .unwrap();
+        let staging_slack = CHUNK_TARGET * 2 + 2_048;
+        assert_eq!(comp_read.rows, 2_000);
         assert!(
-            comp_est >= comp_actual && comp_est <= comp_actual + max_row,
+            comp_est >= comp_actual && comp_est <= comp_actual + staging_slack,
             "compressible estimate {comp_est} outside [{comp_actual}, {}]",
-            comp_actual + max_row
+            comp_actual + staging_slack
         );
 
-        // 3. Incompressible deterministic random blobs: `sized::<Packed>` must estimate ~raw
-        // resident size (never massively underestimating), with `<= 2 KiB` retained heap.
+        // 3. Incompressible deterministic random blobs: `sized::<Packed>` >= exact resident and
+        // within bounded staging slack, with rebuild succeeding at `rand_est`.
         let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next_u64 = || {
             rng_state = rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -6130,22 +6255,25 @@ mod tests {
                 (id.to_be_bytes().to_vec(), rec)
             })
             .collect();
-        let mut rand_sizer = PackedSizer::default();
-        for (k, v) in &random_rows {
-            rand_sizer.push(k, v);
-            assert!(rand_sizer.retained_heap_bytes() <= 2_048);
-        }
-        let rand_est = rand_sizer.finish();
+        let (rand_est, _, _) = run_sized_checked(&random_rows, PAGE_SIZE + 512);
         let rand_actual = Packed::make(&random_rows).unwrap().resident();
-        let rand_floor = rand_actual * 95 / 100;
-        let rand_ceil = rand_actual + 4_096;
+        let rand_ceil = rand_actual + CHUNK_TARGET * 2 + 2_048;
         assert!(
-            rand_est >= rand_floor && rand_est <= rand_ceil,
-            "random incompressible estimate {rand_est} drifted from actual {rand_actual} (expected {rand_floor}..={rand_ceil})"
+            rand_est >= rand_actual && rand_est <= rand_ceil,
+            "random incompressible estimate {rand_est} outside [{rand_actual}, {rand_ceil}]"
         );
+        let rand_room = Arc::new(Capped::new(as_u64(rand_est)));
+        let rand_copy = Columns::<Packed>::new(
+            Arc::new(Feed::new(3, rand_room.clone(), Box::new(|| 0))),
+            rand_room.clone(),
+        );
+        rand_copy.rebuild(1, &random_rows, 0).unwrap();
+        assert_eq!(rand_copy.blocks_resident(), rand_actual);
+        drop(rand_copy);
+        assert_eq!(rand_room.held(), 0);
 
-        // 4. Variable arity + mixed `Columnar -> Opaque` fallback: zero row buffering, exact
-        // opaque resident size once non-canonical row forces fallback.
+        // 4. Variable arity + mixed `Columnar -> Opaque` fallback: bounded live staging, sound
+        // build peak >= opaque resident, and rebuild succeeds at `mixed_est`.
         let mut mixed: Rowset = Vec::new();
         for i in 0..20i64 {
             let rec = if i % 2 == 0 {
@@ -6170,20 +6298,28 @@ mod tests {
             mixed.push((i.to_be_bytes().to_vec(), rec));
         }
         mixed.push((99i64.to_be_bytes().to_vec(), vec![0xff, 0x00, 0xaa, 0x55]));
-        let mut mixed_sizer = PackedSizer::default();
-        for (k, v) in &mixed {
-            mixed_sizer.push(k, v);
-            assert!(mixed_sizer.retained_heap_bytes() <= 2_048);
-        }
-        let mixed_est = mixed_sizer.finish();
+        let (mixed_est, _, _) = run_sized_checked(&mixed, PAGE_SIZE + 512);
         let mixed_actual = Packed::make(&mixed).unwrap().resident();
-        assert_eq!(mixed_est, mixed_actual);
+        assert!(
+            mixed_est >= mixed_actual,
+            "mixed columnar->opaque est {mixed_est} < actual {mixed_actual}"
+        );
+        let mixed_room = Arc::new(Capped::new(as_u64(mixed_est)));
+        let mixed_copy = Columns::<Packed>::new(
+            Arc::new(Feed::new(4, mixed_room.clone(), Box::new(|| 0))),
+            mixed_room.clone(),
+        );
+        mixed_copy.rebuild(1, &mixed, 0).unwrap();
+        assert_eq!(mixed_copy.blocks_resident(), mixed_actual);
+        assert_eq!(mixed_copy.scan(1, &mixed).unwrap().0, mixed);
+        drop(mixed_copy);
+        assert_eq!(mixed_room.held(), 0);
     }
 
-    /// W3C-2d R5 (AC-CB.2.2, T-CB.2.1, `shipping_rebuy`, alternating arities): non-adjacent
-    /// cross-row repeats within an `LZ4_WINDOW` chunk must be recognized without retaining row
-    /// buffers, so a refused copy on alternating shipping descriptions resumes within feasible
-    /// room and alternating variable-arity streams do not inflate by an uncompressed chunk.
+    /// W3C-2d R5/R6 (AC-CB.2.2, T-CB.2.1, `shipping_rebuy`, alternating arities): cross-row
+    /// repeats within `CHUNK_TARGET` (`PAGE_SIZE`) chunks are sized with exact `Chunk::compress`,
+    /// so a refused copy on alternating shipping descriptions resumes within feasible room and
+    /// alternating variable-arity streams size tightly and rebuild `Ok` at their advertised cap.
     #[test]
     fn w3c2d_r5_cross_row_repeats_resume_and_size_alternating_arities() {
         use crate::io::MemoryIO;
@@ -6282,7 +6418,9 @@ mod tests {
         );
         assert_eq!(st.copy_held(), built);
 
-        // 2. Alternating 1-byte arities across `LZ4_WINDOW` (65,535 rows): bounded near resident.
+        // 2. Alternating 1-byte arities across 65,535 rows (16 `PAGE_SIZE` arity chunks): bounded
+        // near resident and rebuilds Ok at advertised cap.
+        let alt_count = usize::from(u16::MAX);
         let r1 = ImmutableRecord::from_values([Value::from_i64(1)].iter(), 1)
             .unwrap()
             .get_payload()
@@ -6291,7 +6429,7 @@ mod tests {
             .unwrap()
             .get_payload()
             .to_vec();
-        let alt_rows: Rowset = (0..LZ4_WINDOW)
+        let alt_rows: Rowset = (0..alt_count)
             .map(|i| {
                 let key = (i as u32).to_be_bytes().to_vec();
                 let rec = if i % 2 == 0 { r1.clone() } else { r2.clone() };
@@ -6300,11 +6438,20 @@ mod tests {
             .collect();
         let alt_actual = Packed::make(&alt_rows).unwrap().resident();
         let (alt_est, alt_read) = sized::<Packed>(&alt_rows).unwrap();
-        assert_eq!(alt_read.rows, as_u64(LZ4_WINDOW));
+        assert_eq!(alt_read.rows, as_u64(alt_count));
         assert!(
-            alt_est >= alt_actual && alt_est <= alt_actual + 4_096,
+            alt_est >= alt_actual && alt_est <= alt_actual + CHUNK_TARGET * 4,
             "alternating-arity estimate {alt_est} drifted from actual {alt_actual}"
         );
+        let alt_room = Arc::new(Capped::new(as_u64(alt_est)));
+        let alt_copy = Columns::<Packed>::new(
+            Arc::new(Feed::new(5, alt_room.clone(), Box::new(|| 0))),
+            alt_room.clone(),
+        );
+        alt_copy.rebuild(1, &alt_rows, 0).unwrap();
+        assert_eq!(alt_copy.blocks_resident(), alt_actual);
+        drop(alt_copy);
+        assert_eq!(alt_room.held(), 0);
 
         // 3. Period-8 distinct 120-byte strings across 2,000 rows: recognized as repeated matches.
         let pool: Vec<Vec<u8>> = (0..8u8)
@@ -6558,5 +6705,394 @@ mod tests {
         run_sum(&test);
         assert!(st.copy_waiting().is_empty());
         assert_eq!(st.copy_held(), built);
+    }
+
+    /// W3C-2d R6 (AC-CB.2.2, T-CB.2.1, `shipping_services`, `sensor_metadata`, `resident_metadata`):
+    /// exact `Chunk::compress`-based `Packed::sized` must (1) resume a refused 48-card shared-suffix
+    /// shipping table within 128 KiB free where a fresh copy succeeds, (2) never wake a 2,000-row
+    /// two-channel+metadata sensor table at `built - 1` bytes free, and (3) guarantee that
+    /// `Columns::<Packed>::rebuild` at `Capped::new(sized)` succeeds with exact round-trip and zero
+    /// leaked bytes on drop.
+    #[test]
+    fn w3c2d_r6_shipping_services_and_sensor_metadata_exact_sized() {
+        use crate::io::MemoryIO;
+        use crate::storage::versioned::{
+            columns_sql::Rebuy,
+            memory::{Capped, Source},
+        };
+        use crate::types::{ImmutableRecord, Value};
+        use crate::{ConnectOpts, Connection, Database, SqliteDialect};
+
+        let run_sum = |c: &Arc<Connection>| {
+            let mut rows = 0usize;
+            let mut stmt = c.prepare("SELECT SUM(id) FROM t").unwrap();
+            stmt.run_with_row_callback(|row| {
+                let values: Vec<_> = row.get_values().cloned().collect();
+                assert_eq!(values, vec![Value::from_i64(2_000 * 2_001 / 2)]);
+                rows += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rows, 1);
+        };
+        let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            let now = budget.room().unwrap();
+            if now > free {
+                budget.take("other use", now - free).unwrap();
+                *outstanding += now - free;
+            } else {
+                let refund = (*outstanding).min(free - now);
+                budget.give(refund);
+                *outstanding -= refund;
+            }
+        };
+
+        // 1. `shipping_services` (48 recurring shared-suffix descriptions): resumes at 128 KiB free.
+        let setup_shipping_services = || {
+            let budget = Arc::new(Capped::new(1 << 30));
+            let db = Database::open_file(
+                Arc::new(MemoryIO::new()),
+                ":memory:",
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            let c = db
+                .connect(
+                    ConnectOpts::new()
+                        .with_versioned_storage()
+                        .with_memory(budget.clone()),
+                )
+                .unwrap();
+            c.versioned_storage().unwrap().set_copy_rebuy(Rebuy::Room);
+            c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT) COLUMNAR")
+                .unwrap();
+            c.execute(
+                "INSERT INTO t SELECT value, printf('Shipping service %04d: dispatched from the regional warehouse with parcel tracking included and delivery confirmation sent by email.', value % 48) FROM generate_series(1, 2000)",
+            )
+            .unwrap();
+            (db, c, budget)
+        };
+        let (_cdb, control, cb) = setup_shipping_services();
+        let (_tdb, test, tb) = setup_shipping_services();
+        let sc = control.versioned_storage().unwrap();
+        let st = test.versioned_storage().unwrap();
+        let mut normal = 0u64;
+        let mut tight = 0u64;
+        run_sum(&control);
+        run_sum(&test);
+        limit_room(&tb, &mut tight, 1_000);
+        run_sum(&test);
+        let waiting = st.copy_waiting();
+        assert_eq!(waiting.len(), 1);
+        let room = 128 * 1024;
+        limit_room(&cb, &mut normal, room);
+        run_sum(&control);
+        let built = sc.copy_held();
+        assert!(
+            built.0 > 0,
+            "fresh shipping_services build must fit 128 KiB"
+        );
+        assert!(
+            waiting[0].bytes >= built.0 && waiting[0].bytes <= room,
+            "shipping_services waiting_bytes={} outside [built={}, room={room}]",
+            waiting[0].bytes,
+            built.0
+        );
+        limit_room(&tb, &mut tight, room);
+        let rebuys_before = st.copy_counts().rebuys;
+        for _ in 0..3 {
+            run_sum(&test);
+        }
+        assert!(
+            st.copy_counts().rebuys > rebuys_before && st.copy_waiting().is_empty(),
+            "refused shipping_services copy stalled at {room} B free: waiting={:?}",
+            st.copy_waiting()
+        );
+        assert_eq!(st.copy_held(), built);
+
+        // 2. `resident_metadata` (2,000 x (32B+32B+127B) packets): sized >= resident AND rebuild Ok.
+        let make_metadata_packet = |state: &mut u64| {
+            let mut next_byte = || {
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                (*state >> 16) as u8
+            };
+            let channel: Vec<u8> = (0..32).map(|_| next_byte()).collect();
+            let mut packet = channel.clone();
+            packet.extend_from_slice(&channel);
+            packet.extend((0..127).map(|_| next_byte()));
+            packet
+        };
+        let mut state = 17u64;
+        let meta_rows: Rowset = (0..2_000u64)
+            .map(|n| {
+                let packet = make_metadata_packet(&mut state);
+                let rec = ImmutableRecord::from_values([Value::from_blob(packet)].iter(), 1)
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                (n.to_be_bytes().to_vec(), rec)
+            })
+            .collect();
+        let (meta_est, meta_read) = sized::<Packed>(&meta_rows).unwrap();
+        let meta_actual = Packed::make(&meta_rows).unwrap().resident();
+        assert_eq!(meta_read.rows, 2_000);
+        assert!(
+            meta_est >= meta_actual,
+            "resident_metadata est {meta_est} < actual {meta_actual}"
+        );
+        let meta_room = Arc::new(Capped::new(as_u64(meta_est)));
+        let meta_copy = Columns::<Packed>::new(
+            Arc::new(Feed::new(1, meta_room.clone(), Box::new(|| 0))),
+            meta_room.clone(),
+        );
+        meta_copy
+            .rebuild(1, &meta_rows, 0)
+            .expect("rebuild at advertised sized::<Packed> budget must succeed");
+        assert_eq!(meta_copy.blocks_resident(), meta_actual);
+        assert_eq!(meta_copy.scan(1, &meta_rows).unwrap().0, meta_rows);
+        drop(meta_copy);
+        assert_eq!(meta_room.held(), 0);
+
+        // 3. `sensor_metadata` SQL: zero early resume and zero retry rows at `built - 1`.
+        let setup_sensor_metadata = || {
+            let budget = Arc::new(Capped::new(1 << 30));
+            let db = Database::open_file(
+                Arc::new(MemoryIO::new()),
+                ":memory:",
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            let c = db
+                .connect(
+                    ConnectOpts::new()
+                        .with_versioned_storage()
+                        .with_memory(budget.clone()),
+                )
+                .unwrap();
+            c.versioned_storage().unwrap().set_copy_rebuy(Rebuy::Room);
+            c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB) COLUMNAR")
+                .unwrap();
+            c.execute("BEGIN").unwrap();
+            let mut st = 17u64;
+            for n in 1..=2_000u64 {
+                let packet = make_metadata_packet(&mut st);
+                let mut insert = c.prepare("INSERT INTO t(id,body) VALUES (?1,?2)").unwrap();
+                insert
+                    .bind_at(
+                        std::num::NonZeroUsize::new(1).unwrap(),
+                        Value::from_i64(n as i64),
+                    )
+                    .unwrap();
+                insert
+                    .bind_at(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                        Value::from_blob(packet),
+                    )
+                    .unwrap();
+                insert.run_with_row_callback(|_| Ok(())).unwrap();
+            }
+            c.execute("COMMIT").unwrap();
+            (db, c, budget)
+        };
+        let (_scdb, scontrol, _scb) = setup_sensor_metadata();
+        let (_stdb, stest, stb) = setup_sensor_metadata();
+        let ssc = scontrol.versioned_storage().unwrap();
+        let sst = stest.versioned_storage().unwrap();
+        let mut stight = 0u64;
+        run_sum(&scontrol);
+        run_sum(&stest);
+        limit_room(&stb, &mut stight, 1_000);
+        run_sum(&stest);
+        assert_eq!(sst.copy_waiting().len(), 1);
+        run_sum(&scontrol);
+        let sbuilt = ssc.copy_held();
+        assert!(sbuilt.0 > 0);
+        assert!(
+            sst.copy_waiting()[0].bytes >= sbuilt.0,
+            "sensor_metadata waiting_bytes={} < control built={}",
+            sst.copy_waiting()[0].bytes,
+            sbuilt.0
+        );
+        limit_room(&stb, &mut stight, sbuilt.0 - 1);
+        let before = sst.copy_counts();
+        run_sum(&stest);
+        let after = sst.copy_counts();
+        assert_eq!(after.resumed, before.resumed);
+        assert_eq!(after.rebuy_rows, before.rebuy_rows);
+        limit_room(&stb, &mut stight, 1024 * 1024);
+        run_sum(&stest);
+        assert!(sst.copy_waiting().is_empty());
+        assert_eq!(sst.copy_held(), sbuilt);
+    }
+
+    /// W3C-2d R6 (AC-CB.1.1, CLAUDE.md §2, `staging_build`): column staging capacity must never
+    /// outrun granted bytes via uncharged `Vec` doubling, both on 8,000 B rows (flushing at
+    /// `PAGE_SIZE`) and on sub-`PAGE_SIZE` rows before their first flush.
+    #[test]
+    fn w3c2d_r6_staging_build_never_retains_uncharged_vec_doubling() {
+        use crate::storage::versioned::memory::Capped;
+        use crate::types::{ImmutableRecord, Value};
+
+        // 1. Exact `staging_build` fixture: 1 col x 8,000 B x 3 rows under 26,000 B cap.
+        let rec_8k = ImmutableRecord::from_values([Value::from_blob(vec![42u8; 8_000])].iter(), 1)
+            .unwrap()
+            .get_payload()
+            .to_vec();
+        let rows_8k: Rowset = (1u8..=3).map(|i| (vec![i], rec_8k.clone())).collect();
+        let mut making = PackedMaking::default();
+        let mut granted = 0usize;
+        for (k, v) in &rows_8k {
+            let add = making.adds(k, v);
+            granted += add;
+            assert!(
+                granted <= 26_000,
+                "staging_build granted {granted} exceeded 26,000 B cap"
+            );
+            making.push(k, v);
+            let saved = making.flush_full();
+            granted -= saved;
+            assert!(
+                making.staging_capacity() <= granted,
+                "staging_capacity {} exceeded granted {granted}",
+                making.staging_capacity()
+            );
+        }
+        let blk = making.done().unwrap();
+        let cap = 26_000u64;
+        let room = Arc::new(Capped::new(cap));
+        let copy = Columns::<Packed>::new(
+            Arc::new(Feed::new(1, room.clone(), Box::new(|| 0))),
+            room.clone(),
+        );
+        copy.rebuild(1, &rows_8k, 0).unwrap();
+        assert_eq!(copy.blocks_resident(), blk.resident());
+        assert_eq!(copy.granted(), blk.resident());
+        assert_eq!(copy.scan(1, &rows_8k).unwrap().0, rows_8k);
+        drop(copy);
+        assert_eq!(room.held(), 0);
+
+        // 2. Sub-PAGE_SIZE unflushed rows: 1 col x 1,200 B x 3 rows (3,600 B < PAGE_SIZE).
+        // Vec doubling must never allocate capacity past `granted`.
+        let rec_1200 = ImmutableRecord::from_values([Value::from_blob(vec![7u8; 1_200])].iter(), 1)
+            .unwrap()
+            .get_payload()
+            .to_vec();
+        let rows_1200: Rowset = (1u8..=3).map(|i| (vec![i], rec_1200.clone())).collect();
+        let mut sub_making = PackedMaking::default();
+        let mut sub_granted = 0usize;
+        for (k, v) in &rows_1200 {
+            sub_granted += sub_making.adds(k, v);
+            sub_making.push(k, v);
+            sub_granted -= sub_making.flush_full();
+            assert!(
+                sub_making.staging_capacity() <= sub_granted,
+                "sub-PAGE_SIZE staging_capacity {} exceeded granted {sub_granted}",
+                sub_making.staging_capacity()
+            );
+        }
+        let sub_blk = sub_making.done().unwrap();
+        let (sub_est, _) = sized::<Packed>(&rows_1200).unwrap();
+        assert!(sub_est >= sub_blk.resident());
+        let sub_room = Arc::new(Capped::new(as_u64(sub_est)));
+        let sub_copy = Columns::<Packed>::new(
+            Arc::new(Feed::new(2, sub_room.clone(), Box::new(|| 0))),
+            sub_room.clone(),
+        );
+        sub_copy.rebuild(1, &rows_1200, 0).unwrap();
+        assert_eq!(sub_copy.blocks_resident(), sub_blk.resident());
+        assert_eq!(sub_copy.granted(), sub_blk.resident());
+        drop(sub_copy);
+        assert_eq!(sub_room.held(), 0);
+    }
+
+    /// W3C-2d R6 (AC-CB.1.1, AC-CB.2.1, CLAUDE.md §2): wide tables whose columns hold sub-`PAGE_SIZE`
+    /// staging simultaneously (8 cols × 2,000 B, late-appearing variable-arity columns, and
+    /// multi-pass `Columnar -> Opaque` fallback) must execute budgeted column-group passes keeping
+    /// live staging `<= PAGE_SIZE` after every row callback, without double-counting `Read`, while
+    /// producing exact `>= resident` sizing where `Columns::<Packed>::rebuild` succeeds at `sized`.
+    #[test]
+    fn w3c2d_r6_multipass_wide_sized_bounds_live_staging_within_page() {
+        use crate::storage::versioned::memory::Capped;
+        use crate::types::{ImmutableRecord, Value};
+
+        let check_multipass = |label: &str, rows: &Rowset| {
+            let mut max_live = 0usize;
+            let mut max_pass = 0usize;
+            let (need, read) = exact_packed_sized(rows, |pass, live| {
+                max_pass = max_pass.max(pass);
+                max_live = max_live.max(live);
+            })
+            .unwrap();
+            assert_eq!(sized::<Packed>(rows).unwrap(), (need, read), "{label}");
+            assert_eq!(
+                read.rows,
+                as_u64(rows.len()),
+                "{label}: multi-pass must not double-count Read.rows"
+            );
+            assert!(
+                max_pass >= 1,
+                "{label}: fixture must trigger multi-pass (got 1 pass)"
+            );
+            assert!(
+                max_live <= PAGE_SIZE + 512,
+                "{label}: live staging {max_live} exceeded PAGE_SIZE + coding slack"
+            );
+            let actual = Packed::make(rows).unwrap().resident();
+            assert!(
+                need >= actual,
+                "{label}: sized {need} < actual resident {actual}"
+            );
+            let room = Arc::new(Capped::new(as_u64(need)));
+            let copy = Columns::<Packed>::new(
+                Arc::new(Feed::new(9, room.clone(), Box::new(|| 0))),
+                room.clone(),
+            );
+            copy.rebuild(1, rows, 0)
+                .expect("rebuild at multi-pass sized budget must succeed");
+            assert_eq!(copy.blocks_resident(), actual, "{label}");
+            assert_eq!(copy.granted(), actual, "{label}");
+            assert_eq!(copy.scan(1, rows).unwrap().0, *rows, "{label}");
+            drop(copy);
+            assert_eq!(room.held(), 0, "{label}");
+        };
+
+        // 1. Uniform 8 cols x 2,000 B blobs across 12 rows (16 KiB/row > PAGE_SIZE, sub-PAGE_SIZE
+        // per column so columns stay staged across rows 0..1 before flushing on row 2).
+        let vals_8x2k = vec![Value::from_blob(vec![0x5a; 2_000]); 8];
+        let rec_8x2k = ImmutableRecord::from_values(vals_8x2k.iter(), vals_8x2k.len())
+            .unwrap()
+            .get_payload()
+            .to_vec();
+        let wide_2k: Rowset = (0u8..12).map(|i| (vec![i], rec_8x2k.clone())).collect();
+        check_multipass("wide_8x2k", &wide_2k);
+
+        // 2. Variable-arity late columns: rows 0..10 have 2 cols x 2,000 B, rows 10..15 widen to
+        // 8 cols x 2,000 B (backfilling 10 NULLs on deferred columns), rows 15..20 narrow to 2 cols.
+        let vals_2x2k = vec![Value::from_blob(vec![0x33; 2_000]); 2];
+        let rec_2x2k = ImmutableRecord::from_values(vals_2x2k.iter(), vals_2x2k.len())
+            .unwrap()
+            .get_payload()
+            .to_vec();
+        let var_wide: Rowset = (0u8..20)
+            .map(|i| {
+                let rec = if (10..15).contains(&i) {
+                    rec_8x2k.clone()
+                } else {
+                    rec_2x2k.clone()
+                };
+                (vec![i], rec)
+            })
+            .collect();
+        check_multipass("var_wide_late_cols", &var_wide);
+
+        // 3. Multi-pass Columnar -> Opaque mid-stream switch.
+        let mut opaque_wide: Rowset = (0u8..5).map(|i| (vec![i], rec_8x2k.clone())).collect();
+        opaque_wide.push((vec![5], vec![0xff, 0x00, 0xde, 0xad]));
+        for i in 6u8..9 {
+            opaque_wide.push((vec![i], rec_2x2k.clone()));
+        }
+        check_multipass("multipass_columnar_to_opaque", &opaque_wide);
     }
 }
