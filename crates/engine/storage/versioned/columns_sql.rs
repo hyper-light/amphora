@@ -46,7 +46,9 @@ use super::columns::scan::{
     Agg, Cache, Cell, Counts, Data, Decode, Filter, KeyRange, Op, Placed, Plan, Query,
     RecordTransform, Records, Sources, Wanted,
 };
-use super::columns::{as_u64, sized, Block, Columns, Feed, Packed, RowSink, Rows, Rowset};
+use super::columns::{
+    as_u64, sized_for_retry, Block, Columns, Feed, Packed, RowSink, Rows, Rowset,
+};
 use super::columns_path::{self, CopyScan, OnCopy, Scanned};
 use super::cursor::{key_rowid, rowid_key};
 use super::durable::Database as VDatabase;
@@ -1277,7 +1279,7 @@ fn rebuild(
         Err((LimboError::MemoryBudget(full), refused_need)) => {
             let asked = full.asked;
             let need_floor = as_u64(refused_need);
-            let expected = match sized::<Packed>(&rows) {
+            let expected = match sized_for_retry(&rows) {
                 Ok((wants, read)) => {
                     copies.read_for_build(tree, read.rows, read.bytes);
                     as_u64(wants).max(need_floor)
@@ -4580,5 +4582,153 @@ mod tests {
         assert!(copies(&test).counts().rebuys >= 1);
         let (resident, granted) = copies(&test).held();
         assert!(resident > 0 && resident == granted);
+    }
+
+    /// W3C-2d R11 (`rev-w3c2d-r10-codex` P2 `pressure_sql`): when `making.compact()` allows a
+    /// fresh `Packed` build to succeed under memory pressure (`64 rows x 64x100B BLOBs` at
+    /// `131,072 B` free, `64 rows x 16x100B BLOBs` at half-grant, and `64 rows x 1x100B BLOBs`),
+    /// `Rebuy::Room` must publish the pressure-compacted need so a previously refused copy resumes
+    /// instead of stalling on the uncompacted peak while still preventing thrashing at steady
+    /// insufficient room.
+    #[test]
+    fn w3c2d_r11_pressure_compacted_sql_retry_resumes_when_fresh_build_fits() {
+        let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            let now = budget.room().unwrap();
+            if now > free {
+                budget.take("other use", now - free).unwrap();
+                *outstanding = outstanding.saturating_add(now - free);
+            } else {
+                let refund = (*outstanding).min(free - now);
+                budget.give(refund);
+                *outstanding = outstanding.saturating_sub(refund);
+            }
+        };
+
+        let check_pressure = |label: &str,
+                              n: u64,
+                              cols: usize,
+                              len: usize,
+                              explicit_room: Option<u64>| {
+            let query = "SELECT SUM(id) FROM t";
+            let want = vec![vec![Value::from_i64((n * (n + 1) / 2) as i64)]];
+            let setup = || {
+                let room = Arc::new(Capped::new(1 << 30));
+                let shared: Arc<dyn Source> = room.clone();
+                let (db, conn) = connect_in(Some(shared));
+                copies(&conn).set_rebuy(Rebuy::Room);
+                let schema = (0..cols)
+                    .map(|i| format!("v{i} BLOB"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let vals = vec![format!("zeroblob({len})"); cols].join(", ");
+                conn.execute(format!(
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY, {schema}) COLUMNAR"
+                ))
+                .unwrap();
+                conn.execute(format!(
+                    "INSERT INTO t SELECT value, {vals} FROM generate_series(1, {n})"
+                ))
+                .unwrap();
+                // First query pays rent.
+                assert_eq!(rows(&conn, query), want);
+                (db, conn, room)
+            };
+
+            let (_cdb, control, cb) = setup();
+            let (_tdb, test, tb) = setup();
+            let mut normal = 0u64;
+            let mut tight = 0u64;
+
+            // Refuse initial build on `test` at 100 B free.
+            limit_room(&tb, &mut tight, 100);
+            assert_eq!(rows(&test, query), want);
+            let waiting = copies(&test).waiting();
+            assert_eq!(waiting.len(), 1, "{label}: expected queued copy");
+            let requested = waiting[0].bytes;
+
+            // Steady insufficient room (100 B free) must never rescan.
+            let steady_before = copies(&test).counts();
+            for _ in 0..3 {
+                assert_eq!(rows(&test, query), want);
+            }
+            assert_eq!(
+                copies(&test).counts().build_rows,
+                steady_before.build_rows,
+                "{label}: rescanned at unchanged 100 B free"
+            );
+
+            // Check explicit room (if provided) and half-grant (`requested / 2`).
+            let check_room = explicit_room.unwrap_or(requested / 2);
+            limit_room(&cb, &mut normal, check_room);
+            assert_eq!(rows(&control, query), want);
+            let fresh = copies(&control).held();
+
+            limit_room(&tb, &mut tight, check_room);
+            let before = copies(&test).counts();
+            for _ in 0..3 {
+                assert_eq!(rows(&test, query), want);
+            }
+            let after = copies(&test).counts();
+            assert!(
+                !(fresh.0 > 0 && !copies(&test).waiting().is_empty() && after.rebuys == before.rebuys),
+                "{label}: stalled at room={check_room} (requested={requested}) while fresh build succeeded ({fresh:?}), waiting={:?}",
+                copies(&test).waiting()
+            );
+
+            // If we checked an explicit room where fresh succeeded, also verify exact half-grant
+            // (`requested / 2`) does not violate the half-grant criterion on a fresh pair.
+            if explicit_room.is_some() {
+                assert!(
+                    copies(&test).waiting().is_empty() && copies(&test).held().0 > 0,
+                    "{label}: expected rebuild at explicit room={check_room}, waiting={:?}",
+                    copies(&test).waiting()
+                );
+
+                let (_hcdb, hcontrol, hcb) = setup();
+                let (_htdb, htest, htb) = setup();
+                let mut hnormal = 0u64;
+                let mut htight = 0u64;
+                limit_room(&htb, &mut htight, 100);
+                assert_eq!(rows(&htest, query), want);
+                let hreq = copies(&htest).waiting()[0].bytes;
+                let half = hreq / 2;
+                limit_room(&hcb, &mut hnormal, half);
+                assert_eq!(rows(&hcontrol, query), want);
+                let hfresh = copies(&hcontrol).held();
+                limit_room(&htb, &mut htight, half);
+                let hbefore = copies(&htest).counts();
+                for _ in 0..3 {
+                    assert_eq!(rows(&htest, query), want);
+                }
+                let hafter = copies(&htest).counts();
+                assert!(
+                    !(hfresh.0 > 0 && !copies(&htest).waiting().is_empty() && hafter.rebuys == hbefore.rebuys),
+                    "{label}: half-grant stalled at {half} (requested={hreq}) while fresh succeeded ({hfresh:?})"
+                );
+
+                // Verify rebuilding at exact published `requested` succeeds cleanly.
+                limit_room(&htb, &mut htight, hreq);
+                assert_eq!(rows(&htest, query), want);
+                assert!(
+                    copies(&htest).waiting().is_empty() && copies(&htest).held().0 > 0,
+                    "{label}: failed to rebuild at exact published threshold {hreq}: waiting={:?}",
+                    copies(&htest).waiting()
+                );
+            } else {
+                // Verify rebuilding at exact published `requested` succeeds cleanly.
+                limit_room(&tb, &mut tight, requested);
+                assert_eq!(rows(&test, query), want);
+                assert!(
+                    copies(&test).waiting().is_empty() && copies(&test).held().0 > 0,
+                    "{label}: failed to rebuild at exact published threshold {requested}: waiting={:?}",
+                    copies(&test).waiting()
+                );
+            }
+        };
+
+        check_pressure("pressure-64x64x100-128k", 64, 64, 100, Some(131_072));
+        check_pressure("pressure-64x16x100-half", 64, 16, 100, None);
+        check_pressure("pressure-64x16x100-34077", 64, 16, 100, Some(34_077));
+        check_pressure("pressure-64x1x100-half", 64, 1, 100, None);
     }
 }
