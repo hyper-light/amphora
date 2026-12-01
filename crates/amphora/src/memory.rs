@@ -559,21 +559,34 @@ pub struct StorageMemory(pub Arc<Budget>);
 
 impl amphora_engine::storage::versioned::memory::Source for StorageMemory {
     fn take(&self, what: &'static str, bytes: u64) -> amphora_engine::Result<()> {
-        self.0
-            .hold(Use::Caches, bytes)
-            .map_err(|refusal| match refusal {
-                Refusal::TooLarge { limit, .. } => {
-                    amphora_engine::LimboError::MemoryBudget(Box::new(amphora_engine::BudgetFull {
-                        what,
-                        asked: bytes,
-                        held: self.0.held(Use::Caches),
-                        limit: u64::try_from(limit).unwrap_or(u64::MAX),
-                    }))
-                }
-                other => amphora_engine::LimboError::InternalError(format!(
-                    "versioned storage: {what}: {other}"
-                )),
-            })
+        let held = match self.0.hold(Use::Caches, bytes) {
+            Ok(()) => Ok(()),
+            Err(Refusal::TooLarge { .. })
+                if self
+                    .0
+                    .readings
+                    .read()
+                    .limit
+                    .is_some_and(|limit| bytes <= limit) =>
+            {
+                amphora_engine::storage::versioned::memory::reclaim_idle_credits();
+                self.0.hold(Use::Caches, bytes)
+            }
+            Err(other) => Err(other),
+        };
+        held.map_err(|refusal| match refusal {
+            Refusal::TooLarge { limit, .. } => {
+                amphora_engine::LimboError::MemoryBudget(Box::new(amphora_engine::BudgetFull {
+                    what,
+                    asked: bytes,
+                    held: self.0.held(Use::Caches),
+                    limit: u64::try_from(limit).unwrap_or(u64::MAX),
+                }))
+            }
+            other => amphora_engine::LimboError::InternalError(format!(
+                "versioned storage: {what}: {other}"
+            )),
+        })
     }
 
     fn give(&self, bytes: u64) {
@@ -741,16 +754,28 @@ impl Budget {
     /// use and the room) when they would pass it.
     pub fn take(self: &Arc<Self>, used: Use, bytes: u64) -> Result<Charge, Refusal> {
         if let Err(refusal) = self.hold(used, bytes) {
-            if matches!(refusal, Refusal::TooLarge { .. })
+            let can_fit = matches!(refusal, Refusal::TooLarge { .. })
                 && self
                     .readings
                     .read()
                     .limit
-                    .is_some_and(|limit| bytes <= limit)
-            {
-                self.notify_queue_pressure();
+                    .is_some_and(|limit| bytes <= limit);
+            if !can_fit {
+                return Err(refusal);
             }
-            return Err(refusal);
+            amphora_engine::storage::versioned::memory::reclaim_idle_credits();
+            if let Err(retry_refusal) = self.hold(used, bytes) {
+                if matches!(retry_refusal, Refusal::TooLarge { .. })
+                    && self
+                        .readings
+                        .read()
+                        .limit
+                        .is_some_and(|limit| bytes <= limit)
+                {
+                    self.notify_queue_pressure();
+                }
+                return Err(retry_refusal);
+            }
         }
         Ok(Charge {
             budget: Arc::clone(self),
@@ -800,13 +825,23 @@ impl Budget {
                 bytes,
             });
         }
-        // Wake stores holding uncommitted `Use::Queues` charges before entering `Waiters::until`
-        // (holding no budget lock so `queue_hooks` and `waiters.told` never nest with store locks).
+        // Reclaim idle versioned-storage shard credit and wake stores holding uncommitted
+        // `Use::Queues` charges strictly outside every budget lock (`waiters.told` is not held).
         let can_fit = self
             .readings
             .read()
             .limit
             .is_some_and(|limit| bytes <= limit);
+        if can_fit && owner.reason().is_none() {
+            amphora_engine::storage::versioned::memory::reclaim_idle_credits();
+            if self.hold(used, bytes).is_ok() {
+                return Ok(Charge {
+                    budget: Arc::clone(self),
+                    used,
+                    bytes,
+                });
+            }
+        }
         let _pressure = can_fit.then(|| {
             let guard = PressureWaitGuard::enter(self);
             self.notify_queue_pressure();

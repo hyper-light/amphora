@@ -716,14 +716,27 @@ impl Pool {
         if let Some(run) = cell.get() {
             return Ok(run.get(at));
         }
-        let _making = self.growing.lock();
+        let mut _making = self.growing.lock();
         if cell.get().is_none() {
             let end = run_start(k.saturating_add(1)).min(self.capacity);
             let count = end.checked_sub(start).ok_or(LimboError::IntegerOverflow)?;
             let bytes = state_bytes()
                 .saturating_mul(u64::try_from(count).map_err(|_| LimboError::IntegerOverflow)?);
             if let Some(source) = &self.source {
-                source.take("a page pool's run of frames", bytes)?;
+                if let Err(err) = source.take("a page pool's run of frames", bytes) {
+                    if matches!(err, LimboError::MemoryBudget(_)) {
+                        // Drop `self.growing` strictly before process-wide idle-credit reclaim.
+                        drop(_making);
+                        super::memory::reclaim_idle_credits();
+                        _making = self.growing.lock();
+                        if cell.get().is_some() {
+                            return Ok(cell.get().and_then(|run| run.get(at)));
+                        }
+                        source.take("a page pool's run of frames", bytes)?;
+                    } else {
+                        return Err(err);
+                    }
+                }
             }
             let refuse = || {
                 if let Some(source) = &self.source {
@@ -777,7 +790,14 @@ impl Pool {
             return Ok(());
         }
         if let Some(source) = &self.source {
-            source.take("a page pool's page", page_bytes())?;
+            if let Err(err) = source.take("a page pool's page", page_bytes()) {
+                if matches!(err, LimboError::MemoryBudget(_)) {
+                    super::memory::reclaim_idle_credits();
+                    source.take("a page pool's page", page_bytes())?;
+                } else {
+                    return Err(err);
+                }
+            }
         }
         let mut bytes = Vec::new();
         if bytes.try_reserve_exact(PAGE_SIZE).is_err() {

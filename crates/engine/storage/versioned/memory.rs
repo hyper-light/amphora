@@ -152,6 +152,78 @@ pub fn capped(limit: u64) -> Arc<dyn Source> {
     c
 }
 
+type ReclaimCallback = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+#[derive(Default)]
+struct ReclaimRegistry {
+    next_id: u64,
+    entries: Vec<(u64, ReclaimCallback)>,
+}
+
+fn reclaim_registry() -> &'static std::sync::Mutex<ReclaimRegistry> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<ReclaimRegistry>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(ReclaimRegistry::default()))
+}
+
+/// Deregisters an idle-credit reclaimer callback at most once (explicitly or on drop).
+pub struct ReclaimGuard {
+    id: u64,
+    active: std::sync::atomic::AtomicBool,
+}
+
+impl ReclaimGuard {
+    /// Deregisters this callback immediately if still active.
+    pub fn unregister(&self) {
+        if self.active.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let mut reg = reclaim_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = reg.entries.iter().position(|(id, _)| *id == self.id) {
+                reg.entries.swap_remove(pos);
+            }
+        }
+    }
+}
+
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
+/// Registers an idle-credit reclaimer invoked strictly outside all budget, shard, pool, and store
+/// locks when any consumer hits tight memory room (`docs/design/engine.md`, §16.4).
+///
+/// Callbacks must acquire only their own budget shard locks (one at a time, dropped before calling
+/// [`Source::give`]) and return the bytes reclaimed.
+pub fn register_reclaimer(cb: Arc<dyn Fn() -> u64 + Send + Sync>) -> ReclaimGuard {
+    let mut reg = reclaim_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = reg.next_id;
+    reg.next_id = reg.next_id.wrapping_add(1);
+    reg.entries.push((id, cb));
+    ReclaimGuard {
+        id,
+        active: std::sync::atomic::AtomicBool::new(true),
+    }
+}
+
+/// Invokes every registered idle-credit reclaimer outside the registry lock and returns the total
+/// bytes reclaimed across all registered budgets.
+pub fn reclaim_idle_credits() -> u64 {
+    let callbacks: Vec<ReclaimCallback> = {
+        let reg = reclaim_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.entries.iter().map(|(_, cb)| Arc::clone(cb)).collect()
+    };
+    callbacks
+        .into_iter()
+        .fold(0u64, |sum, cb| sum.saturating_add(cb()))
+}
+
 /// The machine's physical memory in bytes: its pages times their size.
 #[cfg(unix)]
 #[expect(

@@ -190,7 +190,14 @@ struct Metered {
 
 impl Source for Metered {
     fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
-        let taken = self.inner.take(what, bytes);
+        let taken = match self.inner.take(what, bytes) {
+            Ok(()) => Ok(()),
+            Err(LimboError::MemoryBudget(_)) => {
+                super::memory::reclaim_idle_credits();
+                self.inner.take(what, bytes)
+            }
+            Err(other) => Err(other),
+        };
         let mut m = self.meter.lock();
         m.asked = m.asked.saturating_add(1);
         m.asked_bytes = m.asked_bytes.saturating_add(bytes);
@@ -3112,6 +3119,9 @@ mod tests {
     /// hold included, whatever the storage's pages and versions took or gave back since: `other`
     /// the bytes it holds.
     fn press(room: &Capped, other: &mut u64, free: u64, on: &Arc<crate::Connection>) {
+        // Reclaim idle version-budget credit before measuring `room.room()` so the simulated other
+        // use leaves the column copies with genuinely `free` reclaimable bytes.
+        super::memory::reclaim_idle_credits();
         let want = free.saturating_sub(copies(on).meter().held);
         let now = room.room().unwrap();
         if now > want {
@@ -3227,7 +3237,11 @@ mod tests {
             "a whole-table read with no room: {still:?}"
         );
         assert_eq!(still.absent, refused.absent + 5, "{still:?}");
-        // The table grows while the copy waits: so does what it waits for.
+        // The table grows while the copy waits: so does what it waits for. Return the other use's
+        // squeezed room for the write itself (matching `cb1` and `ab::run`), then re-apply pressure
+        // right below before the next statement.
+        room.give(other);
+        other = 0;
         for c in [&on, &off] {
             fill(c, 2001, 2300);
         }
@@ -3319,8 +3333,89 @@ mod tests {
             sorted.get(i).copied().unwrap_or(0)
         }
 
+        /// Test source for the A/B rebuy harness: enforces the scenario's exact remaining `free`
+        /// allowance on column-copy uses (`"a column copy's ..."`) while letting the row engine's
+        /// own versions, commits, and read spans succeed (`cb4`: "a growing table's rows have room,
+        /// so its copy, not its rows, meets the cap").
+        struct PressuredRoom {
+            limit: u64,
+            db_held: std::sync::atomic::AtomicU64,
+            copy_room: std::sync::atomic::AtomicU64,
+        }
+
+        impl PressuredRoom {
+            fn new(limit: u64) -> Self {
+                Self {
+                    limit,
+                    db_held: std::sync::atomic::AtomicU64::new(0),
+                    copy_room: std::sync::atomic::AtomicU64::new(limit),
+                }
+            }
+
+            fn press(&self, free: u64, on: &Arc<crate::Connection>) {
+                super::super::memory::reclaim_idle_credits();
+                let want = free.saturating_sub(copies(on).meter().held);
+                self.copy_room
+                    .store(want, std::sync::atomic::Ordering::Release);
+            }
+
+            fn release_other(&self) {
+                self.copy_room
+                    .store(self.limit, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        impl Source for PressuredRoom {
+            fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+                let limit = self.limit;
+                if what.starts_with("a column copy") {
+                    self.copy_room
+                        .try_update(
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                            |rem| rem.checked_sub(bytes),
+                        )
+                        .map_err(|rem| {
+                            LimboError::MemoryBudget(Box::new(crate::BudgetFull {
+                                what,
+                                asked: bytes,
+                                held: limit.saturating_sub(rem),
+                                limit,
+                            }))
+                        })?;
+                }
+                self.db_held
+                    .try_update(
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                        |held| held.checked_add(bytes).filter(|after| *after <= limit),
+                    )
+                    .map(|_| ())
+                    .map_err(|held| {
+                        LimboError::MemoryBudget(Box::new(crate::BudgetFull {
+                            what,
+                            asked: bytes,
+                            held,
+                            limit,
+                        }))
+                    })
+            }
+
+            fn give(&self, bytes: u64) {
+                let _ = self.db_held.try_update(
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                    |held| Some(held.saturating_sub(bytes)),
+                );
+            }
+
+            fn room(&self) -> Result<u64> {
+                Ok(self.copy_room.load(std::sync::atomic::Ordering::Acquire))
+            }
+        }
+
         fn run(s: &Scenario, rebuy: Rebuy, need: u64) -> serde_json::Value {
-            let room = Arc::new(Capped::new(u64::MAX / 2));
+            let room = Arc::new(PressuredRoom::new(u64::MAX / 2));
             let shared: Arc<dyn Source> = room.clone();
             let (_a, on) = connect_in(Some(shared));
             let (_b, off) = plain();
@@ -3331,7 +3426,6 @@ mod tests {
                     c.execute(fill_sql(i, 1, s.rows)).unwrap();
                 }
             }
-            let mut other = 0u64;
             // Every statement's latency, and those of the statements a copy could answer (lane
             // colcopy-9, AC-CB.4.6): the A/B's percentiles count only those, as the rest read
             // the rows under either policy. The queries (`QUERIES`' places) any statement of
@@ -3354,12 +3448,11 @@ mod tests {
                     let w = fill_sql(i, from, from + s.grow - 1);
                     // Grow the row tree first. The commit offers its changes to the copies'
                     // feeds, so restore this round's pressure before publishing the transaction.
-                    room.give(other);
-                    other = 0;
+                    room.release_other();
                     on.execute("BEGIN").unwrap();
                     let written = on.execute(&w).and_then(|()| {
                         if let Some(free) = s.free_at(k, need) {
-                            press(&room, &mut other, free, &on);
+                            room.press(free, &on);
                         }
                         on.execute("COMMIT")
                     });
@@ -3381,7 +3474,7 @@ mod tests {
                 }
                 // The room the copies have at this statement, by the scenario.
                 if let Some(f) = s.free_at(k, need) {
-                    press(&room, &mut other, f, &on);
+                    room.press(f, &on);
                 }
                 let q = s.query(k);
                 let before = copies(&on).counts();
@@ -3424,7 +3517,7 @@ mod tests {
                 }
             }
             let elapsed = began.elapsed().as_secs_f64();
-            room.give(other);
+            room.release_other();
             latencies.sort_unstable();
             reached.sort_unstable();
             let reached_ns = reached.iter().fold(0u64, |n, t| n.saturating_add(*t));
