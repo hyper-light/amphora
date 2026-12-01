@@ -711,25 +711,27 @@ in order.
 
 (Wave 4, `W4-C0` locking contracts for `W4-C1` through `W4-C5`; serves `CP-T1.3` (`AC-T1.3.1`–`AC-T1.3.6`, `T-T1.3.1`, `T-T1.3.2`), `CP-T1.4` (`AC-T1.4.1`–`AC-T1.4.4`, `T-T1.4.1`), `NS.2` (`AC-NS.2.1`, `AC-NS.2.3`–`AC-NS.2.5`, `T-NS.2.4`–`T-NS.2.6`, `T-NS.2.10`), `NS.4` (`AC-NS.4.1`, `AC-NS.4.2`, `T-NS.4.1`, `T-NS.4.2`), `G8.2` (`AC-G8.2.1`, `T-G8.2.1`), `MB.1` (`AC-MB.1.1`, `AC-MB.1.2`, `T-MB.1.1`, `T-MB.1.5`), `CB.1` (`T-CB.1.1`, `T-CB.1.3`), and `CS.2` (`AC-CS.2.1`, `AC-CS.2.2`, `T-CS.2.1`, `T-CS.2.2`). Every symbol and line citation below is verified verbatim at `19ed60d23`.)
 
-**Context.** Decisions 6, 7, 8, 10, 11, 12, 13, and 14 established the versioned storage's single-copy buffer pool, B-link trees, MVCC undo chains, row-level redo lanes, copy-on-update checkpoints, and spill-file eviction. Profiling and inspection at `19ed60d23` expose five structural bottlenecks on the durable write path that must be fixed without weakening serializability (`AC-T1.3.6`), power-cut prefix durability (`T-T1.3.1`, `T-T1.4.1`), append-only wire compatibility (`CLAUDE.md`, *Working here*), zero-`unsafe` discipline (`CLAUDE.md §12`), zero-picked-constant discipline (`CLAUDE.md §5`), or the five first-class platform targets (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` on both 4 KiB and 64 KiB page kernels, `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`; Intel macOS `x86_64-apple-darwin` excluded):
+**Context.** Decisions 6, 7, 8, 10, 11, 12, 13, and 14 established the versioned storage's single-copy buffer pool, B-link trees, MVCC undo chains, row-level redo lanes, copy-on-update checkpoints, and spill-file eviction. Profiling and inspection at `19ed60d23` expose five structural bottlenecks on the durable write path that must be fixed without weakening serializability (`AC-T1.3.6`), power-cut prefix durability (`T-T1.3.1`, `T-T1.4.1`), zero-`unsafe` discipline (`CLAUDE.md §12`), zero-picked-constant discipline (`CLAUDE.md §5`), or the five first-class platform targets (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` on both 4 KiB and 64 KiB page kernels, `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`; Intel macOS `x86_64-apple-darwin` excluded):
+
+**Pre-release greenfield format policy (`RULES.md` `2026-12-01T18:15Z`, `yagni`).** Amphora is pre-release and not deployed in production anywhere. External SQLite 3.54.1 / PostgreSQL 16.14 SQL and wire compatibility and every ACID/durability gate remain absolute, while internal on-disk storage formats (`MAGIC_V2` redo records, redo file layout, and paired `HEADER_MAGIC_V2`/`JOURNAL_MAGIC_V2`) optimize cleanly as single native formats with fail-closed `LimboError::Corrupt` detection — carrying zero dead v1 writers, dual-read shims, live legacy-upgrade state machines, or pre-release downgrade gymnastics. Once Amphora ships externally, subsequent wire and on-disk changes become strictly append-only (`CLAUDE.md`, *Working here*).
 
 1. **On-lock redo encoding and per-op allocations.** `VTree::put` (`version.rs:1477-1512`) and `VTree::remove` (`version.rs:1515-1557`) clone every key and value into `Txn::ops: Vec<Op>` (`version.rs:325`). At commit, `Database::commit_with` (`durable.rs:1105-1143`) runs `Redo::ready` -> `redo::encode` (`redo.rs:86-125, 347-355`, copying ops twice and hashing the whole body with `XxHash3_64`) and `Database::whole` (`durable.rs:1121-1126, 1253-1288`) *inside* `Clock::publish` (`version.rs:878-891`).
 2. **Serial full-lane mutex sweeps and static lane count.** `switch::open` (`switch.rs:97-99`) opens `available_parallelism()` lanes statically, while `Redo::sync` -> `Redo::sync_all` (`redo.rs:402-415`) loops serially over every lane and `flush_through` (`redo.rs:419-464`) acquires `lane.ends` and `lane.pending` mutexes even on completely clean lanes because untouched lanes leave `lane.durable < ts` and `Redo::durable()` (`redo.rs:481-487`) takes `min` across all lanes.
-3. **Unproven cyclic overwrite vs fresh pre-allocated turn files.** Pre-allocating redo files avoids extent-allocation stalls on rollover, but overwriting recycled segments can lose to fresh pre-allocated files on SSDs and Copy-on-Write filesystems (`CASSANDRA-6809`, `CASSANDRA-8771`, `CASSANDRA-8729`) and requires strict direct-I/O alignment and crash-safe upgrade rules across all five targets.
+3. **Unproven cyclic overwrite vs fresh pre-allocated turn files.** Pre-allocating redo files avoids extent-allocation stalls on rollover, but overwriting recycled segments can lose to fresh pre-allocated files on SSDs and Copy-on-Write filesystems (`CASSANDRA-6809`, `CASSANDRA-8771`, `CASSANDRA-8729`) and requires deadlock-free full-ring handling and strict direct-I/O alignment across all five targets.
 4. **Global mutex contention in `version::Budget`.** `version::Budget` (`version.rs:189-297`) guards every row-version, transaction-op, and validation-read reservation behind a single `Mutex<Held>`. Sharding it without cross-use idle-credit reclaim would starve `Pool`, `Columns`, peer databases, and `crates/amphora/src/memory.rs`'s five `Use` classes (`Queues`, `Images`, `Caches`, `Chunks`, `Sessions`, `crates/amphora/src/memory.rs:187-202`).
 5. **Hardcoded 4 KiB `PAGE_SIZE`.** `page::PAGE_SIZE = 4096` (`page.rs:32`) is compiled into `page.rs`, `overflow.rs`, `pool.rs`, and `durable.rs` (`HEADER_MAGIC`/`JOURNAL_MAGIC`), forcing 4× extra splits and overflow chunks on wide rows on 16 KiB Apple Silicon and 64 KiB Linux arm64 hosts while `page::init` (`page.rs:128-140`) stores cell offsets as `u16`, which overflows at 64 KiB (`to_u16`, `page.rs:122-124`).
 
 All five contracts below are locked before any `W4-C1`..`W4-C5` code lands.
 
-### 16.1 Final append-only `MAGIC_V2` redo record format and off-lock encoding (`W4-C1`, `W4-C2b`)
+### 16.1 Final native `MAGIC_V2` redo record format, capacity-charged `RedoBuf`, and off-lock encoding (`W4-C1`, `W4-C2b`)
 
-**Decision.** Introduce one final, immutable append-only redo record format (`MAGIC_V2`) alongside legacy `MAGIC` (`0x4f44_5241`, `HEAD = 16`, `redo.rs:37-38`). `MAGIC_V2` defines `flags: u8` and `raw_len: u32` upfront in `W4-C1` so `W4-C2b`'s LZ4 compression never alters `MAGIC_V2`'s wire layout (`CLAUDE.md`, *Working here*).
+**Decision.** Replace pre-release `MAGIC` (`0x4f44_5241`, `HEAD = 16`, `redo.rs:37-38`) with one final, single native redo record format (`MAGIC_V2`, `HEAD_V2 = 37` bytes) — deleting the retired v1 encoder and decoder cleanly (`yagni`, `RULES.md` `2026-12-01T18:15Z`). `MAGIC_V2` defines `flags: u8` and `raw_len: u32` upfront in `W4-C1` so `W4-C2b`'s LZ4 compression never alters `MAGIC_V2`'s wire layout.
 
 **Exact `MAGIC_V2` binary layout (`HEAD_V2 = 37` bytes, all multi-byte integers little-endian):**
 
 | Byte offset | Width | Field | Type | Contract |
 |---|---|---|---|---|
-| `0..4` | 4 | `magic` | `u32` LE | `MAGIC_V2 = 0x3244_5241` (`b"ARD2"`, disjoint from v1 `MAGIC = 0x4f44_5241` `b"ARDO"` and `RING_MAGIC`). |
+| `0..4` | 4 | `magic` | `u32` LE | `MAGIC_V2 = 0x3244_5241` (`b"ARD2"`, disjoint from retired `0x4f44_5241` `b"ARDO"` and `RING_MAGIC`). |
 | `4..5` | 1 | `flags` | `u8` | Bit 0 (`FLAG_LZ4 = 0x01`): `0` = raw uncompressed `ops_body`; `1` = `lz4_flex::block` compressed `ops_body` (unprepended size; exact uncompressed byte count is `raw_len`). Bits `1..=7` (`flags & !0x01`) are reserved and MUST be `0`; any nonzero reserved bit in a header-authenticated record fails closed with `LimboError::Corrupt`. |
 | `5..9` | 4 | `raw_len` | `u32` LE | Uncompressed byte length of `ops_body`. When `flags == 0`, `raw_len == body_len` MUST hold; when `flags == 0x01`, `body_len < raw_len` MUST hold. |
 | `9..13` | 4 | `body_len` | `u32` LE | Exact byte length of `payload` immediately following byte 36. |
@@ -740,15 +742,25 @@ All five contracts below are locked before any `W4-C1`..`W4-C5` code lands.
 
 **Uncompressed `ops_body` layout (`raw_len` bytes):**
 - Bytes `0..4`: `op_count: u32` LE (checked `op_count <= ops_body.len() / 13` on decode, matching `redo.rs:162`).
-- Followed by `op_count` self-contained logical tree operations using the exact existing v1 `Op` encoding (`redo.rs:42-67, 90-118`): `tree: u64` LE, `kind: u8` (`1` = `Put`, `2` = `Remove`, `3` = `Made`, `4` = `Dropped`, `5` = `Ordered`), `key_len: u32` LE + `key` (`0` bytes for `Made`/`Dropped`; `order` bytes for `Ordered`), and for `kind == 1` only `val_len: u32` LE + `value`.
+- Followed by `op_count` self-contained logical tree operations using the exact `Op` encoding (`redo.rs:42-67, 90-118`): `tree: u64` LE, `kind: u8` (`1` = `Put`, `2` = `Remove`, `3` = `Made`, `4` = `Dropped`, `5` = `Ordered`), `key_len: u32` LE + `key` (`0` bytes for `Made`/`Dropped`; `order` bytes for `Ordered`), and for `kind == 1` only `val_len: u32` LE + `value`.
 - Every logical mutation — primary table rows, every secondary-index entry, and every overflow chunk (`overflow.rs`) — is logged in full. Secondary-index ops are never omitted (`AC-NS.2.1`, `AC-NS.2.4`).
 
-**Contiguous per-`Txn` buffer and off-lock commit pipeline (`W4-C1`):**
-1. Replace `Txn::ops: Vec<Op>` (`version.rs:325`) with a contiguous per-transaction `RedoBuf` (`bytes: Vec<u8>` starting with a 4-byte `op_count` slot, `op_count: u32`), charging every appended byte to `version::Budget` before mutation and releasing on `rollback_to`, `abort`, and `forget`.
-2. `Savepoint` (`version.rs:599-615`) stores `(txn: u64, ops_bytes: usize, ops_count: u32, changed: usize)`. `Versioned::rollback_to` (`version.rs:2413-2476`) walks `RedoBuf` with a zero-allocation borrowed `OpRef<'a>` cursor over `bytes[4..sp.ops_bytes]` and `bytes[sp.ops_bytes..]`, restores rows identically (`AC-NS.2.3`), truncates `bytes.truncate(sp.ops_bytes)`, restores `op_count = sp.ops_count`, and releases the exact truncated byte delta from `version::Budget`.
+**Contiguous per-`Txn` `RedoBuf` (exact backing-capacity accounting) and off-lock commit pipeline (`W4-C1`):**
+1. **Capacity-charged `RedoBuf` (`data-structures-first`, `CLAUDE.md §2`):** Replace `Txn::ops: Vec<Op>` (`version.rs:325`) with a contiguous per-transaction `RedoBuf { bytes: Vec<u8>, op_count: u32, charged: u64 }` that charges **`bytes.capacity()`** — the exact allocated backing capacity, **never `bytes.len()`** — to `version::Budget`, maintaining the hard invariant **`redo.bytes.capacity() as u64 == redo.charged`** across construction, append, failed append, savepoint rollback, commit, abort, and `Clock::forget`:
+   - *Zero-cost read-only start:* `RedoBuf::new()` starts empty (`len == 0, capacity == 0, op_count == 0, charged == 0`). On the first write (`bytes.is_empty()`), the 4-byte `op_count` slot is reserved together with the first encoded op (`add = 4 + encoded_op_len`).
+   - *Zero-overshoot grow before mutation:* Let `old_cap = bytes.capacity()` and `needed = bytes.len().checked_add(add)?`. If `needed <= old_cap`, append directly with zero budget call. Otherwise compute Cormen §17.4 doubling target `target = needed.max(old_cap.saturating_mul(2))`, request `version::Budget::reserve("a transaction's changes", target - old_cap)` first, and on `MemoryBudget` fall back to exact `needed - old_cap` (matching `version.rs:261-266`; if that is refused too, return `Err(MemoryBudget)` with zero allocation). Allocate with `bytes.try_reserve_exact(granted_target - bytes.len())` (avoiding implicit double-growth and panics; releasing the reservation and returning `LimboError::OutOfMemory` on allocation failure). Check `actual_cap = bytes.capacity()` immediately after allocation: if the allocator rounded above `old_cap + reserved_delta`, reserve the exact rounding surplus from `version::Budget` (or shrink back to `old_cap`, release `reserved_delta`, and return `MemoryBudget` if refused), then set `redo.charged = actual_cap as u64`. If `VTree::put`/`remove` subsequently fails before appending (e.g., `WriteWriteConflict`), shrink `bytes.shrink_to(old_len)`, update `redo.charged = bytes.capacity() as u64`, and refund the exact `actual_cap.saturating_sub(bytes.capacity())` delta to `version::Budget` and `txn.charged`.
+2. **Savepoint rollback with mandatory shrink-before-refund (`Versioned::rollback_to`, `version.rs:2413-2476`):**
+   - `Savepoint` (`version.rs:599-615`) stores `(txn: u64, ops_bytes: usize, ops_count: u32, changed: usize)` (`ops_bytes == 0` when taken before any write; `>= 4` once written).
+   - Walk `RedoBuf` with a zero-allocation borrowed `OpRef<'a>` cursor over `bytes[4..sp.ops_bytes]` (when `sp.ops_bytes >= 4`) and `bytes[sp.ops_bytes..]` to restore rows identically (`AC-NS.2.3`).
+   - Then update `RedoBuf` and `version::Budget` in this exact order:
+     1. Record `old_cap = txn.redo.bytes.capacity()`.
+     2. Truncate `txn.redo.bytes.truncate(sp.ops_bytes)` and restore `txn.redo.op_count = sp.ops_count`.
+     3. **Shrink the backing buffer BEFORE refunding `version::Budget`:** call `txn.redo.bytes.shrink_to(sp.ops_bytes)` (releasing rolled-back heap immediately down to `sp.ops_bytes`, or `0` when rolled back to an empty savepoint; likewise shrink `txn.changed.shrink_to(sp.changed)` whenever `sp.changed.saturating_mul(4) < txn.changed.capacity()`).
+     4. Read post-shrink `new_cap = txn.redo.bytes.capacity()`, set `txn.redo.charged = new_cap as u64`, and refund **only the exact realized capacity delta `old_cap.saturating_sub(new_cap)`** (never `old_len - new_len`!) to `version::Budget` and `txn.charged`.
+   - *Guarantee:* `retained_capacity == charged` holds unconditionally after every savepoint rollback — rolling back a 1 MiB write to a 4-byte savepoint shrinks `capacity` from `1,048,580 B` to `4 B` before refunding `1,048,576 B`, leaving zero uncharged heap.
 3. In `Versioned::commit_logged` (`version.rs:2028-2099`) and `Database::commit_with` (`durable.rs:1105-1143`), **before** acquiring `Clock::publish`:
    - Run `put_back_unwritten(&mut txn, d)` (`version.rs:2103-2129`) scanning `RedoBuf` via `OpRef<'a>`.
-   - Patch `op_count` into `bytes[0..4]`. In `W4-C1` emit `flags = 0`, `raw_len = body_len = bytes.len()`, `payload = bytes`; in `W4-C2b` run safe `lz4_flex::block::compress(&bytes)` off-lock and set `flags = FLAG_LZ4`, `payload = compressed` if and only if `compressed.len() < bytes.len()` (§16.2).
+   - Patch `op_count` into `bytes[0..4]` (or use the 4-byte zero `op_count` body `[0; 4]` when `op_count == 0`). In `W4-C1` emit `flags = 0`, `raw_len = body_len = ops_body.len()`, `payload = ops_body`; in `W4-C2b` run safe `lz4_flex::block::compress(ops_body)` off-lock and set `flags = FLAG_LZ4`, `payload = compressed` if and only if `compressed.len() < ops_body.len()` (§16.2).
    - Compute `body_hash = twox_hash::XxHash3_64::oneshot(payload)` off-lock.
    - Check `Database::columns` (`durable.rs:430, 1121-1126`): **only when `columns` feeds are non-empty**, assemble `whole_ops` via `Database::whole` (`durable.rs:1253-1288`) off-lock from `OpRef<'a>` (zero allocation and zero op decoding on the common non-columnar OLTP path).
 4. **Under `Clock::publish` (`version.rs:878-891`)** — strictly O(1) framing work:
@@ -758,23 +770,24 @@ All five contracts below are locked before any `W4-C1`..`W4-C5` code lands.
 
 ```mermaid
 flowchart LR
-    Txn["Txn::put / remove\nappend to contiguous RedoBuf\n(charged to version::Budget)"]
+    Txn["Txn::put / remove\nappend to contiguous RedoBuf\n(charged by exact capacity() to version::Budget;\nrollback shrinks before refunding old_cap - new_cap)"]
     OffLock["Off-lock before Clock::publish\n1. put_back_unwritten\n2. optional LZ4 if compressed < raw\n3. body_hash = XXH3_64(payload)\n4. whole_ops ONLY if columns non-empty"]
     PubLock["Under Clock::publish (O(1) frame)\n1. SchemaConflict + Validation\n2. stamp ts into hdr[13..21]\n3. hdr_hash = XXH3_64(hdr[0..29])\n4. with()? -> Redo::push -> Feed::offer(ts)"]
-    Replay["Dual-Read Replay (decode_spans)\nMAGIC (v1, 16B) | MAGIC_V2 (37B)\nverify hdr_hash -> check flags -> verify body_hash -> LZ4 -> ops"]
+    Replay["Single-Format Replay (decode_spans)\nMAGIC_V2 (37B) only; fail closed on retired/unknown magic\nverify hdr_hash -> check flags -> verify body_hash -> LZ4 -> ops"]
     Txn --> OffLock --> PubLock --> Replay
 ```
 
-**Dual-read backward compatibility and fail-closed boundary (`safe-to-deploy`):**
-- `redo::decode_spans` (`redo.rs:195-214`) dispatches on the 4-byte `magic`: `MAGIC` (`0x4f44_5241`) decodes v1; `MAGIC_V2` (`0x3244_5241`) decodes v2; any other magic stops the scan as a torn tail. Mixed v1 and v2 records within one file or across lanes merge transparently by `ts` in `redo::merge` (`redo.rs:612-665`). `Journal::write`/`Journal::read` (`durable.rs:245, 356`) continue to serialize the correction list through `redo::encode`/`redo::decode_all` and gain dual-read support automatically.
-- **Torn tail vs authenticated corruption:** For `MAGIC_V2`, a truncated header, `header_hash` mismatch, truncated payload, or `body_hash` mismatch stops the scan so `redo::trim` (`redo.rs:670-684`) truncates the torn tail (preserving `T-T1.3.1`). Importantly, `body_hash` is verified over the `body_len` on-disk bytes *before* allocating `raw_len` or invoking `lz4_flex::block::decompress(payload, raw_len)`, preventing decompression bombs on torn tails. Once `header_hash` passes, nonzero reserved `flags` bits (`flags & !0x01 != 0`), invalid length invariants (`flags == 0 && raw_len != body_len`, or `flags == 0x01 && body_len >= raw_len`), LZ4 decompression failure/length mismatch after `body_hash` passed, or malformed `ops_body` after both hashes passed MUST fail closed with `Err(LimboError::Corrupt(...))` — never silently truncating away an authenticated record.
-- **Binary downgrade:** Run a clean checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)` / `Database::checkpoint`) to cut all redo files to 0 bytes before downgrading to a pre-`MAGIC_V2` binary.
+**Single-format fail-closed boundary (`check-your-boundaries`, `yagni`):**
+- `redo::decode_spans` (`redo.rs:195-214`) accepts **only** `MAGIC_V2` (`0x3244_5241`) and deletes the retired v1 `MAGIC` (`0x4f44_5241`) encoder and decoder (`RULES.md` `2026-12-01T18:15Z`). `Journal::write`/`Journal::read` (`durable.rs:245, 356`) encode and decode the correction list exclusively in `MAGIC_V2`; inside sealed journals and `block_hash`-verified `RING_MAGIC` payloads, zero torn-tail tolerance applies and any non-`MAGIC_V2` magic, checksum failure, or trailing byte fails closed with `Err(LimboError::Corrupt(...))`.
+- **Torn tail vs unknown/retired magic vs authenticated corruption on unframed redo turn files:**
+  - *Torn tail (trimmed by `redo::trim`, `redo.rs:670-684`, preserving `T-T1.3.1`):* `remaining < 4`, all-zero unwritten/pre-allocated tail, a sector-straddling zero-padded prefix of `MAGIC_V2` followed solely by `0x00` bytes, truncated header (`< 37` bytes), `header_hash` mismatch, truncated payload (`< 37 + body_len`), or `body_hash` mismatch. Critically, `body_hash` is verified over the `body_len` on-disk bytes *before* allocating `raw_len` or invoking `lz4_flex::block::decompress(payload, raw_len)`, preventing decompression bombs on torn tails.
+  - *Fail-closed corruption (`Err(LimboError::Corrupt(...))`):* any other nonzero magic at a record boundary (including retired v1 `0x4f44_5241` `b"ARDO"` or an unknown future magic — never silently discarding an incompatible file as empty), OR once `header_hash` passes, nonzero reserved `flags` bits (`flags & !0x01 != 0`), invalid length invariants (`flags == 0 && raw_len != body_len`, or `flags == 0x01 && body_len >= raw_len`), LZ4 decompression failure/length mismatch after `body_hash` passed, or malformed `ops_body` after both hashes passed.
 
-**Why.** Moving body assembly, hashing, optional LZ4 compression, and columnar `whole_ops` off `Clock::publish` cuts the single global commit critical section to validation plus a 29-byte hash and one slice append, while `header_hash` guarantees that a torn write or bit flip in `ts` can never reorder or corrupt replay.
+**Why.** Moving body assembly, hashing, optional LZ4 compression, and columnar `whole_ops` off `Clock::publish` cuts the single global commit critical section to validation plus a 29-byte hash and one slice append; charging `RedoBuf` by exact `bytes.capacity()` and shrinking before refunding closes uncharged-heap overshoot across savepoint rollbacks; and `header_hash` guarantees that a torn write or bit flip in `ts` can never reorder or corrupt replay.
 
-**Sources.** Kafka `RecordBatch` v2 separation of immutable payload checksum from mutable leader/timestamp header framing; SiloR value-only commit logging (Zheng et al., OSDI 2014); `twox-hash` 2.1.5 (`XxHash3_64`) and `lz4_flex` 0.13.1 (`safe-encode`, `safe-decode`, `checked-decode`, `Cargo.toml:43`).
+**Sources.** Kafka `RecordBatch` v2 separation of immutable payload checksum from mutable leader/timestamp header framing; SiloR value-only commit logging (Zheng et al., OSDI 2014); Cormen et al., *Introduction to Algorithms*, 3rd ed., §17.4 (dynamic-table capacity doubling); `twox-hash` 2.1.5 (`XxHash3_64`) and `lz4_flex` 0.13.1 (`safe-encode`, `safe-decode`, `checked-decode`, `Cargo.toml:43`).
 
-**Falsified by.** Any single-bit flip in `ts`, `flags`, `raw_len`, `body_len`, `body_hash`, or `payload` accepted silently or causing lost acknowledged commits (`T-T1.3.1`); a mixed v1+v2 redo log failing to recover cleanly; an Elle isolation anomaly (`AC-T1.3.6`) or stale columnar read (`T-CS.2.1`); or `W4-C2b` requiring any change to `MAGIC_V2`'s 37-byte header.
+**Falsified by.** Any single-bit flip in any of the 37 header bytes (`magic`, `flags`, `raw_len`, `body_len`, `ts`, `body_hash`, `header_hash`) or `payload` accepted silently or causing lost acknowledged commits (`T-T1.3.1`); a non-empty redo file beginning with retired v1 `MAGIC` (`0x4f44_5241`) or unknown magic opening silently instead of failing closed with `LimboError::Corrupt`; a savepoint capacity-accounting test writing `1 MiB` (`1,048,576 B`) after a 4-byte savepoint and rolling back to 4 bytes finding `buf.capacity() != charged` or `retained_capacity > 4` (or any uncharged `RedoBuf` backing-capacity overshoot past `version::Budget::limit()`, `CLAUDE.md §2`); an Elle isolation anomaly (`AC-T1.3.6`) or stale columnar read (`T-CS.2.1`); or `W4-C2b` requiring any change to `MAGIC_V2`'s 37-byte header.
 
 ---
 
@@ -837,11 +850,11 @@ stateDiagram-v2
 
 ### 16.3 A/B-gated pre-allocated cyclic redo ring (`RING_MAGIC`) vs background pre-allocated fresh turn files (`W4-C2c`)
 
-**Decision.** Define an outer aligned cyclic ring framing (`RING_MAGIC`) wrapping unmodified `MAGIC_V2` records, **strictly A/B-gated** against background pre-allocated fresh turn files (`redo-<lane>-<turn>`) across the 5-target platform matrix. Ship cyclic rings **only if** paired quiesced A/B measurement on shipped features proves a statistically significant durable flush speedup over background pre-allocated fresh turn files; otherwise keep background pre-allocated fresh turn files and drop cyclic overwrite rings (`CLAUDE.md §5, §7, §13`).
+**Decision.** Define an outer aligned cyclic ring framing (`RING_MAGIC`) wrapping unmodified `MAGIC_V2` records, **strictly A/B-gated** against background pre-allocated fresh turn files (`redo-<lane>-<turn>`) across the 5-target platform matrix. Ship cyclic rings as the single native redo file layout **only if** paired quiesced A/B measurement on shipped features proves a statistically significant durable flush speedup over background pre-allocated fresh turn files; otherwise keep background pre-allocated fresh turn files and drop cyclic overwrite rings completely (`CLAUDE.md §5, §7, §13`, `yagni`).
 
 **Why cyclic overwrite MUST be A/B-gated (Apache Cassandra production evidence & CoW filesystem physics).** Apache Cassandra disabled `commitlog_segment_recycling` by default (`false`) starting in Cassandra 2.2 (`CASSANDRA-6809`) after production benchmarks (`CASSANDRA-8771`) demonstrated that overwriting recycled CommitLog segments on SSDs/NVMe produced negligible-to-negative throughput relative to fresh segments due to VFS inode/metadata lock contention and extra header syncs, while introducing severe high-concurrency stale-tail replay corruption bugs (`CASSANDRA-8729`). Cassandra retained asynchronous **background pre-allocation of fresh segment files** to remove foreground extent-allocation latency without overwrite recycling hazards. Furthermore, on Copy-on-Write filesystems (**APFS** on macOS arm64, **btrfs** and **ZFS** on Linux, **ReFS** on Windows), overwriting an existing block still allocates a fresh extent and updates B-tree metadata on `F_FULLFSYNC`/`fdatasync`, whereas in-place **ext4**/**XFS**/**NTFS** can bypass file-size metadata updates on `fdatasync`. Therefore, neither option is assumed a priori: `W4-C2c` measures both on the shipped feature set (`loadavg < 2`) and keeps only the proven winner.
 
-**Separate outer `RING_MAGIC` framing (never mutating `MAGIC_V2`, `CLAUDE.md`, *Working here*):**
+**Separate outer `RING_MAGIC` framing (never mutating `MAGIC_V2`):**
 - Alignment unit `B` is queried strictly from the OS/volume at open (never picked):
   - Linux (`O_DIRECT` active): `B = lcm(stx_dio_mem_align, stx_dio_offset_align)` from `statx(STATX_DIOALIGN)`.
   - Windows (`FILE_FLAG_NO_BUFFERING` active): `B = max(LogicalBytesPerSector, PhysicalBytesPerSectorForAtomicity)` from `FILE_STORAGE_INFO` (validated power of two).
@@ -850,7 +863,7 @@ stateDiagram-v2
 
 | Byte offset | Width | Field | Type | Contract |
 |---|---|---|---|---|
-| `0..4` | 4 | `ring_magic` | `u32` LE | `RING_MAGIC = 0x474e_5241` (`b"ARNG"`, disjoint from `MAGIC` and `MAGIC_V2`). |
+| `0..4` | 4 | `ring_magic` | `u32` LE | `RING_MAGIC = 0x474e_5241` (`b"ARNG"`, disjoint from `MAGIC_V2` and retired `0x4f44_5241`). |
 | `4..8` | 4 | `payload_len` | `u32` LE | Exact byte length of packed unmodified `MAGIC_V2` records (`0 < payload_len <= span - 32`). |
 | `8..16` | 8 | `generation` | `u64` LE | Strictly monotonic frame sequence (`1, 2, 3, ...`), incremented on every write. Stale pre-wrap frames carry older `generation` values and are ignored on recovery, closing `CASSANDRA-8729`'s wraparound hazard. |
 | `16..24` | 8 | `min_ts` | `u64` LE | Lowest commit timestamp inside `payload` (`min_ts > previous_frame_max_ts`). |
@@ -859,16 +872,56 @@ stateDiagram-v2
 
 - **Zero-`unsafe` aligned write buffers:** To satisfy `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` memory-address alignment `B` in 100% safe Rust without `std::alloc::alloc`, allocate a `Vec<u8>` of `span + B` bytes, compute `pad = (B - (buf.as_ptr() as usize) % B) % B`, and write strictly from the aligned subslice `&buf[pad..pad + span]`.
 
-**Derived pre-allocation sizing, disk budget, and `ENOSPC` fallback (zero picked constants):**
+**Derived pre-allocation sizing, disk budget, and `ENOSPC` refusal (zero picked constants):**
 - Derive total pre-allocated redo capacity directly from `Database::checkpointed` (`durable.rs:440, 632, 759, 1156-1160, 1442-1443`, the data file size that makes the next checkpoint due), clamped to available disk budget, divided evenly across `active_lanes`, and rounded up to a multiple of `B` (floor `B` on an empty database). Zero picked MiB constants.
-- On `ENOSPC` / `DiskQuota` / `EOPNOTSUPP` during pre-allocation, ring growth, or upgrade: release any partial ring allocation, fall back cleanly to growable two-turn `redo-<lane>-<turn>` files (`disk.rs:125-127`), and emit a structured event on target `amphora.versioned`: `event = "redo_ring_enospc_fallback"` (`CLAUDE.md §10`).
+- On `ENOSPC` / `DiskQuota` during ring pre-allocation or growth: release any partial allocation cleanly, emit a structured event on target `amphora.versioned` (`event = "redo_ring_enospc"`, `CLAUDE.md §10`), and return typed `LimboError::DatabaseFull` (`error.rs:31`) immediately — zero partial/corrupt files and zero parallel legacy turn-file fallback path (`yagni`).
 
-**Deadlock-free full-ring handling (`CLAUDE.md §2–§3`):**
-- **Never overwrite un-checkpointed blocks:** Each ring lane maintains `tail_offset` (oldest byte on disk with `ts > settled_ts`). `tail_offset` advances **strictly inside `Redo::cut`** (`durable.rs:1441`) *after* `Journal::apply` and `File::Data` sync are durable on disk.
-- **Never sleep or wait on an async checkpoint trigger:** When `free_bytes < span`:
-  1. Attempt an **inline synchronous checkpoint** (`checkpoint_locked` -> `Journal::write` -> `Journal::apply` -> `Pool::settle` -> `Redo::cut`).
-  2. If inline checkpoint cannot free enough room (checkpoint already in flight, `Unfinished::Refused(MemoryBudget)`, or a single frame exceeds current ring size), attempt to **extend the ring file** (aligned to `B`) within disk budget.
-  3. If both checkpoint and ring growth fail or are refused (or `Redo` is poisoned by a failed checkpoint), return a typed `LimboError::Io` / `LimboError::DatabaseFull` **immediately**.
+**Strict lock ordering and deadlock-free off-lock full-ring handling (`CLAUDE.md §2–§3`, `no-shared-writes`):**
+- **Total lock order across `Database`, `Versioned`, and `Redo` (proven acyclic):**
+  `Database::last` (`durable.rs:425`) -> `Database::gate` (`durable.rs:423`) -> `Clock::publish` (`version.rs:100`) -> `version.rs` lock order (`recent -> page latch -> head shard -> state -> open -> budget`, `version.rs:40-43`) -> `Redo::lane[0].ends` < `Redo::lane[1].ends` < ... < `Redo::lane[n-1].ends` (`redo.rs:242`) -> `Redo::lane[i].pending` (`redo.rs:241`).
+  - `Database::checkpoint` (`durable.rs:1354-1449`) acquires `self.last`, takes a brief `self.gate.write()` -> `Clock::publish` pause (releasing both before I/O), streams `Journal::write` -> `Journal::apply` -> `Pool::settle`, and calls `Redo::cut()` (`durable.rs:1441`, `redo.rs:505-529`), which locks `lane[i].ends` -> `lane[i].pending` in ascending lane index order `0..n`.
+  - **Absolute anti-inversion rule:** Inside `Redo::flush_through` / `write_sync` (while holding **any** `Redo` lane mutex `lane.ends` / `lane.ring`), **NEVER** invoke `Database::checkpoint` or acquire `Database::last`, `Database::gate`, or `Clock::publish`. Calling `Database::checkpoint` while holding `lane.ends` inverts `lane.ends -> last -> lane.ends` and deadlocks inside `Redo::cut()` (`redo.rs:507`). Likewise, `Database::log_alone` (`durable.rs:826-833`, called under `self.gate.write()` by `make_tree`/`drop_tree`/`order_tree`, `durable.rs:780, 799, 815`) MUST **NEVER** invoke `Database::checkpoint` while holding `self.gate.write()` (which would self-deadlock on `self.gate.write()` at `durable.rs:1391` and invert `gate -> last`).
+- **Never overwrite un-checkpointed blocks:** Each ring lane tracks a FIFO `live` deque of `(max_ts, offset, span)` for durable frames with `max_ts > settled_ts`, defining `tail_offset` (the oldest live frame's offset). `tail_offset` advances **strictly inside `Redo::cut`** (`durable.rs:1441`) *after* `Journal::apply` and `File::Data` sync are durable on disk, resetting `cursor = 0, tail_offset = 0` whenever `live` empties.
+- **Off-lock full-ring protocol (zero deadlock, zero sleep, zero lost pending records, bounded single retry):**
+  - Introduce internal typed controls `enum RingFullPolicy { CheckpointFirst, GrowOnly }` and non-poisoning `enum SyncOutcome { Done, NeedsCheckpoint }`.
+  - Inside `Redo::flush_through` (holding `lane.ends`, **before** removing bytes from `lane.pending`): compute required `B`-aligned `span` from `lane.pending`:
+    1. **Contiguous room available (`free_contiguous >= span`):** drain `lane.pending`, write and sync the `B`-aligned `RING_MAGIC` frame, update `live`/`cursor`/`lane.durable`, release `lane.ends`, return `Ok(SyncOutcome::Done)`.
+    2. **Space past `tail_offset` exhausted (`free_contiguous < span`) under `RingFullPolicy::CheckpointFirst`** (used by lock-free outer callers `Database::commit_with` `durable.rs:1138`, `Database::end_unwritten` `durable.rs:1245`, and `Database::sync` `durable.rs:1344`):
+       - If live un-checkpointed frames exist on disk (`!live.is_empty()`), leave `lane.pending` completely untouched, do **not** call `self.poison()`, release `lane.ends`, and return `Ok(SyncOutcome::NeedsCheckpoint)` (in parallel multi-lane `Redo::sync`, `std::thread::scope` joins every lane thread first so **zero** lane locks remain held on return).
+       - If `live.is_empty()` (a single pending batch exceeds the empty `ring_size`), proceed directly to ring growth within disk budget (step 3b).
+    3. **Off-lock checkpoint & single bounded retry (in `Database`, strictly outside ALL `Redo` lane locks, `Database::gate`, and `Clock::publish`):**
+       - On `SyncOutcome::NeedsCheckpoint`, `Database::commit_with` / `end_unwritten` / `sync` runs `self.checkpoint()` (`durable.rs:1354`) strictly outside all `Redo` lane locks (`self.last` -> brief `self.gate.write()` pause -> `Journal::write` -> `Journal::apply` -> `Pool::settle` -> `Redo::cut()` acquires `lane.ends` cleanly in ascending order with zero lock inversion!).
+       - If `self.checkpoint()` fails mid-checkpoint (`Unfinished::Failed`, which already calls `self.redo.poison()` at `durable.rs:1377`), return that typed error immediately without retry.
+       - If `self.checkpoint()` succeeds (`Ok(_)`) OR is cleanly refused before poisoning (`Err(LimboError::MemoryBudget(_))`), retry `Redo::sync` **at most once** with `RingFullPolicy::GrowOnly` (`CLAUDE.md §2` bounded retry):
+         - *(a) Covered by cut:* if `Redo::cut()` already advanced `lane.durable >= ts`, return `Ok(())` immediately with zero extra disk I/O.
+         - *(b) Ring growth within disk budget:* if space is still exhausted (e.g., checkpoint was refused with `MemoryBudget`, single batch exceeds `ring_size`, concurrent writers refilled the ring, or caller is `Database::log_alone` holding `self.gate.write()` under `RingFullPolicy::GrowOnly`), extend the ring file aligned up to `B` within disk budget:
+           - *Unwrapped (`cursor >= tail_offset`):* extend file to `align_up(cursor + span, B)` and write directly at `cursor`, preserving `[tail_offset, cursor + span)` as one contiguous circular arc.
+           - *Wrapped (`cursor < tail_offset`):* stream-copy `[0, cursor)` to `[old_ring_size, old_ring_size + cursor)` in bounded `B`-aligned chunks + `sync` (crash-safe: identical `(generation, block_hash)` frames deduplicate on recovery; differing payloads for the same `generation` fail closed with `LimboError::Corrupt`), remap relocated `live` offsets so `[tail_offset, old_ring_size + cursor)` is contiguous unwrapped, extend to `align_up(old_ring_size + cursor + span, B)`, and write at `old_ring_size + cursor`.
+    4. **Immediate typed refusal:** If `Redo` is poisoned, checkpoint failed, or disk/budget rejects ring growth, return typed `LimboError::DatabaseFull` (on space/budget exhaustion, `error.rs:31`) or the typed I/O error (`LimboError::CompletionError` / `disk::io` `LimboError::InternalError`, `error.rs:48`, `disk.rs:120-122`) **immediately** — zero deadlock, zero hang, and zero overwrite of un-checkpointed frames.
+
+```mermaid
+flowchart TD
+    Caller["Database::commit_with / end_unwritten / sync\n(holds ZERO Database or Redo locks)"]
+    Sync1["Redo::sync(CheckpointFirst)\nacquires lane.ends -> peeks lane.pending"]
+    Fit{"free_contiguous >= span?"}
+    Write1["Drain pending, write_sync RING_MAGIC\nupdate live/cursor/durable -> release lane.ends"]
+    Release["Keep pending intact (no poison)\nrelease ALL lane.ends locks\nreturn SyncOutcome::NeedsCheckpoint"]
+    Ckpt["Off-lock Database::checkpoint()\nacquires last -> brief gate.write -> Journal -> Data\n-> Redo::cut() locks lane.ends cleanly (0..n)"]
+    CkptRes{"checkpoint outcome?"}
+    Retry["Single bounded retry:\nRedo::sync(GrowOnly)"]
+    Grow{"durable >= ts or\ngrow ring within disk budget?"}
+    Done["Ok(()) — commit durable"]
+    Refuse["Return typed LimboError::DatabaseFull\nor CompletionError / InternalError immediately\n(zero deadlock, zero overwrite)"]
+
+    Caller --> Sync1 --> Fit
+    Fit -- "yes" --> Write1 --> Done
+    Fit -- "no (live non-empty)" --> Release --> Ckpt --> CkptRes
+    Fit -- "no (live empty: span > ring_size)" --> Grow
+    CkptRes -- "Unfinished::Failed (poisoned)" --> Refuse
+    CkptRes -- "Ok or MemoryBudget refusal" --> Retry --> Grow
+    Grow -- "yes (covered or grew)" --> Done
+    Grow -- "disk/budget rejects growth" --> Refuse
+```
 
 **5-target platform I/O and `unsafe` contract (`CLAUDE.md §12`, Intel macOS excluded):**
 Mechanical gate for `W4-C2c`..`W4-C4`: `git diff <base>..HEAD -- crates/engine | grep -nE '^\+.*\bunsafe\b'` MUST be empty outside `crates/engine/storage/versioned/uring.rs` and `crates/engine/storage/versioned/memory.rs`.
@@ -879,26 +932,13 @@ Mechanical gate for `W4-C2c`..`W4-C4`: `git diff <base>..HEAD -- crates/engine |
 | `x86_64-unknown-linux-gnu` & `aarch64-unknown-linux-gnu` (4 KiB & 64 KiB kernels; ext4, XFS, btrfs, ZFS, overlayfs, tmpfs, FUSE) | Safe `OpenOptionsExt::custom_flags(libc::O_DIRECT)` + safe `rustix::fs::statx(&file, "", AtFlags::EMPTY_PATH, StatxFlags::DIOALIGN)` (`stx_dio_mem_align`, `stx_dio_offset_align`); separate buffered fd for replay reads | `fdatasync` (`File::sync_data()`) or `io_uring` `IOSQE_IO_LINK` (`Write` + `Fsync(DATASYNC)`, `uring.rs:148-158`) with `B`-aligned buffers | On kernel `< 6.1` (missing `STATX_DIOALIGN`), `ENOSYS`, or `EINVAL` (tmpfs/overlayfs/FUSE/ZFS): reopen without `O_DIRECT` -> buffered `pwrite`/`pwritev` + `fdatasync`. On `IoBackendUnavailable` (seccomp / `< 5.1`): fall back to portable `Files` | Existing `uring.rs` only (`CLAUDE.md §12`) |
 | `x86_64-pc-windows-msvc` & `aarch64-pc-windows-msvc` (NTFS, ReFS, virtualized disks) | Safe `OpenOptionsExt::custom_flags(FILE_FLAG_NO_BUFFERING \| FILE_FLAG_WRITE_THROUGH)` (`windows-sys 0.61.2`); sector alignment via Windows-only `GetFileInformationByHandleEx(FileStorageInfo)` (`FILE_STORAGE_INFO`); separate buffered handle for replay reads | `FlushFileBuffers` (`File::sync_data()`) + `FILE_FLAG_WRITE_THROUGH` | If `FileStorageInfo` fails or unbuffered open returns `ERROR_INVALID_PARAMETER`: fall back to buffered `seek_write` + `FlushFileBuffers` | Tiny Windows-only helper in §12-allowlisted `versioned/memory.rs` (Lead updates `CLAUDE.md §12` wording at merge) |
 
-**Crash-safe old-layout upgrade protocol (`safe-to-deploy`, `safe-to-rerun`):**
-
-```mermaid
-stateDiagram-v2
-    [*] --> Detect: Database::open_in
-    Detect --> LegacyReplay: redo-ring.meta absent and legacy redo files present
-    Detect --> RingActive: redo-ring.meta valid (replay RING_MAGIC first)
-    LegacyReplay --> CheckpointLegacy: redo::read, redo::merge, Journal::apply, Redo::cut
-    CheckpointLegacy --> PreallocRings: allocate redo-ring-lane (sized from checkpointed)
-    PreallocRings --> LegacyFallback: ENOSPC (emit redo_ring_enospc_fallback, keep legacy turns)
-    PreallocRings --> CommitMarker: write redo-ring.meta.tmp, sync_data, rename, POSIX dir fsync
-    CommitMarker --> RingActive: remove empty legacy redo files
-```
-
-1. **Idempotent crash points:** Crash before `CheckpointLegacy` finishes -> `redo-ring.meta` absent -> reopen replays legacy turn files identically. Crash after `CheckpointLegacy` but before atomic `rename("redo-ring.meta.tmp", "redo-ring.meta")` + POSIX directory `fsync` (`rustix::fs::fsync` on parent directory fd) -> reopen retries pre-allocation and marker commit with zero lost commits. Crash after `rename` -> `redo-ring.meta` present -> reopen always replays valid `RING_MAGIC` frames first (ignoring any empty leftover `redo-<lane>-<turn>` files).
-2. **Downgrade procedure:** Run a clean checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`) to flush all commits into `File::Data` and empty the redo ring before switching back to an older binary (and remove `redo-ring.meta`/`redo-ring-*` if returning to a pre-ring binary).
+**Clean greenfield cutover (`yagni`, `RULES.md` `2026-12-01T18:15Z`):**
+- Because Amphora is pre-release/greenfield, `W4-C2c` carries **no** live turn-to-ring migration state machine (`redo-ring.meta` / `LegacyReplay`) and **no** downgrade shim.
+- `W4-C2c` evaluates clean single-layout cyclic ring files (`redo-ring-<lane>`) against clean single-layout background pre-allocated two-turn files (`redo-<lane>-<turn>`) in a paired quiesced A/B (`loadavg < 2`) on the shipped feature set, ships **only** the proven winner, and deletes the losing path completely (`CLAUDE.md §13`). Any non-empty unrecognized or malformed redo file fails closed with `LimboError::Corrupt`.
 
 **Sources.** Apache Cassandra `CASSANDRA-6809`, `CASSANDRA-8771`, `CASSANDRA-8729` (CommitLog recycling regression & replay corruption); Linux `statx(2)` (`STATX_DIOALIGN`, Linux 6.1+); Apple `fcntl(2)` (`F_NOCACHE`, `F_FULLFSYNC`); Microsoft Win32 `CreateFileW` (`FILE_FLAG_NO_BUFFERING`, `FILE_FLAG_WRITE_THROUGH`) and `GetFileInformationByHandleEx` (`FileStorageInfo`).
 
-**Falsified by.** Paired quiesced A/B on shipped features showing cyclic rings fail to beat background pre-allocated fresh turn files (in which case cyclic rings are dropped and background pre-allocated fresh turn files ship); any overwrite of un-checkpointed records or hang when checkpoint is refused on a full ring; any acknowledged commit lost across power cuts at every upgrade step or 10,000-seed torn wraparound tests (`T-T1.3.1`, `T-T1.4.1`); or any `+unsafe` introduced outside `uring.rs`/`memory.rs`.
+**Falsified by.** Paired quiesced A/B on shipped features showing cyclic rings fail to beat background pre-allocated fresh turn files (in which case cyclic rings are dropped and background pre-allocated fresh turn files ship); a bounded watchdog test where concurrent `write_sync` writers hit a full ring across multiple lanes (plus `make_tree`/`log_alone` under `gate.write()` and a refused-checkpoint/blocked-growth disk case) hanging, deadlocking inside `Redo::cut()`, losing pending records, overwriting un-checkpointed blocks, or failing to return a typed `LimboError::DatabaseFull`/I/O error immediately; any acknowledged commit lost across 10,000-seed torn wraparound or wrapped-growth relocation crash tests (`T-T1.3.1`, `T-T1.4.1`); or any `+unsafe` introduced outside `uring.rs`/`memory.rs`.
 
 ---
 
@@ -954,53 +994,60 @@ flowchart LR
 
 ---
 
-### 16.5 OS-derived dynamic `page_size` (`HEADER_MAGIC_V2` + `JOURNAL_MAGIC_V2`, `W4-C4`)
+### 16.5 OS-derived dynamic `page_size` (paired `HEADER_MAGIC_V2` + `JOURNAL_MAGIC_V2`, `W4-C4`)
 
-**Decision.** Thread a per-database immutable `page_size: usize` (power of two in `4096..=32768`) through `page.rs`, `overflow.rs`, `pool.rs`, `blink.rs`, `durable.rs`, `version.rs`, `switch.rs`, and `evict.rs`; derive the host's native page size safely in `CLAUDE.md §12`-allowlisted `versioned/memory.rs`; persist `page_size` in append-only `HEADER_MAGIC_V2` and `JOURNAL_MAGIC_V2` while dual-reading legacy 4 KiB headers and journals; and A/B-gate whether newly created databases default to the clamped OS page size against both throughput and total process memory footprint.
+**Decision.** Thread a per-database immutable `page_size: usize` (power of two in `4096..=32768`) through `page.rs`, `overflow.rs`, `pool.rs`, `blink.rs`, `durable.rs`, `version.rs`, `switch.rs`, and `evict.rs`; derive the host's native page size safely in `CLAUDE.md §12`-allowlisted `versioned/memory.rs`; persist `page_size` unconditionally in **paired `HEADER_MAGIC_V2` + `JOURNAL_MAGIC_V2`** for every `page_size` (`4096..=32768`) while deleting retired v1 header/journal writers and dual-read/downgrade shims (`yagni`, `RULES.md` `2026-12-01T18:15Z`); and A/B-gate whether newly created databases default to the clamped OS page size against both throughput and total process memory footprint.
 
 **Safe `os_page_size()` and `4096..=32768` power-of-two clamp (`versioned/memory.rs`, `CLAUDE.md §12`):**
 - Expose `pub fn os_page_size() -> Result<usize>` in `CLAUDE.md §12`-allowlisted `crates/engine/storage/versioned/memory.rs` (zero new `unsafe` outside `memory.rs`):
   - `#[cfg(unix)]`: reuses `libc::sysconf(libc::_SC_PAGESIZE)` (already called in `memory.rs:167`).
   - `#[cfg(windows)]`: calls `windows_sys::Win32::System::SystemInformation::GetSystemInfo` (`SYSTEM_INFO::dwPageSize`, matching `crates/engine/io/windows_lock.rs:32, 130` with an explicit `// SAFETY:` comment; Lead updates `CLAUDE.md §12` wording at merge).
   - `#[cfg(not(any(unix, windows)))]`: returns a typed refusal naming the platform (consistent with `machine_bytes` at `memory.rs:215-221`).
-- **Format-derived clamp (`LEGACY_PAGE_SIZE = 4096` .. `MAX_PAGE_SIZE = 32768`, zero picked constants):**
+- **Format-derived clamp (`MIN_PAGE_SIZE = 4096` .. `MAX_PAGE_SIZE = 32768`, zero picked constants):**
   - Clamp the raw OS value into `4096..=32768` and round down to the nearest power of two (`{4096, 8192, 16384, 32768}`).
   - *Why 32768 is the exact mathematical ceiling:* `page::init` (`page.rs:138`) writes `to_u16(page_size)?` (`page.rs:122-124`) into header bytes `4..6` (`where the cells begin`), so `65536` overflows `u16::MAX` (`65535`) with `LimboError::IntegerOverflow`. At `page_size = 32768`, `to_u16(32768)` succeeds and `max_cell(32768) = (32768 - 24) / 4 - 2 = 8184 <= KEY_LEN (0x3fff = 16383, page.rs:45)`. Thus 4 KiB x86_64/arm64 hosts yield `4096`, 16 KiB Apple Silicon / Linux 16K arm64 hosts yield `16384`, and 64 KiB Linux arm64 kernels clamp safely to `32768`.
 
-**Append-only `HEADER_MAGIC_V2` and `JOURNAL_MAGIC_V2` binary formats (`CLAUDE.md`, *Working here*):**
-- Legacy constants preserved untouched (`durable.rs:44-52`): `HEADER_MAGIC = 0x4144_4548_4f52_5041` (`b"APROHEDA"` LE) and `JOURNAL_MAGIC = 0x4c4e_524a_4f52_5041` (`b"APROJRNL"` LE) always imply `page_size = 4096`.
-- New V2 constants (all multi-byte integers little-endian):
+**Single native paired `HEADER_MAGIC_V2` + `JOURNAL_MAGIC_V2` format (`yagni`, `check-your-boundaries`, `RULES.md` `2026-12-01T18:15Z`):**
+- Retired pre-release v1 constants at `19ed60d23` (`HEADER_MAGIC = 0x4144_4548_4f52_5041` `b"APROHEDA"` and `JOURNAL_MAGIC = 0x4c4e_524a_4f52_5041` `b"APROJRNL"`, `durable.rs:44-45`) are removed from the write and recovery paths (`yagni`).
+- Native V2 constants (all multi-byte integers little-endian):
   - `HEADER_MAGIC_V2: u64 = 0x3256_4448_4f52_5041` (`b"APROHDV2"` LE)
   - `JOURNAL_MAGIC_V2: u64 = 0x3256_524a_4f52_5041` (`b"APROJRV2"` LE)
+- **Strict paired-magic & fail-closed invariant (no mixed magic, zero downgrade requirement):**
+  - Every database — for **every** `page_size` in `{4096, 8192, 16384, 32768}` — MUST ALWAYS pair `HEADER_MAGIC_V2` on `File::Data` with `JOURNAL_MAGIC_V2` on `File::Journal` / `File::JournalNext`. Mixing retired v1 `HEADER_MAGIC` with `JOURNAL_MAGIC_V2` (or vice versa) is strictly forbidden: a mixed v1 header + v2 journal would cause a reader ignoring v2 journals to fall back to an older v1 journal (`newest = 0`) and silently lose acknowledged rows.
+  - Because Amphora is pre-release/greenfield (`RULES.md` `2026-12-01T18:15Z`), no downgrade to pre-V2 binaries is supported or required. Any non-empty `File::Data`, `File::Journal`, or `File::JournalNext` whose 8-byte magic is nonzero and `!= HEADER_MAGIC_V2` / `!= JOURNAL_MAGIC_V2` (including retired v1 `HEADER_MAGIC` or `JOURNAL_MAGIC`) MUST fail closed immediately with `Err(LimboError::Corrupt(...))` — never falling back to an older journal, never treating it as empty, and never losing rows silently.
 - **Exact `HEADER_MAGIC_V2` layout (offset `0` of `File::Data`, zero-padded to `page_size` bytes):**
   - `0..24` (`SEAL_LEN`, `durable.rs:50`): `[HEADER_MAGIC_V2: u64 LE, body_len: u64 LE, body_hash: u64 LE]` (`body_hash = XxHash3_64::oneshot(body)`).
   - `24..24+body_len` (`body`):
     - `0..4`: `page_size: u32` LE — MUST be a power of two in `4096..=32768`.
     - `4..8`: `reserved: u32` LE — MUST be `0` (keeps every subsequent `u64` word 8-byte aligned; nonzero fails closed with `LimboError::Corrupt`).
     - `8..`: `Stamp::encode` (`seq`, `ts`, `allocated`, `roots_len`, `roots`, `durable.rs:94-107`), followed by optional `PAGES_FLUSHED` (`1u64` LE, `durable.rs:48`) when `SEAL_LEN + body.len() + 8 <= page_size`.
-  - Derived root-slot bound: `header_root_slots(page_size) = (page_size - SEAL_LEN - 8 - size_of::<[u64; 4]>()) / size_of::<u64>()` (`504` at 4 KiB, `2040` at 16 KiB, `4088` at 32 KiB; legacy v1 keeps `HEADER_ROOT_SLOTS = 505`, `durable.rs:52`).
+  - Derived root-slot bound: `header_root_slots(page_size) = (page_size - SEAL_LEN - 8 - size_of::<[u64; 4]>()) / size_of::<u64>()` (`504` at 4 KiB, `2040` at 16 KiB, `4088` at 32 KiB; replaces `durable.rs:52`'s fixed `HEADER_ROOT_SLOTS = 505`).
 - **Exact `JOURNAL_MAGIC_V2` layout (`File::Journal` / `File::JournalNext`):**
   - `0..24` (`SEAL_LEN`): `[JOURNAL_MAGIC_V2: u64 LE, body_len: u64 LE, body_hash: u64 LE]` (written last after streaming all pages, matching `durable.rs:234-284`).
-  - `24..24+body_len` (`body`): `[page_size: u32 LE, reserved: u32 LE (== 0)]`, then `Stamp`, `list_len: u64`, `list` (one redo record), then `count` entries of width `entry_bytes(page_size) = 8 + page_size` (`page_no: u64 LE || [u8; page_size]`).
-- **24-byte `SEAL_LEN` prefix read on open (zero cross-host truncation):**
+  - `24..24+body_len` (`body`): `[page_size: u32 LE, reserved: u32 LE (== 0)]`, then `Stamp`, `list_len: u64`, `list` (one `MAGIC_V2` redo record), then `count` entries of width `entry_bytes(page_size) = 8 + page_size` (`page_no: u64 LE || [u8; page_size]`).
+- **24-byte `SEAL_LEN` prefix read on open (zero cross-host truncation, power-cut safe):**
   - Replace `let mut first = vec![0u8; PAGE_SIZE];` (`durable.rs:526`) with a two-step read:
-    1. Read exactly `SEAL_LEN` (24 bytes) at offset `0` of `File::Data`.
-    2. Bound `body_len <= 4096 - SEAL_LEN` for `HEADER_MAGIC` or `body_len <= MAX_PAGE_SIZE - SEAL_LEN` (`32744`) for `HEADER_MAGIC_V2` before allocating, read `body_len` bytes at offset `SEAL_LEN`, verify `body_hash`, and validate `page_size` + `reserved == 0` + `SEAL_LEN + body_len <= page_size`.
-  - `Journal::read` (`durable.rs:288-378`) dual-reads `JOURNAL_MAGIC` (`page_size = 4096`) and `JOURNAL_MAGIC_V2` (reading and validating the 8-byte `(page_size, reserved)` prefix at `SEAL_BYTES` before verifying `entry_bytes(page_size)`). If both header and journal are valid and their `page_size` values disagree, fail closed with `LimboError::Corrupt`.
+    1. Read up to `SEAL_LEN` (24 bytes) at offset `0` of `File::Data`.
+    2. If `n == 0`, header is absent; if `n >= 8` and `magic == 0` (sparse unwritten hole left by a power cut during `Journal::apply` before `write_header`, `durable.rs:402-411`), treat header as absent (`None`) so recovery replays the durable `JOURNAL_MAGIC_V2` journal; if `n >= 8` and `magic != HEADER_MAGIC_V2` (including retired v1 `HEADER_MAGIC`), fail closed immediately with `Err(LimboError::Corrupt(...))`.
+    3. When `n == SEAL_LEN` and `magic == HEADER_MAGIC_V2`: bound `body_len <= MAX_PAGE_SIZE - SEAL_LEN` (`32744`) before allocating, read `body_len` bytes at offset `SEAL_LEN`, and verify `body_hash`. A torn header failing `body_hash` (or `< SEAL_LEN` bytes) recovers from the complete `JOURNAL_MAGIC_V2` journal (`durable.rs:532-566`); once `body_hash` passes, invalid `page_size`, `reserved != 0`, or `SEAL_LEN + body_len > page_size` MUST fail closed with `Err(LimboError::Corrupt(...))`.
+  - In `Journal::read` (`durable.rs:288-378`):
+    1. Read up to `SEAL_LEN` (24 bytes) at offset `0`. If `< 8` bytes or `magic == 0` (power-cut truncated/unsealed journal before `durable.rs:281`), return `Ok(None)`. If `magic != JOURNAL_MAGIC_V2` (including retired v1 `JOURNAL_MAGIC`), fail closed immediately with `Err(LimboError::Corrupt(...))`.
+    2. Validate `body_len >= 8` and `SEAL_BYTES + body_len <= file_size`, stream-verify `body_hash` (returning `Ok(None)` if torn/unsealed), then validate `page_size` (power of two in `4096..=32768`), `reserved == 0`, valid `MAGIC_V2` `list`, and `entry_bytes(page_size) = 8 + page_size` (failing closed with `Err(LimboError::Corrupt(...))` on any authenticated format violation).
+    3. If both `File::Data` header and selected journal are valid and their `page_size` values disagree, fail closed with `Err(LimboError::Corrupt(...))`.
 - **Database `page_size` immutability and `overflow::continues` safety (`AC-NS.2.4`):**
-  - Every existing database keeps its recorded `page_size` forever across reopens on any host — **never** substituting the opening host's `os_page_size()`.
+  - Every database keeps its recorded `page_size` forever across reopens on any host — **never** substituting the opening host's `os_page_size()`.
   - `page::max_cell(page_size) = (page_size - HEADER) / 4 - SLOT` (`page.rs:35-42`), `overflow::inline_len(page_size, key)`, `overflow::chunk_len(page_size, key)`, `overflow::continues(page_size, key, cell_value)`, and `overflow::split(page_size, key, value)` (`overflow.rs:40-85`) all take the database's `page_size`. Because `overflow::continues` detects overflow chunks by testing `cell_value.len() == inline_len(page_size, key)` (`overflow.rs:68-70`), preserving each database's stored `page_size` guarantees zero misclassified inline/overflow rows across cross-host reopens.
-  - Legacy 4 KiB databases remain readable and writable on all five targets (`safe-to-deploy`); newly created 4 KiB databases may write `HEADER_MAGIC` or `HEADER_MAGIC_V2` (`page_size = 4096`), and databases with `page_size > 4096` always write `HEADER_MAGIC_V2` and `JOURNAL_MAGIC_V2`.
+  - Every database — whether `page_size == 4096` or `page_size > 4096` — unconditionally writes paired `HEADER_MAGIC_V2` + `JOURNAL_MAGIC_V2`.
 
 **Explicit A/B throughput and memory-footprint gate (`CLAUDE.md §7`):**
-- `W4-C4` ships the full dynamic `page_size` implementation (`4096..=32768`, dual-read legacy 4 KiB, cross-host reopen, 64 KiB Linux clamp) and runs a paired quiesced A/B (`loadavg < 2`) comparing newly created databases at `4096` vs `os_page_size().clamp(4096, 32768)` on **both**:
+- `W4-C4` ships the full dynamic `page_size` implementation (`4096..=32768`, paired `HEADER_MAGIC_V2`/`JOURNAL_MAGIC_V2`, cross-host reopen, 64 KiB Linux clamp) and runs a paired quiesced A/B (`loadavg < 2`) comparing newly created databases at `4096` vs `os_page_size().clamp(4096, 32768)` on **both**:
   1. Wide-row K0 durable write throughput and p99, and
   2. True total process memory footprint (`phys_footprint` / RSS) on 10k K0 and 100k Suite (holding the >=10× memory-footprint discipline).
 - Newly created databases flip their default `page_size` from `4096` to `os_page_size().clamp(4096, 32768)` **only if** the A/B improves or matches throughput without regressing total process memory footprint; otherwise newly created databases default to `4096` while dynamic `4096..=32768` support stays active for all opens and explicit configurations.
 
 **Sources.** POSIX `sysconf(_SC_PAGESIZE)` (`memory.rs:167`); Win32 `GetSystemInfo` (`SYSTEM_INFO::dwPageSize`, `windows_lock.rs:32, 130`); Linux arm64 64 KiB page kernels (`Documentation/arch/arm64/memory.rst`); Amphora B-link page header format (`page.rs:10-48, 122-140`) and overflow chunk boundary (`overflow.rs:40-85`).
 
-**Falsified by.** Any 4 KiB legacy database failing to open or corrupting overflow rows (`T-NS.2.4`) on a 16 KiB or 64 KiB host; any 16 KiB/32 KiB database truncated on open by a 4 KiB host; any `IntegerOverflow` on a 64 KiB Linux arm64 host; any `+unsafe` outside `memory.rs`; or a default `page_size` change that regresses total process memory footprint in the paired quiesced A/B.
+**Falsified by.** Any non-empty database with retired v1 `HEADER_MAGIC` or `JOURNAL_MAGIC`, or any mixed v1/v2 header/journal pair, opening silently or dropping rows instead of failing closed with `LimboError::Corrupt`; any paired `HEADER_MAGIC_V2` + `JOURNAL_MAGIC_V2` database whose header and journal `page_size` values disagree or whose `reserved` field is nonzero opening instead of failing closed with `LimboError::Corrupt`; any database created with `page_size` in `{4096, 8192, 16384, 32768}` failing to reopen on a host with a different OS page size (e.g., 4 KiB DB opened on 16 KiB/64 KiB host, or 16 KiB/32 KiB DB opened on 4 KiB host) or misclassifying `overflow::continues` rows (`T-NS.2.4`); any `IntegerOverflow` on a 64 KiB Linux arm64 host; any `+unsafe` outside `memory.rs`; or a default `page_size` change that regresses total process memory footprint in the paired quiesced A/B.
 
 ## Stages, each measured
 
