@@ -126,18 +126,50 @@ pub fn order(a: &Cell, b: &Cell) -> Ordering {
     }
 }
 
+/// The columns a scan reads, by index, ascending and each once: the only ones its granules decode
+/// (W3C-2a, CLAUDE.md §2), so a column no statement reads takes no memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wanted(Vec<usize>);
+
+impl Wanted {
+    pub fn of(columns: impl IntoIterator<Item = usize>) -> Self {
+        let mut v: Vec<usize> = columns.into_iter().collect();
+        v.sort_unstable();
+        v.dedup();
+        Self(v)
+    }
+
+    pub fn contains(&self, c: usize) -> bool {
+        self.0.binary_search(&c).is_ok()
+    }
+
+    /// These columns and `other`'s.
+    fn with(&self, other: &Self) -> Self {
+        Self::of(self.0.iter().chain(&other.0).copied())
+    }
+}
+
 /// How a row's bytes become its columns.
 pub trait Decode: Send + Sync {
-    /// Row `row` (keyed `key`)'s columns into `out`, which comes empty.
-    fn decode(&self, key: &[u8], row: &[u8], out: &mut Vec<Cell>) -> Result<()>;
+    /// Row `row` (keyed `key`)'s columns into `out`, which comes empty: a cell for each column the
+    /// row has, NULL for one not `wanted`, whose bytes need not be read.
+    fn decode(&self, key: &[u8], row: &[u8], wanted: &Wanted, out: &mut Vec<Cell>) -> Result<()>;
 }
 
 /// Rows as SQLite record payloads, the format the engine writes a table's rows in.
 pub struct Records;
 
 impl Decode for Records {
-    fn decode(&self, _key: &[u8], row: &[u8], out: &mut Vec<Cell>) -> Result<()> {
-        for v in ImmutableRecordRef::from_bin_record(row).get_values()? {
+    fn decode(&self, _key: &[u8], row: &[u8], wanted: &Wanted, out: &mut Vec<Cell>) -> Result<()> {
+        for (c, v) in ImmutableRecordRef::from_bin_record(row)
+            .get_values()?
+            .into_iter()
+            .enumerate()
+        {
+            if !wanted.contains(c) {
+                out.push(Cell::Null);
+                continue;
+            }
             out.push(match v {
                 ValueRef::Null => Cell::Null,
                 ValueRef::Numeric(Numeric::Integer(i)) => Cell::Int(i),
@@ -456,31 +488,43 @@ pub struct Granule {
     pub rows: usize,
     /// Each row's key, in order: what a key range's boundary granules are filtered by.
     pub keys: KeyColumn,
-    pub columns: Vec<Vector>,
-    pub summaries: Vec<Summary>,
+    /// Each column's vector, as wide as the widest row: None for a column no scan of it has read,
+    /// never decoded. A column past them no row reaches, and is NULL.
+    pub columns: Vec<Option<Vector>>,
+    /// Each decoded column's summary, None where its column is.
+    pub summaries: Vec<Option<Summary>>,
 }
 
 impl Granule {
-    /// The granule of `rows` (in key order).
-    pub fn build(rows: &[(Vec<u8>, Vec<u8>)], dec: &dyn Decode) -> Result<Self> {
-        let mut decoded: Vec<Vec<Cell>> = Vec::new();
+    /// The granule of `rows` (in key order), its `wanted` columns decoded, a row's cells at a time.
+    pub fn build(rows: &[(Vec<u8>, Vec<u8>)], dec: &dyn Decode, wanted: &Wanted) -> Result<Self> {
+        let mut kept: Vec<(usize, Vec<Cell>)> = wanted
+            .0
+            .iter()
+            .map(|c| (*c, Vec::with_capacity(rows.len())))
+            .collect();
         let mut width = 0usize;
+        let mut cells = Vec::new();
         for (k, v) in rows {
-            let mut cells = Vec::new();
-            dec.decode(k, v, &mut cells)?;
+            cells.clear();
+            dec.decode(k, v, wanted, &mut cells)?;
             width = width.max(cells.len());
-            decoded.push(cells);
+            for (c, column) in &mut kept {
+                column.push(
+                    cells
+                        .get_mut(*c)
+                        .map_or(Cell::Null, |x| std::mem::replace(x, Cell::Null)),
+                );
+            }
         }
-        let mut columns = Vec::with_capacity(width);
-        let mut summaries = Vec::with_capacity(width);
-        for c in 0..width {
-            let cells: Vec<Cell> = decoded
-                .iter_mut()
-                .map(|r| {
-                    r.get_mut(c)
-                        .map_or(Cell::Null, |x| std::mem::replace(x, Cell::Null))
-                })
-                .collect();
+        let mut columns: Vec<Option<Vector>> = Vec::new();
+        columns.resize_with(width, || None);
+        let mut summaries: Vec<Option<Summary>> = vec![None; width];
+        for (c, cells) in kept {
+            // A column past the widest row's is NULL without being kept.
+            let (Some(column), Some(summary)) = (columns.get_mut(c), summaries.get_mut(c)) else {
+                continue;
+            };
             let mut s = Summary {
                 min: None,
                 max: None,
@@ -504,8 +548,8 @@ impl Granule {
                     s.max = Some(cell.clone());
                 }
             }
-            columns.push(Vector::of(cells));
-            summaries.push(s);
+            *column = Some(Vector::of(cells));
+            *summary = Some(s);
         }
         let mut keys = KeyColumn::default();
         for (k, _) in rows {
@@ -521,18 +565,48 @@ impl Granule {
         })
     }
 
-    /// Column `c`'s value in row `i` (NULL for a column the granule's rows don't reach).
-    fn cell(&self, c: usize, i: usize) -> Cell {
-        self.columns.get(c).map_or(Cell::Null, |v| v.cell(i))
+    /// Column `c`'s vector: None for a column its rows don't reach, or one not decoded, which a
+    /// scan never reads ([`Granule::covers`]).
+    pub fn column(&self, c: usize) -> Option<&Vector> {
+        self.columns.get(c).and_then(Option::as_ref)
     }
 
-    /// The bytes it keeps resident, about: its vectors' values and keys.
+    /// Column `c`'s summary, as [`Granule::column`].
+    pub fn summary(&self, c: usize) -> Option<&Summary> {
+        self.summaries.get(c).and_then(Option::as_ref)
+    }
+
+    /// The columns it decoded.
+    fn decoded(&self) -> Wanted {
+        Wanted::of(
+            self.columns
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.is_some())
+                .map(|(c, _)| c),
+        )
+    }
+
+    /// Whether every `wanted` column its rows reach is decoded.
+    pub fn covers(&self, wanted: &Wanted) -> bool {
+        wanted
+            .0
+            .iter()
+            .all(|c| self.columns.get(*c).is_none_or(Option::is_some))
+    }
+
+    /// Column `c`'s value in row `i` (NULL for a column the granule's rows don't reach).
+    fn cell(&self, c: usize, i: usize) -> Cell {
+        self.column(c).map_or(Cell::Null, |v| v.cell(i))
+    }
+
+    /// The bytes it keeps resident, about: its decoded vectors' values and keys.
     pub fn resident(&self) -> usize {
         let cell = |c: &Cell| match c {
             Cell::Text(b) | Cell::Blob(b) => b.len().saturating_add(std::mem::size_of::<Cell>()),
             _ => std::mem::size_of::<Cell>(),
         };
-        self.columns.iter().fold(
+        self.columns.iter().flatten().fold(
             self.first
                 .len()
                 .saturating_add(self.last.len())
@@ -737,6 +811,13 @@ pub enum Filter {
 }
 
 impl Filter {
+    /// The column it tests.
+    fn column(&self) -> usize {
+        match self {
+            Filter::Cmp { col, .. } | Filter::IsNull(col) | Filter::NotNull(col) => *col,
+        }
+    }
+
     /// Whether it holds for a row's cells (the row-at-a-time rule the vectors must agree with).
     pub fn matches(&self, row: &[Cell]) -> bool {
         let at = |c: usize| row.get(c).unwrap_or(&Cell::Null);
@@ -752,7 +833,7 @@ impl Filter {
 
     /// Whether the granule's summaries show no row of it can match: the granule is skipped.
     fn excludes(&self, g: &Granule) -> bool {
-        let summary = |c: usize| g.summaries.get(c);
+        let summary = |c: usize| g.summary(c);
         match self {
             Filter::Cmp { col, op, lit } => {
                 if *lit == Cell::Null {
@@ -788,7 +869,7 @@ impl Filter {
             Filter::Cmp { col, op, lit } => (*col, Some((*op, lit))),
             Filter::IsNull(c) | Filter::NotNull(c) => (*c, None),
         };
-        let Some(v) = g.columns.get(col) else {
+        let Some(v) = g.column(col) else {
             let keep = matches!(self, Filter::IsNull(_));
             if !keep {
                 sel.fill(false);
@@ -946,6 +1027,30 @@ impl Agg {
             | Agg::SumInOrder(c)
             | Agg::AvgInOrder(c) => Some(c),
         }
+    }
+
+    /// Every column it reads: its own, and a CASE's tested and returned ones.
+    fn columns(self) -> impl Iterator<Item = usize> {
+        let case = match self {
+            Agg::SumCase(k) | Agg::SumCaseInOrder(k) => Some(k),
+            _ => None,
+        };
+        let when = case.map(|k| match k.when {
+            When::Truthy(c) => c,
+            When::Compare { column, .. } => column,
+        });
+        let arm = |a: Arm| match a {
+            Arm::Column(c) => Some(c),
+            Arm::Integer(_) => None,
+        };
+        [
+            self.col(),
+            when,
+            case.and_then(|k| arm(k.then)),
+            case.and_then(|k| arm(k.otherwise)),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     /// The columns whose values a SUM or AVG adds up.
@@ -1722,6 +1827,18 @@ pub struct Query {
 }
 
 impl Query {
+    /// The columns it reads, the only ones its granules decode: its filters', its groups' and its
+    /// aggregates'.
+    pub fn columns(&self) -> Wanted {
+        Wanted::of(
+            self.filters
+                .iter()
+                .map(Filter::column)
+                .chain(self.group.iter().copied())
+                .chain(self.aggs.iter().flat_map(|a| a.columns())),
+        )
+    }
+
     /// Whether it is folded row by row in key order on one thread: a sum in row order's answer
     /// depends on that order ([`Agg::SumInOrder`]), and a CASE's value is a row's
     /// ([`Agg::SumCase`]).
@@ -2600,8 +2717,7 @@ impl Plan<'_> {
                 fold_ungrouped(q, g, &selection, selected, at, p, charge)?;
             } else if let [group_col] = q.group.as_slice() {
                 let is_int_or_missing = g
-                    .columns
-                    .get(*group_col)
+                    .column(*group_col)
                     .is_none_or(|v| matches!(v.data, Data::Int(_)));
                 if is_int_or_missing && !matches!(p.groups, Groups::Generic(_)) {
                     let live_used = shared_budget.map_or(p.bytes, MemoryBudget::used);
@@ -2919,7 +3035,7 @@ fn fold_case_ungrouped(
         When::Truthy(c) | When::Compare { column: c, .. } => c,
     };
     if let Selection::Range(range) = sel {
-        if let Some(wv) = g.columns.get(when_col) {
+        if let Some(wv) = g.column(when_col) {
             if wv.valid.is_none() {
                 if let Data::Int(ws_all) = &wv.data {
                     if let Some(ws) = ws_all.get(range.clone()) {
@@ -2954,7 +3070,7 @@ fn fold_case_ungrouped(
                                 return Ok(());
                             }
                             (Arm::Column(tc), Arm::Integer(b)) => {
-                                if let Some(tv) = g.columns.get(tc).filter(|v| v.valid.is_none()) {
+                                if let Some(tv) = g.column(tc).filter(|v| v.valid.is_none()) {
                                     match &tv.data {
                                         Data::Real(rs_all) => {
                                             if let Some(rs) = rs_all.get(range.clone()) {
@@ -2977,7 +3093,7 @@ fn fold_case_ungrouped(
                                 }
                             }
                             (Arm::Integer(a), Arm::Column(oc)) => {
-                                if let Some(ov) = g.columns.get(oc).filter(|v| v.valid.is_none()) {
+                                if let Some(ov) = g.column(oc).filter(|v| v.valid.is_none()) {
                                     match &ov.data {
                                         Data::Real(rs_all) => {
                                             if let Some(rs) = rs_all.get(range.clone()) {
@@ -3171,7 +3287,7 @@ fn fold_ungrouped_agg(
     let Some(c) = a.col() else {
         return Ok(());
     };
-    let Some(v) = g.columns.get(c) else {
+    let Some(v) = g.column(c) else {
         return Ok(());
     };
     let range = sel.range();
@@ -3180,10 +3296,9 @@ fn fold_ungrouped_agg(
         (Acc::Count(n), _) => {
             let k = match (&v.valid, sel) {
                 (None, _) => selected,
-                (Some(_), Selection::Range(r)) if r.start == 0 && r.end == g.rows => g
-                    .summaries
-                    .get(c)
-                    .map_or(0, |s| g.rows.saturating_sub(s.nulls)),
+                (Some(_), Selection::Range(r)) if r.start == 0 && r.end == g.rows => {
+                    g.summary(c).map_or(0, |s| g.rows.saturating_sub(s.nulls))
+                }
                 (Some(valid), Selection::Range(r)) => valid.get(r.clone()).map_or(0, |vs| {
                     vs.iter()
                         .fold(0usize, |acc, &ok| acc.saturating_add(usize::from(ok)))
@@ -3645,8 +3760,7 @@ fn fold_int_groups(
     charge: &mut Charge<'_>,
 ) -> Result<()> {
     let summary_bounds = g
-        .summaries
-        .get(ctx.group_col)
+        .summary(ctx.group_col)
         .and_then(|s| match (&s.min, &s.max) {
             (Some(Cell::Int(lo)), Some(Cell::Int(hi))) => Some((*lo, *hi)),
             _ => None,
@@ -3690,7 +3804,7 @@ fn fold_int_groups(
 
     let range = sel.range();
     let row_pos = |i: usize| ctx.at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
-    let Some(group_vec) = g.columns.get(ctx.group_col) else {
+    let Some(group_vec) = g.column(ctx.group_col) else {
         // Group column absent in this granule: every selected row belongs to the single NULL group.
         let first_row = match sel {
             Selection::Range(r) => r.start,
@@ -3877,7 +3991,7 @@ fn fold_int_groups_direct(
     };
     let fused_count = q.aggs.iter().position(|&a| match a {
         Agg::Count => true,
-        Agg::CountOf(c) => g.columns.get(c).is_some_and(|v| v.valid.is_none()),
+        Agg::CountOf(c) => g.column(c).is_some_and(|v| v.valid.is_none()),
         _ => false,
     });
     for (off, &k) in gs.iter().enumerate() {
@@ -3986,7 +4100,7 @@ fn fold_acc_col_direct(col: &mut AccCol, a: Agg, g: &Granule, view: &DirectView<
     let Some(c) = a.col() else {
         return Ok(());
     };
-    let Some(v) = g.columns.get(c) else {
+    let Some(v) = g.column(c) else {
         return Ok(());
     };
     match (col, &v.data) {
@@ -4318,7 +4432,7 @@ fn fold_acc_col_by_row_slots(
     let Some(c) = a.col() else {
         return Ok(());
     };
-    let Some(v) = g.columns.get(c) else {
+    let Some(v) = g.column(c) else {
         return Ok(());
     };
     match (col, &v.data) {
@@ -4861,7 +4975,7 @@ fn fold_slots(
         }
         return Ok(());
     };
-    let Some(v) = g.columns.get(c) else {
+    let Some(v) = g.column(c) else {
         return Ok(());
     };
     let valid = |i: usize| v.is_valid(i);
@@ -5062,7 +5176,9 @@ impl<B: Block> Columns<B> {
     /// its summaries with it; `rows` the row B-tree at `s`, read for what the copy hasn't applied.
     /// A scan no generation answers exactly reads the rows, cut at the current block size. Blocks
     /// whose keys all fall outside `keys` (by the blocks' key bounds) are skipped undecoded, so
-    /// `at` counts the rows of the granules returned.
+    /// `at` counts the rows of the granules returned. Each granule has every `wanted` column
+    /// decoded; a cached one lacking some is decoded again with them and the ones it had, so the
+    /// cache keeps the columns its scans read and no other.
     pub fn granules(
         &self,
         s: Ts,
@@ -5070,6 +5186,7 @@ impl<B: Block> Columns<B> {
         dec: &dyn Decode,
         cache: &Cache,
         keys: &KeyRange,
+        wanted: &Wanted,
     ) -> Result<(Vec<Placed>, Sources)> {
         let st = self.state.read();
         let mut src = Sources::default();
@@ -5083,7 +5200,7 @@ impl<B: Block> Columns<B> {
                 out.push(Placed {
                     at,
                     block: None,
-                    granule: Arc::new(Granule::build(chunk, dec)?),
+                    granule: Arc::new(Granule::build(chunk, dec, wanted)?),
                 });
                 at = at.saturating_add(chunk.len());
             }
@@ -5131,14 +5248,16 @@ impl<B: Block> Columns<B> {
             let held = queued.get(&j);
             let granule = if !touched && held.is_none() {
                 match cache.get(g.id, j) {
-                    Some(c) => {
+                    Some(c) if c.covers(wanted) => {
                         src.cached = src.cached.saturating_add(1);
                         c
                     }
-                    None => {
+                    kept => {
+                        let wants =
+                            kept.map_or_else(|| wanted.clone(), |c| c.decoded().with(wanted));
                         let mut block_rows = Vec::new();
                         g.scan_block(j, s, &skip, &mut block_rows)?;
-                        let made = Arc::new(Granule::build(&block_rows, dec)?);
+                        let made = Arc::new(Granule::build(&block_rows, dec, &wants)?);
                         if !cache.put(g.id, &live, g.blocks.len(), j, made.clone()) {
                             src.uncached = src.uncached.saturating_add(1);
                         }
@@ -5160,7 +5279,7 @@ impl<B: Block> Columns<B> {
                     block_rows.sort_by(|a, b| a.0.cmp(&b.0));
                 }
                 src.changed = src.changed.saturating_add(1);
-                Arc::new(Granule::build(&block_rows, dec)?)
+                Arc::new(Granule::build(&block_rows, dec, wanted)?)
             };
             let rows = granule.rows;
             if rows > 0 {
@@ -5270,6 +5389,14 @@ mod tests {
 
     /// Row `k`'s record: a (integer, rising with the key), b (real or NULL), c (text), d (an
     /// integer, a real, a text or NULL: mixed types), e (the key mod 7, for groups).
+    /// The columns of [`record`]'s rows.
+    const RECORD_COLUMNS: usize = 5;
+
+    /// Every column of [`record`]'s rows.
+    fn every() -> Wanted {
+        Wanted::of(0..RECORD_COLUMNS)
+    }
+
     fn record(k: u32, x: &mut u64) -> Vec<u8> {
         let r = rng(x);
         let a = int(i64::from(k) * 3 + i64::try_from(r % 3).unwrap());
@@ -5286,7 +5413,7 @@ mod tests {
             _ => Value::Null,
         };
         let e = int(i64::from(k % 7));
-        let values = [a, b, c, d, e];
+        let values: [Value; RECORD_COLUMNS] = [a, b, c, d, e];
         ImmutableRecord::from_values(values.iter(), values.len())
             .unwrap()
             .get_payload()
@@ -5529,7 +5656,7 @@ mod tests {
         rows.iter()
             .map(|(k, v)| {
                 let mut cells = Vec::new();
-                Records.decode(k, v, &mut cells).unwrap();
+                Records.decode(k, v, &every(), &mut cells).unwrap();
                 (k.clone(), cells)
             })
             .collect()
@@ -5573,7 +5700,9 @@ mod tests {
         seen: &mut Seen,
     ) {
         for range in ranges() {
-            let (placed, src) = copy.granules(snap, rows, &Records, cache, &range).unwrap();
+            let (placed, src) = copy
+                .granules(snap, rows, &Records, cache, &range, &every())
+                .unwrap();
             seen.sources.skipped += src.skipped;
             let got_keys: Vec<&[u8]> = placed
                 .iter()
@@ -5664,7 +5793,14 @@ mod tests {
                 let rows = At { db: &db, snap };
                 let began = Instant::now();
                 let (placed, src) = copy
-                    .granules(snap.start, &rows, &Records, &cache, &KeyRange::default())
+                    .granules(
+                        snap.start,
+                        &rows,
+                        &Records,
+                        &cache,
+                        &KeyRange::default(),
+                        &every(),
+                    )
                     .unwrap();
                 let all = rows.all().unwrap();
                 copy.measured_scan(began.elapsed().as_nanos(), all.len());
@@ -5755,7 +5891,7 @@ mod tests {
             .map(|(i, c)| Placed {
                 at: i * 10,
                 block: Some(i),
-                granule: Arc::new(Granule::build(c, &Records).unwrap()),
+                granule: Arc::new(Granule::build(c, &Records, &every()).unwrap()),
             })
             .collect();
         let q = Query {
@@ -5818,7 +5954,14 @@ mod tests {
                 snap: &snap,
             };
             let (placed, src) = copy
-                .granules(snap.start, &rows, &Records, &cache, &KeyRange::default())
+                .granules(
+                    snap.start,
+                    &rows,
+                    &Records,
+                    &cache,
+                    &KeyRange::default(),
+                    &every(),
+                )
                 .unwrap();
             assert_eq!((src.cached, src.uncached), (0, src.decoded));
             assert!(src.decoded > 0);
@@ -5837,6 +5980,122 @@ mod tests {
             db.close_snapshot(snap);
         }
         assert_eq!(cache.resident(), 0);
+    }
+
+    /// W3C-2a (CLAUDE.md §2, AC-CB.1.1): a copy of rows holding an integer, a group and a wide
+    /// text, scanned through one cache: a SUM by group, then MIN, MAX and COUNT of the text, then
+    /// the SUM again. Expect: the SUM copies no byte of the text out of a row, its granules and the
+    /// cache hold none of it, and it answers as the rows do; the text's statement copies each
+    /// row's text once and answers as the rows do; the SUM again is read from the cache, copying
+    /// nothing.
+    #[test]
+    fn w3c2a_a_scan_decodes_only_the_columns_its_statement_reads() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        /// Records, counting the text and blob bytes copied out of rows.
+        struct Counted(AtomicUsize);
+        impl Decode for Counted {
+            fn decode(
+                &self,
+                key: &[u8],
+                row: &[u8],
+                wanted: &Wanted,
+                out: &mut Vec<Cell>,
+            ) -> Result<()> {
+                Records.decode(key, row, wanted, out)?;
+                let copied = out.iter().fold(0usize, |n, c| match c {
+                    Cell::Text(b) | Cell::Blob(b) => n + b.len(),
+                    _ => n,
+                });
+                self.0.fetch_add(copied, Relaxed);
+                Ok(())
+            }
+        }
+        let wide = |k: u32| format!("{k:06}{}", "t".repeat(250));
+        let db = Database::open(Arc::new(Simulated::new(31, 1).unwrap()), 2_000, 1, cmp).unwrap();
+        let feed = Arc::new(Feed::new(
+            0,
+            crate::storage::versioned::memory::capped(u64::MAX),
+            Box::new(|| 0),
+        ));
+        db.keep_columns(feed.clone()).unwrap();
+        let copy = Columns::<Packed>::new(feed, crate::storage::versioned::memory::machine());
+        let n = 300u32;
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        for k in 0..n {
+            let values = [
+                int(i64::from(k)),
+                int(i64::from(k % 7)),
+                Value::from_text(wide(k)),
+            ];
+            let record = ImmutableRecord::from_values(values.iter(), values.len())
+                .unwrap()
+                .get_payload()
+                .to_vec();
+            db.put(&mut d, &mut t, 0, &k.to_be_bytes(), &record)
+                .unwrap();
+        }
+        db.commit(t, &mut d, db.lane(), false).unwrap();
+        rebuild(&db, &copy);
+        let text_bytes: usize = (0..n).map(|k| wide(k).len()).sum();
+        let sum = Query {
+            filters: vec![],
+            group: vec![1],
+            aggs: vec![Agg::Sum(0), Agg::Count],
+            budget: usize::MAX,
+            keys: KeyRange::default(),
+        };
+        let text = Query {
+            filters: vec![],
+            group: vec![],
+            aggs: vec![Agg::Min(2), Agg::Max(2), Agg::CountOf(2)],
+            budget: usize::MAX,
+            keys: KeyRange::default(),
+        };
+        let cache = Cache::new(crate::storage::versioned::memory::machine());
+        let dec = Counted(AtomicUsize::new(0));
+        let snap = db.snapshot().unwrap();
+        let at = At {
+            db: &db,
+            snap: &snap,
+        };
+        let truth = decoded(&at.all().unwrap());
+        let scan = |q: &Query| {
+            let (placed, src) = copy
+                .granules(snap.start, &at, &dec, &cache, &q.keys, &q.columns())
+                .unwrap();
+            let holds_text = placed.iter().any(|p| p.granule.column(2).is_some());
+            let (got, _) = Plan {
+                granules: placed,
+                query: q,
+            }
+            .run_all()
+            .unwrap();
+            assert_eq!(got, evaluate_rows(q, &truth).unwrap());
+            (src, holds_text)
+        };
+
+        let (src, holds_text) = scan(&sum);
+        assert!(src.decoded > 0, "{src:?}");
+        assert_eq!(dec.0.load(Relaxed), 0);
+        assert!(!holds_text);
+        assert!(
+            cache.resident() < text_bytes,
+            "{} >= {text_bytes}",
+            cache.resident()
+        );
+
+        let (src, holds_text) = scan(&text);
+        assert!(src.decoded > 0, "{src:?}");
+        assert_eq!(dec.0.load(Relaxed), text_bytes);
+        assert!(holds_text);
+        assert!(cache.resident() > text_bytes);
+
+        let (src, _) = scan(&sum);
+        assert_eq!(src.decoded, 0, "{src:?}");
+        assert!(src.cached > 0, "{src:?}");
+        assert_eq!(dec.0.load(Relaxed), text_bytes);
+        db.close_snapshot(snap);
     }
 
     /// Do: cut text columns of every shape (no rows, every value null, nulls among values, the
@@ -5879,8 +6138,8 @@ mod tests {
                 rows.chunks(7)
                     .enumerate()
                     .map(|(j, c)| {
-                        let mut g = Granule::build(c, &Records).unwrap();
-                        for v in &mut g.columns {
+                        let mut g = Granule::build(c, &Records, &every()).unwrap();
+                        for v in g.columns.iter_mut().flatten() {
                             if let Data::Text { offsets, .. } = &mut v.data {
                                 let Offsets::Narrow(o) = offsets else {
                                     panic!("a small buffer cut by wide offsets: {offsets:?}");
@@ -5968,7 +6227,14 @@ mod tests {
         let scan_into_cache = |snap: &Snapshot| {
             let rows = At { db: &db, snap };
             let (placed, _) = copy
-                .granules(snap.start, &rows, &Records, &cache, &KeyRange::default())
+                .granules(
+                    snap.start,
+                    &rows,
+                    &Records,
+                    &cache,
+                    &KeyRange::default(),
+                    &every(),
+                )
                 .unwrap();
             let all = rows.all().unwrap();
             let q = &queries()[1];
@@ -6097,7 +6363,13 @@ mod tests {
     fn cs4_grouped_aggregates_fold_whole_vectors() {
         struct Table(Vec<Vec<Cell>>);
         impl Decode for Table {
-            fn decode(&self, _key: &[u8], row: &[u8], out: &mut Vec<Cell>) -> Result<()> {
+            fn decode(
+                &self,
+                _key: &[u8],
+                row: &[u8],
+                _wanted: &Wanted,
+                out: &mut Vec<Cell>,
+            ) -> Result<()> {
                 let i = row
                     .get(..2)
                     .and_then(|b| <[u8; 2]>::try_from(b).ok())
@@ -6185,7 +6457,7 @@ mod tests {
                         granules.push(Placed {
                             at: n * size,
                             block: None,
-                            granule: Arc::new(Granule::build(chunk, &table).unwrap()),
+                            granule: Arc::new(Granule::build(chunk, &table, &q.columns()).unwrap()),
                         });
                     }
                     let plan = Plan {
@@ -6217,13 +6489,19 @@ mod tests {
         let mut x = 3u64;
         let r = record(7, &mut x);
         for cut in 0..r.len() {
-            let _ = Granule::build(&[(vec![1], r[..cut].to_vec())], &Records);
+            let _ = Granule::build(&[(vec![1], r[..cut].to_vec())], &Records, &every());
         }
     }
 
     struct CellTable(Vec<Vec<Cell>>);
     impl Decode for CellTable {
-        fn decode(&self, _key: &[u8], row: &[u8], out: &mut Vec<Cell>) -> Result<()> {
+        fn decode(
+            &self,
+            _key: &[u8],
+            row: &[u8],
+            _wanted: &Wanted,
+            out: &mut Vec<Cell>,
+        ) -> Result<()> {
             let i = row
                 .get(..2)
                 .and_then(|b| <[u8; 2]>::try_from(b).ok())
@@ -6259,7 +6537,7 @@ mod tests {
             granules.push(Placed {
                 at: start,
                 block: None,
-                granule: Arc::new(Granule::build(&raw, &table).unwrap()),
+                granule: Arc::new(Granule::build(&raw, &table, &q.columns()).unwrap()),
             });
         }
         Plan { granules, query: q }
@@ -7072,7 +7350,7 @@ mod tests {
             .map(|(i, c)| Placed {
                 at: i * 10,
                 block: Some(i),
-                granule: Arc::new(Granule::build(c, &Records).unwrap()),
+                granule: Arc::new(Granule::build(c, &Records, &every()).unwrap()),
             })
             .collect();
         let all = decoded(&rows);

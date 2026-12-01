@@ -192,7 +192,7 @@ impl<B: Block> CopyScan<B> for Vectorized<'_> {
         dec: &dyn Decode,
         q: &Query,
     ) -> Result<Scanned> {
-        let (granules, sources) = copy.granules(s, rows, dec, self.cache, &q.keys)?;
+        let (granules, sources) = copy.granules(s, rows, dec, self.cache, &q.keys, &q.columns())?;
         let built = granules
             .iter()
             .fold(0usize, |n, p| n.saturating_add(p.granule.rows));
@@ -325,10 +325,11 @@ pub(crate) fn aggregate<B: Block>(
     match choice.path {
         Path::Rows => {
             let all = rows.all()?;
+            let wanted = q.columns();
             let mut decoded = Vec::with_capacity(all.len());
             for (k, v) in all {
                 let mut cells = Vec::new();
-                dec.decode(&k, &v, &mut cells)?;
+                dec.decode(&k, &v, &wanted, &mut cells)?;
                 decoded.push((k, cells));
             }
             Ok(Aggregated {
@@ -565,11 +566,14 @@ mod tests {
 
     /// The truth: the aggregate row by row over the rows at the snapshot.
     fn truth(at: &At<'_>, q: &Query) -> Vec<Vec<Cell>> {
-        use crate::storage::versioned::columns::scan::Records;
+        use crate::storage::versioned::columns::scan::{Records, Wanted};
         let mut decoded = Vec::new();
         for (k, v) in at.all().unwrap() {
             let mut cells = Vec::new();
-            Records.decode(&k, &v, &mut cells).unwrap();
+            // Every column: a record has no more columns than bytes.
+            Records
+                .decode(&k, &v, &Wanted::of(0..v.len()), &mut cells)
+                .unwrap();
             decoded.push((k, cells));
         }
         evaluate_rows(q, &decoded).unwrap()

@@ -44,7 +44,7 @@
 use super::blink::Descender;
 use super::columns::scan::{
     Agg, Cache, Cell, Counts, Data, Decode, Filter, KeyRange, Op, Placed, Plan, Query, Records,
-    Sources,
+    Sources, Wanted,
 };
 use super::columns::{as_u64, sized, Block, Columns, Feed, Packed, RowSink, Rows, Rowset};
 use super::columns_path::{self, CopyScan, OnCopy, Scanned};
@@ -780,9 +780,9 @@ struct SqlRows<'a> {
 }
 
 impl Decode for SqlRows<'_> {
-    fn decode(&self, key: &[u8], row: &[u8], out: &mut Vec<Cell>) -> Result<()> {
-        Records.decode(key, row, out)?;
-        if let Some(at) = self.rowid_alias {
+    fn decode(&self, key: &[u8], row: &[u8], wanted: &Wanted, out: &mut Vec<Cell>) -> Result<()> {
+        Records.decode(key, row, wanted, out)?;
+        if let Some(at) = self.rowid_alias.filter(|at| wanted.contains(*at)) {
             if let Some(cell) = out.get_mut(at) {
                 *cell = Cell::Int(key_rowid(key)?);
             }
@@ -823,7 +823,7 @@ impl<B: Block> CopyScan<B> for OnCores<'_> {
         dec: &dyn Decode,
         q: &Query,
     ) -> Result<Scanned> {
-        let (granules, sources) = copy.granules(s, rows, dec, self.cache, &q.keys)?;
+        let (granules, sources) = copy.granules(s, rows, dec, self.cache, &q.keys, &q.columns())?;
         // A SUM over text or blobs: SQLite sums text by its numeric prefix and makes the sum a
         // real, which the copy's scan doesn't; it declines, and the serial loop answers.
         if let Some(kind) = sums_text(q, &granules) {
@@ -902,7 +902,7 @@ fn sums_text(q: &Query, granules: &[Placed]) -> Option<&'static str> {
     q.aggs.iter().flat_map(|a| a.numbers()).find_map(|c| {
         granules
             .iter()
-            .find_map(|p| match &p.granule.columns.get(c)?.data {
+            .find_map(|p| match &p.granule.column(c)?.data {
                 Data::Int(_) | Data::Real(_) => None,
                 Data::Text { .. } => Some("TEXT"),
                 Data::Mixed(cells) => cells.iter().find_map(|v| match v {
@@ -920,7 +920,7 @@ fn sums_real(q: &Query, granules: &[Placed]) -> bool {
     q.aggs.iter().flat_map(|a| a.summed()).any(|c| {
         granules
             .iter()
-            .any(|p| match p.granule.columns.get(c).map(|v| &v.data) {
+            .any(|p| match p.granule.column(c).map(|v| &v.data) {
                 Some(Data::Real(_)) => true,
                 Some(Data::Mixed(cells)) => cells.iter().any(|v| matches!(v, Cell::Real(_))),
                 _ => false,
