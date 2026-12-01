@@ -21,7 +21,7 @@ use hyper_rt::machine::calibration::{Calibration, Policy};
 use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
 use hyper_rt::tcp::{TcpListener, TcpStream};
 
-use super::execute::{Database, Executor, SessionRole};
+use super::execute::{Committer, Database, Executor, SessionRole};
 use super::scram::{self, ScramSecret};
 use super::session::{Config, Next, Role, Roles, Seed, Session};
 use super::wire::{self, PgError, SqlState};
@@ -86,6 +86,7 @@ pub struct Listener {
     roles: Rc<StoredRoles>,
     database: Rc<Database>,
     budget: Arc<Budget>,
+    commits: Committer,
     max_connections: usize,
     live: Cell<usize>,
 }
@@ -132,9 +133,17 @@ impl Listener {
             roles: Rc::new(roles),
             database: Rc::new(database),
             budget,
+            commits: Committer::new(max_connections),
             max_connections,
             live: Cell::new(0),
         })
+    }
+
+    /// Replaces the commit pool used to execute blocking commits off the event loop.
+    #[must_use]
+    pub fn with_committer(mut self, commits: Committer) -> Self {
+        self.commits = commits;
+        self
     }
 
     /// Accepts connections until accepting fails, each session a task of its own.
@@ -188,6 +197,7 @@ impl Listener {
         let process_id = seed.process_id;
         let superusers = Rc::clone(&self.roles);
         let budget = Arc::clone(&self.budget);
+        let commits = self.commits.clone();
         let mut session =
             Session::new(self.config.clone(), seed).with_database(Box::new(move |startup| {
                 let role = SessionRole {
@@ -197,7 +207,9 @@ impl Listener {
                         .is_some_and(|role| role.superuser),
                 };
                 let executor = database.session(role, &time_zone, process_id)?;
-                Ok(Box::new(executor.charged_to(budget)))
+                Ok(Box::new(
+                    executor.charged_to(budget).with_committer(commits),
+                ))
             }));
         let live = self.live.get();
         let admitted = if live < self.max_connections {
@@ -220,14 +232,14 @@ impl Listener {
         let mut input = Vec::new();
         let mut out = Vec::new();
         let mut held: Option<Charge> = None;
-        let mut waited = false;
+        let mut drive = Drive::Step;
         loop {
-            let step = if waited {
-                session.resume(&mut out)
-            } else {
-                session.step(&input, &*self.roles, &mut out)
+            let step = match drive {
+                Drive::Step => session.step(&input, &*self.roles, &mut out),
+                Drive::ResumeWait => session.resume(&mut out),
+                Drive::FinishCommit => session.finish_commit(&mut out),
             };
-            waited = false;
+            drive = Drive::Step;
             let step = match step {
                 Ok(step) => step,
                 Err(error) => return Ended::Unwritable(error),
@@ -246,7 +258,13 @@ impl Listener {
                     if let Err(error) = waited_out(&mut session).await {
                         return Ended::Socket(error);
                     }
-                    waited = true;
+                    drive = Drive::ResumeWait;
+                }
+                // An in-flight durable commit runs off `LocalRuntime` and wakes this task via its
+                // `Waker`; `lock_timeout` and `deadlock_timeout` never apply here.
+                Next::WaitCommit => {
+                    commit_done(&mut session).await;
+                    drive = Drive::FinishCommit;
                 }
                 Next::Need(total) => {
                     if let Err(error) = flush(stream, &mut out).await {
@@ -295,6 +313,19 @@ impl Listener {
             }
         }
     }
+}
+
+/// Which entry point drives the session on the next iteration of its event loop.
+enum Drive {
+    Step,
+    ResumeWait,
+    FinishCommit,
+}
+
+/// Waits until the off-thread commit that returned [`Next::WaitCommit`] finishes. Never arms
+/// `lock_timeout` or `deadlock_timeout`.
+async fn commit_done(session: &mut Session) {
+    std::future::poll_fn(|cx| session.poll_commit(cx)).await;
 }
 
 /// Waits until the statement `session` stopped at can go on: its holder's end, or the first of 19's two

@@ -68,6 +68,10 @@ pub enum Next {
     /// A statement waits for another session's transaction ([`Session::poll_wait`]): when it has
     /// ended, [`Session::resume`] the Query or the Execute.
     Wait,
+    /// A transaction commit is running off the event loop ([`Session::poll_commit`]): wait for it
+    /// to finish without arming `lock_timeout` or `deadlock_timeout`, then call
+    /// [`Session::finish_commit`].
+    WaitCommit,
     /// Send what was written, then close.
     Close,
     /// Close with nothing sent, and log why: PostgreSQL's COMMERROR, which goes to the server's log
@@ -123,12 +127,33 @@ enum Phase {
         superuser: bool,
         exchange: ScramServer,
     },
-    /// Idle, or after an extended-protocol error until the next Sync.
+    /// Ready for queries, COPY, row-lock waits, or off-thread commits.
     Ready {
         startup: Startup,
         skip_to_sync: bool,
+        activity: Activity,
     },
     Closed,
+}
+
+/// Which protocol command suspended the session on a row lock or off-thread commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Simple Query (`Q`): emits `ReadyForQuery` once complete.
+    Query,
+    /// Extended Execute (`E`): emits no `ReadyForQuery`; refusal skips to `Sync`.
+    Execute,
+    /// Extended Sync (`S`): emits `ReadyForQuery` and clears `skip_to_sync` once complete.
+    Sync,
+}
+
+/// Explicit sub-state inside [`Phase::Ready`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Idle,
+    CopyIn { extended: bool },
+    Waiting(Origin),
+    Committing(Origin),
 }
 
 /// A transaction block's state, what ReadyForQuery reports (`src/backend/tcop/postgres.c`).
@@ -170,6 +195,11 @@ pub trait Statements {
     fn lock_timed_out(&mut self);
     /// Runs the rest of the Query or the Execute a wait stopped.
     fn resume(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError>;
+    /// Ready once the off-thread commit that returned [`Flow::Committing`] has finished: the
+    /// task's waker is called by that completion, never by a timer.
+    fn poll_commit(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+    /// Emits the answer for the completed commit and continues any remaining statements in a Query.
+    fn finish_commit(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError>;
     /// Runs a message of the extended protocol and appends what answers it; [`Flow::Refused`] when that
     /// is an ErrorResponse, after which every message until Sync is skipped.
     fn extended(&mut self, message: Message<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError>;
@@ -179,7 +209,8 @@ pub trait Statements {
         Ok(Flow::Done)
     }
     /// Sync: ends the transaction of the messages before it that no BEGIN made the client's.
-    fn sync(&mut self, out: &mut Vec<u8>) -> Result<(), PgError>;
+    /// Returns [`Flow::Committing`] when the commit is running off the event loop.
+    fn sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError>;
     /// Answers with `error` a message that can't be read, and ends what a statement's refusal ends.
     fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError>;
 }
@@ -199,6 +230,9 @@ pub struct WaitLimits {
 pub enum Flow {
     Done,
     Waiting,
+    /// A transaction commit is running off the event loop ([`Statements::poll_commit`],
+    /// [`Statements::finish_commit`]). Never cancelled by `lock_timeout` or `deadlock_timeout`.
+    Committing,
     /// The message of the extended protocol was refused.
     Refused,
     /// A COPY FROM STDIN began or goes on: the client's data comes next.
@@ -227,10 +261,6 @@ pub struct Session {
     open: Option<Open>,
     /// What runs its statements: none refuses each with `0A000`.
     statements: Option<Box<dyn Statements>>,
-    /// Whether the message a wait stopped is an Execute, whose end no ReadyForQuery follows.
-    executing: bool,
-    /// Whether a COPY FROM STDIN goes on, and whether an Execute began it.
-    copying: Option<bool>,
 }
 
 fn fatal(out: &mut Vec<u8>, consumed: usize, error: &PgError) -> Result<Step, PgError> {
@@ -474,8 +504,6 @@ impl Session {
             refused: None,
             open: None,
             statements: None,
-            executing: false,
-            copying: None,
         }
     }
 
@@ -541,7 +569,8 @@ impl Session {
             Phase::Ready {
                 startup,
                 skip_to_sync,
-            } => self.ready(startup, skip_to_sync, input, out),
+                activity,
+            } => self.ready(startup, skip_to_sync, activity, input, out),
             Phase::Closed => Ok(Step {
                 consumed: 0,
                 next: Next::Close,
@@ -837,6 +866,7 @@ impl Session {
         self.phase = Phase::Ready {
             startup,
             skip_to_sync: false,
+            activity: Activity::Idle,
         };
         Ok(Step {
             consumed: len,
@@ -871,15 +901,91 @@ impl Session {
         Ok(())
     }
 
+    fn settle(
+        &self,
+        origin: Origin,
+        flow: Flow,
+        skip: &mut bool,
+        activity: &mut Activity,
+        out: &mut Vec<u8>,
+    ) -> Result<Next, PgError> {
+        match flow {
+            Flow::Waiting => {
+                *activity = Activity::Waiting(origin);
+                Ok(Next::Wait)
+            }
+            Flow::Committing => {
+                *activity = Activity::Committing(origin);
+                Ok(Next::WaitCommit)
+            }
+            Flow::CopyIn => {
+                *activity = Activity::CopyIn {
+                    extended: origin == Origin::Execute,
+                };
+                Ok(Next::Continue)
+            }
+            Flow::Done => {
+                *activity = Activity::Idle;
+                match origin {
+                    Origin::Query => ready_for_query(out, self.tx_status())?,
+                    Origin::Execute => {}
+                    Origin::Sync => {
+                        ready_for_query(out, self.tx_status())?;
+                        *skip = false;
+                    }
+                }
+                Ok(Next::Continue)
+            }
+            Flow::Refused => {
+                *activity = Activity::Idle;
+                match origin {
+                    Origin::Query => ready_for_query(out, self.tx_status())?,
+                    Origin::Execute => *skip = true,
+                    Origin::Sync => {
+                        ready_for_query(out, self.tx_status())?;
+                        *skip = false;
+                    }
+                }
+                Ok(Next::Continue)
+            }
+        }
+    }
+
     fn ready(
         &mut self,
         startup: Startup,
         skip_to_sync: bool,
+        activity: Activity,
         input: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<Step, PgError> {
-        if let Some(extended) = self.copying {
-            return self.copy_frame(startup, extended, input, out);
+        match activity {
+            Activity::Waiting(_) => {
+                self.phase = Phase::Ready {
+                    startup,
+                    skip_to_sync,
+                    activity,
+                };
+                return Ok(Step {
+                    consumed: 0,
+                    next: Next::Wait,
+                });
+            }
+            Activity::Committing(_) => {
+                self.phase = Phase::Ready {
+                    startup,
+                    skip_to_sync,
+                    activity,
+                };
+                return Ok(Step {
+                    consumed: 0,
+                    next: Next::WaitCommit,
+                });
+            }
+            Activity::CopyIn { extended } => {
+                return self.copy_frame(startup, extended, input, out);
+            }
+            Activity::Idle => {}
         }
         let (tag, body, len) = match wire::message_frame(input, ready_limit) {
             Ok(Frame::Whole { tag, body, len }) => (tag.unwrap_or_default(), body, len),
@@ -887,6 +993,7 @@ impl Session {
                 self.phase = Phase::Ready {
                     startup,
                     skip_to_sync,
+                    activity: Activity::Idle,
                 };
                 return Ok(Step {
                     consumed: 0,
@@ -896,6 +1003,7 @@ impl Session {
             Err(error) => return fatal(out, 0, &error),
         };
         let mut skip = skip_to_sync;
+        let mut next_activity = Activity::Idle;
         let mut next = Next::Continue;
         match tag {
             // Terminate and Sync end a skip to Sync; everything else waits it out
@@ -913,45 +1021,26 @@ impl Session {
                     Ok(sql) => sql,
                     Err(error) => return fatal(out, len, &error),
                 };
-                let mut waiting = false;
-                let mut copying = false;
-                match (text(sql), &mut self.statements) {
-                    (Ok(sql), Some(statements)) => {
-                        let flow = statements.simple_query(sql, out)?;
-                        waiting = flow == Flow::Waiting;
-                        copying = flow == Flow::CopyIn;
+                let flow = match (text(sql), &mut self.statements) {
+                    (Ok(sql), Some(statements)) => statements.simple_query(sql, out)?,
+                    (Err(error), Some(statements)) => {
+                        statements.refuse(&error, out)?;
+                        Flow::Done
                     }
-                    (Err(error), Some(statements)) => statements.refuse(&error, out)?,
-                    (Ok(sql), None) => match empty_query(sql.as_bytes()) {
-                        Ok(true) => wire::message(out, b'I', |_| {})?,
-                        Ok(false) => wire::error_response(out, &not_yet())?,
-                        Err(error) => wire::error_response(out, &error)?,
-                    },
-                    (Err(error), None) => wire::error_response(out, &error)?,
-                }
-                if copying {
-                    self.copying = Some(false);
-                    self.phase = Phase::Ready {
-                        startup,
-                        skip_to_sync: skip,
-                    };
-                    return Ok(Step {
-                        consumed: len,
-                        next: Next::Continue,
-                    });
-                }
-                if waiting {
-                    self.executing = false;
-                    self.phase = Phase::Ready {
-                        startup,
-                        skip_to_sync: skip,
-                    };
-                    return Ok(Step {
-                        consumed: len,
-                        next: Next::Wait,
-                    });
-                }
-                ready_for_query(out, self.tx_status())?;
+                    (Ok(sql), None) => {
+                        match empty_query(sql.as_bytes()) {
+                            Ok(true) => wire::message(out, b'I', |_| {})?,
+                            Ok(false) => wire::error_response(out, &not_yet())?,
+                            Err(error) => wire::error_response(out, &error)?,
+                        }
+                        Flow::Done
+                    }
+                    (Err(error), None) => {
+                        wire::error_response(out, &error)?;
+                        Flow::Done
+                    }
+                };
+                next = self.settle(Origin::Query, flow, &mut skip, &mut next_activity, out)?;
             }
             b'F' => {
                 wire::error_response(out, &not_yet())?;
@@ -969,26 +1058,22 @@ impl Session {
                         Flow::Refused
                     }
                 };
-                skip = flow == Flow::Refused;
-                if flow == Flow::Waiting {
-                    self.executing = true;
-                    next = Next::Wait;
-                }
-                if flow == Flow::CopyIn {
-                    self.copying = Some(true);
-                }
+                next = self.settle(Origin::Execute, flow, &mut skip, &mut next_activity, out)?;
             }
             b'S' => {
-                match (Reader::new(body).end(), &mut self.statements) {
+                let flow = match (Reader::new(body).end(), &mut self.statements) {
                     (Ok(()), Some(statements)) => statements.sync(out)?,
                     (Err(error), Some(statements)) => {
                         statements.refuse(&error.of_statement(), out)?;
+                        Flow::Done
                     }
-                    (Ok(()), None) => {}
-                    (Err(error), None) => wire::error_response(out, &error.of_statement())?,
-                }
-                ready_for_query(out, self.tx_status())?;
-                skip = false;
+                    (Ok(()), None) => Flow::Done,
+                    (Err(error), None) => {
+                        wire::error_response(out, &error.of_statement())?;
+                        Flow::Done
+                    }
+                };
+                next = self.settle(Origin::Sync, flow, &mut skip, &mut next_activity, out)?;
             }
             b'H' => match Reader::new(body).end() {
                 Ok(()) => next = Next::Flush,
@@ -1007,6 +1092,7 @@ impl Session {
         self.phase = Phase::Ready {
             startup,
             skip_to_sync: skip,
+            activity: next_activity,
         };
         Ok(Step {
             consumed: len,
@@ -1046,6 +1132,7 @@ impl Session {
                 self.phase = Phase::Ready {
                     startup,
                     skip_to_sync: false,
+                    activity: Activity::CopyIn { extended },
                 };
                 return Ok(Step {
                     consumed: 0,
@@ -1054,8 +1141,6 @@ impl Session {
             }
             Err(error) => return fatal(out, 0, &error),
         };
-        let mut skip = false;
-        let mut next = Next::Continue;
         let reason;
         let message = match tag {
             b'd' => Some(Copy::Data(body)),
@@ -1073,6 +1158,7 @@ impl Session {
             self.phase = Phase::Ready {
                 startup,
                 skip_to_sync: false,
+                activity: Activity::CopyIn { extended },
             };
             return Ok(Step {
                 consumed: len,
@@ -1083,26 +1169,18 @@ impl Session {
             Some(statements) => statements.copy(message, out)?,
             None => Flow::Done,
         };
-        match flow {
-            Flow::CopyIn => {}
-            Flow::Waiting => {
-                // The rest of the Query waits for another session.
-                self.copying = None;
-                self.executing = false;
-                next = Next::Wait;
-            }
-            Flow::Done | Flow::Refused => {
-                self.copying = None;
-                if extended {
-                    skip = flow == Flow::Refused;
-                } else {
-                    ready_for_query(out, self.tx_status())?;
-                }
-            }
-        }
+        let origin = if extended {
+            Origin::Execute
+        } else {
+            Origin::Query
+        };
+        let mut skip = false;
+        let mut next_activity = Activity::CopyIn { extended };
+        let next = self.settle(origin, flow, &mut skip, &mut next_activity, out)?;
         self.phase = Phase::Ready {
             startup,
             skip_to_sync: skip,
+            activity: next_activity,
         };
         Ok(Step {
             consumed: len,
@@ -1112,53 +1190,140 @@ impl Session {
 
     /// Ready once the statement the Query or the Execute stopped at ([`Next::Wait`]) can run again.
     pub fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if !matches!(
+            self.phase,
+            Phase::Ready {
+                activity: Activity::Waiting(_),
+                ..
+            }
+        ) {
+            return Poll::Ready(());
+        }
         match &mut self.statements {
             Some(statements) => statements.poll_wait(cx),
             None => Poll::Ready(()),
         }
     }
 
-    /// [`Statements::wait_limits`] of the wait that just began.
+    /// [`Statements::wait_limits`] of the row-lock wait that just began; `None` outside [`Next::Wait`].
     pub fn wait_limits(&self) -> Option<WaitLimits> {
+        if !matches!(
+            self.phase,
+            Phase::Ready {
+                activity: Activity::Waiting(_),
+                ..
+            }
+        ) {
+            return None;
+        }
         self.statements.as_ref().map(|s| s.wait_limits())
     }
 
-    /// [`Statements::check_deadlock`].
+    /// [`Statements::check_deadlock`]; ignored outside [`Next::Wait`].
     pub fn check_deadlock(&mut self) -> bool {
+        if !matches!(
+            self.phase,
+            Phase::Ready {
+                activity: Activity::Waiting(_),
+                ..
+            }
+        ) {
+            return false;
+        }
         self.statements.as_mut().is_some_and(|s| s.check_deadlock())
     }
 
-    /// [`Statements::lock_timed_out`].
+    /// [`Statements::lock_timed_out`]; ignored outside [`Next::Wait`].
     pub fn lock_timed_out(&mut self) {
+        if !matches!(
+            self.phase,
+            Phase::Ready {
+                activity: Activity::Waiting(_),
+                ..
+            }
+        ) {
+            return;
+        }
         if let Some(statements) = &mut self.statements {
             statements.lock_timed_out();
         }
     }
 
-    /// Goes on with the Query or the Execute a wait stopped: its messages, and [`Next::Wait`] again if
-    /// another statement of it, or another row, waits.
+    /// Goes on with the Query or the Execute a row-lock wait stopped.
     pub fn resume(&mut self, out: &mut Vec<u8>) -> Result<Step, PgError> {
+        let phase = std::mem::replace(&mut self.phase, Phase::Closed);
+        let Phase::Ready {
+            startup,
+            mut skip_to_sync,
+            activity: Activity::Waiting(origin),
+        } = phase
+        else {
+            self.phase = phase;
+            return Ok(Step {
+                consumed: 0,
+                next: Next::Continue,
+            });
+        };
         let flow = match &mut self.statements {
             Some(statements) => statements.resume(out)?,
             None => Flow::Done,
         };
-        if flow == Flow::Waiting {
+        let mut next_activity = Activity::Idle;
+        let next = self.settle(origin, flow, &mut skip_to_sync, &mut next_activity, out)?;
+        self.phase = Phase::Ready {
+            startup,
+            skip_to_sync,
+            activity: next_activity,
+        };
+        Ok(Step { consumed: 0, next })
+    }
+
+    /// Ready once the off-thread commit ([`Next::WaitCommit`]) has finished.
+    pub fn poll_commit(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if !matches!(
+            self.phase,
+            Phase::Ready {
+                activity: Activity::Committing(_),
+                ..
+            }
+        ) {
+            return Poll::Ready(());
+        }
+        match &mut self.statements {
+            Some(statements) => statements.poll_commit(cx),
+            None => Poll::Ready(()),
+        }
+    }
+
+    /// Finishes the off-thread commit ([`Next::WaitCommit`]), emitting `CommandComplete` /
+    /// `ErrorResponse` and `ReadyForQuery` (for Simple Query / `Sync`) or resuming remaining
+    /// statements in a multi-statement Query.
+    pub fn finish_commit(&mut self, out: &mut Vec<u8>) -> Result<Step, PgError> {
+        let phase = std::mem::replace(&mut self.phase, Phase::Closed);
+        let Phase::Ready {
+            startup,
+            mut skip_to_sync,
+            activity: Activity::Committing(origin),
+        } = phase
+        else {
+            self.phase = phase;
             return Ok(Step {
                 consumed: 0,
-                next: Next::Wait,
+                next: Next::Continue,
             });
-        }
-        if !self.executing {
-            ready_for_query(out, self.tx_status())?;
-        } else if flow == Flow::Refused
-            && let Phase::Ready { skip_to_sync, .. } = &mut self.phase
-        {
-            *skip_to_sync = true;
-        }
-        Ok(Step {
-            consumed: 0,
-            next: Next::Continue,
-        })
+        };
+        let flow = match &mut self.statements {
+            Some(statements) => statements.finish_commit(out)?,
+            None => Flow::Done,
+        };
+        let mut next_activity = Activity::Idle;
+        let next = self.settle(origin, flow, &mut skip_to_sync, &mut next_activity, out)?;
+        self.phase = Phase::Ready {
+            startup,
+            skip_to_sync,
+            activity: next_activity,
+        };
+        Ok(Step { consumed: 0, next })
     }
 }
 
@@ -1200,5 +1365,227 @@ mod tests {
         assert_eq!(client_encoding("unicode"), Some("UTF8"));
         assert_eq!(client_encoding("SQL_ASCII"), Some("SQL_ASCII"));
         assert_eq!(client_encoding("LATIN1"), None);
+    }
+
+    struct StubRoles;
+
+    impl Roles for StubRoles {
+        fn role(&self, _user: &str) -> Option<Role> {
+            None
+        }
+    }
+
+    /// Minimal `Statements` test double driving explicit `Flow::Committing` / `Flow::Waiting`
+    /// transitions without an engine or OS threads.
+    struct StubStatements {
+        status: TxStatus,
+        next_query: Flow,
+        next_extended: Flow,
+        next_sync: Flow,
+        next_copy: Flow,
+        next_resume: Flow,
+        next_finish_commit: Flow,
+        commit_ready: bool,
+        deadlock_calls: usize,
+        lock_timeout_calls: usize,
+    }
+
+    impl Default for StubStatements {
+        fn default() -> Self {
+            Self {
+                status: TxStatus::Idle,
+                next_query: Flow::Done,
+                next_extended: Flow::Done,
+                next_sync: Flow::Done,
+                next_copy: Flow::Done,
+                next_resume: Flow::Done,
+                next_finish_commit: Flow::Done,
+                commit_ready: false,
+                deadlock_calls: 0,
+                lock_timeout_calls: 0,
+            }
+        }
+    }
+
+    impl Statements for StubStatements {
+        fn status(&self) -> TxStatus {
+            self.status
+        }
+
+        fn simple_query(&mut self, _sql: &str, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+            Ok(self.next_query)
+        }
+
+        fn poll_wait(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+
+        fn wait_limits(&self) -> WaitLimits {
+            WaitLimits {
+                deadlock: Duration::from_millis(1),
+                lock: Some(Duration::from_millis(1)),
+            }
+        }
+
+        fn check_deadlock(&mut self) -> bool {
+            self.deadlock_calls += 1;
+            true
+        }
+
+        fn lock_timed_out(&mut self) {
+            self.lock_timeout_calls += 1;
+        }
+
+        fn resume(&mut self, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+            Ok(self.next_resume)
+        }
+
+        fn poll_commit(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+            if self.commit_ready {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn finish_commit(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+            wire::message(out, b'C', |buf| wire::put_cstr(buf, b"COMMIT"))?;
+            Ok(self.next_finish_commit)
+        }
+
+        fn extended(&mut self, _message: Message<'_>, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+            Ok(self.next_extended)
+        }
+
+        fn copy(&mut self, _message: Copy<'_>, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+            Ok(self.next_copy)
+        }
+
+        fn sync(&mut self, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+            Ok(self.next_sync)
+        }
+
+        fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
+            wire::error_response(out, error)
+        }
+    }
+
+    fn ready_session(statements: StubStatements) -> Session {
+        let mut session = Session::new(
+            Config {
+                tls: None,
+                time_zone: "UTC".to_owned(),
+                mock_nonce: [0; 32],
+            },
+            Seed {
+                process_id: 1,
+                cancel_key: [1; 32],
+                scram_nonce: [2; scram::RAW_NONCE_LEN],
+            },
+        );
+        session.statements = Some(Box::new(statements));
+        session.phase = Phase::Ready {
+            startup: Startup {
+                version: PROTOCOL_3_2,
+                user: "ada".to_owned(),
+                database: "ada".to_owned(),
+                application_name: String::new(),
+                client_encoding: "UTF8",
+                options: Vec::new(),
+            },
+            skip_to_sync: false,
+            activity: Activity::Idle,
+        };
+        session
+    }
+
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut buf = vec![tag];
+        buf.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
+        buf.extend_from_slice(body);
+        buf
+    }
+
+    #[test]
+    fn wait_commit_isolates_lock_timers_and_defers_ready_for_query() {
+        let mut session = ready_session(StubStatements {
+            next_query: Flow::Committing,
+            next_sync: Flow::Committing,
+            next_extended: Flow::Committing,
+            ..StubStatements::default()
+        });
+        let mut out = Vec::new();
+        let query = frame(b'Q', b"COMMIT\0");
+        let step = session.step(&query, &StubRoles, &mut out).unwrap();
+        assert_eq!(step.consumed, query.len());
+        assert_eq!(step.next, Next::WaitCommit);
+        assert!(out.is_empty(), "ReadyForQuery must wait for finish_commit");
+
+        // Lock and deadlock timers must never inspect or cancel a WaitCommit state.
+        assert_eq!(session.wait_limits(), None);
+        assert!(!session.check_deadlock());
+        session.lock_timed_out();
+
+        // Premature step() during WaitCommit must consume nothing and remain in WaitCommit.
+        let again = session
+            .step(&frame(b'Q', b"SELECT 1\0"), &StubRoles, &mut out)
+            .unwrap();
+        assert_eq!(again.consumed, 0);
+        assert_eq!(again.next, Next::WaitCommit);
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert_eq!(session.poll_commit(&mut cx), Poll::Pending);
+
+        let finished = session.finish_commit(&mut out).unwrap();
+        assert_eq!(finished.next, Next::Continue);
+        assert_eq!(out[0], b'C');
+        assert_eq!(&out[out.len() - 6..], b"Z\x00\x00\x00\x05I");
+
+        // Extended Sync suspending on Flow::Committing defers ReadyForQuery until finish_commit.
+        out.clear();
+        let sync = frame(b'S', b"");
+        let step = session.step(&sync, &StubRoles, &mut out).unwrap();
+        assert_eq!(step.next, Next::WaitCommit);
+        assert!(out.is_empty());
+        let finished = session.finish_commit(&mut out).unwrap();
+        assert_eq!(finished.next, Next::Continue);
+        assert_eq!(&out[out.len() - 6..], b"Z\x00\x00\x00\x05I");
+
+        // Extended Execute committing emits no ReadyForQuery after finish_commit.
+        out.clear();
+        let exec = frame(b'E', &[0, 0, 0, 0, 0]);
+        let step = session.step(&exec, &StubRoles, &mut out).unwrap();
+        assert_eq!(step.next, Next::WaitCommit);
+        let finished = session.finish_commit(&mut out).unwrap();
+        assert_eq!(finished.next, Next::Continue);
+        assert!(!out.windows(6).any(|w| w == b"Z\x00\x00\x00\x05I"));
+    }
+
+    #[test]
+    fn session_transitions_cleanly_between_wait_and_wait_commit() {
+        // Wait -> resume -> WaitCommit -> finish_commit -> Waiting -> resume -> Done.
+        let mut session = ready_session(StubStatements {
+            next_query: Flow::Waiting,
+            next_resume: Flow::Committing,
+            next_finish_commit: Flow::Waiting,
+            ..StubStatements::default()
+        });
+        let mut out = Vec::new();
+        let query = frame(b'Q', b"UPDATE t SET v = 1; COMMIT; UPDATE t SET v = 2\0");
+        assert_eq!(
+            session.step(&query, &StubRoles, &mut out).unwrap().next,
+            Next::Wait
+        );
+        assert!(session.wait_limits().is_some());
+        assert_eq!(session.resume(&mut out).unwrap().next, Next::WaitCommit);
+        assert_eq!(session.wait_limits(), None);
+        assert_eq!(session.finish_commit(&mut out).unwrap().next, Next::Wait);
+        assert!(session.wait_limits().is_some());
+
+        // Calling finish_commit out of state must not close the session.
+        let noop = session.finish_commit(&mut out).unwrap();
+        assert_eq!(noop.next, Next::Continue);
+        assert!(session.startup().is_some());
+        assert!(session.wait_limits().is_some());
     }
 }
