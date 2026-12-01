@@ -7546,4 +7546,34 @@ mod tests {
         }
         assert_eq!(room.held(), as_u64(cache.resident()));
     }
+
+    /// W3C-2a r8, CLAUDE.md §2: a granule kept for a generation made after a copy's live
+    /// generations were read (as a rebuild racing [`Cache::keep_live`] makes one), then
+    /// `keep_live`. Expect: that generation's granule still kept, and the source holding exactly
+    /// what the cache keeps.
+    #[test]
+    fn w3c2a_keep_live_keeps_a_generation_newer_than_the_ones_it_read() {
+        let db = Database::open(Arc::new(Simulated::new(47, 1).unwrap()), 2_000, 1, cmp).unwrap();
+        let feed = Arc::new(Feed::new(
+            0,
+            crate::storage::versioned::memory::capped(u64::MAX),
+            Box::new(|| 0),
+        ));
+        db.keep_columns(feed.clone()).unwrap();
+        let copy = Columns::<Packed>::new(feed, crate::storage::versioned::memory::machine());
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        db.put(&mut d, &mut t, 0, &1u32.to_be_bytes(), &[1; 8])
+            .unwrap();
+        db.commit(t, &mut d, db.lane(), false).unwrap();
+        rebuild(&db, &copy);
+        let newer = super::super::next_generation();
+        let room = Arc::new(crate::storage::versioned::memory::Capped::new(u64::MAX));
+        let cache = Cache::new(room.clone());
+        let g = Granule::build(&four_column_rows(), &Records, &Wanted::of([0])).unwrap();
+        assert!(cache.put(newer, &[newer], 1, 0, Arc::new(g)));
+        cache.keep_live(&copy);
+        assert!(cache.get(newer, 0).is_some());
+        assert_eq!(room.held(), as_u64(cache.resident()));
+    }
 }
