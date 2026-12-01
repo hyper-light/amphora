@@ -30,7 +30,7 @@ use crate::storage::buffer_pool::BufferPool;
 use crate::storage::optimistic_pages::{Frames, SharedPageReads};
 use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, RwLock, Weak};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
@@ -171,11 +171,16 @@ impl Entry {
         }
     }
 
+    /// Promotes or refreshes an entry on hit (`* -> ENTRY_PROMOTED_HOT`). Returns `true` strictly
+    /// on the single transition from a trial state (`ENTRY_ON_TRIAL` or `ENTRY_ON_SCAN_TRIAL`)
+    /// into `ENTRY_PROMOTED_HOT`, so concurrent read-lock hits count each promotion once.
     #[inline]
-    fn mark_hit(&self) {
-        if self.state.load(Ordering::Relaxed) != ENTRY_PROMOTED_HOT {
-            self.state.store(ENTRY_PROMOTED_HOT, Ordering::Relaxed);
+    fn mark_hit(&self) -> bool {
+        if self.state.load(Ordering::Relaxed) == ENTRY_PROMOTED_HOT {
+            return false;
         }
+        let prev = self.state.swap(ENTRY_PROMOTED_HOT, Ordering::Relaxed);
+        matches!(prev, ENTRY_ON_TRIAL | ENTRY_ON_SCAN_TRIAL)
     }
 
     #[inline]
@@ -462,8 +467,6 @@ impl<K: Copy + Eq + std::hash::Hash> IndexedFifo<K> {
 
     #[cfg(test)]
     fn assert_invariants(&self) {
-        use rustc_hash::FxHashSet;
-
         assert_eq!(
             self.index.len() + self.free_slots.len(),
             self.nodes.len(),
@@ -514,11 +517,12 @@ impl<K: Copy + Eq + std::hash::Hash> IndexedFifo<K> {
 }
 
 /// Cached WAL `(generation, frame)` version(s) currently resident in `Shard::map` for a single
-/// `(file, page)`. Holds one version inline on the common path and promotes to a list only when
-/// multiple snapshot versions coexist concurrently.
+/// `(file, page)`. Holds one version inline on the common path with zero heap allocation and
+/// promotes to a boxed hash set for O(1) insertion and removal when multiple snapshot versions
+/// coexist concurrently.
 enum PageFrames {
     One((u32, u64)),
-    Many(Vec<(u32, u64)>),
+    Many(Box<FxHashSet<(u32, u64)>>),
 }
 
 impl PageFrames {
@@ -526,14 +530,14 @@ impl PageFrames {
         match self {
             Self::One(existing) => {
                 if *existing != version {
-                    let prev = *existing;
-                    *self = Self::Many(vec![prev, version]);
+                    let mut set = FxHashSet::default();
+                    set.insert(*existing);
+                    set.insert(version);
+                    *self = Self::Many(Box::new(set));
                 }
             }
-            Self::Many(list) => {
-                if !list.contains(&version) {
-                    list.push(version);
-                }
+            Self::Many(set) => {
+                set.insert(version);
             }
         }
     }
@@ -542,15 +546,17 @@ impl PageFrames {
     fn remove(&mut self, version: (u32, u64)) -> bool {
         match self {
             Self::One(existing) => *existing == version,
-            Self::Many(list) => {
-                if let Some(pos) = list.iter().position(|v| *v == version) {
-                    list.swap_remove(pos);
-                }
-                if list.is_empty() {
+            Self::Many(set) => {
+                set.remove(&version);
+                if set.is_empty() {
                     true
                 } else {
-                    if let [only] = list.as_slice() {
-                        *self = Self::One(*only);
+                    if set.len() == 1 {
+                        if let Some(&only) = set.iter().next() {
+                            *self = Self::One(only);
+                        }
+                    } else if set.len().saturating_mul(4) < set.capacity() {
+                        set.shrink_to_fit();
                     }
                     false
                 }
@@ -565,8 +571,8 @@ impl PageFrames {
                     out.push(*v);
                 }
             }
-            Self::Many(list) => {
-                for &v in list {
+            Self::Many(set) => {
+                for &v in set.iter() {
                     if frame_is_older(v, newer) {
                         out.push(v);
                     }
@@ -582,8 +588,8 @@ impl PageFrames {
                     out.push(*v);
                 }
             }
-            Self::Many(list) => {
-                for &v in list {
+            Self::Many(set) => {
+                for &v in set.iter() {
                     if matches(v) {
                         out.push(v);
                     }
@@ -596,7 +602,7 @@ impl PageFrames {
     fn len(&self) -> usize {
         match self {
             Self::One(_) => 1,
-            Self::Many(list) => list.len(),
+            Self::Many(set) => set.len(),
         }
     }
 }
@@ -628,9 +634,38 @@ struct Shard {
     /// leaving its ghost, once the reader's window of first misses has passed it
     /// ([`SharedPages::admit_and_insert`]). Every key here is resident in `map`.
     trial: IndexedFifo<Key>,
+    /// Exact count of entries in `map` currently in a promoted state (`ENTRY_PROMOTED_COLD` or
+    /// `ENTRY_PROMOTED_HOT`). Updated on promoted inserts, on the single `swap` that moves a trial
+    /// entry to `ENTRY_PROMOTED_HOT` (including concurrent hits under the shard read lock), and
+    /// on promoted removals.
+    promoted: AtomicUsize,
 }
 
 impl Shard {
+    #[inline]
+    fn mark_entry_hit(&self, entry: &Entry) {
+        if entry.mark_hit() {
+            self.promoted.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn promoted_len(&self) -> usize {
+        self.promoted.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn increment_promoted(&mut self) {
+        let next = self.promoted.load(Ordering::Relaxed).saturating_add(1);
+        self.promoted.store(next, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn decrement_promoted(&mut self) {
+        let next = self.promoted.load(Ordering::Relaxed).saturating_sub(1);
+        self.promoted.store(next, Ordering::Relaxed);
+    }
+
     /// Whether an image of `need` bytes fits under `limit` pages and `most` bytes without
     /// evicting anything.
     #[inline]
@@ -723,7 +758,18 @@ impl Shard {
         };
         *place = Some(key);
         self.bytes = self.bytes.saturating_add(need);
-        self.map.insert(key, Entry::new(buffer, at, placement));
+        let is_promoted = matches!(
+            placement,
+            EntryPlacement::PromotedCold | EntryPlacement::PromotedHot
+        );
+        if let Some(old) = self.map.insert(key, Entry::new(buffer, at, placement)) {
+            if !old.is_on_trial() {
+                self.decrement_promoted();
+            }
+        }
+        if is_promoted {
+            self.increment_promoted();
+        }
         if let Version::Frame { generation, frame } = key.version {
             self.latest_frame
                 .entry((key.file, key.page))
@@ -1111,7 +1157,7 @@ impl SharedPages {
             let shard = cell.shard.read();
             match shard.map.get(key) {
                 Some(entry) if entry.buffer.len() == dest.len() => {
-                    entry.mark_hit();
+                    shard.mark_entry_hit(entry);
                     dest.copy_from_slice(entry.buffer.as_slice());
                     // Offered under the shard's lock, while the pool keeps it (a forget clears
                     // the frame after taking the lock).
@@ -1151,7 +1197,7 @@ impl SharedPages {
         let found = {
             let shard = cell.shard.read();
             shard.map.get(key).map(|entry| {
-                entry.mark_hit();
+                shard.mark_entry_hit(entry);
                 entry.buffer.clone()
             })
         };
@@ -1164,7 +1210,7 @@ impl SharedPages {
     /// `ENTRY_PROMOTED_COLD` entry only when `Arc::strong_count == 1` (no live connection cache
     /// holds the buffer; Decision 42), leaving its ghost.
     fn passive_clock_age_step(shard: &mut Shard, trial_limit: usize) {
-        let promoted = shard.map.len().saturating_sub(shard.trial.len());
+        let promoted = shard.promoted_len();
         if promoted <= trial_limit || shard.ring.is_empty() {
             return;
         }
@@ -1225,7 +1271,7 @@ impl SharedPages {
         let page = (key.file, key.page);
         let mut shard = cell.shard.write();
         if let Some(entry) = shard.map.get(&key) {
-            entry.mark_hit();
+            shard.mark_entry_hit(entry);
             shard.ghosts.remove(&page);
             return false;
         }
@@ -1345,7 +1391,7 @@ impl SharedPages {
         let need = buffer.len();
         let mut shard = cell.shard.write();
         if let Some(entry) = shard.map.get(&key) {
-            entry.mark_hit();
+            shard.mark_entry_hit(entry);
             return;
         }
         let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
@@ -1566,6 +1612,9 @@ impl SharedPages {
         let Some(entry) = shard.map.remove(key) else {
             return false;
         };
+        if !entry.is_on_trial() {
+            shard.decrement_promoted();
+        }
         shard.bytes = shard.bytes.saturating_sub(entry.buffer.len());
         shard.trial.remove(key);
         if let Version::Frame { generation, frame } = key.version {
@@ -2039,10 +2088,27 @@ mod tests {
                 assert!(shard.trial.is_empty(), "empty shard must have empty trial");
             }
             let mut frame_keys = 0usize;
+            let mut actual_promoted = 0usize;
             for (key, entry) in &shard.map {
                 assert_eq!(shard.ring.get(entry.at), Some(&Some(*key)));
+                if !entry.is_on_trial() {
+                    actual_promoted += 1;
+                }
                 if let Version::Frame { .. } = key.version {
                     frame_keys += 1;
+                }
+            }
+            assert_eq!(
+                shard.promoted_len(),
+                actual_promoted,
+                "shard promoted count must exactly match promoted entries in map"
+            );
+            for frames in shard.latest_frame.values() {
+                if let PageFrames::Many(set) = frames {
+                    assert!(
+                        set.len() >= 2,
+                        "PageFrames::Many must demote to One when fewer than 2 versions remain"
+                    );
                 }
             }
             let tracked_frames: usize = shard.latest_frame.values().map(PageFrames::len).sum();
@@ -3468,5 +3534,168 @@ mod tests {
             "concurrent hit on live scan-trial page must still promote it"
         );
         assert_shard_invariants(&pool);
+    }
+
+    /// W3E-3b R2 (P3 #1 — `promotion_count`, `no-implicit-states`): passive CLOCK aging must count
+    /// promoted entries exactly once upon trial->promoted transition (even while the promoted key
+    /// still sits in `trial` FIFO), across both `take_count` and `copy_into`, both `Normal` and
+    /// `Scan` trial placements, concurrent multi-thread hits, and removals.
+    #[test]
+    fn w3e3b_r2_promoted_count_tracks_trial_hits_both_sides_of_threshold_and_concurrent_hits() {
+        let s0 = |i: u64| file(i * SHARDS as u64);
+
+        // Both sides of per-shard `trial_limit == 1` (`window == 64`):
+        // - Without hit on trial entry `s0(2)`: promoted == 1 <= 1 -> cold hand slot `s0(1)` stays.
+        // - With hit (`take_count` or `copy_into`) on trial entry `s0(2)` (Normal or Scan):
+        //   promoted == 2 > 1 even before `trial` drains -> next Normal miss evicts `s0(1)`.
+        for use_copy in [false, true] {
+            for hint in [ReadHint::Normal, ReadHint::Scan] {
+                for hit in [false, true] {
+                    let pool = SharedPages::with_reads(64 * 16, SharedPageReads::Locked);
+                    pool.insert(s0(1), buffer(1));
+                    assert!(pool.admit_and_insert_with_hint(s0(2), buffer(2), SHARDS, hint));
+                    if hit {
+                        if use_copy {
+                            let mut out = vec![0u8; 4096];
+                            assert!(pool.copy_into(&s0(2), &mut out));
+                            assert_eq!(out[0], 2);
+                        } else {
+                            assert_eq!(pool.take_count(&s0(2)).unwrap().as_slice()[0], 2);
+                        }
+                    }
+                    assert!(pool.admit_and_insert_with_hint(
+                        s0(3),
+                        buffer(3),
+                        SHARDS,
+                        ReadHint::Normal
+                    ));
+                    assert_eq!(
+                        pool.take_count(&s0(1)).is_some(),
+                        !hit,
+                        "use_copy={use_copy} hint={hint:?} hit={hit}: cold slot residency mismatch"
+                    );
+                    assert_shard_invariants(&pool);
+                }
+            }
+        }
+
+        // Concurrent hits via `take_count` and `copy_into` on the same trial entry must increment
+        // `shard.promoted` by strictly 1 (never double-counted), and removing the entry decrements
+        // it back to 0.
+        for use_copy in [false, true] {
+            let pool = Arc::new(SharedPages::with_reads(64 * 16, SharedPageReads::Locked));
+            assert!(pool.admit_and_insert_with_hint(s0(10), buffer(10), SHARDS, ReadHint::Normal));
+            assert_eq!(pool.shards[0].shard.read().promoted_len(), 0);
+            let threads = 8usize;
+            let barrier = Arc::new(std::sync::Barrier::new(threads));
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    let pool = Arc::clone(&pool);
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        if use_copy {
+                            let mut out = vec![0u8; 4096];
+                            assert!(pool.copy_into(&s0(10), &mut out));
+                            assert_eq!(out[0], 10);
+                        } else {
+                            assert_eq!(pool.take_count(&s0(10)).unwrap().as_slice()[0], 10);
+                        }
+                    });
+                }
+            });
+            assert_eq!(
+                pool.shards[0].shard.read().promoted_len(),
+                1,
+                "concurrent hits must count a single trial->promoted transition once"
+            );
+            assert_shard_invariants(&pool);
+            pool.forget_key(&s0(10));
+            assert_eq!(pool.shards[0].shard.read().promoted_len(), 0);
+            assert_shard_invariants(&pool);
+        }
+    }
+
+    /// W3E-3b R2 (P3 #2 — `versions`, `data-structures-first`): `PageFrames` keeps a zero-alloc
+    /// inline `One` variant (`<= 24` bytes) and an indexed `Many` set for O(1) multi-version
+    /// insertion/removal under passive CLOCK eviction, demoting back to `One` when one version
+    /// remains and contracting sparse capacity per Cormen §17.4.
+    #[test]
+    fn w3e3b_r2_page_frames_indexed_multi_version_removal_demotion_and_contraction() {
+        assert!(
+            std::mem::size_of::<PageFrames>() <= 24,
+            "PageFrames grew past 24 bytes: {}",
+            std::mem::size_of::<PageFrames>()
+        );
+
+        let mut frames = PageFrames::One((1, 1));
+        // Duplicate insert keeps inline `One`.
+        frames.insert((1, 1));
+        assert!(matches!(frames, PageFrames::One((1, 1))));
+        // Distinct version promotes to indexed `Many`.
+        for i in 2..=128u64 {
+            frames.insert((1, i));
+        }
+        let peak_cap = match &frames {
+            PageFrames::Many(set) => set.capacity(),
+            PageFrames::One(_) => panic!("expected PageFrames::Many"),
+        };
+        assert_eq!(frames.len(), 128);
+        // Removing versions shrinks sparse capacity once live entries drop below 1/4 of capacity.
+        for i in 1..=120u64 {
+            assert!(!frames.remove((1, i)));
+        }
+        let shrunk_cap = match &frames {
+            PageFrames::Many(set) => set.capacity(),
+            PageFrames::One(_) => panic!("expected PageFrames::Many with 8 versions"),
+        };
+        assert!(
+            shrunk_cap < peak_cap,
+            "PageFrames::Many capacity did not contract: {shrunk_cap} vs peak {peak_cap}"
+        );
+        // Removing down to 1 version demotes back to inline `One`.
+        for i in 121..=127u64 {
+            assert!(!frames.remove((1, i)));
+        }
+        assert!(matches!(frames, PageFrames::One((1, 128))));
+        assert!(frames.remove((1, 128)));
+
+        // End-to-end passive CLOCK eviction across 8, 32, and 128 WAL versions of one page.
+        for versions in [8u64, 32, 128] {
+            let pool =
+                SharedPages::with_reads(SHARDS * (versions as usize + 2), SharedPageReads::Locked);
+            let frame_key = |i: u64| Key {
+                file: 0,
+                page: SHARDS as u64,
+                version: Version::Frame {
+                    generation: 1,
+                    frame: i + 1,
+                },
+            };
+            for i in 0..versions {
+                pool.insert(frame_key(i), buffer(i as u8));
+            }
+            assert_eq!(pool.len(), versions as usize);
+            for i in 0..versions / 2 {
+                let new_key = Key {
+                    file: 0,
+                    page: (2 + i) * SHARDS as u64,
+                    version: Version::File,
+                };
+                assert!(pool.admit_and_insert(new_key, buffer(0), SHARDS));
+                assert!(
+                    pool.take_count(&frame_key(i)).is_none(),
+                    "versions={versions}: frame {} was not evicted",
+                    i + 1
+                );
+            }
+            assert_eq!(
+                pool.take_count(&frame_key(versions / 2))
+                    .unwrap()
+                    .as_slice()[0],
+                (versions / 2) as u8
+            );
+            assert_shard_invariants(&pool);
+        }
     }
 }

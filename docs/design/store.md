@@ -163,6 +163,15 @@ against 248 MB. Loads before the runs 1.3–6.4 (the K0 runs' own load included)
 read slower than from the system's cache. Its memory, 8 MiB a reader, is the case for one cache all
 readers share.
 
+**Amendment (2026-12-01, W3E-3b, AC-MB.1.2): shared readers and checkpointers keep `CacheSize::MIN` (200 pages, 800 KiB).**
+With `SharedPages` (decisions 20 and 42) serving as the zero-copy L2 cache across connections, per-connection private L1 caches no longer need to hold 2,000 pages each:
+- **Writer (`WRITER_PAGES`):** 1,024 pages (4 MiB), unchanged.
+- **Unshared reader (`READER_PAGES`, `Sharing::Off` or fallback when `Database::share_pages_in` declines):** 2,000 pages (8 MiB), unchanged.
+- **Shared reader (`SHARED_READER_PAGES`, `Sharing::Process` or `Sharing::Pool`):** `CacheSize::MIN` = 200 pages (800 KiB, the engine's structural minimum in `crates/engine/storage/page_cache.rs`), chosen dynamically from live pool attachment (`Db::reader_pages`, `Db::reader`, `Db::opener`).
+- **Background checkpointer (`CHECKPOINTER_PAGES`):** `CacheSize::MIN` = 200 pages (800 KiB), even under `Sharing::Off`, via `Db::checkpointer`, `Db::checkpointer_opener`, `Engine::checkpointer_opener`, and `Store`'s default checkpointer path (covering both direct `Db` engines and custom `Engine` adapters wrapping `Db`, without concrete `Any` downcasting).
+- **Standalone `Store` reader concurrency (`store::reader_room_for`, `Config::for_engine`, `Store::start`):** derives default memory-limited concurrency from the engine's effective private reader cache size (`200` pages when shared: e.g. 40 readers in a 32 MiB quarter-share of 128 MiB memory and 20 at the 16 MiB floor; `2,000` pages when unshared: 4 and 2 respectively). `store::reader_room` preserves the unshared 2,000-page calculation and explicit `Config::readers` overrides remain untouched.
+- **Shared pool admission and aging (`crates/engine/storage/shared_pages.rs`):** `ReadHint::Scan` keeps sequential scan misses past a connection's private cache capacity inside the trial window without promoting from or polluting `ghosts` or aging promoted pages (PostgreSQL `BAS_BULKREAD` principle); `Shard::promoted` tracks exact promoted entry counts across concurrent read-lock hits for O(1) passive CLOCK aging; `PageFrames::Many(Box<FxHashSet<(u32, u64)>>)` keeps O(1) multi-version WAL frame tracking alongside the zero-alloc `PageFrames::One` fast path; and sparse shards contract below 1/4 occupancy (Cormen §17.4).
+
 ## 6. One flusher
 
 **Decision.** One flusher thread (`Config::flushers`), though the store can run more.

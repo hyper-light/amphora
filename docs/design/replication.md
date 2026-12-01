@@ -1643,6 +1643,26 @@ decision changes: readers hold no descriptor and charge none, their pages are ch
 past either waits to its deadline. Where `CONNECTION_MAX` is named above, read the budget's bound. AC-T1.10.L2 and
 T-T1.10.L8 say so; the test sets a budget of its own (6) and holds six readers out, the seventh waiting.
 
+**Amendment (2026-12-01, W3E-3b, AC-MB.1.2): shared readers charge their effective 200-page cache.**
+When a replica's database is attached to a `SharedPages` pool (`Sharing::Process` or `Sharing::Pool`; store.md,
+decision 5 amendment and decision 46), each reader opened via `Machine::reader()` (`Db::opener()`) keeps
+`db::SHARED_READER_PAGES` (`CacheSize::MIN` = 200 pages, 800 KiB) instead of `db::READER_PAGES` (2,000 pages, 8 MiB).
+`Local::with` queries live pool attachment through `Db::reader_pages_probe()` (captured from the replica's flushing
+connection in `Flushing::start`, which also caps its checkpointer connection at `db::CHECKPOINTER_PAGES` = 200 pages)
+before calling `account.pool.charge(pages)`:
+- **Shared replica (`SharedPages` attached):** charges 200 pages (800 KiB) per reader. Under the same quarter-of-memory
+  process pool (`db::process_pages()`), the derived reader budget scales 10x: up to 5,242 readers on a 16 GiB machine
+  (4 GiB pool), 327 where the system does not report memory (256 MiB fallback pool), and 20 at the 16 MiB floor (4,032
+  chargeable pages, up from 2).
+- **Unshared fallback (`Sharing::Off`, packed logs, or databases where `share_pages_in` declined):** continues to
+  charge `db::READER_PAGES` (2,000 pages, 8 MiB) per reader.
+- **Late sharing attachment:** if `Db::share_pages_in` attaches a pool later, already-open idle readers retain their
+  original 2,000-page charge until closed, while newly opened readers charge and size to 200 pages.
+- **Evidence:** `database::replicated::tests::local_readers_charge_effective_shared_200_pages_and_preserve_unshared_2000_pages`
+  verifies `SELECT 1` succeeds on a `Sharing::Process` replica with strictly 200 chargeable pages free, unshared
+  fallback still refuses at 200 and 1,999 free pages and succeeds at 2,000, and late `share_pages_in` lowers new
+  reader charges from 2,000 to 200.
+
 ## A replica's database log: copied, bounded, and flushed off the owner (2026-11-09)
 
 Amphora goals 7582f00a and aa81fbbf, one design because both are the replica's database-log I/O. Requirements:

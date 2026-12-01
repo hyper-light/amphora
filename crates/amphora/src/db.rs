@@ -3,6 +3,7 @@
 //! writer do with it ([`Db::flusher`], [`Db::checkpoint`], [`Db::restart_log`]). An engine on Turso
 //! keeps a [`Db`] for its writer and gives readers their own.
 
+use std::cell::Cell;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,6 +125,60 @@ fn reader_cache_pages(conn: &Connection) -> i64 {
     } else {
         READER_PAGES
     }
+}
+
+#[derive(Clone, Copy)]
+struct StoreCheckpointerScope {
+    active: bool,
+    reader_pages: Option<i64>,
+}
+
+thread_local! {
+    static STORE_CHECKPOINTER: Cell<StoreCheckpointerScope> = const {
+        Cell::new(StoreCheckpointerScope {
+            active: false,
+            reader_pages: None,
+        })
+    };
+}
+
+/// Runs `f` while opening a store's default checkpointer connection (when an engine does not
+/// supply [`crate::store::Engine::checkpointer_opener`]). Any [`Db::opener`] invoked synchronously
+/// inside `f` sizes that connection to [`CHECKPOINTER_PAGES`] and reports its effective ordinary
+/// reader cache size (`SHARED_READER_PAGES` when shared, else `READER_PAGES`).
+pub(crate) fn open_store_checkpointer<R>(
+    f: impl FnOnce() -> anyhow::Result<R>,
+) -> (anyhow::Result<R>, Option<i64>) {
+    struct Reset(StoreCheckpointerScope);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STORE_CHECKPOINTER.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = STORE_CHECKPOINTER.with(|cell| {
+        cell.replace(StoreCheckpointerScope {
+            active: true,
+            reader_pages: None,
+        })
+    });
+    let _reset = Reset(prev);
+    let opened = f();
+    let observed = STORE_CHECKPOINTER.with(|cell| cell.get().reader_pages);
+    (opened, observed)
+}
+
+fn record_store_checkpointer_open(effective_reader_pages: i64) -> bool {
+    STORE_CHECKPOINTER.with(|cell| {
+        let mut scope = cell.get();
+        if !scope.active {
+            return false;
+        }
+        scope.reader_pages = Some(scope.reader_pages.map_or(effective_reader_pages, |prev| {
+            prev.max(effective_reader_pages)
+        }));
+        cell.set(scope);
+        true
+    })
 }
 
 /// A connection of `db`. A statement of it that finds the database busy (another connection
@@ -590,6 +645,30 @@ impl Db {
         Ok(peer)
     }
 
+    /// Effective private page-cache size in pages for a new reader opened on this database right
+    /// now: [`SHARED_READER_PAGES`] when attached to a [`SharedPages`] pool, else
+    /// [`READER_PAGES`].
+    #[must_use]
+    pub fn reader_pages(&self) -> i64 {
+        reader_cache_pages(&self.conn)
+    }
+
+    /// Queries [`Db::reader_pages`] dynamically from any thread without opening a connection or
+    /// extending the database handle's lifetime. Reflects late [`Db::share_pages_in`] attachment.
+    pub(crate) fn reader_pages_probe(&self) -> Arc<dyn Fn() -> i64 + Send + Sync> {
+        let db_file = Arc::downgrade(&self.conn.get_pager().db_file);
+        Arc::new(move || {
+            if db_file
+                .upgrade()
+                .is_some_and(|file| file.shared_pages().is_some())
+            {
+                SHARED_READER_PAGES
+            } else {
+                READER_PAGES
+            }
+        })
+    }
+
     /// Another connection on the same database, for reading: each read sees what was committed
     /// before it. Uses [`SHARED_READER_PAGES`] when `SharedPages` is attached, else
     /// [`READER_PAGES`].
@@ -603,9 +682,7 @@ impl Db {
         self.open_peer(Some(CHECKPOINTER_PAGES))
     }
 
-    /// Opens readers on this database from any thread.
-    #[must_use]
-    pub fn opener(&self) -> Opener<Self> {
+    fn peer_opener(&self, fixed_pages: Option<i64>) -> Opener<Self> {
         let held = EngineHandles {
             io: self.io.clone(),
             db: self.db.clone(),
@@ -630,9 +707,33 @@ impl Db {
                 backup: None,
                 lock: None,
             };
-            r.keep_pages(reader_cache_pages(&r.conn))?;
+            let keep = match fixed_pages {
+                Some(pages) => pages,
+                None => {
+                    let effective = reader_cache_pages(&r.conn);
+                    if record_store_checkpointer_open(effective) {
+                        CHECKPOINTER_PAGES
+                    } else {
+                        effective
+                    }
+                }
+            };
+            r.keep_pages(keep)?;
             Ok(r)
         })
+    }
+
+    /// Opens readers on this database from any thread.
+    #[must_use]
+    pub fn opener(&self) -> Opener<Self> {
+        self.peer_opener(None)
+    }
+
+    /// Opens background checkpointer connections on this database from any thread, always sized to
+    /// [`CHECKPOINTER_PAGES`].
+    #[must_use]
+    pub fn checkpointer_opener(&self) -> Opener<Self> {
+        self.peer_opener(Some(CHECKPOINTER_PAGES))
     }
 
     /// Flushes the log, through the file its writes go to: what was committed before the flush
@@ -3231,5 +3332,38 @@ mod tests {
             "20 LIKE scans promoted {} pages in SharedPages (expected <= 512)",
             pool.len()
         );
+    }
+
+    /// W3E-3b R2: `Db::reader_pages()`, `Db::reader_pages_probe()`, and `Db::checkpointer_opener()`
+    /// track live `SharedPages` attachment (including late `share_pages_in`), while
+    /// `checkpointer_opener()` always sizes to `CHECKPOINTER_PAGES`.
+    #[test]
+    fn w3e3b_r2_reader_pages_probe_and_checkpointer_opener() {
+        let dir = tempfile::tempdir().unwrap();
+        let unshared = Db::open(&dir.path().join("off.db")).unwrap();
+        let probe = unshared.reader_pages_probe();
+        assert_eq!(unshared.reader_pages(), READER_PAGES);
+        assert_eq!(probe(), READER_PAGES);
+        assert_eq!(
+            unshared.checkpointer_opener()()
+                .unwrap()
+                .cache_pages()
+                .unwrap(),
+            CHECKPOINTER_PAGES
+        );
+
+        let pool = Arc::new(SharedPages::new(4096));
+        unshared.share_pages_in(&pool).unwrap();
+        assert_eq!(unshared.reader_pages(), SHARED_READER_PAGES);
+        assert_eq!(probe(), SHARED_READER_PAGES);
+        assert_eq!(
+            unshared.checkpointer_opener()()
+                .unwrap()
+                .cache_pages()
+                .unwrap(),
+            CHECKPOINTER_PAGES
+        );
+        drop(unshared);
+        assert_eq!(probe(), READER_PAGES);
     }
 }

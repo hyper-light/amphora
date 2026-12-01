@@ -485,10 +485,18 @@ struct Closed {
 /// budget; one given back waits in the process's account for the next read (replication.md, "A
 /// replica's local readers bounded by derivation"). While the owner waits to start the database's
 /// log again, no read of this replica begins (replication.md, "A replica's database log").
+type ReaderPages = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+#[derive(Clone)]
+struct ReaderSource {
+    open: crate::store::Opener<Db>,
+    pages: ReaderPages,
+}
+
 struct Local {
-    /// Opens a reader; none once the owner ended, so that no reader holds its lease past the reads
-    /// under way then.
-    open: Mutex<Option<crate::store::Opener<Db>>>,
+    /// Opens a reader and queries its effective private page-cache size; none once the owner
+    /// ended, so that no reader holds its lease past the reads under way then.
+    open: Mutex<Option<ReaderSource>>,
     /// This replica's number in the account.
     id: u64,
     /// Counts the reads and refusals, and the readers out (`amphora_replica_local_*`).
@@ -556,8 +564,9 @@ impl Drop for LogShare {
     }
 }
 /// The account's readers: those given back, oldest first, and how many each replica has out.
-/// Its idle readers are at most what the budget charges (each holds `db::READER_PAGES`), and it
-/// names a replica only while that replica's readers are out.
+/// Its idle readers are at most what the budget charges (each holds its opener's effective
+/// private page cache: `db::SHARED_READER_PAGES` when shared, `db::READER_PAGES` when unshared),
+/// and it names a replica only while that replica's readers are out.
 #[derive(Default)]
 struct Ledger {
     idle: VecDeque<Idle>,
@@ -598,19 +607,16 @@ fn account() -> Arc<Account> {
         .get_or_init(|| Account::new(crate::db::process_pages()))
         .clone()
 }
-/// The pages a reader is charged: what it keeps of its own (`db::READER_PAGES`).
-fn reader_pages() -> Result<usize, Refusal> {
-    usize::try_from(crate::db::READER_PAGES).map_err(unavailable)
-}
 impl Local {
     fn new(
         open: crate::store::Opener<Db>,
+        pages: ReaderPages,
         meter: Arc<ReplicaMeter>,
         account: Arc<Account>,
         descriptors: Arc<crate::descriptors::Descriptors>,
     ) -> Self {
         Self {
-            open: Mutex::new(Some(open)),
+            open: Mutex::new(Some(ReaderSource { open, pages })),
             id: account.next.fetch_add(1, Ordering::Relaxed),
             meter,
             account,
@@ -625,11 +631,14 @@ impl Local {
         until: Instant,
         f: impl FnOnce(&mut Db) -> anyhow::Result<R>,
     ) -> Result<R, Refusal> {
-        let pages = reader_pages()?;
         let taken = loop {
-            let Some(open) = locked(&self.open)?.clone() else {
-                self.meter.local_refused(LocalRefusal::Fenced);
-                return Err(fenced("replica owner ended"));
+            let (open, pages) = {
+                let Some(source) = locked(&self.open)?.clone() else {
+                    self.meter.local_refused(LocalRefusal::Fenced);
+                    return Err(fenced("replica owner ended"));
+                };
+                let pages = usize::try_from((source.pages)()).map_err(unavailable)?;
+                (source.open, pages)
             };
             let mut ledger = locked(&self.account.ledger)?;
             let own = ledger.idle.iter().position(|idle| idle.replica == self.id);
@@ -1108,6 +1117,7 @@ enum Flushing {
         done: mpsc::Receiver<Result<Flushed, String>>,
         out: bool,
         pass: Pass,
+        reader_pages: ReaderPages,
     },
     /// A test's: the log is flushed when the test says so (`Driven::flush`).
     #[cfg(test)]
@@ -1305,6 +1315,12 @@ impl Flushing {
     ) -> Result<Self, Refusal> {
         let flush = machine.log_flusher();
         let mut copier = machine.reader()().map_err(|error| refused(&error))?;
+        let reader_pages = copier.reader_pages_probe();
+        if copier.reader_pages() != crate::db::CHECKPOINTER_PAGES {
+            copier
+                .keep_pages(crate::db::CHECKPOINTER_PAGES)
+                .map_err(|error| refused(&error))?;
+        }
         let mut free = machine.free_space();
         let share = LogShare::join(account, machine.filesystem().map_err(unavailable)?)?;
         let members = machine.members_shared();
@@ -1374,11 +1390,21 @@ impl Flushing {
                 image,
                 unread,
             },
+            reader_pages,
         })
     }
 }
 
 impl Flushing {
+    /// Queries the effective private reader cache size for `machine`'s database.
+    fn reader_pages(&self) -> ReaderPages {
+        match self {
+            Self::Thread { reader_pages, .. } => Arc::clone(reader_pages),
+            #[cfg(test)]
+            Self::Held => Arc::new(|| crate::db::READER_PAGES),
+        }
+    }
+
     /// The bytes one image may take on the log's filesystem, as the last checkpoint pass read
     /// them (QB.1); a test's held flushing reads none.
     fn image_disk(&self) -> u64 {
@@ -2488,6 +2514,7 @@ fn open_on<F: BlockFile + 'static>(
     let meter = Arc::new(ReplicaMeter::default());
     let bell = Bell::new();
     let flushing = Flushing::start(&machine, Arc::clone(&meter), account(), Arc::clone(&bell))?;
+    let reader_pages = flushing.reader_pages();
     machine.set_image_disk(flushing.image_disk());
     let sessions = Sessions::start(&machine, Arc::clone(&bell))?;
     let reader = machine.reader();
@@ -2527,6 +2554,7 @@ fn open_on<F: BlockFile + 'static>(
         Replica::open(&settings, group, machine, Bytes::new(resident)).map_err(unavailable)?;
     let local = Local::new(
         reader,
+        reader_pages,
         Arc::clone(&meter),
         account(),
         crate::descriptors::process()?,
@@ -3398,6 +3426,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 done,
                 out,
                 pass,
+                ..
             } => {
                 let mut passed = false;
                 match done.try_recv() {
@@ -18150,6 +18179,7 @@ mod tests {
                 .unwrap();
             let local = Arc::new(Local::new(
                 db.opener(),
+                db.reader_pages_probe(),
                 Arc::new(ReplicaMeter::default()),
                 Arc::clone(&account),
                 crate::descriptors::process().unwrap(),
@@ -18210,6 +18240,200 @@ mod tests {
             0,
             "an ended replica's readers give their charge back"
         );
+    }
+
+    /// W3E-3b R2 (P2 BLOCKER — `admission`, AC-MB.1.2): a shared replica reader charges its
+    /// effective 200-page private cache (`SHARED_READER_PAGES`) so `read_local(SELECT 1)` succeeds
+    /// with exactly 200 pages available, while an unshared fallback (`Sharing::Off`) still
+    /// reserves `READER_PAGES` (`2,000`), and late `share_pages_in` switches new reader charges
+    /// from `2,000` to `200` dynamically.
+    #[test]
+    fn local_readers_charge_effective_shared_200_pages_and_preserve_unshared_2000_pages() {
+        struct ResetAccount;
+        impl Drop for ResetAccount {
+            fn drop(&mut self) {
+                ACCOUNT.with(|account| *account.borrow_mut() = None);
+            }
+        }
+        let select_one = |db: &mut Db| -> anyhow::Result<(i64, i64)> {
+            let mut value = 0i64;
+            db.query("SELECT 1", [], |row| {
+                value = row.get::<i64>(0)?;
+                Ok(false)
+            })?;
+            Ok((value, db.cache_pages()?))
+        };
+
+        let shared_pages = usize::try_from(crate::db::SHARED_READER_PAGES).unwrap();
+        let unshared_pages = usize::try_from(crate::db::READER_PAGES).unwrap();
+        assert_eq!(shared_pages, 200);
+        assert_eq!(unshared_pages, 2000);
+
+        let dir = tempfile::tempdir().unwrap();
+        let far = || Instant::now() + HANG_READ;
+
+        // Leg 1: production `Machine::open_with_owner` (`Sharing::Process`) + `super::open_on`.
+        // Pool has 64 * 16 = 1,024 pages (960 chargeable): reserve `960 - 200 = 760` so strictly
+        // 200 pages remain — enough for one shared reader, far below unshared 2,000.
+        {
+            let _reset = ResetAccount;
+            let pool = Arc::new(crate::db::SharedPages::new(64 * 16));
+            let account = Account::new(Arc::clone(&pool));
+            ACCOUNT.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&account)));
+
+            let machine_lease = Owned::unbudgeted(
+                Arc::new(std::fs::File::create(dir.path().join("state.lease")).unwrap()),
+                None,
+            );
+            let log_owner = std::fs::File::create(dir.path().join("raft.lease")).unwrap();
+            let machine = crate::replication::Machine::open_with_owner(
+                &dir.path().join("state.db"),
+                ConfState {
+                    voters: vec![1],
+                    ..ConfState::default()
+                },
+                machine_lease.clone(),
+                1,
+                None,
+                false,
+            )
+            .unwrap();
+            let file = DeviceFile::open(
+                &dir.path().join("raft.log"),
+                true,
+                CachingRequest::Buffered,
+                hyper_block::buf::Alignment::new(4096).unwrap(),
+            )
+            .unwrap();
+            let log_file = LogDevice {
+                file,
+                disk: disk_switch(&dir.path().join("raft.log")).unwrap(),
+            };
+            let (client, actor, _rx) = super::open_on(
+                machine,
+                log_owner,
+                log_file,
+                ReplicaConfig {
+                    node_id: 1,
+                    voters: vec![1],
+                    learners: Vec::new(),
+                    bootstrap: None,
+                },
+                Durability::Persisted,
+                Arc::new(Changed::default()),
+                machine_lease,
+                far(),
+                Arc::new(Instant::now),
+            )
+            .unwrap();
+
+            let chargeable = pool.capacity() - 64 - pool.charged();
+            let hold = pool.charge(chargeable - shared_pages).unwrap();
+            assert!(pool.charge(shared_pages + 1).is_none());
+            let probe = pool.charge(shared_pages).expect("exactly 200 pages fit");
+            drop(probe);
+
+            let before = pool.charged();
+            let (ans, cache_pages) = client.read_local(far(), select_one).unwrap();
+            assert_eq!(ans, 1);
+            assert_eq!(cache_pages, crate::db::SHARED_READER_PAGES);
+            assert_eq!(
+                pool.charged() - before,
+                shared_pages,
+                "shared replica reader must charge exactly SHARED_READER_PAGES (200)"
+            );
+
+            // With the sole 200-page reader held busy and 0 pages free, a second concurrent local
+            // read times out cleanly rather than over-admitting.
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let busy_client = client.clone();
+            let busy = std::thread::spawn(move || {
+                busy_client.read_local(far(), move |db| {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                    select_one(db)
+                })
+            });
+            entered_rx.recv_timeout(HANG_READ).unwrap();
+            let refused = client.read_local(Instant::now() + FIFTH_WAIT, select_one);
+            assert!(matches!(refused, Err(Refusal::Timeout)), "{refused:?}");
+            release_tx.send(()).unwrap();
+            assert_eq!(busy.join().unwrap().unwrap().0, 1);
+
+            drop(actor);
+            client.handle.shared.local.release();
+            drop(hold);
+            assert_eq!(pool.charged(), 0);
+        }
+
+        // Leg 2 & 3: unshared fallback (`Sharing::Off`) reserves `READER_PAGES` (2,000), and late
+        // `share_pages_in` dynamically reduces subsequent new reader charges to `200`.
+        {
+            let pool = Arc::new(crate::db::SharedPages::new(64 * 48));
+            let account = Account::new(Arc::clone(&pool));
+            let db = Db::open(&dir.path().join("unshared.db")).unwrap();
+            let local = Arc::new(Local::new(
+                db.opener(),
+                db.reader_pages_probe(),
+                Arc::new(ReplicaMeter::default()),
+                Arc::clone(&account),
+                crate::descriptors::process().unwrap(),
+            ));
+            let chargeable = pool.capacity() - 64;
+            // With only 200 pages free, an unshared reader is refused `Timeout`.
+            let hold_200 = pool.charge(chargeable - shared_pages).unwrap();
+            assert!(matches!(
+                local.with(Instant::now() + FIFTH_WAIT, select_one),
+                Err(Refusal::Timeout)
+            ));
+            drop(hold_200);
+
+            // With 1,999 pages free, an unshared reader is still refused `Timeout`.
+            let hold_1999 = pool.charge(chargeable - (unshared_pages - 1)).unwrap();
+            assert!(matches!(
+                local.with(Instant::now() + FIFTH_WAIT, select_one),
+                Err(Refusal::Timeout)
+            ));
+            drop(hold_1999);
+
+            // With exact 2,000 pages free, unshared reader succeeds and charges 2,000 pages.
+            let hold_2000 = pool.charge(chargeable - unshared_pages).unwrap();
+            let before = pool.charged();
+            let (ans, cache_pages) = local.with(far(), select_one).unwrap();
+            assert_eq!(ans, 1);
+            assert_eq!(cache_pages, crate::db::READER_PAGES);
+            assert_eq!(pool.charged() - before, unshared_pages);
+            drop(hold_2000);
+
+            // Attach `SharedPages` late: hold the existing 2,000-page reader busy and leave only
+            // 200 pages free — a second concurrent reader now succeeds on a 200-page charge.
+            let late_pool = Arc::new(crate::db::SharedPages::new(4096));
+            db.share_pages_in(&late_pool).unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let busy_local = Arc::clone(&local);
+            let busy = std::thread::spawn(move || {
+                busy_local.with(far(), move |r| {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                    select_one(r)
+                })
+            });
+            entered_rx.recv_timeout(HANG_READ).unwrap();
+            let remaining = chargeable - pool.charged();
+            let hold_late = pool.charge(remaining - shared_pages).unwrap();
+            let before_late = pool.charged();
+            let (ans2, cache_pages2) = local.with(far(), select_one).unwrap();
+            assert_eq!(ans2, 1);
+            assert_eq!(cache_pages2, crate::db::SHARED_READER_PAGES);
+            assert_eq!(pool.charged() - before_late, shared_pages);
+            drop(hold_late);
+            release_tx.send(()).unwrap();
+            assert_eq!(busy.join().unwrap().unwrap(), (1, crate::db::READER_PAGES));
+            local.release();
+            assert_eq!(pool.charged(), 0);
+        }
     }
 
     /// AC-T1.10.L2 (replication.md, "A replica's local readers bounded by derivation", the
