@@ -2194,3 +2194,1040 @@ fn w3b_new_restart_wakes_coalescing_and_idle_writer_while_refused_does_not_spin(
     assert_eq!(store.counters().commits, 3);
     assert_eq!(control.restart_calls(), 3);
 }
+
+fn park_for(dur: Duration) {
+    let began = Instant::now();
+    while began.elapsed() < dur {
+        let left = dur.saturating_sub(began.elapsed());
+        if !left.is_zero() {
+            std::thread::park_timeout(left);
+        }
+    }
+}
+
+/// Holds the store's writer thread inside a `Store::run` job until the returned release channel is
+/// dropped or signaled, so tests can deterministically queue a multi-message backlog into the
+/// writer inbox before the writer wakes.
+struct WriterHold {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+}
+
+impl WriterHold {
+    fn acquire<E: Engine>(store: &Store<E>) -> Self {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let s = store.clone();
+        let handle = std::thread::spawn(move || {
+            s.run(soon(), move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                Ok(())
+            })
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("writer did not enter hold job");
+        Self {
+            release: Some(release_tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn release(mut self) {
+        drop(self.release.take());
+        if let Some(handle) = self.handle.take() {
+            handle.join().unwrap().unwrap();
+        }
+    }
+}
+
+impl Drop for WriterHold {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Recorded commit observation from `WaveEngine::apply_batches`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaveCommit {
+    rows: usize,
+    batches: usize,
+    active_flushes_at_apply: usize,
+}
+
+type WaveApplyHook = Arc<dyn Fn(usize, usize) + Send + Sync>;
+type WaveFlushHook = Arc<dyn Fn(u64) -> std::io::Result<()> + Send + Sync>;
+
+struct WaveState {
+    rows: Vec<(String, i64)>,
+    commits: Vec<WaveCommit>,
+    active_flushes: usize,
+    flushes_began: u64,
+    restart_calls: u64,
+    log_frames: u64,
+    high_log_checkpoints: u64,
+}
+
+struct WaveShared {
+    state: std::sync::Mutex<WaveState>,
+    moved: std::sync::Condvar,
+}
+
+impl WaveShared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(WaveState {
+                rows: Vec::new(),
+                commits: Vec::new(),
+                active_flushes: 0,
+                flushes_began: 0,
+                restart_calls: 0,
+                log_frames: 0,
+                high_log_checkpoints: 0,
+            }),
+            moved: std::sync::Condvar::new(),
+        })
+    }
+
+    fn commits(&self) -> Vec<WaveCommit> {
+        self.state.lock().unwrap().commits.clone()
+    }
+
+    fn row_count(&self) -> usize {
+        self.state.lock().unwrap().rows.len()
+    }
+
+    fn set_log_frames(&self, frames: u64) {
+        self.state.lock().unwrap().log_frames = frames;
+        self.moved.notify_all();
+    }
+
+    fn wait_high_log_checkpoints(&self, target: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.state.lock().unwrap();
+        while s.high_log_checkpoints < target {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for {target} high-log checkpoint passes (at {})",
+                s.high_log_checkpoints
+            );
+            s = self.moved.wait_timeout(s, left).unwrap().0;
+        }
+    }
+
+    fn wait_restarts(&self, target: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.state.lock().unwrap();
+        while s.restart_calls < target {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for {target} restart_log calls (at {})",
+                s.restart_calls
+            );
+            s = self.moved.wait_timeout(s, left).unwrap().0;
+        }
+    }
+
+    fn wait_commits(&self, target: usize, timeout: Duration) -> Vec<WaveCommit> {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.state.lock().unwrap();
+        while s.commits.len() < target {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for {target} commits (saw {}: {:?})",
+                s.commits.len(),
+                s.commits
+            );
+            s = self.moved.wait_timeout(s, left).unwrap().0;
+        }
+        s.commits.clone()
+    }
+}
+
+enum WaveFlusherMode {
+    Plain(WaveFlushHook),
+    Settled(WaveFlushHook),
+}
+
+struct WaveEngine {
+    shared: Arc<WaveShared>,
+    apply_hook: Option<WaveApplyHook>,
+    flusher_mode: Option<WaveFlusherMode>,
+}
+
+impl Engine for WaveEngine {
+    type Row = MemRow;
+    type Reader = Arc<WaveShared>;
+
+    fn key(row: &MemRow) -> &str {
+        &row.key
+    }
+
+    fn row_bytes(row: &MemRow) -> usize {
+        row.bytes
+    }
+
+    fn apply(&mut self, rows: &[MemRow]) -> anyhow::Result<usize> {
+        let (commit_idx, _) = {
+            let s = self.shared.state.lock().unwrap();
+            (s.commits.len() + 1, s.active_flushes)
+        };
+        if let Some(hook) = &self.apply_hook {
+            hook(commit_idx, rows.len());
+        }
+        let mut s = self.shared.state.lock().unwrap();
+        let active_flushes_at_apply = s.active_flushes;
+        for r in rows {
+            s.rows.push((r.key.clone(), r.val));
+        }
+        s.commits.push(WaveCommit {
+            rows: rows.len(),
+            batches: 1,
+            active_flushes_at_apply,
+        });
+        self.shared.moved.notify_all();
+        Ok(rows.len())
+    }
+
+    fn apply_batches(&mut self, rows: &[MemRow], ends: &[usize]) -> anyhow::Result<(usize, usize)> {
+        let commit_idx = self.shared.state.lock().unwrap().commits.len() + 1;
+        if let Some(hook) = &self.apply_hook {
+            hook(commit_idx, rows.len());
+        }
+        let mut s = self.shared.state.lock().unwrap();
+        let active_flushes_at_apply = s.active_flushes;
+        for r in rows {
+            s.rows.push((r.key.clone(), r.val));
+        }
+        s.commits.push(WaveCommit {
+            rows: rows.len(),
+            batches: ends.len(),
+            active_flushes_at_apply,
+        });
+        self.shared.moved.notify_all();
+        Ok((ends.len(), rows.len()))
+    }
+
+    fn flusher(&self) -> Option<Flush> {
+        let Some(WaveFlusherMode::Plain(hook)) = &self.flusher_mode else {
+            return None;
+        };
+        let shared = Arc::clone(&self.shared);
+        let hook = Arc::clone(hook);
+        Some(Box::new(move || {
+            let id = {
+                let mut s = shared.state.lock().unwrap();
+                s.flushes_began += 1;
+                s.active_flushes += 1;
+                shared.moved.notify_all();
+                s.flushes_began
+            };
+            let res = hook(id);
+            {
+                let mut s = shared.state.lock().unwrap();
+                s.active_flushes = s.active_flushes.saturating_sub(1);
+                shared.moved.notify_all();
+            }
+            res
+        }))
+    }
+
+    fn settled_flusher(&self) -> Option<amphora::store::SettledFlush> {
+        let Some(WaveFlusherMode::Settled(hook)) = &self.flusher_mode else {
+            return None;
+        };
+        let shared = Arc::clone(&self.shared);
+        let hook = Arc::clone(hook);
+        Some(Box::new(move |settle| {
+            let id = {
+                let mut s = shared.state.lock().unwrap();
+                s.flushes_began += 1;
+                s.active_flushes += 1;
+                shared.moved.notify_all();
+                s.flushes_began
+            };
+            let res = hook(id);
+            {
+                let mut s = shared.state.lock().unwrap();
+                s.active_flushes = s.active_flushes.saturating_sub(1);
+                shared.moved.notify_all();
+            }
+            match &res {
+                Ok(()) => settle(Ok(())),
+                Err(e) => settle(Err(std::io::Error::new(e.kind(), e.to_string()))),
+            }
+            res
+        }))
+    }
+
+    fn opener(&self) -> Option<Opener<Self::Reader>> {
+        let shared = Arc::clone(&self.shared);
+        Some(Arc::new(move || Ok(Arc::clone(&shared))))
+    }
+
+    fn checkpoint(reader: &mut Self::Reader) -> anyhow::Result<Checkpointed> {
+        let mut s = reader.state.lock().unwrap();
+        let log = s.log_frames;
+        if log > 0 {
+            s.high_log_checkpoints += 1;
+            reader.moved.notify_all();
+        }
+        Ok(Checkpointed { log, left: 0 })
+    }
+
+    fn uncopied(reader: &mut Self::Reader) -> anyhow::Result<Option<Checkpointed>> {
+        let log = reader.state.lock().unwrap().log_frames;
+        Ok(Some(Checkpointed { log, left: 0 }))
+    }
+
+    fn restart_log(&mut self) -> anyhow::Result<bool> {
+        let mut s = self.shared.state.lock().unwrap();
+        s.restart_calls += 1;
+        s.log_frames = 0;
+        self.shared.moved.notify_all();
+        Ok(true)
+    }
+}
+
+/// W4-A5 (no-picked-constants, AC-T1.1.1): default `Config::default()` has no arbitrary 512-row
+/// ceiling and drains > 512 queued writes into one single commit wave when `apply_dur >= flush_dur`.
+#[test]
+fn w4a5_default_config_batches_over_512_queued_writes_into_one_wave_when_apply_bound() {
+    let shared = WaveShared::new();
+    let flush_dur = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let flush_dur_apply = Arc::clone(&flush_dur);
+    let apply_hook: WaveApplyHook = Arc::new(move |commit_idx, _rows| {
+        if commit_idx <= 2 {
+            let prev_flush = *flush_dur_apply.lock().unwrap();
+            let target = prev_flush.saturating_mul(4).max(Duration::from_millis(15));
+            park_for(target);
+        }
+    });
+    let flush_dur_hook = Arc::clone(&flush_dur);
+    let flush_hook: WaveFlushHook = Arc::new(move |_id| {
+        let began = Instant::now();
+        *flush_dur_hook.lock().unwrap() = began.elapsed();
+        Ok(())
+    });
+    let engine = WaveEngine {
+        shared: Arc::clone(&shared),
+        apply_hook: Some(apply_hook),
+        flusher_mode: Some(WaveFlusherMode::Plain(flush_hook)),
+    };
+    let store = Store::start(engine, Config::default()).unwrap();
+
+    // Warm up one apply-bound cycle so `apply_dur >= flush_dur` is measured live.
+    let warmup = store.put(vec![mem_row("warm", 0, 0)]).unwrap();
+    store.durable(&warmup, soon()).unwrap();
+    store.sync(soon()).unwrap();
+    let before = shared.commits().len();
+    assert_eq!(before, 1);
+
+    // Queue 600 single-row batches (> old 512 picked ceiling) while writer is held.
+    let hold = WriterHold::acquire(&store);
+    let mut last = None;
+    for seq in 0..600i64 {
+        last = Some(store.put(vec![mem_row("bulk", seq, 0)]).unwrap());
+    }
+    hold.release();
+    store.durable(last.as_ref().unwrap(), soon()).unwrap();
+    store.sync(soon()).unwrap();
+
+    let after: Vec<usize> = shared.commits()[before..].iter().map(|c| c.rows).collect();
+    assert_eq!(
+        after,
+        vec![600],
+        "default Config must batch >512 queued writes into one wave when apply_dur >= flush_dur"
+    );
+    assert_eq!(shared.row_count(), 601);
+}
+
+/// W4-A5 (no-picked-constants, AC-T1.1.1): when `flush_dur > apply_dur` with a backlog of queued
+/// writes, adaptive wave-split overlaps wave 2's `apply` with wave 1's in-flight `flush`, capped
+/// at `k = 2` for serialized `Engine::flusher()` (even with `flushers > 1`) and `k = flushers + 1`
+/// for pipelined `Engine::settled_flusher()` with `flushers > 1`.
+#[test]
+fn w4a5_adaptive_wave_split_overlaps_apply_with_in_flight_flush_and_caps_plain_vs_settled() {
+    struct Case {
+        label: &'static str,
+        settled: bool,
+        flushers: usize,
+        backlog: usize,
+        expected_waves: Vec<usize>,
+    }
+
+    let cases = [
+        Case {
+            label: "plain-1-flusher",
+            settled: false,
+            flushers: 1,
+            backlog: 10,
+            expected_waves: vec![5, 5],
+        },
+        Case {
+            label: "plain-2-flushers-capped-at-2",
+            settled: false,
+            flushers: 2,
+            backlog: 12,
+            expected_waves: vec![6, 6],
+        },
+        Case {
+            label: "settled-2-flushers-capped-at-3",
+            settled: true,
+            flushers: 2,
+            backlog: 12,
+            expected_waves: vec![4, 4, 4],
+        },
+        Case {
+            label: "settled-3-flushers-capped-at-4",
+            settled: true,
+            flushers: 3,
+            backlog: 12,
+            expected_waves: vec![3, 3, 3, 3],
+        },
+    ];
+
+    for case in cases {
+        let shared = WaveShared::new();
+        let warmup_apply = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let k = case.expected_waves.len();
+        // Hold flushes 2..=k (the flushes for waves 1..=(k-1)) so every overlapping wave applies
+        // while all prior wave flushes are guaranteed in flight.
+        let held_flushes: Vec<u64> = (2..=u64::try_from(k).unwrap()).collect();
+        let gate = FlushGate::holding(held_flushes.iter().copied());
+
+        let warmup_apply_hook = Arc::clone(&warmup_apply);
+        let gate_apply = Arc::clone(&gate);
+        let apply_hook: WaveApplyHook = Arc::new(move |commit_idx, _rows| {
+            if commit_idx == 1 {
+                let began = Instant::now();
+                park_for(Duration::from_millis(2));
+                *warmup_apply_hook.lock().unwrap() = began.elapsed();
+            } else if commit_idx >= 3 && commit_idx <= k + 1 {
+                // Wave `w = commit_idx - 1` (for w >= 2) must overlap with wave `w - 1`'s flush
+                // (flush id == w == commit_idx - 1). Waiting here proves the prior wave's flush
+                // ACTUALLY started before this wave finished applying!
+                let prior_flush = u64::try_from(commit_idx - 1).unwrap();
+                gate_apply.wait_began(prior_flush);
+            }
+        });
+
+        let warmup_apply_flush = Arc::clone(&warmup_apply);
+        let gate_flush = Arc::clone(&gate);
+        let ratio_mult = u32::try_from(k.saturating_add(2)).unwrap();
+        let flush_hook: WaveFlushHook = Arc::new(move |id| {
+            if id == 1 {
+                let apply = *warmup_apply_flush.lock().unwrap();
+                let target = apply
+                    .saturating_mul(ratio_mult)
+                    .max(Duration::from_millis(12));
+                park_for(target);
+            }
+            gate_flush.enter();
+            Ok(())
+        });
+
+        let flusher_mode = if case.settled {
+            WaveFlusherMode::Settled(flush_hook)
+        } else {
+            WaveFlusherMode::Plain(flush_hook)
+        };
+        let engine = WaveEngine {
+            shared: Arc::clone(&shared),
+            apply_hook: Some(apply_hook),
+            flusher_mode: Some(flusher_mode),
+        };
+        let store = Store::start(
+            engine,
+            Config {
+                flushers: case.flushers,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        // Warmup cycle establishes `flush_dur >= (k + 2) * apply_dur`.
+        let seed = store.put(vec![mem_row("seed", 0, 0)]).unwrap();
+        store.durable(&seed, soon()).unwrap();
+        store.sync(soon()).unwrap();
+        assert_eq!(shared.commits().len(), 1, "{}: warmup commit", case.label);
+
+        let hold = WriterHold::acquire(&store);
+        let mut last = None;
+        for seq in 0..i64::try_from(case.backlog).unwrap() {
+            last = Some(store.put(vec![mem_row("w", seq, 0)]).unwrap());
+        }
+        hold.release();
+
+        // All `k` waves MUST commit BEFORE any held wave flush is released.
+        let commits = shared.wait_commits(1 + k, Duration::from_secs(3));
+        let wave_rows: Vec<usize> = commits[1..].iter().map(|c| c.rows).collect();
+        assert_eq!(
+            wave_rows, case.expected_waves,
+            "{}: expected {k} waves {:?}, got {commits:?}",
+            case.label, case.expected_waves
+        );
+        // Every wave after Wave 1 observed at least one prior wave's flush actively in flight.
+        for (idx, commit) in commits[2..].iter().enumerate() {
+            let expected_in_flight = if case.settled { idx + 1 } else { 1 };
+            assert!(
+                commit.active_flushes_at_apply >= expected_in_flight,
+                "{}: wave {} applied with {} flushes in flight (expected >= {})",
+                case.label,
+                idx + 2,
+                commit.active_flushes_at_apply,
+                expected_in_flight
+            );
+        }
+
+        gate.release_all();
+        store.durable(last.as_ref().unwrap(), soon()).unwrap();
+        store.sync(soon()).unwrap();
+        assert_eq!(shared.row_count(), 1 + case.backlog, "{}", case.label);
+    }
+}
+
+/// W4-A5 (no-picked-constants, AC-T1.1.1): a 1-row `reader_wait` commit must NOT poison the
+/// adaptive `(apply_dur, flush_dur)` timing state in either direction (apply-bound stays
+/// apply-bound; flush-bound stays flush-bound).
+#[test]
+fn w4a5_one_row_reader_wait_commit_does_not_poison_adaptive_timing() {
+    // Direction 1: apply-bound (`apply_dur >= flush_dur`) stays `k = 1` after a fast-apply /
+    // slow-flush 1-row `reader_wait` commit.
+    {
+        let shared = WaveShared::new();
+        let flush_gate = FlushGate::holding([2]);
+        let apply_hook: WaveApplyHook = Arc::new(move |commit_idx, _rows| {
+            if commit_idx == 1 || commit_idx == 2 {
+                // Full batches: slow apply (30 ms) >> flush 1 & flush 2 (< 5 ms).
+                park_for(Duration::from_millis(30));
+            }
+            // Commit 3 is the 1-row reader_wait commit: instant apply (~0 ms).
+        });
+        let gate_flush = Arc::clone(&flush_gate);
+        let flush_hook: WaveFlushHook = Arc::new(move |id| {
+            gate_flush.enter();
+            if id == 3 {
+                // Flush 3 covers ONLY the 1-row reader_wait commit: slow (40 ms > 30 ms).
+                // Neither Commit 3's instant apply nor Flush 3's 40 ms sync may poison timing.
+                park_for(Duration::from_millis(40));
+            }
+            Ok(())
+        });
+        let store = Store::start(
+            WaveEngine {
+                shared: Arc::clone(&shared),
+                apply_hook: Some(apply_hook),
+                flusher_mode: Some(WaveFlusherMode::Plain(flush_hook)),
+            },
+            Config::default(),
+        )
+        .unwrap();
+
+        // Warmup full cycle (2 rows, slow apply 20 ms, instant flush 1 -> apply_dur >= flush_dur).
+        let w = store
+            .put(vec![mem_row("w", 1, 0), mem_row("w", 2, 0)])
+            .unwrap();
+        store.durable(&w, soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        // Start flush 2 and hold it so the 1-row batch parks in pending until `committed(Some)` wakes it.
+        let p = store
+            .put(vec![mem_row("p", 1, 0), mem_row("p", 2, 0)])
+            .unwrap();
+        flush_gate.wait_began(2);
+
+        // Put a 1-row batch while flush 2 is held, then trigger it via key-scoped `reader_wait`.
+        let ryw = store.put(vec![mem_row("ryw", 1, 0)]).unwrap();
+        store.committed(Some("ryw"), soon()).unwrap();
+        flush_gate.release_all();
+        store.durable(&p, soon()).unwrap();
+        store.durable(&ryw, soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        let before = shared.commits().len();
+        let hold = WriterHold::acquire(&store);
+        let mut last = None;
+        for seq in 0..10i64 {
+            last = Some(store.put(vec![mem_row("post", seq, 0)]).unwrap());
+        }
+        hold.release();
+        store.durable(last.as_ref().unwrap(), soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        let post: Vec<usize> = shared.commits()[before..].iter().map(|c| c.rows).collect();
+        assert_eq!(
+            post,
+            vec![10],
+            "1-row reader_wait commit must not poison apply-bound timing into wave-splitting"
+        );
+    }
+
+    // Direction 2: flush-bound (`flush_dur > apply_dur`) stays `k = 2` after a slow-apply /
+    // fast-flush 1-row `reader_wait` commit.
+    {
+        let shared = WaveShared::new();
+        let warmup_apply = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        // Hold flush 2 (to force 1-row RYW wakeup) and flush 4 (Wave 1 of the post-RYW backlog).
+        let flush_gate = FlushGate::holding([2, 4]);
+
+        let warmup_apply_hook = Arc::clone(&warmup_apply);
+        let gate_apply = Arc::clone(&flush_gate);
+        let apply_hook: WaveApplyHook = Arc::new(move |commit_idx, _rows| {
+            if commit_idx == 1 || commit_idx == 2 {
+                let began = Instant::now();
+                park_for(Duration::from_millis(2));
+                *warmup_apply_hook.lock().unwrap() = began.elapsed();
+            } else if commit_idx == 3 {
+                // Commit 3 is the 1-row reader_wait commit: deliberately slow apply (25 ms)!
+                park_for(Duration::from_millis(25));
+            } else if commit_idx == 5 {
+                // Commit 5 is Wave 2 of the post-RYW backlog: wait for Wave 1's flush (flush 4).
+                gate_apply.wait_began(4);
+            }
+        });
+
+        let warmup_apply_flush = Arc::clone(&warmup_apply);
+        let gate_flush = Arc::clone(&flush_gate);
+        let flush_hook: WaveFlushHook = Arc::new(move |id| {
+            gate_flush.enter();
+            if id == 1 || id == 2 {
+                let apply = *warmup_apply_flush.lock().unwrap();
+                park_for(apply.saturating_mul(6).max(Duration::from_millis(15)));
+            }
+            Ok(())
+        });
+
+        let store = Store::start(
+            WaveEngine {
+                shared: Arc::clone(&shared),
+                apply_hook: Some(apply_hook),
+                flusher_mode: Some(WaveFlusherMode::Plain(flush_hook)),
+            },
+            Config::default(),
+        )
+        .unwrap();
+
+        // Commit 1 (warmup): fast apply, slow flush 1 -> flush-bound (`k = 2`).
+        let w = store
+            .put(vec![mem_row("w", 1, 0), mem_row("w", 2, 0)])
+            .unwrap();
+        store.durable(&w, soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        // Commit 2 (2 rows) holds flush 2 so Commit 3 (1 row) is forced by key-scoped `reader_wait`.
+        let p = store
+            .put(vec![mem_row("p", 1, 0), mem_row("p", 2, 0)])
+            .unwrap();
+        flush_gate.wait_began(2);
+        let ryw = store.put(vec![mem_row("ryw", 1, 0)]).unwrap();
+        store.committed(Some("ryw"), soon()).unwrap();
+        flush_gate.release(2);
+        store.durable(&p, soon()).unwrap();
+        store.durable(&ryw, soon()).unwrap();
+        store.sync(soon()).unwrap();
+        assert_eq!(shared.commits().len(), 3);
+
+        // Backlog of 10 batches MUST still wave-split [5, 5] and overlap Wave 2 with held flush 4.
+        let hold = WriterHold::acquire(&store);
+        let mut last = None;
+        for seq in 0..10i64 {
+            last = Some(store.put(vec![mem_row("post", seq, 0)]).unwrap());
+        }
+        hold.release();
+
+        let commits = shared.wait_commits(5, Duration::from_secs(3));
+        let post: Vec<usize> = commits[3..].iter().map(|c| c.rows).collect();
+        assert_eq!(
+            post,
+            vec![5, 5],
+            "1-row reader_wait commit must not poison flush-bound timing out of wave-splitting"
+        );
+        assert!(
+            commits[4].active_flushes_at_apply >= 1,
+            "Wave 2 must still overlap with Wave 1's held flush after 1-row RYW commit"
+        );
+
+        flush_gate.release_all();
+        store.durable(last.as_ref().unwrap(), soon()).unwrap();
+        store.sync(soon()).unwrap();
+    }
+}
+
+/// W4-A5 (never-trade-functionality, AC-T1.1.1, CLAUDE.md §1-§3):
+/// 1. A single `Msg::Rows` batch is NEVER split, even under wave-splitting or a smaller explicit
+///    `commit_rows`.
+/// 2. A queued `Msg::Run` barrier commits all preceding rows without wave-splitting and executes
+///    in strict FIFO order.
+/// 3. `RestartSignal`, `disk_failed`, and `Use::Queues` `budget_pressure` yield immediately.
+#[test]
+fn w4a5_never_splits_single_batch_and_yields_immediately_on_barriers() {
+    // 1. Single Msg::Rows batch of 700 rows is NEVER split, even under flush-bound wave-splitting
+    //    and explicit `commit_rows: 16`.
+    {
+        let shared = WaveShared::new();
+        let warmup_apply = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let wa = Arc::clone(&warmup_apply);
+        let apply_hook: WaveApplyHook = Arc::new(move |commit_idx, _| {
+            if commit_idx == 1 {
+                let began = Instant::now();
+                park_for(Duration::from_millis(2));
+                *wa.lock().unwrap() = began.elapsed();
+            }
+        });
+        let wf = Arc::clone(&warmup_apply);
+        let flush_hook: WaveFlushHook = Arc::new(move |id| {
+            if id == 1 {
+                park_for(
+                    wf.lock()
+                        .unwrap()
+                        .saturating_mul(6)
+                        .max(Duration::from_millis(12)),
+                );
+            }
+            Ok(())
+        });
+        let store = Store::start(
+            WaveEngine {
+                shared: Arc::clone(&shared),
+                apply_hook: Some(apply_hook),
+                flusher_mode: Some(WaveFlusherMode::Plain(flush_hook)),
+            },
+            Config {
+                commit_rows: 16,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        let seed = store.put(vec![mem_row("s", 0, 0)]).unwrap();
+        store.durable(&seed, soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        let huge: Vec<MemRow> = (0..700).map(|i| mem_row("big", i, 0)).collect();
+        let t = store.put(huge).unwrap();
+        store.durable(&t, soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        let commits = shared.commits();
+        assert_eq!(commits.len(), 2, "single 700-row batch must never be split");
+        assert_eq!(commits[1].rows, 700);
+        assert_eq!(commits[1].batches, 1);
+    }
+
+    // 2. `Msg::Run` barrier commits all parked rows in one shot without wave-splitting and
+    //    executes in strict FIFO order while a flush is held.
+    {
+        let shared = WaveShared::new();
+        let warmup_apply = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let gate = FlushGate::holding([2]);
+        let wa = Arc::clone(&warmup_apply);
+        let apply_hook: WaveApplyHook = Arc::new(move |commit_idx, _| {
+            if commit_idx == 1 {
+                let began = Instant::now();
+                park_for(Duration::from_millis(2));
+                *wa.lock().unwrap() = began.elapsed();
+            }
+        });
+        let wf = Arc::clone(&warmup_apply);
+        let gate_flush = Arc::clone(&gate);
+        let flush_hook: WaveFlushHook = Arc::new(move |id| {
+            gate_flush.enter();
+            if id == 1 {
+                park_for(
+                    wf.lock()
+                        .unwrap()
+                        .saturating_mul(6)
+                        .max(Duration::from_millis(12)),
+                );
+            }
+            Ok(())
+        });
+        let store = Store::start(
+            WaveEngine {
+                shared: Arc::clone(&shared),
+                apply_hook: Some(apply_hook),
+                flusher_mode: Some(WaveFlusherMode::Plain(flush_hook)),
+            },
+            Config::default(),
+        )
+        .unwrap();
+
+        let seed = store.put(vec![mem_row("s", 0, 0)]).unwrap();
+        store.durable(&seed, soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        // Start and hold Flush 2 so the next 10 puts park in pending, then issue `Msg::Run`
+        // directly on this thread with zero sleep.
+        store.put(vec![mem_row("hold", 0, 0)]).unwrap();
+        gate.wait_began(2);
+        for seq in 0..10i64 {
+            store.put(vec![mem_row("bar", seq, 0)]).unwrap();
+        }
+        let seen = store.run(soon(), |e| Ok(e.shared.row_count())).unwrap();
+        assert_eq!(
+            seen, 12,
+            "Msg::Run must observe seed + hold + all 10 queued rows"
+        );
+        let after: Vec<usize> = shared.commits()[2..].iter().map(|c| c.rows).collect();
+        assert_eq!(
+            after,
+            vec![10],
+            "Msg::Run barrier must commit preceding rows in one shot without splitting"
+        );
+        gate.release_all();
+        store.sync(soon()).unwrap();
+    }
+
+    // 3. `RestartSignal` yields immediately during a large queued backlog instead of draining all
+    //    queued messages before calling `restart_log`.
+    {
+        let shared = WaveShared::new();
+        let store = Store::start(
+            WaveEngine {
+                shared: Arc::clone(&shared),
+                apply_hook: None,
+                flusher_mode: None,
+            },
+            Config {
+                log_frames: 64,
+                checkpoint_every: Duration::from_millis(1),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        let hold = WriterHold::acquire(&store);
+        for seq in 0..20i64 {
+            store.put(vec![mem_row("rst", seq, 0)]).unwrap();
+        }
+        shared.set_log_frames(256);
+        // Wait for at least two high-log checkpoint passes so the first pass has returned and
+        // raised `RestartSignal::Requested` before releasing the writer hold.
+        shared.wait_high_log_checkpoints(2, Duration::from_secs(3));
+        hold.release();
+
+        shared.wait_restarts(1, Duration::from_secs(3));
+        store.sync(soon()).unwrap();
+        let commits = shared.commits();
+        assert_eq!(
+            commits[0].rows, 1,
+            "RestartSignal::Requested must yield after 1 batch to run restart_log immediately, got {commits:?}"
+        );
+        assert_eq!(shared.row_count(), 20);
+    }
+
+    // 4. `disk_failed` yields immediately and refuses subsequent writes with `Refused::Disk`.
+    {
+        let shared = WaveShared::new();
+        let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_flag = Arc::clone(&fail_next);
+        let flush_hook: WaveFlushHook = Arc::new(move |_| {
+            if fail_flag.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected disk failure"));
+            }
+            Ok(())
+        });
+        let store = Store::start(
+            WaveEngine {
+                shared: Arc::clone(&shared),
+                apply_hook: None,
+                flusher_mode: Some(WaveFlusherMode::Plain(flush_hook)),
+            },
+            Config::default(),
+        )
+        .unwrap();
+
+        fail_next.store(true, Ordering::SeqCst);
+        let t = store.put(vec![mem_row("d", 1, 0)]).unwrap();
+        assert_eq!(store.durable(&t, soon()), Err(Refused::Disk));
+        assert_eq!(
+            store.put(vec![mem_row("d", 2, 0)]).err(),
+            Some(Refused::Disk)
+        );
+    }
+
+    // 5. `Use::Queues` `budget_pressure` yields immediately during a queued backlog.
+    {
+        let _budget_guard = BUDGET_LOCK.lock().unwrap();
+        let chunk = tight_queue_chunk();
+        let each = chunk / 4;
+        let shared = WaveShared::new();
+        let store = Store::start(
+            WaveEngine {
+                shared: Arc::clone(&shared),
+                apply_hook: None,
+                flusher_mode: None,
+            },
+            Config::default(),
+        )
+        .unwrap();
+
+        let hold = WriterHold::acquire(&store);
+        // Fill > 1/2 of queue room across 4 batches, leaving room for a waiter that needs `chunk`.
+        for seq in 0..4i64 {
+            store.put(vec![mem_row("bp", seq, each)]).unwrap();
+        }
+        let s_wait = store.clone();
+        let waiter =
+            std::thread::spawn(move || s_wait.put_wait(vec![mem_row("big", 99, chunk)], soon()));
+        while store.counters().room_waits == 0 && !waiter.is_finished() {
+            std::thread::yield_now();
+        }
+        hold.release();
+
+        let t_big = waiter.join().unwrap().unwrap();
+        store.durable(&t_big, soon()).unwrap();
+        store.sync(soon()).unwrap();
+        let commits = shared.commits();
+        assert!(
+            commits[0].rows < 4,
+            "budget_pressure must yield promptly to free queue charges instead of draining all batches, got {commits:?}"
+        );
+        assert_eq!(shared.row_count(), 5);
+    }
+}
+
+/// W4-A5 (no-hidden-config): explicit `Config { commit_rows: N, .. }` override is honored verbatim
+/// for both `N > 0` (under both apply-bound and flush-bound schedules) and `N == 0`.
+#[test]
+fn w4a5_explicit_commit_rows_override_honored_verbatim_for_zero_and_nonzero() {
+    // Subcase A: explicit `commit_rows: 5`, apply-bound (`k = 1`).
+    {
+        let shared = WaveShared::new();
+        let store = Store::start(
+            WaveEngine {
+                shared: Arc::clone(&shared),
+                apply_hook: None,
+                flusher_mode: None,
+            },
+            Config {
+                commit_rows: 5,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        let hold = WriterHold::acquire(&store);
+        let mut last = None;
+        for seq in 0..13i64 {
+            last = Some(store.put(vec![mem_row("cap", seq, 0)]).unwrap());
+        }
+        hold.release();
+        store.durable(last.as_ref().unwrap(), soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        let sizes: Vec<usize> = shared.commits().iter().map(|c| c.rows).collect();
+        assert_eq!(sizes, vec![5, 5, 3]);
+    }
+
+    // Subcase B: explicit `commit_rows: 3`, flush-bound (`k = 2`, 10 queued rows -> wave target 5
+    // clamped down to 3 by explicit `commit_rows: 3`).
+    {
+        let shared = WaveShared::new();
+        let warmup_apply = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let gate = FlushGate::holding([2]);
+
+        let wa = Arc::clone(&warmup_apply);
+        let gate_apply = Arc::clone(&gate);
+        let apply_hook: WaveApplyHook = Arc::new(move |commit_idx, _| {
+            if commit_idx == 1 {
+                let began = Instant::now();
+                park_for(Duration::from_millis(2));
+                *wa.lock().unwrap() = began.elapsed();
+            } else if commit_idx == 3 {
+                gate_apply.wait_began(2);
+            }
+        });
+        let wf = Arc::clone(&warmup_apply);
+        let gate_flush = Arc::clone(&gate);
+        let flush_hook: WaveFlushHook = Arc::new(move |id| {
+            if id == 1 {
+                park_for(
+                    wf.lock()
+                        .unwrap()
+                        .saturating_mul(6)
+                        .max(Duration::from_millis(12)),
+                );
+            }
+            gate_flush.enter();
+            Ok(())
+        });
+
+        let store = Store::start(
+            WaveEngine {
+                shared: Arc::clone(&shared),
+                apply_hook: Some(apply_hook),
+                flusher_mode: Some(WaveFlusherMode::Plain(flush_hook)),
+            },
+            Config {
+                commit_rows: 3,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        let seed = store.put(vec![mem_row("s", 0, 0)]).unwrap();
+        store.durable(&seed, soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        let hold = WriterHold::acquire(&store);
+        let mut last = None;
+        for seq in 0..10i64 {
+            last = Some(store.put(vec![mem_row("cap", seq, 0)]).unwrap());
+        }
+        hold.release();
+
+        // Wave 2 overlaps with held flush 2 while every commit honors `commit_rows == 3`.
+        let commits = shared.wait_commits(3, Duration::from_secs(3));
+        assert_eq!(commits[1].rows, 3);
+        assert_eq!(commits[2].rows, 3);
+        assert!(commits[2].active_flushes_at_apply >= 1);
+
+        gate.release_all();
+        store.durable(last.as_ref().unwrap(), soon()).unwrap();
+        store.sync(soon()).unwrap();
+        let post: Vec<usize> = shared.commits()[1..].iter().map(|c| c.rows).collect();
+        assert_eq!(post, vec![3, 3, 3, 1]);
+    }
+
+    // Subcase C: explicit `commit_rows: 0` commits each batch individually and whole.
+    {
+        let shared = WaveShared::new();
+        let store = Store::start(
+            WaveEngine {
+                shared: Arc::clone(&shared),
+                apply_hook: None,
+                flusher_mode: None,
+            },
+            Config {
+                commit_rows: 0,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        let hold = WriterHold::acquire(&store);
+        let batch_sizes = [1usize, 2, 1, 3];
+        let mut last = None;
+        for (b, &sz) in batch_sizes.iter().enumerate() {
+            let rows = (0..sz)
+                .map(|i| mem_row("z", i64::try_from(b * 10 + i).unwrap(), 0))
+                .collect();
+            last = Some(store.put(rows).unwrap());
+        }
+        hold.release();
+        store.durable(last.as_ref().unwrap(), soon()).unwrap();
+        store.sync(soon()).unwrap();
+
+        let sizes: Vec<usize> = shared.commits().iter().map(|c| c.rows).collect();
+        assert_eq!(sizes, vec![1, 2, 1, 3]);
+    }
+}
