@@ -1611,17 +1611,9 @@ fn w3b_non_waiting_put_under_tight_queues_wakes_writer_to_release_pending() {
     let t2 = match second {
         Ok(ticket) => ticket,
         Err(Refused::Full) => {
-            // Wait for `r1`'s `Charge` to drop right after `on_commit` inside `commit()`.
-            let deadline = soon();
-            while amphora::memory::process().held(amphora::memory::Use::Queues)
-                >= u64::try_from(each).unwrap()
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "r1 charge was not released after commit"
-                );
-                std::thread::yield_now();
-            }
+            // `r1` already committed (commit 2); wait for `Sends::wake`, which runs right after
+            // `batches.drain(..)` drops `r1`'s `Charge`.
+            store.committed(Some("r1"), soon()).unwrap();
             store.put(vec![mem_row("r2", 2, each)]).unwrap()
         }
         Err(other) => panic!("unexpected refusal: {other:?}"),
@@ -1708,19 +1700,22 @@ fn w3b_zero_row_bytes_local_does_not_spuriously_wake_on_budget_wait() {
     // Hold `each` bytes in `Use::Images` and block an unrelated `Use::Queues` waiter on `budget`.
     let images = budget.take(amphora::memory::Use::Images, each).unwrap();
     let ending = amphora::memory::Ending::new();
-    let began = Instant::now();
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|s| {
         let b = Arc::clone(&budget);
         let e = &ending;
-        let waiter =
-            s.spawn(move || b.take_until(amphora::memory::Use::Queues, each, soon(), e, || {}));
-        while budget.waiting() == 0 {
-            assert!(
-                began.elapsed() < Duration::from_secs(10),
-                "budget waiter did not park"
-            );
-            std::thread::yield_now();
-        }
+        let mut notified = false;
+        let waiter = s.spawn(move || {
+            b.take_until(amphora::memory::Use::Queues, each, soon(), e, || {
+                if !notified {
+                    notified = true;
+                    let _ = parked_tx.send(());
+                }
+            })
+        });
+        parked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("budget waiter did not park");
 
         // Additional zero-charge writes must stay coalesced even while `budget.waiting() > 0`.
         let mut last = t1.clone();
@@ -1867,4 +1862,335 @@ fn w3b_msg_run_strict_fifo_causal_commit_before_run() {
     store.durable(&t3, soon()).unwrap();
     assert_eq!(store.counters().commits, 3);
     assert_eq!(count(store, "fifo"), 3);
+}
+
+/// W3B (AC-T1.1.1, CLAUDE.md §2): a log restart the engine refuses (`Db::restart_log` ->
+/// `Ok(false)`: a read still holds the segment the last switch closed; db.rs: "the caller asks
+/// again at its next turn") must be asked again at the writer's next turn, not in a hot loop. Do:
+/// hold a read in its own transaction on a store whose log bound is 64 frames and whose room never
+/// fills, write until a restart is asked and refused, then write nothing for a quiet window.
+/// Expect: restart attempts in the window bounded by the writer's idle turns (`again_in` 20 ms
+/// here: ~25 per 500 ms), not thousands.
+#[test]
+fn w3b_refused_restart_is_not_retried_in_a_hot_loop() {
+    let lab = lab_set(
+        Config {
+            log_frames: 64,
+            checkpoint_every: Duration::from_millis(1),
+            ..Config::default()
+        },
+        |_| None,
+        |db| db.keep_log(1 << 20),
+    );
+    for batch in 0..20 {
+        let rows = (0..100).map(|n| row("slow", batch * 100 + n)).collect();
+        lab.store.put(rows).unwrap();
+    }
+    lab.store.sync(soon()).unwrap();
+    let (begun, is_begun) = std::sync::mpsc::channel::<()>();
+    let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+    let store = lab.store.clone();
+    let slow = std::thread::spawn(move || {
+        store.read(
+            Some("slow"),
+            Instant::now() + Duration::from_secs(120),
+            move |r| {
+                r.exec("BEGIN")?;
+                r.query("SELECT seq FROM events WHERE rowid = 1", [], |_| Ok(true))?;
+                begun.send(())?;
+                goes_on.recv_timeout(Duration::from_secs(100))?;
+                r.exec("COMMIT")?;
+                Ok(())
+            },
+            |_| Err(anyhow::anyhow!("the writer read")),
+        )
+    });
+    is_begun.recv_timeout(Duration::from_secs(30)).unwrap();
+    for seq in 0..1500 {
+        lab.store.put(vec![row("fast", seq)]).unwrap();
+        if seq % 3 == 0 {
+            lab.store.sync(soon()).unwrap();
+        }
+    }
+    lab.store.sync(soon()).unwrap();
+    let after_writes = lab.store.counters().restarts;
+    let window = Duration::from_millis(500);
+    let until = Instant::now() + window;
+    while Instant::now() < until {
+        std::thread::park_timeout(until.saturating_duration_since(Instant::now()));
+    }
+    let after_quiet = lab.store.counters().restarts;
+    go_on.send(()).unwrap();
+    slow.join().unwrap().unwrap();
+    let attempts = after_quiet - after_writes;
+    assert!(
+        attempts <= 100,
+        "a refused restart was asked again {attempts} times in {window:?} with nothing written: a hot loop"
+    );
+}
+
+/// W3B (AC-T1.1.1, event-driven): edge-triggered restart wakeups work in both directions:
+/// (1) a brand-new checkpointer restart request wakes a coalescing writer immediately while a
+/// flush is held; (2) when `Engine::restart_log` returns `Ok(false)` (refused), repeated
+/// checkpointer passes do not re-wake the writer or break coalescing; (3) the next real commit
+/// turn retries the refused restart and returns to `Idle` on `Ok(true)`; (4) a subsequent
+/// brand-new restart request wakes an idle writer immediately without waiting for `idle_every`.
+#[test]
+fn w3b_new_restart_wakes_coalescing_and_idle_writer_while_refused_does_not_spin() {
+    struct ControlState {
+        log: u64,
+        left: u64,
+        allow_restart: bool,
+        checkpoint_passes: u64,
+        idle_uncopied_passes: u64,
+        restart_calls: u64,
+    }
+
+    struct RestartControl {
+        state: std::sync::Mutex<ControlState>,
+        moved: std::sync::Condvar,
+    }
+
+    impl RestartControl {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: std::sync::Mutex::new(ControlState {
+                    log: 0,
+                    left: 0,
+                    allow_restart: false,
+                    checkpoint_passes: 0,
+                    idle_uncopied_passes: 0,
+                    restart_calls: 0,
+                }),
+                moved: std::sync::Condvar::new(),
+            })
+        }
+
+        fn set_log(&self, log: u64, left: u64) {
+            let mut s = self.state.lock().unwrap();
+            s.log = log;
+            s.left = left;
+            self.moved.notify_all();
+        }
+
+        fn set_allow_restart(&self, allow: bool) {
+            self.state.lock().unwrap().allow_restart = allow;
+        }
+
+        fn restart_calls(&self) -> u64 {
+            self.state.lock().unwrap().restart_calls
+        }
+
+        fn checkpoint_passes(&self) -> u64 {
+            self.state.lock().unwrap().checkpoint_passes
+        }
+
+        fn idle_uncopied_passes(&self) -> u64 {
+            self.state.lock().unwrap().idle_uncopied_passes
+        }
+
+        fn wait_restarts(&self, target: u64, deadline: Instant) {
+            let mut s = self.state.lock().unwrap();
+            while s.restart_calls < target {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !left.is_zero(),
+                    "timed out waiting for {target} restart calls (at {})",
+                    s.restart_calls
+                );
+                s = self.moved.wait_timeout(s, left).unwrap().0;
+            }
+        }
+
+        fn wait_checkpoints(&self, target: u64, deadline: Instant) {
+            let mut s = self.state.lock().unwrap();
+            while s.checkpoint_passes < target {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !left.is_zero(),
+                    "timed out waiting for {target} checkpoint passes (at {})",
+                    s.checkpoint_passes
+                );
+                s = self.moved.wait_timeout(s, left).unwrap().0;
+            }
+        }
+
+        fn wait_idle_uncopied(&self, target: u64, deadline: Instant) {
+            let mut s = self.state.lock().unwrap();
+            while s.idle_uncopied_passes < target {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !left.is_zero(),
+                    "timed out waiting for checkpointer to settle idle (at {})",
+                    s.idle_uncopied_passes
+                );
+                s = self.moved.wait_timeout(s, left).unwrap().0;
+            }
+        }
+    }
+
+    struct RestartEngine {
+        rows: MemRows,
+        flush: Arc<FlushGate>,
+        control: Arc<RestartControl>,
+    }
+
+    impl Engine for RestartEngine {
+        type Row = MemRow;
+        type Reader = (MemRows, Arc<RestartControl>);
+
+        fn key(row: &MemRow) -> &str {
+            &row.key
+        }
+
+        fn row_bytes(row: &MemRow) -> usize {
+            row.bytes
+        }
+
+        fn apply(&mut self, rows: &[MemRow]) -> anyhow::Result<usize> {
+            let mut guard = self.rows.lock().unwrap();
+            for r in rows {
+                guard.push((r.key.clone(), r.val));
+            }
+            Ok(rows.len())
+        }
+
+        fn flusher(&self) -> Option<Flush> {
+            Some(self.flush.plain_flush())
+        }
+
+        fn opener(&self) -> Option<Opener<Self::Reader>> {
+            let rows = Arc::clone(&self.rows);
+            let control = Arc::clone(&self.control);
+            Some(Arc::new(move || {
+                Ok((Arc::clone(&rows), Arc::clone(&control)))
+            }))
+        }
+
+        fn checkpoint(reader: &mut Self::Reader) -> anyhow::Result<Checkpointed> {
+            let mut s = reader.1.state.lock().unwrap();
+            s.checkpoint_passes += 1;
+            let out = Checkpointed {
+                log: s.log,
+                left: s.left,
+            };
+            reader.1.moved.notify_all();
+            Ok(out)
+        }
+
+        fn uncopied(reader: &mut Self::Reader) -> anyhow::Result<Option<Checkpointed>> {
+            let mut s = reader.1.state.lock().unwrap();
+            if s.log == 0 {
+                s.idle_uncopied_passes += 1;
+                reader.1.moved.notify_all();
+            }
+            Ok(Some(Checkpointed {
+                log: s.log,
+                left: s.left,
+            }))
+        }
+
+        fn restart_log(&mut self) -> anyhow::Result<bool> {
+            let mut s = self.control.state.lock().unwrap();
+            s.restart_calls += 1;
+            let ok = s.allow_restart;
+            if ok {
+                s.log = 0;
+                s.left = 0;
+            }
+            self.control.moved.notify_all();
+            Ok(ok)
+        }
+    }
+
+    let held = FlushGate::holding([1]);
+    let control = RestartControl::new();
+    let rows = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store = Store::start(
+        RestartEngine {
+            rows: Arc::clone(&rows),
+            flush: Arc::clone(&held),
+            control: Arc::clone(&control),
+        },
+        Config {
+            log_frames: 64,
+            checkpoint_every: Duration::from_millis(1),
+            idle_every: Duration::from_secs(60),
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let watch = CommitWatch::attach(&store);
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    // Seed commits and holds flush 1.
+    store.put(vec![mem_row("seed", 0, 0)]).unwrap();
+    held.wait_began(1);
+    watch.wait_at_least(1);
+
+    // Phase 1: park writes while flush 1 is held, then trigger a brand-new checkpointer restart
+    // request that will be refused (`Ok(false)`). The writer must wake immediately out of
+    // coalescing, commit the parked rows, and try `restart_log` once while flush 1 is still held.
+    store.put(vec![mem_row("a", 1, 0)]).unwrap();
+    store.put(vec![mem_row("a2", 2, 0)]).unwrap();
+    let _ = store
+        .read_committed(
+            deadline,
+            |(r, _)| Ok(r.lock().unwrap().len()),
+            |e| Ok(e.rows.lock().unwrap().len()),
+        )
+        .unwrap();
+    assert_eq!(store.counters().commits, 1);
+
+    control.set_log(128, 0);
+    control.wait_restarts(1, deadline);
+    assert_eq!(store.counters().commits, 2);
+    assert_eq!(held.began(), 1);
+
+    // Phase 2: while refused (`Ok(false)`) and `(log, left)` remains above bound, repeated
+    // checkpointer passes must not spin or re-wake the writer, and new intra-flush writes stay
+    // coalesced.
+    let passes = control.checkpoint_passes();
+    control.wait_checkpoints(passes + 5, deadline);
+    assert_eq!(
+        control.restart_calls(),
+        1,
+        "refused restart must not re-wake idle writer on subsequent checkpointer passes"
+    );
+
+    let tb = store.put(vec![mem_row("b", 3, 0)]).unwrap();
+    let tc = store.put(vec![mem_row("c", 4, 0)]).unwrap();
+    let passes = control.checkpoint_passes();
+    control.wait_checkpoints(passes + 5, deadline);
+    assert_eq!(
+        store.counters().commits,
+        2,
+        "refused restart must not break coalescing on subsequent intra-flush writes"
+    );
+    assert_eq!(control.restart_calls(), 1);
+
+    // Phase 3: clear checkpointer's view and wait for it to settle non-draining so no stale pass
+    // races Phase 4, allow restart, and release flush 1. The coalesced commit turn retries the
+    // refused restart (`Ok(true)`) and returns to `Idle`.
+    let settled = control.idle_uncopied_passes();
+    control.set_log(0, 0);
+    control.wait_idle_uncopied(settled + 1, deadline);
+    assert_eq!(control.restart_calls(), 1);
+
+    control.set_allow_restart(true);
+    held.release_all();
+    control.wait_restarts(2, deadline);
+    store.durable(&tb, deadline).unwrap();
+    store.durable(&tc, deadline).unwrap();
+    store.sync(deadline).unwrap();
+    assert_eq!(store.counters().commits, 3);
+    assert_eq!(control.restart_calls(), 2);
+    assert_eq!(rows.lock().unwrap().len(), 5);
+
+    // Phase 4: with the writer completely idle (`idle_every = 60s`), a brand-new checkpointer
+    // restart request must wake the writer immediately without waiting for `idle_every`.
+    control.set_log(128, 0);
+    control.wait_restarts(3, deadline);
+    assert_eq!(store.counters().commits, 3);
+    assert_eq!(control.restart_calls(), 3);
 }

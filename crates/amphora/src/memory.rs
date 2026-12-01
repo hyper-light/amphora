@@ -456,9 +456,10 @@ pub struct Budget {
     streams: [AtomicU64; 5],
     /// The holders waiting for room ([`Budget::take_until`]).
     waiters: Arc<Waiters>,
-    /// Callers currently blocked or trying past tight room in [`Budget::take_until`], so stores
-    /// holding uncommitted [`Use::Queues`] charges commit and release them promptly.
-    queue_waiters: AtomicU64,
+    /// Callers currently blocked or trying past tight room in [`Budget::take_until`], across any
+    /// [`Use`], so stores holding uncommitted [`Use::Queues`] charges commit and release them
+    /// promptly.
+    pressure_waiters: AtomicU64,
     /// Registered store callbacks woken outside every budget lock when room is tight.
     queue_hooks: Mutex<QueueHooks>,
 }
@@ -484,23 +485,30 @@ impl Drop for QueuePressureRegistration {
     }
 }
 
-struct QueueWaitGuard<'a>(&'a Budget);
+struct PressureWaitGuard<'a> {
+    budget: &'a Budget,
+    counted: bool,
+}
 
-impl<'a> QueueWaitGuard<'a> {
+impl<'a> PressureWaitGuard<'a> {
     fn enter(budget: &'a Budget) -> Self {
-        budget.queue_waiters.fetch_add(1, Ordering::SeqCst);
-        Self(budget)
+        let counted = budget
+            .pressure_waiters
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
+            .is_ok();
+        Self { budget, counted }
     }
 }
 
-impl Drop for QueueWaitGuard<'_> {
+impl Drop for PressureWaitGuard<'_> {
     fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
         let _ = self
-            .0
-            .queue_waiters
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            });
+            .budget
+            .pressure_waiters
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     }
 }
 
@@ -590,7 +598,7 @@ impl Budget {
             held: Default::default(),
             streams: Default::default(),
             waiters: Waiters::new(),
-            queue_waiters: AtomicU64::new(0),
+            pressure_waiters: AtomicU64::new(0),
             queue_hooks: Mutex::default(),
         })
     }
@@ -628,10 +636,11 @@ impl Budget {
         }
     }
 
-    /// Callers currently blocked or trying past tight room in [`Budget::take_until`].
+    /// Callers currently blocked or trying past tight room in [`Budget::take_until`], across any
+    /// [`Use`].
     #[must_use]
-    pub(crate) fn queue_waiters(&self) -> u64 {
-        self.queue_waiters.load(Ordering::SeqCst)
+    pub(crate) fn pressure_waiters(&self) -> u64 {
+        self.pressure_waiters.load(Ordering::SeqCst)
     }
 
     /// Wakes every registered store outside all budget locks.
@@ -799,7 +808,7 @@ impl Budget {
             .limit
             .is_some_and(|limit| bytes <= limit);
         let _pressure = can_fit.then(|| {
-            let guard = QueueWaitGuard::enter(self);
+            let guard = PressureWaitGuard::enter(self);
             self.notify_queue_pressure();
             guard
         });

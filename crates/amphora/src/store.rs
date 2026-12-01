@@ -25,7 +25,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -835,7 +835,7 @@ impl Sends {
     }
 
     fn stop(&self) {
-        self.stopping.store(true, Ordering::Relaxed);
+        self.stopping.store(true, Ordering::Release);
         {
             let _committed = locked(&self.committed);
             self.done.notify_all();
@@ -1061,6 +1061,75 @@ impl<R> Checkpointing<R> {
     }
 }
 
+/// Lifecycle of a checkpointer-initiated log restart:
+/// - `Idle`: no restart pending.
+/// - `Requested`: checkpointer newly asked for a restart; the writer wakes immediately out of
+///   coalescing or idle wait.
+/// - `Refused`: the writer tried [`Engine::restart_log`] and got `Ok(false)` (a slow read still
+///   holds the closing segment, another connection writes, or backup has not shipped); the restart
+///   stays armed for the writer's next real turn (`Commit` or `Idle`) without re-triggering an
+///   immediate zero-wait wakeup.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RestartState {
+    Idle = 0,
+    Requested = 1,
+    Refused = 2,
+}
+
+struct RestartSignal(AtomicU8);
+
+impl RestartSignal {
+    const IDLE: u8 = RestartState::Idle as u8;
+    const REQUESTED: u8 = RestartState::Requested as u8;
+    const REFUSED: u8 = RestartState::Refused as u8;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(Self::IDLE))
+    }
+
+    fn state(&self) -> RestartState {
+        match self.0.load(Ordering::Acquire) {
+            Self::REQUESTED => RestartState::Requested,
+            Self::REFUSED => RestartState::Refused,
+            _ => RestartState::Idle,
+        }
+    }
+
+    /// Transitions `Idle -> Requested` and returns `true` only on that edge so an already-pending
+    /// or refused restart does not re-wake the writer.
+    fn request(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::IDLE,
+                Self::REQUESTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn is_pending(&self) -> bool {
+        self.state() != RestartState::Idle
+    }
+
+    fn is_requested(&self) -> bool {
+        self.state() == RestartState::Requested
+    }
+
+    fn record(&self, outcome: &anyhow::Result<bool>) {
+        let next = match outcome {
+            Ok(false) => Self::REFUSED,
+            Ok(true) | Err(_) => Self::IDLE,
+        };
+        self.0.store(next, Ordering::Release);
+    }
+
+    fn clear(&self) {
+        self.0.store(Self::IDLE, Ordering::Release);
+    }
+}
+
 /// The readers: connections of their own for reading, which a read takes from the pool and uses on
 /// its own thread (no thread between a read and its answer), opened as reads want them, up to the
 /// store's bound. None while the engine replaces its file: reads go to the writer then.
@@ -1074,7 +1143,7 @@ struct Readers<R> {
     /// commit's way. It goes and comes back with the readers.
     checkpointer: Mutex<Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>>,
     /// The checkpointer found the log past its bound: the writer starts it again.
-    restart: Arc<AtomicBool>,
+    restart: Arc<RestartSignal>,
     meter: Arc<Meter>,
     /// G3 step 6 (prototype F): a slot a reader, taken without a lock every reader shares; the
     /// pool, `open` aside, unused then. None: the pool (`ReadCheckout`).
@@ -1105,7 +1174,7 @@ impl<R: Send + 'static> Readers<R> {
             returned: Condvar::new(),
             most: most.max(1),
             checkpointer: Mutex::new(None),
-            restart: Arc::new(AtomicBool::new(false)),
+            restart: Arc::new(RestartSignal::new()),
             meter,
             slots: match checkout {
                 ReadCheckout::Pool => None,
@@ -1148,7 +1217,7 @@ impl<R: Send + 'static> Readers<R> {
                         let drained = (bound / 64).max(1);
                         loop {
                             // A restart asked for is the writer's to make: no pass holds it up.
-                            let pause = if !draining || restart.load(Ordering::Acquire) {
+                            let pause = if !draining || restart.is_pending() {
                                 every
                             } else {
                                 if caught_up {
@@ -1184,8 +1253,8 @@ impl<R: Send + 'static> Readers<R> {
                                     // was committed since.
                                     if draining
                                         && (c.left <= drained || c.log > bound.saturating_mul(2))
+                                        && restart.request()
                                     {
-                                        restart.store(true, Ordering::Release);
                                         wake_restart();
                                     }
                                 }
@@ -1235,23 +1304,21 @@ impl<R: Send + 'static> Readers<R> {
             drop(tx);
             let _ = handle.join();
         }
+        self.restart.clear();
     }
 
     /// Starts the log again with `restart`, if the checkpointer asked: the writer's switch to the
     /// log's free segment, which waits for no read and no pass (decision 45).
     fn restart_if_asked(&self, restart: impl FnOnce() -> anyhow::Result<bool>) {
-        if !self.restart.swap(false, Ordering::AcqRel) {
+        if !self.restart.is_pending() {
             return;
         }
         let began = Instant::now();
         let restarted = restart();
         self.meter.restarted(Duration::ZERO, began.elapsed());
-        match restarted {
-            Ok(true) => {}
-            Ok(false) => self.restart.store(true, Ordering::Release),
-            Err(e) => {
-                tracing::warn!(target: "amphora.store", event = "restart_failed", error = %format!("{e:#}"), "the log couldn't be started again");
-            }
+        self.restart.record(&restarted);
+        if let Err(e) = restarted {
+            tracing::warn!(target: "amphora.store", event = "restart_failed", error = %format!("{e:#}"), "the log couldn't be started again");
         }
     }
 
@@ -1389,14 +1456,14 @@ impl<E: Engine> WriterInbox<E> {
     /// 3. `total_flushers > 0 && active_flushers >= total_flushers`
     /// 4. `reader_wait_all == 0` and no key in `batches` is present in `reader_wait_keys`
     /// 5. `!budget_pressure || pending_queue_bytes == 0`
-    /// 6. `!disk_failed && !restart_asked`
+    /// 6. `!disk_failed && !restart_requested`
     fn should_coalesce(
         &self,
         pending_len: usize,
         commit_rows: usize,
         batches: &[Batch],
         budget_pressure: bool,
-        restart_asked: bool,
+        restart_requested: bool,
     ) -> bool {
         if pending_len == 0 || pending_len >= commit_rows {
             return false;
@@ -1413,11 +1480,21 @@ impl<E: Engine> WriterInbox<E> {
         if self.pending_queue_bytes > 0 && budget_pressure {
             return false;
         }
-        if self.disk_failed || restart_asked {
+        if self.disk_failed || restart_requested {
             return false;
         }
         true
     }
+}
+
+fn sum_inbox_bytes<E: Engine>(msgs: &VecDeque<Msg<E>>) -> u64 {
+    msgs.iter()
+        .filter_map(|msg| match msg {
+            Msg::Rows(_, _, _, Some(charge)) => Some(charge.bytes()),
+            _ => None,
+        })
+        .try_fold(0u64, u64::checked_add)
+        .unwrap_or(u64::MAX)
 }
 
 /// Event-driven inbox for the store's writer thread. `inbox` is strictly a leaf lock: never
@@ -1426,6 +1503,8 @@ impl<E: Engine> WriterInbox<E> {
 struct WriterWake<E: Engine> {
     inbox: Mutex<WriterInbox<E>>,
     cv: Condvar,
+    #[cfg(test)]
+    coalescing: Condvar,
 }
 
 enum WriterTurn<E: Engine> {
@@ -1447,19 +1526,25 @@ impl<E: Engine> Default for WriterWake<E> {
         Self {
             inbox: Mutex::new(WriterInbox::default()),
             cv: Condvar::new(),
+            #[cfg(test)]
+            coalescing: Condvar::new(),
         }
     }
 }
 
 impl<E: Engine> WriterWake<E> {
-    fn push(&self, msg: Msg<E>) -> Result<(), Msg<E>> {
+    fn push(&self, msg: Msg<E>) -> Result<(), (Msg<E>, Refused)> {
         let mut inbox = locked(&self.inbox);
         if inbox.state != InboxState::Open {
             drop(inbox);
-            return Err(msg);
+            return Err((msg, Refused::Stopped));
         }
         if let Msg::Rows(_, _, _, Some(ref charge)) = msg {
-            inbox.inbox_queue_bytes = inbox.inbox_queue_bytes.saturating_add(charge.bytes());
+            let Some(next) = inbox.inbox_queue_bytes.checked_add(charge.bytes()) else {
+                drop(inbox);
+                return Err((msg, Refused::Full));
+            };
+            inbox.inbox_queue_bytes = next;
         }
         inbox.msgs.push_back(msg);
         self.cv.notify_one();
@@ -1504,27 +1589,59 @@ impl<E: Engine> WriterWake<E> {
     }
 
     fn wait_all(self: &Arc<Self>) -> ReaderAllGuard<E> {
-        {
+        let counted = {
             let mut inbox = locked(&self.inbox);
-            inbox.reader_wait_all = inbox.reader_wait_all.saturating_add(1);
+            let counted = if let Some(next) = inbox.reader_wait_all.checked_add(1) {
+                inbox.reader_wait_all = next;
+                true
+            } else {
+                false
+            };
             self.cv.notify_one();
-        }
+            counted
+        };
         ReaderAllGuard {
             wake: Arc::clone(self),
+            counted,
         }
     }
 
     fn wait_key(self: &Arc<Self>, key: &str) -> ReaderKeyGuard<E> {
         let owned = key.to_owned();
-        {
+        let counted = {
             let mut inbox = locked(&self.inbox);
             let entry = inbox.reader_wait_keys.entry(owned.clone()).or_insert(0);
-            *entry = entry.saturating_add(1);
+            let counted = if let Some(next) = entry.checked_add(1) {
+                *entry = next;
+                true
+            } else {
+                false
+            };
             self.cv.notify_one();
-        }
+            counted
+        };
         ReaderKeyGuard {
             wake: Arc::clone(self),
             key: owned,
+            counted,
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_coalescing(&self, min_pending_bytes: u64, deadline: Instant) {
+        let mut inbox = locked(&self.inbox);
+        while inbox.pending_queue_bytes < min_pending_bytes {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for writer to coalesce at least {min_pending_bytes} bytes (at {})",
+                inbox.pending_queue_bytes
+            );
+            inbox = self
+                .coalescing
+                .wait_timeout(inbox, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -1543,8 +1660,10 @@ impl<E: Engine> WriterWake<E> {
             while pending.len() < commit_rows && matches!(inbox.msgs.front(), Some(Msg::Rows(..))) {
                 if let Some(Msg::Rows(rows, keys, fate, queued)) = inbox.msgs.pop_front() {
                     let bytes = queued.as_ref().map_or(0, Charge::bytes);
-                    inbox.inbox_queue_bytes = inbox.inbox_queue_bytes.saturating_sub(bytes);
-                    inbox.pending_queue_bytes = inbox.pending_queue_bytes.saturating_add(bytes);
+                    inbox.inbox_queue_bytes = inbox
+                        .inbox_queue_bytes
+                        .checked_sub(bytes)
+                        .unwrap_or_else(|| sum_inbox_bytes(&inbox.msgs));
                     pending.extend(rows);
                     batches.push(Batch {
                         end: pending.len(),
@@ -1552,6 +1671,14 @@ impl<E: Engine> WriterWake<E> {
                         fate,
                         _queued: queued,
                     });
+                    if let Some(next) = inbox.pending_queue_bytes.checked_add(bytes) {
+                        inbox.pending_queue_bytes = next;
+                    } else {
+                        inbox.pending_queue_bytes = 0;
+                        return WriterTurn::Commit {
+                            budget_gen: inbox.budget_pressure_gen,
+                        };
+                    }
                 }
             }
 
@@ -1581,7 +1708,10 @@ impl<E: Engine> WriterWake<E> {
                 && let Some(Msg::Rows(rows, keys, fate, queued)) = inbox.msgs.pop_front()
             {
                 let bytes = queued.as_ref().map_or(0, Charge::bytes);
-                inbox.inbox_queue_bytes = inbox.inbox_queue_bytes.saturating_sub(bytes);
+                inbox.inbox_queue_bytes = inbox
+                    .inbox_queue_bytes
+                    .checked_sub(bytes)
+                    .unwrap_or_else(|| sum_inbox_bytes(&inbox.msgs));
                 pending.extend(rows);
                 batches.push(Batch {
                     end: pending.len(),
@@ -1600,17 +1730,19 @@ impl<E: Engine> WriterWake<E> {
                 return WriterTurn::Disconnected;
             }
 
-            let restart_asked = env.readers.restart.load(Ordering::Acquire);
+            let restart_requested = env.readers.restart.is_requested();
             if !pending.is_empty() {
                 let budget_pressure = inbox.budget_pressure_gen != committed_budget_gen
-                    || env.budget.queue_waiters() > 0;
+                    || env.budget.pressure_waiters() > 0;
                 if inbox.should_coalesce(
                     pending.len(),
                     commit_rows,
                     batches,
                     budget_pressure,
-                    restart_asked,
+                    restart_requested,
                 ) {
+                    #[cfg(test)]
+                    self.coalescing.notify_all();
                     inbox = self.cv.wait(inbox).unwrap_or_else(PoisonError::into_inner);
                     continue;
                 }
@@ -1620,7 +1752,7 @@ impl<E: Engine> WriterWake<E> {
                 };
             }
 
-            if restart_asked {
+            if restart_requested {
                 return WriterTurn::Idle { quiet: false };
             }
             let began = *idle_began.get_or_insert_with(Instant::now);
@@ -1639,30 +1771,42 @@ impl<E: Engine> WriterWake<E> {
 
 struct ReaderAllGuard<E: Engine> {
     wake: Arc<WriterWake<E>>,
+    counted: bool,
 }
 
 impl<E: Engine> Drop for ReaderAllGuard<E> {
     fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
         let mut inbox = locked(&self.wake.inbox);
-        inbox.reader_wait_all = inbox.reader_wait_all.saturating_sub(1);
+        if let Some(next) = inbox.reader_wait_all.checked_sub(1) {
+            inbox.reader_wait_all = next;
+        }
     }
 }
 
 struct ReaderKeyGuard<E: Engine> {
     wake: Arc<WriterWake<E>>,
     key: String,
+    counted: bool,
 }
 
 impl<E: Engine> Drop for ReaderKeyGuard<E> {
     fn drop(&mut self) {
+        if !self.counted {
+            return;
+        }
         let mut inbox = locked(&self.wake.inbox);
         if let Entry::Occupied(mut entry) =
             inbox.reader_wait_keys.entry(std::mem::take(&mut self.key))
         {
             let count = entry.get_mut();
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                entry.remove();
+            if let Some(next) = count.checked_sub(1) {
+                *count = next;
+                if next == 0 {
+                    entry.remove();
+                }
             }
         }
     }
@@ -1677,22 +1821,27 @@ struct FlusherExitGuard<E: Engine> {
 }
 
 impl<E: Engine> FlusherExitGuard<E> {
-    fn register(wake: Arc<WriterWake<E>>) -> Self {
+    fn register(wake: Arc<WriterWake<E>>) -> anyhow::Result<Self> {
         {
             let mut inbox = locked(&wake.inbox);
-            inbox.total_flushers = inbox.total_flushers.saturating_add(1);
+            inbox.total_flushers = inbox
+                .total_flushers
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("too many flusher threads"))?;
         }
-        Self {
+        Ok(Self {
             wake,
             active: false,
-        }
+        })
     }
 
     fn begin_flush(&mut self) {
         if !self.active {
-            self.active = true;
             let mut inbox = locked(&self.wake.inbox);
-            inbox.active_flushers = inbox.active_flushers.saturating_add(1);
+            if let Some(next) = inbox.active_flushers.checked_add(1) {
+                inbox.active_flushers = next;
+                self.active = true;
+            }
         }
     }
 
@@ -1700,7 +1849,9 @@ impl<E: Engine> FlusherExitGuard<E> {
         if self.active {
             self.active = false;
             let mut inbox = locked(&self.wake.inbox);
-            inbox.active_flushers = inbox.active_flushers.saturating_sub(1);
+            if let Some(next) = inbox.active_flushers.checked_sub(1) {
+                inbox.active_flushers = next;
+            }
             self.wake.cv.notify_one();
         }
     }
@@ -1711,9 +1862,13 @@ impl<E: Engine> Drop for FlusherExitGuard<E> {
         let mut inbox = locked(&self.wake.inbox);
         if self.active {
             self.active = false;
-            inbox.active_flushers = inbox.active_flushers.saturating_sub(1);
+            if let Some(next) = inbox.active_flushers.checked_sub(1) {
+                inbox.active_flushers = next;
+            }
         }
-        inbox.total_flushers = inbox.total_flushers.saturating_sub(1);
+        if let Some(next) = inbox.total_flushers.checked_sub(1) {
+            inbox.total_flushers = next;
+        }
         self.wake.cv.notify_all();
     }
 }
@@ -1767,7 +1922,9 @@ impl<E: Engine> WriterExitGuard<'_, E> {
                     self.sends.to_tell(std::iter::once((fate, None)));
                 }
                 self.sends.settled(&keys);
-                dropped = dropped.saturating_add(1);
+                if let Some(next) = dropped.checked_add(1) {
+                    dropped = next;
+                }
             }
         }
         if dropped > 0 {
@@ -1849,7 +2006,7 @@ impl<E: Engine> Store<E> {
                 let flush = Arc::new(flush);
                 for _ in 0..config.flushers.max(1) {
                     let (s, m, f, wk) = (sends.clone(), meter.clone(), flush.clone(), wake.clone());
-                    let exit_guard = FlusherExitGuard::register(wk.clone());
+                    let exit_guard = FlusherExitGuard::register(wk.clone())?;
                     std::thread::Builder::new()
                         .name("amphora-flush".into())
                         .spawn(move || flusher(&s, &f, &m, &wk, exit_guard))?;
@@ -1950,14 +2107,14 @@ impl<E: Engine> Store<E> {
         });
         self.wake
             .push(Msg::Rows(rows, keys, fate.clone(), queued))
-            .map_err(|back| {
+            .map_err(|(back, refused)| {
                 // Never committed: drop charge first, then settle keys so nothing waits on it.
                 if let Msg::Rows(_, keys, _, queued) = back {
                     drop(queued);
                     self.sends.settled(&keys);
                     self.sends.wake(1, 0);
                 }
-                Refused::Stopped
+                refused
             })?;
         Ok(Ticket(Some(fate)))
     }
@@ -2093,7 +2250,7 @@ impl<E: Engine> Store<E> {
             .push(Msg::Run(Box::new(move |e| {
                 let _ = rtx.send(f(e));
             })))
-            .map_err(|_| Refused::Stopped)?;
+            .map_err(|(_, refused)| refused)?;
         match rrx.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(answer) => {
                 self.meter.waited(asked.elapsed());
@@ -2646,14 +2803,23 @@ mod tests {
         let store = Store::start(engine, Config::default()).unwrap();
         assert_eq!(budget.queue_hooks_len(), 1);
         upkeep.store(true, Ordering::SeqCst);
-        let _ = store.run(Instant::now() + Duration::from_secs(10), |_| Ok(()));
-        let began = Instant::now();
-        while budget.queue_hooks_len() > 0 {
-            assert!(
-                began.elapsed() < Duration::from_secs(10),
-                "writer exit on upkeep failure did not deregister budget hook"
-            );
-            std::thread::yield_now();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let _ = store.run(deadline, |_| Ok(()));
+        {
+            let mut committed = locked(&store.sends.committed);
+            while !store.sends.stopping.load(Ordering::Acquire) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !left.is_zero(),
+                    "writer exit on upkeep failure did not stop store"
+                );
+                committed = store
+                    .sends
+                    .done
+                    .wait_timeout(committed, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
         }
         assert_eq!(budget.queue_hooks_len(), 0);
     }
@@ -2747,48 +2913,45 @@ mod tests {
         // Seed commits & enters held flush 1, releasing seed's charge.
         store_a.put(vec![String::new()]).unwrap();
         wait_began(&flush_gate);
-        while budget.held(crate::memory::Use::Queues) > 0 {
-            std::thread::yield_now();
-        }
+        assert_eq!(budget.held(crate::memory::Use::Queues), 0);
         assert_eq!(store_a.counters().commits, 1);
 
         // Park "a" in Store A's pending (`pending_queue_bytes == one`).
         let ta = store_a.put(vec!["a".to_owned()]).unwrap();
-        let began = Instant::now();
-        while locked(&store_a.wake.inbox).pending_queue_bytes == 0 {
-            assert!(began.elapsed() < Duration::from_secs(10));
-            std::thread::yield_now();
-        }
+        store_a
+            .wake
+            .wait_coalescing(u64::try_from(one).unwrap(), far);
         assert_eq!(store_a.counters().commits, 1);
 
         // Race 1: non-waiting `put` on Store A hits tight budget and wakes Store A's writer.
         let r1 = store_a.put(vec!["b".to_owned()]);
-        let began = Instant::now();
-        while store_a.counters().commits < 2 {
-            assert!(
-                began.elapsed() < Duration::from_secs(10),
-                "non-waiting put failed to wake writer"
-            );
-            std::thread::yield_now();
+        {
+            let mut committed = locked(&store_a.sends.committed);
+            while committed.commits < 2 {
+                let left = far.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "non-waiting put failed to wake writer");
+                committed = store_a
+                    .sends
+                    .done
+                    .wait_timeout(committed, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
         }
         assert_eq!(flush_gate.0.lock().unwrap().0, 1);
         let tb1 = match r1 {
             Ok(t) => t,
             Err(Refused::Full) => {
-                while budget.held(crate::memory::Use::Queues) > 0 {
-                    std::thread::yield_now();
-                }
+                assert_eq!(budget.held(crate::memory::Use::Queues), 0);
                 store_a.put(vec!["b".to_owned()]).unwrap()
             }
             Err(other) => panic!("unexpected refusal: {other:?}"),
         };
 
         // Wait until "b" is parked in Store A's pending (`pending_queue_bytes == one`).
-        let began = Instant::now();
-        while locked(&store_a.wake.inbox).pending_queue_bytes == 0 {
-            assert!(began.elapsed() < Duration::from_secs(10));
-            std::thread::yield_now();
-        }
+        store_a
+            .wake
+            .wait_coalescing(u64::try_from(one).unwrap(), far);
         assert_eq!(store_a.counters().commits, 2);
 
         // Race 2: Store B waiting in `put_wait` wakes Store A via the shared `Budget` hook.
