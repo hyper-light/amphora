@@ -113,10 +113,10 @@ fn thread_number() -> usize {
 }
 
 impl<R> Slots<R> {
-    /// `most` slots, at least one.
+    /// `most` slots (empty when `most == 0`).
     pub(super) fn new(most: usize) -> Self {
         Self {
-            slots: (0..most.max(1)).map(|_| Slot(Mutex::new(None))).collect(),
+            slots: (0..most).map(|_| Slot(Mutex::new(None))).collect(),
             waiting: AtomicUsize::new(0),
             wait: Mutex::new(()),
             freed: Condvar::new(),
@@ -130,6 +130,9 @@ impl<R> Slots<R> {
     /// One free slot, this thread's first, without waiting.
     fn try_take(&self) -> Option<MutexGuard<'_, Option<R>>> {
         let len = self.slots.len();
+        if len == 0 {
+            return None;
+        }
         let first = thread_number().checked_rem(len).unwrap_or(0);
         let (earlier, from_first) = self.slots.split_at(first.min(len));
         from_first
@@ -142,13 +145,17 @@ impl<R> Slots<R> {
             })
     }
 
-    /// A slot: a free one at once, or the first given back before `until` (None past it).
-    pub(super) fn take(&self, until: Instant) -> Option<Taken<'_, R>> {
+    /// A slot: `Ok(Some(_))` for a free one at once or the first given back before `until`,
+    /// `Ok(None)` when configured with zero slots, or `Err(Refused::Timeout)` past `until`.
+    pub(super) fn take(&self, until: Instant) -> Result<Option<Taken<'_, R>>, super::Refused> {
+        if self.slots.is_empty() {
+            return Ok(None);
+        }
         if let Some(reader) = self.try_take() {
-            return Some(Taken {
+            return Ok(Some(Taken {
                 slot: Some(reader),
                 slots: self,
-            });
+            }));
         }
         self.waiting.fetch_add(1, Ordering::SeqCst);
         fence(Ordering::SeqCst);
@@ -169,10 +176,13 @@ impl<R> Slots<R> {
         };
         drop(wait);
         self.waiting.fetch_sub(1, Ordering::SeqCst);
-        taken.map(|reader| Taken {
-            slot: Some(reader),
-            slots: self,
-        })
+        match taken {
+            Some(reader) => Ok(Some(Taken {
+                slot: Some(reader),
+                slots: self,
+            })),
+            None => Err(super::Refused::Timeout),
+        }
     }
 
     /// Wakes the waiters, if any. Called as a slot is given back: the waiter counts itself before
@@ -374,5 +384,37 @@ mod tests {
             opened.load(Ordering::SeqCst)
         );
         assert!(readers.with(far(), |_| Ok(())).is_none());
+    }
+
+    /// W3E-3b R4 (`no-hidden-config`): `Slots::new(0)` and `Readers::with_checkout(0, ..)`
+    /// preserve zero ordinary reader capacity across both `Slots` and `Pool`, returning
+    /// immediately with `Ok(None)` / `None` without waiting, panicking, or invoking the opener.
+    #[test]
+    fn w3e3b_r4_zero_slots_returns_none_immediately_without_waiting_or_opening() {
+        let slots = super::Slots::<Reader>::new(0);
+        assert!(slots.slots.is_empty());
+        assert!(slots.take(far()).unwrap().is_none());
+        assert_eq!(slots.take_all().readers().count(), 0);
+
+        for checkout in [ReadCheckout::Pool, ReadCheckout::Slots] {
+            let readers = Arc::new(Readers::<Reader>::with_checkout(
+                0,
+                Arc::default(),
+                checkout,
+            ));
+            let opened = Arc::new(AtomicUsize::new(0));
+            let o = Arc::clone(&opened);
+            *locked(&readers.open) = Some(Arc::new(move || {
+                o.fetch_add(1, Ordering::SeqCst);
+                Ok(Reader {
+                    busy: Arc::new(AtomicBool::new(false)),
+                    dropped: Arc::new(AtomicUsize::new(0)),
+                })
+            }));
+            assert_eq!(readers.most, 0, "{checkout:?}");
+            assert!(readers.with(far(), |_| Ok(1)).is_none(), "{checkout:?}");
+            assert_eq!(opened.load(Ordering::SeqCst), 0, "{checkout:?}");
+            readers.release();
+        }
     }
 }

@@ -325,8 +325,10 @@ pub struct Config {
     pub commit_rows: usize,
     /// Reading connections, at most. Honored verbatim by [`Store::start`] and [`Store::start_with`]
     /// for the life of the store (preserved across [`ForReaders::Release`] and
-    /// [`ForReaders::Again`]). Defaults to [`reader_room`] for unshared readers; construct with
-    /// [`Config::for_engine`] to size from an engine's [`Engine::reader_pages`].
+    /// [`ForReaders::Again`]); `0` disables ordinary reader checkouts so reads fall back to the
+    /// writer while the dedicated checkpointer still runs. Defaults to [`reader_room`] for
+    /// unshared readers; construct with [`Config::for_engine`] to size from an engine's
+    /// [`Engine::reader_pages`].
     pub readers: usize,
     /// How often the checkpointer looks at the log while the log is within its bound.
     pub checkpoint_every: Duration,
@@ -432,16 +434,36 @@ fn machine_readers_for(reader_pages: i64) -> usize {
     )
 }
 
+enum CheckpointerOpen<R> {
+    Opened(R),
+    /// `Engine::checkpointer_opener` or `Engine::opener` returned an error: preserve the
+    /// best-effort `checkpointer_unopened` policy.
+    Unopened(anyhow::Error),
+    /// Post-opener resize of a direct `Db` checkpointer to `CHECKPOINTER_PAGES` failed.
+    ResizeFailed(anyhow::Error),
+}
+
 /// Opens a background checkpointer connection for `engine`.
-fn open_checkpointer<E: Engine>(engine: &E, open: &Opener<E::Reader>) -> anyhow::Result<E::Reader> {
+fn open_checkpointer<E: Engine>(
+    engine: &E,
+    open: &Opener<E::Reader>,
+) -> CheckpointerOpen<E::Reader> {
     if let Some(checkpointer_open) = engine.checkpointer_opener() {
-        checkpointer_open()
-    } else {
-        let reader = open()?;
-        if let Some(db) = (&reader as &dyn std::any::Any).downcast_ref::<crate::db::Db>() {
-            db.keep_pages(crate::db::CHECKPOINTER_PAGES)?;
+        match checkpointer_open() {
+            Ok(reader) => CheckpointerOpen::Opened(reader),
+            Err(e) => CheckpointerOpen::Unopened(e),
         }
-        Ok(reader)
+    } else {
+        let reader = match open() {
+            Ok(reader) => reader,
+            Err(e) => return CheckpointerOpen::Unopened(e),
+        };
+        if let Some(db) = (&reader as &dyn std::any::Any).downcast_ref::<crate::db::Db>()
+            && let Err(e) = db.keep_pages(crate::db::CHECKPOINTER_PAGES)
+        {
+            return CheckpointerOpen::ResizeFailed(e);
+        }
+        CheckpointerOpen::Opened(reader)
     }
 }
 
@@ -1242,7 +1264,7 @@ impl<R: Send + 'static> Readers<R> {
                 generation: 0,
             }),
             returned: Condvar::new(),
-            most: most.max(1),
+            most,
             checkpointer: Mutex::new(None),
             restart: Arc::new(RestartSignal::new()),
             meter,
@@ -1268,7 +1290,9 @@ impl<R: Send + 'static> Readers<R> {
             every,
             bound,
         } = checkpointing;
-        *locked(&self.open) = Some(open);
+        if self.most > 0 {
+            *locked(&self.open) = Some(open);
+        }
         let checkpointer = match opened_checkpointer {
             Ok(mut reader) => {
                 let (tx, rx) = mpsc::channel::<()>();
@@ -1400,6 +1424,9 @@ impl<R: Send + 'static> Readers<R> {
         until: Instant,
         f: impl FnOnce(&mut R) -> anyhow::Result<T>,
     ) -> Option<anyhow::Result<T>> {
+        if self.most == 0 {
+            return None;
+        }
         if let Some(slots) = &self.slots {
             return self.with_slot(slots, until, f);
         }
@@ -1447,8 +1474,10 @@ impl<R: Send + 'static> Readers<R> {
         until: Instant,
         f: impl FnOnce(&mut R) -> anyhow::Result<T>,
     ) -> Option<anyhow::Result<T>> {
-        let Some(mut taken) = slots.take(until) else {
-            return Some(Err(Refused::Timeout.into()));
+        let mut taken = match slots.take(until) {
+            Ok(Some(taken)) => taken,
+            Ok(None) => return None,
+            Err(refused) => return Some(Err(refused.into())),
         };
         let slot = taken.reader()?;
         if slot.is_none() {
@@ -2057,7 +2086,11 @@ impl<E: Engine> Store<E> {
         let readers: Arc<Readers<E::Reader>> =
             Arc::new(Readers::new(config.readers, meter.clone()));
         if let Some(open) = engine.opener() {
-            let opened_checkpointer = open_checkpointer(&engine, &open);
+            let opened_checkpointer = match open_checkpointer(&engine, &open) {
+                CheckpointerOpen::Opened(reader) => Ok(reader),
+                CheckpointerOpen::Unopened(e) => Err(e),
+                CheckpointerOpen::ResizeFailed(e) => return Err(e),
+            };
             let wake_restart = Arc::clone(&wake);
             readers.start(
                 open,
@@ -2528,35 +2561,38 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                 return;
             }
         }
-        match engine.upkeep(quiet) {
-            Ok(up) => {
-                idle = up.again_in.unwrap_or(env.config.idle_every);
-                match up.readers {
-                    ForReaders::Keep => {}
-                    ForReaders::Release => env.readers.release(),
-                    ForReaders::Again => {
-                        if let Some(open) = engine.opener() {
-                            let opened_checkpointer = open_checkpointer(&engine, &open);
-                            let wake_restart = Arc::clone(&env.wake);
-                            env.readers.start(
-                                open,
-                                opened_checkpointer,
-                                Checkpointing::of::<E>(&env.config),
-                                env.sends.clone(),
-                                Arc::new(move || wake_restart.notify_restart()),
-                            );
-                        }
+        let upkeep_result = engine.upkeep(quiet).and_then(|up| {
+            idle = up.again_in.unwrap_or(env.config.idle_every);
+            match up.readers {
+                ForReaders::Keep => {}
+                ForReaders::Release => env.readers.release(),
+                ForReaders::Again => {
+                    if let Some(open) = engine.opener() {
+                        let opened_checkpointer = match open_checkpointer(&engine, &open) {
+                            CheckpointerOpen::Opened(reader) => Ok(reader),
+                            CheckpointerOpen::Unopened(e) => Err(e),
+                            CheckpointerOpen::ResizeFailed(e) => return Err(e),
+                        };
+                        let wake_restart = Arc::clone(&env.wake);
+                        env.readers.start(
+                            open,
+                            opened_checkpointer,
+                            Checkpointing::of::<E>(&env.config),
+                            env.sends.clone(),
+                            Arc::new(move || wake_restart.notify_restart()),
+                        );
                     }
                 }
             }
-            Err(e) => {
-                tracing::error!(target: "amphora.store", event = "upkeep_failed", error = %format!("{e:#}"), "the engine's upkeep failed; the store stops");
-                commit(&mut engine, &mut pending, &mut batches, &mut commits);
-                env.readers.release();
-                exit.stop_now();
-                env.sends.stop();
-                return;
-            }
+            Ok(())
+        });
+        if let Err(e) = upkeep_result {
+            tracing::error!(target: "amphora.store", event = "upkeep_failed", error = %format!("{e:#}"), "the engine's upkeep failed; the store stops");
+            commit(&mut engine, &mut pending, &mut batches, &mut commits);
+            env.readers.release();
+            exit.stop_now();
+            env.sends.stop();
+            return;
         }
         env.meter.held(began.elapsed());
     }
@@ -3443,34 +3479,38 @@ mod tests {
 
         // Verify actual concurrent admission matches `default_readers` when > 1.
         if default_readers >= 2 {
-            let entered = Arc::new(std::sync::Barrier::new(2));
-            let release = Arc::new(std::sync::Barrier::new(2));
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
             let far = Instant::now() + Duration::from_secs(10);
             std::thread::scope(|s| {
-                let (st, entered_bg, release_bg) =
-                    (&store, Arc::clone(&entered), Arc::clone(&release));
-                s.spawn(move || {
+                let st = &store;
+                let handle = s.spawn(move || {
                     st.read_committed(
                         far,
                         |_| {
-                            entered_bg.wait();
-                            release_bg.wait();
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv();
                             Ok(())
                         },
                         |_| Ok(()),
                     )
-                    .unwrap();
                 });
-                entered.wait();
-                // Second concurrent reader must be admitted immediately (not capped to 1).
-                let second = store.read_committed(
-                    Instant::now() + Duration::from_secs(2),
-                    |_| Ok(42usize),
-                    |_| Ok(0usize),
-                );
-                release.wait();
+                let second = if entered_rx.recv().is_ok() {
+                    // Second concurrent reader must be admitted immediately (not capped to 1).
+                    Some(store.read_committed(
+                        Instant::now() + Duration::from_secs(2),
+                        |_| Ok(42usize),
+                        |_| Ok(0usize),
+                    ))
+                } else {
+                    None
+                };
+                drop(release_tx);
+                handle.join().unwrap().unwrap();
                 assert_eq!(
-                    second.unwrap(),
+                    second
+                        .expect("first concurrent reader must enter before probing second")
+                        .unwrap(),
                     42,
                     "second concurrent checkout must succeed under explicit readers={default_readers}"
                 );
@@ -3849,41 +3889,58 @@ mod tests {
 
         // Verify actual concurrency enforcement on the replacement file: 2 concurrent readers
         // hold both slots while a 3rd times out with `Refused::Timeout`.
-        let entered = Arc::new(std::sync::Barrier::new(cap + 1));
-        let release = Arc::new(std::sync::Barrier::new(cap + 1));
         std::thread::scope(|s| {
+            let mut entered_rxs = Vec::with_capacity(cap);
+            let mut release_txs = Vec::with_capacity(cap);
+            let mut handles = Vec::with_capacity(cap);
             for _ in 0..cap {
-                let (st, entered, release) = (&store, Arc::clone(&entered), Arc::clone(&release));
-                s.spawn(move || {
-                    let (m, p) = st
-                        .read_committed(
-                            far,
-                            |r| {
-                                let mut m = String::new();
-                                r.query("SELECT v FROM marker", [], |row| {
-                                    m = row.get::<String>(0).map_err(|e| anyhow::anyhow!("{e}"))?;
-                                    Ok(false)
-                                })?;
-                                let p = r.cache_pages()?;
-                                entered.wait();
-                                release.wait();
-                                Ok((m, p))
-                            },
-                            |_| Err(anyhow::anyhow!("expected read on reader pool, not writer")),
-                        )
-                        .unwrap();
-                    assert_eq!(m, "gen2");
-                    assert_eq!(p, crate::db::READER_PAGES);
-                });
+                let (entered_tx, entered_rx) = mpsc::channel::<()>();
+                let (release_tx, release_rx) = mpsc::channel::<()>();
+                entered_rxs.push(entered_rx);
+                release_txs.push(release_tx);
+                let st = &store;
+                handles.push(s.spawn(move || {
+                    let (m, p) = st.read_committed(
+                        far,
+                        |r| {
+                            let mut m = String::new();
+                            r.query("SELECT v FROM marker", [], |row| {
+                                m = row.get::<String>(0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                                Ok(false)
+                            })?;
+                            let p = r.cache_pages()?;
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv();
+                            Ok((m, p))
+                        },
+                        |_| Err(anyhow::anyhow!("expected read on reader pool, not writer")),
+                    )?;
+                    anyhow::ensure!(m == "gen2", "expected marker 'gen2', got {m:?}");
+                    anyhow::ensure!(
+                        p == crate::db::READER_PAGES,
+                        "expected READER_PAGES ({}), got {p}",
+                        crate::db::READER_PAGES
+                    );
+                    Ok::<(), anyhow::Error>(())
+                }));
             }
-            entered.wait();
-            let third = store.read_committed(
-                Instant::now() + Duration::from_millis(50),
-                |_| Ok(()),
-                |_| Ok(()),
-            );
-            release.wait();
-            let err = third.expect_err("3rd concurrent reader must be refused under cap=2");
+            let all_entered = entered_rxs.into_iter().all(|rx| rx.recv().is_ok());
+            let third = if all_entered {
+                Some(store.read_committed(
+                    Instant::now() + Duration::from_millis(50),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                ))
+            } else {
+                None
+            };
+            drop(release_txs);
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+            let err = third
+                .expect("all replacement readers must enter before probing third checkout")
+                .expect_err("3rd concurrent reader must be refused under cap=2");
             assert_eq!(err.downcast_ref::<Refused>(), Some(&Refused::Timeout));
         });
 
@@ -3904,5 +3961,460 @@ mod tests {
         );
         *locked(&REPLACE_CP) = None;
         drop(store);
+    }
+
+    /// W3E-3b R4 (rev-w3e3b-r3-codex P2 Blocker, `no-hidden-config`):
+    /// explicit `Config { readers: 0, .. }` is honored verbatim across both `Store::start` and
+    /// `Store::start_with` under both `ReadCheckout::Pool` and `ReadCheckout::Slots`:
+    /// `store.readers() == 0`, `on_reader` returns `None` immediately without opening ordinary
+    /// readers, `read`/`read_committed` fall back to the writer, and the dedicated checkpointer
+    /// continues running independently.
+    #[test]
+    fn w3e3b_r4_explicit_zero_readers_honored_across_constructors_and_checkouts_with_independent_checkpointer()
+     {
+        struct RestoreCheckout(ReadCheckout);
+        impl Drop for RestoreCheckout {
+            fn drop(&mut self) {
+                ReadCheckout::set_process_default(self.0);
+            }
+        }
+        let _restore = RestoreCheckout(ReadCheckout::process_default());
+
+        static ZERO_CP: Mutex<Option<mpsc::Sender<i64>>> = Mutex::new(None);
+        struct ZeroReadersEngine {
+            db: crate::db::Db,
+            opens: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Engine for ZeroReadersEngine {
+            type Row = String;
+            type Reader = crate::db::Db;
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(row: &String) -> usize {
+                row.len()
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+            fn opener(&self) -> Option<Opener<crate::db::Db>> {
+                let open = self.db.opener();
+                let opens = Arc::clone(&self.opens);
+                Some(Arc::new(move || {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    open()
+                }))
+            }
+            fn checkpoint(reader: &mut crate::db::Db) -> anyhow::Result<Checkpointed> {
+                reader.checkpoint()
+            }
+            fn uncopied(reader: &mut crate::db::Db) -> anyhow::Result<Option<Checkpointed>> {
+                let pages = reader.cache_pages()?;
+                if let Some(tx) = locked(&ZERO_CP).take() {
+                    let _ = tx.send(pages);
+                }
+                Ok(Some(reader.uncopied()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let far = Instant::now() + Duration::from_secs(10);
+        for checkout in [ReadCheckout::Pool, ReadCheckout::Slots] {
+            ReadCheckout::set_process_default(checkout);
+            for use_start_with in [false, true] {
+                let label = format!(
+                    "{checkout:?}/{}",
+                    if use_start_with {
+                        "start_with"
+                    } else {
+                        "start"
+                    }
+                );
+                let path = dir.path().join(format!(
+                    "zero-{}-{}.db",
+                    if checkout == ReadCheckout::Pool {
+                        "pool"
+                    } else {
+                        "slots"
+                    },
+                    if use_start_with {
+                        "start_with"
+                    } else {
+                        "start"
+                    }
+                ));
+                let db = crate::db::Db::open_sharing(&path, &crate::db::Sharing::Off).unwrap();
+                db.exec("CREATE TABLE v (n INTEGER PRIMARY KEY); INSERT INTO v VALUES (37)")
+                    .unwrap();
+
+                let (cp_tx, cp_rx) = mpsc::channel();
+                *locked(&ZERO_CP) = Some(cp_tx);
+                let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let engine = ZeroReadersEngine {
+                    db,
+                    opens: Arc::clone(&opens),
+                };
+                let config = Config {
+                    readers: 0,
+                    checkpoint_every: Duration::from_millis(5),
+                    ..Config::default()
+                };
+                let store = if use_start_with {
+                    Store::start_with(engine, config, None).unwrap()
+                } else {
+                    Store::start(engine, config).unwrap()
+                };
+
+                assert_eq!(store.readers(), 0, "{label}: store.readers() must report 0");
+
+                let on_reader = store.on_reader(far, |r| {
+                    let mut n = None;
+                    r.query("SELECT n FROM v", [], |row| {
+                        n = Some(row.get::<i64>(0).map_err(|e| anyhow::anyhow!("{e}"))?);
+                        Ok(false)
+                    })?;
+                    Ok(n)
+                });
+                assert!(
+                    on_reader.is_none(),
+                    "{label}: on_reader must return None when readers == 0, got {on_reader:?}"
+                );
+
+                let via_read = store
+                    .read(
+                        None,
+                        far,
+                        |_| {
+                            Err(anyhow::anyhow!(
+                                "ordinary reader must not run under readers == 0"
+                            ))
+                        },
+                        |e| {
+                            let mut n = 0i64;
+                            e.db.query("SELECT n FROM v", [], |row| {
+                                n = row.get::<i64>(0).map_err(|err| anyhow::anyhow!("{err}"))?;
+                                Ok(false)
+                            })?;
+                            Ok(n)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(via_read, 37, "{label}: read must fall back to writer");
+
+                let via_read_committed = store
+                    .read_committed(
+                        far,
+                        |_| {
+                            Err(anyhow::anyhow!(
+                                "ordinary reader must not run under readers == 0"
+                            ))
+                        },
+                        |e| {
+                            let mut n = 0i64;
+                            e.db.query("SELECT n FROM v", [], |row| {
+                                n = row.get::<i64>(0).map_err(|err| anyhow::anyhow!("{err}"))?;
+                                Ok(false)
+                            })?;
+                            Ok(n)
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    via_read_committed, 37,
+                    "{label}: read_committed must fall back to writer"
+                );
+
+                let cp_pages = cp_rx
+                    .recv_timeout(far.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{label}: dedicated checkpointer did not run under readers == 0: {e}"
+                        )
+                    });
+                assert_eq!(
+                    cp_pages,
+                    crate::db::CHECKPOINTER_PAGES,
+                    "{label}: dedicated checkpointer must keep CHECKPOINTER_PAGES"
+                );
+                assert_eq!(
+                    opens.load(Ordering::SeqCst),
+                    1,
+                    "{label}: opener must be called only once (for checkpointer), never for ordinary readers"
+                );
+
+                *locked(&ZERO_CP) = None;
+                drop(store);
+            }
+        }
+    }
+
+    /// W3E-3b R4 (rev-w3e3b-r3-codex P3 `resize-error`, `no-hidden-flow-control`):
+    /// a post-opener checkpointer `keep_pages(CHECKPOINTER_PAGES)` failure in `open_checkpointer`
+    /// propagates to `Store::start` before publishing the opener and stops the writer through its
+    /// `upkeep_failed` failure path during `ForReaders::Again`, while an `opener()` error itself
+    /// preserves the existing best-effort `checkpointer_unopened` startup behavior.
+    #[test]
+    fn w3e3b_r4_checkpointer_resize_error_propagates_on_start_and_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let far = Instant::now() + Duration::from_secs(10);
+
+        let poisoned_hooks = || {
+            let hooks = crate::backup::Hooks::new(
+                Arc::new(|| panic!("injected local backup clock fault")),
+                100,
+            );
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = hooks.marks.committed(1, 1);
+            }));
+            assert!(panicked.is_err());
+            assert!(hooks.marks.latest().is_err());
+            hooks
+        };
+
+        // Control: verify the poisoned backup hooks cause `keep_pages(CHECKPOINTER_PAGES)` to fail.
+        let hooks = poisoned_hooks();
+        let start_db = crate::db::Db::open_sharing(
+            &dir.path().join("start-resize-fail.db"),
+            &crate::db::Sharing::Off,
+        )
+        .unwrap();
+        start_db
+            .exec("CREATE TABLE ids (id INTEGER PRIMARY KEY); INSERT INTO ids VALUES (1)")
+            .unwrap();
+        let mut candidate = start_db.opener()().unwrap();
+        candidate.back_up(Arc::clone(&hooks));
+        assert!(
+            candidate.keep_pages(crate::db::CHECKPOINTER_PAGES).is_err(),
+            "control: poisoned backup hooks must fail keep_pages(CHECKPOINTER_PAGES)"
+        );
+        drop(candidate);
+
+        // Subcase A: `Store::start` must return `Err` when post-opener checkpointer resize fails.
+        struct ResizeFailingEngine {
+            db: crate::db::Db,
+            hooks: Arc<crate::backup::Hooks>,
+        }
+        impl Engine for ResizeFailingEngine {
+            type Row = String;
+            type Reader = crate::db::Db;
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(row: &String) -> usize {
+                row.len()
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+            fn opener(&self) -> Option<Opener<crate::db::Db>> {
+                let open = self.db.opener();
+                let hooks = Arc::clone(&self.hooks);
+                let first = AtomicBool::new(true);
+                Some(Arc::new(move || {
+                    let mut db = open()?;
+                    if first.swap(false, Ordering::SeqCst) {
+                        db.back_up(Arc::clone(&hooks));
+                    }
+                    Ok(db)
+                }))
+            }
+        }
+        let started = Store::start(
+            ResizeFailingEngine {
+                db: start_db,
+                hooks: Arc::clone(&hooks),
+            },
+            Config {
+                checkpoint_every: Duration::from_millis(5),
+                ..Config::default()
+            },
+        );
+        assert!(
+            started.is_err(),
+            "Store::start must propagate checkpointer keep_pages failure instead of starting without a checkpointer"
+        );
+
+        // Subcase B (control): when `opener()` itself fails for the checkpointer, `Store::start`
+        // preserves the existing best-effort `checkpointer_unopened` policy and ordinary reads work.
+        let open_err_db = crate::db::Db::open_sharing(
+            &dir.path().join("start-open-fail.db"),
+            &crate::db::Sharing::Off,
+        )
+        .unwrap();
+        open_err_db
+            .exec("CREATE TABLE ids (id INTEGER PRIMARY KEY); INSERT INTO ids VALUES (7)")
+            .unwrap();
+        struct FirstOpenErrorEngine(crate::db::Db);
+        impl Engine for FirstOpenErrorEngine {
+            type Row = String;
+            type Reader = crate::db::Db;
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(row: &String) -> usize {
+                row.len()
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+            fn opener(&self) -> Option<Opener<crate::db::Db>> {
+                let open = self.0.opener();
+                let first = AtomicBool::new(true);
+                Some(Arc::new(move || {
+                    if first.swap(false, Ordering::SeqCst) {
+                        anyhow::bail!("injected checkpointer opener error");
+                    }
+                    open()
+                }))
+            }
+        }
+        let best_effort = Store::start(
+            FirstOpenErrorEngine(open_err_db),
+            Config {
+                checkpoint_every: Duration::from_millis(5),
+                ..Config::default()
+            },
+        )
+        .expect("best-effort opener failure must still start Store");
+        let val = best_effort
+            .on_reader(far, |r| {
+                let mut n = 0i64;
+                r.query("SELECT id FROM ids", [], |row| {
+                    n = row.get::<i64>(0).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    Ok(false)
+                })?;
+                Ok(n)
+            })
+            .expect("ordinary reader must be available after opener failure")
+            .unwrap();
+        assert_eq!(val, 7);
+        drop(best_effort);
+
+        // Subcase C: `ForReaders::Again` failing post-opener checkpointer resize must enter the
+        // writer's `upkeep_failed` failure path without publishing the replacement opener.
+        let gen1 = crate::db::Db::open_sharing(
+            &dir.path().join("again-gen1.db"),
+            &crate::db::Sharing::Off,
+        )
+        .unwrap();
+        gen1.exec("CREATE TABLE m (v TEXT); INSERT INTO m VALUES ('gen1')")
+            .unwrap();
+        let gen2 = crate::db::Db::open_sharing(
+            &dir.path().join("again-gen2.db"),
+            &crate::db::Sharing::Off,
+        )
+        .unwrap();
+        gen2.exec("CREATE TABLE m (v TEXT); INSERT INTO m VALUES ('gen2')")
+            .unwrap();
+
+        enum AgainPhase {
+            Idle,
+            ReleaseNow,
+            AwaitSwap,
+            SwapAndAgain,
+            Done,
+        }
+        struct AgainResizeFailEngine {
+            db: crate::db::Db,
+            replacement: Option<crate::db::Db>,
+            hooks: Arc<crate::backup::Hooks>,
+            fail_next_checkpointer_resize: bool,
+            phase: AgainPhase,
+        }
+        impl Engine for AgainResizeFailEngine {
+            type Row = String;
+            type Reader = crate::db::Db;
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(row: &String) -> usize {
+                row.len()
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                Ok(rows.len())
+            }
+            fn opener(&self) -> Option<Opener<crate::db::Db>> {
+                let open = self.db.opener();
+                let hooks = Arc::clone(&self.hooks);
+                let poison_first = self.fail_next_checkpointer_resize;
+                let first = AtomicBool::new(true);
+                Some(Arc::new(move || {
+                    let mut db = open()?;
+                    if poison_first && first.swap(false, Ordering::SeqCst) {
+                        db.back_up(Arc::clone(&hooks));
+                    }
+                    Ok(db)
+                }))
+            }
+            fn upkeep(&mut self, _quiet: bool) -> anyhow::Result<Upkept> {
+                match self.phase {
+                    AgainPhase::Idle | AgainPhase::AwaitSwap | AgainPhase::Done => {
+                        Ok(Upkept::default())
+                    }
+                    AgainPhase::ReleaseNow => {
+                        self.phase = AgainPhase::AwaitSwap;
+                        Ok(Upkept {
+                            again_in: None,
+                            readers: ForReaders::Release,
+                        })
+                    }
+                    AgainPhase::SwapAndAgain => {
+                        if let Some(next) = self.replacement.take() {
+                            self.db = next;
+                        }
+                        self.fail_next_checkpointer_resize = true;
+                        self.phase = AgainPhase::Done;
+                        Ok(Upkept {
+                            again_in: None,
+                            readers: ForReaders::Again,
+                        })
+                    }
+                }
+            }
+        }
+        let store = Store::start(
+            AgainResizeFailEngine {
+                db: gen1,
+                replacement: Some(gen2),
+                hooks,
+                fail_next_checkpointer_resize: false,
+                phase: AgainPhase::Idle,
+            },
+            Config {
+                readers: 2,
+                checkpoint_every: Duration::from_millis(5),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        // Turn 1: release gen1 readers cleanly.
+        store
+            .run(far, |e| {
+                e.phase = AgainPhase::ReleaseNow;
+                Ok(())
+            })
+            .unwrap();
+        // Turn 2: schedule swap + `ForReaders::Again` (upkeep runs right after this turn).
+        store
+            .run(far, |e| {
+                e.phase = AgainPhase::SwapAndAgain;
+                Ok(())
+            })
+            .unwrap();
+        // Turn 3: writer must have stopped via its `upkeep_failed` failure path, and the
+        // replacement opener must never have been published.
+        let run_err = store
+            .run(far, |_| Ok(()))
+            .expect_err("writer must stop when ForReaders::Again checkpointer resize fails");
+        assert_eq!(
+            run_err.downcast_ref::<Refused>(),
+            Some(&Refused::Stopped),
+            "expected Refused::Stopped after Again checkpointer resize failure, got {run_err:?}"
+        );
+        assert!(
+            store.on_reader(far, |_| Ok(())).is_none(),
+            "replacement opener must not be published after Again checkpointer resize failure"
+        );
     }
 }

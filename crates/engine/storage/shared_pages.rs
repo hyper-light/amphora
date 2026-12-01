@@ -3618,9 +3618,9 @@ mod tests {
     }
 
     /// W3E-3b R2 (P3 #2 — `versions`, `data-structures-first`): `PageFrames` keeps a zero-alloc
-    /// inline `One` variant (`<= 24` bytes) and an indexed `Many` set for O(1) multi-version
-    /// insertion/removal under passive CLOCK eviction, demoting back to `One` when one version
-    /// remains and contracting sparse capacity per Cormen §17.4.
+    /// inline `One` variant (`<= 24` bytes) and an indexed `Many` set for expected amortized O(1)
+    /// multi-version insertion/removal under passive CLOCK eviction, demoting back to `One` when
+    /// one version remains and contracting sparse capacity per Cormen §17.4.
     #[test]
     fn w3e3b_r2_page_frames_indexed_multi_version_removal_demotion_and_contraction() {
         assert!(
