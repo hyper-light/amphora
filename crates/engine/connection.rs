@@ -976,6 +976,68 @@ impl Drop for Connection {
     }
 }
 
+struct BulkFallbackTarget<'a> {
+    database_id: usize,
+    table_name: &'a str,
+    columns: &'a [&'a str],
+    expected_width: usize,
+    has_rowid: bool,
+}
+
+/// Explicit transaction/savepoint ownership for [`Connection::bulk_insert_rows`] fallback paths.
+enum BulkFallbackTxnScope {
+    /// API opened its own transaction because the caller was in autocommit mode.
+    OwnedTx,
+    /// Caller already owned an explicit transaction; API opened a savepoint inside it.
+    CallerSavepoint,
+}
+
+impl BulkFallbackTxnScope {
+    fn begin(conn: &Arc<Connection>) -> Result<Self> {
+        if conn.get_auto_commit() {
+            conn.execute("BEGIN")?;
+            Ok(Self::OwnedTx)
+        } else {
+            conn.execute("SAVEPOINT __amphora_bulk_insert_sp")?;
+            Ok(Self::CallerSavepoint)
+        }
+    }
+
+    fn commit(self, conn: &Arc<Connection>) -> Result<()> {
+        let res = match self {
+            Self::OwnedTx => conn.execute("COMMIT"),
+            Self::CallerSavepoint => conn.execute("RELEASE SAVEPOINT __amphora_bulk_insert_sp"),
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.rollback(conn)?;
+                Err(err)
+            }
+        }
+    }
+
+    fn rollback(self, conn: &Arc<Connection>) -> Result<()> {
+        let res = match self {
+            Self::OwnedTx => {
+                if !conn.get_auto_commit() {
+                    conn.execute("ROLLBACK")?;
+                }
+                Ok(())
+            }
+            Self::CallerSavepoint => {
+                if !conn.get_auto_commit() {
+                    conn.execute("ROLLBACK TO SAVEPOINT __amphora_bulk_insert_sp")?;
+                    conn.execute("RELEASE SAVEPOINT __amphora_bulk_insert_sp")?;
+                }
+                Ok(())
+            }
+        };
+        conn.set_changes(0);
+        res
+    }
+}
+
 impl Connection {
     pub fn context<C: Any>(&self) -> Option<&C> {
         self.context.as_deref()?.downcast_ref()
@@ -2876,7 +2938,7 @@ impl Connection {
     ) -> Result<crate::BulkInsertOutcome> {
         use crate::storage::bulk_insert::{
             analyze_eligibility, emit_bulk_insert_program_body, BulkBatchSource, BulkEligibility,
-            BulkInsertOutcome, BulkRowidInput, DirectRows,
+            BulkEligibilityContext, BulkInsertOutcome, BulkRowidInput, DirectRows,
         };
         use crate::translate::planner::ROWID_STRS;
         use crate::util::normalize_ident;
@@ -2956,6 +3018,15 @@ impl Connection {
             }
         }
 
+        if rows.is_empty() {
+            self.set_changes(0);
+            return Ok(BulkInsertOutcome {
+                rows_inserted: 0,
+                last_insert_rowid: None,
+                used_fast_path: false,
+            });
+        }
+
         let cdc_active = self.get_capture_data_changes_info().is_some();
         let is_mvcc = self.mv_store_for_db(database_id).is_some();
         let has_rowid = resolved_table.btree().is_some_and(|bt| bt.has_rowid);
@@ -2966,17 +3037,17 @@ impl Connection {
             } else {
                 temp_schema.as_deref()
             };
-            analyze_eligibility(
-                &btree_table,
-                &target_schema,
-                other_temp,
+            analyze_eligibility(&BulkEligibilityContext {
+                table: &btree_table,
+                schema: &target_schema,
+                temp_schema: other_temp,
                 database_id,
-                self,
-                None,
-                col_slice,
+                connection: self,
+                on_conflict: None,
+                columns: col_slice,
                 cdc_active,
-                false,
-            )?
+                is_subprogram: false,
+            })?
         } else {
             BulkEligibility::Ineligible
         };
@@ -3022,15 +3093,6 @@ impl Connection {
             BulkEligibility::Ineligible => None,
         };
 
-        if rows.is_empty() {
-            self.set_changes(0);
-            return Ok(BulkInsertOutcome {
-                rows_inserted: 0,
-                last_insert_rowid: None,
-                used_fast_path: plan_opt.is_some(),
-            });
-        }
-
         if let Some(plan) = plan_opt {
             let row_width = plan.input_width;
             let total_cells = rows
@@ -3044,8 +3106,15 @@ impl Connection {
                 flat.extend(row.as_ref().iter().cloned());
             }
 
-            let mut program =
-                ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(1, 16, 4));
+            let num_cursors = 1usize
+                .checked_add(plan.indices.len())
+                .and_then(|n| n.checked_add(plan.child_fks.len()))
+                .ok_or(LimboError::OutOfMemory)?;
+            let mut program = ProgramBuilder::new(
+                QueryMode::Normal,
+                None,
+                ProgramBuilderOpts::new(num_cursors, 0, 0),
+            );
             program.prologue();
             program.begin_write_on_database(database_id, target_schema.schema_version)?;
             emit_bulk_insert_program_body(
@@ -3075,24 +3144,21 @@ impl Connection {
 
         // Fail-closed ACID fallback for ineligible tables.
         self.bulk_insert_rows_fallback(
-            database_id,
-            resolved_table.get_name(),
-            col_slice,
-            expected_width,
-            has_rowid,
+            &BulkFallbackTarget {
+                database_id,
+                table_name: resolved_table.get_name(),
+                columns: col_slice,
+                expected_width,
+                has_rowid,
+            },
             rows,
             opts.fk_check_mode,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn bulk_insert_rows_fallback<R: AsRef<[Value]>>(
         self: &Arc<Connection>,
-        database_id: usize,
-        table_name: &str,
-        columns: &[&str],
-        expected_width: usize,
-        has_rowid: bool,
+        target: &BulkFallbackTarget<'_>,
         rows: &[R],
         fk_check_mode: crate::FkCheckMode,
     ) -> Result<crate::BulkInsertOutcome> {
@@ -3112,7 +3178,7 @@ impl Connection {
             out
         }
 
-        let db_prefix = if database_id == crate::TEMP_DB_ID {
+        let db_prefix = if target.database_id == crate::TEMP_DB_ID {
             "\"temp\"."
         } else {
             "\"main\"."
@@ -3120,10 +3186,10 @@ impl Connection {
         let mut header = String::new();
         header.push_str("INSERT INTO ");
         header.push_str(db_prefix);
-        header.push_str(&quote_ident(table_name));
-        if !columns.is_empty() {
+        header.push_str(&quote_ident(target.table_name));
+        if !target.columns.is_empty() {
             header.push('(');
-            for (i, col) in columns.iter().enumerate() {
+            for (i, col) in target.columns.iter().enumerate() {
                 if i > 0 {
                     header.push_str(", ");
                 }
@@ -3133,10 +3199,13 @@ impl Connection {
         }
         header.push_str(" VALUES ");
 
-        match fk_check_mode {
-            FkCheckMode::PostBatch => {
+        let scope = BulkFallbackTxnScope::begin(self)?;
+
+        let run_res: Result<i64> = match fk_check_mode {
+            FkCheckMode::PostBatch => (|| {
                 // Single multi-row parameterized statement preserves statement-end immediate FK
-                // verification (e.g. self-referencing FKs) and statement-journal atomicity.
+                // verification (e.g. self-referencing FKs) while `scope` guarantees atomicity
+                // even across `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK`.
                 let mut sql = header;
                 let mut param_num: usize = 1;
                 for (row_idx, _) in rows.iter().enumerate() {
@@ -3144,7 +3213,7 @@ impl Connection {
                         sql.push_str(", ");
                     }
                     sql.push('(');
-                    for col_idx in 0..expected_width {
+                    for col_idx in 0..target.expected_width {
                         if col_idx > 0 {
                             sql.push_str(", ");
                         }
@@ -3154,6 +3223,7 @@ impl Connection {
                     sql.push(')');
                 }
                 let mut stmt = self.prepare(&sql)?;
+                stmt.subprogram_state().contain_rollback_to_savepoint = true;
                 let mut bind_idx: usize = 1;
                 for row in rows {
                     for val in row.as_ref() {
@@ -3165,23 +3235,13 @@ impl Connection {
                     }
                 }
                 stmt.run_ignore_rows()?;
-                let inserted = u64::try_from(self.changes().max(0)).unwrap_or(0);
-                let last_rowid = if has_rowid && inserted > 0 {
-                    Some(self.last_insert_rowid())
-                } else {
-                    None
-                };
-                Ok(BulkInsertOutcome {
-                    rows_inserted: inserted,
-                    last_insert_rowid: last_rowid,
-                    used_fast_path: false,
-                })
-            }
-            FkCheckMode::PerRow => {
-                // Per-row boundary execution inside an atomic transaction or savepoint.
+                Ok(self.changes().max(0))
+            })(),
+            FkCheckMode::PerRow => (|| {
+                // Per-row boundary execution inside the API-owned transaction or savepoint.
                 let mut sql = header;
                 sql.push('(');
-                for col_idx in 0..expected_width {
+                for col_idx in 0..target.expected_width {
                     if col_idx > 0 {
                         sql.push_str(", ");
                     }
@@ -3190,70 +3250,48 @@ impl Connection {
                 }
                 sql.push(')');
 
-                let started_tx = self.get_auto_commit();
-                if started_tx {
-                    self.execute("BEGIN")?;
+                let mut stmt = self.prepare(&sql)?;
+                stmt.subprogram_state().contain_rollback_to_savepoint = true;
+                let mut total_inserted: i64 = 0;
+                for row in rows {
+                    stmt.reset()?;
+                    for (col_idx, val) in row.as_ref().iter().enumerate() {
+                        let param = col_idx
+                            .checked_add(1)
+                            .and_then(std::num::NonZero::new)
+                            .ok_or(LimboError::OutOfMemory)?;
+                        stmt.bind_at(param, val.clone())?;
+                    }
+                    stmt.run_ignore_rows()?;
+                    total_inserted = total_inserted
+                        .checked_add(self.changes().max(0))
+                        .ok_or_else(|| {
+                            LimboError::InternalError("bulk insert change count overflow".into())
+                        })?;
+                }
+                Ok(total_inserted)
+            })(),
+        };
+
+        match run_res {
+            Ok(total_inserted) => {
+                scope.commit(self)?;
+                self.set_changes(total_inserted);
+                let inserted_u64 = u64::try_from(total_inserted.max(0)).unwrap_or(0);
+                let last_rowid = if target.has_rowid && inserted_u64 > 0 {
+                    Some(self.last_insert_rowid())
                 } else {
-                    self.execute("SAVEPOINT __amphora_bulk_insert_sp")?;
-                }
-
-                let run_res: Result<i64> = (|| {
-                    let mut stmt = self.prepare(&sql)?;
-                    let mut total_inserted: i64 = 0;
-                    for row in rows {
-                        stmt.reset()?;
-                        for (col_idx, val) in row.as_ref().iter().enumerate() {
-                            let param = col_idx
-                                .checked_add(1)
-                                .and_then(std::num::NonZero::new)
-                                .ok_or(LimboError::OutOfMemory)?;
-                            stmt.bind_at(param, val.clone())?;
-                        }
-                        stmt.run_ignore_rows()?;
-                        total_inserted = total_inserted
-                            .checked_add(self.changes().max(0))
-                            .ok_or_else(|| {
-                                LimboError::InternalError(
-                                    "bulk insert change count overflow".into(),
-                                )
-                            })?;
-                    }
-                    Ok(total_inserted)
-                })();
-
-                match run_res {
-                    Ok(total_inserted) => {
-                        if started_tx {
-                            self.execute("COMMIT")?;
-                        } else {
-                            self.execute("RELEASE SAVEPOINT __amphora_bulk_insert_sp")?;
-                        }
-                        self.set_changes(total_inserted);
-                        let inserted_u64 = u64::try_from(total_inserted.max(0)).unwrap_or(0);
-                        let last_rowid = if has_rowid && inserted_u64 > 0 {
-                            Some(self.last_insert_rowid())
-                        } else {
-                            None
-                        };
-                        Ok(BulkInsertOutcome {
-                            rows_inserted: inserted_u64,
-                            last_insert_rowid: last_rowid,
-                            used_fast_path: false,
-                        })
-                    }
-                    Err(err) => {
-                        if started_tx {
-                            if !self.get_auto_commit() {
-                                let _ = self.execute("ROLLBACK");
-                            }
-                        } else {
-                            let _ = self.execute("ROLLBACK TO SAVEPOINT __amphora_bulk_insert_sp");
-                            let _ = self.execute("RELEASE SAVEPOINT __amphora_bulk_insert_sp");
-                        }
-                        self.set_changes(0);
-                        Err(err)
-                    }
-                }
+                    None
+                };
+                Ok(BulkInsertOutcome {
+                    rows_inserted: inserted_u64,
+                    last_insert_rowid: last_rowid,
+                    used_fast_path: false,
+                })
+            }
+            Err(err) => {
+                scope.rollback(self)?;
+                Err(err)
             }
         }
     }

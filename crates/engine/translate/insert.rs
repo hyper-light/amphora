@@ -336,14 +336,16 @@ pub fn translate_insert(
         && with_around_select.is_none()
         && try_emit_bulk_insert(
             program,
-            resolver,
-            &btree_table,
-            &columns,
-            &body,
-            on_conflict,
-            database_id,
-            connection,
-            is_mvcc,
+            &BulkInsertEmitContext {
+                resolver,
+                table: &btree_table,
+                columns: &columns,
+                body: &body,
+                on_conflict,
+                database_id,
+                connection,
+                is_mvcc,
+            },
         )?
     {
         return Ok(());
@@ -4528,28 +4530,31 @@ fn without_rowid_preflight(
     Ok(())
 }
 
+struct BulkInsertEmitContext<'a> {
+    resolver: &'a Resolver<'a>,
+    table: &'a Arc<BTreeTable>,
+    columns: &'a [ast::Name],
+    body: &'a InsertBody,
+    on_conflict: Option<ResolveType>,
+    database_id: usize,
+    connection: &'a Arc<Connection>,
+    is_mvcc: bool,
+}
+
 /// Fail-closed translator for plain multi-row `INSERT INTO t (...) VALUES (...), (...)`.
 /// Returns `Ok(true)` if the sorted-batch bulk-insert opcode was emitted, or `Ok(false)` without
 /// mutating `program` when the statement must fall back to the standard VDBE loop.
-#[allow(clippy::too_many_arguments)]
 fn try_emit_bulk_insert(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    table: &Arc<BTreeTable>,
-    columns: &[ast::Name],
-    body: &InsertBody,
-    on_conflict: Option<ResolveType>,
-    database_id: usize,
-    connection: &Arc<Connection>,
-    is_mvcc: bool,
+    ctx: &BulkInsertEmitContext<'_>,
 ) -> Result<bool> {
     use crate::storage::bulk_insert::{
         analyze_eligibility, emit_bulk_insert_program_body, eval_pure_constant_expr,
-        is_pure_bulk_value_expr, BulkBatchSource, BulkEligibility, BulkRowidInput, BulkValueSource,
-        FkCheckMode,
+        is_pure_bulk_value_expr, BulkBatchSource, BulkEligibility, BulkEligibilityContext,
+        BulkRowidInput, BulkValueSource, FkCheckMode,
     };
 
-    let InsertBody::Select(select, None) = body else {
+    let InsertBody::Select(select, None) = ctx.body else {
         return Ok(false);
     };
     if !select.body.compounds.is_empty()
@@ -4566,36 +4571,36 @@ fn try_emit_bulk_insert(
         return Ok(false);
     }
 
-    let col_names: Vec<&str> = columns.iter().map(ast::Name::as_str).collect();
+    let col_names: Vec<&str> = ctx.columns.iter().map(ast::Name::as_str).collect();
     let is_subprogram = program.flags.is_subprogram() || program.trigger.is_some();
-    let has_other_temp = database_id != crate::TEMP_DB_ID && resolver.has_temp_database();
-    let eligibility = resolver.with_schema(database_id, |target_schema| {
+    let has_other_temp = ctx.database_id != crate::TEMP_DB_ID && ctx.resolver.has_temp_database();
+    let eligibility = ctx.resolver.with_schema(ctx.database_id, |target_schema| {
         if has_other_temp {
-            resolver.with_schema(crate::TEMP_DB_ID, |temp_schema| {
-                analyze_eligibility(
-                    table,
-                    target_schema,
-                    Some(temp_schema),
-                    database_id,
-                    connection,
-                    on_conflict,
-                    &col_names,
-                    false,
+            ctx.resolver.with_schema(crate::TEMP_DB_ID, |temp_schema| {
+                analyze_eligibility(&BulkEligibilityContext {
+                    table: ctx.table,
+                    schema: target_schema,
+                    temp_schema: Some(temp_schema),
+                    database_id: ctx.database_id,
+                    connection: ctx.connection,
+                    on_conflict: ctx.on_conflict,
+                    columns: &col_names,
+                    cdc_active: false,
                     is_subprogram,
-                )
+                })
             })
         } else {
-            analyze_eligibility(
-                table,
-                target_schema,
-                None,
-                database_id,
-                connection,
-                on_conflict,
-                &col_names,
-                false,
+            analyze_eligibility(&BulkEligibilityContext {
+                table: ctx.table,
+                schema: target_schema,
+                temp_schema: None,
+                database_id: ctx.database_id,
+                connection: ctx.connection,
+                on_conflict: ctx.on_conflict,
+                columns: &col_names,
+                cdc_active: false,
                 is_subprogram,
-            )
+            })
         }
     })?;
     let BulkEligibility::Eligible(plan) = eligibility else {
@@ -4624,7 +4629,7 @@ fn try_emit_bulk_insert(
                 return Ok(false);
             }
         }
-        if is_mvcc {
+        if ctx.is_mvcc {
             if let Some((idx, forbids_null)) = rowid_in_idx {
                 if !forbids_null {
                     if let Some(expr) = row.get(idx) {
@@ -4641,7 +4646,7 @@ fn try_emit_bulk_insert(
             }
         }
     }
-    if is_mvcc && mvcc_saw_explicit_rowid && mvcc_saw_nullable_rowid {
+    if ctx.is_mvcc && mvcc_saw_explicit_rowid && mvcc_saw_nullable_rowid {
         return Ok(false);
     }
 

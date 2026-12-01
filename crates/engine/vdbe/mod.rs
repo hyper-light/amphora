@@ -1057,6 +1057,10 @@ pub struct ProgramState {
     pub(crate) called_program: Option<Box<execute::RunningProgram>>,
     /// How many programs run this one: none for a statement's own.
     pub(crate) program_depth: usize,
+    /// When true, `ON CONFLICT ROLLBACK` / `RAISE(ROLLBACK)` aborts only this statement's
+    /// savepoint instead of rolling back an enclosing caller transaction, allowing an API-owned
+    /// savepoint guard (`Connection::bulk_insert_rows`) to roll back the batch atomically.
+    pub(crate) contain_rollback_to_savepoint: bool,
     /// True once the Halt opcode has started finishing the statement. The
     /// statement's outcome is decided at that point, so an interrupt request
     /// arriving during Halt's resumable work (staging index-method writes,
@@ -1216,6 +1220,7 @@ impl ProgramState {
             fk_deferred_violations_at_start: None,
             called_program: None,
             program_depth: 0,
+            contain_rollback_to_savepoint: false,
             halt_in_progress: false,
             pending_cdc_info: None,
             subprogram_stmt_cache: HashMap::default(),
@@ -3923,7 +3928,7 @@ impl Program {
                 // - ABORT (default): rollback statement, rollback txn if autocommit
                 Some(LimboError::Constraint(_)) | Some(LimboError::Raise(_, _)) => {
                     match error_action {
-                        Some(ResolveType::Rollback) => {
+                        Some(ResolveType::Rollback) if !state.contain_rollback_to_savepoint => {
                             self.rollback_current_txn(pager);
                             // All deferred FK violations are undone by the full rollback.
                             self.connection.clear_deferred_foreign_key_violations();

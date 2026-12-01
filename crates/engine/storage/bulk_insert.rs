@@ -99,8 +99,8 @@ pub struct BulkInsertOutcome {
     /// Rowid of the last row in arrival order (`last_insert_rowid()`), or `None` when zero rows
     /// were inserted or the fallback table is `WITHOUT ROWID`.
     pub last_insert_rowid: Option<i64>,
-    /// `true` when the sorted-batch bulk fast path executed; `false` when the table failed closed
-    /// to prepared-statement execution.
+    /// `true` when the sorted-batch bulk fast path executed; `false` when the batch was empty
+    /// (no program executed) or the table failed closed to prepared-statement execution.
     pub used_fast_path: bool,
 }
 
@@ -345,6 +345,10 @@ enum CheckOp {
     BitNot,
     IsNull,
     NotNull,
+    IsTrue {
+        null_value: bool,
+        invert: bool,
+    },
     Cmp {
         op: CheckCmpOp,
         affinity: Affinity,
@@ -411,6 +415,22 @@ fn check_expr_affinity(expr: &Expr, table: &BTreeTable) -> Affinity {
     }
 }
 
+fn check_truth_test_rhs(mut expr: &Expr) -> Option<bool> {
+    loop {
+        match expr {
+            Expr::Literal(Literal::True) => return Some(true),
+            Expr::Literal(Literal::False) => return Some(false),
+            Expr::Parenthesized(items) if items.len() == 1 => {
+                expr = items.first()?;
+            }
+            Expr::Collate(inner, _) => {
+                expr = inner.as_ref();
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn check_expr_collation(expr: &Expr, table: &BTreeTable) -> Option<CollationSeq> {
     let mut cur = expr;
     loop {
@@ -418,9 +438,21 @@ fn check_expr_collation(expr: &Expr, table: &BTreeTable) -> Option<CollationSeq>
             Expr::Parenthesized(items) if items.len() == 1 => {
                 cur = items.first()?;
             }
+            Expr::Unary(UnaryOperator::Positive, inner) => {
+                cur = inner.as_ref();
+            }
             Expr::Id(name) => {
                 let norm = normalize_ident(name.as_str());
-                return table.get_column(&norm).map(|(_, col)| col.collation());
+                if let Some((_, col)) = table.get_column(&norm) {
+                    return Some(col.collation());
+                }
+                if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                    let alias = table
+                        .get_rowid_alias_column()
+                        .map(|(_, col)| col.collation());
+                    return Some(alias.unwrap_or(CollationSeq::Binary));
+                }
+                return None;
             }
             Expr::Qualified(tbl, col_name) => {
                 let tbl_norm = normalize_ident(tbl.as_str());
@@ -428,7 +460,16 @@ fn check_expr_collation(expr: &Expr, table: &BTreeTable) -> Option<CollationSeq>
                     return None;
                 }
                 let norm = normalize_ident(col_name.as_str());
-                return table.get_column(&norm).map(|(_, col)| col.collation());
+                if let Some((_, col)) = table.get_column(&norm) {
+                    return Some(col.collation());
+                }
+                if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                    let alias = table
+                        .get_rowid_alias_column()
+                        .map(|(_, col)| col.collation());
+                    return Some(alias.unwrap_or(CollationSeq::Binary));
+                }
+                return None;
             }
             _ => return None,
         }
@@ -512,6 +553,17 @@ fn compile_check_constraint(check: &CheckConstraint, table: &BTreeTable) -> Opti
                         stack.push(CompileTask::Visit(inner.as_ref()));
                     }
                     Expr::Binary(lhs, op, rhs) => {
+                        if matches!(op, Operator::Is | Operator::IsNot) {
+                            if let Some(is_true_literal) = check_truth_test_rhs(rhs.as_ref()) {
+                                let is_not = matches!(op, Operator::IsNot);
+                                stack.push(CompileTask::Emit(CheckOp::IsTrue {
+                                    null_value: is_not,
+                                    invert: is_not == is_true_literal,
+                                }));
+                                stack.push(CompileTask::Visit(lhs.as_ref()));
+                                continue;
+                            }
+                        }
                         let emit_op = match op {
                             Operator::And => CheckOp::And,
                             Operator::Or => CheckOp::Or,
@@ -549,6 +601,9 @@ fn compile_check_constraint(check: &CheckConstraint, table: &BTreeTable) -> Opti
                                 let collation = check_expr_collation(lhs.as_ref(), table)
                                     .or_else(|| check_expr_collation(rhs.as_ref(), table))
                                     .unwrap_or(CollationSeq::Binary);
+                                if matches!(collation, CollationSeq::Custom(_)) {
+                                    return None;
+                                }
                                 CheckOp::Cmp {
                                     op: cmp_op,
                                     affinity,
@@ -579,6 +634,11 @@ fn compile_check_constraint(check: &CheckConstraint, table: &BTreeTable) -> Opti
                         let collation_hi = lhs_coll
                             .or_else(|| check_expr_collation(end.as_ref(), table))
                             .unwrap_or(CollationSeq::Binary);
+                        if matches!(collation_lo, CollationSeq::Custom(_))
+                            || matches!(collation_hi, CollationSeq::Custom(_))
+                        {
+                            return None;
+                        }
                         stack.push(CompileTask::Emit(CheckOp::Between {
                             not: *not,
                             affinity_lo,
@@ -594,6 +654,9 @@ fn compile_check_constraint(check: &CheckConstraint, table: &BTreeTable) -> Opti
                         let lhs_affinity = check_expr_affinity(lhs.as_ref(), table);
                         let collation = check_expr_collation(lhs.as_ref(), table)
                             .unwrap_or(CollationSeq::Binary);
+                        if matches!(collation, CollationSeq::Custom(_)) {
+                            return None;
+                        }
                         stack.push(CompileTask::Emit(CheckOp::InList {
                             not: *not,
                             count: rhs.len(),
@@ -722,6 +785,14 @@ fn eval_compiled_check(
                 } else {
                     1
                 }));
+            }
+            CheckOp::IsTrue { null_value, invert } => {
+                let v = eval_stack.pop().ok_or_else(stack_underflow)?;
+                let res = match crate::numeric::Numeric::from_value(&v).map(|n| n.to_bool()) {
+                    None => i64::from(*null_value),
+                    Some(is_truthy) => i64::from(if *invert { !is_truthy } else { is_truthy }),
+                };
+                eval_stack.push(Value::from_i64(res));
             }
             CheckOp::Cmp {
                 op,
@@ -873,24 +944,36 @@ fn fk_key_places(fk: &ResolvedFkRef) -> Option<Vec<usize>> {
     Some(places)
 }
 
+/// Inputs for fail-closed bulk-insert eligibility analysis.
+pub(crate) struct BulkEligibilityContext<'a> {
+    pub table: &'a Arc<BTreeTable>,
+    pub schema: &'a Schema,
+    pub temp_schema: Option<&'a Schema>,
+    pub database_id: usize,
+    pub connection: &'a Connection,
+    pub on_conflict: Option<ResolveType>,
+    pub columns: &'a [&'a str],
+    pub cdc_active: bool,
+    pub is_subprogram: bool,
+}
+
 /// Fail-closed eligibility guard shared by SQL `INSERT ... VALUES` and
 /// [`Connection::bulk_insert_rows`].
 ///
-/// `columns`: empty slice means omitted column list (map all storable columns in declaration
+/// `ctx.columns`: empty slice means omitted column list (map all storable columns in declaration
 /// order); non-empty slice names target columns (already validated for existence by the caller
 /// or validated here).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn analyze_eligibility(
-    table: &Arc<BTreeTable>,
-    schema: &Schema,
-    temp_schema: Option<&Schema>,
-    database_id: usize,
-    connection: &Connection,
-    on_conflict: Option<ResolveType>,
-    columns: &[&str],
-    cdc_active: bool,
-    is_subprogram: bool,
-) -> Result<BulkEligibility> {
+pub(crate) fn analyze_eligibility(ctx: &BulkEligibilityContext<'_>) -> Result<BulkEligibility> {
+    let table = ctx.table;
+    let schema = ctx.schema;
+    let temp_schema = ctx.temp_schema;
+    let database_id = ctx.database_id;
+    let connection = ctx.connection;
+    let on_conflict = ctx.on_conflict;
+    let columns = ctx.columns;
+    let cdc_active = ctx.cdc_active;
+    let is_subprogram = ctx.is_subprogram;
+
     if is_subprogram || cdc_active || !conflict_is_default_abort(on_conflict) {
         return Ok(BulkEligibility::Ineligible);
     }
@@ -967,7 +1050,14 @@ pub(crate) fn analyze_eligibility(
             return Ok(BulkEligibility::Ineligible);
         }
         for ic in &idx.columns {
-            if ic.expr.is_some() || ic.pos_in_table >= table.columns().len() {
+            if ic.expr.is_some() {
+                return Ok(BulkEligibility::Ineligible);
+            }
+            let Some(tcol) = table.columns().get(ic.pos_in_table) else {
+                return Ok(BulkEligibility::Ineligible);
+            };
+            let eff_coll = ic.collation.unwrap_or_else(|| tcol.collation());
+            if matches!(eff_coll, CollationSeq::Custom(_)) {
                 return Ok(BulkEligibility::Ineligible);
             }
         }
@@ -1142,8 +1232,15 @@ pub(crate) fn analyze_eligibility(
             }
         }
 
-        if !rowid_assigned {
-            if let Some(alias_col) = table_cols.iter().find(|c| c.is_rowid_alias()) {
+        // In SQLite (`!forbids_null_rowid_alias`), an omitted INTEGER PRIMARY KEY rowid alias
+        // ignores its DEFAULT clause and uses automatic rowid allocation (`BulkRowidInput::Auto`).
+        // In PostgreSQL (`forbids_null_rowid_alias`), an omitted NOT NULL rowid-alias PK evaluates
+        // its DEFAULT (failing closed on volatile defaults) and rejects NULL.
+        if !rowid_assigned && forbids_null_rowid_alias {
+            if let Some(alias_col) = table_cols
+                .iter()
+                .find(|c| c.is_rowid_alias() && c.notnull())
+            {
                 let default_value = match alias_col.default.as_deref() {
                     Some(expr) => match eval_pure_constant_expr(expr) {
                         Some(v) => v,
@@ -1151,19 +1248,16 @@ pub(crate) fn analyze_eligibility(
                     },
                     None => Value::Null,
                 };
-                let forbids_null = forbids_null_rowid_alias && alias_col.notnull();
-                if forbids_null || !matches!(default_value, Value::Null) {
-                    let col_name = alias_col
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| "rowid".to_string());
-                    rowid_input = BulkRowidInput::RowidAlias {
-                        col_name,
-                        input_idx: None,
-                        default_value,
-                        forbids_null,
-                    };
-                }
+                let col_name = alias_col
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "rowid".to_string());
+                rowid_input = BulkRowidInput::RowidAlias {
+                    col_name,
+                    input_idx: None,
+                    default_value,
+                    forbids_null: true,
+                };
             }
         }
     }
@@ -2941,7 +3035,7 @@ impl OpBulkInsertState {
             self.phase = BulkExecPhase::Finalize;
             return Ok(IOResult::Done(()));
         }
-        let Some(fk) = data.child_fks.get(fk_pos) else {
+        if row_idx >= self.num_rows {
             if deferred_delta > 0 {
                 program
                     .connection
@@ -2950,18 +3044,18 @@ impl OpBulkInsertState {
             }
             self.phase = BulkExecPhase::Finalize;
             return Ok(IOResult::Done(()));
-        };
-        if row_idx >= self.num_rows {
-            let next_fk = fk_pos
-                .checked_add(1)
-                .ok_or_else(|| LimboError::InternalError("bulk insert FK pos overflow".into()))?;
+        }
+        let Some(fk) = data.child_fks.get(fk_pos) else {
+            let next_row = row_idx.checked_add(1).ok_or_else(|| {
+                LimboError::InternalError("bulk insert FK row index overflow".into())
+            })?;
             self.phase = BulkExecPhase::CheckFks {
-                fk_pos: next_fk,
-                row_idx: 0,
+                fk_pos: 0,
+                row_idx: next_row,
                 deferred_delta,
             };
             return Ok(IOResult::Done(()));
-        }
+        };
 
         Self::check_interrupted(program)?;
         let parent_exists = match self.probe_child_fk_row(program, state, data, fk, row_idx)? {
@@ -2974,6 +3068,17 @@ impl OpBulkInsertState {
                     LimboError::InternalError("deferred FK violation counter overflow".into())
                 })?
             } else {
+                // Under PostBatch, SQLite inserts all batch rows before checking statement-end
+                // immediate FKs; under PerRow (iterated row-outer), rows `0..row_idx` succeeded.
+                let last_ok_rowid = match data.fk_check_mode {
+                    FkCheckMode::PostBatch => self.rowids.last().copied(),
+                    FkCheckMode::PerRow => row_idx
+                        .checked_sub(1)
+                        .and_then(|idx| self.rowids.get(idx).copied()),
+                };
+                if let Some(rowid) = last_ok_rowid {
+                    program.connection.update_last_rowid(rowid);
+                }
                 return Err(LimboError::ForeignKeyConstraint(
                     "FOREIGN KEY constraint failed".to_string(),
                 ));
@@ -2982,12 +3087,12 @@ impl OpBulkInsertState {
             deferred_delta
         };
 
-        let next_row = row_idx
+        let next_fk = fk_pos
             .checked_add(1)
-            .ok_or_else(|| LimboError::InternalError("bulk insert FK row index overflow".into()))?;
+            .ok_or_else(|| LimboError::InternalError("bulk insert FK pos overflow".into()))?;
         self.phase = BulkExecPhase::CheckFks {
-            fk_pos,
-            row_idx: next_row,
+            fk_pos: next_fk,
+            row_idx,
             deferred_delta: next_deferred,
         };
         Ok(IOResult::Done(()))
@@ -3232,12 +3337,15 @@ impl OpBulkInsertState {
                 Ok(IOResult::Done(()))
             }
             ConflictProbeStage::Done => {
-                let err = self
-                    .earliest
-                    .take()
-                    .map(|v| v.error)
-                    .unwrap_or_else(|| LimboError::InternalError("missing violation".into()));
-                Err(err)
+                let Some(violation) = self.earliest.take() else {
+                    return Err(LimboError::InternalError("missing violation".into()));
+                };
+                if let Some(last_ok_idx) = violation.row_idx.checked_sub(1) {
+                    if let Some(&last_ok_rowid) = self.rowids.get(last_ok_idx) {
+                        program.connection.update_last_rowid(last_ok_rowid);
+                    }
+                }
+                Err(violation.error)
             }
         }
     }

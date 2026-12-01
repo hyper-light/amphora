@@ -701,14 +701,20 @@ fn api_bulk_insert_rows_fast_path_all_modes_and_reopen_durability() {
             conn.execute("CREATE INDEX idx_items_grp_score ON items(grp, score DESC)")
                 .unwrap();
 
-            // Empty batch returns 0 rows and reports fast-path eligibility.
+            // Empty batch executes no program: returns 0 rows and `used_fast_path == false`.
+            let empty_runs_before = conn.bulk_insert_fast_path_runs();
             let empty: &[Vec<Value>] = &[];
             let empty_out = conn
                 .bulk_insert_rows("items", None, empty, BulkInsertOpts::default())
                 .unwrap();
             assert_eq!(empty_out.rows_inserted, 0, "{ctx}");
             assert_eq!(empty_out.last_insert_rowid, None, "{ctx}");
-            assert!(empty_out.used_fast_path, "{ctx}");
+            assert!(!empty_out.used_fast_path, "{ctx}");
+            assert_eq!(
+                conn.bulk_insert_fast_path_runs(),
+                empty_runs_before,
+                "{ctx}"
+            );
 
             // Unsorted batch via &[Vec<Value>].
             let fixture = build_unsorted_fixture(n, 0, "api");
@@ -1393,6 +1399,710 @@ fn api_bulk_insert_rows_mid_batch_rollback_and_lowest_row_index_precedence() {
                 ],
                 &format!("{ctx}: explicit tx rollback isolation"),
             );
+            assert_integrity_ok(conn, &ctx);
+        }
+    }
+}
+
+/// Do: exercise `Connection::bulk_insert_rows` fallback on tables with `ON CONFLICT ROLLBACK`,
+/// `ON CONFLICT FAIL`, `ON CONFLICT IGNORE`, `ON CONFLICT REPLACE`, and trigger `RAISE(ROLLBACK)`
+/// in both autocommit mode and caller-owned explicit `BEGIN ... COMMIT` transactions across
+/// WAL, Pager MVCC, and Versioned storage (including reopen durability).
+/// Expect:
+/// - `ON CONFLICT ROLLBACK` and trigger `RAISE(ROLLBACK)` NEVER roll back a caller-owned outer
+///   transaction; marker rows survive, `get_auto_commit()` stays `false`, and `COMMIT` succeeds;
+/// - `ON CONFLICT FAIL` rolls back the entire failed batch atomically in both autocommit and outer
+///   transaction modes (zero partial rows survive even across reopen);
+/// - `ON CONFLICT IGNORE` and `ON CONFLICT REPLACE` continue to preserve their DDL semantics.
+#[test]
+fn r2_fallback_conflict_rollback_and_fail_preserve_atomicity_and_outer_tx() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("Sqlite/{mode:?}");
+        let mut db = open_db(DialectKind::Sqlite, mode);
+
+        {
+            let conn = &db.conn;
+
+            // 1. ON CONFLICT ROLLBACK inside caller-owned transaction (PerRow and PostBatch).
+            conn.execute(
+                "CREATE TABLE t_rb(id INTEGER PRIMARY KEY, k TEXT UNIQUE ON CONFLICT ROLLBACK)",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO t_rb VALUES (10, 'base')")
+                .unwrap();
+
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO t_rb VALUES (13, 'marker')")
+                .unwrap();
+            for fk_check_mode in [FkCheckMode::PerRow, FkCheckMode::PostBatch] {
+                let err = conn
+                    .bulk_insert_rows(
+                        "t_rb",
+                        None,
+                        &[vec![int(11), text("one")], vec![int(12), text("base")]],
+                        BulkInsertOpts { fk_check_mode },
+                    )
+                    .unwrap_err();
+                assert_unique_err(
+                    err,
+                    "t_rb.k",
+                    &format!("{ctx}/{fk_check_mode:?}: outer-rollback"),
+                );
+                assert!(
+                    !conn.get_auto_commit(),
+                    "{ctx}/{fk_check_mode:?}: outer tx must stay active"
+                );
+                assert_eq!(
+                    scalar_i64(conn, "SELECT count(*) FROM t_rb WHERE id = 11"),
+                    0,
+                    "{ctx}/{fk_check_mode:?}: failed batch row 11 must be rolled back"
+                );
+                assert_eq!(
+                    scalar_i64(conn, "SELECT count(*) FROM t_rb WHERE id = 13"),
+                    1,
+                    "{ctx}/{fk_check_mode:?}: caller marker row 13 must survive"
+                );
+            }
+            // Non-conflicting batch on ON CONFLICT ROLLBACK table still succeeds inside BEGIN.
+            let ok_out = conn
+                .bulk_insert_rows(
+                    "t_rb",
+                    None,
+                    &[vec![int(14), text("good1")], vec![int(15), text("good2")]],
+                    BulkInsertOpts {
+                        fk_check_mode: FkCheckMode::PerRow,
+                    },
+                )
+                .unwrap();
+            assert!(!ok_out.used_fast_path, "{ctx}");
+            assert_eq!(ok_out.rows_inserted, 2, "{ctx}");
+            conn.execute("COMMIT").unwrap();
+            assert!(conn.get_auto_commit(), "{ctx}: post-COMMIT autocommit");
+
+            // 1b. ON CONFLICT ROLLBACK under autocommit also rolls back atomically.
+            for fk_check_mode in [FkCheckMode::PerRow, FkCheckMode::PostBatch] {
+                let err = conn
+                    .bulk_insert_rows(
+                        "t_rb",
+                        None,
+                        &[vec![int(16), text("auto_rb")], vec![int(17), text("base")]],
+                        BulkInsertOpts { fk_check_mode },
+                    )
+                    .unwrap_err();
+                assert_unique_err(
+                    err,
+                    "t_rb.k",
+                    &format!("{ctx}/{fk_check_mode:?}: autocommit-rollback"),
+                );
+                assert!(
+                    conn.get_auto_commit(),
+                    "{ctx}/{fk_check_mode:?}: autocommit stays true after ON CONFLICT ROLLBACK"
+                );
+                assert_eq!(
+                    scalar_i64(conn, "SELECT count(*) FROM t_rb WHERE id = 16"),
+                    0,
+                    "{ctx}/{fk_check_mode:?}: row 16 rolled back under autocommit"
+                );
+            }
+
+            // 2. Trigger RAISE(ROLLBACK) inside caller-owned transaction.
+            conn.execute("CREATE TABLE t_trb(id INTEGER PRIMARY KEY, x TEXT)")
+                .unwrap();
+            conn.execute(
+                "CREATE TRIGGER tr_rb BEFORE INSERT ON t_trb \
+                 WHEN NEW.x = 'boom' BEGIN SELECT RAISE(ROLLBACK, 'trig_rb'); END",
+            )
+            .unwrap();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO t_trb VALUES (1, 'marker')")
+                .unwrap();
+            let err = conn
+                .bulk_insert_rows(
+                    "t_trb",
+                    None,
+                    &[vec![int(2), text("ok")], vec![int(3), text("boom")]],
+                    BulkInsertOpts {
+                        fk_check_mode: FkCheckMode::PerRow,
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, LimboError::Raise(_, ref m) if m == "trig_rb"),
+                "{ctx}: expected trigger RAISE(ROLLBACK), got {err:?}"
+            );
+            assert!(
+                !conn.get_auto_commit(),
+                "{ctx}: trigger RAISE(ROLLBACK) must not roll back caller outer tx"
+            );
+            assert_eq!(
+                scalar_i64(conn, "SELECT count(*) FROM t_trb WHERE id = 2"),
+                0,
+                "{ctx}"
+            );
+            assert_eq!(
+                scalar_i64(conn, "SELECT count(*) FROM t_trb WHERE id = 1"),
+                1,
+                "{ctx}"
+            );
+            conn.execute("COMMIT").unwrap();
+
+            // 3. ON CONFLICT FAIL under autocommit (PostBatch and PerRow).
+            conn.execute(
+                "CREATE TABLE t_fail(id INTEGER PRIMARY KEY, k TEXT UNIQUE ON CONFLICT FAIL)",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO t_fail VALUES (10, 'base')")
+                .unwrap();
+            for fk_check_mode in [FkCheckMode::PostBatch, FkCheckMode::PerRow] {
+                let err = conn
+                    .bulk_insert_rows(
+                        "t_fail",
+                        None,
+                        &[vec![int(11), text("one")], vec![int(12), text("base")]],
+                        BulkInsertOpts { fk_check_mode },
+                    )
+                    .unwrap_err();
+                assert_unique_err(
+                    err,
+                    "t_fail.k",
+                    &format!("{ctx}/{fk_check_mode:?}: autocommit-fail"),
+                );
+                assert!(
+                    conn.get_auto_commit(),
+                    "{ctx}/{fk_check_mode:?}: autocommit must remain true"
+                );
+                assert_eq!(
+                    scalar_i64(conn, "SELECT count(*) FROM t_fail WHERE id = 11"),
+                    0,
+                    "{ctx}/{fk_check_mode:?}: row 11 must not persist on FAIL"
+                );
+            }
+
+            // 4. ON CONFLICT FAIL inside caller-owned transaction (PostBatch and PerRow).
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO t_fail VALUES (13, 'marker')")
+                .unwrap();
+            for fk_check_mode in [FkCheckMode::PostBatch, FkCheckMode::PerRow] {
+                let err = conn
+                    .bulk_insert_rows(
+                        "t_fail",
+                        None,
+                        &[vec![int(11), text("one")], vec![int(12), text("base")]],
+                        BulkInsertOpts { fk_check_mode },
+                    )
+                    .unwrap_err();
+                assert_unique_err(
+                    err,
+                    "t_fail.k",
+                    &format!("{ctx}/{fk_check_mode:?}: outer-fail"),
+                );
+                assert!(
+                    !conn.get_auto_commit(),
+                    "{ctx}/{fk_check_mode:?}: outer tx stays open"
+                );
+                assert_eq!(
+                    scalar_i64(conn, "SELECT count(*) FROM t_fail WHERE id = 11"),
+                    0,
+                    "{ctx}/{fk_check_mode:?}: failed row 11 rolled back to savepoint"
+                );
+                assert_eq!(
+                    scalar_i64(conn, "SELECT count(*) FROM t_fail WHERE id = 13"),
+                    1,
+                    "{ctx}/{fk_check_mode:?}: marker row 13 survives"
+                );
+            }
+            conn.execute("COMMIT").unwrap();
+
+            // 5. Preserve existing ON CONFLICT IGNORE and ON CONFLICT REPLACE semantics.
+            conn.execute(
+                "CREATE TABLE t_ign(id INTEGER PRIMARY KEY, k TEXT UNIQUE ON CONFLICT IGNORE)",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO t_ign VALUES (10, 'base')")
+                .unwrap();
+            let ign_out = conn
+                .bulk_insert_rows(
+                    "t_ign",
+                    None,
+                    &[vec![int(11), text("one")], vec![int(12), text("base")]],
+                    BulkInsertOpts::default(),
+                )
+                .unwrap();
+            assert!(!ign_out.used_fast_path, "{ctx}");
+            assert_eq!(
+                ign_out.rows_inserted, 1,
+                "{ctx}: ON CONFLICT IGNORE inserts 1 row"
+            );
+
+            conn.execute(
+                "CREATE TABLE t_rep(id INTEGER PRIMARY KEY, k TEXT UNIQUE ON CONFLICT REPLACE)",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO t_rep VALUES (10, 'base')")
+                .unwrap();
+            let rep_out = conn
+                .bulk_insert_rows(
+                    "t_rep",
+                    None,
+                    &[vec![int(11), text("one")], vec![int(12), text("base")]],
+                    BulkInsertOpts::default(),
+                )
+                .unwrap();
+            assert!(!rep_out.used_fast_path, "{ctx}");
+            assert_eq!(
+                rep_out.rows_inserted, 2,
+                "{ctx}: ON CONFLICT REPLACE inserts 2 rows"
+            );
+
+            assert_integrity_ok(conn, &ctx);
+        }
+
+        // Reopen database and verify durability + zero partial rows survived.
+        let path = db.db_path.clone();
+        drop(db.conn);
+        drop(db._db);
+        let (_reopened_db, rconn) = open_existing(&path, DialectKind::Sqlite, mode, false);
+        assert_rows_typed(
+            &query(&rconn, "SELECT id, k FROM t_rb ORDER BY id"),
+            &[
+                vec![int(10), text("base")],
+                vec![int(13), text("marker")],
+                vec![int(14), text("good1")],
+                vec![int(15), text("good2")],
+            ],
+            &format!("{ctx}: t_rb after reopen"),
+        );
+        assert_rows_typed(
+            &query(&rconn, "SELECT id, x FROM t_trb ORDER BY id"),
+            &[vec![int(1), text("marker")]],
+            &format!("{ctx}: t_trb after reopen"),
+        );
+        assert_rows_typed(
+            &query(&rconn, "SELECT id, k FROM t_fail ORDER BY id"),
+            &[vec![int(10), text("base")], vec![int(13), text("marker")]],
+            &format!("{ctx}: t_fail after reopen"),
+        );
+        assert_rows_typed(
+            &query(&rconn, "SELECT id, k FROM t_ign ORDER BY id"),
+            &[vec![int(10), text("base")], vec![int(11), text("one")]],
+            &format!("{ctx}: t_ign after reopen"),
+        );
+        assert_rows_typed(
+            &query(&rconn, "SELECT id, k FROM t_rep ORDER BY id"),
+            &[vec![int(11), text("one")], vec![int(12), text("base")]],
+            &format!("{ctx}: t_rep after reopen"),
+        );
+        assert_integrity_ok(&rconn, &format!("{ctx}: reopened"));
+        db._db = _reopened_db;
+        db.conn = rconn;
+    }
+}
+
+/// Do: insert rows with missing deferred foreign-key parents under autocommit via both `PerRow`
+/// and `PostBatch` fallback (AUTOINCREMENT table) and fast path across WAL, Pager MVCC, and
+/// Versioned storage, then insert the missing parents and reopen the database.
+/// Expect: `ForeignKeyConstraint` error, `get_auto_commit() == true` (API's owned transaction is
+/// rolled back, never leaked open), and 0 child rows visible before and after reopen.
+#[test]
+fn r2_fallback_deferred_fk_commit_failure_rolls_back_owned_tx_and_reopen() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("Sqlite/{mode:?}");
+        let mut db = open_db(DialectKind::Sqlite, mode);
+
+        {
+            let conn = &db.conn;
+            conn.execute("PRAGMA foreign_keys = ON").unwrap();
+            conn.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute(
+                "CREATE TABLE c(id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                 pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE c_fast(id INTEGER PRIMARY KEY, \
+                 pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED)",
+            )
+            .unwrap();
+
+            for fk_check_mode in [FkCheckMode::PerRow, FkCheckMode::PostBatch] {
+                let err = conn
+                    .bulk_insert_rows(
+                        "c",
+                        Some(&["pid"]),
+                        &[vec![int(1)], vec![int(2)]],
+                        BulkInsertOpts { fk_check_mode },
+                    )
+                    .unwrap_err();
+                assert_fk_err(
+                    err,
+                    &format!("{ctx}/{fk_check_mode:?}: deferred FK fallback"),
+                );
+                assert!(
+                    conn.get_auto_commit(),
+                    "{ctx}/{fk_check_mode:?}: autocommit must be restored after COMMIT failure"
+                );
+                assert_eq!(
+                    scalar_i64(conn, "SELECT count(*) FROM c"),
+                    0,
+                    "{ctx}/{fk_check_mode:?}: 0 children immediately after failure"
+                );
+            }
+
+            // Fast-path deferred FK under autocommit also rolls back cleanly.
+            let err = conn
+                .bulk_insert_rows(
+                    "c_fast",
+                    None,
+                    &[vec![int(1), int(1)], vec![int(2), int(2)]],
+                    BulkInsertOpts::default(),
+                )
+                .unwrap_err();
+            assert_fk_err(err, &format!("{ctx}: deferred FK fast path"));
+            assert!(
+                conn.get_auto_commit(),
+                "{ctx}: fast-path autocommit restored"
+            );
+            assert_eq!(scalar_i64(conn, "SELECT count(*) FROM c_fast"), 0, "{ctx}");
+
+            // Inserting parents later must NOT materialize previously rolled-back children.
+            conn.execute("INSERT INTO p VALUES (1), (2)").unwrap();
+            assert!(
+                conn.get_auto_commit(),
+                "{ctx}: post-parent-insert autocommit"
+            );
+            assert_eq!(scalar_i64(conn, "SELECT count(*) FROM c"), 0, "{ctx}");
+            assert_eq!(scalar_i64(conn, "SELECT count(*) FROM c_fast"), 0, "{ctx}");
+            assert_integrity_ok(conn, &ctx);
+        }
+
+        let path = db.db_path.clone();
+        drop(db.conn);
+        drop(db._db);
+        let (_reopened_db, rconn) = open_existing(&path, DialectKind::Sqlite, mode, false);
+        assert_eq!(
+            scalar_i64(&rconn, "SELECT count(*) FROM c"),
+            0,
+            "{ctx}: 0 children after reopen"
+        );
+        assert_eq!(
+            scalar_i64(&rconn, "SELECT count(*) FROM c_fast"),
+            0,
+            "{ctx}: 0 fast-path children after reopen"
+        );
+        assert_integrity_ok(&rconn, &format!("{ctx}: reopened"));
+        db._db = _reopened_db;
+        db.conn = rconn;
+    }
+}
+
+/// Do: verify SQLite 3.54.1 `CHECK` truth-testing (`IS TRUE`, `IS NOT TRUE`, `IS FALSE`,
+/// `IS NOT FALSE`, `IS +TRUE`) and unary `+` column-collation preservation (`CHECK(+x = 'alpha')`)
+/// on the `Insn::BulkInsert` fast path across WAL, Pager MVCC, and Versioned storage.
+/// Expect: exact SQLite 3.54.1 acceptance/rejection semantics and zero partial rows on failure.
+#[test]
+fn r2_check_boolean_truth_predicates_and_unary_plus_collation() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("Sqlite/{mode:?}");
+        let db = open_db(DialectKind::Sqlite, mode);
+        let conn = &db.conn;
+
+        // 1. CHECK(v IS TRUE): non-zero numbers pass, 0 and NULL fail.
+        conn.execute("CREATE TABLE t_true(v INTEGER CHECK(v IS TRUE))")
+            .unwrap();
+        assert!(
+            explain_has_bulk_insert(conn, "INSERT INTO t_true VALUES (2), (3)"),
+            "{ctx}: IS TRUE stays on BulkInsert"
+        );
+        conn.execute("INSERT INTO t_true VALUES (2), (3)").unwrap();
+        assert_eq!(scalar_i64(conn, "SELECT count(*) FROM t_true"), 2, "{ctx}");
+        let err = conn
+            .execute("INSERT INTO t_true VALUES (4), (0)")
+            .unwrap_err();
+        assert_check_err(err, "v IS TRUE", &format!("{ctx}: 0 fails IS TRUE"));
+        let err = conn
+            .execute("INSERT INTO t_true VALUES (4), (NULL)")
+            .unwrap_err();
+        assert_check_err(err, "v IS TRUE", &format!("{ctx}: NULL fails IS TRUE"));
+        assert_eq!(scalar_i64(conn, "SELECT count(*) FROM t_true"), 2, "{ctx}");
+
+        // 2. CHECK(v IS NOT TRUE): 2 and 3 fail, 0 and NULL pass.
+        conn.execute("CREATE TABLE t_not_true(v INTEGER CHECK(v IS NOT TRUE))")
+            .unwrap();
+        assert!(
+            explain_has_bulk_insert(conn, "INSERT INTO t_not_true VALUES (2), (3)"),
+            "{ctx}: IS NOT TRUE stays on BulkInsert"
+        );
+        let err = conn
+            .execute("INSERT INTO t_not_true VALUES (2), (3)")
+            .unwrap_err();
+        assert_check_err(err, "v IS NOT TRUE", &format!("{ctx}: 2 fails IS NOT TRUE"));
+        assert_eq!(
+            scalar_i64(conn, "SELECT count(*) FROM t_not_true"),
+            0,
+            "{ctx}"
+        );
+        conn.execute("INSERT INTO t_not_true VALUES (0), (NULL)")
+            .unwrap();
+        assert_eq!(
+            scalar_i64(conn, "SELECT count(*) FROM t_not_true"),
+            2,
+            "{ctx}"
+        );
+
+        // 3. CHECK(v IS FALSE) and CHECK(v IS NOT FALSE).
+        conn.execute("CREATE TABLE t_false(v INTEGER CHECK(v IS FALSE))")
+            .unwrap();
+        conn.execute("INSERT INTO t_false VALUES (0), (0)").unwrap();
+        let err = conn
+            .execute("INSERT INTO t_false VALUES (0), (2)")
+            .unwrap_err();
+        assert_check_err(err, "v IS FALSE", &format!("{ctx}: 2 fails IS FALSE"));
+        let err = conn
+            .execute("INSERT INTO t_false VALUES (0), (NULL)")
+            .unwrap_err();
+        assert_check_err(err, "v IS FALSE", &format!("{ctx}: NULL fails IS FALSE"));
+
+        conn.execute("CREATE TABLE t_not_false(v INTEGER CHECK(v IS NOT FALSE))")
+            .unwrap();
+        conn.execute("INSERT INTO t_not_false VALUES (2), (NULL)")
+            .unwrap();
+        let err = conn
+            .execute("INSERT INTO t_not_false VALUES (2), (0)")
+            .unwrap_err();
+        assert_check_err(
+            err,
+            "v IS NOT FALSE",
+            &format!("{ctx}: 0 fails IS NOT FALSE"),
+        );
+
+        // 4. Unary + blocks truth-test keyword (`v IS +TRUE` compares equal to 1).
+        conn.execute("CREATE TABLE t_plus_true(v INTEGER CHECK(v IS +TRUE))")
+            .unwrap();
+        let err = conn
+            .execute("INSERT INTO t_plus_true VALUES (1), (2)")
+            .unwrap_err();
+        assert_check_err(err, "v IS +TRUE", &format!("{ctx}: 2 fails IS +TRUE"));
+        conn.execute("INSERT INTO t_plus_true VALUES (1), (1)")
+            .unwrap();
+        assert_eq!(
+            scalar_i64(conn, "SELECT count(*) FROM t_plus_true"),
+            2,
+            "{ctx}"
+        );
+
+        // 5. Unary + preserves column collation (`CHECK(+x = 'alpha')`).
+        conn.execute("CREATE TABLE nc(x TEXT COLLATE NOCASE CHECK(+x = 'alpha'))")
+            .unwrap();
+        assert!(
+            explain_has_bulk_insert(conn, "INSERT INTO nc VALUES ('ALPHA'), ('Alpha')"),
+            "{ctx}: unary + NOCASE stays on BulkInsert"
+        );
+        conn.execute("INSERT INTO nc VALUES ('ALPHA'), ('Alpha')")
+            .unwrap();
+        assert_eq!(scalar_i64(conn, "SELECT count(*) FROM nc"), 2, "{ctx}");
+        let err = conn
+            .execute("INSERT INTO nc VALUES ('ALPHA'), ('beta')")
+            .unwrap_err();
+        assert_check_err(
+            err,
+            "+x = 'alpha'",
+            &format!("{ctx}: beta fails +x = 'alpha'"),
+        );
+        assert_eq!(scalar_i64(conn, "SELECT count(*) FROM nc"), 2, "{ctx}");
+
+        assert_integrity_ok(conn, &ctx);
+    }
+}
+
+/// Do: verify omitted `INTEGER PRIMARY KEY DEFAULT 99` auto-rowid allocation in SQLite 3.54.1
+/// (vs PostgreSQL 19 honoring `DEFAULT 99`), failed-batch `last_insert_rowid()` publication in
+/// arrival order across PK/CHECK/FK failures, and 17-index derived cursor capacity across WAL,
+/// Pager MVCC, and Versioned storage.
+/// Expect: SQLite generates rowids `[1, 2]`, PostgreSQL rejects duplicate `99`, failed batches
+/// publish the exact last pre-failure arrival rowid, and 17-index bulk inserts succeed cleanly.
+#[test]
+fn r2_omitted_pk_default_failed_last_insert_rowid_and_many_index_capacity() {
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("{dialect:?}/{mode:?}");
+            let db = open_db(dialect, mode);
+            let conn = &db.conn;
+
+            // 1. Omitted INTEGER PRIMARY KEY DEFAULT 99.
+            conn.execute("CREATE TABLE dpk(id INTEGER PRIMARY KEY DEFAULT 99, label TEXT)")
+                .unwrap();
+            assert!(
+                explain_has_bulk_insert(conn, "INSERT INTO dpk(label) VALUES ('a'), ('b')"),
+                "{ctx}: default-pk takes BulkInsert"
+            );
+            match dialect {
+                DialectKind::Sqlite => {
+                    conn.execute("INSERT INTO dpk(label) VALUES ('a'), ('b')")
+                        .unwrap();
+                    assert_rows_typed(
+                        &query(conn, "SELECT id FROM dpk ORDER BY id"),
+                        &[vec![int(1)], vec![int(2)]],
+                        &format!("{ctx}: SQLite ignores DEFAULT 99 on omitted INTEGER PRIMARY KEY"),
+                    );
+                    conn.execute(
+                        "CREATE TABLE dpk_nn(id INTEGER PRIMARY KEY NOT NULL DEFAULT 99, label TEXT)",
+                    )
+                    .unwrap();
+                    conn.execute("INSERT INTO dpk_nn(label) VALUES ('a'), ('b')")
+                        .unwrap();
+                    assert_rows_typed(
+                        &query(conn, "SELECT id FROM dpk_nn ORDER BY id"),
+                        &[vec![int(1)], vec![int(2)]],
+                        &format!("{ctx}: SQLite NOT NULL DEFAULT 99 still auto-generates"),
+                    );
+                }
+                DialectKind::Postgres => {
+                    let err = conn
+                        .execute("INSERT INTO dpk(label) VALUES ('a'), ('b')")
+                        .unwrap_err();
+                    assert_unique_err(err, "dpk.id", &format!("{ctx}: PG honors PK DEFAULT 99"));
+                    assert_eq!(scalar_i64(conn, "SELECT count(*) FROM dpk"), 0, "{ctx}");
+                }
+            }
+
+            // 2. Aborted batch exposes last successful arrival-order rowid.
+            conn.execute("CREATE TABLE last_t(id INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute("INSERT INTO last_t VALUES (10)").unwrap();
+            assert_eq!(conn.last_insert_rowid(), 10, "{ctx}");
+            let err = conn
+                .execute("INSERT INTO last_t VALUES (20), (10)")
+                .unwrap_err();
+            assert_unique_err(err, "last_t.id", &format!("{ctx}: (20),(10) dup"));
+            assert_eq!(conn.changes(), 0, "{ctx}");
+            assert_eq!(
+                conn.last_insert_rowid(),
+                20,
+                "{ctx}: aborted (20),(10) must expose last_insert_rowid == 20"
+            );
+            assert_rows_typed(
+                &query(conn, "SELECT id FROM last_t ORDER BY id"),
+                &[vec![int(10)]],
+                &format!("{ctx}: only seed 10 survives"),
+            );
+
+            // Unsorted 3-row batch where sorted apply hits row 2 (10) first: row 1 (30) wins!
+            let err = conn
+                .execute("INSERT INTO last_t VALUES (50), (30), (10)")
+                .unwrap_err();
+            assert_unique_err(err, "last_t.id", &format!("{ctx}: (50),(30),(10) dup"));
+            assert_eq!(
+                conn.last_insert_rowid(),
+                30,
+                "{ctx}: aborted (50),(30),(10) must expose last_insert_rowid == 30"
+            );
+
+            // Row 0 failure leaves last_insert_rowid unchanged (30).
+            let err = conn
+                .execute("INSERT INTO last_t VALUES (10), (60)")
+                .unwrap_err();
+            assert_unique_err(err, "last_t.id", &format!("{ctx}: (10),(60) row 0 dup"));
+            assert_eq!(
+                conn.last_insert_rowid(),
+                30,
+                "{ctx}: row 0 failure must not advance last_insert_rowid"
+            );
+
+            // Stage-1 CHECK failure at row 1 exposes row 0's rowid.
+            conn.execute("CREATE TABLE last_chk(id INTEGER PRIMARY KEY, x INTEGER CHECK(x > 0))")
+                .unwrap();
+            conn.execute("INSERT INTO last_chk VALUES (10, 1)").unwrap();
+            let err = conn
+                .execute("INSERT INTO last_chk VALUES (25, 1), (35, -1)")
+                .unwrap_err();
+            assert_check_err(err, "x > 0", &format!("{ctx}: CHECK at row 1"));
+            assert_eq!(
+                conn.last_insert_rowid(),
+                25,
+                "{ctx}: CHECK failure at row 1 must expose row 0 rowid 25"
+            );
+
+            // Immediate FK failure last_insert_rowid under PostBatch vs PerRow.
+            conn.execute("PRAGMA foreign_keys = ON").unwrap();
+            conn.execute("CREATE TABLE fp(id INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute("INSERT INTO fp VALUES (1)").unwrap();
+            conn.execute("CREATE TABLE fc(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fp(id))")
+                .unwrap();
+            conn.execute("INSERT INTO fc VALUES (10, 1)").unwrap();
+            let err = conn
+                .bulk_insert_rows(
+                    "fc",
+                    None,
+                    &[vec![int(20), int(999)], vec![int(30), int(1)]],
+                    BulkInsertOpts {
+                        fk_check_mode: FkCheckMode::PostBatch,
+                    },
+                )
+                .unwrap_err();
+            assert_fk_err(err, &format!("{ctx}: PostBatch FK failure"));
+            assert_eq!(
+                conn.last_insert_rowid(),
+                30,
+                "{ctx}: PostBatch FK failure must expose last batch rowid 30"
+            );
+            let err = conn
+                .bulk_insert_rows(
+                    "fc",
+                    None,
+                    &[vec![int(40), int(1)], vec![int(50), int(999)]],
+                    BulkInsertOpts {
+                        fk_check_mode: FkCheckMode::PerRow,
+                    },
+                )
+                .unwrap_err();
+            assert_fk_err(err, &format!("{ctx}: PerRow FK failure at row 1"));
+            assert_eq!(
+                conn.last_insert_rowid(),
+                40,
+                "{ctx}: PerRow FK failure at row 1 must expose row 0 rowid 40"
+            );
+            let err = conn
+                .bulk_insert_rows(
+                    "fc",
+                    None,
+                    &[vec![int(60), int(999)], vec![int(70), int(1)]],
+                    BulkInsertOpts {
+                        fk_check_mode: FkCheckMode::PerRow,
+                    },
+                )
+                .unwrap_err();
+            assert_fk_err(err, &format!("{ctx}: PerRow FK failure at row 0"));
+            assert_eq!(
+                conn.last_insert_rowid(),
+                40,
+                "{ctx}: PerRow FK failure at row 0 must leave last_insert_rowid at 40"
+            );
+
+            // 3. 17-index table exercises derived cursor capacity (18 write cursors).
+            conn.execute("CREATE TABLE wide_idx(id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            for i in 0..17 {
+                conn.execute(format!("CREATE INDEX idx_wide_{i} ON wide_idx(v)"))
+                    .unwrap();
+            }
+            let out = conn
+                .bulk_insert_rows(
+                    "wide_idx",
+                    None,
+                    &[vec![int(2), int(3)], vec![int(1), int(4)]],
+                    BulkInsertOpts::default(),
+                )
+                .unwrap();
+            assert!(out.used_fast_path, "{ctx}: 17-index table uses fast path");
+            assert_eq!(out.rows_inserted, 2, "{ctx}");
+            assert_eq!(
+                scalar_i64(conn, "SELECT count(*) FROM wide_idx"),
+                2,
+                "{ctx}"
+            );
+
             assert_integrity_ok(conn, &ctx);
         }
     }
