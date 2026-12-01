@@ -23,6 +23,15 @@
 //! the pool was opened (from the data file). Every frame latched, or a pool without a disk full,
 //! is refused with a typed error.
 //!
+//! A pool given a disk grows only on evidence that its pages are used again (W3C-2a,
+//! `AC-NS.2.1`): a miss takes a clean frame CLOCK finds cold before a frame its room would grant,
+//! so a page read once (a scan, a rebuild, an index build) takes the frame of one read before it
+//! rather than memory, unless every frame was used since the pool last grew, or the page
+//! missed is a ghost hit: one put out of its frame within as many evictions as the pool has
+//! frames, ARC's evidence that a larger cache would have kept it (Megiddo and Modha, "ARC: A
+//! Self-Tuning, Low Overhead Replacement Cache", FAST 2003, whose ghost lists remember the last
+//! `c` pages put out of a cache of `c`).
+//!
 //! Checkpoints copy pages by copy-on-update (decision 7): writes fall in epochs, a checkpoint's
 //! pause ends one ([`Pool::begin_copy`]), and the checkpoint then copies the pages written in it as
 //! they were at the pause ([`Pool::copy_owed`]), each under its shared latch or from the spill file,
@@ -68,7 +77,7 @@ impl Frame {
 /// file's.
 const SPILLED: u32 = 1;
 
-/// A page's state, resident or not: 16 bytes a page, 0.4% of the data.
+/// A page's state, resident or not: 24 bytes a page, 0.6% of the data.
 #[derive(Default)]
 struct Slot {
     /// Its frame's index plus one; 0: not resident.
@@ -83,6 +92,9 @@ struct Slot {
     /// The low 32 bits of XXH3 of its bytes where it was last written out: checked once as it is
     /// read in. PostgreSQL's data checksums keep 16 bits a page (`src/include/storage/checksum_impl.h`).
     sum: AtomicU32,
+    /// The low 32 bits of the pool's evictions counted as the page last left its frame (0: it
+    /// hasn't since the pool was opened), for [`Pool::reused`].
+    left: AtomicU32,
 }
 
 impl Slot {
@@ -318,6 +330,9 @@ pub struct Pool {
     loading: Box<[Mutex<()>]>,
     /// Frames never used yet.
     unused: AtomicUsize,
+    /// The last sweep for a frame to reuse found none holding a clean page, and no page was read
+    /// in or made clean since ([`Pool::reusable`]).
+    no_clean: AtomicBool,
     hand: AtomicUsize,
     /// The highest version any evicted frame reached: a page read in starts past it, so no copy a
     /// reader kept from an earlier stay of the page matches its frame's version.
@@ -492,6 +507,7 @@ impl Pool {
             kept: Mutex::new(HashMap::new()),
             loading: (0..stripes).map(|_| Mutex::new(())).collect(),
             unused: AtomicUsize::new(0),
+            no_clean: AtomicBool::new(false),
             hand: AtomicUsize::new(0),
             evicted_version: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -838,7 +854,7 @@ impl Pool {
         if slot.frame().is_some() {
             return Ok(());
         }
-        let (i, mut g) = self.victim()?;
+        let (i, mut g) = self.victim(!zero && self.reused(slot))?;
         let fr = self.frame(i)?;
         self.evict(fr, &g)?;
         if zero {
@@ -851,6 +867,7 @@ impl Pool {
         }
         let started = self.read_ahead.load(Ordering::Relaxed).then(Instant::now);
         self.read_in(page, slot, &mut g)?;
+        self.no_clean.store(false, Ordering::Relaxed);
         if let Some(started) = started {
             self.fit.lock().add(1, started.elapsed().as_nanos() as f64);
             self.last_in.store(page, Ordering::Relaxed);
@@ -883,8 +900,24 @@ impl Pool {
         old_slot.frame.store(0, Ordering::Release);
         fr.tag.store(0, Ordering::Release);
         fr.dirty.store(false, Ordering::Relaxed);
-        self.evictions.fetch_add(1, Ordering::Relaxed);
+        let evictions = self
+            .evictions
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        old_slot.left.store(low(evictions), Ordering::Release);
         Ok(())
+    }
+
+    /// A miss on a page put out of its frame fewer evictions ago than the pool has frames: ARC's
+    /// ghost hit (see the module's comment). Two stamps 2^32 evictions apart look alike, which
+    /// only grows the pool by a frame its room still grants.
+    fn reused(&self, slot: &Slot) -> bool {
+        let left = slot.left.load(Ordering::Acquire);
+        if left == 0 {
+            return false;
+        }
+        let since = low(self.evictions.load(Ordering::Relaxed)).wrapping_sub(left);
+        u32::try_from(self.frames_made()).map_or(true, |frames| since < frames)
     }
 
     /// Page `page` made frame `i`'s, its bytes in place under the latch `g`, which ends here.
@@ -1020,6 +1053,7 @@ impl Pool {
                 break;
             }
             self.install(q, s, j, fj, gj, k == 0)?;
+            self.no_clean.store(false, Ordering::Relaxed);
             kept = kept.saturating_add(1);
         }
         self.misses.fetch_add(kept, Ordering::Relaxed);
@@ -1101,10 +1135,17 @@ impl Pool {
         Ok(())
     }
 
-    /// A frame to load into, under its exclusive latch: a never-used one, else CLOCK's next frame
-    /// whose reference bit is clear and which no one latches. Two sweeps: the first clears every
-    /// bit it passes, so the second finds a frame unless every one is latched, which is refused.
-    fn victim(&self) -> Result<Latched<'_>> {
+    /// A frame to load into, under its exclusive latch. Unless the page is a ghost hit
+    /// (`reused`, [`Pool::reused`]), a clean frame CLOCK finds cold ([`Pool::reusable`]); else a
+    /// never-used one, else CLOCK's next frame whose reference bit is clear and which no one
+    /// latches. Two sweeps: the first clears every bit it passes, so the second finds a frame
+    /// unless every one is latched, which is refused.
+    fn victim(&self, reused: bool) -> Result<Latched<'_>> {
+        if self.disk.is_some() && !reused {
+            if let Some(cold) = self.reusable()? {
+                return Ok(cold);
+            }
+        }
         let mut u = self.unused.load(Ordering::Relaxed);
         // A frame never used, while the room grants its run and its page: frames are used in
         // order. One whose page the source refuses is left to CLOCK, below, as a refused run is.
@@ -1161,6 +1202,57 @@ impl Pool {
             return Ok((i, g));
         }
         Err(short.unwrap_or_else(|| self.refused("a page pool frame while every frame is latched")))
+    }
+
+    /// A frame holding a clean page no one used since the pool last grew, under its exclusive
+    /// latch: the next in one sweep of the frames made, its reference bit clear, passing the
+    /// frames latched, dirty (they leave only through the spill file) or holding no page (whose
+    /// page buffer would be memory taken). None when every frame holding a clean page was used
+    /// since (Denning's working set, "The Working Set Model for Program Behavior", CACM 11(5),
+    /// 1968, its window the time since the pool last grew): the pool grows then, and the window
+    /// starts again, every bit cleared. A sweep that finds no frame holding a clean page marks the
+    /// pool so ([`Pool::no_clean`]), and misses grow it without sweeping until a page is read in
+    /// or a checkpoint makes pages clean: a load's misses, every frame dirty, cost no sweep each.
+    fn reusable(&self) -> Result<Option<Latched<'_>>> {
+        if self.no_clean.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let n = self.frames_made();
+        let mut clean = false;
+        for _ in 0..n {
+            let i = self
+                .hand
+                .fetch_add(1, Ordering::Relaxed)
+                .checked_rem(n)
+                .unwrap_or(0);
+            let fr = self.frame(i)?;
+            if fr.dirty.load(Ordering::Relaxed) || fr.tag.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            clean = true;
+            if fr.referenced.load(Ordering::Relaxed) {
+                continue;
+            }
+            let Some(g) = fr.page.try_write() else {
+                continue;
+            };
+            if g.is_empty()
+                || fr.referenced.load(Ordering::Relaxed)
+                || fr.dirty.load(Ordering::Relaxed)
+                || fr.tag.load(Ordering::Acquire) == 0
+            {
+                continue;
+            }
+            return Ok(Some((i, g)));
+        }
+        if !clean {
+            self.no_clean.store(true, Ordering::Relaxed);
+            return Ok(None);
+        }
+        for i in 0..n {
+            self.frame(i)?.referenced.store(false, Ordering::Relaxed);
+        }
+        Ok(None)
     }
 
     /// A checkpoint's pause (call while no page can be written): ends the epoch writes fell in, and
@@ -1227,6 +1319,9 @@ impl Pool {
             slot.flags.fetch_and(!SPILLED, Ordering::Release);
             fr.dirty.store(false, Ordering::Relaxed);
             clean = clean.saturating_add(1);
+        }
+        if clean > 0 {
+            self.no_clean.store(false, Ordering::Relaxed);
         }
         Ok(clean)
     }
@@ -1487,9 +1582,7 @@ mod tests {
     fn ns2_reclaim_lets_go_of_clean_pages_no_one_touched_and_keeps_latched_and_dirty_ones() {
         let source = Arc::new(Capped::new(u64::MAX));
         let pool = Pool::backed_in(Room::Shared(source.clone()), data_disk(16), 16).unwrap();
-        for p in 1..=16 {
-            assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
-        }
+        read_until_held(&pool, 1..=16);
         assert_eq!(pool.held().pages, 16 * 4096);
         fill(2, 1)(&mut pool.write(2).unwrap());
         let latched = pool.read(1).unwrap();
@@ -1622,6 +1715,128 @@ mod tests {
             assert!(holds(&pool.read(p).unwrap(), p, round), "page {p}");
         }
         assert_eq!(pool.counts().misses, 6);
+    }
+
+    /// Reads `pages` (of a [`data_disk`]) over and over, each checked, until a round of them misses
+    /// nothing; the rounds that took. A round of misses grows the pool (a ghost hit, or every
+    /// frame used since it last grew), so it ends within as many rounds as pages.
+    fn read_until_held(pool: &Pool, pages: std::ops::RangeInclusive<u64>) -> u64 {
+        let bound = pages.end() - pages.start() + 1;
+        for round in 1..=bound + 1 {
+            let misses = pool.counts().misses;
+            for p in pages.clone() {
+                assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
+            }
+            if pool.counts().misses == misses {
+                return round;
+            }
+        }
+        panic!("{bound} pages still missing after {} rounds", bound + 1)
+    }
+
+    /// W3C-2a, `AC-NS.2.1`: read each page of a 1,024-page data file once, in order, through a
+    /// shared pool whose source would grant every page. Expect: each page as written, each a miss;
+    /// the pool holding the pages of `g` frames with `g (g - 1) / 2` at most the pages read (it
+    /// grows only when every frame was used since it last grew, and a page read once is used only
+    /// as it is read in, so its `k`th frame waits for `k - 1` misses), not the 1,024 a pool
+    /// growing on every miss holds.
+    #[test]
+    fn w3c2a_a_scan_read_once_takes_the_frames_of_the_pages_before_it() {
+        let pages = 1024u64;
+        let source = Arc::new(Capped::new(u64::MAX));
+        let pool = Pool::backed_in(Room::Shared(source), data_disk(pages), pages).unwrap();
+        for p in 1..=pages {
+            assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
+        }
+        assert_eq!(pool.counts().misses, pages);
+        let frames = pool.held().pages / page_bytes();
+        assert!(
+            frames >= 1 && frames * (frames - 1) / 2 <= pages,
+            "{frames} pages held after reading {pages} once"
+        );
+    }
+
+    /// W3C-2a, `AC-NS.2.1`: scan the 64 pages of a data file once, then read 16 of them round
+    /// after round, through a shared pool whose source would grant every page. Expect: within 16
+    /// rounds one that misses nothing, the pool holding those 16 pages but not the scan's 64, and
+    /// the next round missing nothing; each page as written.
+    #[test]
+    fn w3c2a_pages_read_again_and_again_come_to_be_held() {
+        let source = Arc::new(Capped::new(u64::MAX));
+        let pool = Pool::backed_in(Room::Shared(source), data_disk(64), 64).unwrap();
+        for p in 1..=64 {
+            assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
+        }
+        let rounds = read_until_held(&pool, 17..=32);
+        assert!(rounds <= 16, "{rounds} rounds");
+        let held = pool.held().pages / page_bytes();
+        assert!((16..64).contains(&held), "{held} pages held");
+        let misses = pool.counts().misses;
+        for p in 17..=32 {
+            assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
+        }
+        assert_eq!(pool.counts().misses, misses);
+    }
+
+    /// W3C-2a, `AC-NS.2.1`: hand out and write 64 pages through a shared pool over a disk (every
+    /// frame dirty), copy them over the data file and settle them as a checkpoint does, then hand
+    /// out and write 64 more. Expect: the second 64 take the first 64's frames once they are
+    /// clean, the pool holding fewer than the 128 pages' buffers a pool growing on every page
+    /// holds; every page reads back as written.
+    #[test]
+    fn w3c2a_pages_a_checkpoint_made_clean_give_their_frames_to_new_pages() {
+        let sim = Arc::new(Simulated::new(3, 1).unwrap());
+        let disk: Arc<dyn Disk> = sim.clone();
+        let pool = Pool::backed_in(Room::Shared(Arc::new(Capped::new(u64::MAX))), disk, 0).unwrap();
+        let first: Vec<u64> = (0..64).map(|_| pool.allocate().unwrap()).collect();
+        for &p in &first {
+            fill(p, 1)(&mut pool.write(p).unwrap());
+        }
+        let epoch = pool.begin_copy().unwrap();
+        pool.copy_owed(epoch, pool.allocated(), &mut |p, bytes| {
+            sim.write_at(File::Data, page_offset(p)?, bytes)
+        })
+        .unwrap();
+        assert_eq!(pool.settle(epoch, pool.allocated()).unwrap(), 64);
+        let second: Vec<u64> = (0..64).map(|_| pool.allocate().unwrap()).collect();
+        for &p in &second {
+            fill(p, 2)(&mut pool.write(p).unwrap());
+        }
+        let held = pool.held().pages / page_bytes();
+        assert!(held < 128, "{held} pages held");
+        for (pages, round) in [(&first, 1), (&second, 2)] {
+            for &p in pages {
+                assert!(holds(&pool.read(p).unwrap(), p, round), "page {p}");
+            }
+        }
+    }
+
+    /// W3C-2a, `AC-NS.2.1`: four readers each read every page of a 256-page data file four times
+    /// over, each from its own starting page, through a shared pool whose frames go to whichever
+    /// page misses. Expect: every read returns its page's bytes, none refused; nothing spilled.
+    #[test]
+    fn w3c2a_readers_sharing_frames_by_reuse_read_every_page_as_written() {
+        let pages = 256u64;
+        let source = Arc::new(Capped::new(u64::MAX));
+        let pool =
+            Arc::new(Pool::backed_in(Room::Shared(source), data_disk(pages), pages).unwrap());
+        let readers: Vec<_> = (0..4u64)
+            .map(|r| {
+                let pool = pool.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..4 {
+                        for k in 0..pages {
+                            let p = (k + r * pages / 4) % pages + 1;
+                            assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(pool.counts().spilled, 0);
     }
 
     /// A disk whose data file holds pages 1 to `pages`, page `n`'s bytes `fill(n, 0)`.
