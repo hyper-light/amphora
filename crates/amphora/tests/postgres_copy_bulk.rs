@@ -946,13 +946,14 @@ fn copy_hostile_binary_and_csv_over_wire_return_error_and_keep_session_clean() {
     huge_field_len.extend_from_slice(&2i16.to_be_bytes());
     huge_field_len.extend_from_slice(&i32::MAX.to_be_bytes());
 
-    let mut no_trailer = BINARY_SIG.to_vec();
-    no_trailer.extend_from_slice(&0u32.to_be_bytes());
-    no_trailer.extend_from_slice(&0u32.to_be_bytes());
-    no_trailer.extend_from_slice(&2i16.to_be_bytes());
-    no_trailer.extend_from_slice(&4i32.to_be_bytes());
-    no_trailer.extend_from_slice(&1i32.to_be_bytes());
-    no_trailer.extend_from_slice(&(-1i32).to_be_bytes());
+    let mut trunc_after_row = BINARY_SIG.to_vec();
+    trunc_after_row.extend_from_slice(&0u32.to_be_bytes());
+    trunc_after_row.extend_from_slice(&0u32.to_be_bytes());
+    trunc_after_row.extend_from_slice(&2i16.to_be_bytes());
+    trunc_after_row.extend_from_slice(&4i32.to_be_bytes());
+    trunc_after_row.extend_from_slice(&1i32.to_be_bytes());
+    trunc_after_row.extend_from_slice(&(-1i32).to_be_bytes());
+    trunc_after_row.push(0xff);
 
     let mut trailing_after_trailer = encode_binary_copy(b"", &[]);
     trailing_after_trailer.push(0x42);
@@ -973,7 +974,7 @@ fn copy_hostile_binary_and_csv_over_wire_return_error_and_keep_session_clean() {
         ("wrong column count", wrong_cols, "22P04"),
         ("field_len == -2", neg_field_len, "22P04"),
         ("field_len == i32::MAX", huge_field_len, "22P04"),
-        ("missing -1 trailer", no_trailer, "22P04"),
+        ("truncated tuple count after row", trunc_after_row, "22P04"),
         ("trailing after -1", trailing_after_trailer, "22P04"),
         ("5-byte int4", extra_int4_byte, "22P03"),
     ];
@@ -1028,9 +1029,9 @@ fn copy_hostile_binary_and_csv_over_wire_return_error_and_keep_session_clean() {
     let bad_options = [
         (
             "COPY h FROM STDIN WITH (FORMAT binary, DELIMITER ',')",
-            "0A000",
+            "42601",
         ),
-        ("COPY h FROM STDIN WITH (FORMAT binary, NULL 'x')", "0A000"),
+        ("COPY h FROM STDIN WITH (FORMAT binary, NULL 'x')", "42601"),
         (
             "COPY h FROM STDIN WITH (FORMAT binary, HEADER true)",
             "0A000",
@@ -1482,4 +1483,426 @@ fn copy_omitted_column_defaults_apply_in_text_csv_and_binary() {
     );
     let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
     assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23502"));
+}
+
+#[test]
+fn copy_pg19_r3_contract_error_ordering_binary_eof_empty_match_options_and_newline_escape() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r3_contract.db");
+
+    {
+        let eng = amphora_engine::Database::open_file(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            Arc::new(PostgresDialect::new()),
+        )
+        .unwrap();
+        let conn = eng
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(amphora_engine::storage::versioned::memory::machine()),
+            )
+            .unwrap();
+        conn.execute("CREATE TABLE first_chk (v int CHECK (v > 0))")
+            .unwrap();
+        conn.execute("CREATE TABLE pk_order (v int PRIMARY KEY)")
+            .unwrap();
+    }
+
+    let database = Database::open(
+        path.to_str().unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    let executor = database
+        .session(
+            SessionRole {
+                name: "ada",
+                superuser: true,
+            },
+            "UTC",
+            404,
+        )
+        .unwrap();
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id: 404,
+            cancel_key: [3; 32],
+            scram_nonce: [5; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(executor))));
+    scram_login(&mut session);
+
+    // 1. first_check & first_check_text: earlier buffered row CHECK/UNIQUE violation always wins
+    //    before a later row's parse error, identically in 1-byte and full-buffer chunking.
+    for (fmt, payload) in [("csv", &b"-1\nword\n"[..]), ("text", &b"-1\nword\n"[..])] {
+        for chunk_size in [1, payload.len()] {
+            let msgs = run_copy_chunked(
+                &mut session,
+                &format!("COPY first_chk FROM STDIN WITH (FORMAT {fmt})"),
+                payload,
+                chunk_size,
+            );
+            let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+            assert_eq!(
+                error_field(&err.1, b'C').as_deref(),
+                Some("23514"),
+                "first_check fmt={fmt} chunk={chunk_size}"
+            );
+            assert_eq!(
+                error_field(&err.1, b'W').as_deref(),
+                Some("COPY first_chk, line 1"),
+                "first_check fmt={fmt} chunk={chunk_size}"
+            );
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+        }
+    }
+    let multi_payload = b"2\n-1\nword\n";
+    for chunk_size in [1, multi_payload.len()] {
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY first_chk FROM STDIN WITH (FORMAT csv)",
+            multi_payload,
+            chunk_size,
+        );
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(
+            error_field(&err.1, b'C').as_deref(),
+            Some("23514"),
+            "row2 check before row3 parse chunk={chunk_size}"
+        );
+        assert_eq!(
+            error_field(&err.1, b'W').as_deref(),
+            Some("COPY first_chk, line 2"),
+            "row2 check context chunk={chunk_size}"
+        );
+    }
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM first_chk")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    let pk_payload = b"1\n1\nword\n";
+    for chunk_size in [1, pk_payload.len()] {
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY pk_order FROM STDIN WITH (FORMAT text)",
+            pk_payload,
+            chunk_size,
+        );
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(
+            error_field(&err.1, b'C').as_deref(),
+            Some("23505"),
+            "duplicate before parse chunk={chunk_size}"
+        );
+        assert_eq!(
+            error_field(&err.1, b'W').as_deref(),
+            Some("COPY pk_order, line 2"),
+            "duplicate before parse context chunk={chunk_size}"
+        );
+    }
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM pk_order")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 2. eof-between-rows & empty-binary-stream (plus complete-binary and truncated/trailing controls).
+    let mut bin_header = BINARY_SIG.to_vec();
+    bin_header.extend_from_slice(&0u32.to_be_bytes());
+    bin_header.extend_from_slice(&0u32.to_be_bytes());
+    let one_int: &[u8] = &[0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x07];
+    let trailer: &[u8] = &[0xff, 0xff];
+
+    let mut eof_between = bin_header.clone();
+    eof_between.extend_from_slice(one_int);
+    let mut complete_bin = eof_between.clone();
+    complete_bin.extend_from_slice(trailer);
+
+    for (suffix, chunk_size) in [("one", 1usize), ("full", 4096usize)] {
+        let t_empty = format!("bin_empty_{suffix}");
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg(&format!("CREATE TABLE {t_empty} (v int)")),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            &format!("COPY {t_empty} FROM STDIN WITH (FORMAT binary)"),
+            &bin_header,
+            chunk_size,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 0"], "empty-binary {suffix}");
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg(&format!("SELECT v FROM {t_empty}"))
+            )),
+            Vec::<Vec<Option<String>>>::new()
+        );
+
+        let t_between = format!("bin_between_{suffix}");
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg(&format!("CREATE TABLE {t_between} (v int)")),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            &format!("COPY {t_between} FROM STDIN WITH (FORMAT binary)"),
+            &eof_between,
+            chunk_size,
+        );
+        assert_eq!(
+            command_tags(&msgs),
+            vec!["COPY 1"],
+            "eof-between-rows {suffix}"
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg(&format!("SELECT v FROM {t_between}")),
+            )),
+            vec![vec![Some("7".into())]]
+        );
+
+        let t_complete = format!("bin_complete_{suffix}");
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg(&format!("CREATE TABLE {t_complete} (v int)")),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            &format!("COPY {t_complete} FROM STDIN WITH (FORMAT binary)"),
+            &complete_bin,
+            chunk_size,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 1"], "complete {suffix}");
+    }
+
+    // Stray byte after row or after \xff\xff still fails 22P04 with 0 rows committed.
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("CREATE TABLE bin_bad (v int)"),
+        )),
+        vec!["CREATE TABLE"]
+    );
+    let mut stray_row = eof_between;
+    stray_row.push(0xff);
+    let mut trailing_after_eof = complete_bin;
+    trailing_after_eof.push(0x00);
+    for (label, payload) in [
+        ("stray tuple byte", stray_row),
+        ("after trailer", trailing_after_eof),
+    ] {
+        for chunk_size in [1, payload.len()] {
+            let msgs = run_copy_chunked(
+                &mut session,
+                "COPY bin_bad FROM STDIN WITH (FORMAT binary)",
+                &payload,
+                chunk_size,
+            );
+            let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+            assert_eq!(
+                error_field(&err.1, b'C').as_deref(),
+                Some("22P04"),
+                "{label} chunk={chunk_size}"
+            );
+        }
+    }
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM bin_bad")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 3. empty-match-csv & empty-match-text fail 22P04; empty-skip & header-only return COPY 0.
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("CREATE TABLE hdr_t (v int, n int)"),
+        )),
+        vec!["CREATE TABLE"]
+    );
+    for fmt in ["csv", "text"] {
+        let sql = format!("COPY hdr_t FROM STDIN WITH (FORMAT {fmt}, HEADER MATCH)");
+        for send_empty_frame in [false, true] {
+            let mut stream = query_msg(&sql);
+            if send_empty_frame {
+                stream.extend(copy_data_msg(b""));
+            }
+            stream.extend(copy_done_msg());
+            let msgs = drive(&mut session, &stream);
+            let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+            assert_eq!(
+                error_field(&err.1, b'C').as_deref(),
+                Some("22P04"),
+                "empty-match-{fmt} empty_frame={send_empty_frame}"
+            );
+            assert_eq!(
+                error_field(&err.1, b'W').as_deref(),
+                Some("COPY hdr_t, line 1")
+            );
+        }
+    }
+    for chunk_size in [1, 16] {
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY hdr_t FROM STDIN WITH (FORMAT csv, HEADER true)",
+            b"",
+            chunk_size,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 0"]);
+
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY hdr_t FROM STDIN WITH (FORMAT csv, HEADER MATCH)",
+            b"v,n\n",
+            chunk_size,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 0"]);
+    }
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY hdr_t FROM STDIN WITH (FORMAT csv, HEADER '2')",
+        b"h1,h2\nh3,h4\n7,8\n",
+        1,
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 1"]);
+    assert_eq!(
+        data_rows(&drive(&mut session, &query_msg("SELECT v, n FROM hdr_t"))),
+        vec![vec![Some("7".into()), Some("8".into())]]
+    );
+
+    // 4, 5, 7. binary-delimiter (42601), binary-null (42601), null-newline (22023),
+    //          quoted-header-negative (22023).
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("CREATE TABLE opt_t (v int)"),
+        )),
+        vec!["CREATE TABLE"]
+    );
+    let option_cases = [
+        (
+            "COPY opt_t FROM STDIN WITH (FORMAT binary, DELIMITER '|')",
+            "42601",
+        ),
+        (
+            "COPY opt_t FROM STDIN WITH (FORMAT binary, NULL 'NA')",
+            "42601",
+        ),
+        (
+            r"COPY opt_t FROM STDIN WITH (FORMAT csv, NULL E'\n')",
+            "22023",
+        ),
+        (
+            r"COPY opt_t FROM STDIN WITH (FORMAT text, NULL E'\r')",
+            "22023",
+        ),
+        (
+            "COPY opt_t FROM STDIN WITH (FORMAT csv, HEADER '-1')",
+            "22023",
+        ),
+        (
+            "COPY opt_t FROM STDIN WITH (FORMAT csv, HEADER ' -1 ')",
+            "22023",
+        ),
+        (
+            "COPY opt_t FROM STDIN WITH (FORMAT csv, HEADER '2.5')",
+            "42601",
+        ),
+        (
+            "COPY opt_t FROM STDIN WITH (FORMAT binary, HEADER '2')",
+            "0A000",
+        ),
+    ];
+    for (sql, expected_state) in option_cases {
+        let msgs = drive(&mut session, &query_msg(sql));
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(
+            error_field(&err.1, b'C').as_deref(),
+            Some(expected_state),
+            "{sql}"
+        );
+        assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+    }
+
+    // 6. escape-newline: ESCAPE E'\n' and ESCAPE E'\r' work for unquoted and quoted CSV values
+    //    in both 1-byte and full-buffer chunking.
+    for (suffix, chunk_size) in [("one", 1usize), ("full", 4096usize)] {
+        let tbl = format!("esc_int_{suffix}");
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg(&format!("CREATE TABLE {tbl} (v int)")),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            &format!(r"COPY {tbl} FROM STDIN WITH (FORMAT csv, ESCAPE E'\n')"),
+            b"7\n",
+            chunk_size,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 1"], "escape-nl {suffix}");
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg(&format!("SELECT v FROM {tbl}"))
+            )),
+            vec![vec![Some("7".into())]]
+        );
+
+        let txt = format!("esc_txt_{suffix}");
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg(&format!("CREATE TABLE {txt} (v text)")),
+            )),
+            vec!["CREATE TABLE"]
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            &format!(r"COPY {txt} FROM STDIN WITH (FORMAT csv, ESCAPE E'\n')"),
+            b"\"a\n\"b\"\n",
+            chunk_size,
+        );
+        assert_eq!(
+            command_tags(&msgs),
+            vec!["COPY 1"],
+            "escape-nl quoted {suffix}"
+        );
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg(&format!("SELECT v FROM {txt}"))
+            )),
+            vec![vec![Some("a\"b".into())]]
+        );
+    }
 }

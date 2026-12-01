@@ -2,6 +2,8 @@
 //! copyfrom.c, and copyfromparse.c): statement option validation and pure streaming row decoding
 //! over chunks of any size, with zero recursion and bounded buffering.
 
+use std::num::NonZeroU32;
+
 use amphora_pg_parser::tree::{Node, NodeId, Tree};
 
 use crate::binary;
@@ -24,13 +26,13 @@ const MAX_BINARY_FIELD_LEN: usize = 0x3fff_ffff;
 /// Critical flags mask in the binary COPY header: bits 16..=31 (`copyfromparse.c`).
 const BINARY_CRITICAL_FLAGS_MASK: u32 = 0xffff_0000;
 
-/// How a COPY header line is handled (`CopyHeaderChoice`, src/include/commands/copy.h).
+/// How COPY header lines are handled (`CopyHeaderChoice` / `header_line`, copy.h & copy.c).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HeaderMode {
     #[default]
     None,
-    /// Skip the first line (`HEADER true` / `HEADER on` / `HEADER 1`).
-    Skip,
+    /// Skip the first `n` lines (`HEADER true` / `on` / `1` -> 1, `HEADER N` -> N).
+    Skip(NonZeroU32),
     /// First line must match the copied column names in order (`HEADER match`).
     Match,
 }
@@ -311,14 +313,14 @@ fn process_options(tree: &Tree, options: &[NodeId]) -> Result<(CopyFormat, bool)
     if is_binary {
         if let Some((_, loc)) = delimiter {
             return Err(Error::new(
-                sqlstate::FEATURE_NOT_SUPPORTED,
+                sqlstate::SYNTAX_ERROR,
                 "cannot specify DELIMITER in BINARY mode".to_owned(),
             )
             .at(loc));
         }
         if let Some((_, loc)) = null {
             return Err(Error::new(
-                sqlstate::FEATURE_NOT_SUPPORTED,
+                sqlstate::SYNTAX_ERROR,
                 "cannot specify NULL in BINARY mode".to_owned(),
             )
             .at(loc));
@@ -392,7 +394,24 @@ fn process_options(tree: &Tree, options: &[NodeId]) -> Result<(CopyFormat, bool)
     }
 
     let delim_byte = match delimiter {
-        Some((s, loc)) => validate_single_ascii_byte(&s, "delimiter", loc, !is_csv)?,
+        Some((s, loc)) => {
+            let byte = validate_single_ascii_byte(&s, "delimiter", loc)?;
+            if byte == b'\r' || byte == b'\n' {
+                return Err(Error::new(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "COPY delimiter cannot be newline or carriage return".to_owned(),
+                )
+                .at(loc));
+            }
+            if !is_csv && matches!(byte, b'\\' | b'.' | b'a'..=b'z' | b'0'..=b'9') {
+                return Err(Error::new(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    format!("COPY delimiter cannot be \"{s}\""),
+                )
+                .at(loc));
+            }
+            byte
+        }
         None => {
             if is_csv {
                 b','
@@ -415,7 +434,7 @@ fn process_options(tree: &Tree, options: &[NodeId]) -> Result<(CopyFormat, bool)
     };
     if null_str.bytes().any(|b| b == b'\r' || b == b'\n') {
         return Err(Error::new(
-            sqlstate::FEATURE_NOT_SUPPORTED,
+            sqlstate::INVALID_PARAMETER_VALUE,
             "COPY null representation cannot use newline or carriage return".to_owned(),
         )
         .at(null_loc));
@@ -442,7 +461,7 @@ fn process_options(tree: &Tree, options: &[NodeId]) -> Result<(CopyFormat, bool)
     }
 
     let quote_byte = match quote {
-        Some((s, loc)) => validate_single_ascii_byte(&s, "quote", loc, false)?,
+        Some((s, loc)) => validate_single_ascii_byte(&s, "quote", loc)?,
         None => b'"',
     };
     if delim_byte == quote_byte {
@@ -459,7 +478,7 @@ fn process_options(tree: &Tree, options: &[NodeId]) -> Result<(CopyFormat, bool)
         .at(null_loc));
     }
     let escape_byte = match escape {
-        Some((s, loc)) => validate_single_ascii_byte(&s, "escape", loc, false)?,
+        Some((s, loc)) => validate_single_ascii_byte(&s, "escape", loc)?,
         None => quote_byte,
     };
 
@@ -498,14 +517,8 @@ fn string_param<'a>(
     }
 }
 
-fn validate_single_ascii_byte(
-    value: &str,
-    kind: &str,
-    location: i32,
-    forbid_text_special: bool,
-) -> Result<u8, Error> {
-    let bytes = value.as_bytes();
-    let [byte] = *bytes else {
+fn validate_single_ascii_byte(value: &str, kind: &str, location: i32) -> Result<u8, Error> {
+    let [byte] = *value.as_bytes() else {
         return Err(Error::new(
             sqlstate::FEATURE_NOT_SUPPORTED,
             format!("COPY {kind} must be a single one-byte character"),
@@ -516,20 +529,6 @@ fn validate_single_ascii_byte(
         return Err(Error::new(
             sqlstate::FEATURE_NOT_SUPPORTED,
             format!("COPY {kind} must be a single one-byte character"),
-        )
-        .at(location));
-    }
-    if byte == b'\r' || byte == b'\n' {
-        return Err(Error::new(
-            sqlstate::INVALID_PARAMETER_VALUE,
-            format!("COPY {kind} cannot be newline or carriage return"),
-        )
-        .at(location));
-    }
-    if forbid_text_special && matches!(byte, b'\\' | b'.' | b'a'..=b'z' | b'0'..=b'9') {
-        return Err(Error::new(
-            sqlstate::INVALID_PARAMETER_VALUE,
-            format!("COPY delimiter cannot be \"{value}\""),
         )
         .at(location));
     }
@@ -559,32 +558,73 @@ fn boolean(tree: &Tree, arg: Option<NodeId>, name: &str) -> Result<bool, Error> 
     }
 }
 
-/// `defGetCopyHeaderOption` (copy.c): boolean or `"match"`.
+/// `pg_strtoint32_safe` (src/backend/utils/adt/numutils.c): ASCII spaces around optional sign,
+/// radix prefix (`0x`/`0o`/`0b`), and digit underscores, within `i32` range.
+fn parse_pg_i32(s: &str) -> Option<i32> {
+    let trimmed = s.trim_matches(|c| matches!(c, ' ' | '\t'..='\r'));
+    let (negative, unsigned) = match trimmed.as_bytes() {
+        [b'-', ..] => (true, trimmed.get(1..)?),
+        [b'+', ..] => (false, trimmed.get(1..)?),
+        _ => (false, trimmed),
+    };
+    let (radix, digits) = match unsigned.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, unsigned.get(2..)?),
+        [b'0', b'o' | b'O', ..] => (8, unsigned.get(2..)?),
+        [b'0', b'b' | b'B', ..] => (2, unsigned.get(2..)?),
+        _ => (10, unsigned),
+    };
+    let bare = digits.replace('_', "");
+    if bare.is_empty()
+        || digits.ends_with('_')
+        || digits.contains("__")
+        || (radix == 10 && digits.starts_with('_'))
+        || !bare.chars().all(|c| c.is_digit(radix))
+    {
+        return None;
+    }
+    let magnitude = i64::from_str_radix(&bare, radix).ok()?;
+    let signed = if negative {
+        magnitude.checked_neg()?
+    } else {
+        magnitude
+    };
+    i32::try_from(signed).ok()
+}
+
+fn header_from_int(n: i32, location: i32) -> Result<HeaderMode, Error> {
+    if n < 0 {
+        return Err(Error::new(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "a negative integer value cannot be specified for HEADER".to_owned(),
+        )
+        .at(location));
+    }
+    let count = u32::try_from(n).unwrap_or(0);
+    Ok(NonZeroU32::new(count).map_or(HeaderMode::None, HeaderMode::Skip))
+}
+
+/// `defGetCopyHeaderOption` (copy.c:405-465): boolean, non-negative integer, or `"match"`.
 fn header_option(tree: &Tree, arg: Option<NodeId>, location: i32) -> Result<HeaderMode, Error> {
     let invalid = || {
         Error::new(
             sqlstate::SYNTAX_ERROR,
-            "header requires a Boolean value or \"match\"".to_owned(),
+            "header requires a Boolean value, an integer value greater than or equal to zero, or the string \"match\"".to_owned(),
         )
         .at(location)
     };
     let Some(arg) = arg else {
-        return Ok(HeaderMode::Skip);
+        return Ok(HeaderMode::Skip(NonZeroU32::MIN));
     };
     match tree.get(arg)? {
-        Node::Integer(0) => Ok(HeaderMode::None),
-        Node::Integer(1) => Ok(HeaderMode::Skip),
-        Node::Integer(n) if *n < 0 => Err(Error::new(
-            sqlstate::INVALID_PARAMETER_VALUE,
-            "a negative integer value cannot be specified for HEADER".to_owned(),
-        )
-        .at(location)),
-        Node::Integer(_) => Err(Error::unsupported("multi-line COPY HEADER").at(location)),
+        Node::Integer(n) => header_from_int(*n, location),
         Node::String(word) => match word.to_ascii_lowercase().as_str() {
-            "true" | "on" | "1" => Ok(HeaderMode::Skip),
-            "false" | "off" | "0" => Ok(HeaderMode::None),
+            "true" | "on" => Ok(HeaderMode::Skip(NonZeroU32::MIN)),
+            "false" | "off" => Ok(HeaderMode::None),
             "match" => Ok(HeaderMode::Match),
-            _ => Err(invalid()),
+            _ => match parse_pg_i32(word) {
+                Some(n) => header_from_int(n, location),
+                None => Err(invalid()),
+            },
         },
         _ => Err(invalid()),
     }
@@ -1236,8 +1276,14 @@ impl BinaryReader {
                     }
                 }
                 BinaryState::TupleCount => {
-                    if self.available() < 2 {
+                    let avail = self.available();
+                    if avail < 2 {
                         if eof {
+                            // PG19 CopyFromBinaryOneRow treats clean EOF at a tuple boundary as normal EOF.
+                            if avail == 0 {
+                                self.state = BinaryState::Done;
+                                return Ok(Event::End);
+                            }
                             return Err(Refused {
                                 error: bad_format("unexpected EOF in COPY data".to_owned()),
                                 context: spec.at_line(self.number.saturating_add(1)),
@@ -1465,7 +1511,7 @@ impl BinaryReader {
                 BinaryState::Trailer => {
                     if self.available() > 0 {
                         return Err(Refused {
-                            error: bad_format("trailing data after COPY binary trailer".to_owned()),
+                            error: bad_format("received copy data after EOF marker".to_owned()),
                             context: spec.at_line(self.number.saturating_add(1)),
                         });
                     }
@@ -1553,12 +1599,12 @@ impl Reader {
                 let number = lines.number();
                 match read {
                     Ok(Read::More) => return Ok(Event::More),
-                    Ok(Read::End) => return Ok(Event::End),
+                    Ok(Read::End) => {
+                        handle_header_eof(spec, header_pending, number)?;
+                        return Ok(Event::End);
+                    }
                     Ok(Read::Line(line)) => {
-                        let pending = *header_pending;
-                        if pending != HeaderMode::None {
-                            *header_pending = HeaderMode::None;
-                            spec.validate_header(number, &line, pending)?;
+                        if consume_pending_header(spec, header_pending, number, &line)? {
                             continue;
                         }
                         let bytes = line.len();
@@ -1585,12 +1631,12 @@ impl Reader {
                 let number = lines.number();
                 match read {
                     Ok(Read::More) => return Ok(Event::More),
-                    Ok(Read::End) => return Ok(Event::End),
+                    Ok(Read::End) => {
+                        handle_header_eof(spec, header_pending, number)?;
+                        return Ok(Event::End);
+                    }
                     Ok(Read::Line(line)) => {
-                        let pending = *header_pending;
-                        if pending != HeaderMode::None {
-                            *header_pending = HeaderMode::None;
-                            spec.validate_header(number, &line, pending)?;
+                        if consume_pending_header(spec, header_pending, number, &line)? {
                             continue;
                         }
                         let bytes = line.len();
@@ -1610,6 +1656,50 @@ impl Reader {
                 }
             },
             ReaderKind::Binary(bin) => bin.next_row(spec, eof),
+        }
+    }
+}
+
+/// PG19 `CopyFromTextLikeStart` (copyfromparse.c:831-869): `HEADER MATCH` still verifies field
+/// count on EOF before the header line instead of succeeding with `COPY 0`.
+fn handle_header_eof(
+    spec: &CopyIn,
+    header_pending: &mut HeaderMode,
+    number: u64,
+) -> Result<(), Refused> {
+    if *header_pending == HeaderMode::Match {
+        *header_pending = HeaderMode::None;
+        if !spec.fields.is_empty() {
+            return Err(Refused {
+                error: bad_format(format!(
+                    "wrong number of fields in header line: got 0, expected {}",
+                    spec.fields.len()
+                )),
+                context: spec.at_line(number),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn consume_pending_header(
+    spec: &CopyIn,
+    header_pending: &mut HeaderMode,
+    number: u64,
+    line: &[u8],
+) -> Result<bool, Refused> {
+    match *header_pending {
+        HeaderMode::None => Ok(false),
+        HeaderMode::Skip(remaining) => {
+            *header_pending = NonZeroU32::new(remaining.get().saturating_sub(1))
+                .map_or(HeaderMode::None, HeaderMode::Skip);
+            spec.validate_header(number, line, HeaderMode::Skip(remaining))?;
+            Ok(true)
+        }
+        HeaderMode::Match => {
+            *header_pending = HeaderMode::None;
+            spec.validate_header(number, line, HeaderMode::Match)?;
+            Ok(true)
         }
     }
 }
@@ -1673,10 +1763,12 @@ impl CopyIn {
                 return Err(whole(error));
             }
         }
-        if raw_fields.len() > self.fields.len() {
-            return Err(whole(bad_format(
-                "extra data after last expected column".to_owned(),
-            )));
+        if raw_fields.len() != self.fields.len() {
+            return Err(whole(bad_format(format!(
+                "wrong number of fields in header line: got {}, expected {}",
+                raw_fields.len(),
+                self.fields.len()
+            ))));
         }
         for (position, at) in self.fields.iter().enumerate() {
             let column = self
@@ -1685,8 +1777,9 @@ impl CopyIn {
                 .ok_or_else(|| whole(Error::internal("a column of the copied table is missing")))?;
             let Some(field) = raw_fields.get(position) else {
                 return Err(whole(bad_format(format!(
-                    "missing data for column \"{}\"",
-                    column.name
+                    "wrong number of fields in header line: got {}, expected {}",
+                    raw_fields.len(),
+                    self.fields.len()
                 ))));
             };
             let field_num = position.saturating_add(1);
@@ -2210,11 +2303,11 @@ mod tests {
         let cases = [
             (
                 "COPY t FROM STDIN WITH (FORMAT binary, DELIMITER ',')",
-                sqlstate::FEATURE_NOT_SUPPORTED,
+                sqlstate::SYNTAX_ERROR,
             ),
             (
                 "COPY t FROM STDIN WITH (FORMAT binary, NULL 'x')",
-                sqlstate::FEATURE_NOT_SUPPORTED,
+                sqlstate::SYNTAX_ERROR,
             ),
             (
                 "COPY t FROM STDIN WITH (FORMAT binary, HEADER true)",
@@ -2674,11 +2767,12 @@ mod tests {
         trunc_field_data.extend_from_slice(&4i32.to_be_bytes());
         trunc_field_data.extend_from_slice(&[0x00, 0x01]);
 
-        let mut missing_trailer = header(0, 0);
-        missing_trailer.extend_from_slice(&2i16.to_be_bytes());
-        missing_trailer.extend_from_slice(&4i32.to_be_bytes());
-        missing_trailer.extend_from_slice(&7i32.to_be_bytes());
-        missing_trailer.extend_from_slice(&(-1i32).to_be_bytes());
+        let mut trunc_after_row = header(0, 0);
+        trunc_after_row.extend_from_slice(&2i16.to_be_bytes());
+        trunc_after_row.extend_from_slice(&4i32.to_be_bytes());
+        trunc_after_row.extend_from_slice(&7i32.to_be_bytes());
+        trunc_after_row.extend_from_slice(&(-1i32).to_be_bytes());
+        trunc_after_row.push(0xff);
 
         let mut trailing_garbage = build_binary_payload(0, b"", &[]);
         trailing_garbage.extend_from_slice(b"junk");
@@ -2782,8 +2876,8 @@ mod tests {
                 sqlstate::BAD_COPY_FILE_FORMAT,
             ),
             (
-                "missing -1 trailer",
-                missing_trailer,
+                "truncated tuple count after row",
+                trunc_after_row,
                 sqlstate::BAD_COPY_FILE_FORMAT,
             ),
             (
@@ -3352,6 +3446,417 @@ mod tests {
                 err.message,
                 format!("COPY format \"{quoted}\" not recognized"),
                 "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn pg19_r3_binary_clean_eof_at_tuple_boundary_and_truncated_or_trailing_refusals() {
+        let cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::INT4,
+            typmod: -1,
+            not_null: false,
+        }];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+        let spec = parse_copy("COPY t FROM STDIN WITH (FORMAT binary)", cols).unwrap();
+
+        let mut header = BINARY_SIGNATURE.to_vec();
+        header.extend_from_slice(&0u32.to_be_bytes());
+        header.extend_from_slice(&0u32.to_be_bytes());
+
+        let one_int: &[u8] = &[0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x07];
+        let trailer: &[u8] = &[0xff, 0xff];
+
+        // empty-binary-stream: HEADER alone -> COPY 0.
+        for chunk in [1, 7, header.len()] {
+            assert_eq!(
+                feed_all(&spec, &header, chunk, &session).unwrap(),
+                Vec::new(),
+                "empty-binary-stream chunk={chunk}"
+            );
+        }
+
+        // HEADER + non-empty extension + clean EOF -> COPY 0.
+        let mut header_ext = BINARY_SIGNATURE.to_vec();
+        header_ext.extend_from_slice(&0u32.to_be_bytes());
+        header_ext.extend_from_slice(&4u32.to_be_bytes());
+        header_ext.extend_from_slice(b"ext!");
+        for chunk in [1, 7, header_ext.len()] {
+            assert_eq!(
+                feed_all(&spec, &header_ext, chunk, &session).unwrap(),
+                Vec::new(),
+                "header-ext-eof chunk={chunk}"
+            );
+        }
+
+        // eof-between-rows: HEADER + ONE_INT without trailer -> COPY 1.
+        let mut no_trailer = header.clone();
+        no_trailer.extend_from_slice(one_int);
+        let expected_one = vec![(1, vec![Some(Value::Int4(7))])];
+        for chunk in [1, 7, no_trailer.len()] {
+            assert_eq!(
+                feed_all(&spec, &no_trailer, chunk, &session).unwrap(),
+                expected_one,
+                "eof-between-rows chunk={chunk}"
+            );
+        }
+
+        // complete-binary: HEADER + ONE_INT + TRAILER -> COPY 1.
+        let mut complete = no_trailer.clone();
+        complete.extend_from_slice(trailer);
+        for chunk in [1, 7, complete.len()] {
+            assert_eq!(
+                feed_all(&spec, &complete, chunk, &session).unwrap(),
+                expected_one,
+                "complete-binary chunk={chunk}"
+            );
+        }
+
+        // 1 stray byte in TupleCount (after header or after complete tuple) still fails 22P04.
+        let mut stray_after_hdr = header.clone();
+        stray_after_hdr.push(0x00);
+        let mut stray_after_row = no_trailer;
+        stray_after_row.push(0xff);
+        for (label, payload) in [
+            ("stray after header", stray_after_hdr),
+            ("stray after row", stray_after_row),
+        ] {
+            for chunk in [1, payload.len()] {
+                let err = feed_all(&spec, &payload, chunk, &session).unwrap_err();
+                assert_eq!(
+                    err.error.sqlstate,
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "{label} chunk={chunk}"
+                );
+            }
+        }
+
+        // Trailing bytes after \xff\xff still fail 22P04 with PG19 message.
+        let mut after_trailer = complete;
+        after_trailer.push(0x00);
+        for chunk in [1, after_trailer.len()] {
+            let err = feed_all(&spec, &after_trailer, chunk, &session).unwrap_err();
+            assert_eq!(
+                err.error.sqlstate,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+                "after-trailer chunk={chunk}"
+            );
+            assert_eq!(
+                err.error.message, "received copy data after EOF marker",
+                "after-trailer chunk={chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn pg19_r3_header_match_refuses_empty_stream_and_supports_integer_headers() {
+        let cols = vec![
+            Column {
+                name: "v".into(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "n".into(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: false,
+            },
+        ];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+
+        // empty-match-csv and empty-match-text: 0-byte input fails 22P04 at line 1.
+        for sql in [
+            "COPY t FROM STDIN WITH (FORMAT csv, HEADER MATCH)",
+            "COPY t FROM STDIN WITH (FORMAT text, HEADER MATCH)",
+        ] {
+            let spec = parse_copy(sql, cols.clone()).unwrap();
+            for chunk in [1, 16] {
+                let err = feed_all(&spec, b"", chunk, &session).unwrap_err();
+                assert_eq!(
+                    err.error.sqlstate,
+                    sqlstate::BAD_COPY_FILE_FORMAT,
+                    "{sql} chunk={chunk}"
+                );
+                assert_eq!(err.context, "COPY t, line 1", "{sql} chunk={chunk}");
+            }
+        }
+
+        // Text EOF marker on line 1 before header line also fails HEADER MATCH with 22P04.
+        let text_match = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT text, HEADER MATCH)",
+            cols.clone(),
+        )
+        .unwrap();
+        for chunk in [1, 16] {
+            let err = feed_all(&text_match, b"\\.\n", chunk, &session).unwrap_err();
+            assert_eq!(err.error.sqlstate, sqlstate::BAD_COPY_FILE_FORMAT);
+            assert_eq!(err.context, "COPY t, line 1");
+        }
+
+        // HEADER true on empty stream returns COPY 0; HEADER MATCH with valid header-only returns COPY 0.
+        let csv_skip = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, HEADER true)",
+            cols.clone(),
+        )
+        .unwrap();
+        assert_eq!(feed_all(&csv_skip, b"", 1, &session).unwrap(), Vec::new());
+        let csv_match = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, HEADER MATCH)",
+            cols.clone(),
+        )
+        .unwrap();
+        for chunk in [1, 16] {
+            assert_eq!(
+                feed_all(&csv_match, b"v,n\n", chunk, &session).unwrap(),
+                Vec::new()
+            );
+        }
+
+        // Multi-line integer HEADER skips N lines in CSV and text (quoted strings via gram::parse;
+        // unquoted NumericOnly is also exercised on Tree::Integer below).
+        for sql in [
+            "COPY t FROM STDIN WITH (FORMAT csv, HEADER '2')",
+            "COPY t FROM STDIN WITH (FORMAT csv, HEADER ' 2 ')",
+        ] {
+            let spec = parse_copy(sql, cols.clone()).unwrap();
+            let payload = b"skip1,a\nskip2,b\n7,8\n";
+            for chunk in [1, payload.len()] {
+                assert_eq!(
+                    feed_all(&spec, payload, chunk, &session).unwrap(),
+                    vec![(3, vec![Some(Value::Int4(7)), Some(Value::Int4(8))])],
+                    "{sql} chunk={chunk}"
+                );
+            }
+            // Fewer than 2 lines before EOF succeeds with 0 rows.
+            assert_eq!(
+                feed_all(&spec, b"only_one_header\n", 1, &session).unwrap(),
+                Vec::new()
+            );
+        }
+        let text_skip2 =
+            parse_copy("COPY t FROM STDIN WITH (FORMAT text, HEADER '2')", cols).unwrap();
+        for chunk in [1, 32] {
+            assert_eq!(
+                feed_all(&text_skip2, b"h1\nh2\n9\t10\n", chunk, &session).unwrap(),
+                vec![(3, vec![Some(Value::Int4(9)), Some(Value::Int4(10))])],
+                "text HEADER '2' chunk={chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn pg19_r3_options_sqlstates_newline_escape_and_quoted_header_negative() {
+        let int_cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::INT4,
+            typmod: -1,
+            not_null: false,
+        }];
+        let text_cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::TEXT,
+            typmod: -1,
+            not_null: false,
+        }];
+
+        // binary-delimiter & binary-null -> 42601; null-newline -> 22023; quoted-header-negative -> 22023.
+        let option_errors = [
+            (
+                "COPY t FROM STDIN WITH (FORMAT binary, DELIMITER '|')",
+                sqlstate::SYNTAX_ERROR,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT binary, NULL 'NA')",
+                sqlstate::SYNTAX_ERROR,
+            ),
+            (
+                r"COPY t FROM STDIN WITH (FORMAT csv, NULL E'\n')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                r"COPY t FROM STDIN WITH (FORMAT csv, NULL E'\r')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                r"COPY t FROM STDIN WITH (FORMAT text, NULL E'\n')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                r"COPY t FROM STDIN WITH (FORMAT text, NULL E'\r')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, HEADER '-1')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, HEADER ' -1 ')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, HEADER '-2147483648')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT binary, HEADER '-1')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT binary, HEADER '2')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, HEADER '2.5')",
+                sqlstate::SYNTAX_ERROR,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, HEADER '2147483648')",
+                sqlstate::SYNTAX_ERROR,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, HEADER '-2147483649')",
+                sqlstate::SYNTAX_ERROR,
+            ),
+        ];
+        for (sql, expected) in option_errors {
+            let err = parse_copy(sql, int_cols.clone()).expect_err(sql);
+            assert_eq!(err.sqlstate, expected, "{sql}: {err:?}");
+        }
+
+        // Verify Node::Integer and Node::Float handling directly in header_option too.
+        let mut tree = Tree::default();
+        let neg_id = tree.push(Node::Integer(-1)).unwrap();
+        let zero_id = tree.push(Node::Integer(0)).unwrap();
+        let one_id = tree.push(Node::Integer(1)).unwrap();
+        let two_id = tree.push(Node::Integer(2)).unwrap();
+        let float_id = tree.push(Node::Float("2.5".to_owned())).unwrap();
+        assert_eq!(
+            header_option(&tree, Some(neg_id), 0).unwrap_err().sqlstate,
+            sqlstate::INVALID_PARAMETER_VALUE
+        );
+        assert_eq!(
+            header_option(&tree, Some(zero_id), 0).unwrap(),
+            HeaderMode::None
+        );
+        assert_eq!(
+            header_option(&tree, Some(one_id), 0).unwrap(),
+            HeaderMode::Skip(NonZeroU32::MIN)
+        );
+        assert_eq!(
+            header_option(&tree, Some(two_id), 0).unwrap(),
+            HeaderMode::Skip(NonZeroU32::new(2).unwrap())
+        );
+        assert_eq!(
+            header_option(&tree, Some(float_id), 0)
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::SYNTAX_ERROR
+        );
+
+        // FORMAT binary with HEADER '0' / '-0' is allowed (header disabled).
+        for sql in [
+            "COPY t FROM STDIN WITH (FORMAT binary, HEADER '0')",
+            "COPY t FROM STDIN WITH (FORMAT binary, HEADER '-0')",
+        ] {
+            let spec = parse_copy(sql, int_cols.clone()).expect(sql);
+            assert_eq!(spec.format, CopyFormat::Binary, "{sql}");
+        }
+
+        // escape-newline: ESCAPE E'\n' and ESCAPE E'\r' are valid single-byte CSV escapes.
+        let int_rel = StubRelations {
+            columns: int_cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| int_rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let int_session = test_session(&int_rel, &path, &tz);
+
+        let esc_nl_int = parse_copy(
+            r"COPY t FROM STDIN WITH (FORMAT csv, ESCAPE E'\n')",
+            int_cols.clone(),
+        )
+        .unwrap();
+        for chunk in [1, 8] {
+            assert_eq!(
+                feed_all(&esc_nl_int, b"7\n", chunk, &int_session).unwrap(),
+                vec![(1, vec![Some(Value::Int4(7))])],
+                "escape-newline int chunk={chunk}"
+            );
+        }
+
+        let esc_cr_int = parse_copy(
+            r"COPY t FROM STDIN WITH (FORMAT csv, ESCAPE E'\r')",
+            int_cols,
+        )
+        .unwrap();
+        for chunk in [1, 8] {
+            assert_eq!(
+                feed_all(&esc_cr_int, b"7\r\n", chunk, &int_session).unwrap(),
+                vec![(1, vec![Some(Value::Int4(7))])],
+                "escape-cr int chunk={chunk}"
+            );
+        }
+
+        // Quoted fields using \n and \r as CSV ESCAPE across 1-byte and full-buffer chunks.
+        let text_rel = StubRelations {
+            columns: text_cols.clone(),
+        };
+        let text_session = test_session(&text_rel, &path, &tz);
+        let esc_nl_text = parse_copy(
+            r"COPY t FROM STDIN WITH (FORMAT csv, ESCAPE E'\n')",
+            text_cols.clone(),
+        )
+        .unwrap();
+        let nl_payload = b"\"a\n\"b\"\n\"c\nd\"\n\"e\n\n\"tail\n";
+        let expected_nl = vec![
+            (1, vec![Some(Value::Text("a\"b".into()))]),
+            (3, vec![Some(Value::Text("c\nd".into()))]),
+            (6, vec![Some(Value::Text("e\ntail".into()))]),
+        ];
+        for chunk in [1, 3, nl_payload.len()] {
+            assert_eq!(
+                feed_all(&esc_nl_text, nl_payload, chunk, &text_session).unwrap(),
+                expected_nl,
+                "escape-nl quoted chunk={chunk}"
+            );
+        }
+        // Quote escaped by \n leaves quoted field unterminated at EOF -> 22P04.
+        for chunk in [1, 16] {
+            let err = feed_all(&esc_nl_text, b"\"a\n\"\n", chunk, &text_session).unwrap_err();
+            assert_eq!(err.error.sqlstate, sqlstate::BAD_COPY_FILE_FORMAT);
+        }
+
+        let esc_cr_text = parse_copy(
+            r"COPY t FROM STDIN WITH (FORMAT csv, ESCAPE E'\r')",
+            text_cols,
+        )
+        .unwrap();
+        let cr_payload = b"\"a\r\"b\"\r\n\"c\r\nd\"\r\n\"e\r\r\"tail\r\n";
+        for chunk in [1, 3, cr_payload.len()] {
+            let rows = feed_all(&esc_cr_text, cr_payload, chunk, &text_session).unwrap();
+            let values: Vec<&str> = rows
+                .iter()
+                .map(|(_, vals)| match &vals[0] {
+                    Some(Value::Text(s)) => s.as_str(),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                values,
+                vec!["a\"b", "c\r\nd", "e\rtail"],
+                "escape-cr quoted chunk={chunk}"
             );
         }
     }

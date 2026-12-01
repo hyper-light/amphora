@@ -409,6 +409,9 @@ impl Executor {
                     copy.rows.push((number, values));
                 }
                 Err(Refused { error, context }) => {
+                    if !copy.rows.is_empty() {
+                        self.flush_wave(copy)?;
+                    }
                     return Err(refusal(error, "").with_context(context));
                 }
             }
