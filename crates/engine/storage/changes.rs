@@ -85,6 +85,12 @@ impl ChangeLog {
         self.pruned_horizon = self.pruned_horizon.max(frame);
     }
 
+    /// Whether `prune_through(frame)` would drop any tracked entries or advance `floor`.
+    pub(crate) fn can_prune_through(&self, frame: u64) -> bool {
+        let limit = frame.min(self.next.saturating_sub(1));
+        limit > self.floor
+    }
+
     /// Drops frames up through `frame` (already backfilled and below every active reader's mark),
     /// contracting the backing buffer once load falls to at most a quarter of capacity.
     pub(crate) fn prune_through(&mut self, frame: u64) {
@@ -313,6 +319,7 @@ mod tests {
     fn prune_through_drops_backfilled_prefix_and_shrinks_by_quarter_rule() {
         let mut log = ChangeLog::default();
         // No-op on empty log.
+        assert!(!log.can_prune_through(100));
         log.prune_through(100);
         assert_eq!(log.floor, 0);
         assert_eq!(log.next, 1);
@@ -320,11 +327,14 @@ mod tests {
         for frame in 1..=2048u64 {
             one(&mut log, frame, frame);
         }
+        assert!(log.can_prune_through(1948));
         let peak_cap = log.entries.capacity();
         assert!(peak_cap >= 2048);
 
         // Prune down to 100 live frames (< 1/4 capacity) -> shrinks cleanly while keeping 1949..=2048.
         log.prune_through(1948);
+        assert!(!log.can_prune_through(1948));
+        assert!(log.can_prune_through(2048));
         assert_eq!(log.entries.len(), 100);
         assert!(
             log.entries.capacity() < peak_cap,

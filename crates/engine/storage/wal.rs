@@ -1741,24 +1741,40 @@ impl InProcessWalCoordination {
         min_reader: Option<u64>,
     ) {
         let horizon = min_reader.map_or(max_frame, |m| m.min(max_frame));
+        if horizon == 0 {
+            return;
+        }
         let format = WalFile::format(&shared.metadata.wal_header.lock());
         if format == LogFormat::Pages {
+            let initial_high_water = shared
+                .runtime
+                .frame_cache_high_water
+                .load(Ordering::Acquire);
+            {
+                let changes = shared.runtime.changes.lock();
+                if horizon.min(initial_high_water) <= changes.pruned_horizon()
+                    && !changes.can_prune_through(horizon)
+                {
+                    return;
+                }
+            }
             let mut frame_cache = shared.runtime.frame_cache.write();
             let cache_len = frame_cache.len();
             let high_water = shared
                 .runtime
                 .frame_cache_high_water
                 .load(Ordering::Acquire);
+            let cache_horizon = horizon.min(high_water);
             let work = {
                 let mut changes = shared.runtime.changes.lock();
                 let prev_pruned = changes.pruned_horizon();
-                let work = if horizon > prev_pruned && cache_len > 0 {
-                    Some(changes.pages(prev_pruned, horizon, cache_len))
+                let work = if cache_horizon > prev_pruned && cache_len > 0 {
+                    Some(changes.pages(prev_pruned, cache_horizon, cache_len))
                 } else {
                     None
                 };
-                if horizon > prev_pruned {
-                    changes.advance_pruned_horizon(horizon.min(high_water));
+                if cache_horizon > prev_pruned {
+                    changes.advance_pruned_horizon(cache_horizon);
                 }
                 changes.prune_through(horizon);
                 work
@@ -1768,13 +1784,13 @@ impl InProcessWalCoordination {
                     Some(pages) => {
                         for page_id in pages {
                             if let Some(frames) = frame_cache.get_mut(&page_id) {
-                                frames.prune_before(horizon);
+                                frames.prune_before(cache_horizon);
                             }
                         }
                     }
                     None => {
                         for frames in frame_cache.values_mut() {
-                            frames.prune_before(horizon);
+                            frames.prune_before(cache_horizon);
                         }
                     }
                 }
@@ -2817,9 +2833,90 @@ impl ShmWalCoordination {
         }
     }
 
+    fn clear_local_frame_state(shared: &mut WalFileShared) {
+        shared.runtime.read_index.invalidate();
+        {
+            let mut records = shared.runtime.records.write();
+            let mut frame_cache = shared.runtime.frame_cache.write();
+            frame_cache.clear();
+            frame_cache.shrink_to_fit();
+            records.clear();
+        }
+        shared
+            .runtime
+            .frame_cache_high_water
+            .store(0, Ordering::Release);
+        shared.runtime.changes.lock().reset();
+        shared.runtime.overflow_fallback_coverage.lock().clear();
+    }
+
+    fn prune_local_for_authority_backfill(&self, shared: &WalFileShared, nbackfills: u64) {
+        if nbackfills == 0 {
+            return;
+        }
+        let min_reader = Self::min_reader_frame(shared, &self.authority);
+        InProcessWalCoordination::prune_backfilled_state_with_reader(
+            shared, nbackfills, min_reader,
+        );
+    }
+
+    fn sync_local_backfill_from_authority(&self) {
+        let purge = {
+            let shared = self.log.current().read();
+            let snapshot = self.authority.snapshot();
+            if snapshot.nbackfills == 0 {
+                return;
+            }
+            if shared.metadata.wal_header.checkpoint_seq() != snapshot.checkpoint_seq {
+                return;
+            }
+            let same_generation = {
+                let header = shared.metadata.wal_header.lock();
+                header.checkpoint_seq == snapshot.checkpoint_seq
+                    && header.salt_1 == snapshot.salt_1
+                    && header.salt_2 == snapshot.salt_2
+            };
+            if !same_generation {
+                return;
+            }
+            let prev_nbackfills = shared
+                .metadata
+                .nbackfills
+                .fetch_max(snapshot.nbackfills, Ordering::AcqRel);
+            self.prune_local_for_authority_backfill(&shared, snapshot.nbackfills);
+            (snapshot.nbackfills > prev_nbackfills)
+                .then_some((snapshot.checkpoint_seq, snapshot.nbackfills))
+        };
+        if let Some((generation, nbackfills)) = purge {
+            self.log.purge_after_backfill(generation, nbackfills);
+        }
+    }
+
     fn sync_local_from_authority(&self, snapshot: SharedWalCoordinationHeader) {
-        let mut shared = self.log.current().write();
-        Self::install_local_snapshot(&mut shared, snapshot, snapshot.page_size != 0);
+        let purge = {
+            let mut shared = self.log.current().write();
+            let prev_nbackfills = shared.metadata.nbackfills.load(Ordering::Acquire);
+            let (prev_initialized_header, same_generation) = {
+                let header = shared.metadata.wal_header.lock();
+                let same = header.checkpoint_seq == snapshot.checkpoint_seq
+                    && header.salt_1 == snapshot.salt_1
+                    && header.salt_2 == snapshot.salt_2;
+                (header.page_size != 0, same)
+            };
+            let generation_changed =
+                snapshot.page_size != 0 && prev_initialized_header && !same_generation;
+            Self::install_local_snapshot(&mut shared, snapshot, snapshot.page_size != 0);
+            if generation_changed {
+                Self::clear_local_frame_state(&mut shared);
+            }
+            self.prune_local_for_authority_backfill(&shared, snapshot.nbackfills);
+            (snapshot.nbackfills > 0
+                && (generation_changed || snapshot.nbackfills > prev_nbackfills))
+                .then_some((snapshot.checkpoint_seq, snapshot.nbackfills))
+        };
+        if let Some((generation, nbackfills)) = purge {
+            self.log.purge_after_backfill(generation, nbackfills);
+        }
     }
 
     fn sync_authority_from_local(&self) {
@@ -2831,18 +2928,7 @@ impl ShmWalCoordination {
         let mut shared = self.log.current().write();
         Self::install_local_snapshot(&mut shared, snapshot, true);
         shared.metadata.initialized.store(false, Ordering::Release);
-        shared.runtime.read_index.invalidate();
-        {
-            let mut frame_cache = shared.runtime.frame_cache.write();
-            frame_cache.clear();
-            frame_cache.shrink_to_fit();
-        }
-        shared
-            .runtime
-            .frame_cache_high_water
-            .store(0, Ordering::Release);
-        shared.runtime.changes.lock().reset();
-        shared.runtime.overflow_fallback_coverage.lock().clear();
+        Self::clear_local_frame_state(&mut shared);
     }
 
     fn sync_authority_frames_from_local(&self) {
@@ -3155,19 +3241,7 @@ impl ShmWalCoordination {
             let mut shared = self.log.current().write();
             Self::install_local_snapshot(&mut shared, restarted, true);
             shared.metadata.initialized.store(false, Ordering::Release);
-            shared.runtime.read_index.invalidate();
-            {
-                let mut frame_cache = shared.runtime.frame_cache.write();
-                frame_cache.clear();
-                frame_cache.shrink_to_fit();
-            }
-            shared
-                .runtime
-                .frame_cache_high_water
-                .store(0, Ordering::Release);
-            shared.runtime.records.write().clear();
-            shared.runtime.changes.lock().reset();
-            shared.runtime.overflow_fallback_coverage.lock().clear();
+            Self::clear_local_frame_state(&mut shared);
             shared.runtime.read_locks[0].set_value_exclusive(0);
             shared.runtime.read_locks[1].set_value_exclusive(0);
             for lock in &shared.runtime.read_locks[2..] {
@@ -3253,7 +3327,7 @@ impl WalCoordination for ShmWalCoordination {
     }
 
     fn publish_commit(&self, commit: WalCommitState) {
-        {
+        let purge = {
             let mut shared = self.log.current().write();
             shared
                 .metadata
@@ -3264,16 +3338,42 @@ impl WalCoordination for ShmWalCoordination {
                 .metadata
                 .transaction_count
                 .store(commit.transaction_count, Ordering::Release);
-            let mut header = shared.metadata.wal_header.lock();
-            header.checksum_1 = commit.last_checksum.0;
-            header.checksum_2 = commit.last_checksum.1;
-        }
+            let local_gen = {
+                let mut header = shared.metadata.wal_header.lock();
+                header.checksum_1 = commit.last_checksum.0;
+                header.checksum_2 = commit.last_checksum.1;
+                (header.checkpoint_seq, header.salt_1, header.salt_2)
+            };
+            let authority_snapshot = self.authority.snapshot();
+            if authority_snapshot.nbackfills > 0
+                && (
+                    authority_snapshot.checkpoint_seq,
+                    authority_snapshot.salt_1,
+                    authority_snapshot.salt_2,
+                ) == local_gen
+            {
+                let prev_nbackfills = shared
+                    .metadata
+                    .nbackfills
+                    .fetch_max(authority_snapshot.nbackfills, Ordering::AcqRel);
+                self.prune_local_for_authority_backfill(&shared, authority_snapshot.nbackfills);
+                (authority_snapshot.nbackfills > prev_nbackfills).then_some((
+                    authority_snapshot.checkpoint_seq,
+                    authority_snapshot.nbackfills,
+                ))
+            } else {
+                None
+            }
+        };
         self.authority.publish_commit(
             commit.max_frame,
             commit.last_checksum.0,
             commit.last_checksum.1,
             commit.transaction_count,
         );
+        if let Some((generation, nbackfills)) = purge {
+            self.log.purge_after_backfill(generation, nbackfills);
+        }
         if self.authority.frame_index_overflowed() {
             let snapshot = self.authority.snapshot();
             let shared = self.log.current().read();
@@ -3292,10 +3392,7 @@ impl WalCoordination for ShmWalCoordination {
                 .metadata
                 .nbackfills
                 .store(max_frame, Ordering::Release);
-            let min_reader = Self::min_reader_frame(&shared, &self.authority);
-            InProcessWalCoordination::prune_backfilled_state_with_reader(
-                &shared, max_frame, min_reader,
-            );
+            self.prune_local_for_authority_backfill(&shared, max_frame);
             shared.metadata.wal_header.checkpoint_seq()
         };
         self.log.purge_after_backfill(generation, max_frame);
@@ -3439,6 +3536,20 @@ impl WalCoordination for ShmWalCoordination {
         if let Some((segment, slot)) = guard.read_mark() {
             self.fallback.unlock_segment_read_mark(segment, slot);
         }
+        let released_wal_reader = matches!(guard, ReadGuardKind::ReadMark(_, _));
+        let snapshot = self.authority.snapshot();
+        if snapshot.nbackfills > 0 {
+            let local_nbackfills = self
+                .log
+                .current()
+                .read()
+                .metadata
+                .nbackfills
+                .load(Ordering::Acquire);
+            if snapshot.nbackfills > local_nbackfills || released_wal_reader {
+                self.sync_local_backfill_from_authority();
+            }
+        }
     }
 
     fn try_begin_write_tx(&self) -> bool {
@@ -3449,6 +3560,7 @@ impl WalCoordination for ShmWalCoordination {
             self.authority.release_writer(self.owner);
             return false;
         }
+        self.sync_local_backfill_from_authority();
         true
     }
 
@@ -10545,7 +10657,23 @@ impl WalFileShared {
             .read_index
             .set_header(self.metadata.wal_header.clone());
         self.runtime.read_index.invalidate();
+        let cache_max = restored
+            .runtime
+            .frame_cache
+            .read()
+            .values()
+            .filter_map(|frames| frames.last().copied())
+            .max()
+            .unwrap_or(0);
+        let restored_high_water = restored
+            .runtime
+            .frame_cache_high_water
+            .load(Ordering::Acquire)
+            .max(cache_max);
         self.runtime.frame_cache = restored.runtime.frame_cache;
+        self.runtime
+            .frame_cache_high_water
+            .store(restored_high_water, Ordering::Release);
         // Amphora: in place, as connections hold the registry's `Arc`.
         *self.runtime.records.write() = std::mem::take(&mut *restored.runtime.records.write());
         self.runtime.changes.lock().reset();
@@ -18653,5 +18781,547 @@ pub mod test {
                 .get(&5),
             Some(PageFrames::One(129))
         ));
+    }
+
+    #[cfg(host_shared_wal)]
+    #[test]
+    fn w3e_3c_r3_remote_checkpointer_prunes_writer_cache_and_respects_pinned_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("remote_ckpt.db-wal");
+        let shm_path = dir.path().join("remote_ckpt.db-tshm");
+        let io = shared_wal_test_io();
+
+        let file_a = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        let shared_a = WalFileShared::new_shared(file_a).unwrap();
+        {
+            let guard = shared_a.current().write();
+            guard.metadata.wal_header.lock().page_size = 4096;
+        }
+        let (_auth_a, coord_a) = make_test_shm_coordination(&shared_a, &shm_path);
+
+        let file_b = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        let shared_b = WalFileShared::new_shared(file_b).unwrap();
+        let (_auth_b, coord_b) = make_test_shm_coordination(&shared_b, &shm_path);
+
+        // Seed 2 initial frames across 2 pages, then 3 rounds of 64 updates by A checkpointed by B.
+        coord_a.cache_frame(1, 1);
+        coord_a.cache_frame(2, 2);
+        coord_a.cache_frame(2, 3);
+        coord_a.publish_commit(WalCommitState {
+            max_frame: 3,
+            last_checksum: (1, 2),
+            transaction_count: 1,
+        });
+
+        let mut next_frame = 4u64;
+        let mut tx = 2u64;
+        for _round in 0..3 {
+            for _ in 0..64 {
+                coord_a.cache_frame(2, next_frame);
+                coord_a.publish_commit(WalCommitState {
+                    max_frame: next_frame,
+                    last_checksum: (tx as u32, next_frame as u32),
+                    transaction_count: tx,
+                });
+                next_frame += 1;
+                tx += 1;
+            }
+            let tip = next_frame - 1;
+            // Process B checkpoints through tip without Process A calling publish_backfill.
+            coord_b.publish_backfill(tip);
+
+            // Process A runs its next normal write cycle (begin_write -> wal_is_initialized -> cache -> commit).
+            assert!(coord_a.try_begin_write_tx());
+            assert!(coord_a.wal_is_initialized());
+            coord_a.cache_frame(2, next_frame);
+            coord_a.publish_commit(WalCommitState {
+                max_frame: next_frame,
+                last_checksum: (tx as u32, next_frame as u32),
+                transaction_count: tx,
+            });
+            coord_a.end_write_tx();
+            next_frame += 1;
+            tx += 1;
+
+            let (pages, frames, pruned, lists_first) = {
+                let s = shared_a.current().read();
+                let fc = s.runtime.frame_cache.read();
+                let total: usize = fc.values().map(|f| f.len()).sum();
+                let changes = s.runtime.changes.lock();
+                let pruned = changes.pruned_horizon();
+                let first = changes.pages(0, 1, usize::MAX).is_some();
+                (fc.len(), total, pruned, first)
+            };
+            assert!(
+                frames <= pages + 1,
+                "writer retained {frames} entries across {pages} pages after peer backfilled through {tip}"
+            );
+            assert!(
+                pruned >= tip,
+                "writer pruned_horizon ({pruned}) must catch up to peer backfill ({tip})"
+            );
+            assert!(
+                !lists_first,
+                "writer ChangeLog must drop backfilled frame 1 after peer backfill through {tip}"
+            );
+        }
+
+        // Pinned peer reader in Process C must hold back Process A's pruning cleanly until released.
+        let base = next_frame;
+        for offset in 0..6u64 {
+            let f = base + offset;
+            coord_a.cache_frame(2, f);
+            coord_a.publish_commit(WalCommitState {
+                max_frame: f,
+                last_checksum: (tx as u32, f as u32),
+                transaction_count: tx,
+            });
+            tx += 1;
+        }
+        let pin_frame = base + 2;
+        let tip = base + 5;
+        let auth_c =
+            Arc::new(MappedSharedWalCoordination::create_or_open(&io, &shm_path, 64).unwrap());
+        let peer_slot = auth_c
+            .register_reader_for_snapshot(auth_c.owner_record(), pin_frame)
+            .expect("peer reader slot");
+
+        coord_b.publish_backfill(tip);
+        assert!(coord_a.try_begin_write_tx());
+        assert!(coord_a.wal_is_initialized());
+        coord_a.end_write_tx();
+
+        {
+            let s = shared_a.current().read();
+            let fc = s.runtime.frame_cache.read();
+            let p2 = fc.get(&2).map(PageFrames::as_slice).unwrap();
+            assert_eq!(
+                p2,
+                &[pin_frame, pin_frame + 1, pin_frame + 2, pin_frame + 3][..],
+                "pinned peer reader at frame {pin_frame} must hold back writer cache pruning"
+            );
+            let changes = s.runtime.changes.lock();
+            assert_eq!(changes.pruned_horizon(), pin_frame);
+            assert_eq!(changes.pages(pin_frame, tip, 100), Some(vec![2]));
+            assert_eq!(changes.pages(pin_frame - 1, tip, 100), None);
+        }
+
+        // Releasing the pinned peer lets Process A's next sync collapse page 2 to One(tip).
+        auth_c.unregister_reader_for_snapshot(peer_slot);
+        assert!(coord_a.try_begin_write_tx());
+        coord_a.end_write_tx();
+        {
+            let s = shared_a.current().read();
+            assert!(matches!(
+                s.runtime.frame_cache.read().get(&2),
+                Some(PageFrames::One(f)) if *f == tip
+            ));
+            let changes = s.runtime.changes.lock();
+            assert_eq!(changes.pruned_horizon(), tip);
+            assert_eq!(changes.pages(tip - 1, tip, 100), None);
+        }
+
+        // Mixed format under remote checkpointer preserves Process A's delta-chain frames while
+        // still pruning ChangeLog.
+        let mixed_wal_path = dir.path().join("remote_mixed.db-wal");
+        let mixed_shm_path = dir.path().join("remote_mixed.db-tshm");
+        let mixed_file_a = io
+            .open_file(
+                mixed_wal_path.to_str().unwrap(),
+                crate::OpenFlags::Create,
+                false,
+            )
+            .unwrap();
+        let mixed_shared_a = WalFileShared::new_shared(mixed_file_a).unwrap();
+        {
+            let guard = mixed_shared_a.current().write();
+            let mut hdr = guard.metadata.wal_header.lock();
+            hdr.page_size = 4096;
+            hdr.file_format = crate::storage::packed::MIXED_FRAMES_FORMAT;
+        }
+        let (_ma, mixed_coord_a) = make_test_shm_coordination(&mixed_shared_a, &mixed_shm_path);
+        let mixed_file_b = io
+            .open_file(
+                mixed_wal_path.to_str().unwrap(),
+                crate::OpenFlags::Create,
+                false,
+            )
+            .unwrap();
+        let mixed_shared_b = WalFileShared::new_shared(mixed_file_b).unwrap();
+        let (_mb, mixed_coord_b) = make_test_shm_coordination(&mixed_shared_b, &mixed_shm_path);
+        mixed_coord_a.cache_frame(4, 1);
+        mixed_coord_a.cache_record(2, 1, &mut std::iter::once(4));
+        mixed_coord_a.cache_record(3, 1, &mut std::iter::once(4));
+        mixed_coord_a.publish_commit(WalCommitState {
+            max_frame: 3,
+            last_checksum: (7, 8),
+            transaction_count: 1,
+        });
+        mixed_coord_b.publish_backfill(2);
+        assert!(mixed_coord_a.try_begin_write_tx());
+        mixed_coord_a.end_write_tx();
+        {
+            let s = mixed_shared_a.current().read();
+            assert_eq!(
+                s.runtime
+                    .frame_cache
+                    .read()
+                    .get(&4)
+                    .map(PageFrames::as_slice),
+                Some(&[1u64, 2, 3][..]),
+                "remote checkpointer must never prune Mixed WAL delta-chain frames"
+            );
+            assert_eq!(s.runtime.changes.lock().pages(0, 2, 100), None);
+        }
+
+        // Read-only refresh (end_read_tx) after a remote checkpoint also prunes Process A's local
+        // frame_cache and ChangeLog even without another write transaction.
+        let ro_base = tip + 1;
+        for offset in 0..4u64 {
+            let f = ro_base + offset;
+            coord_a.cache_frame(2, f);
+            coord_a.publish_commit(WalCommitState {
+                max_frame: f,
+                last_checksum: (tx as u32, f as u32),
+                transaction_count: tx,
+            });
+            tx += 1;
+        }
+        let ro_tip = ro_base + 3;
+        coord_b.publish_backfill(ro_tip);
+        let ro_snap = coord_a.load_snapshot();
+        let (ro_guard, ro_span) = coord_a.try_begin_read_tx(ro_snap).expect("read guard");
+        coord_a.end_read_tx(ro_guard, ro_span);
+        {
+            let s = shared_a.current().read();
+            assert!(matches!(
+                s.runtime.frame_cache.read().get(&2),
+                Some(PageFrames::One(f)) if *f == ro_tip
+            ));
+            let changes = s.runtime.changes.lock();
+            assert_eq!(changes.pruned_horizon(), ro_tip);
+            assert_eq!(changes.pages(ro_tip - 1, ro_tip, 100), None);
+        }
+
+        // Remote RESTART checkpoint by Process B clears Process A's prior-generation frame_cache
+        // and resets frame_cache_high_water when Process A next syncs via wal_is_initialized.
+        let ckpt_guard = coord_b
+            .acquire_checkpoint_guard(CheckpointMode::Restart, SegmentId::First)
+            .unwrap();
+        let _ = coord_b.switch_unread(io.as_ref()).unwrap();
+        coord_b.release_checkpoint_guard(ckpt_guard, SegmentId::First);
+        assert!(!coord_a.wal_is_initialized());
+        {
+            let s = shared_a.current().read();
+            assert!(s.runtime.frame_cache.read().is_empty());
+            assert_eq!(s.runtime.frame_cache_high_water.load(Ordering::Acquire), 0);
+            assert_eq!(s.runtime.changes.lock().pruned_horizon(), 0);
+        }
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    #[test]
+    fn w3e_3c_r3_external_restore_syncs_frame_cache_high_water_and_pruned_horizon() {
+        use crate::{
+            CheckpointMode, ConnectOpts, Database, DatabaseOpts, LogFormat, OpenOptions,
+            SqliteDialect,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let target = dir.path().join("target.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+
+        let open_db = |path: &std::path::Path| {
+            let db = Database::open(
+                io.clone(),
+                path.to_str().unwrap(),
+                OpenOptions::new(Arc::new(SqliteDialect))
+                    .db_opts(DatabaseOpts::new().with_multiprocess_wal(false)),
+            )
+            .unwrap();
+            db.wal_format(LogFormat::Pages).unwrap();
+            let c = db.connect(ConnectOpts::new()).unwrap();
+            c.execute("PRAGMA wal_autocheckpoint=0").unwrap();
+            c.wal_auto_restart_disable();
+            (db, c)
+        };
+        let counts = |db: &Database| {
+            let wal = db.shared_wal.current().read();
+            let cache = wal.runtime.frame_cache.read();
+            let entries: usize = cache.values().map(|v| v.len()).sum();
+            let highest_cached = cache
+                .values()
+                .filter_map(|v| v.last())
+                .max()
+                .copied()
+                .unwrap_or(0);
+            let high_water = wal.runtime.frame_cache_high_water.load(Ordering::Acquire);
+            let horizon = wal.runtime.changes.lock().pruned_horizon();
+            (cache.len(), entries, highest_cached, high_water, horizon)
+        };
+
+        let (donor, donor_conn) = open_db(&source);
+        donor_conn
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        donor_conn.execute("INSERT INTO t VALUES (1, 0)").unwrap();
+        for i in 1..=64u32 {
+            donor_conn
+                .execute(format!("UPDATE t SET v = {i} WHERE id = 1"))
+                .unwrap();
+        }
+        let donor_counts = counts(&donor);
+        assert_eq!(donor_counts.2, donor_counts.3);
+        assert!(donor_counts.2 >= 67);
+
+        let (target_db, target_conn) = open_db(&target);
+        target_conn
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        target_conn
+            .execute("INSERT INTO t VALUES (1, 999)")
+            .unwrap();
+        assert_eq!(counts(&target_db).3, 3);
+
+        for suffix in ["", "-wal"] {
+            std::fs::copy(
+                format!("{}{suffix}", source.display()),
+                format!("{}{suffix}", target.display()),
+            )
+            .unwrap();
+        }
+        target_conn.reload_wal_after_external_restore().unwrap();
+
+        let (pages, retained, highest, high_water, pruned) = counts(&target_db);
+        assert_eq!(highest, donor_counts.2);
+        assert_eq!(
+            high_water, highest,
+            "reload after external restore must sync frame_cache_high_water to restored WAL tip"
+        );
+        assert_eq!(pruned, 0);
+        assert!(retained > pages);
+
+        let ckpt_conn = target_db.connect(ConnectOpts::new()).unwrap();
+        ckpt_conn.execute("PRAGMA wal_autocheckpoint=0").unwrap();
+        ckpt_conn.wal_auto_restart_disable();
+        for end in [20u64, 40, 60, highest] {
+            let res = ckpt_conn
+                .checkpoint(CheckpointMode::Passive {
+                    upper_bound_inclusive: Some(end),
+                })
+                .unwrap();
+            assert_eq!(res.wal_total_backfilled, end);
+            let (_, _, _, hw, p) = counts(&target_db);
+            assert_eq!(hw, highest);
+            assert_eq!(p, end);
+        }
+        let (pages_after, retained_after, highest_after, recorded, pruned_after) =
+            counts(&target_db);
+        assert_eq!(pages_after, retained_after);
+        assert_eq!((recorded, pruned_after), (highest_after, highest_after));
+
+        // One more commit + checkpoint after full backfill must prune O(changed) pages.
+        ckpt_conn
+            .execute("UPDATE t SET v = 65 WHERE id = 1")
+            .unwrap();
+        let _ = super::take_prune_before_calls();
+        let res = ckpt_conn
+            .checkpoint(CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+        assert_eq!(res.wal_total_backfilled, res.wal_max_frame);
+        assert!(res.wal_max_frame > highest);
+        let new_frames = res.wal_max_frame - highest;
+        assert!(
+            super::take_prune_before_calls() <= new_frames,
+            "post-restore checkpoint must prune at most O(new frames={new_frames})"
+        );
+        let (_, _, final_highest, final_hw, final_pruned) = counts(&target_db);
+        assert_eq!((final_hw, final_pruned), (final_highest, final_highest));
+        let rows = ckpt_conn
+            .prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows[0][0].to_string(), "65");
+
+        // Reverse direction: restoring a smaller 3-frame WAL lowers frame_cache_high_water from 68
+        // back to 3 and resets pruned_horizon to 0.
+        let small = dir.path().join("small.db");
+        let (_small_db, small_conn) = open_db(&small);
+        small_conn
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        small_conn.execute("INSERT INTO t VALUES (1, 7)").unwrap();
+        for suffix in ["", "-wal"] {
+            std::fs::copy(
+                format!("{}{suffix}", small.display()),
+                format!("{}{suffix}", target.display()),
+            )
+            .unwrap();
+        }
+        target_conn.reload_wal_after_external_restore().unwrap();
+        let (_, _, small_highest, small_hw, small_pruned) = counts(&target_db);
+        assert_eq!(small_highest, 3);
+        assert_eq!(small_hw, 3);
+        assert_eq!(small_pruned, 0);
+    }
+
+    #[cfg(host_shared_wal)]
+    #[test]
+    fn w3e_3c_r3_recovered_shm_peer_avoids_repeated_full_scans_on_remote_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("peer_work.db-wal");
+        let shm_path = dir.path().join("peer_work.db-tshm");
+        let io = shared_wal_test_io();
+
+        // Simulate Process B cold-recovering a 258-page WAL from disk (populated frame_cache,
+        // empty ChangeLog, high_water = 258).
+        let file_b = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        let shared_b = WalFileShared::new_shared(file_b).unwrap();
+        {
+            let guard = shared_b.current().write();
+            guard.metadata.wal_header.lock().page_size = 4096;
+            guard.metadata.max_frame.store(258, Ordering::Release);
+            let mut fc = guard.runtime.frame_cache.write();
+            for page in 1..=258u64 {
+                fc.insert(page, PageFrames::One(page));
+            }
+            guard
+                .runtime
+                .frame_cache_high_water
+                .store(258, Ordering::Release);
+        }
+        let (_auth_b, coord_b) = make_test_shm_coordination(&shared_b, &shm_path);
+
+        // Process C joins live SHM.
+        let file_c = io
+            .open_file(wal_path.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        let shared_c = WalFileShared::new_shared(file_c).unwrap();
+        let (_auth_c, coord_c) = make_test_shm_coordination(&shared_c, &shm_path);
+
+        // Initial backfill scans B's 258 recovered pages once and records pruned_horizon == 258.
+        let _ = super::take_prune_before_calls();
+        coord_b.publish_backfill(258);
+        assert_eq!(super::take_prune_before_calls(), 258);
+        assert_eq!(
+            shared_b
+                .current()
+                .read()
+                .runtime
+                .changes
+                .lock()
+                .pruned_horizon(),
+            258
+        );
+
+        // Four remote commits by C checkpointed by B must add 0 visits to B's unchanged local
+        // frame_cache (NOT 4 * 258 = 1,032 visits).
+        let _ = super::take_prune_before_calls();
+        for round in 1..=4u64 {
+            let frame = 258 + round;
+            coord_c.cache_frame(round, frame);
+            coord_c.publish_commit(WalCommitState {
+                max_frame: frame,
+                last_checksum: (round as u32, frame as u32),
+                transaction_count: round,
+            });
+            coord_b.publish_backfill(frame);
+        }
+        let added_visits = super::take_prune_before_calls();
+        assert!(
+            added_visits <= 4,
+            "recovered peer with unchanged local cache must not re-scan 258 pages across 4 remote checkpoints; visited {added_visits}"
+        );
+        assert_eq!(
+            shared_b
+                .current()
+                .read()
+                .runtime
+                .frame_cache_high_water
+                .load(Ordering::Acquire),
+            258
+        );
+        assert_eq!(
+            shared_b
+                .current()
+                .read()
+                .runtime
+                .changes
+                .lock()
+                .pruned_horizon(),
+            258
+        );
+
+        // Incomplete recovered peer gap (`check_peers.py incomplete`): B recovers frames 1..=66
+        // with multi-version history, C commits 67..=70, B backfills 70 -> pruned_horizon clamps
+        // to high_water (66) while pruning B's recovered cache to 1 entry/page; then B writes 71
+        // and backfills 71 -> high_water == pruned_horizon == 71, 1 entry/page.
+        let inc_wal = dir.path().join("inc.db-wal");
+        let inc_shm = dir.path().join("inc.db-tshm");
+        let inc_file_b = io
+            .open_file(inc_wal.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        let inc_shared_b = WalFileShared::new_shared(inc_file_b).unwrap();
+        {
+            let guard = inc_shared_b.current().write();
+            guard.metadata.wal_header.lock().page_size = 4096;
+            guard.metadata.max_frame.store(66, Ordering::Release);
+            let mut fc = guard.runtime.frame_cache.write();
+            fc.insert(1, PageFrames::One(1));
+            fc.insert(2, PageFrames::from((2..=66u64).collect::<Vec<_>>()));
+            guard
+                .runtime
+                .frame_cache_high_water
+                .store(66, Ordering::Release);
+        }
+        let (_ia_b, inc_coord_b) = make_test_shm_coordination(&inc_shared_b, &inc_shm);
+        let inc_file_c = io
+            .open_file(inc_wal.to_str().unwrap(), crate::OpenFlags::Create, false)
+            .unwrap();
+        let inc_shared_c = WalFileShared::new_shared(inc_file_c).unwrap();
+        let (_ia_c, inc_coord_c) = make_test_shm_coordination(&inc_shared_c, &inc_shm);
+
+        for f in 67..=70u64 {
+            inc_coord_c.cache_frame(2, f);
+            inc_coord_c.publish_commit(WalCommitState {
+                max_frame: f,
+                last_checksum: (1, f as u32),
+                transaction_count: f,
+            });
+        }
+        inc_coord_b.publish_backfill(70);
+        {
+            let s = inc_shared_b.current().read();
+            let fc = s.runtime.frame_cache.read();
+            let entries: usize = fc.values().map(|v| v.len()).sum();
+            assert_eq!(entries, fc.len());
+            assert_eq!(s.runtime.frame_cache_high_water.load(Ordering::Acquire), 66);
+            assert_eq!(s.runtime.changes.lock().pruned_horizon(), 66);
+        }
+        inc_coord_b.cache_frame(2, 71);
+        inc_coord_b.publish_commit(WalCommitState {
+            max_frame: 71,
+            last_checksum: (1, 71),
+            transaction_count: 71,
+        });
+        inc_coord_b.publish_backfill(71);
+        {
+            let s = inc_shared_b.current().read();
+            let fc = s.runtime.frame_cache.read();
+            let entries: usize = fc.values().map(|v| v.len()).sum();
+            assert_eq!(entries, fc.len());
+            assert_eq!(s.runtime.frame_cache_high_water.load(Ordering::Acquire), 71);
+            assert_eq!(s.runtime.changes.lock().pruned_horizon(), 71);
+        }
     }
 }

@@ -21,7 +21,7 @@
 //! slot each ([`one_slot_records`]), and a chain may begin at a page frame. A read past the cache
 //! then reads one frame for each entry of its page's chain.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -819,12 +819,13 @@ pub(crate) fn decoded_budget(page_size: usize) -> usize {
 
 /// `(generation, head)` slots of currently kept decoded records holding a non-superseded entry for
 /// one page, ordered ascending by `(generation, head)`. Holds one slot inline on the common path
-/// and promotes to a sorted `Vec` only while multiple kept records hold the same page (for
-/// example, a live delta chain).
+/// and promotes to a `BTreeSet` only while multiple kept records hold the same page (for example,
+/// a live delta chain), keeping historical inserts and prefix eviction O(log k) with zero element
+/// shifting.
 #[derive(Debug)]
 enum PageHeads {
     One(u32, u64),
-    Many(Vec<(u32, u64)>),
+    Many(BTreeSet<(u32, u64)>),
 }
 
 #[cfg(test)]
@@ -843,18 +844,15 @@ impl PageHeads {
         match self {
             Self::One(first_gen, first_head) => {
                 let first = (*first_gen, *first_head);
-                if first < key {
-                    *self = Self::Many(vec![first, key]);
-                } else if key < first {
-                    *self = Self::Many(vec![key, first]);
+                if first != key {
+                    let mut set = BTreeSet::new();
+                    set.insert(first);
+                    set.insert(key);
+                    *self = Self::Many(set);
                 }
             }
-            Self::Many(list) => {
-                if list.last().is_none_or(|&last| last < key) {
-                    list.push(key);
-                } else if let Err(pos) = list.binary_search(&key) {
-                    list.insert(pos, key);
-                }
+            Self::Many(set) => {
+                set.insert(key);
             }
         }
     }
@@ -864,10 +862,8 @@ impl PageHeads {
         let key = (generation, head);
         match self {
             Self::One(only_gen, only_head) => (*only_gen, *only_head) == key,
-            Self::Many(list) => {
-                if let Ok(pos) = list.binary_search(&key) {
-                    list.remove(pos);
-                }
+            Self::Many(set) => {
+                set.remove(&key);
                 self.collapse_or_empty()
             }
         }
@@ -887,47 +883,36 @@ impl PageHeads {
                     false
                 }
             }
-            Self::Many(list) => {
-                let Some(&(first_gen, _)) = list.first() else {
-                    return true;
-                };
-                let start = if first_gen == generation {
-                    0
-                } else if first_gen > generation {
-                    return false;
-                } else {
-                    list.partition_point(|&(g, _)| g < generation)
-                };
-                let mut end = start;
-                while let Some(&(g, old)) = list.get(end) {
+            Self::Many(set) => {
+                let start_len = out.len();
+                for &(_, old) in set.range((generation, 0)..(generation, head)) {
                     #[cfg(test)]
                     EVICT_CANDIDATE_CHECKS.with(|c| c.set(c.get().saturating_add(1)));
-                    if g == generation && old < head {
-                        out.push(old);
-                        end = end.saturating_add(1);
-                    } else {
-                        break;
-                    }
+                    out.push(old);
                 }
-                if end == start {
+                if out.len() == start_len {
                     return false;
                 }
-                list.drain(start..end);
+                if let Some(removed) = out.get(start_len..) {
+                    for &old in removed {
+                        set.remove(&(generation, old));
+                    }
+                }
                 self.collapse_or_empty()
             }
         }
     }
 
     fn collapse_or_empty(&mut self) -> bool {
-        if let Self::Many(list) = self {
-            match list.as_slice() {
-                [] => return true,
-                &[(only_gen, only_head)] => *self = Self::One(only_gen, only_head),
-                _ => {
-                    if list.len().saturating_mul(4) <= list.capacity() {
-                        list.shrink_to(list.len().saturating_mul(2));
+        if let Self::Many(set) = self {
+            match set.len() {
+                0 => return true,
+                1 => {
+                    if let Some((only_gen, only_head)) = set.pop_first() {
+                        *self = Self::One(only_gen, only_head);
                     }
                 }
+                _ => {}
             }
         }
         false
@@ -1097,8 +1082,7 @@ impl Records {
     }
 
     /// Evicts older kept records in `generation` whose every entry has been superseded by a newer
-    /// full image (`Body::Image`). Walks only superseded entries, skipping newer heads in O(1)
-    /// when a single generation is kept (O(log k) across multiple generations).
+    /// full image (`Body::Image`), visiting only strictly older heads in O(log k + superseded).
     fn evict_superseded(&mut self, generation: u32, head: u64, record: &Record) {
         let mut superseded = Vec::new();
         for entry in &record.entries {
@@ -1975,5 +1959,103 @@ mod tests {
         assert!(records.decoded(0, 700).is_some());
         assert!(records.decoded(u32::MAX, 500).is_some());
         assert!(records.decoded(1, 1064).is_some());
+    }
+
+    #[test]
+    fn w3e_3c_r3_page_heads_btree_avoids_linear_shift_and_preserves_wrap_supersession() {
+        let size = 4096;
+        let mut cur = vec![3u8; size];
+        let image = Arc::new(encode(&[(7, Body::Image(&cur))], size, true).unwrap().1);
+        let mut records = Records::default();
+        records.publish(1000, 1);
+        records.keep(1, 1000, image.clone(), size);
+        for d in 1..=64u8 {
+            let mut next = cur.clone();
+            next[usize::from(d)] ^= 1;
+            let runs = diff(&cur, &next, 0, size).unwrap();
+            let rec = Arc::new(
+                encode(
+                    &[(
+                        7,
+                        Body::Delta {
+                            depth: d,
+                            runs: &runs,
+                        },
+                    )],
+                    size,
+                    true,
+                )
+                .unwrap()
+                .1,
+            );
+            let head = 1000 + u64::from(d);
+            records.publish(head, 1);
+            records.keep(1, head, rec, size);
+            cur = next;
+        }
+
+        // Admitting historical images in descending order ahead of 65 newer heads inspects 0
+        // non-older entries on every insert and preserves every newer and historical head.
+        for hist in (1..=16u64).rev() {
+            let _ = take_evict_candidate_checks();
+            records.keep(1, hist, image.clone(), size);
+            assert_eq!(
+                take_evict_candidate_checks(),
+                0,
+                "historical keep at head={hist} must visit 0 newer heads"
+            );
+        }
+        for head in 1000..=1064u64 {
+            assert!(records.decoded(1, head).is_some());
+        }
+        for hist in 1..=16u64 {
+            assert!(records.decoded(1, hist).is_some());
+        }
+
+        // Superseding at head=1005 visits ONLY the 21 strictly older heads (1..=16, 1000..=1004).
+        let rec_1005 = Arc::new(encode(&[(7, Body::Image(&cur))], size, true).unwrap().1);
+        let _ = take_evict_candidate_checks();
+        records.publish(1005, 1);
+        records.keep(1, 1005, rec_1005, size);
+        assert_eq!(
+            take_evict_candidate_checks(),
+            21,
+            "drain_older must visit only strictly older heads in generation"
+        );
+        for hist in 1..=16u64 {
+            assert!(records.decoded(1, hist).is_none());
+        }
+        for head in 1000..=1004u64 {
+            assert!(records.decoded(1, head).is_none());
+        }
+        for head in 1005..=1064u64 {
+            assert!(records.decoded(1, head).is_some());
+        }
+
+        // u32::MAX -> 0 generation wrap + supersession + demotion back to PageHeads::One.
+        records.publish(500, 1);
+        records.keep(u32::MAX, 500, image.clone(), size);
+        records.publish(600, 1);
+        records.keep(0, 600, image.clone(), size);
+        let _ = take_evict_candidate_checks();
+        records.keep(0, 2, image.clone(), size);
+        assert_eq!(take_evict_candidate_checks(), 0);
+
+        records.publish(700, 1);
+        records.keep(0, 700, image.clone(), size);
+        assert!(records.decoded(0, 2).is_none());
+        assert!(records.decoded(0, 600).is_none());
+        assert!(records.decoded(0, 700).is_some());
+        assert!(records.decoded(u32::MAX, 500).is_some());
+
+        // Supersede every generation-1 head and release gen 0 + u32::MAX -> demotes back to One.
+        records.publish(2000, 1);
+        records.keep(1, 2000, image, size);
+        records.release(700);
+        records.release(500);
+        assert!(matches!(
+            records.page_records.get(&7),
+            Some(PageHeads::One(1, 2000))
+        ));
     }
 }
