@@ -199,6 +199,8 @@ pub trait Statements {
     /// task's waker is called by that completion, never by a timer.
     fn poll_commit(&mut self, cx: &mut Context<'_>) -> Poll<()>;
     /// Emits the answer for the completed commit and continues any remaining statements in a Query.
+    /// If the commit is still pending, preserves the in-flight commit without writing to `out` and
+    /// returns [`Flow::Committing`].
     fn finish_commit(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError>;
     /// Runs a message of the extended protocol and appends what answers it; [`Flow::Refused`] when that
     /// is an ErrorResponse, after which every message until Sync is skipped.
@@ -237,6 +239,9 @@ pub enum Flow {
     Refused,
     /// A COPY FROM STDIN began or goes on: the client's data comes next.
     CopyIn,
+    /// The backend connection was retired after a fatal error: flush the written `FATAL`
+    /// `ErrorResponse` and close the session with no `ReadyForQuery`.
+    Fatal,
 }
 
 /// A message of a COPY FROM STDIN under way (doc/src/sgml/protocol.sgml, "COPY Operations").
@@ -948,6 +953,10 @@ impl Session {
                 }
                 Ok(Next::Continue)
             }
+            Flow::Fatal => {
+                *activity = Activity::Idle;
+                Ok(Next::Close)
+            }
         }
     }
 
@@ -1089,11 +1098,13 @@ impl Session {
             // Copy messages outside a COPY, which PostgreSQL also ignores (`postgres.c:5098-5108`).
             _ => {}
         }
-        self.phase = Phase::Ready {
-            startup,
-            skip_to_sync: skip,
-            activity: next_activity,
-        };
+        if next != Next::Close {
+            self.phase = Phase::Ready {
+                startup,
+                skip_to_sync: skip,
+                activity: next_activity,
+            };
+        }
         Ok(Step {
             consumed: len,
             next,
@@ -1177,11 +1188,13 @@ impl Session {
         let mut skip = false;
         let mut next_activity = Activity::CopyIn { extended };
         let next = self.settle(origin, flow, &mut skip, &mut next_activity, out)?;
-        self.phase = Phase::Ready {
-            startup,
-            skip_to_sync: skip,
-            activity: next_activity,
-        };
+        if next != Next::Close {
+            self.phase = Phase::Ready {
+                startup,
+                skip_to_sync: skip,
+                activity: next_activity,
+            };
+        }
         Ok(Step {
             consumed: len,
             next,
@@ -1270,11 +1283,13 @@ impl Session {
         };
         let mut next_activity = Activity::Idle;
         let next = self.settle(origin, flow, &mut skip_to_sync, &mut next_activity, out)?;
-        self.phase = Phase::Ready {
-            startup,
-            skip_to_sync,
-            activity: next_activity,
-        };
+        if next != Next::Close {
+            self.phase = Phase::Ready {
+                startup,
+                skip_to_sync,
+                activity: next_activity,
+            };
+        }
         Ok(Step { consumed: 0, next })
     }
 
@@ -1318,11 +1333,13 @@ impl Session {
         };
         let mut next_activity = Activity::Idle;
         let next = self.settle(origin, flow, &mut skip_to_sync, &mut next_activity, out)?;
-        self.phase = Phase::Ready {
-            startup,
-            skip_to_sync,
-            activity: next_activity,
-        };
+        if next != Next::Close {
+            self.phase = Phase::Ready {
+                startup,
+                skip_to_sync,
+                activity: next_activity,
+            };
+        }
         Ok(Step { consumed: 0, next })
     }
 }
@@ -1385,7 +1402,7 @@ mod tests {
         next_copy: Flow,
         next_resume: Flow,
         next_finish_commit: Flow,
-        commit_ready: bool,
+        commit_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
         deadlock_calls: usize,
         lock_timeout_calls: usize,
     }
@@ -1400,7 +1417,7 @@ mod tests {
                 next_copy: Flow::Done,
                 next_resume: Flow::Done,
                 next_finish_commit: Flow::Done,
-                commit_ready: false,
+                commit_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 deadlock_calls: 0,
                 lock_timeout_calls: 0,
             }
@@ -1441,7 +1458,7 @@ mod tests {
         }
 
         fn poll_commit(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
-            if self.commit_ready {
+            if self.commit_ready.load(std::sync::atomic::Ordering::SeqCst) {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -1449,6 +1466,16 @@ mod tests {
         }
 
         fn finish_commit(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+            if !self.commit_ready.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Flow::Committing);
+            }
+            if self.next_finish_commit == Flow::Fatal {
+                wire::error_response(
+                    out,
+                    &PgError::fatal(SqlState::INTERNAL_ERROR, "worker unwound"),
+                )?;
+                return Ok(Flow::Fatal);
+            }
             wire::message(out, b'C', |buf| wire::put_cstr(buf, b"COMMIT"))?;
             Ok(self.next_finish_commit)
         }
@@ -1508,10 +1535,12 @@ mod tests {
 
     #[test]
     fn wait_commit_isolates_lock_timers_and_defers_ready_for_query() {
+        let commit_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut session = ready_session(StubStatements {
             next_query: Flow::Committing,
             next_sync: Flow::Committing,
             next_extended: Flow::Committing,
+            commit_ready: std::sync::Arc::clone(&commit_ready),
             ..StubStatements::default()
         });
         let mut out = Vec::new();
@@ -1536,6 +1565,19 @@ mod tests {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert_eq!(session.poll_commit(&mut cx), Poll::Pending);
 
+        // Premature finish_commit while Pending must preserve WaitCommit with empty output.
+        let premature = session.finish_commit(&mut out).unwrap();
+        assert_eq!(premature.consumed, 0);
+        assert_eq!(premature.next, Next::WaitCommit);
+        assert!(
+            out.is_empty(),
+            "premature finish_commit must emit no frames"
+        );
+
+        // Once the worker completes, poll_commit is Ready and finish_commit emits completion + Z.
+        commit_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(session.poll_commit(&mut cx), Poll::Ready(()));
+
         let finished = session.finish_commit(&mut out).unwrap();
         assert_eq!(finished.next, Next::Continue);
         assert_eq!(out[0], b'C');
@@ -1559,6 +1601,32 @@ mod tests {
         let finished = session.finish_commit(&mut out).unwrap();
         assert_eq!(finished.next, Next::Continue);
         assert!(!out.windows(6).any(|w| w == b"Z\x00\x00\x00\x05I"));
+    }
+
+    #[test]
+    fn fatal_finish_commit_closes_session_without_ready_for_query() {
+        let mut session = ready_session(StubStatements {
+            next_query: Flow::Committing,
+            next_finish_commit: Flow::Fatal,
+            ..StubStatements::default()
+        });
+        let mut out = Vec::new();
+        let step = session
+            .step(&frame(b'Q', b"COMMIT\0"), &StubRoles, &mut out)
+            .unwrap();
+        assert_eq!(step.next, Next::WaitCommit);
+        let closed = session.finish_commit(&mut out).unwrap();
+        assert_eq!(closed.next, Next::Close);
+        assert_eq!(out[0], b'E');
+        assert!(!out.windows(6).any(|w| w == b"Z\x00\x00\x00\x05I"));
+        assert!(session.startup().is_none(), "session phase must be Closed");
+        assert_eq!(
+            session
+                .step(&frame(b'Q', b"SELECT 1\0"), &StubRoles, &mut out)
+                .unwrap()
+                .next,
+            Next::Close
+        );
     }
 
     #[test]

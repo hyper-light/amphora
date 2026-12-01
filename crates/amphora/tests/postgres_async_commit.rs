@@ -1252,3 +1252,526 @@ fn real_tcp_durability_survives_reopen_and_ready_for_query_waits_for_commit() {
         server.stop();
     }
 }
+
+fn decode_wire_frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut frames = Vec::new();
+    while !bytes.is_empty() {
+        let len = usize::try_from(u32::from_be_bytes(bytes[1..5].try_into().unwrap())).unwrap();
+        frames.push((bytes[0], bytes[5..=len].to_vec()));
+        bytes = &bytes[len + 1..];
+    }
+    frames
+}
+
+fn error_severity(body: &[u8]) -> String {
+    error_fields(body)
+        .into_iter()
+        .find(|(code, _)| *code == b'S')
+        .unwrap()
+        .1
+}
+
+/// Red-first (rev-w4d3a-codex P2 #1): Standalone `COPY FROM STDIN` and final-command
+/// multi-statement `COPY FROM STDIN` must not emit `CommandComplete(COPY N)` when the
+/// implicit-transaction commit fails (`40001` or concurrent DDL `XX000`), while Extended
+/// `Execute` preserves its separate `CommandComplete` and `Sync` commit boundary.
+#[test]
+fn copy_commit_failure_omits_command_complete_for_standalone_and_multi_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir
+        .path()
+        .join("copy_commit_fail.db")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let gate = CommitGate::new();
+    let server = ServerHandle::start(db_path, u64::MAX, 4, Some(gate.committer(4)));
+
+    let mut client = PgClient::connect(server.addr, GUARD_TIMEOUT);
+    client.log_in();
+    let mut peer = PgClient::connect(server.addr, GUARD_TIMEOUT);
+    peer.log_in();
+
+    assert_eq!(
+        client.query("CREATE TABLE receipts(id int)")[0],
+        (b'C', b"CREATE TABLE\0".to_vec())
+    );
+
+    // 1. Standalone COPY with injected serialization failure (40001): ONLY ErrorResponse + ReadyForQuery(I).
+    client.send_query("COPY receipts FROM STDIN");
+    assert_eq!(client.recv().unwrap().0, b'G');
+    client.send(&frontend(b'd', b"7\n"));
+    gate.fail_next(|| LimboError::SerializationFailure);
+    client.send(&frontend(b'c', b""));
+    let ans = client.read_until_ready();
+    assert_eq!(
+        ans.len(),
+        2,
+        "standalone COPY commit failure must not emit COPY tag: {ans:?}"
+    );
+    assert_eq!(ans[0].0, b'E');
+    assert_eq!(sqlstate(&ans[0].1), "40001");
+    assert_eq!(ans[1], (b'Z', b"I".to_vec()));
+    assert_eq!(
+        data_row_single_text(&peer.query("SELECT count(*) FROM receipts")[1].1),
+        "0"
+    );
+
+    // 2. Standalone COPY with real concurrent DDL (CREATE TABLE) failing commit with XX000.
+    client.send_query("COPY receipts FROM STDIN");
+    assert_eq!(client.recv().unwrap().0, b'G');
+    client.send(&frontend(b'd', b"8\n\\.\n"));
+    assert_eq!(
+        peer.query("CREATE TABLE other_table(id int)")[0],
+        (b'C', b"CREATE TABLE\0".to_vec())
+    );
+    client.send(&frontend(b'c', b""));
+    let ans = client.read_until_ready();
+    assert_eq!(
+        ans.len(),
+        2,
+        "standalone COPY DDL conflict must not emit COPY tag: {ans:?}"
+    );
+    assert_eq!(ans[0].0, b'E');
+    assert_eq!(sqlstate(&ans[0].1), "XX000");
+    assert_eq!(ans[1], (b'Z', b"I".to_vec()));
+    assert_eq!(
+        data_row_single_text(&peer.query("SELECT count(*) FROM receipts")[1].1),
+        "0"
+    );
+
+    // 3. Multi-statement final-command COPY (`SELECT 1; COPY receipts FROM STDIN`) failing commit.
+    client.send_query("SELECT 1; COPY receipts FROM STDIN");
+    assert_eq!(client.recv().unwrap().0, b'T');
+    assert_eq!(data_row_single_text(&client.recv().unwrap().1), "1");
+    assert_eq!(client.recv().unwrap(), (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(client.recv().unwrap().0, b'G');
+    client.send(&frontend(b'd', b"9\n\\.\n"));
+    assert_eq!(
+        peer.query("CREATE TABLE other_table_2(id int)")[0],
+        (b'C', b"CREATE TABLE\0".to_vec())
+    );
+    client.send(&frontend(b'c', b""));
+    let ans = client.read_until_ready();
+    assert_eq!(
+        ans.len(),
+        2,
+        "multi-statement final COPY commit failure must not emit COPY tag: {ans:?}"
+    );
+    assert_eq!(ans[0].0, b'E');
+    assert_eq!(sqlstate(&ans[0].1), "XX000");
+    assert_eq!(ans[1], (b'Z', b"I".to_vec()));
+    assert_eq!(
+        data_row_single_text(&peer.query("SELECT count(*) FROM receipts")[1].1),
+        "0"
+    );
+
+    // 4. Extended Execute COPY preserves separate CommandComplete on CopyDone and error on Sync.
+    client.send(&extended_stmt("COPY receipts FROM STDIN", &[]));
+    assert_eq!(client.recv().unwrap().0, b'1');
+    assert_eq!(client.recv().unwrap().0, b'2');
+    assert_eq!(client.recv().unwrap().0, b'G');
+    client.send(&frontend(b'd', b"10\n"));
+    client.send(&frontend(b'c', b""));
+    gate.fail_next(|| LimboError::SerializationFailure);
+    client.send(&frontend(b'S', b""));
+    let ans = client.read_until_ready();
+    assert_eq!(
+        ans.len(),
+        3,
+        "extended COPY keeps Execute completion and Sync error: {ans:?}"
+    );
+    assert_eq!(ans[0], (b'C', b"COPY 1\0".to_vec()));
+    assert_eq!(ans[1].0, b'E');
+    assert_eq!(sqlstate(&ans[1].1), "40001");
+    assert_eq!(ans[2], (b'Z', b"I".to_vec()));
+    assert_eq!(
+        data_row_single_text(&peer.query("SELECT count(*) FROM receipts")[1].1),
+        "0"
+    );
+
+    // 5. Positive controls: standalone COPY and multi-statement final COPY emit COPY 1 on commit success.
+    client.send_query("COPY receipts FROM STDIN");
+    assert_eq!(client.recv().unwrap().0, b'G');
+    client.send(&frontend(b'd', b"11\n"));
+    client.send(&frontend(b'c', b""));
+    assert_eq!(
+        client.read_until_ready(),
+        vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+    );
+
+    client.send_query("SELECT 1; COPY receipts FROM STDIN");
+    assert_eq!(client.recv().unwrap().0, b'T');
+    assert_eq!(data_row_single_text(&client.recv().unwrap().1), "1");
+    assert_eq!(client.recv().unwrap(), (b'C', b"SELECT 1\0".to_vec()));
+    assert_eq!(client.recv().unwrap().0, b'G');
+    client.send(&frontend(b'd', b"12\n"));
+    client.send(&frontend(b'c', b""));
+    assert_eq!(
+        client.read_until_ready(),
+        vec![(b'C', b"COPY 1\0".to_vec()), (b'Z', b"I".to_vec())]
+    );
+    assert_eq!(
+        data_row_single_text(&peer.query("SELECT count(*) FROM receipts")[1].1),
+        "2"
+    );
+    server.stop();
+
+    // 6. Direct synchronous Executor (no Committer): multi-statement final-command COPY
+    // failing commit due to concurrent DDL also omits CommandComplete(COPY 1).
+    {
+        use amphora::postgres::execute::SessionRole;
+        use amphora::postgres::session::{Copy, Flow, Statements};
+
+        let sync_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            sync_dir.path().join("sync_copy.db").to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let role = SessionRole {
+            name: "ada",
+            superuser: false,
+        };
+        let mut a = db.session(role, "UTC", 1).unwrap();
+        let mut b = db.session(role, "UTC", 2).unwrap();
+        assert_eq!(
+            a.simple_query("CREATE TABLE receipts(id int)", &mut Vec::new())
+                .unwrap(),
+            Flow::Done
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            a.simple_query("SELECT 1; COPY receipts FROM STDIN", &mut out)
+                .unwrap(),
+            Flow::CopyIn
+        );
+        assert_eq!(decode_wire_frames(&out).last().unwrap().0, b'G');
+        out.clear();
+        assert_eq!(
+            a.copy(Copy::Data(b"7\n\\.\n"), &mut out).unwrap(),
+            Flow::CopyIn
+        );
+        assert!(out.is_empty());
+        assert_eq!(
+            b.simple_query("CREATE TABLE other_sync(id int)", &mut Vec::new())
+                .unwrap(),
+            Flow::Done
+        );
+        assert_eq!(a.copy(Copy::Done, &mut out).unwrap(), Flow::Done);
+        let frames = decode_wire_frames(&out);
+        assert_eq!(
+            frames.len(),
+            1,
+            "sync multi-statement COPY failure must emit only ErrorResponse: {frames:?}"
+        );
+        assert_eq!(frames[0].0, b'E');
+        assert_eq!(sqlstate(&frames[0].1), "XX000");
+
+        let mut verify = Vec::new();
+        assert_eq!(
+            b.simple_query("SELECT count(*) FROM receipts", &mut verify)
+                .unwrap(),
+            Flow::Done
+        );
+        assert_eq!(data_row_single_text(&decode_wire_frames(&verify)[1].1), "0");
+    }
+}
+
+struct WakeSignal(mpsc::Sender<()>);
+
+impl std::task::Wake for WakeSignal {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.send(());
+    }
+}
+
+struct ThreadExitSignal(mpsc::Sender<()>);
+
+impl Drop for ThreadExitSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Red-first (rev-w4d3a-codex P2 #2): A commit worker that unwinds must complete its pending slot
+/// with a terminal unknown-outcome error, retire the affected connection, decrement the worker
+/// count, and allow subsequent healthy commits on the same 1-worker pool to succeed.
+#[test]
+fn worker_unwind_completes_pending_commit_retires_connection_and_replaces_worker() {
+    use amphora::postgres::execute::SessionRole;
+    use amphora::postgres::session::{Flow, Statements};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static WORKER_EXIT: RefCell<Option<ThreadExitSignal>> = const { RefCell::new(None) };
+    }
+
+    // Part 1: Direct Executor API on a 1-worker pool.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            dir.path().join("unwind_exec.db").to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let role = SessionRole {
+            name: "ada",
+            superuser: false,
+        };
+        let mut setup = db.session(role, "UTC", 1).unwrap();
+        assert_eq!(
+            setup
+                .simple_query("CREATE TABLE receipts(id int)", &mut Vec::new())
+                .unwrap(),
+            Flow::Done
+        );
+
+        let (wake_or_exit_tx, wake_or_exit_rx) = mpsc::channel();
+        let exit_tx = wake_or_exit_tx.clone();
+        let panic_once = AtomicBool::new(true);
+        let (second_entered_tx, second_entered_rx) = mpsc::channel();
+        let pool = Committer::with_runner(1, move |conn| {
+            if panic_once.swap(false, Ordering::SeqCst) {
+                WORKER_EXIT.with(|slot| {
+                    *slot.borrow_mut() = Some(ThreadExitSignal(exit_tx.clone()));
+                });
+                panic!("injected commit worker unwind");
+            }
+            let _ = second_entered_tx.send(());
+            conn.execute("COMMIT")
+        });
+
+        let mut first = db
+            .session(role, "UTC", 2)
+            .unwrap()
+            .with_committer(pool.clone());
+        let mut second = db.session(role, "UTC", 3).unwrap().with_committer(pool);
+
+        let mut out = Vec::new();
+        assert_eq!(first.simple_query("BEGIN", &mut out).unwrap(), Flow::Done);
+        assert_eq!(
+            first
+                .simple_query("INSERT INTO receipts(id) VALUES (1)", &mut out)
+                .unwrap(),
+            Flow::Done
+        );
+        out.clear();
+        assert_eq!(
+            first.simple_query("COMMIT", &mut out).unwrap(),
+            Flow::Committing
+        );
+
+        let waker: Waker = Arc::new(WakeSignal(wake_or_exit_tx)).into();
+        let mut cx = Context::from_waker(&waker);
+        let mut polled = first.poll_commit(&mut cx);
+        if polled.is_pending() {
+            wake_or_exit_rx.recv_timeout(GUARD_TIMEOUT).unwrap();
+            polled = first.poll_commit(&mut cx);
+        }
+        assert_eq!(
+            polled,
+            Poll::Ready(()),
+            "unwound worker must wake and resolve its pending commit slot"
+        );
+
+        assert_eq!(first.finish_commit(&mut out).unwrap(), Flow::Fatal);
+        let frames = decode_wire_frames(&out);
+        assert_eq!(
+            frames.len(),
+            1,
+            "expected single fatal error frame: {frames:?}"
+        );
+        assert_eq!(frames[0].0, b'E');
+        assert_eq!(error_severity(&frames[0].1), "FATAL");
+        assert_eq!(sqlstate(&frames[0].1), "XX000");
+
+        // Retired connection must refuse any further queries fatally rather than touching torn state.
+        let mut after = Vec::new();
+        assert_eq!(
+            first.simple_query("SELECT 1", &mut after).unwrap(),
+            Flow::Fatal
+        );
+        let after_frames = decode_wire_frames(&after);
+        assert_eq!(after_frames.len(), 1, "{after_frames:?}");
+        assert_eq!(after_frames[0].0, b'E');
+        assert_eq!(error_severity(&after_frames[0].1), "FATAL");
+
+        // Second healthy session on the exact same 1-worker pool must run and commit cleanly.
+        let mut out2 = Vec::new();
+        assert_eq!(second.simple_query("BEGIN", &mut out2).unwrap(), Flow::Done);
+        assert_eq!(
+            second
+                .simple_query("INSERT INTO receipts(id) VALUES (2)", &mut out2)
+                .unwrap(),
+            Flow::Done
+        );
+        out2.clear();
+        assert_eq!(
+            second.simple_query("COMMIT", &mut out2).unwrap(),
+            Flow::Committing
+        );
+        second_entered_rx
+            .recv_timeout(GUARD_TIMEOUT)
+            .expect("replacement worker must run healthy second commit");
+        let (tx2, rx2) = mpsc::channel();
+        let waker2: Waker = Arc::new(WakeSignal(tx2)).into();
+        let mut cx2 = Context::from_waker(&waker2);
+        while second.poll_commit(&mut cx2).is_pending() {
+            rx2.recv_timeout(GUARD_TIMEOUT).unwrap();
+        }
+        assert_eq!(second.finish_commit(&mut out2).unwrap(), Flow::Done);
+        assert_eq!(
+            decode_wire_frames(&out2),
+            vec![(b'C', b"COMMIT\0".to_vec())]
+        );
+
+        let mut verify = Vec::new();
+        assert_eq!(
+            setup
+                .simple_query("SELECT id FROM receipts WHERE id = 2", &mut verify)
+                .unwrap(),
+            Flow::Done
+        );
+        let verify_frames = decode_wire_frames(&verify);
+        assert_eq!(data_row_single_text(&verify_frames[1].1), "2");
+    }
+
+    // Part 2: Full TCP Listener on a 1-worker pool — unwound client gets FATAL XX000 + disconnect,
+    // and a new client commits and reads cleanly.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir
+            .path()
+            .join("unwind_tcp.db")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let should_panic = Arc::new(AtomicBool::new(false));
+        let panic_flag = Arc::clone(&should_panic);
+        let pool = Committer::with_runner(1, move |conn| {
+            if panic_flag.swap(false, Ordering::SeqCst) {
+                panic!("injected TCP commit worker unwind");
+            }
+            conn.execute("COMMIT")
+        });
+        let server = ServerHandle::start(db_path, u64::MAX, 2, Some(pool));
+
+        let mut doomed = PgClient::connect(server.addr, GUARD_TIMEOUT);
+        doomed.log_in();
+        assert_eq!(
+            doomed.query("CREATE TABLE ledger(id int)")[0],
+            (b'C', b"CREATE TABLE\0".to_vec())
+        );
+        assert_eq!(doomed.query("BEGIN")[0], (b'C', b"BEGIN\0".to_vec()));
+        assert_eq!(
+            doomed.query("INSERT INTO ledger(id) VALUES (1)")[0],
+            (b'C', b"INSERT 0 1\0".to_vec())
+        );
+
+        should_panic.store(true, Ordering::SeqCst);
+        doomed.send_query("COMMIT");
+        let fatal_msg = doomed
+            .recv()
+            .expect("client must receive FATAL ErrorResponse on worker unwind");
+        assert_eq!(fatal_msg.0, b'E');
+        assert_eq!(error_severity(&fatal_msg.1), "FATAL");
+        assert_eq!(sqlstate(&fatal_msg.1), "XX000");
+        assert_eq!(
+            doomed.recv(),
+            None,
+            "listener must close the retired connection with no ReadyForQuery"
+        );
+
+        let mut healthy = PgClient::connect(server.addr, GUARD_TIMEOUT);
+        healthy.log_in();
+        assert_eq!(
+            healthy.query("INSERT INTO ledger(id) VALUES (2)"),
+            vec![(b'C', b"INSERT 0 1\0".to_vec()), (b'Z', b"I".to_vec())]
+        );
+        let check = healthy.query("SELECT id FROM ledger WHERE id = 2");
+        assert_eq!(data_row_single_text(&check[1].1), "2");
+        server.stop();
+    }
+}
+
+/// Red-first (rev-w4d3a-codex P3): Calling public `finish_commit` while the in-flight commit is
+/// still `Pending` must preserve the slot and its registered `Waker`, write zero bytes, return
+/// `Flow::Committing`, and commit normally once the worker completes.
+#[test]
+fn premature_finish_commit_while_pending_preserves_in_flight_commit() {
+    use amphora::postgres::execute::SessionRole;
+    use amphora::postgres::session::{Flow, Statements};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(
+        dir.path().join("premature_finish.db").to_str().unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    let gate = CommitGate::new();
+    let role = SessionRole {
+        name: "ada",
+        superuser: false,
+    };
+    let mut observer = db.session(role, "UTC", 2).unwrap();
+    assert_eq!(
+        observer
+            .simple_query("CREATE TABLE receipts(id int)", &mut Vec::new())
+            .unwrap(),
+        Flow::Done
+    );
+
+    let mut executor = db
+        .session(role, "UTC", 1)
+        .unwrap()
+        .with_committer(gate.committer(1));
+    let (entered, release, finished) = gate.hold_next();
+
+    let mut out = Vec::new();
+    assert_eq!(
+        executor
+            .simple_query("INSERT INTO receipts(id) VALUES (7)", &mut out)
+            .unwrap(),
+        Flow::Committing
+    );
+    entered.recv_timeout(GUARD_TIMEOUT).unwrap();
+
+    // Register a real Waker via poll_commit while the worker is held.
+    let (woke_tx, woke_rx) = mpsc::channel();
+    let waker: Waker = Arc::new(WakeSignal(woke_tx)).into();
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(executor.poll_commit(&mut cx), Poll::Pending);
+
+    // Calling finish_commit prematurely must preserve the pending slot and write nothing.
+    let early_flow = executor.finish_commit(&mut out).unwrap();
+    assert_eq!(early_flow, Flow::Committing);
+    assert!(
+        out.is_empty(),
+        "premature finish_commit must emit zero bytes"
+    );
+
+    // Release the worker; the previously registered Waker must fire cleanly.
+    release.send(()).unwrap();
+    finished.recv_timeout(GUARD_TIMEOUT).unwrap();
+    woke_rx
+        .recv_timeout(GUARD_TIMEOUT)
+        .expect("premature finish_commit must preserve registered waker");
+    assert_eq!(executor.poll_commit(&mut cx), Poll::Ready(()));
+
+    assert_eq!(executor.finish_commit(&mut out).unwrap(), Flow::Done);
+    assert_eq!(
+        decode_wire_frames(&out),
+        vec![(b'C', b"INSERT 0 1\0".to_vec())]
+    );
+
+    let mut observed = Vec::new();
+    assert_eq!(
+        observer
+            .simple_query("SELECT count(*) FROM receipts", &mut observed)
+            .unwrap(),
+        Flow::Done
+    );
+    let rows = decode_wire_frames(&observed);
+    assert_eq!(data_row_single_text(&rows[1].1), "1");
+}

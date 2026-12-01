@@ -119,12 +119,12 @@ impl Database {
 /// The session's `search_path` (its role's schema, then `public`), its catalogs read from the engine's
 /// schema through `pg_class` and `pg_attribute` (section 9).
 struct Catalog {
-    conn: Arc<Connection>,
+    conn: Option<Arc<Connection>>,
 }
 
 impl Catalog {
     fn rows(&self, sql: &str, binds: &[Value]) -> Option<Vec<Vec<Value>>> {
-        let mut statement = self.conn.prepare(sql).ok()?;
+        let mut statement = self.conn.as_ref()?.prepare(sql).ok()?;
         for (at, value) in binds.iter().enumerate() {
             statement
                 .bind_at(NonZero::new(at.checked_add(1)?)?, value.clone())
@@ -295,11 +295,21 @@ pub(super) enum Block {
 /// Function executed on a worker thread to commit a connection's open transaction.
 type CommitRunner = Arc<dyn Fn(&Arc<Connection>) -> Result<(), LimboError> + Send + Sync>;
 
+enum CommitOutcome {
+    /// Worker finished the commit (and rolled back on clean error if still open).
+    Completed(Result<(), LimboError>),
+    /// Worker unwound while executing this commit; the connection is retired and the commit's
+    /// durability outcome is unknown.
+    WorkerUnwound,
+    /// Queued commit could not run because no commit worker survived and replacement spawn failed.
+    NoWorker(String),
+}
+
 enum SlotState {
     /// Queued or running on a commit worker; `waker` is woken upon completion.
     Pending { waker: Option<Waker> },
-    /// Worker finished the commit (and rolled back on error if still open).
-    Ready(Result<(), LimboError>),
+    /// Terminal outcome published by a worker or pool failure handler.
+    Ready(CommitOutcome),
     /// Executor dropped before consuming the result; worker drops `conn` without waking.
     Abandoned,
 }
@@ -319,6 +329,7 @@ struct PoolState {
 struct PoolShared {
     state: Mutex<PoolState>,
     condvar: Condvar,
+    handles: Mutex<Vec<thread::JoinHandle<()>>>,
     runner: CommitRunner,
     capacity: usize,
     max_workers: usize,
@@ -326,22 +337,34 @@ struct PoolShared {
 
 struct CommitPoolInner {
     shared: Arc<PoolShared>,
-    handles: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl Drop for CommitPoolInner {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.shared.state.lock() {
+        {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             guard.closed = true;
         }
         self.shared.condvar.notify_all();
-        let handles = self
-            .handles
-            .lock()
-            .map(|mut guard| std::mem::take(&mut *guard))
-            .unwrap_or_default();
-        for handle in handles {
-            let _ = handle.join();
+        loop {
+            let handles = {
+                let mut guard = self
+                    .shared
+                    .handles
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            if handles.is_empty() {
+                break;
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -376,19 +399,17 @@ impl Committer {
                 closed: false,
             }),
             condvar: Condvar::new(),
+            handles: Mutex::new(Vec::new()),
             runner: Arc::new(runner),
             capacity,
             max_workers,
         });
-        Self(Arc::new(CommitPoolInner {
-            shared,
-            handles: Mutex::new(Vec::new()),
-        }))
+        Self(Arc::new(CommitPoolInner { shared }))
     }
 
     fn submit(&self, conn: Arc<Connection>) -> Result<PendingCommit, PgError> {
         let slot = Arc::new(Mutex::new(SlotState::Pending { waker: None }));
-        let need_spawn = {
+        {
             let mut guard = self
                 .0
                 .shared
@@ -411,86 +432,173 @@ impl Committer {
                 conn,
                 slot: Arc::clone(&slot),
             });
-            guard.queue.len() > guard.idle && guard.spawned < self.0.shared.max_workers
-        };
-        if need_spawn {
-            self.ensure_worker(&slot)?;
         }
+        self.0.shared.spawn_worker_if_needed(Some(&slot))?;
         self.0.shared.condvar.notify_one();
         Ok(PendingCommit { slot })
     }
+}
 
-    fn ensure_worker(&self, slot: &Arc<Mutex<SlotState>>) -> Result<(), PgError> {
-        let mut handles = self
-            .0
-            .handles
-            .lock()
-            .map_err(|_| internal("commit worker list lock was poisoned"))?;
+impl PoolShared {
+    /// Reserves a worker slot under `state` if queued work needs another worker and spawns
+    /// outside the lock. If spawning fails while zero workers remain alive, removes `caller_slot`
+    /// (returning an error to the caller) and fails all other queued slots with `NoWorker`.
+    fn spawn_worker_if_needed(
+        self: &Arc<Self>,
+        caller_slot: Option<&Arc<Mutex<SlotState>>>,
+    ) -> Result<(), PgError> {
         let should_spawn = {
-            let guard = self
-                .0
-                .shared
-                .state
-                .lock()
-                .map_err(|_| internal("commit pool lock was poisoned"))?;
-            !guard.closed
-                && guard.queue.len() > guard.idle
-                && guard.spawned < self.0.shared.max_workers
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !guard.closed && guard.queue.len() > guard.idle && guard.spawned < self.max_workers {
+                guard.spawned = guard.spawned.saturating_add(1);
+                true
+            } else {
+                false
+            }
         };
         if !should_spawn {
             return Ok(());
         }
-        let shared = Arc::clone(&self.0.shared);
+        let shared = Arc::clone(self);
         match thread::Builder::new()
             .name("amphora-pg-commit".to_owned())
-            .spawn(move || commit_worker_loop(&shared))
+            .spawn(move || commit_worker_loop(shared))
         {
             Ok(handle) => {
-                if let Ok(mut guard) = self.0.shared.state.lock() {
-                    guard.spawned = guard.spawned.saturating_add(1);
-                }
-                handles.push(handle);
+                self.record_handle(handle);
+                self.condvar.notify_one();
                 Ok(())
             }
             Err(error) => {
-                let mut guard = self
-                    .0
-                    .shared
-                    .state
-                    .lock()
-                    .map_err(|_| internal("commit pool lock was poisoned"))?;
-                if guard.spawned == 0 {
-                    if let Some(pos) = guard
-                        .queue
-                        .iter()
-                        .position(|job| Arc::ptr_eq(&job.slot, slot))
-                    {
-                        guard.queue.remove(pos);
+                let (remaining, orphaned) = {
+                    let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.spawned = guard.spawned.saturating_sub(1);
+                    if guard.spawned == 0 {
+                        if let Some(slot) = caller_slot
+                            && let Some(pos) = guard
+                                .queue
+                                .iter()
+                                .position(|job| Arc::ptr_eq(&job.slot, slot))
+                        {
+                            guard.queue.remove(pos);
+                        }
+                        (0, std::mem::take(&mut guard.queue))
+                    } else {
+                        (guard.spawned, VecDeque::new())
                     }
-                    return Err(PgError::error(
-                        SqlState::OUT_OF_MEMORY,
-                        format!("could not spawn commit worker: {error}"),
-                    ));
+                };
+                let reason = format!("could not spawn commit worker: {error}");
+                for job in orphaned {
+                    drop(job.conn);
+                    publish_outcome(&job.slot, CommitOutcome::NoWorker(reason.clone()));
                 }
-                tracing::warn!(
-                    target: "amphora.postgres.execute",
-                    event = "commit_worker_spawn_failed",
-                    spawned = guard.spawned,
-                    %error,
-                    "existing commit workers will drain queued commits"
-                );
+                if remaining == 0 {
+                    if caller_slot.is_some() {
+                        return Err(PgError::error(SqlState::OUT_OF_MEMORY, reason));
+                    }
+                    tracing::error!(
+                        target: "amphora.postgres.execute",
+                        event = "commit_worker_replacement_failed",
+                        %error,
+                        "no commit workers remain alive; queued commits failed"
+                    );
+                } else {
+                    tracing::warn!(
+                        target: "amphora.postgres.execute",
+                        event = "commit_worker_spawn_failed",
+                        spawned = remaining,
+                        %error,
+                        "existing commit workers will drain queued commits"
+                    );
+                }
                 Ok(())
             }
         }
     }
+
+    fn record_handle(&self, handle: thread::JoinHandle<()>) {
+        let current = thread::current().id();
+        let finished = {
+            let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut done = Vec::new();
+            let mut live = Vec::with_capacity(handles.len().saturating_add(1));
+            for existing in handles.drain(..) {
+                if existing.is_finished() && existing.thread().id() != current {
+                    done.push(existing);
+                } else {
+                    live.push(existing);
+                }
+            }
+            live.push(handle);
+            *handles = live;
+            done
+        };
+        for existing in finished {
+            let _ = existing.join();
+        }
+    }
 }
 
-fn commit_worker_loop(shared: &Arc<PoolShared>) {
+/// RAII guard for a commit worker thread: decrements `spawned` on normal exit or unwind and
+/// spawns a replacement worker (or fails queued commits) so subsequent submissions never hang.
+struct WorkerGuard {
+    shared: Arc<PoolShared>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let orphaned = {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.spawned = guard.spawned.saturating_sub(1);
+            if guard.closed && guard.spawned == 0 {
+                std::mem::take(&mut guard.queue)
+            } else {
+                VecDeque::new()
+            }
+        };
+        for job in orphaned {
+            drop(job.conn);
+            publish_outcome(
+                &job.slot,
+                CommitOutcome::NoWorker("commit pool is shutting down".to_owned()),
+            );
+        }
+        let _ = self.shared.spawn_worker_if_needed(None);
+    }
+}
+
+/// RAII guard for an active commit job: on runner unwind, releases the worker's `Arc<Connection>`
+/// without touching torn state, publishes `CommitOutcome::WorkerUnwound`, and wakes its waiter.
+struct ActiveJob {
+    conn: Option<Arc<Connection>>,
+    slot: Option<Arc<Mutex<SlotState>>>,
+}
+
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        drop(self.conn.take());
+        if let Some(slot) = self.slot.take() {
+            tracing::error!(
+                target: "amphora.postgres.execute",
+                event = "commit_worker_unwound",
+                "commit worker unwound; retiring connection with unknown commit outcome"
+            );
+            publish_outcome(&slot, CommitOutcome::WorkerUnwound);
+        }
+    }
+}
+
+fn commit_worker_loop(shared: Arc<PoolShared>) {
+    let _worker = WorkerGuard {
+        shared: Arc::clone(&shared),
+    };
     loop {
         let job = {
-            let Ok(mut guard) = shared.state.lock() else {
-                return;
-            };
+            let mut guard = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if let Some(job) = guard.queue.pop_front() {
                     break job;
@@ -499,10 +607,10 @@ fn commit_worker_loop(shared: &Arc<PoolShared>) {
                     return;
                 }
                 guard.idle = guard.idle.saturating_add(1);
-                let Ok(next) = shared.condvar.wait(guard) else {
-                    return;
-                };
-                guard = next;
+                guard = shared
+                    .condvar
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
                 guard.idle = guard.idle.saturating_sub(1);
             }
         };
@@ -511,13 +619,18 @@ fn commit_worker_loop(shared: &Arc<PoolShared>) {
 }
 
 fn run_commit_job(runner: &CommitRunner, job: CommitJob) {
-    let abandoned_before_start = match job.slot.lock() {
+    let mut active = ActiveJob {
+        conn: Some(job.conn),
+        slot: Some(job.slot),
+    };
+    let abandoned_before_start = active.slot.as_ref().is_none_or(|slot| match slot.lock() {
         Ok(guard) => matches!(*guard, SlotState::Abandoned),
         Err(_) => true,
-    };
+    });
     if abandoned_before_start {
-        if !job.conn.get_auto_commit()
-            && let Err(error) = job.conn.execute("ROLLBACK")
+        if let Some(conn) = active.conn.take()
+            && !conn.get_auto_commit()
+            && let Err(error) = conn.execute("ROLLBACK")
         {
             tracing::warn!(
                 target: "amphora.postgres.execute",
@@ -525,25 +638,40 @@ fn run_commit_job(runner: &CommitRunner, job: CommitJob) {
                 %error
             );
         }
+        active.slot = None;
         return;
     }
-    let result = runner(&job.conn);
-    if result.is_err()
-        && !job.conn.get_auto_commit()
-        && let Err(error) = job.conn.execute("ROLLBACK")
-    {
-        tracing::warn!(
-            target: "amphora.postgres.execute",
-            event = "rollback_failed",
-            %error
-        );
+    let result = match active.conn.as_ref() {
+        Some(conn) => runner(conn),
+        None => Err(LimboError::InternalError(
+            "commit job missing connection".to_owned(),
+        )),
+    };
+    if let Some(conn) = active.conn.take() {
+        if result.is_err()
+            && !conn.get_auto_commit()
+            && let Err(error) = conn.execute("ROLLBACK")
+        {
+            tracing::warn!(
+                target: "amphora.postgres.execute",
+                event = "rollback_failed",
+                %error
+            );
+        }
+        // Release the worker's `Arc<Connection>` before publishing completion and waking the session.
+        drop(conn);
     }
-    // Release the worker's `Arc<Connection>` before publishing completion and waking the session.
-    drop(job.conn);
-    let waker = match job.slot.lock() {
-        Ok(mut guard) => match std::mem::replace(&mut *guard, SlotState::Abandoned) {
+    if let Some(slot) = active.slot.take() {
+        publish_outcome(&slot, CommitOutcome::Completed(result));
+    }
+}
+
+fn publish_outcome(slot: &Arc<Mutex<SlotState>>, outcome: CommitOutcome) {
+    let waker = {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        match std::mem::replace(&mut *guard, SlotState::Abandoned) {
             SlotState::Pending { waker } => {
-                *guard = SlotState::Ready(result);
+                *guard = SlotState::Ready(outcome);
                 waker
             }
             SlotState::Abandoned => None,
@@ -551,8 +679,7 @@ fn run_commit_job(runner: &CommitRunner, job: CommitJob) {
                 *guard = SlotState::Ready(prev);
                 None
             }
-        },
-        Err(_) => None,
+        }
     };
     if let Some(waker) = waker {
         waker.wake();
@@ -580,16 +707,19 @@ impl PendingCommit {
         }
     }
 
-    fn take(self) -> Result<(), PgError> {
-        let mut guard = self
-            .slot
-            .lock()
-            .map_err(|_| internal("commit state lock was poisoned"))?;
-        match std::mem::replace(&mut *guard, SlotState::Abandoned) {
-            SlotState::Ready(Ok(())) => Ok(()),
-            SlotState::Ready(Err(error)) => Err(engine(error)),
-            SlotState::Pending { .. } | SlotState::Abandoned => {
-                Err(internal("commit finished without a result"))
+    fn try_take(&mut self) -> Poll<Result<CommitOutcome, PgError>> {
+        let Ok(mut guard) = self.slot.lock() else {
+            return Poll::Ready(Err(internal("commit state lock was poisoned")));
+        };
+        match &*guard {
+            SlotState::Pending { .. } => Poll::Pending,
+            SlotState::Ready(_) | SlotState::Abandoned => {
+                match std::mem::replace(&mut *guard, SlotState::Abandoned) {
+                    SlotState::Ready(outcome) => Poll::Ready(Ok(outcome)),
+                    SlotState::Pending { .. } | SlotState::Abandoned => {
+                        Poll::Ready(Err(internal("commit finished without a result")))
+                    }
+                }
             }
         }
     }
@@ -617,8 +747,9 @@ enum AfterCommit {
         tag: String,
         keyed_index: Option<String>,
     },
-    /// Implicit block commit at the end of a Simple Query.
-    QueryEnd,
+    /// Implicit block commit at the end of a Simple Query, carrying any deferred `CommandComplete`
+    /// frame (such as final-command `COPY N`) emitted only on commit success.
+    QueryEnd { deferred: Vec<u8> },
     /// Explicit `COMMIT` (or utility) inside an Extended Query `Execute`.
     Execute {
         tag: String,
@@ -636,7 +767,7 @@ struct Committing {
 /// A session's statements run on `conn`, in the search path of `role`, under `time_zone`. `clock` gives
 /// the statement's start, in microseconds from 2000-01-01 UTC.
 pub struct Executor {
-    conn: Arc<Connection>,
+    conn: Option<Arc<Connection>>,
     catalog: Catalog,
     path: SearchPath,
     time_zone: TimeZone,
@@ -761,13 +892,13 @@ impl Executor {
         clock: Box<dyn Fn() -> i64>,
     ) -> Self {
         let catalog = Catalog {
-            conn: Arc::clone(&conn),
+            conn: Some(Arc::clone(&conn)),
         };
         let path = SearchPath::new(&["$user", "public"], role, None, |name| {
             catalog.namespace(name)
         });
         Self {
-            conn,
+            conn: Some(conn),
             catalog,
             path,
             time_zone,
@@ -793,6 +924,24 @@ impl Executor {
             fresh: BTreeSet::new(),
         }
         .at_level(Level::ReadCommitted)
+    }
+
+    fn conn(&self) -> Result<&Arc<Connection>, PgError> {
+        self.conn.as_ref().ok_or_else(retired_connection_error)
+    }
+
+    /// Drops the backend engine connection and session state without touching torn connection state
+    /// after a commit worker unwind.
+    fn retire(&mut self) {
+        self.block = Block::None;
+        self.portals.clear();
+        self.fresh.clear();
+        self.settings.rollback();
+        self.stopped = None;
+        self.copying = None;
+        self.committing = None;
+        self.catalog.conn = None;
+        self.conn = None;
     }
 
     /// The executor whose prepared statements and portals are charged to `budget`, as its session is.
@@ -853,8 +1002,9 @@ impl Executor {
     /// The engine's transaction of the messages since the last Sync, begun before the first of them
     /// that changes anything: what they change is kept at Sync or not at all.
     pub(super) fn ensure_transaction(&self) -> Result<(), PgError> {
-        if matches!(self.block, Block::Started | Block::Implicit) && self.conn.get_auto_commit() {
-            self.conn.execute("BEGIN").map_err(engine)?;
+        let conn = self.conn()?;
+        if matches!(self.block, Block::Started | Block::Implicit) && conn.get_auto_commit() {
+            conn.execute("BEGIN").map_err(engine)?;
         }
         Ok(())
     }
@@ -862,7 +1012,7 @@ impl Executor {
     /// `GetTransactionSnapshot` (src/backend/utils/time/snapmgr.c): the statement's, under READ COMMITTED.
     pub(super) fn take_snapshot(&mut self) -> Result<(), PgError> {
         self.queried = true;
-        self.conn.renew_snapshot().map_err(engine)
+        self.conn()?.renew_snapshot().map_err(engine)
     }
 
     fn at_level(mut self, level: Level) -> Self {
@@ -873,7 +1023,9 @@ impl Executor {
     /// The level of the transactions begun from now on.
     fn set_level(&mut self, level: Level) {
         self.level = level;
-        self.conn.set_isolation(level);
+        if let Some(conn) = &self.conn {
+            conn.set_isolation(level);
+        }
     }
 
     pub(super) fn statement(
@@ -960,7 +1112,7 @@ impl Executor {
             }
             return Err(Stop::copy(self.copy_begin(sql, tree, id, out)?));
         }
-        if self.block != Block::None || !self.conn.get_auto_commit() {
+        if self.block != Block::None || !self.conn()?.get_auto_commit() {
             self.take_snapshot()?;
         }
         let now = if self.block == Block::None {
@@ -1012,7 +1164,7 @@ impl Executor {
         let own = self.block == Block::None
             && (utility.sql.len() > 1 || (self.committer.is_some() && !utility.sql.is_empty()));
         if own {
-            self.conn.execute("BEGIN").map_err(engine)?;
+            self.conn()?.execute("BEGIN").map_err(engine)?;
         }
         let mut ran = Ok(());
         for sql in &utility.sql {
@@ -1026,18 +1178,22 @@ impl Executor {
             Effect::None | Effect::Created(_) | Effect::Emptied(_) => None,
         };
         if own && ran.is_ok() {
-            if self.committer.is_some() && !self.conn.get_auto_commit() {
+            let conn = self.conn()?;
+            if self.committer.is_some() && !conn.get_auto_commit() {
                 return Err(Stop::Commit {
                     tag: utility.tag.to_owned(),
                     keyed_index,
                 });
             }
-            ran = self.conn.execute("COMMIT").map_err(engine);
+            ran = conn.execute("COMMIT").map_err(engine);
         }
         if let Err(error) = ran {
-            if own && !self.conn.get_auto_commit() {
+            if own
+                && let Some(conn) = &self.conn
+                && !conn.get_auto_commit()
+            {
                 // A refused ROLLBACK has nothing more to undo: the engine's own refusal is logged.
-                if let Err(error) = self.conn.execute("ROLLBACK") {
+                if let Err(error) = conn.execute("ROLLBACK") {
                     tracing::warn!(target: "amphora.postgres.execute", event = "rollback_failed", %error);
                 }
             }
@@ -1070,12 +1226,12 @@ impl Executor {
 
     /// A statement of the engine's for a COPY's rows.
     pub(super) fn prepare(&self, sql: &str) -> Result<Statement, PgError> {
-        self.conn.prepare(sql).map_err(engine)
+        self.conn()?.prepare(sql).map_err(engine)
     }
 
     /// Commits the transaction a COPY began for itself.
     pub(super) fn conn_commit(&mut self) -> Result<(), PgError> {
-        let result = self.conn.execute("COMMIT").map_err(engine);
+        let result = self.conn()?.execute("COMMIT").map_err(engine);
         if result.is_err() {
             self.abandon();
         }
@@ -1087,10 +1243,11 @@ impl Executor {
     /// builds beside a commit that adds rows to the table would lack them, and is refused `40001`.
     fn change_schema(&self, sql: &str) -> Result<(), PgError> {
         // A transaction the statement begins, and one already open.
-        self.conn.set_isolation(Level::Serializable);
-        self.conn.validate_fully();
-        let result = self.conn.execute(sql).map_err(engine);
-        self.conn.set_isolation(self.level);
+        let conn = self.conn()?;
+        conn.set_isolation(Level::Serializable);
+        conn.validate_fully();
+        let result = conn.execute(sql).map_err(engine);
+        conn.set_isolation(self.level);
         result
     }
 
@@ -1112,11 +1269,9 @@ impl Executor {
                 complete(out, &format!("SELECT {}", rows.len()))?;
             }
             Command::Update | Command::Insert => {
-                if self.block == Block::None
-                    && self.committer.is_some()
-                    && self.conn.get_auto_commit()
-                {
-                    self.conn.execute("BEGIN").map_err(engine)?;
+                let conn = self.conn()?;
+                if self.block == Block::None && self.committer.is_some() && conn.get_auto_commit() {
+                    conn.execute("BEGIN").map_err(engine)?;
                 }
                 let running = self.begin_change(command, lowered)?;
                 self.change(running, out)?;
@@ -1131,9 +1286,10 @@ impl Executor {
         command: Command,
         lowered: Lowered,
     ) -> Result<Box<Running>, PgError> {
-        let in_block = !self.conn.get_auto_commit();
+        let conn = self.conn()?;
+        let in_block = !conn.get_auto_commit();
         if in_block {
-            self.conn.open_statement().map_err(engine)?;
+            conn.open_statement().map_err(engine)?;
         }
         match self.prepared(&lowered) {
             Ok(statement) => Ok(Box::new(Running {
@@ -1144,7 +1300,7 @@ impl Executor {
             })),
             Err(error) => {
                 if in_block {
-                    self.conn.close_statement(true).map_err(engine)?;
+                    conn.close_statement(true).map_err(engine)?;
                 }
                 Err(engine(error))
             }
@@ -1159,11 +1315,12 @@ impl Executor {
     /// snapshot under READ COMMITTED. Each turn of the loop follows a commit another session made
     /// since the last, so it ends with them.
     pub(super) fn change(&self, mut running: Box<Running>, out: &mut Vec<u8>) -> Result<(), Stop> {
+        let conn = self.conn()?;
         loop {
             let error = match self.step(&mut running.statement) {
                 Ok(Ran::Done(changed)) => {
                     if running.in_block {
-                        self.conn.close_statement(false).map_err(engine)?;
+                        conn.close_statement(false).map_err(engine)?;
                     }
                     let tag = match running.command {
                         Command::Insert => format!("INSERT 0 {changed}"),
@@ -1172,7 +1329,7 @@ impl Executor {
                     drop(running);
                     if self.block == Block::None
                         && self.committer.is_some()
-                        && !self.conn.get_auto_commit()
+                        && !conn.get_auto_commit()
                     {
                         return Err(Stop::Commit {
                             tag,
@@ -1198,7 +1355,7 @@ impl Executor {
                     });
                 }
                 LimboError::RowTaken(None) if self.level.statement_snapshots() => {
-                    self.conn.renew_snapshot().map_err(engine)?;
+                    conn.renew_snapshot().map_err(engine)?;
                     running = self.begin_change(command, lowered)?;
                 }
                 error => return Err(engine(error).into()),
@@ -1216,7 +1373,7 @@ impl Executor {
         } = *running;
         drop(statement);
         if in_block {
-            self.conn.close_statement(true).map_err(engine)?;
+            self.conn()?.close_statement(true).map_err(engine)?;
         }
         Ok((command, lowered))
     }
@@ -1227,7 +1384,7 @@ impl Executor {
                 StepResult::Done => return Ok(Ran::Done(statement.n_change())),
                 StepResult::Row => {}
                 StepResult::Yield | StepResult::IO | StepResult::Sleep { .. } => {
-                    if let Some(holder) = self.conn.take_row_wait() {
+                    if let Some(holder) = self.conn.as_ref().and_then(|conn| conn.take_row_wait()) {
                         return Ok(Ran::Waits(holder));
                     }
                     statement.get_pager().io.step()?;
@@ -1239,7 +1396,12 @@ impl Executor {
     }
 
     pub(super) fn prepared(&self, lowered: &Lowered) -> Result<Statement, LimboError> {
-        let mut statement = self.conn.prepare(&lowered.sql)?;
+        let conn = self.conn.as_ref().ok_or_else(|| {
+            LimboError::InternalError(
+                "connection was retired after commit worker failure".to_owned(),
+            )
+        })?;
+        let mut statement = conn.prepare(&lowered.sql)?;
         for (at, (type_oid, value)) in lowered.binds.iter().enumerate() {
             let value = match value {
                 None => Value::Null,
@@ -1452,7 +1614,7 @@ impl Executor {
 
     /// Commits the block's transaction: one the engine refuses ends without its writes.
     fn commit(&mut self, out: &mut Vec<u8>) -> Result<(), Stop> {
-        if !self.conn.get_auto_commit() && self.committer.is_some() {
+        if !self.conn()?.get_auto_commit() && self.committer.is_some() {
             return Err(Stop::Commit {
                 tag: "COMMIT".to_owned(),
                 keyed_index: None,
@@ -1465,10 +1627,11 @@ impl Executor {
     /// Commits the transaction of a block synchronously and leaves it (used when no off-thread
     /// `Committer` is attached or no engine transaction is open).
     fn commit_block(&mut self) -> Result<(), PgError> {
-        let result = if self.conn.get_auto_commit() {
+        let conn = self.conn()?;
+        let result = if conn.get_auto_commit() {
             Ok(())
         } else {
-            self.conn.execute("COMMIT").map_err(engine)
+            conn.execute("COMMIT").map_err(engine)
         };
         if result.is_ok() {
             self.settings.commit();
@@ -1480,7 +1643,7 @@ impl Executor {
     pub(super) fn begin(&mut self) -> Result<(), PgError> {
         self.began = (self.clock)();
         self.queried = false;
-        self.conn.execute("BEGIN").map_err(engine)
+        self.conn()?.execute("BEGIN").map_err(engine)
     }
 
     /// Leaves the block, without the writes of the engine's transaction if one is open: its portals go
@@ -1498,9 +1661,11 @@ impl Executor {
     /// row of its go on.
     fn abandon(&mut self) {
         self.settings.rollback();
-        if !self.conn.get_auto_commit() {
+        if let Some(conn) = &self.conn
+            && !conn.get_auto_commit()
+        {
             // A refused ROLLBACK has nothing more to undo: the engine's own refusal is logged.
-            if let Err(error) = self.conn.execute("ROLLBACK") {
+            if let Err(error) = conn.execute("ROLLBACK") {
                 tracing::warn!(target: "amphora.postgres.execute", event = "rollback_failed", %error);
             }
         }
@@ -1547,7 +1712,7 @@ impl Executor {
             query.at = query.at.saturating_add(1);
         }
         if matches!(self.block, Block::Started | Block::Implicit) {
-            if !self.conn.get_auto_commit() && self.committer.is_some() {
+            if !self.conn()?.get_auto_commit() {
                 return Err(Stop::CommitEnd);
             }
             self.commit_block()?;
@@ -1591,7 +1756,9 @@ impl Executor {
             Err(Stop::CommitEnd) => {
                 self.committing = Some(Box::new(Committing {
                     state: CommitState::Queued,
-                    then: AfterCommit::QueryEnd,
+                    then: AfterCommit::QueryEnd {
+                        deferred: Vec::new(),
+                    },
                 }));
                 Ok(Flow::Committing)
             }
@@ -1658,14 +1825,18 @@ impl Executor {
             return Ok(Flow::Committing);
         }
         let Some(committer) = self.committer.clone() else {
-            let result = if self.conn.get_auto_commit() {
-                Ok(())
-            } else {
-                self.conn.execute("COMMIT").map_err(engine)
+            let result = match self.conn() {
+                Ok(conn) if conn.get_auto_commit() => Ok(()),
+                Ok(conn) => conn.execute("COMMIT").map_err(engine),
+                Err(error) => Err(error),
             };
             return self.fail_or_sync_complete(committing.then, result, out);
         };
-        match committer.submit(Arc::clone(&self.conn)) {
+        let conn = match self.conn() {
+            Ok(conn) => Arc::clone(conn),
+            Err(error) => return self.fail_commit(committing.then, error, out),
+        };
+        match committer.submit(conn) {
             Ok(pending) => {
                 committing.state = CommitState::InFlight(pending);
                 self.committing = Some(committing);
@@ -1689,7 +1860,7 @@ impl Executor {
                 self.refused(&error, out)?;
                 Ok(Flow::Done)
             }
-            AfterCommit::QueryEnd => {
+            AfterCommit::QueryEnd { .. } => {
                 self.refused(&error, out)?;
                 Ok(Flow::Done)
             }
@@ -1728,7 +1899,11 @@ impl Executor {
                 query.at = query.at.saturating_add(1);
                 self.run_query(query, None, out)
             }
-            AfterCommit::QueryEnd | AfterCommit::Sync => Ok(Flow::Done),
+            AfterCommit::QueryEnd { deferred } => {
+                out.extend_from_slice(&deferred);
+                Ok(Flow::Done)
+            }
+            AfterCommit::Sync => Ok(Flow::Done),
             AfterCommit::Execute { tag, .. } => {
                 complete(out, &tag)?;
                 self.pipelining = true;
@@ -1778,6 +1953,10 @@ impl Statements for Executor {
     }
 
     fn simple_query(&mut self, sql: &str, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        if self.conn.is_none() {
+            wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
         // drop_unnamed_stmt (postgres.c:1067), and the transaction of messages no Sync has ended.
         self.unnamed = None;
         if self.block == Block::Started {
@@ -1805,6 +1984,10 @@ impl Statements for Executor {
     }
 
     fn extended(&mut self, message: Message<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        if self.conn.is_none() {
+            wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
         let done = match message {
             Message::Execute { portal, max_rows } => {
                 let ran = self.execute(portal, max_rows, out);
@@ -1834,8 +2017,12 @@ impl Statements for Executor {
     }
 
     fn sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        if self.conn.is_none() {
+            wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
         if matches!(self.block, Block::Started | Block::Implicit) {
-            if !self.conn.get_auto_commit() && self.committer.is_some() {
+            if !self.conn()?.get_auto_commit() && self.committer.is_some() {
                 self.committing = Some(Box::new(Committing {
                     state: CommitState::Queued,
                     then: AfterCommit::Sync,
@@ -1854,9 +2041,37 @@ impl Statements for Executor {
     }
 
     fn copy(&mut self, message: Copy<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        if self.conn.is_none() {
+            wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
+        let defer_complete = matches!(message, Copy::Done)
+            && matches!(self.block, Block::Started | Block::Implicit)
+            && matches!(
+                self.copying.as_ref(),
+                Some((_, Then::Query(query)))
+                    if query.at.saturating_add(1) >= query.statements.len()
+            );
         // `copy_message` drops `CopyIn` (including its `insert: Statement`) before returning,
         // so `launch_commit` submits `conn` only once no local `Statement` remains alive.
-        let flow = self.copy_message(message, out)?;
+        let flow = if defer_complete {
+            let mut staged = Vec::new();
+            let flow = self.copy_message(message, &mut staged)?;
+            if flow == Flow::Committing {
+                if let Some(committing) = self.committing.as_deref_mut()
+                    && let AfterCommit::QueryEnd { deferred } = &mut committing.then
+                {
+                    *deferred = staged;
+                } else {
+                    out.extend_from_slice(&staged);
+                }
+            } else {
+                out.extend_from_slice(&staged);
+            }
+            flow
+        } else {
+            self.copy_message(message, out)?
+        };
         self.launch_commit(flow, out)
     }
 
@@ -1864,11 +2079,14 @@ impl Statements for Executor {
         let Some(holder) = self.stopped.as_ref().map(|stopped| stopped.holder) else {
             return Poll::Ready(());
         };
-        if let Some(waiter) = self.conn.transaction_id() {
+        let Some(conn) = &self.conn else {
+            return Poll::Ready(());
+        };
+        if let Some(waiter) = conn.transaction_id() {
             self.waiting
                 .change(|waiting| waiting.insert(waiter, self.process_id));
         }
-        match self.conn.wait_for(holder, cx.waker()) {
+        match conn.wait_for(holder, cx.waker()) {
             Ok(true) => Poll::Pending,
             Ok(false) => Poll::Ready(()),
             Err(error) => {
@@ -1886,7 +2104,10 @@ impl Statements for Executor {
         if self.committing.is_some() || self.stopped.is_none() {
             return false;
         }
-        let ring = self.conn.deadlock();
+        let Some(conn) = &self.conn else {
+            return false;
+        };
+        let ring = conn.deadlock();
         if ring.is_empty() {
             return false;
         }
@@ -1924,6 +2145,10 @@ impl Statements for Executor {
     }
 
     fn resume(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        if self.conn.is_none() {
+            wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
         self.stop_waiting();
         let Some(Stopped { work, running, .. }) = self.stopped.take() else {
             return Ok(Flow::Done);
@@ -1965,21 +2190,47 @@ impl Statements for Executor {
     }
 
     fn finish_commit(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
-        let Some(committing) = self.committing.take() else {
+        if self.conn.is_none() {
+            wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
+        let Some(mut committing) = self.committing.take() else {
             return Ok(Flow::Done);
         };
-        let result = match committing.state {
-            CommitState::InFlight(pending) => pending.take(),
-            CommitState::Queued => {
-                if self.conn.get_auto_commit() {
-                    Ok(())
-                } else {
-                    self.conn.execute("COMMIT").map_err(engine)
+        let outcome = match &mut committing.state {
+            CommitState::InFlight(pending) => match pending.try_take() {
+                Poll::Pending => {
+                    self.committing = Some(committing);
+                    return Ok(Flow::Committing);
                 }
+                Poll::Ready(outcome) => outcome,
+            },
+            CommitState::Queued => {
+                let result = match self.conn() {
+                    Ok(conn) if conn.get_auto_commit() => Ok(()),
+                    Ok(conn) => conn.execute("COMMIT"),
+                    Err(error) => return self.fail_commit(committing.then, error, out),
+                };
+                Ok(CommitOutcome::Completed(result))
             }
         };
-        let flow = match result {
-            Ok(()) => self.succeed_commit(committing.then, out)?,
+        let flow = match outcome {
+            Ok(CommitOutcome::Completed(Ok(()))) => self.succeed_commit(committing.then, out)?,
+            Ok(CommitOutcome::Completed(Err(error))) => {
+                return self.fail_commit(committing.then, engine(error), out);
+            }
+            Ok(CommitOutcome::NoWorker(reason)) => {
+                return self.fail_commit(
+                    committing.then,
+                    PgError::error(SqlState::OUT_OF_MEMORY, reason),
+                    out,
+                );
+            }
+            Ok(CommitOutcome::WorkerUnwound) => {
+                self.retire();
+                wire::error_response(out, &retired_connection_error())?;
+                return Ok(Flow::Fatal);
+            }
             Err(error) => return self.fail_commit(committing.then, error, out),
         };
         self.launch_commit(flow, out)
@@ -1989,11 +2240,20 @@ impl Statements for Executor {
 impl Executor {
     /// The session waits no more: its wait is over, or refused.
     fn stop_waiting(&self) {
-        if let Some(waiter) = self.conn.transaction_id() {
-            self.conn.stop_waiting();
+        if let Some(conn) = &self.conn
+            && let Some(waiter) = conn.transaction_id()
+        {
+            conn.stop_waiting();
             self.waiting.change(|waiting| waiting.remove(&waiter));
         }
     }
+}
+
+fn retired_connection_error() -> PgError {
+    PgError::fatal(
+        SqlState::INTERNAL_ERROR,
+        "commit worker terminated unexpectedly; connection retired with unknown commit outcome",
+    )
 }
 
 fn map_utility_error(error: PgError, keyed_index: Option<&str>) -> PgError {
@@ -2239,6 +2499,77 @@ mod tests {
         // Dropping p1 while in-flight marks its slot Abandoned; dropping committer joins cleanly.
         drop(p1);
         release_tx.send(()).unwrap();
+        drop(committer);
+    }
+
+    struct NotifyWaker(mpsc::Sender<()>);
+
+    impl std::task::Wake for NotifyWaker {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[test]
+    fn committer_replaces_unwound_worker_for_already_queued_commit_and_bounds_handles() {
+        let (_dir, conn1) = test_conn();
+        let (_dir2, conn2) = test_conn();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered = Mutex::new(Some(entered_tx));
+        let release = Mutex::new(Some(release_rx));
+        let panic_once = std::sync::atomic::AtomicBool::new(true);
+
+        // `max_connections = 1`: 1 worker, 1 queue slot.
+        let committer = Committer::with_runner(1, move |c| {
+            if let Some(tx) = entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            if panic_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                panic!("simulated worker unwind with queued peer");
+            }
+            c.execute("COMMIT")
+        });
+
+        conn1.execute("BEGIN").unwrap();
+        let mut p1 = committer.submit(Arc::clone(&conn1)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Queue Job 2 while Worker 1 is still blocked inside Job 1.
+        conn2.execute("BEGIN").unwrap();
+        let mut p2 = committer.submit(Arc::clone(&conn2)).unwrap();
+
+        let (w1_tx, w1_rx) = mpsc::channel();
+        let w1: Waker = Arc::new(NotifyWaker(w1_tx)).into();
+        let mut cx1 = Context::from_waker(&w1);
+        assert_eq!(p1.poll(&mut cx1), Poll::Pending);
+
+        let (w2_tx, w2_rx) = mpsc::channel();
+        let w2: Waker = Arc::new(NotifyWaker(w2_tx)).into();
+        let mut cx2 = Context::from_waker(&w2);
+        assert_eq!(p2.poll(&mut cx2), Poll::Pending);
+
+        // Release Job 1 so Worker 1 unwinds. Job 1 must wake with WorkerUnwound AND WorkerGuard
+        // must spawn a replacement worker that drains already-queued Job 2 with zero new submits.
+        release_tx.send(()).unwrap();
+        w1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            p1.try_take(),
+            Poll::Ready(Ok(CommitOutcome::WorkerUnwound))
+        ));
+
+        w2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            p2.try_take(),
+            Poll::Ready(Ok(CommitOutcome::Completed(Ok(()))))
+        ));
+        assert!(
+            committer.0.shared.handles.lock().unwrap().len() <= 2,
+            "finished worker handles must be reaped rather than growing unbounded"
+        );
         drop(committer);
     }
 }
