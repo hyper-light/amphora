@@ -947,58 +947,98 @@ mod buffer_tests {
     }
 }
 
-/// A cache for temporary or any additional `Buffer` allocations beyond
-/// what the `BufferPool` has room for, or for use before the pool is
-/// fully initialized.
+/// The last heap buffer of a page, and of a log frame, a thread let go of, for its next temporary
+/// of that size (`Buffer::new_temporary`) beyond what the `BufferPool` has room for, or before the
+/// pool is initialized. One a size (W3E-2, `AC-MB.1.2`): a thread makes and drops its temporaries
+/// an I/O at a time, so the one it just dropped serves the next without the allocator; more were
+/// never handed out again, only kept, up to 256 a size a thread (2.25 MiB a thread at 4 KiB pages),
+/// a burst being the allocator's to serve from its own bounded per-thread caches.
 pub(crate) struct TempBufferCache {
     /// The `[Database::page_size]` at the time the cache is initiated.
     page_size: usize,
-    /// Cache of buffers of size `self.page_size`.
-    page_buffers: Vec<BufferData>,
-    /// Cache of buffers of size `self.page_size` + WAL_FRAME_HEADER_SIZE.
-    wal_frame_buffers: Vec<BufferData>,
-    /// Maximum number of buffers that will live in each cache.
-    max_cached: usize,
+    /// A buffer of `self.page_size` bytes.
+    page_buffer: Option<BufferData>,
+    /// A buffer of `self.page_size` + `WAL_FRAME_HEADER_SIZE` bytes.
+    wal_frame_buffer: Option<BufferData>,
 }
 
 impl TempBufferCache {
-    const DEFAULT_MAX_CACHE_SIZE: usize = 256;
-
     fn new() -> Self {
         Self {
             page_size: BufferPool::DEFAULT_PAGE_SIZE,
-            page_buffers: Vec::with_capacity(8),
-            wal_frame_buffers: Vec::with_capacity(8),
-            max_cached: Self::DEFAULT_MAX_CACHE_SIZE,
+            page_buffer: None,
+            wal_frame_buffer: None,
         }
     }
 
     /// If the `[Database::page_size]` is set, any temporary buffers that might
     /// exist prior need to be cleared and new `page_size` needs to be saved.
     pub fn reinit_cache(&mut self, page_size: usize) {
-        self.page_buffers.clear();
-        self.wal_frame_buffers.clear();
+        self.page_buffer = None;
+        self.wal_frame_buffer = None;
         self.page_size = page_size;
     }
 
-    fn get_buffer(&mut self, size: usize) -> Option<BufferData> {
-        match size {
-            sz if sz == self.page_size => self.page_buffers.pop(),
-            sz if sz == (self.page_size + WAL_FRAME_HEADER_SIZE) => self.wal_frame_buffers.pop(),
-            _ => None,
+    /// The slot for buffers of `len` bytes, if it keeps one.
+    fn slot(&mut self, len: usize) -> Option<&mut Option<BufferData>> {
+        if len == self.page_size {
+            Some(&mut self.page_buffer)
+        } else if Some(len) == self.page_size.checked_add(WAL_FRAME_HEADER_SIZE) {
+            Some(&mut self.wal_frame_buffer)
+        } else {
+            None
         }
     }
 
+    fn get_buffer(&mut self, size: usize) -> Option<BufferData> {
+        self.slot(size)?.take()
+    }
+
     fn return_buffer(&mut self, buff: BufferData, len: usize) {
-        let sz = self.page_size;
-        let cache = match len {
-            n if n.eq(&sz) => &mut self.page_buffers,
-            n if n.eq(&(sz + WAL_FRAME_HEADER_SIZE)) => &mut self.wal_frame_buffers,
-            _ => return,
-        };
-        if self.max_cached > cache.len() {
-            cache.push(buff);
+        if let Some(slot) = self.slot(len) {
+            slot.get_or_insert(buff);
         }
+    }
+
+    /// Bytes of the buffers kept.
+    #[cfg(all(test, not(shuttle)))]
+    fn held_bytes(&self) -> usize {
+        [&self.page_buffer, &self.wal_frame_buffer]
+            .into_iter()
+            .flatten()
+            .map(|buffer| buffer.len())
+            .sum()
+    }
+}
+
+#[cfg(all(test, not(shuttle)))]
+mod temp_buffer_cache_tests {
+    use super::*;
+
+    /// W3E-2 (AC-MB.1.2, CLAUDE.md §2): a thread keeps one buffer a size of the temporaries it
+    /// let go of, and hands it to its next temporary. Do: on a thread of its own, make 256 page
+    /// temporaries and 256 log-frame temporaries, all held at once, then drop them all; then make
+    /// one of each, and drop those. Expect: after the drops the thread keeps one page and one
+    /// frame, 8,216 bytes at 4 KiB pages, not 256 of each; the next temporary of each size takes
+    /// the one kept, leaving none; dropped, they are kept again.
+    #[test]
+    fn w3e2_a_thread_keeps_one_temporary_a_size_not_every_one_it_dropped() {
+        std::thread::spawn(|| {
+            let page = BufferPool::DEFAULT_PAGE_SIZE;
+            let frame = page + WAL_FRAME_HEADER_SIZE;
+            let kept = || TEMP_BUFFER_CACHE.with(|cache| cache.borrow().held_bytes());
+            let held: Vec<Buffer> = (0..256)
+                .flat_map(|_| [Buffer::new_temporary(page), Buffer::new_temporary(frame)])
+                .collect();
+            drop(held);
+            assert_eq!(kept(), page + frame);
+            let taken = [Buffer::new_temporary(page), Buffer::new_temporary(frame)];
+            assert_eq!(kept(), 0, "each temporary took the one kept");
+            drop(taken);
+            assert_eq!(kept(), page + frame);
+        })
+        .join()
+        .unwrap();
     }
 }
 
