@@ -1,14 +1,68 @@
-//! COPY FROM STDIN in text format (REL_19_0 src/backend/commands/copy.c, copyfrom.c and copyfromparse.c): what
-//! the statement says, and the rows of the data. Pure: the data comes in pieces of any size.
+//! COPY FROM STDIN in text, CSV, and binary formats (REL_19_0 src/backend/commands/copy.c,
+//! copyfrom.c, and copyfromparse.c): statement option validation and pure streaming row decoding
+//! over chunks of any size, with zero recursion and bounded buffering.
 
 use amphora_pg_parser::tree::{Node, NodeId, Tree};
 
+use crate::binary;
 use crate::func::{self, Value};
 use crate::utility::{table_name, undefined_relation, user_table};
 use crate::{Column, Error, Session, sqlstate};
 
-/// How much of a value or a line a CONTEXT shows (`MAX_COPY_DATA_DISPLAY`).
+/// How much of a value or a line a CONTEXT shows (`MAX_COPY_DATA_DISPLAY`, copyfrom.c).
 const SHOWN: usize = 100;
+
+/// PostgreSQL binary COPY file signature (`BinarySignature`, copyfromparse.c).
+pub const BINARY_SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";
+
+/// Fixed binary header length: 11-byte signature + 4-byte flags + 4-byte extension length.
+const BINARY_HEADER_LEN: usize = 19;
+
+/// Maximum binary field byte length (`MaxAllocSize`, src/include/utils/memutils.h:40).
+const MAX_BINARY_FIELD_LEN: usize = 0x3fff_ffff;
+
+/// Critical flags mask in the binary COPY header: bits 16..=31 (`copyfromparse.c`).
+const BINARY_CRITICAL_FLAGS_MASK: u32 = 0xffff_0000;
+
+/// How a COPY header line is handled (`CopyHeaderChoice`, src/include/commands/copy.h).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeaderMode {
+    #[default]
+    None,
+    /// Skip the first line (`HEADER true` / `HEADER on` / `HEADER 1`).
+    Skip,
+    /// First line must match the copied column names in order (`HEADER match`).
+    Match,
+}
+
+/// Validated COPY format and its legal options (`ProcessCopyOptions`, copy.c).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyFormat {
+    Text {
+        delimiter: u8,
+        null: String,
+        header: HeaderMode,
+    },
+    Csv {
+        delimiter: u8,
+        null: String,
+        quote: u8,
+        escape: u8,
+        header: HeaderMode,
+    },
+    Binary,
+}
+
+impl CopyFormat {
+    /// Wire format code sent in `CopyInResponse` (`0` for text/csv, `1` for binary).
+    #[must_use]
+    pub const fn wire_format(&self) -> u8 {
+        match self {
+            Self::Text { .. } | Self::Csv { .. } => 0,
+            Self::Binary => 1,
+        }
+    }
+}
 
 /// A COPY of rows from the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,8 +71,9 @@ pub struct CopyIn {
     pub relname: String,
     /// Every column of the table, in order.
     pub columns: Vec<Column>,
-    /// The columns a line's fields are of, in `columns`.
+    /// The columns a line's or tuple's fields are of, in `columns`.
     pub fields: Vec<usize>,
+    pub format: CopyFormat,
     pub freeze: bool,
 }
 
@@ -60,12 +115,22 @@ pub fn copy_in(
     let oid = user_table(session, None, table)?.ok_or_else(|| undefined_relation(table))?;
     let columns = session.relations.columns(oid);
     let fields = fields(tree, attlist, table, &columns)?;
-    let freeze = options_freeze(tree, options)?;
+    let (format, freeze) = process_options(tree, options)?;
+    if matches!(format, CopyFormat::Binary) {
+        // BeginCopyFrom resolves each copied column's typreceive before CopyInResponse.
+        for &at in &fields {
+            let column = columns
+                .get(at)
+                .ok_or_else(|| Error::internal("a column of the copied table is missing"))?;
+            binary::receivable(column.type_oid)?;
+        }
+    }
     Ok(Some(CopyIn {
         relation: oid,
         relname: table.to_owned(),
         columns,
         fields,
+        format,
         freeze,
     }))
 }
@@ -105,10 +170,26 @@ fn fields(
     Ok(fields)
 }
 
-/// `ProcessCopyOptions` (copy.c), as far as FORMAT text and FREEZE.
-fn options_freeze(tree: &Tree, options: &[NodeId]) -> Result<bool, Error> {
-    let mut freeze = None;
-    let mut format = false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawFormat {
+    Text,
+    Csv,
+    Binary,
+}
+
+/// `ProcessCopyOptions` (copy.c): validates option syntax, duplicates, and cross-option rules.
+fn process_options(tree: &Tree, options: &[NodeId]) -> Result<(CopyFormat, bool), Error> {
+    let mut format: Option<RawFormat> = None;
+    let mut freeze: Option<bool> = None;
+    let mut delimiter: Option<(String, i32)> = None;
+    let mut null: Option<(String, i32)> = None;
+    let mut header: Option<(HeaderMode, i32)> = None;
+    let mut quote: Option<(String, i32)> = None;
+    let mut escape: Option<(String, i32)> = None;
+    let mut force_null: Option<i32> = None;
+    let mut force_not_null: Option<i32> = None;
+    let mut force_quote: Option<i32> = None;
+
     for option in options {
         let Node::DefElem {
             defnamespace: None,
@@ -129,19 +210,15 @@ fn options_freeze(tree: &Tree, options: &[NodeId]) -> Result<bool, Error> {
         };
         match defname.as_str() {
             "format" => {
-                if format {
+                if format.is_some() {
                     return Err(twice());
                 }
-                format = true;
-                let name = match arg.map(|id| tree.get(id)).transpose()? {
-                    Some(Node::String(name)) => name.as_str(),
-                    _ => return Err(Error::unsupported("this COPY format")),
-                };
-                match name {
-                    "text" => {}
-                    "csv" | "binary" | "json" => {
-                        return Err(Error::unsupported(&format!("COPY in {name} format")));
-                    }
+                let name = string_param(tree, *arg, "format", *location)?;
+                format = Some(match name {
+                    "text" => RawFormat::Text,
+                    "csv" => RawFormat::Csv,
+                    "binary" => RawFormat::Binary,
+                    "json" => return Err(Error::unsupported("COPY in json format")),
                     other => {
                         return Err(Error::new(
                             sqlstate::INVALID_PARAMETER_VALUE,
@@ -149,23 +226,67 @@ fn options_freeze(tree: &Tree, options: &[NodeId]) -> Result<bool, Error> {
                         )
                         .at(*location));
                     }
-                }
+                });
             }
             "freeze" => {
                 if freeze.is_some() {
                     return Err(twice());
                 }
-                freeze = Some(boolean(tree, *arg)?);
+                freeze = Some(boolean(tree, *arg, "freeze")?);
             }
-            "delimiter"
-            | "null"
-            | "default"
-            | "header"
-            | "quote"
-            | "escape"
-            | "force_quote"
-            | "force_not_null"
-            | "force_null"
+            "delimiter" => {
+                if delimiter.is_some() {
+                    return Err(twice());
+                }
+                let s = string_param(tree, *arg, "delimiter", *location)?;
+                delimiter = Some((s.to_owned(), *location));
+            }
+            "null" => {
+                if null.is_some() {
+                    return Err(twice());
+                }
+                let s = string_param(tree, *arg, "null", *location)?;
+                null = Some((s.to_owned(), *location));
+            }
+            "header" => {
+                if header.is_some() {
+                    return Err(twice());
+                }
+                header = Some((header_option(tree, *arg, *location)?, *location));
+            }
+            "quote" => {
+                if quote.is_some() {
+                    return Err(twice());
+                }
+                let s = string_param(tree, *arg, "quote", *location)?;
+                quote = Some((s.to_owned(), *location));
+            }
+            "escape" => {
+                if escape.is_some() {
+                    return Err(twice());
+                }
+                let s = string_param(tree, *arg, "escape", *location)?;
+                escape = Some((s.to_owned(), *location));
+            }
+            "force_null" => {
+                if force_null.is_some() {
+                    return Err(twice());
+                }
+                force_null = Some(*location);
+            }
+            "force_not_null" => {
+                if force_not_null.is_some() {
+                    return Err(twice());
+                }
+                force_not_null = Some(*location);
+            }
+            "force_quote" => {
+                if force_quote.is_some() {
+                    return Err(twice());
+                }
+                force_quote = Some(*location);
+            }
+            "default"
             | "convert_selectively"
             | "encoding"
             | "on_error"
@@ -182,15 +303,245 @@ fn options_freeze(tree: &Tree, options: &[NodeId]) -> Result<bool, Error> {
             }
         }
     }
-    Ok(freeze.unwrap_or(false))
+
+    let raw_format = format.unwrap_or(RawFormat::Text);
+    let is_csv = raw_format == RawFormat::Csv;
+    let is_binary = raw_format == RawFormat::Binary;
+
+    if is_binary {
+        if let Some((_, loc)) = delimiter {
+            return Err(Error::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot specify DELIMITER in BINARY mode".to_owned(),
+            )
+            .at(loc));
+        }
+        if let Some((_, loc)) = null {
+            return Err(Error::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot specify NULL in BINARY mode".to_owned(),
+            )
+            .at(loc));
+        }
+        if let Some((mode, loc)) = header
+            && mode != HeaderMode::None
+        {
+            return Err(Error::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot specify HEADER in BINARY mode".to_owned(),
+            )
+            .at(loc));
+        }
+    }
+
+    if !is_csv {
+        if let Some((_, loc)) = quote {
+            return Err(Error::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "COPY quote available only in CSV mode".to_owned(),
+            )
+            .at(loc));
+        }
+        if let Some((_, loc)) = escape {
+            return Err(Error::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "COPY escape available only in CSV mode".to_owned(),
+            )
+            .at(loc));
+        }
+        if let Some(loc) = force_quote {
+            return Err(Error::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "COPY force quote available only in CSV mode".to_owned(),
+            )
+            .at(loc));
+        }
+        if let Some(loc) = force_not_null {
+            return Err(Error::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "COPY force not null available only in CSV mode".to_owned(),
+            )
+            .at(loc));
+        }
+        if let Some(loc) = force_null {
+            return Err(Error::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "COPY force null available only in CSV mode".to_owned(),
+            )
+            .at(loc));
+        }
+    } else {
+        if let Some(loc) = force_quote {
+            return Err(Error::new(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "COPY force quote only available using COPY TO".to_owned(),
+            )
+            .at(loc));
+        }
+        if let Some(loc) = force_not_null {
+            return Err(Error::unsupported("COPY's force_not_null").at(loc));
+        }
+        if let Some(loc) = force_null {
+            return Err(Error::unsupported("COPY's force_null").at(loc));
+        }
+    }
+
+    let freeze = freeze.unwrap_or(false);
+    if is_binary {
+        return Ok((CopyFormat::Binary, freeze));
+    }
+
+    let delim_byte = match delimiter {
+        Some((s, loc)) => validate_single_ascii_byte(&s, "delimiter", loc, !is_csv)?,
+        None => {
+            if is_csv {
+                b','
+            } else {
+                b'\t'
+            }
+        }
+    };
+
+    let (null_str, null_loc) = match null {
+        Some((s, loc)) => (s, loc),
+        None => (
+            if is_csv {
+                String::new()
+            } else {
+                "\\N".to_owned()
+            },
+            -1,
+        ),
+    };
+    if null_str.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(Error::new(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "COPY null representation cannot use newline or carriage return".to_owned(),
+        )
+        .at(null_loc));
+    }
+    if null_str.as_bytes().contains(&delim_byte) {
+        return Err(Error::new(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY delimiter must not appear in the NULL specification".to_owned(),
+        )
+        .at(null_loc));
+    }
+
+    let header_mode = header.map_or(HeaderMode::None, |(mode, _)| mode);
+
+    if !is_csv {
+        return Ok((
+            CopyFormat::Text {
+                delimiter: delim_byte,
+                null: null_str,
+                header: header_mode,
+            },
+            freeze,
+        ));
+    }
+
+    let quote_byte = match quote {
+        Some((s, loc)) => validate_single_ascii_byte(&s, "quote", loc, false)?,
+        None => b'"',
+    };
+    if delim_byte == quote_byte {
+        return Err(Error::new(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "COPY delimiter and quote must be different".to_owned(),
+        ));
+    }
+    if null_str.as_bytes().contains(&quote_byte) {
+        return Err(Error::new(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "CSV quote character must not appear in the NULL specification".to_owned(),
+        )
+        .at(null_loc));
+    }
+    let escape_byte = match escape {
+        Some((s, loc)) => validate_single_ascii_byte(&s, "escape", loc, false)?,
+        None => quote_byte,
+    };
+
+    Ok((
+        CopyFormat::Csv {
+            delimiter: delim_byte,
+            null: null_str,
+            quote: quote_byte,
+            escape: escape_byte,
+            header: header_mode,
+        },
+        freeze,
+    ))
+}
+
+fn string_param<'a>(
+    tree: &'a Tree,
+    arg: Option<NodeId>,
+    name: &str,
+    location: i32,
+) -> Result<&'a str, Error> {
+    let Some(id) = arg else {
+        return Err(Error::new(
+            sqlstate::SYNTAX_ERROR,
+            format!("{name} requires a parameter"),
+        )
+        .at(location));
+    };
+    match tree.get(id)? {
+        Node::String(s) => Ok(s.as_str()),
+        _ => Err(Error::new(
+            sqlstate::SYNTAX_ERROR,
+            format!("{name} requires a parameter"),
+        )
+        .at(location)),
+    }
+}
+
+fn validate_single_ascii_byte(
+    value: &str,
+    kind: &str,
+    location: i32,
+    forbid_text_special: bool,
+) -> Result<u8, Error> {
+    let bytes = value.as_bytes();
+    let [byte] = *bytes else {
+        return Err(Error::new(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            format!("COPY {kind} must be a single one-byte character"),
+        )
+        .at(location));
+    };
+    if !byte.is_ascii() {
+        return Err(Error::new(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            format!("COPY {kind} must be a single one-byte character"),
+        )
+        .at(location));
+    }
+    if byte == b'\r' || byte == b'\n' {
+        return Err(Error::new(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            format!("COPY {kind} cannot be newline or carriage return"),
+        )
+        .at(location));
+    }
+    if forbid_text_special && (byte == b'\\' || byte == b'.') {
+        return Err(Error::new(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            format!("COPY delimiter cannot be \"{value}\""),
+        )
+        .at(location));
+    }
+    Ok(byte)
 }
 
 /// `defGetBoolean` (src/backend/commands/define.c): true where there is none.
-fn boolean(tree: &Tree, arg: Option<NodeId>) -> Result<bool, Error> {
+fn boolean(tree: &Tree, arg: Option<NodeId>, name: &str) -> Result<bool, Error> {
     let not_boolean = || {
         Error::new(
             sqlstate::SYNTAX_ERROR,
-            "freeze requires a Boolean value".to_owned(),
+            format!("{name} requires a Boolean value"),
         )
     };
     let Some(arg) = arg else {
@@ -208,7 +559,38 @@ fn boolean(tree: &Tree, arg: Option<NodeId>) -> Result<bool, Error> {
     }
 }
 
-/// How a line ends (`EolType`).
+/// `defGetCopyHeaderOption` (copy.c): boolean or `"match"`.
+fn header_option(tree: &Tree, arg: Option<NodeId>, location: i32) -> Result<HeaderMode, Error> {
+    let invalid = || {
+        Error::new(
+            sqlstate::SYNTAX_ERROR,
+            "header requires a Boolean value or \"match\"".to_owned(),
+        )
+        .at(location)
+    };
+    let Some(arg) = arg else {
+        return Ok(HeaderMode::Skip);
+    };
+    match tree.get(arg)? {
+        Node::Integer(0) => Ok(HeaderMode::None),
+        Node::Integer(1) => Ok(HeaderMode::Skip),
+        Node::Integer(n) if *n < 0 => Err(Error::new(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "a negative integer value cannot be specified for HEADER".to_owned(),
+        )
+        .at(location)),
+        Node::Integer(_) => Err(Error::unsupported("multi-line COPY HEADER").at(location)),
+        Node::String(word) => match word.to_ascii_lowercase().as_str() {
+            "true" | "on" | "1" => Ok(HeaderMode::Skip),
+            "false" | "off" | "0" => Ok(HeaderMode::None),
+            "match" => Ok(HeaderMode::Match),
+            _ => Err(invalid()),
+        },
+        _ => Err(invalid()),
+    }
+}
+
+/// How a text-format line ends (`EolType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Eol {
     Unknown,
@@ -224,7 +606,7 @@ pub struct Refused {
     pub context: String,
 }
 
-/// What a read gave.
+/// What a line read gave.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Read {
     /// A line, without its end.
@@ -235,10 +617,26 @@ pub enum Read {
     End,
 }
 
-/// The data's lines (`CopyReadLineText`).
+/// What a streaming COPY reader step produced.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// One decoded row in table `columns` order, its 1-based line/tuple number, and input bytes consumed.
+    Row {
+        number: u64,
+        values: Vec<Option<Value>>,
+        bytes: usize,
+    },
+    /// More `CopyData` bytes (or `eof = true` on `CopyDone`) are needed.
+    More,
+    /// End of the COPY stream.
+    End,
+}
+
+/// Text-format line framing (`CopyReadLineText` with `csv_mode = false`).
 pub struct Lines {
     held: Vec<u8>,
     at: usize,
+    scan: usize,
     eol: Eol,
     ended: bool,
     /// The line read last, from 1 (`cur_lineno`).
@@ -250,6 +648,7 @@ impl Default for Lines {
         Self {
             held: Vec::new(),
             at: 0,
+            scan: 0,
             eol: Eol::Unknown,
             ended: false,
             number: 0,
@@ -264,17 +663,29 @@ impl Lines {
         }
         if self.at > 0 {
             self.held.drain(..self.at);
+            self.scan = self.scan.saturating_sub(self.at);
             self.at = 0;
         }
         self.held.extend_from_slice(data);
     }
 
-    /// How much of the data is held.
+    /// Unconsumed bytes currently held.
+    #[must_use]
     pub fn held(&self) -> usize {
-        self.held.len()
+        self.held.len().saturating_sub(self.at)
+    }
+
+    /// Releases buffer storage once all pushed bytes have been consumed.
+    pub fn compact_if_empty(&mut self) {
+        if self.at >= self.held.len() {
+            self.held = Vec::new();
+            self.at = 0;
+            self.scan = 0;
+        }
     }
 
     /// The line being read, from 1.
+    #[must_use]
     pub fn number(&self) -> u64 {
         self.number
     }
@@ -290,12 +701,21 @@ impl Lines {
                 self.number = self.number.saturating_add(1);
                 let line = self.held.get(self.at..end).unwrap_or_default().to_vec();
                 self.at = next;
+                self.scan = next;
+                if self.at >= self.held.len() {
+                    self.held.clear();
+                    self.at = 0;
+                    self.scan = 0;
+                }
                 Ok(Read::Line(line))
             }
             Ok(Found::More) => Ok(Read::More),
             Ok(Found::End) => {
                 self.ended = true;
                 self.number = self.number.saturating_add(1);
+                self.held.clear();
+                self.at = 0;
+                self.scan = 0;
                 Ok(Read::End)
             }
             Err(message) => {
@@ -305,13 +725,13 @@ impl Lines {
         }
     }
 
-    /// Where the line from `at` ends, and where the next begins.
+    /// Where the line from `at` ends, and where the next begins, resuming incrementally at `scan`.
     fn find(&mut self, eof: bool) -> Result<Found, String> {
         let start = self.at;
-        let byte = |i: usize| self.held.get(i).copied();
-        let mut i = start;
+        let mut i = self.scan.max(start);
         loop {
-            let Some(c) = byte(i) else {
+            let Some(&c) = self.held.get(i) else {
+                self.scan = i;
                 return Ok(if !eof {
                     Found::More
                 } else if i == start {
@@ -322,8 +742,9 @@ impl Lines {
             };
             match c {
                 b'\r' => {
-                    let next = byte(i.saturating_add(1));
+                    let next = self.held.get(i.saturating_add(1)).copied();
                     if matches!(self.eol, Eol::Unknown | Eol::CrNl) && next.is_none() && !eof {
+                        self.scan = i;
                         return Ok(Found::More);
                     }
                     return match (self.eol, next) {
@@ -334,8 +755,9 @@ impl Lines {
                                 next: i.saturating_add(2),
                             })
                         }
-                        (Eol::CrNl, _) => Err("literal carriage return found in data".to_owned()),
-                        (Eol::Nl, _) => Err("literal carriage return found in data".to_owned()),
+                        (Eol::CrNl | Eol::Nl, _) => {
+                            Err("literal carriage return found in data".to_owned())
+                        }
                         (Eol::Unknown | Eol::Cr, _) => {
                             self.eol = Eol::Cr;
                             Ok(Found::Line {
@@ -356,18 +778,19 @@ impl Lines {
                     });
                 }
                 b'\\' => {
-                    let Some(escaped) = byte(i.saturating_add(1)) else {
+                    let Some(&escaped) = self.held.get(i.saturating_add(1)) else {
                         if eof {
-                            // A backslash at the very end is data.
                             let end = i.saturating_add(1);
                             return Ok(Found::Line { end, next: end });
                         }
+                        self.scan = i;
                         return Ok(Found::More);
                     };
                     if escaped != b'.' {
                         i = i.saturating_add(2);
                         continue;
                     }
+                    self.scan = i;
                     return self.end_marker(start, i.saturating_add(2), eof);
                 }
                 _ => i = i.saturating_add(1),
@@ -382,7 +805,6 @@ impl Lines {
         let mismatch =
             || Err("end-of-copy marker does not match previous newline style".to_owned());
         let not_alone = || Err("end-of-copy marker is not alone on its line".to_owned());
-        // The byte past the data's end is a NUL, as the buffer is padded with one.
         let next = |i: &mut usize| match byte(*i) {
             Some(c) => {
                 *i = i.saturating_add(1);
@@ -414,11 +836,195 @@ impl Lines {
             }
             Some(_) => return not_alone(),
         }
-        // Any data on this line before the marker.
         if after.saturating_sub(2) > start {
             return not_alone();
         }
         Ok(Found::End)
+    }
+}
+
+/// CSV-format streaming line framing (`CopyReadLineText` with `csv_mode = true`).
+struct CsvLines {
+    held: Vec<u8>,
+    at: usize,
+    scan: usize,
+    quote: u8,
+    escape: u8,
+    in_quote: bool,
+    last_was_esc: bool,
+    eoc_checked: bool,
+    ended: bool,
+    number: u64,
+}
+
+impl CsvLines {
+    fn new(quote: u8, escape: u8) -> Self {
+        Self {
+            held: Vec::new(),
+            at: 0,
+            scan: 0,
+            quote,
+            escape,
+            in_quote: false,
+            last_was_esc: false,
+            eoc_checked: false,
+            ended: false,
+            number: 0,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        if self.ended {
+            return;
+        }
+        if self.at > 0 {
+            self.held.drain(..self.at);
+            self.scan = self.scan.saturating_sub(self.at);
+            self.at = 0;
+        }
+        self.held.extend_from_slice(data);
+    }
+
+    fn held(&self) -> usize {
+        self.held.len().saturating_sub(self.at)
+    }
+
+    fn compact_if_empty(&mut self) {
+        if self.at >= self.held.len() {
+            self.held = Vec::new();
+            self.at = 0;
+            self.scan = 0;
+        }
+    }
+
+    fn number(&self) -> u64 {
+        self.number
+    }
+
+    fn reset_line_state(&mut self, next: usize) {
+        self.at = next;
+        self.scan = next;
+        self.in_quote = false;
+        self.last_was_esc = false;
+        self.eoc_checked = false;
+        if self.at >= self.held.len() {
+            self.held.clear();
+            self.at = 0;
+            self.scan = 0;
+        }
+    }
+
+    fn next_line(&mut self, eof: bool) -> Result<Read, Error> {
+        if self.ended {
+            return Ok(Read::End);
+        }
+        let start = self.at;
+        // Standalone `\.` at line start ends CSV COPY FROM STDIN (copy2.sql:270-275).
+        if !self.eoc_checked {
+            let Some(&first) = self.held.get(start) else {
+                if eof {
+                    self.ended = true;
+                    self.number = self.number.saturating_add(1);
+                    return Ok(Read::End);
+                }
+                return Ok(Read::More);
+            };
+            if first == b'\\' && self.quote != b'\\' {
+                let Some(&second) = self.held.get(start.saturating_add(1)) else {
+                    if !eof {
+                        return Ok(Read::More);
+                    }
+                    self.eoc_checked = true;
+                    return self.scan_record(start, eof);
+                };
+                if second == b'.' {
+                    match self.held.get(start.saturating_add(2)).copied() {
+                        None if !eof => return Ok(Read::More),
+                        None | Some(b'\n' | b'\r') => {
+                            self.ended = true;
+                            self.number = self.number.saturating_add(1);
+                            self.held.clear();
+                            self.at = 0;
+                            self.scan = 0;
+                            return Ok(Read::End);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            self.eoc_checked = true;
+        }
+        self.scan_record(start, eof)
+    }
+
+    fn scan_record(&mut self, start: usize, eof: bool) -> Result<Read, Error> {
+        let mut i = self.scan.max(start);
+        loop {
+            let Some(&c) = self.held.get(i) else {
+                self.scan = i;
+                if !eof {
+                    return Ok(Read::More);
+                }
+                if self.in_quote {
+                    self.number = self.number.saturating_add(1);
+                    self.in_quote = false;
+                    self.last_was_esc = false;
+                    return Err(bad_format("unterminated CSV quoted field".to_owned()));
+                }
+                if i == start {
+                    self.ended = true;
+                    self.number = self.number.saturating_add(1);
+                    return Ok(Read::End);
+                }
+                self.number = self.number.saturating_add(1);
+                let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                self.reset_line_state(i);
+                return Ok(Read::Line(line));
+            };
+            if self.in_quote {
+                if self.escape == self.quote {
+                    if c == self.quote {
+                        self.in_quote = false;
+                    }
+                } else if self.last_was_esc {
+                    self.last_was_esc = false;
+                } else if c == self.escape {
+                    self.last_was_esc = true;
+                } else if c == self.quote {
+                    self.in_quote = false;
+                }
+                i = i.saturating_add(1);
+                continue;
+            }
+            match c {
+                b'\n' => {
+                    self.number = self.number.saturating_add(1);
+                    let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                    self.reset_line_state(i.saturating_add(1));
+                    return Ok(Read::Line(line));
+                }
+                b'\r' => {
+                    let next = self.held.get(i.saturating_add(1)).copied();
+                    if next.is_none() && !eof {
+                        self.scan = i;
+                        return Ok(Read::More);
+                    }
+                    let advance = if next == Some(b'\n') { 2 } else { 1 };
+                    self.number = self.number.saturating_add(1);
+                    let line = self.held.get(start..i).unwrap_or_default().to_vec();
+                    self.reset_line_state(i.saturating_add(advance));
+                    return Ok(Read::Line(line));
+                }
+                byte if byte == self.quote => {
+                    self.in_quote = true;
+                    self.last_was_esc = false;
+                    i = i.saturating_add(1);
+                }
+                _ => {
+                    i = i.saturating_add(1);
+                }
+            }
+        }
     }
 }
 
@@ -428,18 +1034,688 @@ enum Found {
     End,
 }
 
+/// Explicit state machine for streaming PostgreSQL binary COPY (`copyfromparse.c`).
+enum BinaryState {
+    Header,
+    Extension {
+        remaining: u64,
+    },
+    TupleCount,
+    FieldLen {
+        col_pos: usize,
+        values: Vec<Option<Value>>,
+        tuple_bytes: usize,
+    },
+    FieldData {
+        col_pos: usize,
+        len: usize,
+        values: Vec<Option<Value>>,
+        tuple_bytes: usize,
+    },
+    Trailer,
+    Done,
+}
+
+struct BinaryReader {
+    held: Vec<u8>,
+    at: usize,
+    state: BinaryState,
+    number: u64,
+}
+
+impl Default for BinaryReader {
+    fn default() -> Self {
+        Self {
+            held: Vec::new(),
+            at: 0,
+            state: BinaryState::Header,
+            number: 0,
+        }
+    }
+}
+
+impl BinaryReader {
+    fn push(&mut self, data: &[u8]) {
+        if matches!(self.state, BinaryState::Done) {
+            return;
+        }
+        if self.at > 0 {
+            self.held.drain(..self.at);
+            self.at = 0;
+        }
+        // Discard skipped header extension bytes directly without buffering them.
+        if let BinaryState::Extension { remaining } = &mut self.state
+            && self.held.is_empty()
+            && *remaining > 0
+        {
+            let skip = usize::try_from(*remaining).map_or(data.len(), |r| r.min(data.len()));
+            *remaining = remaining.saturating_sub(u64::try_from(skip).unwrap_or(0));
+            if *remaining == 0 {
+                self.state = BinaryState::TupleCount;
+            }
+            if let Some(rest) = data.get(skip..) {
+                self.held.extend_from_slice(rest);
+            }
+            return;
+        }
+        self.held.extend_from_slice(data);
+    }
+
+    fn held(&self) -> usize {
+        self.held.len().saturating_sub(self.at)
+    }
+
+    fn compact_if_empty(&mut self) {
+        if self.at >= self.held.len() {
+            self.held = Vec::new();
+            self.at = 0;
+        }
+    }
+
+    fn available(&self) -> usize {
+        self.held.len().saturating_sub(self.at)
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.at = self.at.saturating_add(n);
+        if self.at >= self.held.len() {
+            self.held.clear();
+            self.at = 0;
+        }
+    }
+
+    fn next_row(&mut self, spec: &CopyIn, eof: bool) -> Result<Event, Refused> {
+        loop {
+            let state = std::mem::replace(&mut self.state, BinaryState::Done);
+            match state {
+                BinaryState::Done => {
+                    self.state = BinaryState::Done;
+                    return Ok(Event::End);
+                }
+                BinaryState::Header => {
+                    let avail = self.available();
+                    // Reject a wrong signature as soon as enough bytes exist or on EOF.
+                    let check_len = avail.min(BINARY_SIGNATURE.len());
+                    if self.held.get(self.at..self.at.saturating_add(check_len))
+                        != BINARY_SIGNATURE.get(..check_len)
+                    {
+                        return Err(Refused {
+                            error: bad_format("COPY file signature not recognized".to_owned()),
+                            context: spec.at_line(1),
+                        });
+                    }
+                    if avail < BINARY_HEADER_LEN {
+                        if eof {
+                            let msg = if avail < BINARY_SIGNATURE.len() {
+                                "COPY file signature not recognized"
+                            } else {
+                                "unexpected EOF in COPY data"
+                            };
+                            return Err(Refused {
+                                error: bad_format(msg.to_owned()),
+                                context: spec.at_line(1),
+                            });
+                        }
+                        self.state = BinaryState::Header;
+                        return Ok(Event::More);
+                    }
+                    let header_end =
+                        self.at
+                            .checked_add(BINARY_HEADER_LEN)
+                            .ok_or_else(|| Refused {
+                                error: Error::internal("binary COPY header offset overflow"),
+                                context: spec.at_line(1),
+                            })?;
+                    let header = self.held.get(self.at..header_end).ok_or_else(|| Refused {
+                        error: Error::internal("binary COPY header slice missing"),
+                        context: spec.at_line(1),
+                    })?;
+                    let flags_bytes: [u8; 4] = header
+                        .get(11..15)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| Refused {
+                        error: Error::internal("binary COPY flags missing"),
+                        context: spec.at_line(1),
+                    })?;
+                    let flags = u32::from_be_bytes(flags_bytes);
+                    if flags & BINARY_CRITICAL_FLAGS_MASK != 0 {
+                        return Err(Refused {
+                            error: bad_format(
+                                "unrecognized critical flags in COPY file header".to_owned(),
+                            ),
+                            context: spec.at_line(1),
+                        });
+                    }
+                    let ext_bytes: [u8; 4] = header
+                        .get(15..19)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| Refused {
+                            error: Error::internal("binary COPY extension length missing"),
+                            context: spec.at_line(1),
+                        })?;
+                    let ext_len = u32::from_be_bytes(ext_bytes);
+                    self.consume(BINARY_HEADER_LEN);
+                    self.state = if ext_len > 0 {
+                        BinaryState::Extension {
+                            remaining: u64::from(ext_len),
+                        }
+                    } else {
+                        BinaryState::TupleCount
+                    };
+                }
+                BinaryState::Extension { mut remaining } => {
+                    let avail = self.available();
+                    if avail > 0 {
+                        let skip = usize::try_from(remaining).map_or(avail, |r| r.min(avail));
+                        self.consume(skip);
+                        remaining = remaining.saturating_sub(u64::try_from(skip).unwrap_or(0));
+                    }
+                    if remaining == 0 {
+                        self.state = BinaryState::TupleCount;
+                    } else if eof {
+                        return Err(Refused {
+                            error: bad_format("unexpected EOF in COPY data".to_owned()),
+                            context: spec.at_line(1),
+                        });
+                    } else {
+                        self.state = BinaryState::Extension { remaining };
+                        return Ok(Event::More);
+                    }
+                }
+                BinaryState::TupleCount => {
+                    if self.available() < 2 {
+                        if eof {
+                            return Err(Refused {
+                                error: bad_format("unexpected EOF in COPY data".to_owned()),
+                                context: spec.at_line(self.number.saturating_add(1)),
+                            });
+                        }
+                        self.state = BinaryState::TupleCount;
+                        return Ok(Event::More);
+                    }
+                    let end = self.at.checked_add(2).ok_or_else(|| Refused {
+                        error: Error::internal("binary COPY tuple count offset overflow"),
+                        context: spec.at_line(self.number.saturating_add(1)),
+                    })?;
+                    let count_bytes: [u8; 2] = self
+                        .held
+                        .get(self.at..end)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| Refused {
+                            error: Error::internal("binary COPY tuple count missing"),
+                            context: spec.at_line(self.number.saturating_add(1)),
+                        })?;
+                    let count = i16::from_be_bytes(count_bytes);
+                    self.consume(2);
+                    if count == -1 {
+                        self.state = BinaryState::Trailer;
+                        continue;
+                    }
+                    self.number = self.number.saturating_add(1);
+                    if usize::try_from(count).ok() != Some(spec.fields.len()) {
+                        return Err(Refused {
+                            error: bad_format(format!(
+                                "row field count is {count}, expected {}",
+                                spec.fields.len()
+                            )),
+                            context: spec.at_line(self.number),
+                        });
+                    }
+                    let values = vec![None; spec.columns.len()];
+                    if spec.fields.is_empty() {
+                        check_not_null(spec, &values, || spec.at_line(self.number))?;
+                        self.state = BinaryState::TupleCount;
+                        return Ok(Event::Row {
+                            number: self.number,
+                            values,
+                            bytes: 2,
+                        });
+                    }
+                    self.state = BinaryState::FieldLen {
+                        col_pos: 0,
+                        values,
+                        tuple_bytes: 2,
+                    };
+                }
+                BinaryState::FieldLen {
+                    col_pos,
+                    values,
+                    tuple_bytes,
+                } => {
+                    if self.available() < 4 {
+                        if eof {
+                            return Err(Refused {
+                                error: bad_format("unexpected EOF in COPY data".to_owned()),
+                                context: spec.at_line(self.number),
+                            });
+                        }
+                        self.state = BinaryState::FieldLen {
+                            col_pos,
+                            values,
+                            tuple_bytes,
+                        };
+                        return Ok(Event::More);
+                    }
+                    let end = self.at.checked_add(4).ok_or_else(|| Refused {
+                        error: Error::internal("binary COPY field length offset overflow"),
+                        context: spec.at_line(self.number),
+                    })?;
+                    let len_bytes: [u8; 4] = self
+                        .held
+                        .get(self.at..end)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| Refused {
+                            error: Error::internal("binary COPY field length missing"),
+                            context: spec.at_line(self.number),
+                        })?;
+                    let field_len = i32::from_be_bytes(len_bytes);
+                    self.consume(4);
+                    let tuple_bytes = tuple_bytes.saturating_add(4);
+
+                    let col_idx = *spec.fields.get(col_pos).ok_or_else(|| Refused {
+                        error: Error::internal("binary COPY field index out of bounds"),
+                        context: spec.at_line(self.number),
+                    })?;
+                    let column = spec.columns.get(col_idx).ok_or_else(|| Refused {
+                        error: Error::internal("a column of the copied table is missing"),
+                        context: spec.at_line(self.number),
+                    })?;
+
+                    if field_len == -1 {
+                        let next_pos = col_pos.saturating_add(1);
+                        if next_pos == spec.fields.len() {
+                            check_not_null(spec, &values, || spec.at_line(self.number))?;
+                            self.state = BinaryState::TupleCount;
+                            return Ok(Event::Row {
+                                number: self.number,
+                                values,
+                                bytes: tuple_bytes,
+                            });
+                        }
+                        self.state = BinaryState::FieldLen {
+                            col_pos: next_pos,
+                            values,
+                            tuple_bytes,
+                        };
+                        continue;
+                    }
+                    let Ok(len) = usize::try_from(field_len) else {
+                        return Err(Refused {
+                            error: bad_format("invalid field size".to_owned()),
+                            context: format!(
+                                "COPY {}, line {}, column {}",
+                                spec.relname, self.number, column.name
+                            ),
+                        });
+                    };
+                    if len > MAX_BINARY_FIELD_LEN {
+                        return Err(Refused {
+                            error: bad_format("invalid field size".to_owned()),
+                            context: format!(
+                                "COPY {}, line {}, column {}",
+                                spec.relname, self.number, column.name
+                            ),
+                        });
+                    }
+                    self.state = BinaryState::FieldData {
+                        col_pos,
+                        len,
+                        values,
+                        tuple_bytes,
+                    };
+                }
+                BinaryState::FieldData {
+                    col_pos,
+                    len,
+                    mut values,
+                    tuple_bytes,
+                } => {
+                    if self.available() < len {
+                        if eof {
+                            return Err(Refused {
+                                error: bad_format("unexpected EOF in COPY data".to_owned()),
+                                context: spec.at_line(self.number),
+                            });
+                        }
+                        self.state = BinaryState::FieldData {
+                            col_pos,
+                            len,
+                            values,
+                            tuple_bytes,
+                        };
+                        return Ok(Event::More);
+                    }
+                    let col_idx = *spec.fields.get(col_pos).ok_or_else(|| Refused {
+                        error: Error::internal("binary COPY field index out of bounds"),
+                        context: spec.at_line(self.number),
+                    })?;
+                    let column = spec.columns.get(col_idx).ok_or_else(|| Refused {
+                        error: Error::internal("a column of the copied table is missing"),
+                        context: spec.at_line(self.number),
+                    })?;
+                    let col_context = || {
+                        format!(
+                            "COPY {}, line {}, column {}",
+                            spec.relname, self.number, column.name
+                        )
+                    };
+                    let end = self.at.checked_add(len).ok_or_else(|| Refused {
+                        error: Error::internal("binary COPY field slice offset overflow"),
+                        context: col_context(),
+                    })?;
+                    let field_bytes = self.held.get(self.at..end).ok_or_else(|| Refused {
+                        error: Error::internal("binary COPY field slice missing"),
+                        context: col_context(),
+                    })?;
+                    let (value, read) =
+                        binary::receive(column.type_oid, field_bytes).map_err(|error| Refused {
+                            error,
+                            context: col_context(),
+                        })?;
+                    if read != field_bytes.len() {
+                        return Err(Refused {
+                            error: Error::new(
+                                sqlstate::INVALID_BINARY_REPRESENTATION,
+                                "incorrect binary data format".to_owned(),
+                            ),
+                            context: col_context(),
+                        });
+                    }
+                    let value =
+                        func::fitted(column.type_oid, column.typmod, value).map_err(|error| {
+                            Refused {
+                                error,
+                                context: col_context(),
+                            }
+                        })?;
+                    if let Some(slot) = values.get_mut(col_idx) {
+                        *slot = Some(value);
+                    }
+                    self.consume(len);
+                    let tuple_bytes = tuple_bytes.saturating_add(len);
+                    let next_pos = col_pos.saturating_add(1);
+                    if next_pos == spec.fields.len() {
+                        check_not_null(spec, &values, || spec.at_line(self.number))?;
+                        self.state = BinaryState::TupleCount;
+                        return Ok(Event::Row {
+                            number: self.number,
+                            values,
+                            bytes: tuple_bytes,
+                        });
+                    }
+                    self.state = BinaryState::FieldLen {
+                        col_pos: next_pos,
+                        values,
+                        tuple_bytes,
+                    };
+                }
+                BinaryState::Trailer => {
+                    if self.available() > 0 {
+                        return Err(Refused {
+                            error: bad_format("trailing data after COPY binary trailer".to_owned()),
+                            context: spec.at_line(self.number.saturating_add(1)),
+                        });
+                    }
+                    if eof {
+                        self.state = BinaryState::Done;
+                        return Ok(Event::End);
+                    }
+                    self.state = BinaryState::Trailer;
+                    return Ok(Event::More);
+                }
+            }
+        }
+    }
+}
+
+/// Format-dispatched streaming COPY reader.
+pub struct Reader {
+    inner: ReaderKind,
+}
+
+enum ReaderKind {
+    Text {
+        lines: Lines,
+        header_pending: HeaderMode,
+    },
+    Csv {
+        lines: CsvLines,
+        header_pending: HeaderMode,
+    },
+    Binary(BinaryReader),
+}
+
+impl Reader {
+    /// Appends incoming `CopyData` bytes to the streaming reader.
+    pub fn push(&mut self, data: &[u8]) {
+        match &mut self.inner {
+            ReaderKind::Text { lines, .. } => lines.push(data),
+            ReaderKind::Csv { lines, .. } => lines.push(data),
+            ReaderKind::Binary(bin) => bin.push(data),
+        }
+    }
+
+    /// Bytes currently buffered inside the reader awaiting completion of the active record.
+    #[must_use]
+    pub fn buffered_bytes(&self) -> usize {
+        match &self.inner {
+            ReaderKind::Text { lines, .. } => lines.held(),
+            ReaderKind::Csv { lines, .. } => lines.held(),
+            ReaderKind::Binary(bin) => bin.held(),
+        }
+    }
+
+    /// Releases underlying heap capacity when no unconsumed bytes remain.
+    pub fn compact_if_empty(&mut self) {
+        match &mut self.inner {
+            ReaderKind::Text { lines, .. } => lines.compact_if_empty(),
+            ReaderKind::Csv { lines, .. } => lines.compact_if_empty(),
+            ReaderKind::Binary(bin) => bin.compact_if_empty(),
+        }
+    }
+
+    /// The last line or tuple number read (1-based; 0 before the first record).
+    #[must_use]
+    pub fn number(&self) -> u64 {
+        match &self.inner {
+            ReaderKind::Text { lines, .. } => lines.number(),
+            ReaderKind::Csv { lines, .. } => lines.number(),
+            ReaderKind::Binary(bin) => bin.number,
+        }
+    }
+
+    /// Decodes the next row from buffered data, or reports `More` / `End` / `Refused`.
+    pub fn next_row(
+        &mut self,
+        spec: &CopyIn,
+        session: &Session<'_>,
+        eof: bool,
+    ) -> Result<Event, Refused> {
+        match &mut self.inner {
+            ReaderKind::Text {
+                lines,
+                header_pending,
+            } => loop {
+                let read = lines.next_line(eof);
+                let number = lines.number();
+                match read {
+                    Ok(Read::More) => return Ok(Event::More),
+                    Ok(Read::End) => return Ok(Event::End),
+                    Ok(Read::Line(line)) => {
+                        let pending = *header_pending;
+                        if pending != HeaderMode::None {
+                            *header_pending = HeaderMode::None;
+                            spec.validate_header(number, &line, pending)?;
+                            continue;
+                        }
+                        let bytes = line.len();
+                        let values = spec.row(number, &line, session)?;
+                        return Ok(Event::Row {
+                            number,
+                            values,
+                            bytes,
+                        });
+                    }
+                    Err(error) => {
+                        return Err(Refused {
+                            error,
+                            context: spec.at_line(number),
+                        });
+                    }
+                }
+            },
+            ReaderKind::Csv {
+                lines,
+                header_pending,
+            } => loop {
+                let read = lines.next_line(eof);
+                let number = lines.number();
+                match read {
+                    Ok(Read::More) => return Ok(Event::More),
+                    Ok(Read::End) => return Ok(Event::End),
+                    Ok(Read::Line(line)) => {
+                        let pending = *header_pending;
+                        if pending != HeaderMode::None {
+                            *header_pending = HeaderMode::None;
+                            spec.validate_header(number, &line, pending)?;
+                            continue;
+                        }
+                        let bytes = line.len();
+                        let values = spec.row(number, &line, session)?;
+                        return Ok(Event::Row {
+                            number,
+                            values,
+                            bytes,
+                        });
+                    }
+                    Err(error) => {
+                        return Err(Refused {
+                            error,
+                            context: spec.at_line(number),
+                        });
+                    }
+                }
+            },
+            ReaderKind::Binary(bin) => bin.next_row(spec, eof),
+        }
+    }
+}
+
+/// Split raw fields of one text or CSV record (`None` for SQL `NULL`).
+type RawFields = Vec<Option<Vec<u8>>>;
+
 impl CopyIn {
+    /// Constructs a streaming reader matching this COPY's validated format.
+    #[must_use]
+    pub fn reader(&self) -> Reader {
+        let inner = match &self.format {
+            CopyFormat::Text { header, .. } => ReaderKind::Text {
+                lines: Lines::default(),
+                header_pending: *header,
+            },
+            CopyFormat::Csv {
+                quote,
+                escape,
+                header,
+                ..
+            } => ReaderKind::Csv {
+                lines: CsvLines::new(*quote, *escape),
+                header_pending: *header,
+            },
+            CopyFormat::Binary => ReaderKind::Binary(BinaryReader::default()),
+        };
+        Reader { inner }
+    }
+
     /// Nothing about a row: `COPY t, line n`.
+    #[must_use]
     pub fn at_line(&self, number: u64) -> String {
         format!("COPY {}, line {number}", self.relname)
     }
 
     /// `CopyFromErrorCallback` for a line that was read whole.
+    #[must_use]
     pub fn at_text(&self, number: u64, line: &[u8]) -> String {
         format!("COPY {}, line {number}: \"{}\"", self.relname, shown(line))
     }
 
-    /// The row of a line: every column's value, in `columns` order, of the line's fields.
+    /// Validates a text or CSV header line (`HEADER true` checks encoding; `HEADER match` checks column names).
+    fn validate_header(&self, number: u64, line: &[u8], mode: HeaderMode) -> Result<(), Refused> {
+        if let Some(error) = invalid_encoding(line) {
+            return Err(Refused {
+                error,
+                context: self.at_line(number),
+            });
+        }
+        if mode != HeaderMode::Match {
+            return Ok(());
+        }
+        let whole = |error: Error| Refused {
+            error,
+            context: self.at_text(number, line),
+        };
+        let (raw_fields, null_str) = self.split_fields(line).map_err(whole)?;
+        for text in raw_fields.iter().flatten() {
+            if let Some(error) = invalid_encoding(text) {
+                return Err(whole(error));
+            }
+        }
+        if raw_fields.len() > self.fields.len() {
+            return Err(whole(bad_format(
+                "extra data after last expected column".to_owned(),
+            )));
+        }
+        for (position, at) in self.fields.iter().enumerate() {
+            let column = self
+                .columns
+                .get(*at)
+                .ok_or_else(|| whole(Error::internal("a column of the copied table is missing")))?;
+            let Some(field) = raw_fields.get(position) else {
+                return Err(whole(bad_format(format!(
+                    "missing data for column \"{}\"",
+                    column.name
+                ))));
+            };
+            let field_num = position.saturating_add(1);
+            let Some(text) = field else {
+                return Err(whole(bad_format(format!(
+                    "column name mismatch in header line field {field_num}: got null value (\"{null_str}\"), expected \"{}\"",
+                    column.name
+                ))));
+            };
+            let Ok(got) = std::str::from_utf8(text) else {
+                return Err(whole(Error::internal("a header field isn't UTF-8")));
+            };
+            if got != column.name {
+                return Err(whole(bad_format(format!(
+                    "column name mismatch in header line field {field_num}: got \"{got}\", expected \"{}\"",
+                    column.name
+                ))));
+            }
+        }
+        Ok(())
+    }
+
+    fn split_fields(&self, line: &[u8]) -> Result<(RawFields, &str), Error> {
+        match &self.format {
+            CopyFormat::Text {
+                delimiter, null, ..
+            } => Ok((split_text(line, *delimiter, null.as_bytes()), null.as_str())),
+            CopyFormat::Csv {
+                delimiter,
+                null,
+                quote,
+                escape,
+                ..
+            } => Ok((
+                split_csv(line, *delimiter, *quote, *escape, null.as_bytes())?,
+                null.as_str(),
+            )),
+            CopyFormat::Binary => Err(Error::internal("line split called on binary COPY")),
+        }
+    }
+
+    /// The row of a text or CSV line: every column's value, in `columns` order, of the line's fields.
     pub fn row(
         &self,
         number: u64,
@@ -457,7 +1733,7 @@ impl CopyIn {
             });
         }
         let mut row: Vec<Option<Value>> = vec![None; self.columns.len()];
-        let fields = split(line);
+        let (fields, _) = self.split_fields(line).map_err(whole)?;
         // pg_verify_mbstr of what an escape made, as the line is taken apart.
         for text in fields.iter().flatten() {
             if let Some(error) = invalid_encoding(text) {
@@ -501,20 +1777,32 @@ impl CopyIn {
                 *slot = Some(value);
             }
         }
-        // ExecConstraints: the first column, in the table's order, that is NOT NULL and has no value.
-        for (column, value) in self.columns.iter().zip(&row) {
-            if column.not_null && value.is_none() {
-                return Err(whole(Error::new(
+        check_not_null(self, &row, || self.at_text(number, line))?;
+        Ok(row)
+    }
+}
+
+/// `ExecConstraints`: first column in table order that is NOT NULL and has no value.
+fn check_not_null(
+    spec: &CopyIn,
+    row: &[Option<Value>],
+    context: impl FnOnce() -> String,
+) -> Result<(), Refused> {
+    for (column, value) in spec.columns.iter().zip(row) {
+        if column.not_null && value.is_none() {
+            return Err(Refused {
+                error: Error::new(
                     sqlstate::NOT_NULL_VIOLATION,
                     format!(
                         "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
-                        column.name, self.relname
+                        column.name, spec.relname
                     ),
-                )));
-            }
+                ),
+                context: context(),
+            });
         }
-        Ok(row)
     }
+    Ok(())
 }
 
 fn bad_format(message: String) -> Error {
@@ -546,7 +1834,6 @@ fn invalid_encoding(text: &[u8]) -> Option<Error> {
         }
     };
     let rest = text.get(at..).unwrap_or_default();
-    // pg_utf_mblen of the first byte, `report_invalid_encoding_int`'s limit of 8 bytes.
     let width = match rest.first().copied().unwrap_or(0) {
         0xc0..=0xdf => 2,
         0xe0..=0xef => 3,
@@ -567,8 +1854,9 @@ fn invalid_encoding(text: &[u8]) -> Option<Error> {
     ))
 }
 
-/// A line's fields (`CopyReadAttributesText`): `None` for `\N`, the rest with their escapes undone.
-fn split(line: &[u8]) -> Vec<Option<Vec<u8>>> {
+/// Text-format field splitter (`CopyReadAttributesText`): `None` when raw bytes match `null`,
+/// otherwise the unescaped field bytes.
+fn split_text(line: &[u8], delimiter: u8, null: &[u8]) -> RawFields {
     let mut fields = Vec::new();
     let mut rest = line;
     loop {
@@ -578,7 +1866,7 @@ fn split(line: &[u8]) -> Vec<Option<Vec<u8>>> {
         let start = rest;
         while let Some(&c) = rest.get(at) {
             at = at.saturating_add(1);
-            if c == b'\t' {
+            if c == delimiter {
                 ended = true;
                 break;
             }
@@ -587,7 +1875,6 @@ fn split(line: &[u8]) -> Vec<Option<Vec<u8>>> {
                 continue;
             }
             let Some(&escaped) = rest.get(at) else {
-                // The C code stops at a backslash at the line's end, and adds nothing.
                 break;
             };
             at = at.saturating_add(1);
@@ -626,7 +1913,7 @@ fn split(line: &[u8]) -> Vec<Option<Vec<u8>>> {
         }
         let end = if ended { at.saturating_sub(1) } else { at };
         let raw = start.get(..end).unwrap_or_default();
-        fields.push(if raw == b"\\N" { None } else { Some(field) });
+        fields.push(if raw == null { None } else { Some(field) });
         if !ended {
             return fields;
         }
@@ -634,9 +1921,187 @@ fn split(line: &[u8]) -> Vec<Option<Vec<u8>>> {
     }
 }
 
+/// CSV-format field splitter (`CopyReadAttributesCSV`): unquoted fields equal to `null` become
+/// `None`; quoted fields are never NULL (`""` -> empty string even when `null` is `""`).
+fn split_csv(
+    line: &[u8],
+    delimiter: u8,
+    quote: u8,
+    escape: u8,
+    null: &[u8],
+) -> Result<RawFields, Error> {
+    let mut fields = Vec::new();
+    let mut at = 0usize;
+    loop {
+        let mut field = Vec::new();
+        let saw_quote;
+        let mut ended = false;
+        if line.get(at) == Some(&quote) {
+            saw_quote = true;
+            at = at.saturating_add(1);
+            let mut closed = false;
+            while let Some(&c) = line.get(at) {
+                at = at.saturating_add(1);
+                if escape == quote {
+                    if c == quote {
+                        if line.get(at) == Some(&quote) {
+                            field.push(quote);
+                            at = at.saturating_add(1);
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        field.push(c);
+                    }
+                } else if c == escape {
+                    if let Some(&next) = line.get(at)
+                        && (next == quote || next == escape)
+                    {
+                        field.push(next);
+                        at = at.saturating_add(1);
+                    } else {
+                        field.push(c);
+                    }
+                } else if c == quote {
+                    closed = true;
+                    break;
+                } else {
+                    field.push(c);
+                }
+            }
+            if !closed {
+                return Err(bad_format("unterminated CSV quoted field".to_owned()));
+            }
+            match line.get(at).copied() {
+                None => {}
+                Some(c) if c == delimiter => {
+                    at = at.saturating_add(1);
+                    ended = true;
+                }
+                Some(_) => {
+                    return Err(bad_format("unterminated CSV quoted field".to_owned()));
+                }
+            }
+        } else {
+            saw_quote = false;
+            while let Some(&c) = line.get(at) {
+                at = at.saturating_add(1);
+                if c == delimiter {
+                    ended = true;
+                    break;
+                }
+                if c == quote {
+                    return Err(bad_format("unterminated CSV quoted field".to_owned()));
+                }
+                field.push(c);
+            }
+        }
+        if !saw_quote && field.as_slice() == null {
+            fields.push(None);
+        } else {
+            fields.push(Some(field));
+        }
+        if !ended {
+            return Ok(fields);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use amphora_pg_catalog::SearchPath;
+    use amphora_pg_catalog::data::type_oid;
+    use amphora_pg_parser::gram;
+
     use super::*;
+    use crate::array::{Array, Dimension};
+    use crate::datetime::TimeZone;
+    use crate::{Relations, binary};
+
+    struct StubRelations {
+        columns: Vec<Column>,
+    }
+
+    impl Relations for StubRelations {
+        fn namespace(&self, name: &str) -> Option<u32> {
+            if name == "public" { Some(2200) } else { None }
+        }
+        fn relation(&self, ns: u32, name: &str) -> Option<u32> {
+            if ns == 2200 && name == "t" {
+                Some(16384)
+            } else {
+                None
+            }
+        }
+        fn name(&self, oid: u32) -> Option<(u32, String)> {
+            (oid == 16384).then(|| (2200, "t".to_owned()))
+        }
+        fn namespace_name(&self, oid: u32) -> Option<String> {
+            (oid == 2200).then(|| "public".to_owned())
+        }
+        fn columns(&self, oid: u32) -> Vec<Column> {
+            if oid == 16384 {
+                self.columns.clone()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    fn test_session<'a>(
+        rel: &'a StubRelations,
+        path: &'a SearchPath,
+        tz: &'a TimeZone,
+    ) -> Session<'a> {
+        Session {
+            path,
+            relations: rel,
+            time_zone: tz,
+            now: Some(0),
+        }
+    }
+
+    fn parse_copy(sql: &str, columns: Vec<Column>) -> Result<CopyIn, Error> {
+        let (tree, stmts) = gram::parse(sql.as_bytes()).expect("valid SQL");
+        let rel = StubRelations { columns };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+        copy_in(&tree, stmts[0], &session).map(|opt| opt.expect("is COPY"))
+    }
+
+    type DecodedRows = Vec<(u64, Vec<Option<Value>>)>;
+
+    fn feed_all(
+        spec: &CopyIn,
+        data: &[u8],
+        chunk_size: usize,
+        session: &Session<'_>,
+    ) -> Result<DecodedRows, Refused> {
+        let mut reader = spec.reader();
+        let mut rows = Vec::new();
+        let chunks: Vec<&[u8]> = if data.is_empty() {
+            vec![&[]]
+        } else {
+            let mut c: Vec<&[u8]> = data.chunks(chunk_size.max(1)).collect();
+            c.push(&[]);
+            c
+        };
+        let last = chunks.len() - 1;
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            reader.push(chunk);
+            let eof = i == last;
+            loop {
+                match reader.next_row(spec, session, eof)? {
+                    Event::Row { number, values, .. } => rows.push((number, values)),
+                    Event::More => break,
+                    Event::End => return Ok(rows),
+                }
+            }
+        }
+        Ok(rows)
+    }
 
     /// Every line of `data`, fed in pieces of `piece` bytes, and what refused the next one.
     fn lines(data: &[u8], piece: usize) -> (Vec<Vec<u8>>, Option<String>, u64) {
@@ -683,12 +2148,840 @@ mod tests {
             refused += usize::from(whole.1.is_some());
             ended += usize::from(whole.1.is_none());
             for line in &whole.0 {
-                assert!(!split(line).is_empty(), "{data:02x?}");
+                assert!(!split_text(line, b'\t', b"\\N").is_empty(), "{data:02x?}");
             }
         }
         assert!(
             refused > 500 && ended > 500,
             "{refused} refused, {ended} read"
         );
+    }
+
+    #[test]
+    fn copy_options_validation_matches_pg19_rules() {
+        let cols = vec![
+            Column {
+                name: "a".into(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "b".into(),
+                type_oid: type_oid::TEXT,
+                typmod: -1,
+                not_null: false,
+            },
+        ];
+
+        // Valid CSV defaults and overrides.
+        let csv = parse_copy("COPY t FROM STDIN WITH (FORMAT csv)", cols.clone()).unwrap();
+        assert_eq!(
+            csv.format,
+            CopyFormat::Csv {
+                delimiter: b',',
+                null: String::new(),
+                quote: b'"',
+                escape: b'"',
+                header: HeaderMode::None,
+            }
+        );
+        assert_eq!(csv.format.wire_format(), 0);
+
+        let csv_custom = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER ';', QUOTE '''', NULL 'NA', HEADER match)",
+            cols.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            csv_custom.format,
+            CopyFormat::Csv {
+                delimiter: b';',
+                null: "NA".into(),
+                quote: b'\'',
+                escape: b'\'',
+                header: HeaderMode::Match,
+            }
+        );
+
+        let bin = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT binary, HEADER false)",
+            cols.clone(),
+        )
+        .unwrap();
+        assert_eq!(bin.format, CopyFormat::Binary);
+        assert_eq!(bin.format.wire_format(), 1);
+
+        // Reject invalid option combinations with exact PG19 SQLSTATEs.
+        let cases = [
+            (
+                "COPY t FROM STDIN WITH (FORMAT binary, DELIMITER ',')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT binary, NULL 'x')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT binary, HEADER true)",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT binary, HEADER match)",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT binary, QUOTE '\"')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT binary, ESCAPE '\\')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, QUOTE '\"')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, ESCAPE '\\')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, DELIMITER 'ab')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, DELIMITER '\\')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, DELIMITER '.')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER ',', QUOTE ',')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER ',', NULL 'a,b')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, QUOTE '\"', NULL 'a\"b')",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, QUOTE 'ab')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, ESCAPE 'ab')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, HEADER bogus)",
+                sqlstate::SYNTAX_ERROR,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER ',', DELIMITER ';')",
+                sqlstate::SYNTAX_ERROR,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, FORCE_NULL 'a')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, FORCE_NULL 'a')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, FORCE_NOT_NULL 'a')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, FORCE_QUOTE 'a')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT json)",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT xml)",
+                sqlstate::INVALID_PARAMETER_VALUE,
+            ),
+        ];
+        for (sql, expected) in cases {
+            let err = parse_copy(sql, cols.clone()).expect_err(sql);
+            assert_eq!(err.sqlstate, expected, "{sql}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn csv_streaming_handles_quotes_escapes_newlines_header_nulls_and_one_byte_chunks() {
+        let cols = vec![
+            Column {
+                name: "a".into(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "b".into(),
+                type_oid: type_oid::TEXT,
+                typmod: -1,
+                not_null: false,
+            },
+        ];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+
+        let spec = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, HEADER match)",
+            cols.clone(),
+        )
+        .unwrap();
+        let payload = concat!(
+            "a,b\r\n",
+            "1,\"hello, \"\"world\"\"\"\r\n",
+            "2,\"line1\n\nline2\r\nline3\"\n",
+            "3,\n",
+            "4,\"\"\r\n",
+            "5,\"\"\"\"\n",
+            "\\.\n",
+            "99,ignored\n",
+        )
+        .as_bytes();
+
+        let whole = feed_all(&spec, payload, payload.len(), &session).unwrap();
+        let by_one = feed_all(&spec, payload, 1, &session).unwrap();
+        let by_five = feed_all(&spec, payload, 5, &session).unwrap();
+        assert_eq!(by_one, whole);
+        assert_eq!(by_five, whole);
+        assert_eq!(
+            whole,
+            vec![
+                (
+                    2,
+                    vec![
+                        Some(Value::Int4(1)),
+                        Some(Value::Text("hello, \"world\"".into()))
+                    ]
+                ),
+                (
+                    3,
+                    vec![
+                        Some(Value::Int4(2)),
+                        Some(Value::Text("line1\n\nline2\r\nline3".into()))
+                    ]
+                ),
+                (4, vec![Some(Value::Int4(3)), None]),
+                (
+                    5,
+                    vec![Some(Value::Int4(4)), Some(Value::Text(String::new()))]
+                ),
+                (
+                    6,
+                    vec![Some(Value::Int4(5)), Some(Value::Text("\"".into()))]
+                ),
+            ]
+        );
+
+        // Custom DELIMITER, QUOTE, ESCAPE, NULL.
+        let custom = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER '|', QUOTE '''', ESCAPE '\\', NULL 'NIL')",
+            cols.clone(),
+        )
+        .unwrap();
+        let custom_data = b"1|NIL\n2|'NIL'\n3|'a\\'b\\\\c\\d'\n";
+        let rows_one = feed_all(&custom, custom_data, 1, &session).unwrap();
+        assert_eq!(
+            rows_one,
+            vec![
+                (1, vec![Some(Value::Int4(1)), None]),
+                (
+                    2,
+                    vec![Some(Value::Int4(2)), Some(Value::Text("NIL".into()))]
+                ),
+                (
+                    3,
+                    vec![Some(Value::Int4(3)), Some(Value::Text("a'b\\c\\d".into()))]
+                ),
+            ]
+        );
+
+        // Error SQLSTATEs and exact line numbers in CONTEXT.
+        let plain_csv = parse_copy("COPY t FROM STDIN WITH (FORMAT csv)", cols).unwrap();
+        let err_extra = feed_all(&plain_csv, b"1,ok\n2,ok,extra\n", 1, &session).unwrap_err();
+        assert_eq!(err_extra.error.sqlstate, sqlstate::BAD_COPY_FILE_FORMAT);
+        assert!(err_extra.context.contains("COPY t, line 2"));
+
+        let err_missing = feed_all(&plain_csv, b"1,ok\n2\n", 1, &session).unwrap_err();
+        assert_eq!(err_missing.error.sqlstate, sqlstate::BAD_COPY_FILE_FORMAT);
+        assert!(err_missing.context.contains("COPY t, line 2"));
+
+        let err_int = feed_all(&plain_csv, b"1,ok\nnope,ok\n", 1, &session).unwrap_err();
+        assert_eq!(
+            err_int.error.sqlstate,
+            sqlstate::INVALID_TEXT_REPRESENTATION
+        );
+        assert!(err_int.context.contains("COPY t, line 2, column a"));
+
+        let err_unterm =
+            feed_all(&plain_csv, b"1,\"unterminated\nstill open", 1, &session).unwrap_err();
+        assert_eq!(err_unterm.error.sqlstate, sqlstate::BAD_COPY_FILE_FORMAT);
+        assert!(err_unterm.context.contains("COPY t, line 1"));
+
+        let err_trailing_after_quote =
+            feed_all(&plain_csv, b"1,\"abc\"def\n", 1, &session).unwrap_err();
+        assert_eq!(
+            err_trailing_after_quote.error.sqlstate,
+            sqlstate::BAD_COPY_FILE_FORMAT
+        );
+        assert!(err_trailing_after_quote.context.contains("COPY t, line 1"));
+
+        let err_header_mismatch = feed_all(&spec, b"a,wrong\n1,x\n", 1, &session).unwrap_err();
+        assert_eq!(
+            err_header_mismatch.error.sqlstate,
+            sqlstate::BAD_COPY_FILE_FORMAT
+        );
+        assert!(err_header_mismatch.context.contains("COPY t, line 1"));
+    }
+
+    fn build_binary_payload(flags: u32, ext: &[u8], tuples: &[Vec<Option<Vec<u8>>>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(BINARY_SIGNATURE);
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(ext.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(ext);
+        for tuple in tuples {
+            out.extend_from_slice(&i16::try_from(tuple.len()).unwrap().to_be_bytes());
+            for field in tuple {
+                match field {
+                    None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+                    Some(bytes) => {
+                        out.extend_from_slice(&i32::try_from(bytes.len()).unwrap().to_be_bytes());
+                        out.extend_from_slice(bytes);
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&(-1i16).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn binary_round_trip_across_all_binary_rs_types_and_one_byte_chunks() {
+        let cols = vec![
+            Column {
+                name: "b".into(),
+                type_oid: type_oid::BOOL,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "ch".into(),
+                type_oid: type_oid::CHAR,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "i4".into(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "i8".into(),
+                type_oid: type_oid::INT8,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "o".into(),
+                type_oid: type_oid::OID,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "t".into(),
+                type_oid: type_oid::TEXT,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "bp".into(),
+                type_oid: type_oid::BPCHAR,
+                typmod: 8,
+                not_null: false,
+            },
+            Column {
+                name: "nm".into(),
+                type_oid: type_oid::NAME,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "ts".into(),
+                type_oid: type_oid::TIMESTAMP,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "tstz".into(),
+                type_oid: type_oid::TIMESTAMPTZ,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "arr".into(),
+                type_oid: amphora_pg_catalog::type_by_oid(type_oid::INT4)
+                    .unwrap()
+                    .array,
+                typmod: -1,
+                not_null: false,
+            },
+        ];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+
+        let spec = parse_copy("COPY t FROM STDIN WITH (FORMAT binary)", cols.clone()).unwrap();
+
+        let arr_val = Value::Array(Array {
+            element: type_oid::INT4,
+            dimensions: vec![Dimension {
+                lower: 1,
+                length: 3,
+            }],
+            elements: vec![Some(Value::Int4(10)), None, Some(Value::Int4(-20))],
+        });
+        let row1_vals = vec![
+            Some(Value::Bool(true)),
+            Some(Value::Char(b'Z')),
+            Some(Value::Int4(-123456)),
+            Some(Value::Int8(9_876_543_210)),
+            Some(Value::Oid(16384)),
+            Some(Value::Text("utf8 \u{1f980}".into())),
+            Some(Value::Text("ab  ".into())),
+            Some(Value::Text("pg_class".into())),
+            Some(Value::Timestamp(1_000_000)),
+            Some(Value::Timestamp(-2_000_000)),
+            Some(arr_val),
+        ];
+        let encoded_row1: Vec<Option<Vec<u8>>> = cols
+            .iter()
+            .zip(&row1_vals)
+            .map(|(c, v)| v.as_ref().map(|v| binary::send(c.type_oid, v).unwrap()))
+            .collect();
+        let encoded_nulls: Vec<Option<Vec<u8>>> = vec![None; cols.len()];
+
+        // Non-critical flags bit 0 set (must be ignored) + 13-byte header extension area.
+        let payload = build_binary_payload(
+            0x0000_0001,
+            b"extensiondata",
+            &[encoded_row1, encoded_nulls],
+        );
+
+        let whole = feed_all(&spec, &payload, payload.len(), &session).unwrap();
+        let by_one = feed_all(&spec, &payload, 1, &session).unwrap();
+        let by_seven = feed_all(&spec, &payload, 7, &session).unwrap();
+        assert_eq!(by_one, whole);
+        assert_eq!(by_seven, whole);
+        assert_eq!(whole.len(), 2);
+        assert_eq!(whole[0], (1, row1_vals));
+        assert_eq!(whole[1], (2, vec![None; cols.len()]));
+    }
+
+    #[test]
+    fn binary_hostile_and_malformed_fuzz_matrix_never_panics_or_ooms() {
+        let cols = vec![
+            Column {
+                name: "a".into(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: true,
+            },
+            Column {
+                name: "b".into(),
+                type_oid: type_oid::TEXT,
+                typmod: -1,
+                not_null: false,
+            },
+        ];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+        let spec = parse_copy("COPY t FROM STDIN WITH (FORMAT binary)", cols).unwrap();
+
+        let header = |flags: u32, ext_len: u32| {
+            let mut v = BINARY_SIGNATURE.to_vec();
+            v.extend_from_slice(&flags.to_be_bytes());
+            v.extend_from_slice(&ext_len.to_be_bytes());
+            v
+        };
+
+        let mut bad_sig = header(0, 0);
+        bad_sig[6] = b'X';
+
+        let crit_bit16 = header(0x0001_0000, 0);
+        let crit_bit31 = header(0x8000_0000, 0);
+
+        let mut ext_u32_max = header(0, u32::MAX);
+        ext_u32_max.extend_from_slice(b"only a few bytes");
+
+        let mut ext_trunc = header(0, 100);
+        ext_trunc.extend_from_slice(&[0u8; 50]);
+
+        let mut wrong_count_hi = header(0, 0);
+        wrong_count_hi.extend_from_slice(&3i16.to_be_bytes());
+
+        let mut wrong_count_neg = header(0, 0);
+        wrong_count_neg.extend_from_slice(&(-2i16).to_be_bytes());
+
+        let mut neg_field_len = header(0, 0);
+        neg_field_len.extend_from_slice(&2i16.to_be_bytes());
+        neg_field_len.extend_from_slice(&(-2i32).to_be_bytes());
+
+        let mut i32_min_field_len = header(0, 0);
+        i32_min_field_len.extend_from_slice(&2i16.to_be_bytes());
+        i32_min_field_len.extend_from_slice(&i32::MIN.to_be_bytes());
+
+        let mut i32_max_field_len = header(0, 0);
+        i32_max_field_len.extend_from_slice(&2i16.to_be_bytes());
+        i32_max_field_len.extend_from_slice(&i32::MAX.to_be_bytes());
+
+        let mut trunc_tuple_count = header(0, 0);
+        trunc_tuple_count.push(0x00);
+
+        let mut trunc_field_len = header(0, 0);
+        trunc_field_len.extend_from_slice(&2i16.to_be_bytes());
+        trunc_field_len.extend_from_slice(&[0x00, 0x00]);
+
+        let mut trunc_field_data = header(0, 0);
+        trunc_field_data.extend_from_slice(&2i16.to_be_bytes());
+        trunc_field_data.extend_from_slice(&4i32.to_be_bytes());
+        trunc_field_data.extend_from_slice(&[0x00, 0x01]);
+
+        let mut missing_trailer = header(0, 0);
+        missing_trailer.extend_from_slice(&2i16.to_be_bytes());
+        missing_trailer.extend_from_slice(&4i32.to_be_bytes());
+        missing_trailer.extend_from_slice(&7i32.to_be_bytes());
+        missing_trailer.extend_from_slice(&(-1i32).to_be_bytes());
+
+        let mut trailing_garbage = build_binary_payload(0, b"", &[]);
+        trailing_garbage.extend_from_slice(b"junk");
+
+        let mut short_int4 = header(0, 0);
+        short_int4.extend_from_slice(&2i16.to_be_bytes());
+        short_int4.extend_from_slice(&2i32.to_be_bytes());
+        short_int4.extend_from_slice(&[0x00, 0x01]);
+        short_int4.extend_from_slice(&(-1i32).to_be_bytes());
+        short_int4.extend_from_slice(&(-1i16).to_be_bytes());
+
+        let mut long_int4 = header(0, 0);
+        long_int4.extend_from_slice(&2i16.to_be_bytes());
+        long_int4.extend_from_slice(&5i32.to_be_bytes());
+        long_int4.extend_from_slice(&[0, 0, 0, 1, 2]);
+        long_int4.extend_from_slice(&(-1i32).to_be_bytes());
+        long_int4.extend_from_slice(&(-1i16).to_be_bytes());
+
+        let mut bad_utf8_text = header(0, 0);
+        bad_utf8_text.extend_from_slice(&2i16.to_be_bytes());
+        bad_utf8_text.extend_from_slice(&4i32.to_be_bytes());
+        bad_utf8_text.extend_from_slice(&1i32.to_be_bytes());
+        bad_utf8_text.extend_from_slice(&2i32.to_be_bytes());
+        bad_utf8_text.extend_from_slice(&[0xff, 0xfe]);
+        bad_utf8_text.extend_from_slice(&(-1i16).to_be_bytes());
+
+        let mut nul_text = header(0, 0);
+        nul_text.extend_from_slice(&2i16.to_be_bytes());
+        nul_text.extend_from_slice(&4i32.to_be_bytes());
+        nul_text.extend_from_slice(&1i32.to_be_bytes());
+        nul_text.extend_from_slice(&2i32.to_be_bytes());
+        nul_text.extend_from_slice(&[b'a', 0]);
+        nul_text.extend_from_slice(&(-1i16).to_be_bytes());
+
+        let mut not_null_violation =
+            build_binary_payload(0, b"", &[vec![None, Some(b"ok".to_vec())]]);
+
+        let cases: &[(&str, Vec<u8>, &str)] = &[
+            ("empty input", Vec::new(), sqlstate::BAD_COPY_FILE_FORMAT),
+            (
+                "truncated sig",
+                BINARY_SIGNATURE[..5].to_vec(),
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "truncated header",
+                header(0, 0)[..15].to_vec(),
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            ("bad signature", bad_sig, sqlstate::BAD_COPY_FILE_FORMAT),
+            (
+                "critical bit 16",
+                crit_bit16,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "critical bit 31",
+                crit_bit31,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            ("ext u32::MAX", ext_u32_max, sqlstate::BAD_COPY_FILE_FORMAT),
+            ("ext truncated", ext_trunc, sqlstate::BAD_COPY_FILE_FORMAT),
+            (
+                "field_count > expected",
+                wrong_count_hi,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "field_count == -2",
+                wrong_count_neg,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "field_len == -2",
+                neg_field_len,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "field_len == i32::MIN",
+                i32_min_field_len,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "field_len == i32::MAX",
+                i32_max_field_len,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "truncated tuple count",
+                trunc_tuple_count,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "truncated field len",
+                trunc_field_len,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "truncated field data",
+                trunc_field_data,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "missing -1 trailer",
+                missing_trailer,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            (
+                "trailing after -1",
+                trailing_garbage,
+                sqlstate::BAD_COPY_FILE_FORMAT,
+            ),
+            ("2-byte int4", short_int4, sqlstate::PROTOCOL_VIOLATION),
+            (
+                "5-byte int4",
+                long_int4,
+                sqlstate::INVALID_BINARY_REPRESENTATION,
+            ),
+            (
+                "invalid utf8 text",
+                bad_utf8_text,
+                sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
+            ),
+            (
+                "NUL byte in text",
+                nul_text,
+                sqlstate::CHARACTER_NOT_IN_REPERTOIRE,
+            ),
+            (
+                "NOT NULL violation",
+                std::mem::take(&mut not_null_violation),
+                sqlstate::NOT_NULL_VIOLATION,
+            ),
+        ];
+
+        for (label, payload, expected_state) in cases {
+            let whole = feed_all(&spec, payload, payload.len().max(1), &session).unwrap_err();
+            let by_one = feed_all(&spec, payload, 1, &session).unwrap_err();
+            assert_eq!(whole.error.sqlstate, *expected_state, "{label}: {whole:?}");
+            assert_eq!(by_one, whole, "{label}: 1-byte chunk mismatch");
+        }
+    }
+
+    #[test]
+    fn csv_randomized_inputs_read_identically_in_one_byte_and_seven_byte_chunks() {
+        let cols = vec![
+            Column {
+                name: "a".into(),
+                type_oid: type_oid::TEXT,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "b".into(),
+                type_oid: type_oid::TEXT,
+                typmod: -1,
+                not_null: false,
+            },
+        ];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+
+        let default_csv = parse_copy("COPY t FROM STDIN WITH (FORMAT csv)", cols.clone()).unwrap();
+        let custom_csv = parse_copy(
+            "COPY t FROM STDIN WITH (FORMAT csv, QUOTE '\"', ESCAPE '\\')",
+            cols,
+        )
+        .unwrap();
+
+        let alphabet = b"\"\\,\r\n.a1\xff\0";
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for spec in [&default_csv, &custom_csv] {
+            for len in 0..1_500usize {
+                let data: Vec<u8> = (0..len % 36)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        alphabet[usize::try_from(state % alphabet.len() as u64).unwrap()]
+                    })
+                    .collect();
+                let whole = feed_all(spec, &data, data.len().max(1), &session);
+                assert_eq!(feed_all(spec, &data, 1, &session), whole, "{data:02x?}");
+                assert_eq!(feed_all(spec, &data, 7, &session), whole, "{data:02x?}");
+                if whole.is_ok() {
+                    ok_count += 1;
+                } else {
+                    err_count += 1;
+                }
+            }
+        }
+        assert!(
+            ok_count > 100 && err_count > 100,
+            "{ok_count} ok, {err_count} err"
+        );
+    }
+
+    #[test]
+    fn binary_randomized_hostile_payloads_never_panic_and_match_one_byte_chunks() {
+        let cols = vec![
+            Column {
+                name: "a".into(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: false,
+            },
+            Column {
+                name: "b".into(),
+                type_oid: type_oid::TEXT,
+                typmod: -1,
+                not_null: false,
+            },
+        ];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+        let spec = parse_copy("COPY t FROM STDIN WITH (FORMAT binary)", cols).unwrap();
+
+        let mut state = 0xd1b5_4a32_d192_ed03u64;
+        let mut err_count = 0usize;
+        for i in 0..1_500usize {
+            let mut data = Vec::new();
+            if i % 4 != 0 {
+                data.extend_from_slice(BINARY_SIGNATURE);
+                data.extend_from_slice(&0u32.to_be_bytes());
+                data.extend_from_slice(&0u32.to_be_bytes());
+            }
+            for _ in 0..(i % 48) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                data.push((state & 0xff) as u8);
+            }
+            let whole = feed_all(&spec, &data, data.len().max(1), &session);
+            let by_one = feed_all(&spec, &data, 1, &session);
+            assert_eq!(by_one, whole, "seed {i}: {data:02x?}");
+            if whole.is_err() {
+                err_count += 1;
+            }
+        }
+        assert!(err_count > 1_000, "{err_count} hostile payloads refused");
+    }
+
+    #[test]
+    fn binary_header_extension_streams_with_zero_buffering_and_unbuilt_types_refuse_0a000() {
+        let cols = vec![Column {
+            name: "v".into(),
+            type_oid: type_oid::INT2,
+            typmod: -1,
+            not_null: false,
+        }];
+        let rel = StubRelations {
+            columns: cols.clone(),
+        };
+        let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let tz = crate::tz::time_zone("UTC").unwrap();
+        let session = test_session(&rel, &path, &tz);
+        let spec = parse_copy("COPY t FROM STDIN WITH (FORMAT binary)", cols).unwrap();
+
+        // Stream a 64 KiB header extension across 1 KiB chunks: reader must discard extension
+        // bytes on the fly without accumulating them in RAM.
+        let mut reader = spec.reader();
+        let mut hdr = BINARY_SIGNATURE.to_vec();
+        hdr.extend_from_slice(&0u32.to_be_bytes());
+        hdr.extend_from_slice(&(65_536u32).to_be_bytes());
+        reader.push(&hdr);
+        assert_eq!(
+            reader.next_row(&spec, &session, false).unwrap(),
+            Event::More
+        );
+        let zeros = [0u8; 1024];
+        for _ in 0..64 {
+            reader.push(&zeros);
+            assert_eq!(reader.buffered_bytes(), 0);
+        }
+        // NULL tuple for INT2 succeeds, non-NULL INT2 refuses cleanly with 0A000.
+        let mut null_tuple = Vec::new();
+        null_tuple.extend_from_slice(&1i16.to_be_bytes());
+        null_tuple.extend_from_slice(&(-1i32).to_be_bytes());
+        null_tuple.extend_from_slice(&(-1i16).to_be_bytes());
+        reader.push(&null_tuple);
+        assert_eq!(
+            reader.next_row(&spec, &session, false).unwrap(),
+            Event::Row {
+                number: 1,
+                values: vec![None],
+                bytes: 6,
+            }
+        );
+        assert_eq!(reader.next_row(&spec, &session, true).unwrap(), Event::End);
+
+        // Non-NULL INT2 value refuses 0A000 with column context.
+        let non_null = build_binary_payload(0, b"", &[vec![Some(vec![0, 7])]]);
+        let refused = feed_all(&spec, &non_null, 1, &session).unwrap_err();
+        assert_eq!(refused.error.sqlstate, sqlstate::FEATURE_NOT_SUPPORTED);
+        assert_eq!(refused.context, "COPY t, line 1, column v");
     }
 }
