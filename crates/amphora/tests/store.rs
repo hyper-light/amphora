@@ -1189,10 +1189,10 @@ fn mem_count(store: &Store<MemEngine>, key: Option<&str>) -> usize {
         .unwrap()
 }
 
-/// Serializes the tight-`Use::Queues` tests inside this binary so they do not interfere with each
-/// other if `cargo test` runs tests in parallel, while leaving `1/3` of system memory untouched for
-/// every normal test.
-static BUDGET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Isolates tests that deliberately saturate process-global `Use::Queues` pressure (write lock)
+/// from each other and from `Events`-backed coalescing tests whose non-zero `row_bytes` respond to
+/// cross-store `Budget` pressure (read lock).
+static BUDGET_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 fn tight_queue_chunk() -> usize {
     let room = amphora::memory::process()
@@ -1209,6 +1209,7 @@ fn tight_queue_chunk() -> usize {
 /// both `flushers = 1` and `flushers = 2`, under both `Flusher::Plain` and `Flusher::Settled`.
 #[test]
 fn w3b_coalesces_intra_flush_writes_to_one_commit_per_flush_for_one_and_two_flushers() {
+    let _no_budget_pressure = BUDGET_LOCK.read().unwrap();
     // 1. Flusher::Plain over real SQLite `Events`, flushers = 1 and flushers = 2.
     for flushers in [1usize, 2usize] {
         let held = FlushGate::holding(1..=u64::try_from(flushers).unwrap());
@@ -1343,6 +1344,7 @@ fn w3b_multi_flusher_idle_commits_and_flushes_without_delay() {
 /// reads of unrelated keys do not break coalescing.
 #[test]
 fn w3b_ryw_read_and_read_key_wake_parked_writes_with_zero_lost_wakeup() {
+    let _no_budget_pressure = BUDGET_LOCK.read().unwrap();
     let held = FlushGate::holding([1]);
     let lab = lab(Config::default(), Some(held.plain_flush()));
     let store = &lab.store;
@@ -1402,6 +1404,7 @@ fn w3b_ryw_read_and_read_key_wake_parked_writes_with_zero_lost_wakeup() {
 /// writer immediately for committed visibility.
 #[test]
 fn w3b_durable_and_sync_preserve_coalescing_while_read_wakes_immediately() {
+    let _no_budget_pressure = BUDGET_LOCK.read().unwrap();
     let held = FlushGate::holding([1]);
     let lab = lab(Config::default(), Some(held.plain_flush()));
     let store = &lab.store;
@@ -1569,7 +1572,7 @@ fn w3b_lock_order_stress_concurrent_writers_readers_flushers_and_runs() {
 /// while flushers are still busy.
 #[test]
 fn w3b_non_waiting_put_under_tight_queues_wakes_writer_to_release_pending() {
-    let _budget_guard = BUDGET_LOCK.lock().unwrap();
+    let _budget_guard = BUDGET_LOCK.write().unwrap();
     let each = tight_queue_chunk();
     let held = FlushGate::holding([1]);
     let (engine, rows) = MemEngine::new(Some(Arc::clone(&held)), None);
@@ -1630,7 +1633,7 @@ fn w3b_non_waiting_put_under_tight_queues_wakes_writer_to_release_pending() {
 /// `Budget` hook so Store B makes progress while Store A's flush is still held.
 #[test]
 fn w3b_cross_store_groups_queues_fairness_wakes_other_store() {
-    let _budget_guard = BUDGET_LOCK.lock().unwrap();
+    let _budget_guard = BUDGET_LOCK.write().unwrap();
     let each = tight_queue_chunk();
 
     let held_a = FlushGate::holding([1]);
@@ -1682,7 +1685,7 @@ fn w3b_cross_store_groups_queues_fairness_wakes_other_store() {
 /// unrelated callers wait on the shared `Budget`.
 #[test]
 fn w3b_zero_row_bytes_local_does_not_spuriously_wake_on_budget_wait() {
-    let _budget_guard = BUDGET_LOCK.lock().unwrap();
+    let _budget_guard = BUDGET_LOCK.write().unwrap();
     let each = u64::try_from(tight_queue_chunk()).unwrap();
     let budget = amphora::memory::process();
 
@@ -1830,6 +1833,7 @@ fn w3b_flusher_panic_and_no_flusher_never_wedge_writer() {
 /// enqueued after `Msg::Run` stay coalesced until flush ends.
 #[test]
 fn w3b_msg_run_strict_fifo_causal_commit_before_run() {
+    let _no_budget_pressure = BUDGET_LOCK.read().unwrap();
     let held = FlushGate::holding([1]);
     let lab = lab(Config::default(), Some(held.plain_flush()));
     let store = &lab.store;
@@ -2354,6 +2358,7 @@ impl WaveShared {
 enum WaveFlusherMode {
     Plain(WaveFlushHook),
     Settled(WaveFlushHook),
+    SettledConcurrent(WaveFlushHook, usize),
 }
 
 struct WaveEngine {
@@ -2440,7 +2445,9 @@ impl Engine for WaveEngine {
     }
 
     fn settled_flusher(&self) -> Option<amphora::store::SettledFlush> {
-        let Some(WaveFlusherMode::Settled(hook)) = &self.flusher_mode else {
+        let (WaveFlusherMode::Settled(hook) | WaveFlusherMode::SettledConcurrent(hook, _)) =
+            self.flusher_mode.as_ref()?
+        else {
             return None;
         };
         let shared = Arc::clone(&self.shared);
@@ -2465,6 +2472,13 @@ impl Engine for WaveEngine {
             }
             res
         }))
+    }
+
+    fn flush_concurrency(&self) -> usize {
+        match &self.flusher_mode {
+            Some(WaveFlusherMode::SettledConcurrent(_, slots)) => *slots,
+            _ => 1,
+        }
     }
 
     fn opener(&self) -> Option<Opener<Self::Reader>> {
@@ -2551,13 +2565,16 @@ fn w4a5_default_config_batches_over_512_queued_writes_into_one_wave_when_apply_b
 
 /// W4-A5 (no-picked-constants, AC-T1.1.1): when `flush_dur > apply_dur` with a backlog of queued
 /// writes, adaptive wave-split overlaps wave 2's `apply` with wave 1's in-flight `flush`, capped
-/// at `k = 2` for serialized `Engine::flusher()` (even with `flushers > 1`) and `k = flushers + 1`
-/// for pipelined `Engine::settled_flusher()` with `flushers > 1`.
+/// at `k = 2` for default single-handle sync concurrency (`Engine::flush_concurrency() == 1`,
+/// whether using `Engine::flusher()` or `Engine::settled_flusher()`, even with `flushers > 1`),
+/// and scaling up to `min(flushers, flush_concurrency) + 1` only when an engine explicitly reports
+/// concurrent physical sync slots (`Engine::flush_concurrency() > 1`).
 #[test]
 fn w4a5_adaptive_wave_split_overlaps_apply_with_in_flight_flush_and_caps_plain_vs_settled() {
     struct Case {
         label: &'static str,
         settled: bool,
+        flush_concurrency: Option<usize>,
         flushers: usize,
         backlog: usize,
         expected_waves: Vec<usize>,
@@ -2567,6 +2584,7 @@ fn w4a5_adaptive_wave_split_overlaps_apply_with_in_flight_flush_and_caps_plain_v
         Case {
             label: "plain-1-flusher",
             settled: false,
+            flush_concurrency: None,
             flushers: 1,
             backlog: 10,
             expected_waves: vec![5, 5],
@@ -2574,20 +2592,31 @@ fn w4a5_adaptive_wave_split_overlaps_apply_with_in_flight_flush_and_caps_plain_v
         Case {
             label: "plain-2-flushers-capped-at-2",
             settled: false,
+            flush_concurrency: None,
             flushers: 2,
             backlog: 12,
             expected_waves: vec![6, 6],
         },
         Case {
-            label: "settled-2-flushers-capped-at-3",
+            label: "settled-3-flushers-default-single-handle-capped-at-2",
             settled: true,
+            flush_concurrency: None,
+            flushers: 3,
+            backlog: 12,
+            expected_waves: vec![6, 6],
+        },
+        Case {
+            label: "settled-2-flushers-concurrent-2-capped-at-3",
+            settled: true,
+            flush_concurrency: Some(2),
             flushers: 2,
             backlog: 12,
             expected_waves: vec![4, 4, 4],
         },
         Case {
-            label: "settled-3-flushers-capped-at-4",
+            label: "settled-3-flushers-concurrent-3-capped-at-4",
             settled: true,
+            flush_concurrency: Some(3),
             flushers: 3,
             backlog: 12,
             expected_waves: vec![3, 3, 3, 3],
@@ -2634,10 +2663,10 @@ fn w4a5_adaptive_wave_split_overlaps_apply_with_in_flight_flush_and_caps_plain_v
             Ok(())
         });
 
-        let flusher_mode = if case.settled {
-            WaveFlusherMode::Settled(flush_hook)
-        } else {
-            WaveFlusherMode::Plain(flush_hook)
+        let flusher_mode = match (case.settled, case.flush_concurrency) {
+            (true, Some(slots)) => WaveFlusherMode::SettledConcurrent(flush_hook, slots),
+            (true, None) => WaveFlusherMode::Settled(flush_hook),
+            (false, _) => WaveFlusherMode::Plain(flush_hook),
         };
         let engine = WaveEngine {
             shared: Arc::clone(&shared),
@@ -2676,7 +2705,11 @@ fn w4a5_adaptive_wave_split_overlaps_apply_with_in_flight_flush_and_caps_plain_v
         );
         // Every wave after Wave 1 observed at least one prior wave's flush actively in flight.
         for (idx, commit) in commits[2..].iter().enumerate() {
-            let expected_in_flight = if case.settled { idx + 1 } else { 1 };
+            let expected_in_flight = if case.flush_concurrency.is_some() {
+                idx + 1
+            } else {
+                1
+            };
             assert!(
                 commit.active_flushes_at_apply >= expected_in_flight,
                 "{}: wave {} applied with {} flushes in flight (expected >= {})",
@@ -3056,7 +3089,7 @@ fn w4a5_never_splits_single_batch_and_yields_immediately_on_barriers() {
 
     // 5. `Use::Queues` `budget_pressure` yields immediately during a queued backlog.
     {
-        let _budget_guard = BUDGET_LOCK.lock().unwrap();
+        let _budget_guard = BUDGET_LOCK.write().unwrap();
         let chunk = tight_queue_chunk();
         let each = chunk / 4;
         let shared = WaveShared::new();
@@ -3230,4 +3263,797 @@ fn w4a5_explicit_commit_rows_override_honored_verbatim_for_zero_and_nonzero() {
         let sizes: Vec<usize> = shared.commits().iter().map(|c| c.rows).collect();
         assert_eq!(sizes, vec![1, 2, 1, 3]);
     }
+}
+
+/// W4-A5 R2 P2 #1 (`prefix`, event-driven): with no separate flusher (where every engine commit is
+/// immediately durable), committing a strict prefix of a large turn must settle keys, release queue
+/// charges, and wake ticket + read waiters immediately after each prefix instead of blocking behind
+/// later batches in the same turn.
+#[test]
+fn w4a5_r2_prefix_commit_publishes_tickets_readers_and_charges_before_later_batches() {
+    struct PrefixGateEngine {
+        committed: Arc<std::sync::Mutex<Vec<usize>>>,
+        tail_entered: Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
+    }
+
+    impl Engine for PrefixGateEngine {
+        type Row = MemRow;
+        type Reader = ();
+
+        fn key(row: &MemRow) -> &str {
+            &row.key
+        }
+
+        fn row_bytes(row: &MemRow) -> usize {
+            row.bytes
+        }
+
+        fn apply(&mut self, _: &[MemRow]) -> anyhow::Result<usize> {
+            anyhow::bail!("unexpected fallback")
+        }
+
+        fn apply_batches(
+            &mut self,
+            rows: &[MemRow],
+            ends: &[usize],
+        ) -> anyhow::Result<(usize, usize)> {
+            let written = ends[0];
+            if rows[..written].iter().any(|r| r.key == "tail-gate") {
+                let (m, cv) = &*self.tail_entered;
+                let mut s = m.lock().unwrap();
+                s.0 = true;
+                cv.notify_all();
+                let (s, _) = cv
+                    .wait_timeout_while(s, Duration::from_secs(10), |s| !s.1)
+                    .unwrap();
+                assert!(s.1, "tail-gate was never released");
+            }
+            self.committed.lock().unwrap().push(written);
+            Ok((1, written))
+        }
+    }
+
+    let _budget_guard = BUDGET_LOCK.write().unwrap();
+    let chunk = tight_queue_chunk();
+    let each = (chunk / 512).max(1);
+    let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tail_entered = Arc::new((
+        std::sync::Mutex::new((false, false)),
+        std::sync::Condvar::new(),
+    ));
+    let store = Store::start(
+        PrefixGateEngine {
+            committed: Arc::clone(&committed),
+            tail_entered: Arc::clone(&tail_entered),
+        },
+        Config::default(),
+    )
+    .unwrap();
+
+    let hold = WriterHold::acquire(&store);
+    let first = store.put(vec![mem_row("early", 0, each)]).unwrap();
+    for i in 1..512i64 {
+        store.put(vec![mem_row("middle", i, each)]).unwrap();
+    }
+    let last = store.put(vec![mem_row("tail-gate", 512, each)]).unwrap();
+    // Before release, the 513 batches hold ~2/3 of `Use::Queues`, so another `chunk` put fails.
+    assert_eq!(
+        store.put(vec![mem_row("too-full", 998, chunk)]).err(),
+        Some(Refused::Full),
+        "all 513 batches must still be charged before the writer drains them"
+    );
+    hold.release();
+
+    // Wait until the 513th batch enters apply_batches (after the first 512 have committed).
+    {
+        let (m, cv) = &*tail_entered;
+        let s = m.lock().unwrap();
+        let (s, _) = cv
+            .wait_timeout_while(s, Duration::from_secs(10), |s| !s.0)
+            .unwrap();
+        assert!(s.0, "513th batch never entered apply_batches");
+    }
+
+    assert_eq!(committed.lock().unwrap().len(), 512);
+    assert_eq!(
+        store.durable(&first, Instant::now()),
+        Ok(()),
+        "first committed prefix ticket must already be durable while 513th batch is blocked"
+    );
+    assert_eq!(
+        store.committed(Some("early"), Instant::now()),
+        Ok(()),
+        "first committed prefix key barrier must already be satisfied while 513th batch is blocked"
+    );
+    // The 512 committed prefixes must already have dropped their `Use::Queues` charges so a new
+    // `chunk`-sized put is admitted immediately while the 513th batch is still blocked.
+    let reclaimed = store.put(vec![mem_row("reclaimed", 999, chunk)]).expect(
+        "charges for the 512 committed prefixes must already be released while 513th batch is held",
+    );
+
+    {
+        let (m, cv) = &*tail_entered;
+        m.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+    store.durable(&last, soon()).unwrap();
+    store.durable(&reclaimed, soon()).unwrap();
+    store.sync(soon()).unwrap();
+    assert_eq!(committed.lock().unwrap().len(), 514);
+}
+
+/// W4-A5 R2 P2 #2 (`fence`, Decision 14, no-implicit-states): a wave-split early flush must stay
+/// strictly bound to its planned cohort and never bypass Decision 14's `before` snapshot when an
+/// unrelated batch C arrives after a FIFO `Msg::Run` before the flusher snapshots `handed`.
+#[test]
+fn w4a5_r2_wave_early_flush_honors_decision_14_for_post_run_unrelated_batch() {
+    #[derive(Default)]
+    struct FenceState {
+        rows: usize,
+        flush_rows: Vec<usize>,
+    }
+
+    struct Gate {
+        state: std::sync::Mutex<(bool, bool)>,
+        cv: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: std::sync::Mutex::new((false, false)),
+                cv: std::sync::Condvar::new(),
+            })
+        }
+        fn enter(&self) {
+            let mut s = self.state.lock().unwrap();
+            s.0 = true;
+            self.cv.notify_all();
+            let (s, _) = self
+                .cv
+                .wait_timeout_while(s, Duration::from_secs(10), |s| !s.1)
+                .unwrap();
+            assert!(s.1, "fence gate was never released");
+        }
+        fn wait(&self) {
+            let s = self.state.lock().unwrap();
+            let (s, _) = self
+                .cv
+                .wait_timeout_while(s, Duration::from_secs(10), |s| !s.0)
+                .unwrap();
+            assert!(s.0, "engine never reached fence gate");
+        }
+        fn release(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct FenceEngine {
+        state: Arc<std::sync::Mutex<FenceState>>,
+        first_gate: Arc<Gate>,
+        tail_gate: Arc<Gate>,
+    }
+
+    impl Engine for FenceEngine {
+        type Row = &'static str;
+        type Reader = ();
+
+        fn key(row: &Self::Row) -> &str {
+            row
+        }
+        fn row_bytes(_: &&'static str) -> usize {
+            0
+        }
+        fn apply(&mut self, rows: &[&'static str]) -> anyhow::Result<usize> {
+            if rows.contains(&"first-gate") {
+                self.first_gate.enter();
+            }
+            if rows.contains(&"tail-gate") {
+                self.tail_gate.enter();
+            }
+            self.state.lock().unwrap().rows += rows.len();
+            Ok(rows.len())
+        }
+    }
+
+    let state = Arc::new(std::sync::Mutex::new(FenceState::default()));
+    let first_gate = Gate::new();
+    let tail_gate = Gate::new();
+    let flush_state = Arc::clone(&state);
+    let flush: Flush = Box::new(move || {
+        let count = {
+            let mut s = flush_state.lock().unwrap();
+            let rows = s.rows;
+            s.flush_rows.push(rows);
+            s.flush_rows.len()
+        };
+        if count == 1 {
+            park_for(Duration::from_millis(30));
+        }
+        Ok(())
+    });
+
+    let store = Store::start_with(
+        FenceEngine {
+            state: Arc::clone(&state),
+            first_gate: Arc::clone(&first_gate),
+            tail_gate: Arc::clone(&tail_gate),
+        },
+        Config {
+            commit_rows: 1,
+            ..Config::default()
+        },
+        Some(flush),
+    )
+    .unwrap();
+
+    // Warmup establishes flush-bound timing (`flush_dur >> apply_dur`).
+    let seed = store.put(vec!["seed"]).unwrap();
+    store.durable(&seed, soon()).unwrap();
+    while store.counters().flushes < 1 {
+        std::thread::yield_now();
+    }
+
+    let hold = WriterHold::acquire(&store);
+    let (cb_tx, cb_rx) = std::sync::mpsc::channel();
+    let a = store
+        .put_then(vec!["first-gate"], soon(), {
+            let tx = cb_tx.clone();
+            move |r| tx.send(("A", r)).unwrap()
+        })
+        .unwrap();
+    let _b = store
+        .put_then(vec!["B"], soon(), move |r| cb_tx.send(("B", r)).unwrap())
+        .unwrap();
+    hold.release();
+
+    first_gate.wait();
+    // Queue FIFO Run and unrelated batch C before A finishes and before the flusher snapshots.
+    let (run_tx, run_rx) = std::sync::mpsc::channel();
+    assert!(
+        store
+            .run(Instant::now(), move |_| {
+                run_tx.send(()).unwrap();
+                Ok(())
+            })
+            .is_err()
+    );
+    let c = store.put(vec!["tail-gate"]).unwrap();
+    first_gate.release();
+
+    tail_gate.wait();
+    run_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Decision 14: because C was handed before the flusher took its snapshot, A must NOT be
+    // flushed separately while C is held in apply.
+    let before_release = store.durable(&a, Instant::now() + Duration::from_millis(150));
+    let flushes_while_c_held = state.lock().unwrap().flush_rows.clone();
+    tail_gate.release();
+    store.durable(&c, soon()).unwrap();
+    store.sync(soon()).unwrap();
+    let final_flushes = state.lock().unwrap().flush_rows.clone();
+    assert_eq!(
+        cb_rx.recv_timeout(Duration::from_secs(5)).unwrap().1,
+        Ok(())
+    );
+    assert_eq!(
+        cb_rx.recv_timeout(Duration::from_secs(5)).unwrap().1,
+        Ok(())
+    );
+
+    assert_eq!(
+        before_release,
+        Err(Refused::Timeout),
+        "A must not bypass Decision 14 while post-Run batch C is already handed"
+    );
+    assert_eq!(flushes_while_c_held, vec![1]);
+    assert_eq!(
+        final_flushes,
+        vec![1, 4],
+        "Decision 14 must cover A, B, and C in one flush rather than [1, 3, 4]"
+    );
+
+    // Control: without an unrelated post-Run batch C, Wave 1's early flush still overlaps Wave 2,
+    // and a failed Wave 1 flush refuses both A and B (and subsequent writes) with `Refused::Disk`.
+    let fail_state = Arc::new(std::sync::Mutex::new(FenceState::default()));
+    let fail_first_gate = Gate::new();
+    let fail_tail_gate = Gate::new();
+    let fail_flush_state = Arc::clone(&fail_state);
+    let fail_tail_for_flush = Arc::clone(&fail_tail_gate);
+    let fail_flush: Flush = Box::new(move || {
+        let count = {
+            let mut s = fail_flush_state.lock().unwrap();
+            let rows = s.rows;
+            s.flush_rows.push(rows);
+            s.flush_rows.len()
+        };
+        if count == 1 {
+            park_for(Duration::from_millis(30));
+        } else if count == 2 {
+            fail_tail_for_flush.wait();
+            return Err(std::io::Error::other("injected wave-1 flush error"));
+        }
+        Ok(())
+    });
+    let fail_store = Store::start_with(
+        FenceEngine {
+            state: Arc::clone(&fail_state),
+            first_gate: Arc::clone(&fail_first_gate),
+            tail_gate: Arc::clone(&fail_tail_gate),
+        },
+        Config {
+            commit_rows: 1,
+            ..Config::default()
+        },
+        Some(fail_flush),
+    )
+    .unwrap();
+    let seed = fail_store.put(vec!["seed"]).unwrap();
+    fail_store.durable(&seed, soon()).unwrap();
+    while fail_store.counters().flushes < 1 {
+        std::thread::yield_now();
+    }
+    let hold = WriterHold::acquire(&fail_store);
+    let (cb_tx, cb_rx) = std::sync::mpsc::channel();
+    let a = fail_store
+        .put_then(vec!["first-gate"], soon(), {
+            let tx = cb_tx.clone();
+            move |r| tx.send(("A", r)).unwrap()
+        })
+        .unwrap();
+    let b = fail_store
+        .put_then(vec!["tail-gate"], soon(), move |r| {
+            cb_tx.send(("B", r)).unwrap()
+        })
+        .unwrap();
+    hold.release();
+    fail_first_gate.wait();
+    fail_first_gate.release();
+    fail_tail_gate.wait();
+    assert_eq!(fail_store.durable(&a, soon()), Err(Refused::Disk));
+    assert_eq!(fail_store.durable(&b, soon()), Err(Refused::Disk));
+    fail_tail_gate.release();
+    assert_eq!(fail_store.durable(&b, soon()), Err(Refused::Disk));
+    assert_eq!(fail_store.put(vec!["after"]).err(), Some(Refused::Disk));
+    assert_eq!(
+        cb_rx.recv_timeout(Duration::from_secs(5)).unwrap().1,
+        Err(Refused::Disk)
+    );
+    assert_eq!(
+        cb_rx.recv_timeout(Duration::from_secs(5)).unwrap().1,
+        Err(Refused::Disk)
+    );
+}
+
+/// W4-A5 R2 P2 #4 (`boundaries`, data-structures-first): a cache-limited engine that accepts one
+/// whole batch per commit must receive O(N) total offered batch boundaries across a burst, never
+/// O(N^2), while still growing its offer when later batches fit.
+#[test]
+fn w4a5_r2_cache_limited_prefix_engine_receives_linear_boundaries_not_quadratic() {
+    struct PrefixBoundaryEngine {
+        max_per_commit: Arc<AtomicUsize>,
+        boundaries_offered: Arc<AtomicUsize>,
+        commits: Arc<AtomicUsize>,
+        rows: Arc<AtomicUsize>,
+    }
+
+    impl Engine for PrefixBoundaryEngine {
+        type Row = &'static str;
+        type Reader = ();
+
+        fn key(row: &Self::Row) -> &str {
+            row
+        }
+        fn row_bytes(_: &&'static str) -> usize {
+            0
+        }
+        fn apply(&mut self, _: &[&'static str]) -> anyhow::Result<usize> {
+            anyhow::bail!("unexpected fallback")
+        }
+        fn apply_batches(
+            &mut self,
+            rows: &[&'static str],
+            ends: &[usize],
+        ) -> anyhow::Result<(usize, usize)> {
+            let cap = self.max_per_commit.load(Ordering::Acquire).max(1);
+            let take = cap.min(ends.len());
+            let written = ends[take - 1];
+            assert_eq!(
+                rows.len(),
+                *ends.last().unwrap(),
+                "rows slice length must match last offered boundary"
+            );
+            self.boundaries_offered
+                .fetch_add(ends.len(), Ordering::Relaxed);
+            self.commits.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(written, Ordering::Relaxed);
+            Ok((take, written))
+        }
+    }
+
+    let run_burst = |n: usize| -> usize {
+        let boundaries_offered = Arc::new(AtomicUsize::new(0));
+        let commits = Arc::new(AtomicUsize::new(0));
+        let rows = Arc::new(AtomicUsize::new(0));
+        let store = Store::start(
+            PrefixBoundaryEngine {
+                max_per_commit: Arc::new(AtomicUsize::new(1)),
+                boundaries_offered: Arc::clone(&boundaries_offered),
+                commits: Arc::clone(&commits),
+                rows: Arc::clone(&rows),
+            },
+            Config::default(),
+        )
+        .unwrap();
+        let hold = WriterHold::acquire(&store);
+        for _ in 0..n {
+            store.put(vec!["r"]).unwrap();
+        }
+        hold.release();
+        store.sync(soon()).unwrap();
+        assert_eq!(rows.load(Ordering::Relaxed), n);
+        assert_eq!(commits.load(Ordering::Relaxed), n);
+        boundaries_offered.load(Ordering::Relaxed)
+    };
+
+    let small = run_burst(2_048);
+    let large = run_burst(4_096);
+    assert!(
+        large <= 3 * small,
+        "offered boundaries grew super-linearly: small(2048)={small}, large(4096)={large}"
+    );
+    assert!(
+        large < 3 * 4_096,
+        "offered boundaries must stay strictly < 3*N: got {large} for N=4096"
+    );
+
+    // Recovery subcase: if batch 1 triggers a 1-batch partial prefix and subsequent batches fit
+    // unboundedly, amortized doubling recovers in O(log N) commits instead of staying stuck at 1.
+    let cap = Arc::new(AtomicUsize::new(1));
+    let boundaries_offered = Arc::new(AtomicUsize::new(0));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let rows = Arc::new(AtomicUsize::new(0));
+    let cap_for_engine = Arc::clone(&cap);
+    struct RecoveringEngine {
+        first_only: bool,
+        cap: Arc<AtomicUsize>,
+        boundaries_offered: Arc<AtomicUsize>,
+        commits: Arc<AtomicUsize>,
+        rows: Arc<AtomicUsize>,
+    }
+    impl Engine for RecoveringEngine {
+        type Row = &'static str;
+        type Reader = ();
+        fn key(row: &Self::Row) -> &str {
+            row
+        }
+        fn row_bytes(_: &&'static str) -> usize {
+            0
+        }
+        fn apply(&mut self, _: &[&'static str]) -> anyhow::Result<usize> {
+            anyhow::bail!("unexpected fallback")
+        }
+        fn apply_batches(
+            &mut self,
+            rows: &[&'static str],
+            ends: &[usize],
+        ) -> anyhow::Result<(usize, usize)> {
+            let take = if self.first_only {
+                self.first_only = false;
+                self.cap.load(Ordering::Acquire).min(ends.len())
+            } else {
+                ends.len()
+            };
+            let written = ends[take - 1];
+            assert_eq!(rows.len(), *ends.last().unwrap());
+            self.boundaries_offered
+                .fetch_add(ends.len(), Ordering::Relaxed);
+            self.commits.fetch_add(1, Ordering::Relaxed);
+            self.rows.fetch_add(written, Ordering::Relaxed);
+            Ok((take, written))
+        }
+    }
+    let store = Store::start(
+        RecoveringEngine {
+            first_only: true,
+            cap: cap_for_engine,
+            boundaries_offered: Arc::clone(&boundaries_offered),
+            commits: Arc::clone(&commits),
+            rows: Arc::clone(&rows),
+        },
+        Config::default(),
+    )
+    .unwrap();
+    let hold = WriterHold::acquire(&store);
+    for _ in 0..1_024 {
+        store.put(vec!["r"]).unwrap();
+    }
+    hold.release();
+    store.sync(soon()).unwrap();
+    assert_eq!(rows.load(Ordering::Relaxed), 1_024);
+    assert!(
+        commits.load(Ordering::Relaxed) <= 12,
+        "offer cap must recover exponentially in O(log N) commits, got {} commits",
+        commits.load(Ordering::Relaxed)
+    );
+    assert!(
+        boundaries_offered.load(Ordering::Relaxed) < 3 * 1_024,
+        "offered boundaries on recovery must remain < 3*N, got {}",
+        boundaries_offered.load(Ordering::Relaxed)
+    );
+}
+
+/// W4-A5 R2 P2 #5 (`run-wal.sh`, no-shared-writes): a real single-handle `Db` WAL file serializes
+/// physical syncs under `WriteBackFile::syncing`, so `Config { flushers: 3 }` must cap wave splits
+/// at `k <= 2` (`[6, 6]`) through BOTH `Db::flusher()` and `Db::settled_flusher()`, never treating
+/// `SettledFlush` callback style as 3 parallel physical sync slots (`[3, 3, 3, 3]`).
+#[test]
+fn w4a5_r2_real_wal_settled_flusher_caps_sync_slots_to_single_handle() {
+    struct RealWal {
+        db: Db,
+        settled: bool,
+        sizes: Arc<std::sync::Mutex<Vec<usize>>>,
+        first: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Engine for RealWal {
+        type Row = ();
+        type Reader = ();
+
+        fn key(_: &()) -> &str {
+            "example"
+        }
+        fn row_bytes(_: &()) -> usize {
+            0
+        }
+        fn apply(&mut self, rows: &[()]) -> anyhow::Result<usize> {
+            self.db.transaction(|db| {
+                for _ in rows {
+                    db.exec("INSERT INTO example VALUES (1)")?;
+                }
+                Ok(())
+            })?;
+            self.sizes.lock().unwrap().push(rows.len());
+            Ok(rows.len())
+        }
+        fn flusher(&self) -> Option<Flush> {
+            let first = Arc::clone(&self.first);
+            let flush = self.db.flusher();
+            Some(Box::new(move || {
+                if first.swap(false, Ordering::SeqCst) {
+                    park_for(Duration::from_millis(60));
+                }
+                flush()
+            }))
+        }
+        fn settled_flusher(&self) -> Option<amphora::store::SettledFlush> {
+            if !self.settled {
+                return None;
+            }
+            let first = Arc::clone(&self.first);
+            let flush = self.db.settled_flusher();
+            Some(Box::new(move |done| {
+                if first.swap(false, Ordering::SeqCst) {
+                    park_for(Duration::from_millis(60));
+                }
+                flush(done)
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, settled) in [("plain.db", false), ("settled.db", true)] {
+        let db = Db::open(&dir.path().join(name)).unwrap();
+        db.exec("CREATE TABLE example (v INTEGER)").unwrap();
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = Store::start(
+            RealWal {
+                db,
+                settled,
+                sizes: Arc::clone(&sizes),
+                first: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            },
+            Config {
+                flushers: 3,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        let warm = store.put(vec![()]).unwrap();
+        store.durable(&warm, soon()).unwrap();
+        while store.counters().flushes == 0 {
+            std::thread::yield_now();
+        }
+
+        let hold = WriterHold::acquire(&store);
+        for _ in 0..12 {
+            store.put(vec![()]).unwrap();
+        }
+        hold.release();
+        store.sync(soon()).unwrap();
+
+        let count = store
+            .run(soon(), |e| {
+                let mut count = 0i64;
+                e.db.query("SELECT count(*) FROM example", [], |row| {
+                    count = row.get::<i64>(0).map_err(|err| anyhow::anyhow!("{err}"))?;
+                    Ok(false)
+                })?;
+                Ok(count)
+            })
+            .unwrap();
+        assert_eq!(count, 13, "settled={settled}");
+        let burst_commits: Vec<usize> = sizes.lock().unwrap()[1..].to_vec();
+        assert!(
+            burst_commits.len() <= 2,
+            "settled={settled} overcounted physical WAL sync slots under flushers=3: {burst_commits:?}"
+        );
+        assert_eq!(
+            burst_commits.iter().sum::<usize>(),
+            12,
+            "settled={settled}: all 12 burst writes must commit"
+        );
+    }
+}
+
+/// W4-A5 R2 P2 #6 (`retained-coverage`, minimize-state-stores): draining a burst must release the
+/// writer's burst-sized row buffer instead of retaining uncharged megabytes across subsequent turns.
+#[test]
+fn w4a5_r2_writer_releases_burst_buffer_after_drain() {
+    struct PtrEngine {
+        last_ptr: Arc<AtomicUsize>,
+    }
+
+    impl Engine for PtrEngine {
+        type Row = [u8; 256];
+        type Reader = ();
+
+        fn key(_: &[u8; 256]) -> &str {
+            "k"
+        }
+        fn row_bytes(row: &[u8; 256]) -> usize {
+            std::mem::size_of_val(row)
+        }
+        fn apply(&mut self, rows: &[[u8; 256]]) -> anyhow::Result<usize> {
+            self.last_ptr
+                .store(rows.as_ptr() as usize, Ordering::Release);
+            Ok(rows.len())
+        }
+    }
+
+    let last_ptr = Arc::new(AtomicUsize::new(0));
+    let store = Store::start(
+        PtrEngine {
+            last_ptr: Arc::clone(&last_ptr),
+        },
+        Config::default(),
+    )
+    .unwrap();
+
+    // Drain a 4,096-put burst (1 MiB of rows).
+    let hold = WriterHold::acquire(&store);
+    for _ in 0..4_096 {
+        store.put(vec![[42u8; 256]]).unwrap();
+    }
+    hold.release();
+    store.sync(soon()).unwrap();
+    let burst_ptr = last_ptr.load(Ordering::Acquire);
+    assert_ne!(burst_ptr, 0);
+
+    // Next single-batch put must not reuse the retained 1 MiB burst buffer; its own Vec is moved
+    // straight into the released writer buffer.
+    let single = vec![[7u8; 256]];
+    let single_ptr = single.as_ptr() as usize;
+    let ticket = store.put(single).unwrap();
+    store.durable(&ticket, soon()).unwrap();
+    let after_ptr = last_ptr.load(Ordering::Acquire);
+    assert_eq!(
+        after_ptr, single_ptr,
+        "writer retained the 1 MiB burst buffer ({burst_ptr:#x}) instead of releasing it after drain (saw {after_ptr:#x}, expected {single_ptr:#x})"
+    );
+}
+
+/// W4-A5 R2 P2 #7 (`cap`, no-hidden-config): positive explicit `Config::commit_rows = N` must
+/// never combine another batch when doing so would exceed `N`, while keeping the single oversized
+/// whole-batch exception when `pending` is empty.
+#[test]
+fn w4a5_r2_positive_commit_rows_never_combines_past_cap_when_each_put_fits() {
+    let shared = WaveShared::new();
+    let store = Store::start(
+        WaveEngine {
+            shared: Arc::clone(&shared),
+            apply_hook: None,
+            flusher_mode: None,
+        },
+        Config {
+            commit_rows: 3,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+
+    // Case 1: two 2-row puts under cap=3 must commit as [2, 2], never [4].
+    let hold = WriterHold::acquire(&store);
+    store
+        .put(vec![mem_row("a", 1, 0), mem_row("a", 2, 0)])
+        .unwrap();
+    store
+        .put(vec![mem_row("b", 1, 0), mem_row("b", 2, 0)])
+        .unwrap();
+    hold.release();
+    store.sync(soon()).unwrap();
+    let sizes: Vec<usize> = shared.commits().iter().map(|c| c.rows).collect();
+    assert_eq!(sizes, vec![2, 2], "cap=3 must not combine [2, 2] into [4]");
+
+    // Case 2: [2, 1, 2] under cap=3 combines [2, 1] -> 3, then [2] -> 2.
+    let before = shared.commits().len();
+    let hold = WriterHold::acquire(&store);
+    store
+        .put(vec![mem_row("c", 1, 0), mem_row("c", 2, 0)])
+        .unwrap();
+    store.put(vec![mem_row("d", 1, 0)]).unwrap();
+    store
+        .put(vec![mem_row("e", 1, 0), mem_row("e", 2, 0)])
+        .unwrap();
+    hold.release();
+    store.sync(soon()).unwrap();
+    let sizes: Vec<usize> = shared.commits()[before..].iter().map(|c| c.rows).collect();
+    assert_eq!(sizes, vec![3, 2]);
+
+    // Case 3: oversized 5-row put still commits whole, followed by [2, 2] staying capped at 3.
+    let before = shared.commits().len();
+    let hold = WriterHold::acquire(&store);
+    let five: Vec<MemRow> = (0..5).map(|i| mem_row("big", i, 0)).collect();
+    store.put(five).unwrap();
+    store
+        .put(vec![mem_row("f", 1, 0), mem_row("f", 2, 0)])
+        .unwrap();
+    store
+        .put(vec![mem_row("g", 1, 0), mem_row("g", 2, 0)])
+        .unwrap();
+    hold.release();
+    store.sync(soon()).unwrap();
+    let sizes: Vec<usize> = shared.commits()[before..].iter().map(|c| c.rows).collect();
+    assert_eq!(sizes, vec![5, 2, 2]);
+
+    // Case 4: while a flush is held and a 2-row put is coalescing in `pending` under cap=3, a
+    // second 2-row put arriving must commit the first 2-row put separately rather than combining
+    // into 4 rows or stalling.
+    let shared_held = WaveShared::new();
+    let gate = FlushGate::holding([1]);
+    let gate_flush = Arc::clone(&gate);
+    let store_held = Store::start(
+        WaveEngine {
+            shared: Arc::clone(&shared_held),
+            apply_hook: None,
+            flusher_mode: Some(WaveFlusherMode::Plain(Arc::new(move |_| {
+                gate_flush.enter();
+                Ok(())
+            }))),
+        },
+        Config {
+            commit_rows: 3,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    store_held.put(vec![mem_row("s", 0, 0)]).unwrap();
+    gate.wait_began(1);
+    let t1 = store_held
+        .put(vec![mem_row("h", 1, 0), mem_row("h", 2, 0)])
+        .unwrap();
+    let t2 = store_held
+        .put(vec![mem_row("h", 3, 0), mem_row("h", 4, 0)])
+        .unwrap();
+    // First 2-row put must commit immediately once the second 2-row put cannot fit in cap=3.
+    let commits = shared_held.wait_commits(2, Duration::from_secs(3));
+    assert_eq!(commits[1].rows, 2);
+    gate.release_all();
+    store_held.durable(&t1, soon()).unwrap();
+    store_held.durable(&t2, soon()).unwrap();
+    store_held.sync(soon()).unwrap();
+    let sizes: Vec<usize> = shared_held.commits()[1..].iter().map(|c| c.rows).collect();
+    assert_eq!(sizes, vec![2, 2]);
 }

@@ -108,6 +108,19 @@ pub trait Engine: Send + 'static {
         None
     }
 
+    /// Maximum concurrent physical syncs this engine's flusher can run in parallel without
+    /// serializing on one file handle (default: `1`, matching a single WAL handle whose physical
+    /// syncs serialize under one `WriteBackFile` mutex).
+    ///
+    /// Adaptive wave-split overlap caps usable sync slots at
+    /// `min(config.flushers, engine.flush_concurrency())` (at least `1` when a flusher is
+    /// present), independently of whether durability settles inline ([`Engine::flusher`]) or via
+    /// callback ([`Engine::settled_flusher`]). Engines backed by independent sync targets override
+    /// this to report their real physical sync concurrency.
+    fn flush_concurrency(&self) -> usize {
+        1
+    }
+
     /// Opens readers on its database, from any thread (None: it reads only on itself).
     fn opener(&self) -> Option<Opener<Self::Reader>> {
         None
@@ -325,9 +338,10 @@ pub enum ForReaders {
 pub struct Config {
     /// Hard ceiling on rows committed together, however many more wait (`usize::MAX` by default:
     /// no arbitrary row cap; adaptive wave-split overlap sizes waves from live apply vs. flush
-    /// durations without ever splitting a single `put` batch). Explicit `0` commits one batch at a
-    /// time; explicit `N > 0` caps each commit once pending rows reach `N`. A commit of fewer rows
-    /// still ends where its engine's commit is full (decision 23).
+    /// durations without ever splitting a single `put` batch). Explicit `0` commits one whole batch
+    /// at a time; explicit `N > 0` never combines another batch whose rows would push the commit
+    /// past `N` (a single batch of more than `N` rows still commits whole on its own). A commit of
+    /// fewer rows still ends where its engine's commit is full (decision 23).
     pub commit_rows: usize,
     /// Reading connections, at most. Honored verbatim by [`Store::start`] and [`Store::start_with`]
     /// for the life of the store (preserved across [`ForReaders::Release`] and
@@ -600,6 +614,18 @@ struct Progress {
     commits: u64,
 }
 
+/// Explicit wave-split early-flush cohort bound under `Sends::committed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaveReady {
+    /// Highest `Committed::batches` from a completed non-final wave of an adaptive wave split.
+    ready_batches: u64,
+    /// Highest `Committed::batches` belonging to that planned wave cohort (`ready_batches +
+    /// remaining_cohort_batches`). An idle flusher may bypass Decision 14's `before` fence only
+    /// while `before <= cohort_end`, so unrelated batches handed outside the cohort are never
+    /// skipped.
+    cohort_end: u64,
+}
+
 /// Committed progress plus wave-split flush coordination under `Sends::committed`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Committed {
@@ -608,9 +634,8 @@ struct Committed {
     /// Commits eligible for adaptive `(apply_dur, flush_dur)` timing (excludes 1-row `reader_wait`
     /// commits so tiny RYW commits do not poison the overlap ratio).
     timed_commits: u64,
-    /// Highest `batches` from a non-final wave of an adaptive wave split, signaling an idle
-    /// flusher to begin flushing immediately without waiting for held-back later waves.
-    wave_ready: u64,
+    /// Planned wave cohort eligible for early flush without violating Decision 14 for later work.
+    wave: Option<WaveReady>,
 }
 
 impl Committed {
@@ -771,17 +796,31 @@ impl Sends {
     /// `batches` more are settled, and `commits` made in all: readers and senders waiting on them
     /// look again.
     fn wake(&self, batches: u64, commits: u64) {
-        self.wake_commit(batches, commits, 0, false);
+        self.wake_commit(batches, commits, 0, None);
     }
 
-    fn wake_commit(&self, batches: u64, commits: u64, timed_delta: u64, wave_flush: bool) {
+    fn wake_commit(
+        &self,
+        batches: u64,
+        commits: u64,
+        timed_delta: u64,
+        wave_remaining: Option<u64>,
+    ) {
         let now = {
             let mut committed = locked(&self.committed);
             committed.batches = committed.batches.saturating_add(batches);
             committed.commits = committed.commits.max(commits);
             committed.timed_commits = committed.timed_commits.saturating_add(timed_delta);
-            if wave_flush {
-                committed.wave_ready = committed.wave_ready.max(committed.batches);
+            if let Some(remaining) = wave_remaining {
+                committed.wave = Some(WaveReady {
+                    ready_batches: committed.batches,
+                    cohort_end: committed.batches.saturating_add(remaining),
+                });
+            } else if committed
+                .wave
+                .is_some_and(|w| committed.batches >= w.cohort_end)
+            {
+                committed.wave = None;
             }
             self.done.notify_all();
             committed.progress()
@@ -1108,9 +1147,11 @@ fn flusher<E: Engine>(
                 {
                     let mut claims = locked(&sends.claims);
                     if committed.batches > claims.batches {
-                        let wave_ready = committed.wave_ready > claims.batches;
                         let before =
                             *handed.get_or_insert_with(|| sends.handed.load(Ordering::Acquire));
+                        let wave_ready = committed.wave.is_some_and(|w| {
+                            w.ready_batches > claims.batches && before <= w.cohort_end
+                        });
                         if committed.batches >= before || wave_ready || ending {
                             let progress = committed.progress();
                             let has_timed_commit = committed.timed_commits > claims.timed_commits;
@@ -1597,30 +1638,30 @@ enum WavePlan {
 }
 
 /// Target number of waves for a queued backlog, derived solely from live measured `(apply_dur,
-/// flush_dur)` and available flusher pipeline slots (zero picked constants, zero EWMA alpha):
-/// - `1` when no flush slot is available, either duration is unmeasured (`0`), or
+/// flush_dur)` and usable backend sync slots (zero picked constants, zero EWMA alpha):
+/// - `1` when no physical sync slot is available, either duration is unmeasured (`0`), or
 ///   `apply_dur >= flush_dur` (CPU apply bound: preserve maximum group-commit batching).
-/// - Otherwise `floor(flush_dur / apply_dur) + 1`, capped at `2` for serialized `Engine::flusher()`
-///   (at most 1 concurrent sync slot while 1 next wave applies) and at `available_flush_slots + 1`
-///   (up to `total_flushers + 1` when all flushers are idle) only when backed by pipelined
-///   `Engine::settled_flusher()` with `total_flushers > 1`.
+/// - Otherwise `floor(flush_dur / apply_dur) + 1`, capped at `available_flush_slots + 1` where
+///   `available_flush_slots = min(total_flushers, flush_concurrency).saturating_sub(active_flushers)`
+///   (`<= 2` waves for a single-handle WAL with `flush_concurrency == 1`, scaling higher only when
+///   an engine explicitly advertises `Engine::flush_concurrency() > 1` with `total_flushers > 1`).
 fn adaptive_wave_count(
     apply_dur: Duration,
     flush_dur: Duration,
     total_flushers: usize,
     active_flushers: usize,
-    pipelined_flusher: bool,
+    flush_concurrency: usize,
 ) -> usize {
-    if total_flushers == 0 || apply_dur.is_zero() || flush_dur.is_zero() || apply_dur >= flush_dur {
+    if total_flushers == 0
+        || flush_concurrency == 0
+        || apply_dur.is_zero()
+        || flush_dur.is_zero()
+        || apply_dur >= flush_dur
+    {
         return 1;
     }
-    let available_flush_slots = if pipelined_flusher {
-        total_flushers.saturating_sub(active_flushers)
-    } else if active_flushers == 0 {
-        1
-    } else {
-        0
-    };
+    let sync_slots = total_flushers.min(flush_concurrency);
+    let available_flush_slots = sync_slots.saturating_sub(active_flushers);
     if available_flush_slots == 0 {
         return 1;
     }
@@ -1650,57 +1691,93 @@ fn wave_slice(queued_msgs: usize, waves: usize) -> (usize, usize) {
     (take, remaining)
 }
 
-fn leading_rows_count<E: Engine>(msgs: &VecDeque<Msg<E>>) -> usize {
-    msgs.iter()
-        .take_while(|msg| matches!(msg, Msg::Rows(..)))
-        .count()
+fn front_rows_len<E: Engine>(msgs: &VecDeque<Msg<E>>) -> Option<usize> {
+    match msgs.front() {
+        Some(Msg::Rows(rows, _, _, _)) => Some(rows.len()),
+        _ => None,
+    }
+}
+
+/// Returns whether a batch of `next_rows` fits into a commit currently holding `pending_len` rows
+/// under `commit_rows`: an empty commit always admits one whole batch (never splitting a single
+/// `put`), while a non-empty commit never combines another batch past `commit_rows`.
+fn next_batch_fits(pending_len: usize, next_rows: usize, commit_rows: usize) -> bool {
+    if pending_len == 0 {
+        true
+    } else {
+        pending_len
+            .checked_add(next_rows)
+            .is_some_and(|total| total <= commit_rows)
+    }
 }
 
 struct WriterInbox<E: Engine> {
     msgs: VecDeque<Msg<E>>,
+    /// Number of `Msg::Run` entries currently in `msgs`. Because `Msg` has only `Rows` and `Run`,
+    /// `queued_runs == 0` guarantees every item in `msgs` is `Msg::Rows` in `O(1)`.
+    queued_runs: usize,
     state: InboxState,
     active_flushers: usize,
     total_flushers: usize,
-    pipelined_flusher: bool,
+    flush_concurrency: usize,
     last_flush_dur: Duration,
+    /// Set when a `Msg::Rows` arrives while all flushers are busy (`active >= total > 0`) so
+    /// intra-flush coalesced writes stay one commit even if the flush ends before the writer moves
+    /// them from `msgs` into `pending`.
+    coalesced_while_flushing: bool,
     disk_failed: bool,
     reader_wait_all: usize,
     reader_wait_keys: HashMap<String, usize>,
+    /// Incremented whenever keys are added to or removed from `reader_wait_keys`.
+    reader_wait_keys_gen: u64,
     inbox_queue_bytes: u64,
     pending_queue_bytes: u64,
     budget_pressure_gen: u64,
+    #[cfg(test)]
+    reader_key_checks: std::sync::atomic::AtomicUsize,
 }
 
 impl<E: Engine> Default for WriterInbox<E> {
     fn default() -> Self {
         Self {
             msgs: VecDeque::new(),
+            queued_runs: 0,
             state: InboxState::Open,
             active_flushers: 0,
             total_flushers: 0,
-            pipelined_flusher: false,
+            flush_concurrency: 0,
             last_flush_dur: Duration::ZERO,
+            coalesced_while_flushing: false,
             disk_failed: false,
             reader_wait_all: 0,
             reader_wait_keys: HashMap::new(),
+            reader_wait_keys_gen: 0,
             inbox_queue_bytes: 0,
             pending_queue_bytes: 0,
             budget_pressure_gen: 0,
+            #[cfg(test)]
+            reader_key_checks: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
 
 impl<E: Engine> WriterInbox<E> {
-    fn reader_waiting(&self, batches: &[Batch]) -> bool {
-        if self.reader_wait_all > 0 {
-            return true;
-        }
+    fn keys_match_reader(&self, keys: &[String]) -> bool {
         if self.reader_wait_keys.is_empty() {
             return false;
         }
-        batches
-            .iter()
-            .any(|b| b.keys.iter().any(|k| self.reader_wait_keys.contains_key(k)))
+        keys.iter().any(|k| {
+            #[cfg(test)]
+            self.reader_key_checks.fetch_add(1, Ordering::Relaxed);
+            self.reader_wait_keys.contains_key(k)
+        })
+    }
+
+    fn any_batch_matches_reader_key(&self, batches: &VecDeque<Batch>) -> bool {
+        if self.reader_wait_keys.is_empty() {
+            return false;
+        }
+        batches.iter().any(|b| self.keys_match_reader(&b.keys))
     }
 
     fn front_matches_reader_key(&self) -> bool {
@@ -1709,8 +1786,7 @@ impl<E: Engine> WriterInbox<E> {
         }
         matches!(
             self.msgs.front(),
-            Some(Msg::Rows(_, keys, _, _))
-                if keys.iter().any(|k| self.reader_wait_keys.contains_key(k))
+            Some(Msg::Rows(_, keys, _, _)) if self.keys_match_reader(keys)
         )
     }
 
@@ -1718,14 +1794,14 @@ impl<E: Engine> WriterInbox<E> {
     /// 1. `!pending.is_empty() && pending.len() < commit_rows`
     /// 2. `msgs.is_empty() && state == InboxState::Open` (no `Msg::Run` waiting, not stopping)
     /// 3. `total_flushers > 0 && active_flushers >= total_flushers`
-    /// 4. `reader_wait_all == 0` and no key in `batches` is present in `reader_wait_keys`
+    /// 4. `!reader_waiting` (`reader_wait_all == 0` and no key in `batches` is in `reader_wait_keys`)
     /// 5. `!budget_pressure || pending_queue_bytes == 0`
     /// 6. `!disk_failed && !restart_requested`
     fn should_coalesce(
         &self,
         pending_len: usize,
         commit_rows: usize,
-        batches: &[Batch],
+        reader_waiting: bool,
         budget_pressure: bool,
         restart_requested: bool,
     ) -> bool {
@@ -1738,7 +1814,7 @@ impl<E: Engine> WriterInbox<E> {
         if self.total_flushers == 0 || self.active_flushers < self.total_flushers {
             return false;
         }
-        if self.reader_waiting(batches) {
+        if reader_waiting {
             return false;
         }
         if self.pending_queue_bytes > 0 && budget_pressure {
@@ -1775,7 +1851,7 @@ enum WriterTurn<E: Engine> {
     Commit {
         budget_gen: u64,
         record_timing: bool,
-        wave_flush: bool,
+        wave_remaining: Option<u64>,
         next_plan: WavePlan,
     },
     Run {
@@ -1809,21 +1885,32 @@ impl<E: Engine> Default for WriterWake<E> {
 }
 
 impl<E: Engine> WriterWake<E> {
-    fn set_pipelined_flusher(&self, pipelined: bool) {
-        locked(&self.inbox).pipelined_flusher = pipelined;
+    fn set_flush_concurrency(&self, flush_concurrency: usize) {
+        locked(&self.inbox).flush_concurrency = flush_concurrency;
     }
+
     fn push(&self, msg: Msg<E>) -> Result<(), (Msg<E>, Refused)> {
         let mut inbox = locked(&self.inbox);
         if inbox.state != InboxState::Open {
             drop(inbox);
             return Err((msg, Refused::Stopped));
         }
-        if let Msg::Rows(_, _, _, Some(ref charge)) = msg {
-            let Some(next) = inbox.inbox_queue_bytes.checked_add(charge.bytes()) else {
-                drop(inbox);
-                return Err((msg, Refused::Full));
-            };
-            inbox.inbox_queue_bytes = next;
+        match &msg {
+            Msg::Rows(_, _, _, charge) => {
+                if let Some(charge) = charge {
+                    let Some(next) = inbox.inbox_queue_bytes.checked_add(charge.bytes()) else {
+                        drop(inbox);
+                        return Err((msg, Refused::Full));
+                    };
+                    inbox.inbox_queue_bytes = next;
+                }
+                if inbox.total_flushers > 0 && inbox.active_flushers >= inbox.total_flushers {
+                    inbox.coalesced_while_flushing = true;
+                }
+            }
+            Msg::Run(_) => {
+                inbox.queued_runs = inbox.queued_runs.saturating_add(1);
+            }
         }
         inbox.msgs.push_back(msg);
         self.cv.notify_one();
@@ -1841,6 +1928,8 @@ impl<E: Engine> WriterWake<E> {
     fn stop_and_drain(&self) -> VecDeque<Msg<E>> {
         let mut inbox = locked(&self.inbox);
         inbox.state = InboxState::Stopped;
+        inbox.queued_runs = 0;
+        inbox.coalesced_while_flushing = false;
         inbox.inbox_queue_bytes = 0;
         inbox.pending_queue_bytes = 0;
         let drained = std::mem::take(&mut inbox.msgs);
@@ -1889,13 +1978,23 @@ impl<E: Engine> WriterWake<E> {
         let owned = key.to_owned();
         let counted = {
             let mut inbox = locked(&self.inbox);
-            let entry = inbox.reader_wait_keys.entry(owned.clone()).or_insert(0);
+            let mut added_key = false;
+            let entry = inbox
+                .reader_wait_keys
+                .entry(owned.clone())
+                .or_insert_with(|| {
+                    added_key = true;
+                    0
+                });
             let counted = if let Some(next) = entry.checked_add(1) {
                 *entry = next;
                 true
             } else {
                 false
             };
+            if added_key {
+                inbox.reader_wait_keys_gen = inbox.reader_wait_keys_gen.wrapping_add(1);
+            }
             self.cv.notify_one();
             counted
         };
@@ -1927,32 +2026,53 @@ impl<E: Engine> WriterWake<E> {
     fn next_turn(
         &self,
         pending: &mut Vec<E::Row>,
-        batches: &mut Vec<Batch>,
+        batches: &mut VecDeque<Batch>,
         env: &WriterEnv<E>,
         state: &WriterState,
     ) -> WriterTurn<E> {
         let commit_rows = env.config.commit_rows;
+        // Declared before `inbox` so any released `VecDeque` backing buffer drops outside the lock.
+        let mut freed_msgs: VecDeque<Msg<E>> = VecDeque::new();
         let mut inbox = locked(&self.inbox);
         let mut idle_began: Option<Instant> = None;
         let mut plan = state.wave_plan;
+        let mut pending_matches_reader_key = false;
+        let mut seen_reader_keys_gen = inbox.reader_wait_keys_gen;
+        if !batches.is_empty() {
+            pending_matches_reader_key = inbox.any_batch_matches_reader_key(batches);
+        }
+        let release_empty_msgs = |inbox: &mut WriterInbox<E>, freed: &mut VecDeque<Msg<E>>| {
+            if inbox.msgs.is_empty() && inbox.msgs.capacity() > 0 && freed.capacity() == 0 {
+                *freed = std::mem::take(&mut inbox.msgs);
+            }
+        };
         loop {
+            if batches.is_empty() || inbox.reader_wait_keys.is_empty() {
+                pending_matches_reader_key = false;
+                seen_reader_keys_gen = inbox.reader_wait_keys_gen;
+            } else if seen_reader_keys_gen != inbox.reader_wait_keys_gen {
+                pending_matches_reader_key = inbox.any_batch_matches_reader_key(batches);
+                seen_reader_keys_gen = inbox.reader_wait_keys_gen;
+            }
+
             let restart_requested = env.readers.restart.is_requested();
             let budget_pressure = inbox.budget_pressure_gen != state.committed_budget_gen
                 || env.budget.pressure_waiters() > 0;
+            let reader_waiting = inbox.reader_wait_all > 0 || pending_matches_reader_key;
 
             let must_yield_pending = !pending.is_empty()
                 && (restart_requested
                     || (inbox.pending_queue_bytes > 0 && budget_pressure)
-                    || (!inbox.reader_wait_keys.is_empty()
-                        && inbox.reader_waiting(batches)
-                        && !inbox.front_matches_reader_key()));
+                    || (pending_matches_reader_key && !inbox.front_matches_reader_key()));
             if must_yield_pending {
-                let record_timing = !(pending.len() == 1 && inbox.reader_waiting(batches));
+                let record_timing = !(pending.len() == 1 && reader_waiting);
                 inbox.pending_queue_bytes = 0;
+                inbox.coalesced_while_flushing = false;
+                release_empty_msgs(&mut inbox, &mut freed_msgs);
                 return WriterTurn::Commit {
                     budget_gen: inbox.budget_pressure_gen,
                     record_timing,
-                    wave_flush: false,
+                    wave_remaining: None,
                     next_plan: WavePlan::Idle,
                 };
             }
@@ -1961,54 +2081,58 @@ impl<E: Engine> WriterWake<E> {
                 plan = WavePlan::Idle;
             }
 
-            if pending.len() < commit_rows && matches!(inbox.msgs.front(), Some(Msg::Rows(..))) {
-                let (msg_cap, planned_remaining) = if pending.is_empty() {
-                    let queued = leading_rows_count(&inbox.msgs);
-                    let run_barrier_behind = matches!(inbox.msgs.get(queued), Some(Msg::Run(_)));
-                    let no_split_barrier = run_barrier_behind
+            let front_fits = front_rows_len(&inbox.msgs)
+                .is_some_and(|next_rows| next_batch_fits(pending.len(), next_rows, commit_rows));
+            if front_fits {
+                let (msg_cap, planned_remaining, cohort_total) = if pending.is_empty() {
+                    let coalesced = inbox.coalesced_while_flushing;
+                    inbox.coalesced_while_flushing = false;
+                    // O(1) barrier check: `queued_runs == 0` guarantees every entry in `inbox.msgs`
+                    // is `Msg::Rows`, so `inbox.msgs.len()` is the exact leading row-message run.
+                    let no_split_barrier = commit_rows == 0
+                        || coalesced
+                        || inbox.queued_runs > 0
                         || restart_requested
                         || inbox.disk_failed
                         || inbox.reader_wait_all > 0;
                     match plan {
                         WavePlan::Overlap { remaining } if !no_split_barrier => {
+                            let queued = inbox.msgs.len();
                             let (take, next_rem) = wave_slice(queued, remaining);
-                            (Some(take), next_rem)
+                            (Some(take), next_rem, queued)
                         }
                         WavePlan::Overlap { .. } => {
                             plan = WavePlan::Idle;
-                            (None, 0)
+                            (None, 0, 0)
                         }
-                        WavePlan::Idle
-                            if !no_split_barrier
-                                && queued >= 2
-                                && inbox.total_flushers > 0
-                                && inbox.active_flushers < inbox.total_flushers =>
-                        {
+                        WavePlan::Idle if !no_split_barrier => {
                             let waves = adaptive_wave_count(
                                 state.last_apply_dur,
                                 inbox.last_flush_dur,
                                 inbox.total_flushers,
                                 inbox.active_flushers,
-                                inbox.pipelined_flusher,
+                                inbox.flush_concurrency,
                             );
-                            if waves > 1 {
+                            let queued = inbox.msgs.len();
+                            if waves > 1 && queued >= 2 {
                                 let (take, next_rem) = wave_slice(queued, waves);
-                                (Some(take), next_rem)
+                                (Some(take), next_rem, queued)
                             } else {
-                                (None, 0)
+                                (None, 0, 0)
                             }
                         }
-                        WavePlan::Idle => (None, 0),
+                        WavePlan::Idle => (None, 0, 0),
                     }
                 } else {
-                    (None, 0)
+                    (None, 0, 0)
                 };
 
                 let mut popped_this_drain = 0usize;
                 let mut yielded_early = false;
-                while pending.len() < commit_rows
-                    && msg_cap.is_none_or(|cap| popped_this_drain < cap)
-                    && matches!(inbox.msgs.front(), Some(Msg::Rows(..)))
+                while msg_cap.is_none_or(|cap| popped_this_drain < cap)
+                    && front_rows_len(&inbox.msgs).is_some_and(|next_rows| {
+                        next_batch_fits(pending.len(), next_rows, commit_rows)
+                    })
                 {
                     if let Some(Msg::Rows(rows, keys, fate, queued)) = inbox.msgs.pop_front() {
                         let bytes = queued.as_ref().map_or(0, Charge::bytes);
@@ -2016,8 +2140,15 @@ impl<E: Engine> WriterWake<E> {
                             .inbox_queue_bytes
                             .checked_sub(bytes)
                             .unwrap_or_else(|| sum_inbox_bytes(&inbox.msgs));
-                        pending.extend(rows);
-                        batches.push(Batch {
+                        if !pending_matches_reader_key && inbox.keys_match_reader(&keys) {
+                            pending_matches_reader_key = true;
+                        }
+                        if pending.is_empty() && pending.capacity() == 0 {
+                            *pending = rows;
+                        } else {
+                            pending.extend(rows);
+                        }
+                        batches.push_back(Batch {
                             end: pending.len(),
                             keys,
                             fate,
@@ -2027,19 +2158,21 @@ impl<E: Engine> WriterWake<E> {
                         if let Some(next) = inbox.pending_queue_bytes.checked_add(bytes) {
                             inbox.pending_queue_bytes = next;
                         } else {
-                            let record_timing =
-                                !(pending.len() == 1 && inbox.reader_waiting(batches));
+                            let reader_waiting =
+                                inbox.reader_wait_all > 0 || pending_matches_reader_key;
+                            let record_timing = !(pending.len() == 1 && reader_waiting);
                             inbox.pending_queue_bytes = 0;
+                            inbox.coalesced_while_flushing = false;
+                            release_empty_msgs(&mut inbox, &mut freed_msgs);
                             return WriterTurn::Commit {
                                 budget_gen: inbox.budget_pressure_gen,
                                 record_timing,
-                                wave_flush: false,
+                                wave_remaining: None,
                                 next_plan: WavePlan::Idle,
                             };
                         }
-                        let key_reader_hit = !inbox.reader_wait_keys.is_empty()
-                            && inbox.reader_waiting(batches)
-                            && !inbox.front_matches_reader_key();
+                        let key_reader_hit =
+                            pending_matches_reader_key && !inbox.front_matches_reader_key();
                         let pressure_hit = inbox.pending_queue_bytes > 0 && budget_pressure;
                         if key_reader_hit || pressure_hit || restart_requested {
                             yielded_early = true;
@@ -2048,13 +2181,17 @@ impl<E: Engine> WriterWake<E> {
                     }
                 }
 
+                let reader_waiting = inbox.reader_wait_all > 0 || pending_matches_reader_key;
+
                 if yielded_early {
-                    let record_timing = !(pending.len() == 1 && inbox.reader_waiting(batches));
+                    let record_timing = !(pending.len() == 1 && reader_waiting);
                     inbox.pending_queue_bytes = 0;
+                    inbox.coalesced_while_flushing = false;
+                    release_empty_msgs(&mut inbox, &mut freed_msgs);
                     return WriterTurn::Commit {
                         budget_gen: inbox.budget_pressure_gen,
                         record_timing,
-                        wave_flush: false,
+                        wave_remaining: None,
                         next_plan: WavePlan::Idle,
                     };
                 }
@@ -2070,25 +2207,35 @@ impl<E: Engine> WriterWake<E> {
                     } else {
                         WavePlan::Idle
                     };
-                    let wave_flush = matches!(next_plan, WavePlan::Overlap { .. });
-                    let record_timing = !(pending.len() == 1 && inbox.reader_waiting(batches));
+                    let wave_remaining = matches!(next_plan, WavePlan::Overlap { .. }).then(|| {
+                        u64::try_from(cohort_total.saturating_sub(popped_this_drain))
+                            .unwrap_or(u64::MAX)
+                    });
+                    let record_timing = !(pending.len() == 1 && reader_waiting);
                     inbox.pending_queue_bytes = 0;
+                    release_empty_msgs(&mut inbox, &mut freed_msgs);
                     return WriterTurn::Commit {
                         budget_gen: inbox.budget_pressure_gen,
                         record_timing,
-                        wave_flush,
+                        wave_remaining,
                         next_plan,
                     };
                 }
             }
 
-            if !pending.is_empty() && pending.len() >= commit_rows {
-                let record_timing = !(pending.len() == 1 && inbox.reader_waiting(batches));
+            let reader_waiting = inbox.reader_wait_all > 0 || pending_matches_reader_key;
+            let front_blocked_by_cap = front_rows_len(&inbox.msgs)
+                .is_some_and(|next_rows| !next_batch_fits(pending.len(), next_rows, commit_rows));
+
+            if !pending.is_empty() && (pending.len() >= commit_rows || front_blocked_by_cap) {
+                let record_timing = !(pending.len() == 1 && reader_waiting);
                 inbox.pending_queue_bytes = 0;
+                inbox.coalesced_while_flushing = false;
+                release_empty_msgs(&mut inbox, &mut freed_msgs);
                 return WriterTurn::Commit {
                     budget_gen: inbox.budget_pressure_gen,
                     record_timing,
-                    wave_flush: false,
+                    wave_remaining: None,
                     next_plan: WavePlan::Idle,
                 };
             }
@@ -2096,11 +2243,14 @@ impl<E: Engine> WriterWake<E> {
             if matches!(inbox.msgs.front(), Some(Msg::Run(_)))
                 && let Some(Msg::Run(job)) = inbox.msgs.pop_front()
             {
-                let commit_record_timing = !(pending.len() == 1 && inbox.reader_waiting(batches));
+                inbox.queued_runs = inbox.queued_runs.saturating_sub(1);
+                let commit_record_timing = !(pending.len() == 1 && reader_waiting);
                 let commit_budget_gen = (!pending.is_empty()).then(|| {
                     inbox.pending_queue_bytes = 0;
+                    inbox.coalesced_while_flushing = false;
                     inbox.budget_pressure_gen
                 });
+                release_empty_msgs(&mut inbox, &mut freed_msgs);
                 return WriterTurn::Run {
                     job,
                     commit_budget_gen,
@@ -2108,35 +2258,10 @@ impl<E: Engine> WriterWake<E> {
                 };
             }
 
-            // When `commit_rows == 0`, pop one batch and commit immediately rather than looping.
-            if pending.is_empty()
-                && matches!(inbox.msgs.front(), Some(Msg::Rows(..)))
-                && let Some(Msg::Rows(rows, keys, fate, queued)) = inbox.msgs.pop_front()
-            {
-                let bytes = queued.as_ref().map_or(0, Charge::bytes);
-                inbox.inbox_queue_bytes = inbox
-                    .inbox_queue_bytes
-                    .checked_sub(bytes)
-                    .unwrap_or_else(|| sum_inbox_bytes(&inbox.msgs));
-                pending.extend(rows);
-                batches.push(Batch {
-                    end: pending.len(),
-                    keys,
-                    fate,
-                    _queued: queued,
-                });
-                let record_timing = !(pending.len() == 1 && inbox.reader_waiting(batches));
-                inbox.pending_queue_bytes = 0;
-                return WriterTurn::Commit {
-                    budget_gen: inbox.budget_pressure_gen,
-                    record_timing,
-                    wave_flush: false,
-                    next_plan: WavePlan::Idle,
-                };
-            }
-
             if inbox.state != InboxState::Open {
                 inbox.pending_queue_bytes = 0;
+                inbox.coalesced_while_flushing = false;
+                release_empty_msgs(&mut inbox, &mut freed_msgs);
                 return WriterTurn::Disconnected;
             }
 
@@ -2144,7 +2269,7 @@ impl<E: Engine> WriterWake<E> {
                 if inbox.should_coalesce(
                     pending.len(),
                     commit_rows,
-                    batches,
+                    reader_waiting,
                     budget_pressure,
                     restart_requested,
                 ) {
@@ -2153,16 +2278,19 @@ impl<E: Engine> WriterWake<E> {
                     inbox = self.cv.wait(inbox).unwrap_or_else(PoisonError::into_inner);
                     continue;
                 }
-                let record_timing = !(pending.len() == 1 && inbox.reader_waiting(batches));
+                let record_timing = !(pending.len() == 1 && reader_waiting);
                 inbox.pending_queue_bytes = 0;
+                inbox.coalesced_while_flushing = false;
+                release_empty_msgs(&mut inbox, &mut freed_msgs);
                 return WriterTurn::Commit {
                     budget_gen: inbox.budget_pressure_gen,
                     record_timing,
-                    wave_flush: false,
+                    wave_remaining: None,
                     next_plan: WavePlan::Idle,
                 };
             }
 
+            release_empty_msgs(&mut inbox, &mut freed_msgs);
             if restart_requested {
                 return WriterTurn::Idle { quiet: false };
             }
@@ -2209,6 +2337,7 @@ impl<E: Engine> Drop for ReaderKeyGuard<E> {
             return;
         }
         let mut inbox = locked(&self.wake.inbox);
+        let mut removed_key = false;
         if let Entry::Occupied(mut entry) =
             inbox.reader_wait_keys.entry(std::mem::take(&mut self.key))
         {
@@ -2217,8 +2346,12 @@ impl<E: Engine> Drop for ReaderKeyGuard<E> {
                 *count = next;
                 if next == 0 {
                     entry.remove();
+                    removed_key = true;
                 }
             }
+        }
+        if removed_key {
+            inbox.reader_wait_keys_gen = inbox.reader_wait_keys_gen.wrapping_add(1);
         }
     }
 }
@@ -2412,14 +2545,22 @@ impl<E: Engine> Store<E> {
             checkout,
         ));
         readers.start_for_engine(&engine, &config, &sends, &wake)?;
-        let flushing = match flush {
-            Some(flush) => Some(Flusher::Plain(flush)),
-            None => engine
-                .settled_flusher()
-                .map(Flusher::Settled)
-                .or_else(|| engine.flusher().map(Flusher::Plain)),
+        let (flushing, flush_concurrency) = match flush {
+            Some(flush) => (Some(Flusher::Plain(flush)), 1usize),
+            None => {
+                let flusher = engine
+                    .settled_flusher()
+                    .map(Flusher::Settled)
+                    .or_else(|| engine.flusher().map(Flusher::Plain));
+                let concurrency = if flusher.is_some() {
+                    engine.flush_concurrency().max(1)
+                } else {
+                    0
+                };
+                (flusher, concurrency)
+            }
         };
-        wake.set_pipelined_flusher(matches!(flushing, Some(Flusher::Settled(_))));
+        wake.set_flush_concurrency(flush_concurrency);
         match flushing {
             Some(flush) => {
                 let flush = Arc::new(flush);
@@ -2754,7 +2895,8 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
         stopped: false,
     };
     let mut pending: Vec<E::Row> = Vec::new();
-    let mut batches: Vec<Batch> = Vec::new();
+    let mut batches: VecDeque<Batch> = VecDeque::new();
+    let mut ends: Vec<usize> = Vec::new();
     let mut state = WriterState {
         commits: 0,
         committed_budget_gen: 0,
@@ -2764,10 +2906,11 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
     };
     let commit = |engine: &mut E,
                   pending: &mut Vec<E::Row>,
-                  batches: &mut Vec<Batch>,
+                  batches: &mut VecDeque<Batch>,
+                  ends: &mut Vec<usize>,
                   commits: &mut u64,
                   record_timing: bool,
-                  wave_flush: bool|
+                  wave_remaining: Option<u64>|
      -> CommitOutcome {
         if batches.is_empty() {
             return CommitOutcome {
@@ -2784,82 +2927,149 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
             notify(&env.watchers);
             *commits
         };
-        // The batches in as few commits as the engine takes them in (decision 23): `from` the
-        // first batch not committed yet, `start` its first row.
-        let (mut from, mut start) = (0usize, 0usize);
-        while let Some(rest) = batches.get(from..).filter(|rest| !rest.is_empty()) {
-            let ends: Vec<usize> = rest.iter().map(|b| b.end.saturating_sub(start)).collect();
+        let publish_prefix = |pending: &mut Vec<E::Row>,
+                              batches: &mut VecDeque<Batch>,
+                              ends: &mut Vec<usize>,
+                              count: usize,
+                              commits_now: u64,
+                              committed_delta: u64,
+                              timed_delta: u64| {
+            let mut telling: Vec<(Arc<Fate>, Option<u64>)> = Vec::new();
+            let mut settled_count = 0u64;
+            for _ in 0..count {
+                let Some(Batch {
+                    keys,
+                    fate,
+                    _queued,
+                    ..
+                }) = batches.pop_front()
+                else {
+                    break;
+                };
+                // Return queue charges before settling keys so readers waking on `committed`
+                // observe released budget room immediately.
+                drop(_queued);
+                if locked(&fate.then).is_some() {
+                    let st = fate.state.load(Ordering::Acquire);
+                    telling.push((fate.clone(), if st == FAILED { None } else { Some(st) }));
+                }
+                env.sends.settled(&keys);
+                settled_count = settled_count.saturating_add(1);
+            }
+            if !telling.is_empty() {
+                env.sends.to_tell(telling.into_iter());
+            }
+            let finished_turn = batches.is_empty();
+            if finished_turn {
+                *pending = Vec::new();
+                *batches = VecDeque::new();
+                *ends = Vec::new();
+            }
+            let turn_wave_remaining = if finished_turn && committed_delta > 0 {
+                wave_remaining
+            } else {
+                None
+            };
+            env.sends
+                .wake_commit(settled_count, commits_now, timed_delta, turn_wave_remaining);
+        };
+
+        // The batches in as few commits as the engine takes them in (decision 23): `start` is the
+        // first row of `batches.front()`. After any strict partial acceptance `n < offer`, bound
+        // the next offer by `2 * n` (amortized doubling, CLRS §17.4) so total offered boundaries
+        // stay strictly `< 3 * N` even when an engine accepts one batch per commit.
+        let mut start = 0usize;
+        let mut offer_limit: Option<usize> = None;
+        while !batches.is_empty() {
+            let remaining = batches.len();
+            let offer = offer_limit.map_or(remaining, |limit| limit.min(remaining));
+            let Some(last_offered) = offer.checked_sub(1).and_then(|i| batches.get(i)) else {
+                break;
+            };
+            let offer_end = last_offered.end;
+            ends.clear();
+            for b in batches.iter().take(offer) {
+                ends.push(b.end.saturating_sub(start));
+            }
             let began = Instant::now();
             let failure = match engine
-                .apply_batches(pending.get(start..).unwrap_or_default(), &ends)
+                .apply_batches(pending.get(start..offer_end).unwrap_or_default(), ends)
             {
                 Ok((n, written)) => {
-                    let n = n.min(rest.len());
-                    match n.checked_sub(1).and_then(|last| rest.get(last)) {
+                    let n = n.min(offer);
+                    match n.checked_sub(1).and_then(|last| batches.get(last)) {
                         Some(last) => {
                             let commit = made(commits, written, began);
-                            for b in rest.iter().take(n) {
+                            for b in batches.iter().take(n) {
                                 b.fate.state.store(commit, Ordering::Release);
                             }
                             start = last.end;
-                            from = from.saturating_add(n);
+                            if n < offer || offer_limit.is_some() {
+                                offer_limit = Some(n.saturating_mul(2).max(1));
+                            }
+                            let committed_delta = commits.saturating_sub(commits_before);
+                            let timed_delta = u64::from(record_timing);
+                            publish_prefix(
+                                pending,
+                                batches,
+                                ends,
+                                n,
+                                *commits,
+                                committed_delta,
+                                timed_delta,
+                            );
                             continue;
                         }
                         None => {
-                            anyhow::anyhow!("the engine committed none of {} batches", rest.len())
+                            anyhow::anyhow!("the engine committed none of {offer} batches")
                         }
                     }
                 }
                 Err(e) => e,
             };
-            tracing::warn!(target: "amphora.store", event = "commit_failed", error = %format!("{failure:#}"), batches = rest.len(), "a commit failed; its batches are tried one by one");
-            // Each batch alone: one that can't be committed takes no other with it.
-            for b in rest {
-                let rows = pending.get(start..b.end).unwrap_or_default();
-                start = b.end;
+            tracing::warn!(target: "amphora.store", event = "commit_failed", error = %format!("{failure:#}"), batches = offer, "a commit failed; its batches are tried one by one");
+            // Each batch in the failed offer alone: one that can't be committed takes no other
+            // with it, and any unoffered suffix returns to `apply_batches`.
+            for _ in 0..offer {
+                let Some(front_end) = batches.front().map(|b| b.end) else {
+                    break;
+                };
+                let rows = pending.get(start..front_end).unwrap_or_default();
+                start = front_end;
                 let began = Instant::now();
-                match engine.apply(rows) {
+                let timed_delta = match engine.apply(rows) {
                     Ok(written) => {
                         let commit = made(commits, written, began);
-                        b.fate.state.store(commit, Ordering::Release);
+                        if let Some(b) = batches.front() {
+                            b.fate.state.store(commit, Ordering::Release);
+                        }
+                        u64::from(record_timing)
                     }
                     Err(e) => {
-                        b.fate.state.store(FAILED, Ordering::Release);
+                        if let Some(b) = batches.front() {
+                            b.fate.state.store(FAILED, Ordering::Release);
+                        }
                         let failed = env.meter.failed();
                         if failed.is_power_of_two() {
                             tracing::warn!(target: "amphora.store", event = "batch_failed", error = %format!("{e:#}"), failed, "a batch couldn't be committed; its sender is told");
                         }
+                        0
                     }
-                }
+                };
+                let committed_delta = commits.saturating_sub(commits_before);
+                publish_prefix(
+                    pending,
+                    batches,
+                    ends,
+                    1,
+                    *commits,
+                    committed_delta,
+                    timed_delta,
+                );
             }
-            break;
         }
         let committed_delta = commits.saturating_sub(commits_before);
         let apply_dur = (committed_delta > 0 && record_timing).then(|| apply_began.elapsed());
-        let timed_delta = if record_timing { committed_delta } else { 0 };
-        pending.clear();
-        // Senders to tell once their batches are durable, or that they failed.
-        let telling: Vec<(Arc<Fate>, Option<u64>)> = batches
-            .iter()
-            .filter(|b| locked(&b.fate.then).is_some())
-            .map(|b| {
-                let state = b.fate.state.load(Ordering::Acquire);
-                (
-                    b.fate.clone(),
-                    if state == FAILED { None } else { Some(state) },
-                )
-            })
-            .collect();
-        if !telling.is_empty() {
-            env.sends.to_tell(telling.into_iter());
-        }
-        // Committed or failed: either way no read waits on it any longer.
-        let n = u64::try_from(batches.len()).unwrap_or(u64::MAX);
-        for b in batches.drain(..) {
-            env.sends.settled(&b.keys);
-        }
-        env.sends
-            .wake_commit(n, *commits, timed_delta, wave_flush && committed_delta > 0);
         CommitOutcome {
             committed: committed_delta > 0,
             apply_dur,
@@ -2873,16 +3083,17 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
             WriterTurn::Commit {
                 budget_gen,
                 record_timing,
-                wave_flush,
+                wave_remaining,
                 next_plan,
             } => {
                 let outcome = commit(
                     &mut engine,
                     &mut pending,
                     &mut batches,
+                    &mut ends,
                     &mut state.commits,
                     record_timing,
-                    wave_flush,
+                    wave_remaining,
                 );
                 if let Some(dur) = outcome.apply_dur {
                     state.last_apply_dur = dur;
@@ -2904,9 +3115,10 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                     &mut engine,
                     &mut pending,
                     &mut batches,
+                    &mut ends,
                     &mut state.commits,
                     commit_record_timing,
-                    false,
+                    None,
                 );
                 if let Some(dur) = outcome.apply_dur {
                     state.last_apply_dur = dur;
@@ -2927,9 +3139,10 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                     &mut engine,
                     &mut pending,
                     &mut batches,
+                    &mut ends,
                     &mut state.commits,
                     false,
-                    false,
+                    None,
                 );
                 env.readers.release();
                 exit.stop_now();
@@ -2955,9 +3168,10 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                 &mut engine,
                 &mut pending,
                 &mut batches,
+                &mut ends,
                 &mut state.commits,
                 false,
-                false,
+                None,
             );
             env.readers.release();
             exit.stop_now();
@@ -5218,42 +5432,44 @@ mod tests {
     }
 
     /// W4-A5 (`no-picked-constants`): verifies `Config::default().commit_rows == usize::MAX`,
-    /// `adaptive_wave_count` across unmeasured/apply-bound/serialized/pipelined/busy/overflow
-    /// regimes, and `wave_slice` balanced whole-message partitioning.
+    /// `adaptive_wave_count` across unmeasured/apply-bound/single-handle/multi-handle/busy/overflow
+    /// regimes, `wave_slice` balanced whole-message partitioning, and `next_batch_fits`.
     #[test]
     fn w4a5_unit_adaptive_wave_count_and_wave_slice_cover_all_regimes_without_constants() {
         assert_eq!(Config::default().commit_rows, usize::MAX);
 
         let ms = Duration::from_millis;
-        // Unmeasured or no flushers -> k = 1.
-        assert_eq!(adaptive_wave_count(Duration::ZERO, ms(10), 1, 0, false), 1);
-        assert_eq!(adaptive_wave_count(ms(1), Duration::ZERO, 1, 0, false), 1);
-        assert_eq!(adaptive_wave_count(ms(1), ms(10), 0, 0, false), 1);
-        assert_eq!(adaptive_wave_count(ms(1), ms(10), 0, 0, true), 1);
+        // Unmeasured, no flushers, or zero flush_concurrency -> k = 1.
+        assert_eq!(adaptive_wave_count(Duration::ZERO, ms(10), 1, 0, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(1), Duration::ZERO, 1, 0, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(1), ms(10), 0, 0, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(1), ms(10), 0, 0, 3), 1);
+        assert_eq!(adaptive_wave_count(ms(1), ms(10), 3, 0, 0), 1);
 
         // CPU apply-bound (`apply_dur >= flush_dur`) -> k = 1.
-        assert_eq!(adaptive_wave_count(ms(10), ms(10), 2, 0, true), 1);
-        assert_eq!(adaptive_wave_count(ms(12), ms(10), 2, 0, true), 1);
-        assert_eq!(adaptive_wave_count(ms(12), ms(10), 1, 0, false), 1);
+        assert_eq!(adaptive_wave_count(ms(10), ms(10), 2, 0, 2), 1);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 2, 0, 2), 1);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 1, 0, 1), 1);
 
-        // Serialized `Engine::flusher()` (`pipelined = false`): capped at 2 when idle, 1 when busy.
-        assert_eq!(adaptive_wave_count(ms(1), ms(2), 1, 0, false), 2);
-        assert_eq!(adaptive_wave_count(ms(2), ms(3), 1, 0, false), 2);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, false), 2);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 4, 0, false), 2);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 1, false), 1);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 1, 1, false), 1);
+        // Single-handle serialized sync (`flush_concurrency = 1`): capped at 2 when idle, 1 when
+        // busy, even if `total_flushers > 1` or `Engine::settled_flusher()` is used.
+        assert_eq!(adaptive_wave_count(ms(1), ms(2), 1, 0, 1), 2);
+        assert_eq!(adaptive_wave_count(ms(2), ms(3), 1, 0, 1), 2);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, 1), 2);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 4, 0, 1), 2);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 1, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 1, 1, 1), 1);
 
-        // Pipelined `Engine::settled_flusher()` (`pipelined = true`): scales with live ratio up to
-        // `available_flush_slots + 1` (== `total_flushers + 1` when all flushers are idle).
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 1, 0, true), 2);
+        // Multi-target backend (`flush_concurrency > 1`): scales with live ratio up to
+        // `min(total_flushers, flush_concurrency).saturating_sub(active_flushers) + 1`.
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 1, 0, 3), 2);
         assert_eq!(
             adaptive_wave_count(
                 Duration::from_micros(1_000),
                 Duration::from_micros(1_500),
                 3,
                 0,
-                true
+                3
             ),
             2
         );
@@ -5263,17 +5479,19 @@ mod tests {
                 Duration::from_micros(2_500),
                 3,
                 0,
-                true
+                3
             ),
             3
         );
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, true), 3);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 1, true), 2);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 2, true), 1);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 0, true), 4);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 1, true), 3);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, 2), 3);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, 4), 3);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 1, 2), 2);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 2, 2), 1);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 0, 3), 4);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 1, 3), 3);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 0, 2), 3);
         assert_eq!(
-            adaptive_wave_count(Duration::from_nanos(1), Duration::MAX, 3, 0, true),
+            adaptive_wave_count(Duration::from_nanos(1), Duration::MAX, 3, 0, 3),
             4
         );
 
@@ -5294,6 +5512,272 @@ mod tests {
         }
         assert_eq!(plan, vec![4, 3, 3]);
         assert_eq!(wave_slice(usize::MAX, 2), (usize::MAX / 2 + 1, 1));
+
+        // `next_batch_fits`: empty commit admits any single whole batch; non-empty never exceeds cap.
+        assert!(next_batch_fits(0, 700, 16));
+        assert!(next_batch_fits(0, 5, 0));
+        assert!(!next_batch_fits(1, 1, 0));
+        assert!(next_batch_fits(2, 1, 3));
+        assert!(!next_batch_fits(2, 2, 3));
+        assert!(!next_batch_fits(usize::MAX, 1, usize::MAX));
+    }
+
+    /// W4-A5 R2 P2 #3 & #6 + coalescing race (`data-structures-first`, `minimize-state-stores`):
+    /// 1. Reader-key matching scales linearly O(N) (`256 -> 512` checks = 2x, not 4x) when a reader
+    ///    waits on the last key of a burst, and re-evaluates cleanly when a new waiter arrives
+    ///    while coalescing.
+    /// 2. After draining a 4,096-put burst or `commit_rows = 1` burst, `inbox.msgs` releases its
+    ///    backing capacity back to `0` and `queued_runs` returns to `0`.
+    /// 3. Writes pushed while all flushers are busy (`active_flushers >= total_flushers`) stay one
+    ///    commit even if the flush finishes before the writer moves them from `msgs` into `pending`.
+    #[test]
+    fn w4a5_r2_unit_linear_reader_key_checks_inbox_release_and_coalesced_arrival_flag() {
+        struct SimpleEngine {
+            sizes: Arc<Mutex<Vec<usize>>>,
+            rows: Arc<Mutex<usize>>,
+        }
+        impl Engine for SimpleEngine {
+            type Row = String;
+            type Reader = ();
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(_: &String) -> usize {
+                0
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                self.sizes.lock().unwrap().push(rows.len());
+                *self.rows.lock().unwrap() += rows.len();
+                Ok(rows.len())
+            }
+        }
+
+        let far = Instant::now() + Duration::from_secs(10);
+
+        // 1. Key-reader lookup work scales strictly O(N): doubling 256 -> 512 doubles lookups.
+        let measure_key_checks = |n: usize| -> usize {
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let rows = Arc::new(Mutex::new(0usize));
+            let store = Store::start(
+                SimpleEngine {
+                    sizes: Arc::clone(&sizes),
+                    rows: Arc::clone(&rows),
+                },
+                Config::default(),
+            )
+            .unwrap();
+            let (held_tx, held_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let busy = store.clone();
+            let job = std::thread::spawn(move || {
+                busy.run(far, move |_| {
+                    held_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            held_rx.recv().unwrap();
+            for _ in 1..n {
+                store.put(vec!["other".to_owned()]).unwrap();
+            }
+            store.put(vec!["needle".to_owned()]).unwrap();
+
+            let reader_store = store.clone();
+            let reader = std::thread::spawn(move || reader_store.committed(Some("needle"), far));
+            while !locked(&store.wake.inbox)
+                .reader_wait_keys
+                .contains_key("needle")
+            {
+                std::thread::yield_now();
+            }
+            locked(&store.wake.inbox)
+                .reader_key_checks
+                .store(0, Ordering::Relaxed);
+            go_tx.send(()).unwrap();
+            job.join().unwrap().unwrap();
+            reader.join().unwrap().unwrap();
+            store.sync(far).unwrap();
+            assert_eq!(*rows.lock().unwrap(), n);
+            locked(&store.wake.inbox)
+                .reader_key_checks
+                .load(Ordering::Relaxed)
+        };
+
+        let checks_256 = measure_key_checks(256);
+        let checks_512 = measure_key_checks(512);
+        assert!(
+            checks_256 >= 256,
+            "reader registration must have been observed during drain: got {checks_256}"
+        );
+        assert!(
+            checks_512 <= 3 * checks_256,
+            "reader key checks grew super-linearly: 256->{checks_256}, 512->{checks_512}"
+        );
+
+        // 2. Draining a 4,096-put burst releases `inbox.msgs` capacity back to 0 and keeps
+        //    `queued_runs == 0`.
+        {
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let rows = Arc::new(Mutex::new(0usize));
+            let store = Store::start(
+                SimpleEngine {
+                    sizes: Arc::clone(&sizes),
+                    rows: Arc::clone(&rows),
+                },
+                Config::default(),
+            )
+            .unwrap();
+            let (held_tx, held_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let busy = store.clone();
+            let job = std::thread::spawn(move || {
+                busy.run(far, move |_| {
+                    held_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            held_rx.recv().unwrap();
+            for _ in 0..4_096 {
+                store.put(vec!["burst".to_owned()]).unwrap();
+            }
+            assert!(locked(&store.wake.inbox).msgs.capacity() >= 4_096);
+            go_tx.send(()).unwrap();
+            job.join().unwrap().unwrap();
+            store.sync(far).unwrap();
+            assert_eq!(*rows.lock().unwrap(), 4_096);
+            let inbox = locked(&store.wake.inbox);
+            assert_eq!(inbox.queued_runs, 0);
+            assert_eq!(
+                inbox.msgs.capacity(),
+                0,
+                "drained inbox must release burst capacity back to 0"
+            );
+        }
+
+        // 3. Writes pushed while all flushers are busy stay one commit even if the flush ends
+        //    before the writer moves them from `msgs` into `pending`.
+        {
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let rows = Arc::new(Mutex::new(0usize));
+            let flush_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let fc = Arc::clone(&flush_calls);
+            let flush: Flush = Box::new(move || {
+                if fc.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let began = Instant::now();
+                    while began.elapsed() < Duration::from_millis(20) {
+                        std::thread::park_timeout(Duration::from_millis(1));
+                    }
+                }
+                Ok(())
+            });
+            let store = Store::start_with(
+                SimpleEngine {
+                    sizes: Arc::clone(&sizes),
+                    rows: Arc::clone(&rows),
+                },
+                Config::default(),
+                Some(flush),
+            )
+            .unwrap();
+            // Warm up flush-bound timing.
+            let seed = store.put(vec!["seed".to_owned()]).unwrap();
+            store.durable(&seed, far).unwrap();
+            while store.counters().flushes < 1 {
+                std::thread::yield_now();
+            }
+
+            // Hold the writer so `pending` stays empty, simulate all flushers busy while 16 puts
+            // arrive, then end the simulated flush before releasing the writer.
+            let (held_tx, held_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let busy = store.clone();
+            let job = std::thread::spawn(move || {
+                busy.run(far, move |_| {
+                    held_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            held_rx.recv().unwrap();
+            {
+                let mut inbox = locked(&store.wake.inbox);
+                inbox.active_flushers = inbox.total_flushers;
+            }
+            for i in 0..16 {
+                store.put(vec![format!("c{i}")]).unwrap();
+            }
+            {
+                let mut inbox = locked(&store.wake.inbox);
+                inbox.active_flushers = 0;
+            }
+            go_tx.send(()).unwrap();
+            job.join().unwrap().unwrap();
+            store.sync(far).unwrap();
+
+            let after: Vec<usize> = sizes.lock().unwrap()[1..].to_vec();
+            assert_eq!(
+                after,
+                vec![16],
+                "writes arriving while all flushers were busy must commit as one coalesced commit even if the flush ended before the writer popped them"
+            );
+        }
+
+        // 4. Registering a new key waiter while a batch is already coalescing in `pending`
+        //    increments `reader_wait_keys_gen`, triggers re-evaluation, and commits immediately.
+        {
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let rows = Arc::new(Mutex::new(0usize));
+            let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+            let g_flush = Arc::clone(&gate);
+            let flush: Flush = Box::new(move || {
+                let (m, cv) = &*g_flush;
+                let mut s = m.lock().unwrap();
+                if !s.0 {
+                    s.0 = true;
+                    cv.notify_all();
+                    while !s.1 {
+                        s = cv.wait(s).unwrap();
+                    }
+                }
+                Ok(())
+            });
+            let store = Store::start_with(
+                SimpleEngine {
+                    sizes: Arc::clone(&sizes),
+                    rows: Arc::clone(&rows),
+                },
+                Config::default(),
+                Some(flush),
+            )
+            .unwrap();
+            store.put(vec!["seed".to_owned()]).unwrap();
+            {
+                let (m, cv) = &*gate;
+                let mut s = m.lock().unwrap();
+                while !s.0 {
+                    s = cv.wait(s).unwrap();
+                }
+            }
+            // Park "parked_key" into `pending` while flush 1 is held.
+            store.put(vec!["parked_key".to_owned()]).unwrap();
+            while !locked(&store.wake.inbox).msgs.is_empty() {
+                std::thread::yield_now();
+            }
+            assert_eq!(store.counters().commits, 1);
+
+            // Key-scoped reader arrives AFTER "parked_key" was popped into `pending`: must bump
+            // `reader_wait_keys_gen`, wake the writer, re-evaluate `batches`, and commit now.
+            store.committed(Some("parked_key"), far).unwrap();
+            assert_eq!(store.counters().commits, 2);
+
+            {
+                let (m, cv) = &*gate;
+                m.lock().unwrap().1 = true;
+                cv.notify_all();
+            }
+            store.sync(far).unwrap();
+        }
     }
 
     /// W4-A5 (`event-driven`, `never-trade-functionality`): deterministic zero-sleep verification

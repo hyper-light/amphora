@@ -274,8 +274,14 @@ flusher claiming the whole log durable passed 10,000 seeds; it now fails them (d
 a database file with a writer, a log, a flusher, a checkpointer and readers of its own, keys spread
 over them by FNV-1a, so writes go on in parallel. A batch is one group's: a batch with rows in more
 than one group is refused (`Refused::Groups`); keeping operations across groups atomic is
-CP-T1.10's. A read of a key goes to its group; a read of every key to each group. A database's
-number of groups is its own for good. The commit's row bound comes down to 512 (`Config::commit_rows`).
+CP-T1.10's. A read of a key goes to its group; a read of every key to each group. A database's number of groups is its own for good. The historical 512-row commit bound
+(`Config::commit_rows`) is superseded: `Config::default().commit_rows` is now `usize::MAX`
+(no picked row ceiling), with adaptive wave-split overlap sizing waves from live measured apply and
+flush durations and the backend's physical sync concurrency (`Engine::flush_concurrency`, defaulting
+to `1` for single-handle serialized WALs). An explicit `Config::commit_rows = 0` commits one whole
+batch at a time; an explicit `N > 0` never combines another batch whose rows would push the commit
+past `N` while still committing a single oversized `put` batch whole. Transaction page bounds remain
+enforced by the engine's cache boundary (decision 23).
 
 **Sources.** Partitioned single-writer engines: H-Store (Kallman et al., "H-Store: a
 High-Performance, Distributed Main Memory Transaction Processing System", VLDB 2008) and VoltDB, one
@@ -898,8 +904,15 @@ before, or at one client beyond the spread of runs of one binary.
 of: a commit takes whole batches, in order, and ends before the next once the pages written so far,
 and as many again as the last batch wrote, would pass the point where the cache spills written pages
 into the log (90% of it); the rest go into the next commit at once (`Engine::apply_batches`,
-`Db::transaction_while_room`). The first batch always goes in, however large. Decision 10's row
-bound stays.
+`Db::transaction_while_room`). The first batch always goes in, however large. Decision 10's historical 512-row default is
+superseded by `Config::default().commit_rows == usize::MAX` plus adaptive wave-split overlap, so
+under the default configuration this cache boundary (`Engine::apply_batches`,
+`Db::transaction_while_room`) is what bounds each transaction's pages, while an explicit
+`Config::commit_rows` (`0` for one whole batch at a time; `N > 0` never combining another batch past
+`N`, preserving the single oversized-batch exception) still applies when configured. Each accepted
+prefix is published immediately (settling keys, dropping queue charges, and waking waiters before
+the next prefix runs), and after any partial prefix the next offered slice is bounded by amortized
+doubling (`2 * n`) so boundary work stays linear in the burst size.
 
 **Why.** A profile of the suite's `insert_batch_100` at 32 clients (a hundred rows of `items`, which
 has four secondary indexes, to a statement): about 24 statements a commit, each commit writing about
