@@ -333,8 +333,8 @@ pub struct SharedPages {
     counts: Box<[CountStripe]>,
     /// Bitmask for indexing `counts` (`counts.len() - 1`, power of two).
     count_mask: usize,
-    /// Bit `i` is set while shard `i` holds at least one entry, letting purges and shrinks skip
-    /// empty shards without locking.
+    /// Bit `i` is set while shard `i` holds at least one entry, letting purges skip empty shards
+    /// without locking.
     non_empty_shards: AtomicU64,
     /// Pages each shard keeps at most.
     per_shard: usize,
@@ -514,16 +514,11 @@ impl SharedPages {
     /// (so an insert waiting on the lock never admits under a slice from before a fall or a
     /// charge): once a fall, a charge or the front's charge has been stored, the shards, the
     /// front and the charges together hold no more than the byte limit while the charges fit it.
-    /// Called holding no shard.
+    /// Every shard is locked, an empty one too: an insert that read its slice under the lock
+    /// before the fall may be keeping a shard's first image, its bit not yet set. Called holding
+    /// no shard.
     fn shrink_shards(&self) {
-        let mask = self.non_empty_shards.load(Ordering::Acquire);
-        if mask == 0 {
-            return;
-        }
         for (idx, cell) in self.shards.iter().enumerate() {
-            if mask & Self::shard_bit(idx) == 0 {
-                continue;
-            }
             let mut shard = cell.shard.write();
             let most = self.shard_byte_limit();
             Self::evict_to(&mut shard, 0, most);
