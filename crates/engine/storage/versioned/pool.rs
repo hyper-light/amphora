@@ -1145,7 +1145,7 @@ impl Pool {
         let allocated = self.allocated();
         let mut run = vec![(page, slot, i, self.frame(i)?, g)];
         let mut stripes: Vec<(usize, _)> = Vec::new();
-        let (mut at, mut looked) = (self.hand.load(Ordering::Relaxed), 0usize);
+        let (mut at, mut looked, mut reuse) = (self.hand.load(Ordering::Relaxed), 0usize, true);
         let mut q = page;
         while u64::try_from(run.len()).unwrap_or(u64::MAX) < want {
             q = match q.checked_add(1) {
@@ -1167,7 +1167,7 @@ impl Pool {
             if s.frame().is_some() || theirs != spilled || (!spilled && q > self.opened) {
                 break;
             }
-            let Some((j, gj)) = self.cold_victim(&mut at, &mut looked)? else {
+            let Some((j, gj)) = self.cold_victim(&mut at, &mut looked, &mut reuse)? else {
                 break;
             };
             let fj = self.frame(j)?;
@@ -1215,35 +1215,44 @@ impl Pool {
         Ok(())
     }
 
-    /// A frame for a page read ahead, as [`Pool::victim`] takes one for a miss: a clean frame
-    /// CLOCK finds cold ([`Pool::reusable`]), so a sequential walk's runs go to the frames its
-    /// earlier runs left and the pool holds the walk's runs, not what it walked; else a listed or
-    /// never-used one while the room grants its page; else the next frame made from `at` holding
-    /// a page buffer whose reference bit is clear and which no one latches, its bit left as it is.
-    /// `looked` counts the frames a run has looked at, one sweep of the frames made at most, and
-    /// None after it. A source refusing a page or a run of frames ends the read-ahead there only
-    /// when no frame holding a page is cold, never the read.
-    fn cold_victim(&self, at: &mut usize, looked: &mut usize) -> Result<Option<Latched<'_>>> {
-        let hot = match self.reusable()? {
-            Clean::Cold(cold) => return Ok(Some(cold)),
-            Clean::Hot => true,
-            Clean::None => false,
-        };
-        let taken = match self.take_empty()? {
-            Empty::Taken(listed) => Some(listed),
-            // A source refusing a page to a frame made would refuse one to a frame of a new run;
-            // a cold frame holding a page needs none.
-            Empty::Refused(_) => None,
-            Empty::None => match self.take_unused()? {
-                Empty::Taken(fresh) => Some(fresh),
-                Empty::Refused(_) | Empty::None => None,
-            },
-        };
-        if let Some(taken) = taken {
-            if hot {
-                self.age_clean()?;
+    /// A frame for a page read ahead, as [`Pool::victim`] takes one for a miss: while `reuse` is
+    /// set, a clean frame CLOCK finds cold ([`Pool::reusable`]), so a sequential walk's runs go to
+    /// the frames its earlier runs left and the pool holds the walk's runs, not what it walked;
+    /// else a listed or never-used one while the room grants its page. Once neither yields a frame,
+    /// `reuse` clears for the rest of the run so later pages in it skip straight to the next frame
+    /// made from `at` holding a page buffer whose reference bit is clear and which no one latches,
+    /// its bit left as it is. `looked` counts the frames a run has looked at, one sweep of the
+    /// frames made at most, and None after it. A source refusing a page or a run of frames ends
+    /// the read-ahead there only when no frame holding a page is cold, never the read.
+    fn cold_victim(
+        &self,
+        at: &mut usize,
+        looked: &mut usize,
+        reuse: &mut bool,
+    ) -> Result<Option<Latched<'_>>> {
+        if *reuse {
+            let hot = match self.reusable()? {
+                Clean::Cold(cold) => return Ok(Some(cold)),
+                Clean::Hot => true,
+                Clean::None => false,
+            };
+            let taken = match self.take_empty()? {
+                Empty::Taken(listed) => Some(listed),
+                // A source refusing a page to a frame made would refuse one to a frame of a new run;
+                // a cold frame holding a page needs none.
+                Empty::Refused(_) => None,
+                Empty::None => match self.take_unused()? {
+                    Empty::Taken(fresh) => Some(fresh),
+                    Empty::Refused(_) | Empty::None => None,
+                },
+            };
+            if let Some(taken) = taken {
+                if hot {
+                    self.age_clean()?;
+                }
+                return Ok(Some(taken));
             }
-            return Ok(Some(taken));
+            *reuse = false;
         }
         let n = self.frames_made();
         while *looked < n {
@@ -2433,8 +2442,11 @@ mod tests {
         }
         assert_eq!(pool.frames_made(), made);
         let (pool, made) = starved(limit);
-        let (mut at, mut looked) = (0, 0);
-        assert!(pool.cold_victim(&mut at, &mut looked).unwrap().is_none());
+        let (mut at, mut looked, mut reuse) = (0, 0, true);
+        assert!(pool
+            .cold_victim(&mut at, &mut looked, &mut reuse)
+            .unwrap()
+            .is_none());
         assert_eq!(pool.frames_made(), made);
     }
 
@@ -2493,8 +2505,8 @@ mod tests {
             .take("a test's squeeze", limit - source.held())
             .unwrap();
         let made = pool.frames_made();
-        let (mut at, mut looked) = (0, 0);
-        let Some((j, g)) = pool.cold_victim(&mut at, &mut looked).unwrap() else {
+        let (mut at, mut looked, mut reuse) = (0, 0, true);
+        let Some((j, g)) = pool.cold_victim(&mut at, &mut looked, &mut reuse).unwrap() else {
             panic!("no frame for the read-ahead");
         };
         assert_eq!(j, i);
@@ -2556,12 +2568,50 @@ mod tests {
         read_until_held(&pool, 1..=2);
         let squeeze = limit - source.held();
         source.take("a test's squeeze", squeeze).unwrap();
-        let (mut at, mut looked) = (0, 0);
-        assert!(pool.cold_victim(&mut at, &mut looked).unwrap().is_none());
+        let (mut at, mut looked, mut reuse) = (0, 0, true);
+        assert!(pool
+            .cold_victim(&mut at, &mut looked, &mut reuse)
+            .unwrap()
+            .is_none());
         source.give(squeeze);
         for p in 3..=4 {
             assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
         }
         assert_eq!(pool.held().pages, 3 * page_bytes());
+    }
+
+    /// W3C-2c (rev-w3c2c-r2-agy P2), AC-NS.2.1, CLAUDE.md §2: a 128-frame backed pool full of
+    /// cold dirty pages beside one hot clean frame (128 dirty pages written, page 129 read and
+    /// pinned, page 130 read with read-ahead on so `last_in == 130` and its clean frame stays hot,
+    /// then page 129 unpinned), followed by a 64-page sequential read-ahead on page 131. Expect:
+    /// the run reads ahead into the cold dirty frames (`longest == 64`), every page holds its
+    /// bytes, and CLOCK's hand advances at most `2 * n` frames across the whole run (one sweep,
+    /// never `O(want * n)`).
+    #[test]
+    fn w3c2c_full_pool_read_run_sweeps_at_most_once_per_run() {
+        let n = 128usize;
+        let run = 64u64;
+        let pool = Pool::backed(n, data_disk(256), 256).unwrap();
+        pool.set_read_ahead(false);
+        for p in 1..=u64::try_from(n).unwrap() {
+            fill(p, 1)(&mut pool.write(p).unwrap());
+        }
+        assert!(holds(&pool.read(129).unwrap(), 129, 0));
+        let pin = pool.read(129).unwrap();
+        pool.set_read_ahead(true);
+        assert!(holds(&pool.read(130).unwrap(), 130, 0));
+        drop(pin);
+        pool.run_pages.store(run, Ordering::Relaxed);
+        let hand_before = pool.hand.load(Ordering::Relaxed);
+        assert!(holds(&pool.read(131).unwrap(), 131, 0));
+        let swept = pool.hand.load(Ordering::Relaxed) - hand_before;
+        assert_eq!(pool.counts().longest, run);
+        assert!(
+            swept <= 2 * n,
+            "{swept} frames swept across a {run}-page run in a {n}-frame pool"
+        );
+        for p in 131..131 + run {
+            assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");
+        }
     }
 }

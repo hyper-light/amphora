@@ -719,15 +719,6 @@ pub fn op_checkpoint(
         let guard = program
             .connection
             .begin_explicit_checkpoint(pager.clone(), true)?;
-        // Amphora (W3C-2c, `AC-NS.2.1`): a database on the versioned storage keeps its pages
-        // there, the pager only its header. Its checkpoint runs under the guard, once (a resumed
-        // instruction holds the guard), and never for a read-only database: the storage opens its
-        // files to write whatever the database's flags.
-        if let Some(switch) = program.connection.versioned_for(*database) {
-            if !program.connection.is_readonly(*database) {
-                switch.storage().checkpoint(*checkpoint_mode)?;
-            }
-        }
         state.explicit_checkpoint_guard = Some(guard);
     }
 
@@ -776,6 +767,14 @@ pub fn op_checkpoint(
                 Err(err) => return Err(err.into()),
             }
         };
+        // Amphora (W3C-2c, `AC-NS.2.1`): checkpoint the versioned storage only after the MVCC
+        // checkpoint finishes, while `explicit_checkpoint_guard` is held, and never for a
+        // read-only database: the storage opens its files to write whatever the database's flags.
+        if !program.connection.is_readonly(*database) {
+            if let Some(switch) = program.connection.versioned_for(*database) {
+                switch.storage().checkpoint(*checkpoint_mode)?;
+            }
+        }
         // https://sqlite.org/pragma.html#pragma_wal_checkpoint
         // 1st col: 1 (checkpoint SQLITE_BUSY) or 0 (not busy).
         state.registers[*dest].set_int(0);
@@ -819,6 +818,15 @@ pub fn op_checkpoint(
             }
         }
     };
+    // Amphora (W3C-2c, `AC-NS.2.1`): checkpoint the versioned storage only once the pager's
+    // checkpoint finishes unblocked (`busy == 0`), while `explicit_checkpoint_guard` is held, and
+    // never for a read-only database: the storage opens its files to write whatever the database's
+    // flags.
+    if busy == 0 && !program.connection.is_readonly(*database) {
+        if let Some(switch) = program.connection.versioned_for(*database) {
+            switch.storage().checkpoint(*checkpoint_mode)?;
+        }
+    }
     let count = |frames: u64| i64::try_from(frames).unwrap_or(i64::MAX);
     let (frames, copied) =
         counted.map_or((-1, -1), |(frames, copied)| (count(frames), count(copied)));

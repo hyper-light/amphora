@@ -3419,8 +3419,8 @@ impl Connection {
         // The guard also rejects new statements until the checkpoint finishes
         // and cleans up pager checkpoint state if we bail out mid-flight.
         let _checkpoint_guard = self.begin_explicit_checkpoint(self.pager.load().clone(), false)?;
-        let result = if let Some(mv_store) = self.mv_store().as_ref() {
-            let mode = if self.experimental_mvcc_passive_checkpoint_enabled() {
+        let (result, effective_mode) = if let Some(mv_store) = self.mv_store().as_ref() {
+            let effective_mode = if self.experimental_mvcc_passive_checkpoint_enabled() {
                 assert!(
                     matches!(
                         mode,
@@ -3443,9 +3443,9 @@ impl Connection {
                 true,
                 self.get_sync_mode(),
                 MAIN_DB_ID,
-                mode,
+                effective_mode,
             );
-            loop {
+            let result = loop {
                 match ckpt_sm.step(&()) {
                     Ok(TransitionResult::Continue) => {}
                     Ok(TransitionResult::Done(result)) => break result,
@@ -3457,17 +3457,21 @@ impl Connection {
                     }
                     Err(err) => return Err(err),
                 }
-            }
+            };
+            (result, effective_mode)
         } else {
-            self.pager
-                .load()
-                .blocking_checkpoint(mode, self.get_sync_mode())?
+            (
+                self.pager
+                    .load()
+                    .blocking_checkpoint(mode, self.get_sync_mode())?,
+                mode,
+            )
         };
         // Amphora (W3C-2c, `AC-NS.2.1`): the main database's pages on the versioned storage, once
         // the pager's checkpoint (its header's) ended well, so what that refuses leaves the
         // storage as it was.
         if let Some(switch) = self.versioned_for(MAIN_DB_ID) {
-            switch.storage().checkpoint(mode)?;
+            switch.storage().checkpoint(effective_mode)?;
         }
         Ok(result)
     }

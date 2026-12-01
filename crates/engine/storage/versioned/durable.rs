@@ -1571,6 +1571,54 @@ mod tests {
         assert_eq!(unsettled(&storage), (0, 0));
     }
 
+    /// W3C-2c (rev-w3c2c-r2-agy P2), AC-NS.2.1, CLAUDE.md §3: a file database on the versioned
+    /// storage with rows committed, a second connection holding the pager's WAL write lock
+    /// (`BEGIN; PRAGMA application_id = 1;`), then `PRAGMA wal_checkpoint(TRUNCATE)` and
+    /// [`crate::Connection::checkpoint`] on the first connection; then the second rolls back and
+    /// the first runs `PRAGMA wal_checkpoint(TRUNCATE)` again. Expect: while the lock is held,
+    /// the pragma answers busy (`1`) and the API returns `Busy`, and neither changes the storage's
+    /// redo log or page buffers; once rolled back, the pragma answers not busy (`0`), cuts the
+    /// redo log to nothing and lets every clean page buffer go, and every row reads back whole.
+    #[test]
+    fn w3c2c_busy_wal_checkpoint_leaves_versioned_storage_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        let wide = "b".repeat(PAGE_SIZE / 8);
+        let (db, conn1) = open_versioned_file(&path, crate::OpenFlags::default());
+        fill_rows(&conn1, "t", 0..64, &wide);
+        let conn2 = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn2.execute("BEGIN").unwrap();
+        conn2.execute("PRAGMA application_id = 1").unwrap();
+        let storage = conn1.versioned_storage().unwrap();
+        let before = unsettled(&storage);
+        assert!(before.0 > 0 && before.1 > 0, "{before:?}");
+
+        let got = sql_rows(&conn1, "PRAGMA wal_checkpoint(TRUNCATE)");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0][0], crate::Value::from_i64(1));
+        assert_eq!(unsettled(&storage), before);
+
+        match conn1.checkpoint(crate::CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        }) {
+            Err(LimboError::Busy) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(unsettled(&storage), before);
+
+        conn2.execute("ROLLBACK").unwrap();
+        let got = sql_rows(&conn1, "PRAGMA wal_checkpoint(TRUNCATE)");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0][0], crate::Value::from_i64(0));
+        assert_eq!(unsettled(&storage), (0, 0));
+        assert_eq!(
+            sql_rows(&conn1, "SELECT id, length(s) FROM t ORDER BY id"),
+            rows_of(0..64, &wide)
+        );
+    }
+
     /// W3C-2c (rev-w3c2c-agy P3), AC-NS.2.1, CLAUDE.md §3: rows committed on a versioned
     /// connection, then `BEGIN` and `PRAGMA wal_checkpoint(TRUNCATE)` in the transaction. Expect:
     /// the pragma refused (`TableLocked`), the redo log and the page buffers as they were, the
