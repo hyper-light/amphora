@@ -530,19 +530,33 @@ const LZ4_NIBBLE_MAX: usize = 0x0f;
 const LZ4_MIN_MATCH: usize = 4;
 const LZ4_LEN_EXT_MAX: usize = u8::MAX as usize;
 const LZ4_LAST_LITERALS: usize = 5;
+/// `lz4_flex::block::END_OFFSET` (`LAST_LITERALS + 1 = 6`): matches stop 6 bytes before the end.
+const LZ4_END_OFFSET: usize = LZ4_LAST_LITERALS.saturating_add(1);
 const LZ4_MFLIMIT: usize = 12;
 const LZ4_MIN_BLOCK: usize = LZ4_MFLIMIT.saturating_add(1);
 
-/// 12-bit direct-mapped hash table geometry matching `lz4_flex::block::HashTable4KU16`
-/// (`4096` entries) and Knuth's multiplicative hash constant `floor(2^32 / phi)` used by the
-/// reference LZ4 encoder (`lz4.c` / `lz4_flex::block::hashtable`).
+/// 12-bit direct-mapped hash table geometry (`4096` entries), multiplicative hash constant, and
+/// non-match step-acceleration shift (`INCREASE_STEPSIZE_BITSHIFT = 5`, `32` probes per step
+/// increment) matching `lz4_flex::block::{hashtable, compress}`.
 const LZ4_HASH_LOG: u32 = 12;
 const LZ4_HASH_ENTRIES: usize = 1usize.wrapping_shl(LZ4_HASH_LOG);
 const LZ4_HASH_PRIME: u32 = 2_654_435_761;
+const LZ4_STEP_SHIFT: u32 = 5;
+const LZ4_STEP_WINDOW: usize = 1usize.wrapping_shl(LZ4_STEP_SHIFT);
 
 /// IETF FNV-1a 64-bit hash parameters (`draft-eastlake-fnv`): offset basis and prime.
 const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Stack-resident direct-mapped recent-value tag table geometry for [`PackedSizer`]: exactly one
+/// engine page ([`PAGE_SIZE`]), `0` heap bytes.
+const RECENT_SLOTS: usize = PAGE_SIZE.wrapping_div(std::mem::size_of::<u64>());
+
+/// Domain discriminators mixed into 64-bit recent-value tags so column values, serial types, and
+/// variable arities never collide in the shared table.
+const TAG_DOMAIN_VAL: u8 = 0;
+const TAG_DOMAIN_ST: u8 = 1;
+const TAG_DOMAIN_ARITY: u8 = 2;
 
 /// Wire minimum bytes for one encoded [`Chunk`] (`tag(1) + leb(len>=1)(1) + payload(>=1)`) and
 /// one column stream in a non-empty block (`leb(chunks>=1)(1) + MIN_CHUNK_WIRE_BYTES`).
@@ -2537,13 +2551,93 @@ impl Packed {
     }
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = FNV1A_64_OFFSET_BASIS;
+fn fnv1a64_feed(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(FNV1A_64_PRIME);
     }
     hash
+}
+
+fn lz4_step(lit_run: usize) -> u8 {
+    let mut step = 1usize;
+    let mut covered = LZ4_STEP_WINDOW;
+    while lit_run >= covered && step < usize::from(u8::MAX) {
+        step = step.saturating_add(1);
+        covered = covered.saturating_add(step.saturating_mul(LZ4_STEP_WINDOW));
+    }
+    u8::try_from(step).unwrap_or(u8::MAX)
+}
+
+fn lz4_match_guaranteed(s_insert: u8, s_probe: u8, len: usize) -> bool {
+    let min_span = LZ4_MIN_MATCH.saturating_sub(1);
+    if s_probe == 1 {
+        len >= usize::from(s_insert).saturating_add(min_span)
+    } else if s_insert == 1 {
+        len.min(LZ4_STEP_WINDOW) >= usize::from(s_probe).saturating_add(min_span)
+    } else {
+        false
+    }
+}
+
+/// 56-bit non-zero tag shifted into the upper 56 bits of a `u64`; the low 8 bits store the
+/// non-zero `lz4_flex` insert step (`1..=255`) inside [`PackedSizer::recent`].
+fn recent_tag(domain: u8, col_idx: usize, chunk_index: u32, payload: &[u8]) -> u64 {
+    let mut hash = fnv1a64_feed(FNV1A_64_OFFSET_BASIS, &[domain]);
+    hash = fnv1a64_feed(hash, &as_u64(col_idx).to_le_bytes());
+    hash = fnv1a64_feed(hash, &chunk_index.to_le_bytes());
+    hash = fnv1a64_feed(hash, &as_u64(payload.len()).to_le_bytes());
+    hash = fnv1a64_feed(hash, payload);
+    let upper = hash & !0xffu64;
+    if upper == 0 {
+        1u64.wrapping_shl(8)
+    } else {
+        upper
+    }
+}
+
+/// Probes `recent` for `tag` (upper 56 bits) at current `lz4_flex` probe step `s_probe`. Returns
+/// `true` only when a prior occurrence in the same chunk is guaranteed to be matched despite
+/// `lz4_flex`'s non-match step acceleration; otherwise records/tightens the entry's insert step.
+fn recent_probe(
+    recent: &mut [u64; RECENT_SLOTS],
+    tag: u64,
+    len: usize,
+    s_insert: u8,
+    s_probe: u8,
+) -> bool {
+    let mixed = tag.wrapping_shr(8) ^ tag.wrapping_shr(36);
+    let slot = usize::try_from(mixed.checked_rem(as_u64(RECENT_SLOTS)).unwrap_or(0)).unwrap_or(0);
+    if let Some(entry) = recent.get_mut(slot) {
+        let stored_tag = *entry & !0xffu64;
+        let stored_step = u8::try_from(*entry & 0xffu64).unwrap_or(u8::MAX);
+        if stored_tag == tag && stored_step > 0 {
+            if lz4_match_guaranteed(stored_step, s_probe, len) {
+                return true;
+            }
+            if s_insert < stored_step {
+                *entry = tag | u64::from(s_insert);
+            }
+            return false;
+        }
+        *entry = tag | u64::from(s_insert);
+    }
+    false
+}
+
+fn encode_leb(mut v: usize, out: &mut [u8; 10]) -> usize {
+    let mut n = 0usize;
+    loop {
+        let low = u8::try_from(v & 0x7f).unwrap_or(0);
+        v = v.checked_shr(7).unwrap_or(0);
+        if let Some(slot) = out.get_mut(n) {
+            *slot = if v == 0 { low } else { low | 0x80 };
+        }
+        n = n.saturating_add(1);
+        if v == 0 {
+            return n;
+        }
+    }
 }
 
 fn lz4_ext_len_bytes(n: usize) -> usize {
@@ -2576,7 +2670,7 @@ fn lz4_block_size_est(input: &[u8]) -> usize {
         return len;
     }
     let mflimit = len.saturating_sub(LZ4_MFLIMIT);
-    let match_limit = len.saturating_sub(LZ4_LAST_LITERALS);
+    let match_limit = len.saturating_sub(LZ4_END_OFFSET);
     let hash_shift = u32::BITS.saturating_sub(LZ4_HASH_LOG);
     let mut table = [0u16; LZ4_HASH_ENTRIES];
     let mut out = 0usize;
@@ -2634,6 +2728,232 @@ fn lz4_block_size_est(input: &[u8]) -> usize {
         .saturating_add(tail_lits)
 }
 
+/// Zero-row-retention streaming size estimator for short byte tokens (column serial types or
+/// variable arities), folding adjacent 4-byte-word runs and probing `recent` for non-adjacent
+/// repeats within the current `LZ4_WINDOW` chunk.
+#[derive(Clone, Copy, Default)]
+struct WordStreamSizer {
+    est: u32,
+    run_total: u32,
+    lit_run: u32,
+    prev_word: u32,
+    chunk_index: u32,
+    pending: [u8; LZ4_MIN_MATCH],
+    pending_len: u8,
+}
+
+impl WordStreamSizer {
+    fn flush_lit_run(&mut self) {
+        if self.lit_run > 0 {
+            let lits = usize::try_from(self.lit_run).unwrap_or(usize::MAX);
+            let ext = u32::try_from(lz4_ext_len_bytes(lits)).unwrap_or(u32::MAX);
+            self.est = self.est.saturating_add(ext);
+            self.lit_run = 0;
+        }
+    }
+
+    fn run_repeat_est(&self) -> usize {
+        let repeat = usize::try_from(self.run_total)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(LZ4_MIN_MATCH);
+        if repeat > 0 {
+            lz4_match_bytes(repeat)
+        } else {
+            0
+        }
+    }
+
+    fn close_run(&mut self) {
+        let extra = u32::try_from(self.run_repeat_est()).unwrap_or(u32::MAX);
+        self.est = self.est.saturating_add(extra);
+        self.run_total = 0;
+    }
+
+    fn push_word_repeated(
+        &mut self,
+        domain: u8,
+        col_idx: usize,
+        word: [u8; LZ4_MIN_MATCH],
+        word_count: usize,
+        recent: &mut [u64; RECENT_SLOTS],
+    ) {
+        if word_count == 0 {
+            return;
+        }
+        let w = u32::from_le_bytes(word);
+        let word_bytes = u32::try_from(LZ4_MIN_MATCH).unwrap_or(4);
+        let lit_now = usize::try_from(self.lit_run).unwrap_or(usize::MAX);
+        let s_probe = lz4_step(lit_now);
+        let s_insert = lz4_step(lit_now.saturating_add(LZ4_MIN_MATCH.saturating_sub(1)));
+        if self.run_total > 0
+            && self.prev_word == w
+            && (self.run_total > word_bytes || s_probe == 1 || word_count > 1)
+        {
+            if self.run_total == word_bytes {
+                self.flush_lit_run();
+            }
+            let add = u32::try_from(word_count.saturating_mul(LZ4_MIN_MATCH)).unwrap_or(u32::MAX);
+            self.run_total = self.run_total.saturating_add(add);
+            return;
+        }
+        self.close_run();
+        let tag = recent_tag(domain, col_idx, self.chunk_index, &word);
+        if recent_probe(recent, tag, LZ4_MIN_MATCH, s_insert, s_probe) {
+            self.flush_lit_run();
+            let cost = u32::try_from(lz4_match_bytes(LZ4_MIN_MATCH)).unwrap_or(u32::MAX);
+            self.est = self.est.saturating_add(cost);
+        } else {
+            self.est = self.est.saturating_add(word_bytes);
+            self.lit_run = self.lit_run.saturating_add(word_bytes);
+        }
+        self.prev_word = w;
+        self.run_total = word_bytes;
+        if let Some(extra_words) = word_count.checked_sub(1).filter(|&n| n > 0) {
+            self.flush_lit_run();
+            let add = u32::try_from(extra_words.saturating_mul(LZ4_MIN_MATCH)).unwrap_or(u32::MAX);
+            self.run_total = self.run_total.saturating_add(add);
+        }
+    }
+
+    fn push_bytes(
+        &mut self,
+        domain: u8,
+        col_idx: usize,
+        bytes: &[u8],
+        recent: &mut [u64; RECENT_SLOTS],
+    ) {
+        for &b in bytes {
+            let idx = usize::from(self.pending_len);
+            if let Some(slot) = self.pending.get_mut(idx) {
+                *slot = b;
+            }
+            self.pending_len = self.pending_len.saturating_add(1);
+            if usize::from(self.pending_len) == LZ4_MIN_MATCH {
+                let word = self.pending;
+                self.pending_len = 0;
+                self.push_word_repeated(domain, col_idx, word, 1, recent);
+            }
+        }
+    }
+
+    fn push_repeated(
+        &mut self,
+        domain: u8,
+        col_idx: usize,
+        bytes: &[u8],
+        count: usize,
+        recent: &mut [u64; RECENT_SLOTS],
+    ) {
+        if bytes.is_empty() || count == 0 {
+            return;
+        }
+        match bytes {
+            [b] => {
+                let mut rem = count;
+                if self.pending_len > 0 {
+                    let need = LZ4_MIN_MATCH.saturating_sub(usize::from(self.pending_len));
+                    let take = need.min(rem);
+                    for _ in 0..take {
+                        self.push_bytes(domain, col_idx, &[*b], recent);
+                    }
+                    rem = rem.saturating_sub(take);
+                }
+                let full_words = rem.checked_div(LZ4_MIN_MATCH).unwrap_or(0);
+                let tail = rem.checked_rem(LZ4_MIN_MATCH).unwrap_or(0);
+                self.push_word_repeated(domain, col_idx, [*b; LZ4_MIN_MATCH], full_words, recent);
+                for _ in 0..tail {
+                    self.push_bytes(domain, col_idx, &[*b], recent);
+                }
+            }
+            [b0, b1] => {
+                let mut rem = count;
+                if rem <= 2 {
+                    for _ in 0..rem {
+                        self.push_bytes(domain, col_idx, bytes, recent);
+                    }
+                    return;
+                }
+                if self.pending_len == 2 || self.pending_len == 3 {
+                    self.push_bytes(domain, col_idx, bytes, recent);
+                    rem = rem.saturating_sub(1);
+                }
+                if self.pending_len == 0 {
+                    let full_words = rem.checked_div(2).unwrap_or(0);
+                    let tail = rem.checked_rem(2).unwrap_or(0);
+                    self.push_word_repeated(
+                        domain,
+                        col_idx,
+                        [*b0, *b1, *b0, *b1],
+                        full_words,
+                        recent,
+                    );
+                    for _ in 0..tail {
+                        self.push_bytes(domain, col_idx, bytes, recent);
+                    }
+                } else {
+                    let pre = rem.min(2);
+                    for _ in 0..pre {
+                        self.push_bytes(domain, col_idx, bytes, recent);
+                    }
+                    rem = rem.saturating_sub(pre);
+                    let full_words = rem.checked_div(2).unwrap_or(0);
+                    let tail = rem.checked_rem(2).unwrap_or(0);
+                    self.push_word_repeated(
+                        domain,
+                        col_idx,
+                        [*b1, *b0, *b1, *b0],
+                        full_words,
+                        recent,
+                    );
+                    for _ in 0..tail {
+                        self.push_bytes(domain, col_idx, bytes, recent);
+                    }
+                }
+            }
+            _ => {
+                if count <= LZ4_MIN_MATCH {
+                    for _ in 0..count {
+                        self.push_bytes(domain, col_idx, bytes, recent);
+                    }
+                } else {
+                    self.push_bytes(domain, col_idx, bytes, recent);
+                    self.close_run();
+                    if self.pending_len > 0 {
+                        let p = u32::from(self.pending_len);
+                        self.est = self.est.saturating_add(p);
+                        self.lit_run = self.lit_run.saturating_add(p);
+                        self.pending_len = 0;
+                    }
+                    self.flush_lit_run();
+                    let repeat_bytes = count.saturating_sub(1).saturating_mul(bytes.len());
+                    let cost = u32::try_from(lz4_match_bytes(repeat_bytes)).unwrap_or(u32::MAX);
+                    self.est = self.est.saturating_add(cost);
+                }
+            }
+        }
+    }
+
+    fn current_est(&self) -> usize {
+        let pending_lits = usize::from(self.pending_len);
+        let tail_lits = usize::try_from(self.lit_run)
+            .unwrap_or(usize::MAX)
+            .saturating_add(pending_lits);
+        usize::try_from(self.est)
+            .unwrap_or(usize::MAX)
+            .saturating_add(self.run_repeat_est())
+            .saturating_add(pending_lits)
+            .saturating_add(lz4_ext_len_bytes(tail_lits))
+    }
+
+    fn reset_next_chunk(&mut self) {
+        let next = self.chunk_index.wrapping_add(1);
+        *self = Self {
+            chunk_index: next,
+            ..Self::default()
+        };
+    }
+}
+
 /// Zero-row-retention streaming size estimator for one column of a [`Packed`] block.
 ///
 /// `Copy` guarantees at compile time that no per-column heap buffers are retained across rows.
@@ -2642,15 +2962,13 @@ struct ColumnSizer {
     st_len: usize,
     val_len: usize,
     staged_rows: usize,
-    st_est: usize,
     val_est: usize,
-    prev_st: u64,
-    st_run_unit: usize,
-    st_run_total: usize,
     prev_val_hash: u64,
     val_run_unit: usize,
     val_run_first_cost: usize,
     val_run_total: usize,
+    st: WordStreamSizer,
+    val_lit_run: u32,
 }
 
 impl ColumnSizer {
@@ -2658,34 +2976,43 @@ impl ColumnSizer {
         (self.st_len, self.val_len)
     }
 
-    fn st_run_est(&self) -> usize {
-        if self.st_run_total == 0 {
-            return 0;
+    fn add_val_lits(&mut self, lits: usize) {
+        let total = usize::try_from(self.val_lit_run)
+            .unwrap_or(usize::MAX)
+            .saturating_add(lits);
+        if let Ok(narrow) = u32::try_from(total) {
+            self.val_lit_run = narrow;
+        } else {
+            self.val_est = self.val_est.saturating_add(lz4_ext_len_bytes(total));
+            self.val_lit_run = 0;
         }
-        let repeat = self.st_run_total.saturating_sub(self.st_run_unit);
-        self.st_run_unit.saturating_add(lz4_match_bytes(repeat))
     }
 
-    fn close_st_run(&mut self) {
-        self.st_est = self.st_est.saturating_add(self.st_run_est());
-        self.st_run_unit = 0;
-        self.st_run_total = 0;
+    fn flush_val_lit_run(&mut self) {
+        if self.val_lit_run > 0 {
+            let lits = usize::try_from(self.val_lit_run).unwrap_or(usize::MAX);
+            self.val_est = self.val_est.saturating_add(lz4_ext_len_bytes(lits));
+            self.val_lit_run = 0;
+        }
     }
 
-    fn push_st_repeated(&mut self, st: u64, st_len: usize, count: usize) {
+    fn push_st_repeated(
+        &mut self,
+        col_idx: usize,
+        st: u64,
+        st_len: usize,
+        count: usize,
+        recent: &mut [u64; RECENT_SLOTS],
+    ) {
         if count == 0 {
             return;
         }
-        let add = st_len.saturating_mul(count);
-        if self.st_run_total > 0 && self.prev_st == st && self.st_run_unit == st_len {
-            self.st_run_total = self.st_run_total.saturating_add(add);
-        } else {
-            self.close_st_run();
-            self.prev_st = st;
-            self.st_run_unit = st_len;
-            self.st_run_total = add;
-        }
-        self.st_len = self.st_len.saturating_add(add);
+        let mut buf = [0u8; 9];
+        let n = write_varint(&mut buf, st);
+        let bytes = buf.get(..n).unwrap_or(&[]);
+        self.st
+            .push_repeated(TAG_DOMAIN_ST, col_idx, bytes, count, recent);
+        self.st_len = self.st_len.saturating_add(st_len.saturating_mul(count));
         self.staged_rows = self.staged_rows.saturating_add(count);
     }
 
@@ -2709,24 +3036,68 @@ impl ColumnSizer {
         self.val_run_total = 0;
     }
 
-    fn push_value(&mut self, st: u64, st_len: usize, val: &[u8]) {
-        self.push_st_repeated(st, st_len, 1);
+    fn push_value(
+        &mut self,
+        col_idx: usize,
+        st: u64,
+        st_len: usize,
+        val: &[u8],
+        recent: &mut [u64; RECENT_SLOTS],
+    ) {
+        self.push_st_repeated(col_idx, st, st_len, 1, recent);
         if val.is_empty() {
             return;
         }
-        let hash = fnv1a64(val);
-        if self.val_run_total > 0 && self.val_run_unit == val.len() && self.prev_val_hash == hash {
-            self.val_run_total = self.val_run_total.saturating_add(val.len());
+        let tag = recent_tag(TAG_DOMAIN_VAL, col_idx, self.st.chunk_index, val);
+        let lit_now = usize::try_from(self.val_lit_run).unwrap_or(usize::MAX);
+        let s_probe = lz4_step(lit_now);
+        let win_span = val.len().min(LZ4_STEP_WINDOW).saturating_sub(1);
+        let s_insert = lz4_step(lit_now.saturating_add(win_span));
+        let adjacent_match = self.val_run_total > 0
+            && self.val_run_unit == val.len()
+            && self.prev_val_hash == tag
+            && (self.val_run_total > self.val_run_unit || {
+                let lit_first = lit_now.saturating_sub(val.len());
+                let s_first = lz4_step(lit_first.saturating_add(win_span));
+                val.len() < LZ4_MIN_MATCH || lz4_match_guaranteed(s_first, s_probe, val.len())
+            });
+        if adjacent_match {
+            let prev_repeat = self.val_run_total.saturating_sub(self.val_run_unit);
+            let next_total = self.val_run_total.saturating_add(val.len());
+            let next_repeat = next_total.saturating_sub(self.val_run_unit);
+            if self.val_run_unit <= LZ4_WINDOW {
+                if next_repeat >= LZ4_MIN_MATCH {
+                    if prev_repeat < LZ4_MIN_MATCH {
+                        self.flush_val_lit_run();
+                    }
+                } else {
+                    self.add_val_lits(val.len());
+                }
+            } else {
+                self.add_val_lits(val.len());
+            }
+            self.val_run_total = next_total;
         } else {
             self.close_val_run();
-            let est = lz4_block_size_est(val);
-            let trailer = LZ4_TOKEN_BYTES.saturating_add(LZ4_LAST_LITERALS);
-            let first_cost = if est < val.len() {
-                est.saturating_sub(trailer)
+            let first_cost = if recent_probe(recent, tag, val.len(), s_insert, s_probe) {
+                if val.len() >= LZ4_MIN_MATCH {
+                    self.flush_val_lit_run();
+                    lz4_match_bytes(val.len())
+                } else {
+                    self.add_val_lits(val.len());
+                    val.len()
+                }
             } else {
-                val.len()
+                let est = lz4_block_size_est(val);
+                if est < val.len() {
+                    self.flush_val_lit_run();
+                    est
+                } else {
+                    self.add_val_lits(val.len());
+                    val.len()
+                }
             };
-            self.prev_val_hash = hash;
+            self.prev_val_hash = tag;
             self.val_run_unit = val.len();
             self.val_run_first_cost = first_cost;
             self.val_run_total = val.len();
@@ -2734,8 +3105,8 @@ impl ColumnSizer {
         self.val_len = self.val_len.saturating_add(val.len());
     }
 
-    fn push_nulls(&mut self, count: usize) {
-        self.push_st_repeated(0, 1, count);
+    fn push_nulls(&mut self, col_idx: usize, count: usize, recent: &mut [u64; RECENT_SLOTS]) {
+        self.push_st_repeated(col_idx, 0, 1, count, recent);
     }
 
     fn current_chunk_resident(&self) -> usize {
@@ -2747,14 +3118,32 @@ impl ColumnSizer {
         if u32::try_from(raw_len).is_err() {
             return CHUNK_HEAD.saturating_add(raw_len);
         }
-        let est_st = self.st_est.saturating_add(self.st_run_est());
-        let est_val = self.val_est.saturating_add(self.val_run_est());
+        let est_st = self.st.current_est();
+        let est_val = self
+            .val_est
+            .saturating_add(self.val_run_est())
+            .saturating_add(lz4_ext_len_bytes(
+                usize::try_from(self.val_lit_run).unwrap_or(usize::MAX),
+            ));
+        let tail = if self.val_len > 0 {
+            if self.val_run_unit <= LZ4_WINDOW
+                && self.val_run_total.saturating_sub(self.val_run_unit) >= LZ4_MFLIMIT
+            {
+                LZ4_END_OFFSET
+            } else {
+                LZ4_MFLIMIT
+            }
+        } else if usize::try_from(self.st.run_total).unwrap_or(0) > LZ4_MFLIMIT {
+            LZ4_END_OFFSET
+        } else {
+            LZ4_MFLIMIT
+        };
         let est_lz4 = LZ4_SIZE_PREFIX
             .saturating_add(leb)
             .saturating_add(est_st)
             .saturating_add(est_val)
             .saturating_add(LZ4_TOKEN_BYTES)
-            .saturating_add(LZ4_LAST_LITERALS);
+            .saturating_add(tail);
         CHUNK_HEAD.saturating_add(raw_len.min(est_lz4))
     }
 
@@ -2763,7 +3152,9 @@ impl ColumnSizer {
             return 0;
         }
         let res = self.current_chunk_resident();
-        *self = Self::default();
+        let mut next = Self::default();
+        next.st.chunk_index = self.st.chunk_index.wrapping_add(1);
+        *self = next;
         res
     }
 }
@@ -2772,42 +3163,20 @@ impl ColumnSizer {
 #[derive(Clone, Copy, Default)]
 struct AritySizer {
     staged_len: usize,
-    est: usize,
-    prev_arity: usize,
-    run_unit: usize,
-    run_total: usize,
+    stream: WordStreamSizer,
 }
 
 impl AritySizer {
-    fn run_est(&self) -> usize {
-        if self.run_total == 0 {
-            return 0;
-        }
-        let repeat = self.run_total.saturating_sub(self.run_unit);
-        self.run_unit.saturating_add(lz4_match_bytes(repeat))
-    }
-
-    fn close_run(&mut self) {
-        self.est = self.est.saturating_add(self.run_est());
-        self.run_unit = 0;
-        self.run_total = 0;
-    }
-
-    fn push_repeated(&mut self, arity: usize, count: usize) {
+    fn push_repeated(&mut self, arity: usize, count: usize, recent: &mut [u64; RECENT_SLOTS]) {
         if count == 0 {
             return;
         }
-        let unit = leb_len(arity);
-        let add = unit.saturating_mul(count);
-        if self.run_total > 0 && self.prev_arity == arity && self.run_unit == unit {
-            self.run_total = self.run_total.saturating_add(add);
-        } else {
-            self.close_run();
-            self.prev_arity = arity;
-            self.run_unit = unit;
-            self.run_total = add;
-        }
-        self.staged_len = self.staged_len.saturating_add(add);
+        let mut buf = [0u8; 10];
+        let unit = encode_leb(arity, &mut buf);
+        let bytes = buf.get(..unit).unwrap_or(&[]);
+        self.stream
+            .push_repeated(TAG_DOMAIN_ARITY, 0, bytes, count, recent);
+        self.staged_len = self.staged_len.saturating_add(unit.saturating_mul(count));
     }
 
     fn current_chunk_resident(&self) -> usize {
@@ -2817,11 +3186,15 @@ impl AritySizer {
         if u32::try_from(self.staged_len).is_err() {
             return CHUNK_HEAD.saturating_add(self.staged_len);
         }
+        let tail = if usize::try_from(self.stream.run_total).unwrap_or(0) > LZ4_MFLIMIT {
+            LZ4_END_OFFSET
+        } else {
+            LZ4_MFLIMIT
+        };
         let est_lz4 = LZ4_SIZE_PREFIX
-            .saturating_add(self.est)
-            .saturating_add(self.run_est())
+            .saturating_add(self.stream.current_est())
             .saturating_add(LZ4_TOKEN_BYTES)
-            .saturating_add(LZ4_LAST_LITERALS);
+            .saturating_add(tail);
         CHUNK_HEAD.saturating_add(self.staged_len.min(est_lz4))
     }
 
@@ -2830,7 +3203,8 @@ impl AritySizer {
             return 0;
         }
         let res = self.current_chunk_resident();
-        *self = Self::default();
+        self.staged_len = 0;
+        self.stream.reset_next_chunk();
         res
     }
 }
@@ -2854,6 +3228,7 @@ struct PackedSizer {
     restarts: usize,
     payload: SizePayload,
     peak_step: usize,
+    recent: [u64; RECENT_SLOTS],
 }
 
 impl Default for PackedSizer {
@@ -2870,6 +3245,7 @@ impl Default for PackedSizer {
                 opaque_equiv: 0,
             },
             peak_step: 0,
+            recent: [0u64; RECENT_SLOTS],
         }
     }
 }
@@ -2938,18 +3314,24 @@ impl PackedSizer {
                     if columns.len() < k {
                         columns.reserve_exact(k.saturating_sub(columns.len()));
                         while columns.len() < k {
+                            let col_idx = columns.len();
                             let mut col = ColumnSizer::default();
-                            col.push_nulls(n);
+                            col.push_nulls(col_idx, n, &mut self.recent);
                             columns.push(col);
                         }
                     }
                     for_each_canonical_field(row, |c, st, st_len, val| {
                         if let Some(col) = columns.get_mut(c) {
-                            col.push_value(st, st_len, val);
+                            col.push_value(c, st, st_len, val, &mut self.recent);
                         }
                     });
-                    for col in columns.get_mut(k..).unwrap_or(&mut []) {
-                        col.push_nulls(1);
+                    for (offset, col) in columns
+                        .get_mut(k..)
+                        .unwrap_or(&mut [])
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        col.push_nulls(k.saturating_add(offset), 1, &mut self.recent);
                     }
                     if n == 0 {
                         *uniform_arity = Some(k);
@@ -2957,11 +3339,11 @@ impl PackedSizer {
                         match *uniform_arity {
                             Some(u) if u != k => {
                                 *uniform_arity = None;
-                                arities.push_repeated(u, n);
-                                arities.push_repeated(k, 1);
+                                arities.push_repeated(u, n, &mut self.recent);
+                                arities.push_repeated(k, 1, &mut self.recent);
                             }
                             Some(_) => {}
-                            None => arities.push_repeated(k, 1),
+                            None => arities.push_repeated(k, 1, &mut self.recent),
                         }
                     }
                     for col in columns.iter_mut() {
@@ -5665,15 +6047,15 @@ mod tests {
             Packed::make(&zero_col).unwrap().resident()
         );
 
-        // 1. Exact `staging.rs size` shape: 8 columns × 8,000 B blobs across 3 rows (and extended
-        // to 16 rows). None of the 8 columns reaches `LZ4_WINDOW` on rows 0..3, yet retained heap
-        // across rows must stay `O(columns)` (`<= 2 KiB`), never buffering 64–256 KiB of row data.
+        // 1. Exact `staging.rs size` shape: 8 columns × 8,000 B blobs across 16 rows (crossing
+        // row 9's first `LZ4_WINDOW` rollover). Retained heap across every row before and after
+        // rollover must stay `O(columns)` (`<= 2 KiB`), never buffering 64–256 KiB of row data.
         let wide_values = vec![Value::from_blob(vec![42u8; 8_000]); 8];
         let wide_rec = ImmutableRecord::from_values(wide_values.iter(), wide_values.len())
             .unwrap()
             .get_payload()
             .to_vec();
-        let wide_rows: Rowset = (1u8..=3).map(|i| (vec![i], wide_rec.clone())).collect();
+        let wide_rows: Rowset = (1u8..=16).map(|i| (vec![i], wide_rec.clone())).collect();
         let mut sizer = PackedSizer::default();
         for (idx, (k, v)) in wide_rows.iter().enumerate() {
             sizer.push(k, v);
@@ -5686,7 +6068,7 @@ mod tests {
         let wide_est = sizer.finish();
         let (wide_sized, wide_read) = sized::<Packed>(&wide_rows).unwrap();
         assert_eq!(wide_sized, wide_est);
-        assert_eq!(wide_read.rows, 3);
+        assert_eq!(wide_read.rows, 16);
         assert!(
             wide_sized >= 64_000,
             "single-row peak on 8×8000 B row must be >= 64,000 B, got {wide_sized}"
@@ -5796,5 +6178,385 @@ mod tests {
         let mixed_est = mixed_sizer.finish();
         let mixed_actual = Packed::make(&mixed).unwrap().resident();
         assert_eq!(mixed_est, mixed_actual);
+    }
+
+    /// W3C-2d R5 (AC-CB.2.2, T-CB.2.1, `shipping_rebuy`, alternating arities): non-adjacent
+    /// cross-row repeats within an `LZ4_WINDOW` chunk must be recognized without retaining row
+    /// buffers, so a refused copy on alternating shipping descriptions resumes within feasible
+    /// room and alternating variable-arity streams do not inflate by an uncompressed chunk.
+    #[test]
+    fn w3c2d_r5_cross_row_repeats_resume_and_size_alternating_arities() {
+        use crate::io::MemoryIO;
+        use crate::storage::versioned::{
+            columns_sql::Rebuy,
+            memory::{Capped, Source},
+        };
+        use crate::types::{ImmutableRecord, Value};
+        use crate::{ConnectOpts, Connection, Database, SqliteDialect};
+
+        let run_sum = |c: &Arc<Connection>| {
+            let mut rows = 0usize;
+            let mut stmt = c.prepare("SELECT SUM(id) FROM t").unwrap();
+            stmt.run_with_row_callback(|row| {
+                let values: Vec<_> = row.get_values().cloned().collect();
+                assert_eq!(values, vec![Value::from_i64(2_000 * 2_001 / 2)]);
+                rows += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rows, 1);
+        };
+        let setup_shipping = || {
+            let budget = Arc::new(Capped::new(1 << 30));
+            let db = Database::open_file(
+                Arc::new(MemoryIO::new()),
+                ":memory:",
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            let c = db
+                .connect(
+                    ConnectOpts::new()
+                        .with_versioned_storage()
+                        .with_memory(budget.clone()),
+                )
+                .unwrap();
+            c.versioned_storage().unwrap().set_copy_rebuy(Rebuy::Room);
+            c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT) COLUMNAR")
+                .unwrap();
+            c.execute(
+                "INSERT INTO t SELECT value, CASE value % 2
+                    WHEN 0 THEN 'Standard shipping order, dispatched from the central warehouse with tracking included and delivery confirmation by email.'
+                    ELSE 'Express shipping order, dispatched from the regional warehouse with tracking included and delivery confirmation by email.'
+                 END FROM generate_series(1, 2000)",
+            )
+            .unwrap();
+            (db, c, budget)
+        };
+        let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            let now = budget.room().unwrap();
+            if now > free {
+                budget.take("other use", now - free).unwrap();
+                *outstanding += now - free;
+            } else {
+                let refund = (*outstanding).min(free - now);
+                budget.give(refund);
+                *outstanding -= refund;
+            }
+        };
+
+        // 1. SQL `shipping_rebuy`: refused copy resumes at 128 KiB free where fresh build succeeds.
+        let (_cdb, control, cb) = setup_shipping();
+        let (_tdb, test, tb) = setup_shipping();
+        let sc = control.versioned_storage().unwrap();
+        let st = test.versioned_storage().unwrap();
+        let mut normal = 0u64;
+        let mut tight = 0u64;
+        run_sum(&control);
+        run_sum(&test);
+        limit_room(&tb, &mut tight, 1_000);
+        run_sum(&test);
+        let waiting = st.copy_waiting();
+        assert_eq!(waiting.len(), 1);
+        let room = 128 * 1024;
+        limit_room(&cb, &mut normal, room);
+        run_sum(&control);
+        let built = sc.copy_held();
+        assert!(built.0 > 0);
+        assert!(
+            waiting[0].bytes >= built.0 && waiting[0].bytes <= room,
+            "alternating shipping waiting_bytes={} outside [built={}, room={room}]",
+            waiting[0].bytes,
+            built.0
+        );
+        limit_room(&tb, &mut tight, room);
+        let rebuys_before = st.copy_counts().rebuys;
+        for _ in 0..3 {
+            run_sum(&test);
+        }
+        let resumed = st.copy_counts().rebuys - rebuys_before;
+        assert!(
+            resumed > 0 && st.copy_waiting().is_empty(),
+            "refused copy failed to resume at {room} B free: resumed={resumed}, waiting={:?}",
+            st.copy_waiting()
+        );
+        assert_eq!(st.copy_held(), built);
+
+        // 2. Alternating 1-byte arities across `LZ4_WINDOW` (65,535 rows): bounded near resident.
+        let r1 = ImmutableRecord::from_values([Value::from_i64(1)].iter(), 1)
+            .unwrap()
+            .get_payload()
+            .to_vec();
+        let r2 = ImmutableRecord::from_values([Value::from_i64(1), Value::from_i64(2)].iter(), 2)
+            .unwrap()
+            .get_payload()
+            .to_vec();
+        let alt_rows: Rowset = (0..LZ4_WINDOW)
+            .map(|i| {
+                let key = (i as u32).to_be_bytes().to_vec();
+                let rec = if i % 2 == 0 { r1.clone() } else { r2.clone() };
+                (key, rec)
+            })
+            .collect();
+        let alt_actual = Packed::make(&alt_rows).unwrap().resident();
+        let (alt_est, alt_read) = sized::<Packed>(&alt_rows).unwrap();
+        assert_eq!(alt_read.rows, as_u64(LZ4_WINDOW));
+        assert!(
+            alt_est >= alt_actual && alt_est <= alt_actual + 4_096,
+            "alternating-arity estimate {alt_est} drifted from actual {alt_actual}"
+        );
+
+        // 3. Period-8 distinct 120-byte strings across 2,000 rows: recognized as repeated matches.
+        let pool: Vec<Vec<u8>> = (0..8u8)
+            .map(|k| {
+                let mut s = format!("carrier-route-{k:02}-");
+                while s.len() < 120 {
+                    s.push((b'a' + ((k + s.len() as u8) % 26)) as char);
+                }
+                s.truncate(120);
+                ImmutableRecord::from_values([Value::from_text(s)].iter(), 1)
+                    .unwrap()
+                    .get_payload()
+                    .to_vec()
+            })
+            .collect();
+        let p8_rows: Rowset = (0..2_000u32)
+            .map(|i| (i.to_be_bytes().to_vec(), pool[(i as usize) % 8].clone()))
+            .collect();
+        let p8_actual = Packed::make(&p8_rows).unwrap().resident();
+        let p8_est = sized::<Packed>(&p8_rows).unwrap().0;
+        assert!(
+            p8_est >= p8_actual && p8_est <= 64 * 1024,
+            "period-8 estimate {p8_est} outside [actual={p8_actual}, 65536]"
+        );
+    }
+
+    /// W3C-2d R5 (AC-CB.2.2, `sensor_room`, `resident_bound`): `sized::<Packed>` must never
+    /// underestimate `Packed::make().resident()`, so `Rebuy::Room` spends zero scan rows when
+    /// available room is 1 byte below the finished copy's resident size.
+    #[test]
+    fn w3c2d_r5_sized_never_underestimates_resident_or_wakes_early() {
+        use crate::io::MemoryIO;
+        use crate::storage::versioned::{
+            columns_sql::Rebuy,
+            memory::{Capped, Source},
+        };
+        use crate::types::{ImmutableRecord, Value};
+        use crate::{ConnectOpts, Connection, Database, SqliteDialect};
+
+        let make_sensor_packet = |state: &mut u64, n: u64| {
+            let mut channel = Vec::with_capacity(64);
+            for _ in 0..8 {
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                channel.extend_from_slice(&state.to_le_bytes());
+            }
+            let mut packet = Vec::with_capacity(136);
+            packet.extend_from_slice(&channel);
+            packet.extend_from_slice(&channel);
+            packet.extend_from_slice(&n.to_le_bytes());
+            packet
+        };
+
+        // 1. Public `Block::sized` bound on the 2,000-row sensor fixture (`resident_bound`).
+        let mut state = 17u64;
+        let sensor_rows: Rowset = (0..2_000u64)
+            .map(|n| {
+                let packet = make_sensor_packet(&mut state, n);
+                let rec = ImmutableRecord::from_values([Value::from_blob(packet)].iter(), 1)
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                (n.to_be_bytes().to_vec(), rec)
+            })
+            .collect();
+        let (sensor_est, sensor_read) = sized::<Packed>(&sensor_rows).unwrap();
+        let sensor_actual = Packed::make(&sensor_rows).unwrap().resident();
+        assert_eq!(sensor_read.rows, 2_000);
+        assert!(
+            sensor_est >= sensor_actual,
+            "sensor_est {sensor_est} < sensor_actual {sensor_actual}"
+        );
+
+        // 2. Edge cases: short random 8-byte ints under compressible `st_buf` AND
+        // `(8B random, 8B random, 100B repeated)` triples crossing LZ4's 15-byte literal nibble.
+        let mut rng = 0x1234_5678_9abc_def1u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let short_ints: Rowset = (0..2_000u64)
+            .map(|n| {
+                let v = i64::from_le_bytes(next_u64().to_le_bytes());
+                let rec = ImmutableRecord::from_values([Value::from_i64(v)].iter(), 1)
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                (n.to_be_bytes().to_vec(), rec)
+            })
+            .collect();
+        let short_est = sized::<Packed>(&short_ints).unwrap().0;
+        let short_actual = Packed::make(&short_ints).unwrap().resident();
+        assert!(
+            short_est >= short_actual,
+            "short random ints est {short_est} < actual {short_actual}"
+        );
+
+        let repeated_block = vec![b'Z'; 100];
+        let triple_rows: Rowset = (0..1_500u64)
+            .map(|n| {
+                let payload = if n % 3 == 2 {
+                    repeated_block.clone()
+                } else {
+                    next_u64().to_le_bytes().to_vec()
+                };
+                let rec = ImmutableRecord::from_values([Value::from_blob(payload)].iter(), 1)
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                (n.to_be_bytes().to_vec(), rec)
+            })
+            .collect();
+        let triple_est = sized::<Packed>(&triple_rows).unwrap().0;
+        let triple_actual = Packed::make(&triple_rows).unwrap().resident();
+        assert!(
+            triple_est >= triple_actual,
+            "mixed literal/match triple est {triple_est} < actual {triple_actual}"
+        );
+
+        // Reverse-order distinct random blobs where `lz4_flex`'s non-match step acceleration
+        // misses late entries: estimator must not assume matches `lz4_flex` cannot guarantee.
+        for &(k, len) in &[(10usize, 128usize), (400, 64)] {
+            let pool: Vec<Vec<u8>> = (0..k)
+                .map(|_| {
+                    let mut b = Vec::with_capacity(len);
+                    while b.len() < len {
+                        b.extend_from_slice(&next_u64().to_le_bytes());
+                    }
+                    b.truncate(len);
+                    ImmutableRecord::from_values([Value::from_blob(b)].iter(), 1)
+                        .unwrap()
+                        .get_payload()
+                        .to_vec()
+                })
+                .collect();
+            let rev_rows: Rowset = (0..k)
+                .map(|i| ((i as u32).to_be_bytes().to_vec(), pool[i].clone()))
+                .chain((0..k).map(|i| {
+                    (
+                        ((k + i) as u32).to_be_bytes().to_vec(),
+                        pool[k - 1 - i].clone(),
+                    )
+                }))
+                .collect();
+            let rev_est = sized::<Packed>(&rev_rows).unwrap().0;
+            let rev_actual = Packed::make(&rev_rows).unwrap().resident();
+            assert!(
+                rev_est >= rev_actual,
+                "reverse-order (k={k}, len={len}) est {rev_est} < actual {rev_actual}"
+            );
+        }
+
+        // 3. Full SQL `sensor_room`: at `room = control_final_bytes - 1`, zero resume & zero rows.
+        let run_sum = |c: &Arc<Connection>| {
+            let mut rows = 0usize;
+            let mut stmt = c.prepare("SELECT SUM(id) FROM t").unwrap();
+            stmt.run_with_row_callback(|row| {
+                let values: Vec<_> = row.get_values().cloned().collect();
+                assert_eq!(values, vec![Value::from_i64(2_000 * 2_001 / 2)]);
+                rows += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rows, 1);
+        };
+        let setup_sensor = || {
+            let budget = Arc::new(Capped::new(1 << 30));
+            let db = Database::open_file(
+                Arc::new(MemoryIO::new()),
+                ":memory:",
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            let c = db
+                .connect(
+                    ConnectOpts::new()
+                        .with_versioned_storage()
+                        .with_memory(budget.clone()),
+                )
+                .unwrap();
+            c.versioned_storage().unwrap().set_copy_rebuy(Rebuy::Room);
+            c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB) COLUMNAR")
+                .unwrap();
+            c.execute("BEGIN").unwrap();
+            let mut st = 17u64;
+            for n in 1..=2_000u64 {
+                let packet = make_sensor_packet(&mut st, n);
+                let mut insert = c.prepare("INSERT INTO t(id,body) VALUES (?1,?2)").unwrap();
+                insert
+                    .bind_at(
+                        std::num::NonZeroUsize::new(1).unwrap(),
+                        Value::from_i64(n as i64),
+                    )
+                    .unwrap();
+                insert
+                    .bind_at(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                        Value::from_blob(packet),
+                    )
+                    .unwrap();
+                insert.run_with_row_callback(|_| Ok(())).unwrap();
+            }
+            c.execute("COMMIT").unwrap();
+            (db, c, budget)
+        };
+        let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            let now = budget.room().unwrap();
+            if now > free {
+                budget.take("other use", now - free).unwrap();
+                *outstanding += now - free;
+            } else {
+                let refund = (*outstanding).min(free - now);
+                budget.give(refund);
+                *outstanding -= refund;
+            }
+        };
+
+        let (_cdb, control, _cb) = setup_sensor();
+        let (_tdb, test, tb) = setup_sensor();
+        let sc = control.versioned_storage().unwrap();
+        let st = test.versioned_storage().unwrap();
+        let mut tight = 0u64;
+        run_sum(&control);
+        run_sum(&test);
+        limit_room(&tb, &mut tight, 1_000);
+        run_sum(&test);
+        assert_eq!(st.copy_waiting().len(), 1);
+        run_sum(&control);
+        let built = sc.copy_held();
+        assert!(built.0 > 0);
+        let room = built.0 - 1;
+        limit_room(&tb, &mut tight, room);
+        let before = st.copy_counts();
+        run_sum(&test);
+        let after = st.copy_counts();
+        assert_eq!(
+            after.resumed, before.resumed,
+            "waiting copy woke prematurely at {room} B (1 B below control's {})",
+            built.0
+        );
+        assert_eq!(
+            after.rebuy_rows,
+            before.rebuy_rows,
+            "premature retry scanned {} rows at {room} B",
+            after.rebuy_rows - before.rebuy_rows
+        );
+        limit_room(&tb, &mut tight, 1024 * 1024);
+        run_sum(&test);
+        assert!(st.copy_waiting().is_empty());
+        assert_eq!(st.copy_held(), built);
     }
 }
