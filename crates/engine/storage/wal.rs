@@ -13556,6 +13556,75 @@ pub mod test {
         }
     }
 
+    /// W3E-2 D1 (decisions 20, 27 and 45; AC-MB.1.2, CLAUDE.md §2): a page rewritten many times
+    /// with no checkpoint keeps one image in the shared pages, and a read on an older snapshot
+    /// still reads that snapshot's bytes. Do, on each page path: pages shared in a pool of our
+    /// own; row 1 'v0' in table t's page; a read begun on table a alone, its snapshot set before
+    /// any update; then 200 commits each setting row 1 anew, a third connection reading row 1
+    /// after each, so each new version is read in. Expect: what the pool keeps after the 200th is
+    /// what it kept after the first (no superseded image left, no checkpoint run); the old read
+    /// counts row 1 as 'v0' and not as the last value; a read begun after counts the last value.
+    #[test]
+    fn w3e2_a_rewritten_page_keeps_one_shared_image_and_an_older_snapshot_reads_its_own() {
+        use crate::storage::pager::PagePath;
+        use crate::storage::shared_pages::SharedPages;
+        const UPDATES: u32 = 200;
+        for path in [PagePath::Today, PagePath::Plain] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("rewrite.db");
+            let io = shared_wal_test_io();
+            let db =
+                Database::open_file(io, file.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
+            let pool = Arc::new(SharedPages::new(4096));
+            db.share_pages_in(&pool).unwrap();
+            let writer = db.connect(ConnectOpts::new()).unwrap();
+            for sql in [
+                "pragma wal_autocheckpoint=0",
+                "create table a(x)",
+                "insert into a values(0)",
+                "create table t(id integer primary key, v text)",
+                "insert into t values(1, 'v0')",
+            ] {
+                writer.execute(sql).unwrap();
+            }
+            let old = db.connect(ConnectOpts::new()).unwrap();
+            old.pager.load().set_page_path(path);
+            old.execute("begin").unwrap();
+            assert_eq!(count_rows(&old, "a"), 1);
+            let other = db.connect(ConnectOpts::new()).unwrap();
+            other.pager.load().set_page_path(path);
+            let mut kept_after_first = None;
+            for n in 1..=UPDATES {
+                writer
+                    .execute(format!("update t set v = 'v{n}' where id = 1"))
+                    .unwrap();
+                assert_eq!(count_rows(&other, &format!("t where v = 'v{n}'")), 1);
+                let kept = (pool.len(), pool.bytes());
+                assert!(kept.0 > 0, "{path:?}: the pool keeps what was read");
+                match kept_after_first {
+                    None => kept_after_first = Some(kept),
+                    Some(first) => assert!(
+                        kept.0 <= first.0 && kept.1 <= first.1,
+                        "{path:?}: after commit {n} the pool keeps {kept:?}, after the first {first:?}"
+                    ),
+                }
+            }
+            assert_eq!(count_rows(&old, "t where v = 'v0'"), 1, "{path:?}");
+            assert_eq!(
+                count_rows(&old, &format!("t where v = 'v{UPDATES}'")),
+                0,
+                "{path:?}"
+            );
+            old.execute("commit").unwrap();
+            assert_eq!(
+                count_rows(&old, &format!("t where v = 'v{UPDATES}'")),
+                1,
+                "{path:?}"
+            );
+            assert_eq!(count_rows(&old, "t where v = 'v0'"), 0, "{path:?}");
+        }
+    }
+
     #[test]
     fn test_in_process_coordination_transaction_guards() {
         let (shared, _wal) = make_test_wal();
