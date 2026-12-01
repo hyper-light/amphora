@@ -587,6 +587,34 @@ impl Granule {
         )
     }
 
+    /// It with the columns `other`, a granule of the same rows, decoded that it didn't.
+    fn widened(&self, other: &Granule) -> Granule {
+        let pick = |mine: &[Option<Vector>], theirs: &[Option<Vector>], c: usize| {
+            mine.get(c)
+                .cloned()
+                .flatten()
+                .or_else(|| theirs.get(c).cloned().flatten())
+        };
+        let width = self.columns.len().max(other.columns.len());
+        let summary = |c: usize| {
+            self.summaries
+                .get(c)
+                .cloned()
+                .flatten()
+                .or_else(|| other.summaries.get(c).cloned().flatten())
+        };
+        Granule {
+            first: self.first.clone(),
+            last: self.last.clone(),
+            rows: self.rows,
+            keys: self.keys.clone(),
+            columns: (0..width)
+                .map(|c| pick(&self.columns, &other.columns, c))
+                .collect(),
+            summaries: (0..width).map(summary).collect(),
+        }
+    }
+
     /// Whether every `wanted` column its rows reach is decoded.
     pub fn covers(&self, wanted: &Wanted) -> bool {
         wanted
@@ -5082,35 +5110,53 @@ impl Cache {
     /// as the copy lets a generation go ([`Columns::release`], a rebuild), so a retired
     /// generation's decoded blocks go with it rather than at the next granule kept.
     pub fn keep_live<B: Block>(&self, copy: &Columns<B>) {
-        let live = copy.live();
-        self.retain(&mut self.slots.lock(), &live);
+        let mut live = copy.live();
+        let mut slots = self.slots.lock();
+        // Generation ids only grow ([`super::next_generation`]): one newer than every generation
+        // `live` named was made after it was read, so it is kept too.
+        let newest = live.iter().copied().max();
+        live.extend(
+            slots
+                .iter()
+                .map(|(m, _)| *m)
+                .filter(|m| newest.is_some_and(|n| *m > n)),
+        );
+        self.retain(&mut slots, &live);
     }
 
     /// Keeps `g` as generation `made`'s block `j` (of `blocks`), dropping generations no longer
-    /// `live` first (their bytes given back); false when its memory source refuses its bytes, and
-    /// it isn't kept.
+    /// `live` first (their bytes given back). A granule of the block kept already holds its
+    /// columns and `g`'s, so readers widening it at once each add theirs; only the bytes it grows
+    /// by are taken from the memory source, so widening never holds both. False when the source
+    /// refuses those bytes, and the granule kept stays as it was.
     fn put(&self, made: u64, live: &[u64], blocks: usize, j: usize, g: Arc<Granule>) -> bool {
         let mut slots = self.slots.lock();
         self.retain(&mut slots, live);
-        let bytes = g.resident();
-        if self.room.take(CACHE, as_u64(bytes)).is_err() {
-            return false;
-        }
         if !slots.iter().any(|(m, _)| *m == made) {
             slots.push((made, vec![None; blocks]));
         }
-        let given = match slots
+        let Some(slot) = slots
             .iter_mut()
             .find(|(m, _)| *m == made)
             .and_then(|(_, gs)| gs.get_mut(j))
-        {
-            Some(slot) => slot.replace(g).map_or(0, |old| old.resident()),
+        else {
             // No such block: nothing kept.
-            None => bytes,
+            return true;
         };
-        if given > 0 {
-            self.room.give(as_u64(given));
+        let (keep, had) = match slot.as_ref() {
+            Some(old) if old.covers(&g.decoded()) => return true,
+            Some(old) => (Arc::new(old.widened(&g)), old.resident()),
+            None => (g, 0),
+        };
+        let bytes = keep.resident();
+        if let Some(more) = bytes.checked_sub(had).filter(|n| *n > 0) {
+            if self.room.take(CACHE, as_u64(more)).is_err() {
+                return false;
+            }
+        } else if let Some(less) = had.checked_sub(bytes).filter(|n| *n > 0) {
+            self.room.give(as_u64(less));
         }
+        *slot = Some(keep);
         true
     }
 
@@ -7446,5 +7492,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Sixteen rows of four integer columns, as records.
+    fn four_column_rows() -> Vec<(Vec<u8>, Vec<u8>)> {
+        (0..16i64)
+            .map(|k| {
+                let values = [int(k), int(k * 10), int(k * 100), int(k * 1000)];
+                let record = ImmutableRecord::from_values(values.iter(), values.len())
+                    .unwrap()
+                    .get_payload()
+                    .to_vec();
+                (k.to_be_bytes().to_vec(), record)
+            })
+            .collect()
+    }
+
+    /// W3C-2a r8, CLAUDE.md §2: a cache whose source has room for one block's granule with
+    /// columns 0 and 1 decoded, kept with column 0 first, then with columns 0 and 1. Expect: the
+    /// wider one kept, its bytes all the source holds: widening takes only what it grows by.
+    #[test]
+    fn w3c2a_widening_a_kept_granule_takes_only_the_bytes_it_grows_by() {
+        let rows = four_column_rows();
+        let narrow = Granule::build(&rows, &Records, &Wanted::of([0])).unwrap();
+        let wide = Granule::build(&rows, &Records, &Wanted::of([0, 1])).unwrap();
+        let room = Arc::new(crate::storage::versioned::memory::Capped::new(as_u64(
+            wide.resident(),
+        )));
+        let cache = Cache::new(room.clone());
+        assert!(cache.put(1, &[1], 1, 0, Arc::new(narrow)));
+        assert!(cache.put(1, &[1], 1, 0, Arc::new(wide)));
+        assert!(cache.get(1, 0).unwrap().covers(&Wanted::of([0, 1])));
+        assert_eq!(room.held(), as_u64(cache.resident()));
+    }
+
+    /// W3C-2a r8, CLAUDE.md §3: two readers widening one kept granule, one with columns 0 and 2,
+    /// the other with 1 and 3. Expect: the granule kept has all four, each as the rows hold it,
+    /// and the source holds exactly its bytes: neither reader's columns are dropped.
+    #[test]
+    fn w3c2a_readers_widening_one_granule_each_keep_their_columns() {
+        let rows = four_column_rows();
+        let all = Granule::build(&rows, &Records, &Wanted::of(0..4)).unwrap();
+        let room = Arc::new(crate::storage::versioned::memory::Capped::new(u64::MAX));
+        let cache = Cache::new(room.clone());
+        for wanted in [[0, 2], [1, 3]] {
+            let g = Granule::build(&rows, &Records, &Wanted::of(wanted)).unwrap();
+            assert!(cache.put(1, &[1], 1, 0, Arc::new(g)));
+        }
+        let kept = cache.get(1, 0).unwrap();
+        for c in 0..4 {
+            assert_eq!(kept.column(c), all.column(c), "column {c}");
+            assert_eq!(kept.summary(c), all.summary(c), "column {c}");
+        }
+        assert_eq!(room.held(), as_u64(cache.resident()));
     }
 }

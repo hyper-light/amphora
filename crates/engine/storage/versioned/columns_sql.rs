@@ -1259,13 +1259,22 @@ fn rebuild(
     let rows = At { db, snap, tree };
     let start = clock();
     // Each row's bytes granted before it is kept (AC-CB.1.1); refused, the copy is let go,
-    // expecting the generation these rows make, sized by a read that keeps none of them.
+    // expecting the generation these rows make, sized by a read that keeps none of them. That
+    // read refused for memory too, it expects the piece the build was refused at least: the
+    // statement that asked has its answer from the rows either way.
     let read = match copy.columns.rebuild(snap.start, &rows, tick(base)) {
         Ok(read) => read,
-        Err(refused @ LimboError::MemoryBudget(_)) => {
-            let (wants, read) = sized::<Packed>(&rows)?;
-            copies.read_for_build(tree, read.rows, read.bytes);
-            return copies.let_go(db, tree, refused, as_u64(wants));
+        Err(LimboError::MemoryBudget(full)) => {
+            let asked = full.asked;
+            let expected = match sized::<Packed>(&rows) {
+                Ok((wants, read)) => {
+                    copies.read_for_build(tree, read.rows, read.bytes);
+                    as_u64(wants)
+                }
+                Err(LimboError::MemoryBudget(_)) => asked,
+                Err(other) => return Err(other),
+            };
+            return copies.let_go(db, tree, LimboError::MemoryBudget(full), expected);
         }
         Err(other) => return Err(other),
     };

@@ -1135,8 +1135,8 @@ impl Database {
     /// once it ends ([`Pool::settle`]), and one CLOCK pass ([`Pool::reclaim`]) lets go of the clean
     /// pages no one touched since the pass the last checkpoint ran. A commit finding a checkpoint
     /// under way leaves it to that one. The commit stands whatever the checkpoint does: a refused
-    /// one is reported; a failed one leaves the database making nothing more durable until it is
-    /// reopened, as [`Database::checkpoint`]'s does.
+    /// one is reported and the next commit due runs it again; a failed one leaves the database
+    /// making nothing more durable until it is reopened, as [`Database::checkpoint`]'s does.
     fn checkpoint_when_due(&self) {
         let due = || {
             let at_least = data_bytes(1).unwrap_or(u64::MAX);
@@ -1337,7 +1337,11 @@ impl Database {
         self.checkpoint_locked(&mut self.last.lock())
     }
 
-    /// [`Database::checkpoint`], its sequence number `last` held.
+    /// [`Database::checkpoint`], its sequence number `last` held. A checkpoint refused before
+    /// anything a recovery reads changed leaves the database as it was, its sequence number
+    /// unused (the journal file it names still the next one's), and the next checkpoint copies
+    /// what this one would have ([`Pool::copy_owed`]); one that failed past that point may have
+    /// left the data file part written, so nothing more is made durable until reopened.
     fn checkpoint_locked(&self, last: &mut u64) -> Result<Ts> {
         self.redo.usable()?;
         if self.v.root_slots() > HEADER_ROOT_SLOTS {
@@ -1349,49 +1353,76 @@ impl Database {
                 *last = seq;
                 Ok(ts)
             }
-            Err(e) => {
-                // The pages it took as copied may not have reached the file.
+            Err(Unfinished::Refused(e)) => Err(e),
+            Err(Unfinished::Failed(e)) => {
                 self.redo.poison();
                 Err(e)
             }
         }
     }
 
-    fn checkpoint_as(&self, seq: u64) -> Result<Ts> {
+    fn checkpoint_as(&self, seq: u64) -> std::result::Result<Ts, Unfinished> {
         // The pause: no page changes and no commit publishes while it lasts. What it takes is
-        // bounded by the rows with versions, not by the pages written.
+        // bounded by the rows with versions, not by the pages written. Everything that can be
+        // refused is asked before the redo log switches turns and the pool's epoch moves on.
         let (stamp, list, epoch, from) = {
             let _alone = self.gate.write();
-            let (ts, from) = self.v.clock.at_publish(|ts| (ts, self.redo.switch()));
+            let ts = self.v.clock.at_publish(|ts| ts);
+            // The trees' orders go in the list beside the corrections: the redo records naming
+            // them are cut once the checkpoint is written.
+            let mut list = self.v.corrections(ts).map_err(Unfinished::Refused)?;
+            list.extend(self.orders.lock().iter().map(|(tree, order)| Op::Ordered {
+                tree: *tree,
+                order: order.clone(),
+            }));
             let stamp = Stamp {
                 seq,
                 ts,
                 allocated: self.v.pool.allocated(),
                 roots: self.v.roots(),
             };
-            // The trees' orders go in the list beside the corrections: the redo records naming
-            // them are cut once the checkpoint is written.
-            let mut list = self.v.corrections(ts)?;
-            list.extend(self.orders.lock().iter().map(|(tree, order)| Op::Ordered {
-                tree: *tree,
-                order: order.clone(),
-            }));
-            (stamp, list, self.v.pool.begin_copy()?, from)
+            let epoch = self.v.pool.begin_copy().map_err(Unfinished::Refused)?;
+            // Every commit publishes under the gate held shared, so none published since `ts`.
+            let (now, from) = self.v.clock.at_publish(|now| (now, self.redo.switch()));
+            if now != ts {
+                return Err(Unfinished::Failed(LimboError::InternalError(format!(
+                    "versioned storage: commit {now} published during checkpoint {seq}'s pause at \
+                     {ts}"
+                ))));
+            }
+            (stamp, list, epoch, from)
         };
         // Off the commit path: writers go on, each keeping a page's bytes at the pause before its
         // first change of it.
         // Copied a page at a time into the journal: what it holds is a page, not the pages written.
+        // A refusal for memory comes before the journal is sealed and before the data file is
+        // touched; a recovery reads neither part, and the redo log still holds every commit.
         let pages = Journal::write(&*self.disk, &stamp, &list, |each| {
             self.v.pool.copy_owed(epoch, stamp.allocated, each)
+        })
+        .map_err(|e| match e {
+            LimboError::MemoryBudget(_) => Unfinished::Refused(e),
+            e => Unfinished::Failed(e),
         })?;
-        Journal::apply(&*self.disk, &stamp, &pages)?;
-        self.v.pool.settle(epoch, stamp.allocated)?;
-        // Commits up to T are in the file now; the redo file switched from holds no others.
-        self.redo.cut(&*self.disk, from, stamp.ts)?;
-        self.checkpointed
-            .store(data_bytes(stamp.allocated)?, Ordering::Release);
-        Ok(stamp.ts)
+        let finish = || -> Result<Ts> {
+            Journal::apply(&*self.disk, &stamp, &pages)?;
+            self.v.pool.settle(epoch, stamp.allocated)?;
+            // Commits up to T are in the file now; the redo file switched from holds no others.
+            self.redo.cut(&*self.disk, from, stamp.ts)?;
+            self.checkpointed
+                .store(data_bytes(stamp.allocated)?, Ordering::Release);
+            Ok(stamp.ts)
+        };
+        finish().map_err(Unfinished::Failed)
     }
+}
+
+/// A checkpoint that didn't finish, by what it left.
+enum Unfinished {
+    /// Refused before its journal was sealed or the data file touched: the database goes on.
+    Refused(LimboError),
+    /// Failed with its pages perhaps part written, or a write to the disk failing.
+    Failed(LimboError),
 }
 
 #[cfg(test)]
@@ -2839,6 +2870,37 @@ mod tests {
         }
         disk.power_cut().unwrap();
         let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        assert_eq!(rows(&db), want);
+    }
+
+    /// W3C-2a r8, `AC-NS.2.1`, CLAUDE.md §3: a commit makes a checkpoint due whose copy of a page
+    /// is refused for memory, as a pool churning past its tries refuses one. Expect: the commit
+    /// acknowledged; the database still taking commits; a checkpoint after them copying what the
+    /// refused one owed, so a reopen, its redo log cut, reads every row committed.
+    #[test]
+    fn w3c2a_a_checkpoint_refused_for_memory_leaves_the_database_taking_commits() {
+        let sim = Arc::new(Simulated::new(23, 1).unwrap());
+        let mut want = BTreeMap::new();
+        {
+            let db = Database::open(sim.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            db.v.pool.refuse_next_copy();
+            let mut t = db.begin().unwrap();
+            for k in 0..200u16 {
+                db.put(&mut d, &mut t, 0, &k.to_be_bytes(), &[7; 40])
+                    .unwrap();
+                want.insert(k.to_be_bytes().to_vec(), vec![7; 40]);
+            }
+            db.commit(t, &mut d, db.lane(), true).unwrap();
+            assert!(!db.v.pool.copy_refusal_pending(), "its checkpoint ran");
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, &200u16.to_be_bytes(), &[8; 40])
+                .unwrap();
+            want.insert(200u16.to_be_bytes().to_vec(), vec![8; 40]);
+            db.commit(t, &mut d, db.lane(), true).unwrap();
+            db.checkpoint().unwrap();
+        }
+        let db = Database::open(sim, 2_000, 1, cmp).unwrap();
         assert_eq!(rows(&db), want);
     }
 }

@@ -366,7 +366,7 @@ fn push_leb(out: &mut Vec<u8>, mut v: usize) {
 fn leb_len(mut v: usize) -> usize {
     let mut n = 1usize;
     while v >= 0x80 {
-        v >>= 7;
+        v = v.checked_shr(7).unwrap_or(0);
         n = n.saturating_add(1);
     }
     n
@@ -563,17 +563,33 @@ const PACKED_VECS: usize = 5;
 fn restarts_of(keys: &[u8], n: usize, mut f: impl FnMut(usize, usize)) -> Result<()> {
     let mut at = 0usize;
     let mut last: Option<usize> = None;
+    let mut prev = 0usize;
     for i in 0..n {
         let start = at;
         let shared = read_leb(keys, &mut at)?;
         let rest = read_leb(keys, &mut at)?;
         take(keys, &mut at, rest)?;
+        prev = front_coded(shared, rest, prev)?;
         if shared == 0 && is_restart(last, start) {
             last = Some(start);
             f(start, i);
         }
     }
     Ok(())
+}
+
+/// The length of a front-coded key that shares `shared` bytes with the key before it, `prev`
+/// bytes long, and adds `rest`: refused as corrupt when it shares more than that key has (the
+/// first key has none to share).
+fn front_coded(shared: usize, rest: usize, prev: usize) -> Result<usize> {
+    if shared > prev {
+        return Err(corrupt(
+            "a key sharing more bytes than the key before it has",
+        ));
+    }
+    shared
+        .checked_add(rest)
+        .ok_or_else(|| corrupt("a key longer than memory"))
 }
 
 impl Packed {
@@ -584,6 +600,7 @@ impl Packed {
         for i in 0..self.n {
             let shared = read_leb(&self.keys, &mut at)?;
             let rest = read_leb(&self.keys, &mut at)?;
+            front_coded(shared, rest, key.len())?;
             key.truncate(shared);
             key.extend_from_slice(take(&self.keys, &mut at, rest)?);
             if !f(i, &key)? {
@@ -1214,8 +1231,9 @@ impl<B: Block> Columns<B> {
         // snapshot before `made`.
         self.catch_up(now)?;
         let mut st = self.state.write();
-        st.sizer.made(size, g.rows());
-        if let Some(old) = st.current.take() {
+        // Its changes after `made` are carried over before anything is replaced: one refused
+        // leaves the copy as it was (AC-CB.1.2).
+        if let Some(old) = st.current.as_ref() {
             for ((_, _, key), versions) in &old.deltas {
                 for (ts, value) in versions.iter().filter(|(ts, _)| *ts > made) {
                     g.apply(
@@ -1227,15 +1245,23 @@ impl<B: Block> Columns<B> {
                     )?;
                 }
             }
+        }
+        st.sizer.made(size, g.rows());
+        if let Some(old) = st.current.take() {
             st.previous = Some(old);
             st.previous_behind = st.behind;
         }
         st.current = Some(g);
         // Records the generation already holds (queued before its first, at or before `made`)
-        // leave the queue: only later ones are read from the rows or applied.
+        // leave the queue: only later ones are read from the rows or applied; commits the queue
+        // lost at or before `made` are in it too.
         {
             let mut q = self.feed.queue.lock();
             q.records.retain(|r| r.ts > made);
+            q.lost = q
+                .lost
+                .filter(|(_, last)| *last > made)
+                .map(|(first, last)| (first.max(made.saturating_add(1)), last));
             let kept = q.records.iter().fold(0usize, |n, r| {
                 r.changes
                     .iter()
@@ -2246,6 +2272,139 @@ mod tests {
                     assert_eq!(b, want, "packed at {ts}");
                 }
             }
+        }
+    }
+
+    /// A memory source refusing, once `over` is lowered, any one take of more bytes than it.
+    struct RefusesOver {
+        inner: crate::storage::versioned::memory::Capped,
+        over: AtomicU64,
+    }
+
+    impl Source for RefusesOver {
+        fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+            let over = self.over.load(Ordering::Acquire);
+            if bytes > over {
+                return Err(LimboError::MemoryBudget(Box::new(crate::BudgetFull {
+                    what,
+                    asked: bytes,
+                    held: self.inner.held(),
+                    limit: over,
+                })));
+            }
+            self.inner.take(what, bytes)
+        }
+        fn give(&self, bytes: u64) {
+            self.inner.give(bytes);
+        }
+        fn room(&self) -> Result<u64> {
+            Ok(self.inner.room()?.min(self.over.load(Ordering::Acquire)))
+        }
+    }
+
+    /// W3C-2a r8, AC-CB.1.2: a copy whose generation holds a change of 1,500 bytes committed after
+    /// the snapshot it is rebuilt at, rebuilt while its memory source refuses that change's bytes.
+    /// Expect: the rebuild refused typed; the copy keeping the generation it had, which answers a
+    /// fresh snapshot as the rows do.
+    #[test]
+    fn w3c2a_a_rebuild_refused_carrying_a_change_over_leaves_the_copy_as_it_was() {
+        let db = Database::open(Arc::new(Simulated::new(41, 1).unwrap()), 2_000, 1, cmp).unwrap();
+        let feed = Arc::new(Feed::new(
+            0,
+            crate::storage::versioned::memory::capped(u64::MAX),
+            Box::new(|| 0),
+        ));
+        db.keep_columns(feed.clone()).unwrap();
+        let room = Arc::new(RefusesOver {
+            inner: crate::storage::versioned::memory::Capped::new(u64::MAX),
+            over: AtomicU64::new(u64::MAX),
+        });
+        let copy = Columns::<Packed>::new(feed, room.clone());
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        for k in 0..10u16 {
+            db.put(&mut d, &mut t, 0, &k.to_be_bytes(), &[1; 8])
+                .unwrap();
+        }
+        db.commit(t, &mut d, db.lane(), false).unwrap();
+        rebuild(&db, &copy, 0);
+        let made = db.snapshot().unwrap();
+        let mut t = db.begin().unwrap();
+        db.put(&mut d, &mut t, 0, &3u16.to_be_bytes(), &[2; 1500])
+            .unwrap();
+        db.commit(t, &mut d, db.lane(), false).unwrap();
+        copy.catch_up(1).unwrap();
+        let before = copy.live();
+        room.over.store(1000, Ordering::Release);
+        let rows = At {
+            db: &db,
+            snap: &made,
+        }
+        .all()
+        .unwrap();
+        assert!(matches!(
+            copy.rebuild(made.start, &rows, 2),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        db.close_snapshot(made);
+        assert_eq!(copy.live(), before);
+        let now = db.snapshot().unwrap();
+        assert!(copy.pick(&copy.state.read(), now.start).is_some());
+        db.close_snapshot(now);
+    }
+
+    /// W3C-2a r8: a copy with no generation yet whose feed has room for one commit's record,
+    /// offered two, then rebuilt at a snapshot after both. Expect: the commit the queue lost is
+    /// in the generation, so it answers a snapshot after it rather than leaving it to the rows.
+    #[test]
+    fn w3c2a_a_commit_the_queue_lost_before_a_rebuild_is_in_its_generation() {
+        let db = Database::open(Arc::new(Simulated::new(43, 1).unwrap()), 2_000, 1, cmp).unwrap();
+        let feed = Arc::new(Feed::new(
+            0,
+            crate::storage::versioned::memory::capped(10),
+            Box::new(|| 0),
+        ));
+        db.keep_columns(feed.clone()).unwrap();
+        let copy =
+            Columns::<Packed>::new(feed.clone(), crate::storage::versioned::memory::machine());
+        let mut d = Descender::new();
+        for k in 0..2u16 {
+            let mut t = db.begin().unwrap();
+            db.put(&mut d, &mut t, 0, &k.to_be_bytes(), &[1; 8])
+                .unwrap();
+            db.commit(t, &mut d, db.lane(), false).unwrap();
+        }
+        assert_eq!(feed.counts().lost, 1);
+        rebuild(&db, &copy, 0);
+        let now = db.snapshot().unwrap();
+        assert!(copy.pick(&copy.state.read(), now.start).is_some());
+        db.close_snapshot(now);
+    }
+
+    /// W3C-2a r8, CLAUDE.md §6 (hostile input to every parser): key columns whose first key shares
+    /// a byte, or whose second shares more bytes than the first has. Expect: each refused as
+    /// corrupt, by the read of its restarts and by the walk of its keys alike.
+    #[test]
+    fn w3c2a_a_key_column_sharing_more_than_it_has_is_corrupt() {
+        let first_shares = [1u8, 1, b'a'];
+        let too_much = [0u8, 1, b'a', 3, 1, b'b'];
+        for (keys, n) in [(&first_shares[..], 1usize), (&too_much[..], 2)] {
+            assert!(matches!(
+                restarts_of(keys, n, |_, _| {}),
+                Err(LimboError::Corrupt(_))
+            ));
+            let block = Packed {
+                keys: keys.to_vec(),
+                values: Vec::new(),
+                n,
+                first: Vec::new(),
+                last: Vec::new(),
+                restarts: Vec::new(),
+            };
+            assert!(matches!(
+                block.keys(&mut |_, _| Ok(true)),
+                Err(LimboError::Corrupt(_))
+            ));
         }
     }
 }
