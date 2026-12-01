@@ -438,6 +438,10 @@ pub struct Database {
     /// The data file's pages, in bytes, as the last checkpoint wrote it: the redo log bytes that
     /// make the next one due ([`Database::checkpoint_when_due`]).
     checkpointed: AtomicU64,
+    /// [`Versioned::catalog_epoch`] as of the last settled checkpoint's `roots` snapshot.
+    settled_catalog: AtomicU64,
+    /// Published commit timestamp as of the last settled checkpoint.
+    settled_ts: AtomicU64,
 }
 
 /// When commits collect the versions no snapshot sees (decision 10). A collection visits every
@@ -600,6 +604,9 @@ impl Database {
                 comparator(u64::try_from(i).unwrap_or(overflow))
             }
         })?;
+        // Sample before replaying redo records so replayed tree changes remain unsettled until the
+        // next checkpoint persists the updated root table.
+        let settled_catalog = v.catalog_epoch();
         let changes = list
             .iter()
             .chain(replay.records.iter().flat_map(|r| r.ops.iter()));
@@ -623,6 +630,8 @@ impl Database {
             orders: Mutex::new(orders),
             collection: Collection::default(),
             checkpointed: AtomicU64::new(data_bytes(stamp.allocated)?),
+            settled_catalog: AtomicU64::new(settled_catalog),
+            settled_ts: AtomicU64::new(stamp.ts),
         })
     }
 
@@ -722,11 +731,12 @@ impl Database {
         })?;
         let allocated = v.pool.allocated();
         let epoch = v.pool.begin_copy()?;
+        let (roots, settled_catalog) = v.roots_with_epoch();
         let stamp = Stamp {
             seq: 0,
             ts: 0,
             allocated,
-            roots: v.roots(),
+            roots,
         };
         // What the redo files hold is no record (the caller found none) of this database.
         let ends = vec![[0, 0]; disk.lanes()];
@@ -747,6 +757,8 @@ impl Database {
             orders: Mutex::new(HashMap::new()),
             collection: Collection::default(),
             checkpointed: AtomicU64::new(data_bytes(allocated)?),
+            settled_catalog: AtomicU64::new(settled_catalog),
+            settled_ts: AtomicU64::new(0),
         })
     }
 
@@ -1334,11 +1346,11 @@ impl Database {
     }
 
     /// A checkpoint (decision 7): the pages written since the last, the rows to correct, the
-    /// redo log before its timestamp cut. Its timestamp. When nothing has been logged or dirtied
-    /// since the last settled checkpoint, returns the published timestamp without writing or
-    /// advancing the sequence. One that fails leaves the database making nothing more durable
-    /// until reopened. An oversized catalog recovered from an older journal is refused before the
-    /// checkpoint changes anything.
+    /// redo log before its timestamp cut. Its timestamp. When nothing has been logged, dirtied,
+    /// committed, or changed in the tree directory since the last settled checkpoint, returns the
+    /// published timestamp without writing or advancing the sequence. One that fails leaves the
+    /// database making nothing more durable until reopened. An oversized catalog recovered from an
+    /// older journal is refused before the checkpoint changes anything.
     pub fn checkpoint(&self) -> Result<Ts> {
         self.checkpoint_locked(&mut self.last.lock())
     }
@@ -1375,10 +1387,14 @@ impl Database {
         // pause may still be refused for memory ([`Pool::copy_owed`]), which cuts no redo file and
         // leaves every byte of the log counted ([`Redo::logged`]), so the next commit finds the
         // checkpoint due still and runs it again, cutting the turn this one switched from.
-        let (stamp, list, epoch, from) = {
+        let (stamp, list, epoch, from, catalog) = {
             let _alone = self.gate.write();
             let ts = self.v.clock.at_publish(|ts| ts);
-            if self.redo.logged() == 0 && !self.v.pool.has_unsettled() {
+            if self.redo.logged() == 0
+                && !self.v.pool.has_unsettled()
+                && self.v.catalog_epoch() == self.settled_catalog.load(Ordering::Acquire)
+                && ts == self.settled_ts.load(Ordering::Acquire)
+            {
                 return Ok(Checkpointed::Clean(ts));
             }
             // The trees' orders go in the list beside the corrections: the redo records naming
@@ -1388,11 +1404,12 @@ impl Database {
                 tree: *tree,
                 order: order.clone(),
             }));
+            let (roots, catalog) = self.v.roots_with_epoch();
             let stamp = Stamp {
                 seq,
                 ts,
                 allocated: self.v.pool.allocated(),
-                roots: self.v.roots(),
+                roots,
             };
             let epoch = self.v.pool.begin_copy().map_err(Unfinished::Refused)?;
             // Every commit publishes under the gate held shared, so none published since `ts`.
@@ -1403,7 +1420,7 @@ impl Database {
                      {ts}"
                 ))));
             }
-            (stamp, list, epoch, from)
+            (stamp, list, epoch, from, catalog)
         };
         // Off the commit path: writers go on, each keeping a page's bytes at the pause before its
         // first change of it.
@@ -1424,6 +1441,8 @@ impl Database {
             self.redo.cut(&*self.disk, from, stamp.ts)?;
             self.checkpointed
                 .store(data_bytes(stamp.allocated)?, Ordering::Release);
+            self.settled_catalog.store(catalog, Ordering::Release);
+            self.settled_ts.store(stamp.ts, Ordering::Release);
             Ok(Checkpointed::Wrote(stamp.ts))
         };
         finish().map_err(Unfinished::Failed)
@@ -1432,7 +1451,8 @@ impl Database {
 
 /// Outcome of a completed checkpoint attempt.
 enum Checkpointed {
-    /// No pending redo records or unsettled pages; disk and sequence left untouched.
+    /// No pending redo records, unsettled pages, catalog changes, or newer commits; disk and
+    /// sequence left untouched.
     Clean(Ts),
     /// Persisted journal and data file and cut the switched redo turn.
     Wrote(Ts),
@@ -1890,6 +1910,66 @@ mod tests {
         );
     }
 
+    struct AllDiskCounts {
+        inner: Arc<Simulated>,
+        writes: std::sync::atomic::AtomicU64,
+        syncs: std::sync::atomic::AtomicU64,
+        truncates: std::sync::atomic::AtomicU64,
+    }
+
+    impl AllDiskCounts {
+        fn new(inner: Arc<Simulated>) -> Self {
+            Self {
+                inner,
+                writes: std::sync::atomic::AtomicU64::new(0),
+                syncs: std::sync::atomic::AtomicU64::new(0),
+                truncates: std::sync::atomic::AtomicU64::new(0),
+            }
+        }
+
+        fn counted(&self) -> (u64, u64, u64) {
+            use std::sync::atomic::Ordering::Relaxed;
+            (
+                self.writes.load(Relaxed),
+                self.syncs.load(Relaxed),
+                self.truncates.load(Relaxed),
+            )
+        }
+    }
+
+    impl Disk for AllDiskCounts {
+        fn lanes(&self) -> usize {
+            self.inner.lanes()
+        }
+        fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read_at(file, offset, buf)
+        }
+        fn reads_runs(&self) -> bool {
+            self.inner.reads_runs()
+        }
+        fn read_run(&self, file: File, offset: u64, bufs: &mut [&mut [u8]]) -> Result<usize> {
+            self.inner.read_run(file, offset, bufs)
+        }
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.write_at(file, offset, data)
+        }
+        fn sync(&self, file: File) -> Result<()> {
+            self.syncs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.sync(file)
+        }
+        fn len(&self, file: File) -> Result<u64> {
+            self.inner.len(file)
+        }
+        fn truncate(&self, file: File, len: u64) -> Result<()> {
+            self.truncates
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.truncate(file, len)
+        }
+    }
+
     /// W3C-2c (rev-w3c2c-r3-codex P3), AC-NS.2.1: direct [`Database::checkpoint`] performs zero
     /// writes, syncs, or truncates across ALL files (journal, data, redo, spill) when clean
     /// (including after a clean reopen), yet still checkpoints when dirty pages exist without redo
@@ -1897,63 +1977,6 @@ mod tests {
     /// made, ordered, or dropped, and every committed state survives a power cut.
     #[test]
     fn w3c2c_idle_checkpoint_writes_zero_disk_ops_but_flushes_dirty_pages_and_tree_changes() {
-        struct AllDiskCounts {
-            inner: Arc<Simulated>,
-            writes: std::sync::atomic::AtomicU64,
-            syncs: std::sync::atomic::AtomicU64,
-            truncates: std::sync::atomic::AtomicU64,
-        }
-        impl AllDiskCounts {
-            fn new(inner: Arc<Simulated>) -> Self {
-                Self {
-                    inner,
-                    writes: std::sync::atomic::AtomicU64::new(0),
-                    syncs: std::sync::atomic::AtomicU64::new(0),
-                    truncates: std::sync::atomic::AtomicU64::new(0),
-                }
-            }
-            fn counted(&self) -> (u64, u64, u64) {
-                use std::sync::atomic::Ordering::Relaxed;
-                (
-                    self.writes.load(Relaxed),
-                    self.syncs.load(Relaxed),
-                    self.truncates.load(Relaxed),
-                )
-            }
-        }
-        impl Disk for AllDiskCounts {
-            fn lanes(&self) -> usize {
-                self.inner.lanes()
-            }
-            fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
-                self.inner.read_at(file, offset, buf)
-            }
-            fn reads_runs(&self) -> bool {
-                self.inner.reads_runs()
-            }
-            fn read_run(&self, file: File, offset: u64, bufs: &mut [&mut [u8]]) -> Result<usize> {
-                self.inner.read_run(file, offset, bufs)
-            }
-            fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
-                self.writes
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.inner.write_at(file, offset, data)
-            }
-            fn sync(&self, file: File) -> Result<()> {
-                self.syncs
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.inner.sync(file)
-            }
-            fn len(&self, file: File) -> Result<u64> {
-                self.inner.len(file)
-            }
-            fn truncate(&self, file: File, len: u64) -> Result<()> {
-                self.truncates
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.inner.truncate(file, len)
-            }
-        }
-
         let sim = Arc::new(Simulated::new(41, 1).unwrap());
         let disk = Arc::new(AllDiskCounts::new(sim.clone()));
         let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
@@ -2022,6 +2045,156 @@ mod tests {
         reopened.checkpoint().unwrap();
         assert_eq!(*reopened.last.lock(), reopened_seq);
         assert_eq!(reopened_disk.counted(), reopened_counts);
+    }
+
+    /// W3C-2c R6 (rev-w3c2c-r5-codex P2), AC-NS.2.1, AC-NS.2.5: direct [`Versioned`] catalog and
+    /// commit mutations on `db.v` (`drop_tree`, `make_tree`, `remake_tree`, `commit` after an
+    /// open-transaction checkpoint) must never be skipped by [`Database::checkpoint`], even when
+    /// `redo.logged() == 0 && !pool.has_unsettled()`, and must retry after a `MemoryBudget`
+    /// refusal; every persisted state survives a power cut while an immediately following idle
+    /// checkpoint writes zero disk operations.
+    #[test]
+    fn w3c2c_direct_versioned_catalog_changes_are_persisted_across_refusal_and_power_cut() {
+        let sim = Arc::new(Simulated::new(19, 1).unwrap());
+        let disk = Arc::new(AllDiskCounts::new(sim.clone()));
+        let mut d = Descender::new();
+
+        // 1. Direct db.v.drop_tree(tree) after a settled checkpoint must persist across power cut,
+        //    and a second idle checkpoint immediately afterward must perform zero disk ops.
+        let dropped_a;
+        {
+            let db = Database::open(disk.clone(), 8, 1, cmp).unwrap();
+            dropped_a = db.make_tree(&mut d, cmp()).unwrap();
+            let mut tx = db.begin().unwrap();
+            db.put(&mut d, &mut tx, dropped_a, b"key", b"row in dropped tree")
+                .unwrap();
+            db.commit(tx, &mut d, db.lane(), true).unwrap();
+            db.checkpoint().unwrap();
+            assert_eq!(db.redo.logged(), 0);
+            assert!(!db.v.pool.has_unsettled());
+
+            let seq_before = *db.last.lock();
+            let counts_before = disk.counted();
+            db.v.drop_tree(dropped_a).unwrap();
+            assert!(db.v.tree(dropped_a).is_err());
+            assert_eq!(db.redo.logged(), 0);
+            assert!(!db.v.pool.has_unsettled());
+
+            db.checkpoint().unwrap();
+            assert_eq!(*db.last.lock(), seq_before + 1);
+            let counts_after = disk.counted();
+            assert!(counts_after.0 > counts_before.0 && counts_after.1 > counts_before.1);
+
+            db.checkpoint().unwrap();
+            assert_eq!(*db.last.lock(), seq_before + 1);
+            assert_eq!(disk.counted(), counts_after);
+        }
+        sim.power_cut().unwrap();
+
+        // 2. Reopen sees dropped_a gone; idle reopen checkpoint does 0 disk ops; then test
+        //    db.v.drop_tree with a refused checkpoint (MemoryBudget) retrying cleanly, plus
+        //    direct db.v.make_tree and db.v.remake_tree.
+        let dropped_b;
+        let direct_made;
+        let direct_remade;
+        {
+            let disk = Arc::new(AllDiskCounts::new(sim.clone()));
+            let db = Database::open(disk.clone(), 8, 1, cmp).unwrap();
+            assert!(
+                db.v.tree(dropped_a).is_err(),
+                "checkpoint acknowledged a direct db.v.drop_tree that was lost on reopen"
+            );
+            let snap = db.snapshot().unwrap();
+            assert!(db.get(&mut d, &snap, dropped_a, b"key").is_err());
+            db.close_snapshot(snap);
+
+            let reopen_seq = *db.last.lock();
+            let reopen_counts = disk.counted();
+            db.checkpoint().unwrap();
+            assert_eq!(*db.last.lock(), reopen_seq);
+            assert_eq!(disk.counted(), reopen_counts);
+
+            dropped_b = db.make_tree(&mut d, cmp()).unwrap();
+            let mut tx = db.begin().unwrap();
+            db.put(&mut d, &mut tx, dropped_b, b"k", b"v").unwrap();
+            db.commit(tx, &mut d, db.lane(), true).unwrap();
+            db.checkpoint().unwrap();
+            let seq_before_refusal = *db.last.lock();
+            db.v.drop_tree(dropped_b).unwrap();
+            assert_eq!(db.redo.logged(), 0);
+            assert!(!db.v.pool.has_unsettled());
+
+            db.v.pool.refuse_next_copy();
+            assert!(matches!(db.checkpoint(), Err(LimboError::MemoryBudget(_))));
+            assert_eq!(*db.last.lock(), seq_before_refusal);
+
+            let counts_before_retry = disk.counted();
+            db.checkpoint().unwrap();
+            assert_eq!(*db.last.lock(), seq_before_refusal + 1);
+            let counts_after_retry = disk.counted();
+            assert!(
+                counts_after_retry.0 > counts_before_retry.0
+                    && counts_after_retry.1 > counts_before_retry.1
+            );
+            db.checkpoint().unwrap();
+            assert_eq!(*db.last.lock(), seq_before_refusal + 1);
+            assert_eq!(disk.counted(), counts_after_retry);
+
+            direct_made = db.v.make_tree(cmp()).unwrap();
+            direct_remade = direct_made + 2;
+            db.v.remake_tree(direct_remade, cmp()).unwrap();
+            let seq_before_make = *db.last.lock();
+            db.checkpoint().unwrap();
+            assert_eq!(*db.last.lock(), seq_before_make + 1);
+            let counts_after_make = disk.counted();
+            db.checkpoint().unwrap();
+            assert_eq!(*db.last.lock(), seq_before_make + 1);
+            assert_eq!(disk.counted(), counts_after_make);
+
+            // 3. Open txn checkpointed (correction written) then committed directly via
+            //    db.v.commit (no redo log, no page write): next checkpoint must persist it.
+            let mut open_tx = db.begin().unwrap();
+            db.put(&mut d, &mut open_tx, 0, b"direct-commit", b"kept")
+                .unwrap();
+            db.checkpoint().unwrap();
+            assert_eq!(db.redo.logged(), 0);
+            assert!(!db.v.pool.has_unsettled());
+            let seq_before_commit = *db.last.lock();
+            db.v.commit(open_tx, &mut d).unwrap();
+            assert_eq!(db.redo.logged(), 0);
+            assert!(!db.v.pool.has_unsettled());
+            db.checkpoint().unwrap();
+            assert_eq!(*db.last.lock(), seq_before_commit + 1);
+            let counts_after_commit = disk.counted();
+            db.checkpoint().unwrap();
+            assert_eq!(*db.last.lock(), seq_before_commit + 1);
+            assert_eq!(disk.counted(), counts_after_commit);
+        }
+        sim.power_cut().unwrap();
+
+        let final_disk = Arc::new(AllDiskCounts::new(sim));
+        let reopened = Database::open(final_disk.clone(), 8, 1, cmp).unwrap();
+        assert!(reopened.v.tree(dropped_a).is_err());
+        assert!(reopened.v.tree(dropped_b).is_err());
+        assert!(reopened.v.tree(direct_made).is_ok());
+        assert!(reopened.v.tree(direct_made + 1).is_err());
+        assert!(reopened.v.tree(direct_remade).is_ok());
+        let snap = reopened.snapshot().unwrap();
+        assert_eq!(
+            reopened.get(&mut d, &snap, 0, b"direct-commit").unwrap(),
+            Some(b"kept".to_vec())
+        );
+        reopened.close_snapshot(snap);
+        // `db.v.commit` bypassed `Database::collect`, so reopen's `clear_versions` dirtied the
+        // leaf clearing the `versioned` flag; one checkpoint settles it, and the next is a no-op.
+        assert!(reopened.v.pool.has_unsettled());
+        let final_seq = *reopened.last.lock();
+        reopened.checkpoint().unwrap();
+        assert_eq!(*reopened.last.lock(), final_seq + 1);
+        let settled_counts = final_disk.counted();
+        reopened.checkpoint().unwrap();
+        assert_eq!(*reopened.last.lock(), final_seq + 1);
+        assert_eq!(final_disk.counted(), settled_counts);
     }
 
     /// W3C-2c (rev-w3c2c-agy P3), AC-NS.2.1, CLAUDE.md §3: rows committed on a versioned

@@ -1751,6 +1751,8 @@ pub struct Versioned {
     /// database runs ([`Versioned::make_tree`], [`Versioned::set_tree`]); an operation holds its
     /// tree's `Arc`, so a drop never pulls a tree from under one already in it.
     trees: RwLock<Vec<Option<Arc<VTree>>>>,
+    /// Monotonic count of mutations to `trees`, bumped under `trees.write()`.
+    catalog_epoch: AtomicU64,
     validation: Validation,
     /// The commits a validation may still check against, oldest first: each later than the low
     /// watermark, so bounded as the versions are (every row one of them wrote keeps its head
@@ -1822,6 +1824,7 @@ impl Versioned {
             pool,
             clock: Clock::within(budget),
             trees: RwLock::new(made),
+            catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: Mutex::new(VecDeque::new()),
             catalog: Catalog::new(),
@@ -1881,6 +1884,7 @@ impl Versioned {
             pool,
             clock: Clock::within(budget),
             trees: RwLock::new(trees),
+            catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: Mutex::new(VecDeque::new()),
             catalog: Catalog::new(),
@@ -1892,13 +1896,26 @@ impl Versioned {
         self.trees.read().len()
     }
 
-    /// Each tree's root page, by tree; 0 for a tree dropped (`AC-NS.2.5`).
-    pub fn roots(&self) -> Vec<u64> {
-        self.trees
-            .read()
+    /// Monotonic count of tree-directory mutations (`make_tree`, `remake_tree`, `drop_tree`).
+    pub fn catalog_epoch(&self) -> u64 {
+        self.catalog_epoch.load(Ordering::Acquire)
+    }
+
+    /// Each tree's root page and matching [`Versioned::catalog_epoch`], sampled together under
+    /// `trees`.
+    pub(super) fn roots_with_epoch(&self) -> (Vec<u64>, u64) {
+        let trees = self.trees.read();
+        let epoch = self.catalog_epoch.load(Ordering::Acquire);
+        let roots = trees
             .iter()
             .map(|t| t.as_ref().map_or(0, |t| t.root()))
-            .collect()
+            .collect();
+        (roots, epoch)
+    }
+
+    /// Each tree's root page, by tree; 0 for a tree dropped (`AC-NS.2.5`).
+    pub fn roots(&self) -> Vec<u64> {
+        self.roots_with_epoch().0
     }
 
     /// The trees not dropped.
@@ -1914,6 +1931,7 @@ impl Versioned {
             id,
             Tree::create(&self.pool, cmp)?,
         ))));
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(id)
     }
 
@@ -1936,11 +1954,10 @@ impl Versioned {
                 "versioned storage: tree {id} made past every tree the pages could hold"
             )));
         }
+        let tree = Tree::create(&self.pool, cmp)?;
         trees.resize(at, None);
-        trees.push(Some(Arc::new(VTree::new(
-            id,
-            Tree::create(&self.pool, cmp)?,
-        ))));
+        trees.push(Some(Arc::new(VTree::new(id, tree))));
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -1954,6 +1971,7 @@ impl Versioned {
             .filter(|t| t.is_some())
             .ok_or_else(|| no_tree(id))?;
         *slot = None;
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
