@@ -2884,8 +2884,9 @@ impl Packed {
 }
 
 /// Front-coding key sizer for [`Packed::sized`]: retains `prev` only while the next key is not
-/// already a restart (guaranteeing `prev.capacity() < PAGE_SIZE` for every key length) and keeps
-/// only `first_len` / `last_len` for `ends_base`.
+/// already a restart (guaranteeing `prev.capacity() <= PAGE_SIZE` for every key length), reuses
+/// spare capacity when it fits within the caller's remaining page budget, and keeps only
+/// `first_len` / `last_len` for `ends_base`.
 #[derive(Default)]
 struct KeySizer {
     first_len: usize,
@@ -2913,8 +2914,7 @@ impl KeySizer {
             .saturating_add(if restart.is_some() { RESTART } else { 0 })
     }
 
-    /// Exact heap bytes `self.prev` holds after [`Self::advance`] on `k`.
-    fn live_after(&self, k: &[u8]) -> usize {
+    fn next_is_restart(&self, k: &[u8]) -> bool {
         let (shared, rest, restart) = self.entry(k);
         let next_last = if restart.is_some() {
             Some(self.at)
@@ -2926,14 +2926,52 @@ impl KeySizer {
             .saturating_add(leb_len(shared))
             .saturating_add(leb_len(rest.len()))
             .saturating_add(rest.len());
-        if is_restart(next_last, next_at) {
+        is_restart(next_last, next_at)
+    }
+
+    /// Minimum heap bytes `self.prev` must hold after advancing on `k`.
+    fn min_live_after(&self, k: &[u8]) -> usize {
+        if self.next_is_restart(k) {
             0
         } else {
             k.len()
         }
     }
 
-    fn advance(&mut self, k: &[u8]) {
+    /// Target capacity for `self.prev` after advancing on `k` within `cap_budget`: reuses existing
+    /// capacity when it fits, doubles on growth (bounded by `cap_budget`), and shrinks only when
+    /// `cap_budget` requires it.
+    fn target_cap_for(&self, k: &[u8], cap_budget: usize) -> usize {
+        let cur = self.prev.capacity();
+        if self.next_is_restart(k) {
+            if cur <= cap_budget {
+                cur
+            } else {
+                0
+            }
+        } else {
+            let limit = cap_budget.max(k.len());
+            if k.len() <= cur {
+                cur.min(limit)
+            } else if cur == 0 {
+                k.len()
+            } else {
+                cur.saturating_mul(2).max(k.len()).min(limit)
+            }
+        }
+    }
+
+    /// Preferred heap bytes `self.prev` holds after [`Self::advance`] on `k` when page room allows.
+    fn live_after(&self, k: &[u8]) -> usize {
+        if self.next_is_restart(k) {
+            0
+        } else {
+            self.target_cap_for(k, PAGE_SIZE)
+        }
+    }
+
+    fn advance(&mut self, k: &[u8], cap_budget: usize) {
+        let target = self.target_cap_for(k, cap_budget);
         let (shared, rest, restart) = self.entry(k);
         if restart.is_some() {
             self.last = Some(self.at);
@@ -2950,10 +2988,13 @@ impl KeySizer {
         self.last_len = k.len();
         self.n = self.n.saturating_add(1);
         if is_restart(self.last, self.at) {
-            self.prev = Vec::new();
+            self.prev.clear();
+            if target == 0 {
+                self.prev = Vec::new();
+            }
         } else {
             self.prev.clear();
-            set_vec_cap(&mut self.prev, k.len());
+            set_vec_cap(&mut self.prev, target);
             self.prev.extend_from_slice(k);
         }
     }
@@ -2975,24 +3016,171 @@ impl KeySizer {
     }
 }
 
-/// Exact finalized resident and peak-grant summary for one sized column.
+/// Number of row-time buckets fitting in one [`PAGE_SIZE`] stack buffer (`512` on 64-bit, `1024`
+/// on 32-bit): exact per-row coexisting grant tracking for up to `PEAK_BUCKETS` multi-pass rows
+/// with zero heap allocation, coalescing adjacent pairs online for larger tables.
+const PEAK_BUCKETS: usize = match PAGE_SIZE.checked_div(std::mem::size_of::<usize>()) {
+    Some(n) => n,
+    None => 1,
+};
+
+const HALF_PEAK_BUCKETS: usize = match PEAK_BUCKETS.checked_div(2) {
+    Some(n) => n,
+    None => 1,
+};
+
+fn bucket_shift_for_len(len: usize) -> u32 {
+    let mut shift = 0u32;
+    let last = len.saturating_sub(1);
+    while last.checked_shr(shift).unwrap_or(0) >= PEAK_BUCKETS {
+        shift = shift.saturating_add(1);
+    }
+    shift
+}
+
+/// Fixed-size stack-allocated row-time bucket accumulator (`PAGE_SIZE` bytes, zero heap) storing
+/// per-window grant maxima across `2^shift`-row intervals.
+struct PeakBuckets {
+    bins: [usize; PEAK_BUCKETS],
+}
+
+impl PeakBuckets {
+    fn new() -> Self {
+        Self {
+            bins: [0; PEAK_BUCKETS],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bins.fill(0);
+    }
+
+    fn coalesce_halves(&mut self) {
+        for i in 0..HALF_PEAK_BUCKETS {
+            let lo = i.saturating_mul(2);
+            let hi = lo.saturating_add(1);
+            let merged = self
+                .bins
+                .get(lo)
+                .copied()
+                .unwrap_or(0)
+                .max(self.bins.get(hi).copied().unwrap_or(0));
+            if let Some(slot) = self.bins.get_mut(i) {
+                *slot = merged;
+            }
+        }
+        if let Some(tail) = self.bins.get_mut(HALF_PEAK_BUCKETS..) {
+            tail.fill(0);
+        }
+    }
+
+    fn record_at(&mut self, idx: usize, val: usize) {
+        if let Some(slot) = self.bins.get_mut(idx) {
+            if val > *slot {
+                *slot = val;
+            }
+        }
+    }
+
+    fn record_fixed(&mut self, rel: usize, shift: u32, val: usize) {
+        let idx = rel.checked_shr(shift).unwrap_or(0);
+        self.record_at(idx, val);
+    }
+
+    fn add_assign(&mut self, other: &Self) {
+        for (dst, src) in self.bins.iter_mut().zip(&other.bins) {
+            *dst = dst.saturating_add(*src);
+        }
+    }
+
+    fn max_val(&self) -> usize {
+        self.bins.iter().copied().max().unwrap_or(0)
+    }
+
+    /// Greedily trims lower endpoints from `[0..num_bins)` while keeping every bucket `>= best_peak`
+    /// inside `[lo..=hi]`, continuing past the first shift-lowering span only while endpoints do
+    /// not exceed `trimmed_max.max(thresh)`. Returns `(lo, hi, trimmed_max)`.
+    fn trim_peak_span(
+        &self,
+        num_bins: usize,
+        window_shift: u32,
+        best_peak: usize,
+        thresh: usize,
+    ) -> (usize, usize, usize) {
+        let mut lo = 0usize;
+        let mut hi = num_bins.saturating_sub(1);
+        let mut trimmed_max = 0usize;
+        let step = 1usize.checked_shl(window_shift).unwrap_or(usize::MAX);
+        while lo < hi {
+            let lv = self.bins.get(lo).copied().unwrap_or(0);
+            let hv = self.bins.get(hi).copied().unwrap_or(0);
+            let min_end = lv.min(hv);
+            if min_end >= best_peak {
+                break;
+            }
+            let cur_len = hi.saturating_sub(lo).saturating_add(1).saturating_mul(step);
+            if bucket_shift_for_len(cur_len) < window_shift && min_end > trimmed_max.max(thresh) {
+                break;
+            }
+            trimmed_max = trimmed_max.max(min_end);
+            if lv <= hv {
+                lo = lo.saturating_add(1);
+            } else {
+                hi = hi.saturating_sub(1);
+            }
+        }
+        (lo, hi, trimmed_max)
+    }
+}
+
+/// Stack-allocated pair of [`PeakBuckets`] (`2 * PAGE_SIZE` bytes, zero heap) synchronizing online
+/// coalescing between Pass 0's monotonic key stream and the current pass's column/arity stream.
+struct MultiPassPeaks {
+    total: PeakBuckets,
+    pass: PeakBuckets,
+    shift: u32,
+}
+
+impl MultiPassPeaks {
+    fn new() -> Self {
+        Self {
+            total: PeakBuckets::new(),
+            pass: PeakBuckets::new(),
+            shift: 0,
+        }
+    }
+
+    fn record_pass0(&mut self, rel: usize, keys_val: usize, pass_val: usize) {
+        while rel.checked_shr(self.shift).unwrap_or(0) >= PEAK_BUCKETS {
+            self.total.coalesce_halves();
+            self.pass.coalesce_halves();
+            self.shift = self.shift.saturating_add(1);
+        }
+        let idx = rel.checked_shr(self.shift).unwrap_or(0);
+        self.total.record_at(idx, keys_val);
+        self.pass.record_at(idx, pass_val);
+    }
+
+    fn fold_pass(&mut self) {
+        self.total.add_assign(&self.pass);
+        self.pass.clear();
+    }
+}
+
+/// Exact finalized resident and end-grant summary for one sized column.
 struct ColumnSummary {
     final_resident: usize,
     end_grant: usize,
-    max_resident: usize,
-    max_spike: usize,
 }
 
 /// Per-column streaming chunk sizer used by [`Packed::sized`]: runs real [`Chunk::compress`] at
 /// [`ColumnBuilder`]'s exact [`CHUNK_TARGET`] boundaries while keeping physical staging buffers
-/// within the caller's page budget and tracking exact `(M_c, Delta_c)` peak grants in O(1) RAM.
+/// within the caller's page budget and mirroring [`ColumnBuilder`]'s virtual grant state.
 #[derive(Default)]
 struct ColumnStage {
     st_buf: Vec<u8>,
     val_buf: Vec<u8>,
     chunks_resident: usize,
-    max_post_resident: usize,
-    max_pre_flush: usize,
     virt_st_cap: u16,
     virt_val_cap: u16,
 }
@@ -3088,8 +3276,6 @@ impl ColumnStage {
             stage.virt_val_cap = u16::try_from(virt_val_cap).unwrap_or(u16::MAX);
             0
         };
-        stage.max_pre_flush = added;
-        stage.max_post_resident = stage.granted_now();
         (stage, added, saved)
     }
 
@@ -3100,7 +3286,6 @@ impl ColumnStage {
         val: &[u8],
         buf_budget: usize,
     ) -> (usize, usize) {
-        let before = self.granted_now();
         let cur_st = self.st_buf.len();
         let cur_val = self.val_buf.len();
         let cur_vst = usize::from(self.virt_st_cap);
@@ -3151,10 +3336,6 @@ impl ColumnStage {
             self.virt_val_cap = u16::try_from(next_vval).unwrap_or(u16::MAX);
             0
         };
-        let pre = before.saturating_add(added);
-        let post = self.granted_now();
-        self.max_pre_flush = self.max_pre_flush.max(pre);
-        self.max_post_resident = self.max_post_resident.max(post);
         (added, saved)
     }
 
@@ -3180,28 +3361,20 @@ impl ColumnStage {
         ColumnSummary {
             final_resident: COLUMN_HEAD.saturating_add(self.chunks_resident),
             end_grant,
-            max_resident: self.max_post_resident,
-            max_spike: self.max_pre_flush.saturating_sub(self.max_post_resident),
         }
     }
 
-    fn finish_at_switch(self) -> (usize, usize, usize) {
-        (
-            self.granted_now(),
-            self.max_post_resident,
-            self.max_pre_flush.saturating_sub(self.max_post_resident),
-        )
+    fn finish_at_switch(self) -> usize {
+        self.granted_now()
     }
 }
 
-/// Exact finalized resident and peak-grant summary for the variable-arity stream.
+/// Exact finalized resident and end-grant summary for the variable-arity stream.
 #[derive(Default)]
 struct AritySummary {
     final_resident: usize,
     end_grant: usize,
     granted_at_switch: usize,
-    max_resident: usize,
-    max_spike: usize,
 }
 
 /// Streaming variable-arity chunk sizer used by [`Packed::sized`]: runs real [`Chunk::compress`]
@@ -3212,8 +3385,6 @@ struct ArityStage {
     staging: ArityStaging,
     virtual_cap: usize,
     chunks_resident: usize,
-    max_post_resident: usize,
-    max_pre_flush: usize,
     active: bool,
 }
 
@@ -3260,14 +3431,10 @@ impl ArityStage {
         );
         self.virtual_cap = next_virtual_cap;
         let saved = self.flush_if_full();
-        let post = self.granted_before_row();
-        self.max_pre_flush = self.max_pre_flush.max(added_grant);
-        self.max_post_resident = self.max_post_resident.max(post);
         (added_grant, saved)
     }
 
     fn push_value(&mut self, arity: usize, buf_budget: usize) -> (usize, usize) {
-        let before = self.granted_before_row();
         let add = leb_len(arity);
         let added_grant = arity_adds_bytes(self.staging.staged_len, self.virtual_cap, add);
         let next = self.staging.staged_len.saturating_add(add);
@@ -3278,10 +3445,6 @@ impl ArityStage {
             .push_value_bounded(arity, buf_budget.min(CHUNK_TARGET));
         self.virtual_cap = next_virtual_cap;
         let saved = self.flush_if_full();
-        let pre = before.saturating_add(added_grant);
-        let post = self.granted_before_row();
-        self.max_pre_flush = self.max_pre_flush.max(pre);
-        self.max_post_resident = self.max_post_resident.max(post);
         (added_grant, saved)
     }
 
@@ -3320,8 +3483,6 @@ impl ArityStage {
             final_resident: VEC_HEAD.saturating_add(self.chunks_resident),
             end_grant,
             granted_at_switch,
-            max_resident: self.max_post_resident,
-            max_spike: self.max_pre_flush.saturating_sub(self.max_post_resident),
         }
     }
 
@@ -3333,8 +3494,6 @@ impl ArityStage {
             final_resident: 0,
             end_grant: 0,
             granted_at_switch: self.granted_before_row(),
-            max_resident: self.max_post_resident,
-            max_spike: self.max_pre_flush.saturating_sub(self.max_post_resident),
         }
     }
 }
@@ -3466,19 +3625,29 @@ impl ActiveCols {
 struct PassGroup {
     group_start: usize,
     active: ActiveCols,
-    /// Once set, columns `>= end` are deferred to a later pass.
+    /// Once set, columns `>= end` are excluded from this pass.
     capped_end: Option<usize>,
     /// Sum of `st_buf.capacity() + val_buf.capacity()` across `active`.
     active_bufs: usize,
+    /// Sum of `col.granted_now()` across `active` (maintained during multi-pass streaming).
+    active_granted: usize,
+    /// True if `pop_last()` evicted a column on or after the pass's bucket-recording window start.
+    popped_in_window: bool,
 }
 
 impl PassGroup {
     fn new(group_start: usize) -> Self {
+        Self::new_capped(group_start, None)
+    }
+
+    fn new_capped(group_start: usize, capped_end: Option<usize>) -> Self {
         Self {
             group_start,
             active: ActiveCols::Empty,
-            capped_end: None,
+            capped_end,
             active_bufs: 0,
+            active_granted: 0,
+            popped_in_window: false,
         }
     }
 
@@ -3486,29 +3655,53 @@ impl PassGroup {
         ActiveCols::container_bytes(self.active.len()).saturating_add(self.active_bufs)
     }
 
+    fn sync_active_granted(&mut self) {
+        self.active_granted = self
+            .active
+            .as_slice()
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.granted_now()));
+    }
+
+    fn shrink_bufs_to_len(&mut self) {
+        let mut total = 0usize;
+        for col in self.active.as_mut_slice() {
+            let st_len = col.st_buf.len();
+            let val_len = col.val_buf.len();
+            set_vec_cap(&mut col.st_buf, st_len);
+            set_vec_cap(&mut col.val_buf, val_len);
+            total = total.saturating_add(col.buf_bytes());
+        }
+        self.active_bufs = total;
+    }
+
     #[cfg(test)]
     fn live_heap_bytes(&self) -> usize {
         self.active.live_heap_bytes()
     }
 
-    fn pop_last(&mut self) -> Option<usize> {
+    fn pop_last(&mut self, in_window: bool) -> Option<usize> {
         let dropped = self.active.pop()?;
         let bufs = dropped.buf_bytes();
         self.active_bufs = self.active_bufs.saturating_sub(bufs);
+        self.active_granted = self.active_granted.saturating_sub(dropped.granted_now());
         self.capped_end = Some(self.group_start.saturating_add(self.active.len()));
+        if in_window {
+            self.popped_in_window = true;
+        }
         Some(bufs)
     }
 
     fn push_existing_budgeted(
         &mut self,
         idx: usize,
-        st: Option<u64>,
-        st_len: usize,
-        val: &[u8],
+        field: (Option<u64>, usize, &[u8]),
         other_live: usize,
         min_len: usize,
-    ) {
-        let (cur_bufs, min_post_bufs) = match self.active.get(idx) {
+        in_window: bool,
+    ) -> usize {
+        let (st, st_len, val) = field;
+        let (mut cur_bufs, min_post_bufs) = match self.active.get(idx) {
             Some(col) => {
                 let next = col
                     .st_buf
@@ -3518,8 +3711,17 @@ impl PassGroup {
                     .saturating_add(val.len());
                 (col.buf_bytes(), if next >= CHUNK_TARGET { 0 } else { next })
             }
-            None => return,
+            None => return 0,
         };
+        if self.active.len() > 1 {
+            let used_without_cur = other_live
+                .saturating_add(ActiveCols::container_bytes(self.active.len()))
+                .saturating_add(self.active_bufs.saturating_sub(cur_bufs));
+            if used_without_cur.saturating_add(min_post_bufs) > PAGE_SIZE {
+                self.shrink_bufs_to_len();
+                cur_bufs = self.active.get(idx).map_or(0, ColumnStage::buf_bytes);
+            }
+        }
         while self.active.len() > min_len {
             let used_without_cur = other_live
                 .saturating_add(ActiveCols::container_bytes(self.active.len()))
@@ -3527,8 +3729,8 @@ impl PassGroup {
             if used_without_cur.saturating_add(min_post_bufs) <= PAGE_SIZE {
                 break;
             }
-            if self.pop_last().is_none() || idx >= self.active.len() {
-                return;
+            if self.pop_last(in_window).is_none() || idx >= self.active.len() {
+                return 0;
             }
         }
         let used_elsewhere = other_live
@@ -3536,15 +3738,24 @@ impl PassGroup {
             .saturating_add(self.active_bufs.saturating_sub(cur_bufs));
         let buf_budget = PAGE_SIZE.saturating_sub(used_elsewhere);
         if let Some(col) = self.active.get_mut(idx) {
+            let before_granted = col.granted_now();
             self.active_bufs = self.active_bufs.saturating_sub(cur_bufs);
-            col.push_field(st, st_len, val, buf_budget);
+            let (added, _) = col.push_field(st, st_len, val, buf_budget);
             self.active_bufs = self.active_bufs.saturating_add(col.buf_bytes());
+            self.active_granted = self
+                .active_granted
+                .saturating_sub(before_granted)
+                .saturating_add(col.granted_now());
+            added
+        } else {
+            0
         }
     }
 
     /// Pushes one canonical row's columns in `[group_start..)` while keeping
     /// `other_live + heap_bytes() <= PAGE_SIZE` (preserving at least `1` column when
-    /// `!allow_empty` so every deferred pass strictly advances `group_start`).
+    /// `!allow_empty` so every deferred pass strictly advances `group_start`), returning this
+    /// group's exact pre-flush grant on `row_idx` when no column was popped during this row.
     fn push_row_budgeted(
         &mut self,
         row_idx: usize,
@@ -3552,7 +3763,10 @@ impl PassGroup {
         k: usize,
         other_live: usize,
         allow_empty: bool,
-    ) {
+        in_window: bool,
+    ) -> usize {
+        let before_granted = self.active_granted;
+        let mut row_added = 0usize;
         let min_len = if allow_empty { 0 } else { 1 };
         for_each_canonical_field(row, |c, st, st_len, val| {
             if c < self.group_start {
@@ -3565,14 +3779,28 @@ impl PassGroup {
             }
             let idx = c.saturating_sub(self.group_start);
             if idx < self.active.len() {
-                self.push_existing_budgeted(idx, Some(st), st_len, val, other_live, min_len);
+                let added = self.push_existing_budgeted(
+                    idx,
+                    (Some(st), st_len, val),
+                    other_live,
+                    min_len,
+                    in_window,
+                );
+                row_added = row_added.saturating_add(added);
             } else if idx == self.active.len() {
                 let next = row_idx.saturating_add(st_len).saturating_add(val.len());
                 let min_post_bufs = if next >= CHUNK_TARGET { 0 } else { next };
                 let new_len = self.active.len().saturating_add(1);
-                let used_elsewhere = other_live
+                let mut used_elsewhere = other_live
                     .saturating_add(ActiveCols::container_bytes(new_len))
                     .saturating_add(self.active_bufs);
+                if used_elsewhere.saturating_add(min_post_bufs) > PAGE_SIZE && self.active.len() > 0
+                {
+                    self.shrink_bufs_to_len();
+                    used_elsewhere = other_live
+                        .saturating_add(ActiveCols::container_bytes(new_len))
+                        .saturating_add(self.active_bufs);
+                }
                 if used_elsewhere.saturating_add(min_post_bufs) > PAGE_SIZE
                     && self.active.len() >= min_len
                 {
@@ -3580,66 +3808,38 @@ impl PassGroup {
                     return;
                 }
                 let buf_budget = PAGE_SIZE.saturating_sub(used_elsewhere);
-                let (col, _, _) = ColumnStage::new_with_row(row_idx, st, st_len, val, buf_budget);
+                let (col, added, _) =
+                    ColumnStage::new_with_row(row_idx, st, st_len, val, buf_budget);
                 self.active_bufs = self.active_bufs.saturating_add(col.buf_bytes());
+                self.active_granted = self.active_granted.saturating_add(col.granted_now());
                 self.active.push(col);
+                row_added = row_added.saturating_add(added);
             }
         });
 
         let mut idx = k.saturating_sub(self.group_start);
         while idx < self.active.len() {
-            self.push_existing_budgeted(idx, None, 1, &[], other_live, min_len);
+            let added =
+                self.push_existing_budgeted(idx, (None, 1, &[]), other_live, min_len, in_window);
+            row_added = row_added.saturating_add(added);
             idx = idx.saturating_add(1);
         }
         self.active.shrink_to_fit();
+        before_granted.saturating_add(row_added)
     }
-}
-
-/// O(1)-RAM sound upper bound on `sum_c max(0, P_c(r) - M_c)` for one canonical row `r` under
-/// whole-row `adds()` / `flush_full()`:
-/// - An existing column (`c < prev_width`) that flushes adds at most
-///   `st_add + val_add + CHUNK_HEAD + leb_len(CHUNK_TARGET + st_add)` above `R_c(r - 1) <= M_c`;
-///   non-flushing columns satisfy `P_c(r) = R_c(r) <= M_c` and contribute `0`.
-/// - A new column (`c >= prev_width`) contributes `0` unless `r + st_len + val.len() >= CHUNK_TARGET`,
-///   in which case `P_c(r) - M_c <= column_adds_new(r, st_len, val.len()) - COLUMN_HEAD`.
-fn row_spike_upper(row_idx: usize, prev_width: usize, row: &[u8], k: usize) -> usize {
-    let mut bound = 0usize;
-    for_each_canonical_field(row, |c, _st, st_len, val| {
-        let delta = if c < prev_width {
-            st_len
-                .saturating_add(val.len())
-                .saturating_add(CHUNK_HEAD)
-                .saturating_add(leb_len(CHUNK_TARGET.saturating_add(st_len)))
-        } else if row_idx.saturating_add(st_len).saturating_add(val.len()) >= CHUNK_TARGET {
-            column_adds_new(row_idx, st_len, val.len()).saturating_sub(COLUMN_HEAD)
-        } else {
-            0
-        };
-        bound = bound.saturating_add(delta);
-    });
-    if let Some(null_cols) = prev_width.checked_sub(k) {
-        let per_null = 1usize
-            .saturating_add(CHUNK_HEAD)
-            .saturating_add(leb_len(CHUNK_TARGET.saturating_add(1)));
-        bound = bound.saturating_add(null_cols.saturating_mul(per_null));
-    }
-    bound
 }
 
 /// Snapshot recorded when Pass 0 switches from multi-pass columnar to opaque mid-stream.
 struct OpaqueSwitch {
+    split_row: usize,
     switch_row: usize,
     max_width: usize,
     finished_cols_count: usize,
     finished_cols_granted: usize,
-    finished_sum_col_max: usize,
-    finished_sum_col_spike: usize,
-    /// `None` when arities were deferred and must be replayed over `0..switch_row`.
+    /// `None` when arities must be replayed over `0..switch_row` (deferred or Pass 0 buckets discarded).
     arity_at_switch: Option<usize>,
-    max_ka_at_arity: usize,
-    max_ka_plus_spike: usize,
-    max_k_plus_spike: usize,
-    keys_before_switch: usize,
+    has_var_arity: bool,
+    pass0_group_clean: bool,
     exact_pre_split_peak: usize,
     opaque_equiv_at_switch: usize,
 }
@@ -3651,13 +3851,12 @@ enum ExactSizePayload {
         uniform_arity: Option<usize>,
         arities: ArityStage,
         arities_deferred: bool,
+        arities_contributed_to_pass: bool,
         opaque_equiv: usize,
         payload_granted: usize,
         single_pass: bool,
+        split_row: Option<usize>,
         exact_pre_split_peak: usize,
-        max_ka_at_arity: usize,
-        max_ka_plus_spike: usize,
-        max_k_plus_spike: usize,
     },
     Opaque {
         bytes: usize,
@@ -3685,13 +3884,12 @@ impl Default for ExactPass0 {
                 uniform_arity: None,
                 arities: ArityStage::default(),
                 arities_deferred: false,
+                arities_contributed_to_pass: false,
                 opaque_equiv: 0,
                 payload_granted: 0,
                 single_pass: true,
+                split_row: None,
                 exact_pre_split_peak: 0,
-                max_ka_at_arity: 0,
-                max_ka_plus_spike: 0,
-                max_k_plus_spike: 0,
             },
         }
     }
@@ -3709,9 +3907,10 @@ impl ExactPass0 {
         }
     }
 
-    fn push(&mut self, key: &[u8], row: &[u8]) {
+    fn push(&mut self, key: &[u8], row: &[u8], peaks: &mut MultiPassPeaks) {
         let n = self.keys.n;
         let key_bytes = self.keys.entry_bytes(key);
+        let keys_min = self.keys.min_live_after(key);
         let keys_live = self.keys.live_after(key);
         let keys_after = self.keys.granted_bytes().saturating_add(key_bytes);
         let row_opaque = leb_len(row.len()).saturating_add(row.len());
@@ -3735,17 +3934,15 @@ impl ExactPass0 {
                 uniform_arity,
                 arities,
                 arities_deferred,
+                arities_contributed_to_pass,
                 opaque_equiv,
                 payload_granted,
                 single_pass,
+                split_row,
                 exact_pre_split_peak,
-                max_ka_at_arity,
-                max_ka_plus_spike,
-                max_k_plus_spike,
             } => match validate_canonical_record(row) {
                 Some(k) => {
-                    let prev_width = *max_width;
-                    *max_width = prev_width.max(k);
+                    *max_width = (*max_width).max(k);
                     *opaque_equiv = opaque_equiv.saturating_add(row_opaque);
 
                     let arity_add_bytes = if n > 0 {
@@ -3760,26 +3957,27 @@ impl ExactPass0 {
                         None
                     };
 
-                    if !*arities_deferred {
-                        let arity_min_post = match arity_add_bytes {
-                            Some(add) => {
-                                let next = arities.staging.staged_len.saturating_add(add);
-                                if next >= CHUNK_TARGET {
-                                    0
-                                } else {
-                                    next
-                                }
+                    let arity_min_post = match arity_add_bytes {
+                        Some(add) => {
+                            let next = arities.staging.staged_len.saturating_add(add);
+                            if next >= CHUNK_TARGET {
+                                0
+                            } else {
+                                next
                             }
-                            None => arities.staging.staged_len,
-                        };
-                        if keys_live.saturating_add(arity_min_post) > PAGE_SIZE {
-                            if *single_pass {
-                                *single_pass = false;
-                                *exact_pre_split_peak = self.peak_single_pass;
-                            }
-                            *arities = ArityStage::default();
-                            *arities_deferred = true;
                         }
+                        None => arities.staging.staged_len,
+                    };
+
+                    if !*arities_deferred && keys_min.saturating_add(arity_min_post) > PAGE_SIZE {
+                        if *single_pass {
+                            *single_pass = false;
+                            *exact_pre_split_peak = self.peak_single_pass;
+                            *split_row = Some(n);
+                            group.sync_active_granted();
+                        }
+                        *arities = ArityStage::default();
+                        *arities_deferred = true;
                     }
 
                     let mut single_pass_col_limit = CHUNK_TARGET;
@@ -3836,6 +4034,8 @@ impl ExactPass0 {
                         if total_projected > PAGE_SIZE {
                             *single_pass = false;
                             *exact_pre_split_peak = self.peak_single_pass;
+                            *split_row = Some(n);
+                            group.sync_active_granted();
                         }
                     }
 
@@ -3914,15 +4114,19 @@ impl ExactPass0 {
                             .saturating_add(row_payload_add)
                             .saturating_sub(row_saved);
                     } else {
-                        let spike_upper = row_spike_upper(n, prev_width, row, k);
-                        *max_k_plus_spike =
-                            (*max_k_plus_spike).max(keys_after.saturating_add(spike_upper));
+                        let split = split_row.unwrap_or(n);
                         let arity_before = if *arities_deferred {
                             0
                         } else {
                             arities.granted_before_row()
                         };
-                        let arity_budget = PAGE_SIZE.saturating_sub(keys_live);
+                        let arity_key_reserve =
+                            if keys_live.saturating_add(arity_min_post) <= PAGE_SIZE {
+                                keys_live
+                            } else {
+                                keys_min
+                            };
+                        let arity_budget = PAGE_SIZE.saturating_sub(arity_key_reserve);
                         let arity_add = if n == 0 {
                             *uniform_arity = Some(k);
                             0
@@ -3946,16 +4150,21 @@ impl ExactPass0 {
                                 }
                             }
                         };
-                        if !*arities_deferred {
-                            let ka = keys_after
-                                .saturating_add(arity_before)
-                                .saturating_add(arity_add);
-                            *max_ka_at_arity = (*max_ka_at_arity).max(ka);
-                            *max_ka_plus_spike =
-                                (*max_ka_plus_spike).max(ka.saturating_add(spike_upper));
+                        let arity_pre = if *arities_deferred {
+                            0
+                        } else {
+                            arity_before.saturating_add(arity_add)
+                        };
+                        if arity_pre > 0 {
+                            *arities_contributed_to_pass = true;
                         }
                         let other_live = keys_live.saturating_add(arities.live_bytes());
-                        group.push_row_budgeted(n, row, k, other_live, true);
+                        let group_pre = group.push_row_budgeted(n, row, k, other_live, true, true);
+                        peaks.record_pass0(
+                            n.saturating_sub(split),
+                            keys_after,
+                            arity_pre.saturating_add(group_pre),
+                        );
                     }
                 }
                 None => {
@@ -3973,30 +4182,35 @@ impl ExactPass0 {
                             multipass_switch: None,
                         });
                     } else {
+                        let pass0_dirty = group.popped_in_window
+                            || (*arities_deferred && *arities_contributed_to_pass);
+                        let has_var_arity = *arities_deferred || arities.active;
                         let active = std::mem::take(&mut group.active);
-                        let finished_cols_count = active.len();
-                        let mut finished_cols_granted = 0usize;
-                        let mut finished_sum_col_max = 0usize;
-                        let mut finished_sum_col_spike = 0usize;
-                        active.for_each_consume(|col| {
-                            let (granted, max_res, spike) = col.finish_at_switch();
-                            finished_cols_granted = finished_cols_granted.saturating_add(granted);
-                            finished_sum_col_max = finished_sum_col_max.saturating_add(max_res);
-                            finished_sum_col_spike = finished_sum_col_spike.saturating_add(spike);
-                        });
+                        let (finished_cols_count, finished_cols_granted) = if pass0_dirty {
+                            (0, 0)
+                        } else {
+                            let count = active.len();
+                            let mut granted = 0usize;
+                            active.for_each_consume(|col| {
+                                granted = granted.saturating_add(col.finish_at_switch());
+                            });
+                            (count, granted)
+                        };
+                        let arity_at_switch = if *arities_deferred || (pass0_dirty && has_var_arity)
+                        {
+                            None
+                        } else {
+                            Some(arities.granted_before_row())
+                        };
                         let switch = OpaqueSwitch {
+                            split_row: split_row.unwrap_or(n),
                             switch_row: n,
                             max_width: *max_width,
                             finished_cols_count,
                             finished_cols_granted,
-                            finished_sum_col_max,
-                            finished_sum_col_spike,
-                            arity_at_switch: (!*arities_deferred)
-                                .then(|| arities.granted_before_row()),
-                            max_ka_at_arity: *max_ka_at_arity,
-                            max_ka_plus_spike: *max_ka_plus_spike,
-                            max_k_plus_spike: *max_k_plus_spike,
-                            keys_before_switch: self.keys.granted_bytes(),
+                            arity_at_switch,
+                            has_var_arity,
+                            pass0_group_clean: !pass0_dirty,
                             exact_pre_split_peak: *exact_pre_split_peak,
                             opaque_equiv_at_switch: target,
                         };
@@ -4012,66 +4226,279 @@ impl ExactPass0 {
         if let Some(next_payload) = switch_to_opaque {
             self.payload = next_payload;
         }
-        self.keys.advance(key);
+        let payload_live = match &self.payload {
+            ExactSizePayload::Opaque { .. } => 0,
+            ExactSizePayload::Columnar { group, arities, .. } => {
+                group.heap_bytes().saturating_add(arities.live_bytes())
+            }
+        };
+        self.keys
+            .advance(key, PAGE_SIZE.saturating_sub(payload_live));
     }
 }
 
-/// Runs a dedicated variable-arity sizing pass after `KeySizer` is dropped so the arity buffer
-/// has the full `PAGE_SIZE` budget (`other_live = 0`).
-fn run_deferred_arity_pass(
+/// Row interval `[start, end)` mapped into `PEAK_BUCKETS` buckets of width `2^shift`.
+#[derive(Clone, Copy)]
+struct RowWindow {
+    start: usize,
+    end: usize,
+    shift: u32,
+}
+
+impl RowWindow {
+    fn contains(&self, row_idx: usize) -> bool {
+        row_idx >= self.start && row_idx < self.end
+    }
+
+    fn record(&self, buckets: &mut PeakBuckets, row_idx: usize, val: usize) {
+        if self.contains(row_idx) {
+            buckets.record_fixed(row_idx.saturating_sub(self.start), self.shift, val);
+        }
+    }
+}
+
+#[cfg(test)]
+struct PassObserver<'a> {
+    pass_num: usize,
+    observe: &'a mut dyn FnMut(usize, usize),
+}
+
+#[cfg(test)]
+impl PassObserver<'_> {
+    fn record(&mut self, live: usize) {
+        (self.observe)(self.pass_num, live);
+    }
+
+    fn next_pass(&mut self) {
+        self.pass_num = self.pass_num.saturating_add(1);
+    }
+}
+
+/// Runs a dedicated variable-arity sizing pass after `KeySizer` is dropped (`other_live = 0`),
+/// recording exact per-row pre-flush arity grants into `buckets` over `window`.
+fn run_arity_pass(
     rows: &dyn Rows,
-    limit_rows: Option<usize>,
-    #[cfg(test)] pass_num: usize,
-    #[cfg(test)] observe: &mut impl FnMut(usize, usize),
+    window: RowWindow,
+    is_switch: bool,
+    buckets: &mut PeakBuckets,
+    #[cfg(test)] obs: &mut PassObserver<'_>,
 ) -> Result<AritySummary> {
     let mut arities = ArityStage::default();
     let mut uniform_arity: Option<usize> = None;
     let mut row_idx = 0usize;
     rows.each(&mut |_key, row| {
-        if limit_rows.is_none_or(|limit| row_idx < limit) {
+        if row_idx < window.end {
             let mut k = 0usize;
             for_each_canonical_field(row, |c, _, _, _| {
                 k = c.saturating_add(1);
             });
-            if row_idx == 0 {
+            let before = arities.granted_before_row();
+            let add = if row_idx == 0 {
                 uniform_arity = Some(k);
+                0
             } else {
                 match uniform_arity {
                     Some(u) if u != k => {
                         uniform_arity = None;
-                        arities.push_backfill_and_value(u, row_idx, k, PAGE_SIZE);
+                        arities.push_backfill_and_value(u, row_idx, k, PAGE_SIZE).0
                     }
-                    Some(_) => {}
-                    None => {
-                        arities.push_value(k, PAGE_SIZE);
-                    }
+                    Some(_) => 0,
+                    None => arities.push_value(k, PAGE_SIZE).0,
                 }
-            }
+            };
+            window.record(buckets, row_idx, before.saturating_add(add));
             #[cfg(test)]
-            observe(pass_num, arities.live_bytes());
+            obs.record(arities.live_bytes());
         }
         row_idx = row_idx.saturating_add(1);
         Ok(())
     })?;
-    Ok(if limit_rows.is_some() {
+    #[cfg(test)]
+    obs.next_pass();
+    Ok(if is_switch {
         arities.finish_at_switch()
     } else {
         arities.finish()
     })
 }
 
+/// Aggregated column-group summaries returned by [`run_column_groups`].
+#[derive(Default)]
+struct ColumnGroupTotals {
+    final_resident: usize,
+    end_grant: usize,
+    granted_at_switch: usize,
+}
+
+/// Runs budgeted `PAGE_SIZE` column-group passes covering `[group_start..max_width)` over
+/// `0..window.end`, folding each clean group's per-row pre-flush maxima into `peaks.total`.
+fn run_column_groups(
+    rows: &dyn Rows,
+    window: RowWindow,
+    cols: (usize, usize),
+    is_switch: bool,
+    peaks: &mut MultiPassPeaks,
+    #[cfg(test)] obs: &mut PassObserver<'_>,
+) -> Result<ColumnGroupTotals> {
+    let (mut group_start, max_width) = cols;
+    let mut totals = ColumnGroupTotals::default();
+    let mut fixed_end: Option<usize> = None;
+    while group_start < max_width {
+        let mut group = PassGroup::new_capped(group_start, fixed_end);
+        peaks.pass.clear();
+        let mut row_idx = 0usize;
+        rows.each(&mut |_key, row| {
+            if row_idx < window.end {
+                let mut k = 0usize;
+                for_each_canonical_field(row, |c, _, _, _| {
+                    k = c.saturating_add(1);
+                });
+                let in_window = window.contains(row_idx);
+                let group_pre = group.push_row_budgeted(row_idx, row, k, 0, false, in_window);
+                window.record(&mut peaks.pass, row_idx, group_pre);
+                #[cfg(test)]
+                obs.record(group.live_heap_bytes());
+            }
+            row_idx = row_idx.saturating_add(1);
+            Ok(())
+        })?;
+        #[cfg(test)]
+        obs.next_pass();
+        let finished = group.active.len();
+        if finished == 0 {
+            break;
+        }
+        if group.popped_in_window {
+            let next_end = group_start.saturating_add(finished);
+            if fixed_end.is_none_or(|prev| next_end < prev) {
+                fixed_end = Some(next_end);
+                continue;
+            }
+        }
+        peaks.fold_pass();
+        group.active.for_each_consume(|col| {
+            if is_switch {
+                totals.granted_at_switch = totals
+                    .granted_at_switch
+                    .saturating_add(col.finish_at_switch());
+            } else {
+                let s = col.finish();
+                totals.final_resident = totals.final_resident.saturating_add(s.final_resident);
+                totals.end_grant = totals.end_grant.saturating_add(s.end_grant);
+            }
+        });
+        group_start = group_start.saturating_add(finished);
+        fixed_end = None;
+    }
+    Ok(totals)
+}
+
+/// Refines coarse buckets (`window.shift > 0`) whenever any bucket exceeds `floor`, trimming low
+/// endpoints into the narrowest span containing the peak tier without raising `outside_peak` above
+/// secondary peaks; strictly lowers `shift` each step with zero heap beyond `PAGE_SIZE`.
+fn refine_multipass_peak(
+    rows: &dyn Rows,
+    initial: RowWindow,
+    spec: (usize, bool, usize),
+    peaks: &mut MultiPassPeaks,
+    #[cfg(test)] obs: &mut PassObserver<'_>,
+) -> Result<usize> {
+    let (max_width, has_var_arity, floor) = spec;
+    let mut window = initial;
+    let mut outside_peak = 0usize;
+    loop {
+        let best_peak = peaks.total.max_val();
+        let thresh = outside_peak.max(floor);
+        if window.shift == 0 || best_peak <= thresh {
+            return Ok(best_peak.max(outside_peak));
+        }
+        let len = window.end.saturating_sub(window.start);
+        if len <= 1 {
+            return Ok(best_peak.max(outside_peak));
+        }
+        let num_bins = len
+            .saturating_sub(1)
+            .checked_shr(window.shift)
+            .unwrap_or(0)
+            .saturating_add(1)
+            .min(PEAK_BUCKETS);
+        let (lo_b, hi_b, trimmed_max) =
+            peaks
+                .total
+                .trim_peak_span(num_bins, window.shift, best_peak, thresh);
+        let step = 1usize.checked_shl(window.shift).unwrap_or(usize::MAX);
+        let sub_start = window.start.saturating_add(lo_b.saturating_mul(step));
+        let sub_end = window
+            .start
+            .saturating_add(hi_b.saturating_add(1).saturating_mul(step))
+            .min(window.end);
+        let sub_shift = bucket_shift_for_len(sub_end.saturating_sub(sub_start));
+        if sub_shift >= window.shift {
+            return Ok(best_peak.max(outside_peak));
+        }
+        outside_peak = outside_peak.max(trimmed_max);
+        let sub = RowWindow {
+            start: sub_start,
+            end: sub_end,
+            shift: sub_shift,
+        };
+        peaks.total.clear();
+        peaks.pass.clear();
+        {
+            let mut keys = KeySizer::default();
+            let mut row_idx = 0usize;
+            rows.each(&mut |key, _row| {
+                if row_idx < sub.end {
+                    let keys_after = keys.granted_bytes().saturating_add(keys.entry_bytes(key));
+                    sub.record(&mut peaks.total, row_idx, keys_after);
+                    keys.advance(key, PAGE_SIZE);
+                    #[cfg(test)]
+                    obs.record(keys.live_heap_bytes());
+                }
+                row_idx = row_idx.saturating_add(1);
+                Ok(())
+            })?;
+            #[cfg(test)]
+            obs.next_pass();
+        }
+        if has_var_arity {
+            peaks.pass.clear();
+            let _ = run_arity_pass(
+                rows,
+                sub,
+                true,
+                &mut peaks.pass,
+                #[cfg(test)]
+                obs,
+            )?;
+            peaks.fold_pass();
+        }
+        let _ = run_column_groups(
+            rows,
+            sub,
+            (0, max_width),
+            true,
+            peaks,
+            #[cfg(test)]
+            obs,
+        )?;
+        window = sub;
+    }
+}
+
 /// Computes exact `Packed::sized(rows)` via budgeted column-group passes using real
-/// [`Chunk::compress`], keeping active live heap `<= PAGE_SIZE` after every row callback and
-/// bounding multi-pass peak grant in O(1) RAM via `sum(M_j) + min(row_spike_upper, sum(Delta_c))`.
+/// [`Chunk::compress`], keeping retained heap `<= PAGE_SIZE` after every row callback and
+/// tracking row-coexisting multi-pass peaks via [`PeakBuckets`] (zero heap overhead).
 fn exact_packed_sized(
     rows: &dyn Rows,
     #[cfg(test)] mut observe_pass_row: impl FnMut(usize, usize),
 ) -> Result<(usize, Read)> {
     let mut pass0 = ExactPass0::default();
+    let mut peaks = MultiPassPeaks::new();
     let mut read = Read::default();
     rows.each(&mut |key, row| {
         read.add(key, row);
-        pass0.push(key, row);
+        pass0.push(key, row, &mut peaks);
         #[cfg(test)]
         observe_pass_row(0, pass0.live_heap_bytes());
         Ok(())
@@ -4083,10 +4510,17 @@ fn exact_packed_sized(
         peak_single_pass,
         payload,
     } = pass0;
+    let total_rows = keys.n;
     let keys_total = keys.granted_bytes();
     let ends_base = keys.ends_base();
     let keys_and_ends = keys_total.saturating_add(ends_base);
     drop(keys);
+
+    #[cfg(test)]
+    let mut obs = PassObserver {
+        pass_num: 1,
+        observe: &mut observe_pass_row,
+    };
 
     match payload {
         ExactSizePayload::Opaque {
@@ -4102,88 +4536,69 @@ fn exact_packed_sized(
             let Some(sw) = multipass_switch else {
                 return Ok((opaque_final, read));
             };
-            #[cfg(test)]
-            let mut pass_num = 1usize;
-            let (arity_at_switch, ka_at_arity, ka_plus_spike) = match sw.arity_at_switch {
-                Some(a) => (a, sw.max_ka_at_arity, sw.max_ka_plus_spike),
+            let window = RowWindow {
+                start: sw.split_row,
+                end: sw.switch_row,
+                shift: peaks.shift,
+            };
+            if sw.pass0_group_clean {
+                peaks.fold_pass();
+            } else {
+                peaks.pass.clear();
+            }
+            let arity_at_switch = match sw.arity_at_switch {
+                Some(a) => a,
                 None => {
-                    let arity_sum = run_deferred_arity_pass(
+                    peaks.pass.clear();
+                    let arity_sum = run_arity_pass(
                         rows,
-                        Some(sw.switch_row),
+                        window,
+                        true,
+                        &mut peaks.pass,
                         #[cfg(test)]
-                        pass_num,
-                        #[cfg(test)]
-                        &mut observe_pass_row,
+                        &mut obs,
                     )?;
-                    #[cfg(test)]
-                    {
-                        pass_num = pass_num.saturating_add(1);
-                    }
-                    let arity_peak = arity_sum.max_resident.saturating_add(arity_sum.max_spike);
-                    (
-                        arity_sum.granted_at_switch,
-                        sw.keys_before_switch.saturating_add(arity_peak),
-                        sw.max_k_plus_spike.saturating_add(arity_peak),
-                    )
+                    peaks.fold_pass();
+                    arity_sum.granted_at_switch
                 }
             };
-            let mut total_cols_granted = sw.finished_cols_granted;
-            let mut sum_col_max = sw.finished_sum_col_max;
-            let mut sum_col_spike = sw.finished_sum_col_spike;
-            let mut group_start = sw.finished_cols_count;
-            while group_start < sw.max_width {
-                let mut group = PassGroup::new(group_start);
-                let mut row_idx = 0usize;
-                rows.each(&mut |_key, row| {
-                    if row_idx < sw.switch_row {
-                        let mut k = 0usize;
-                        for_each_canonical_field(row, |c, _, _, _| {
-                            k = c.saturating_add(1);
-                        });
-                        group.push_row_budgeted(row_idx, row, k, 0, false);
-                        #[cfg(test)]
-                        observe_pass_row(pass_num, group.live_heap_bytes());
-                    }
-                    row_idx = row_idx.saturating_add(1);
-                    Ok(())
-                })?;
-                let finished = group.active.len();
-                group.active.for_each_consume(|col| {
-                    let (granted, max_res, spike) = col.finish_at_switch();
-                    total_cols_granted = total_cols_granted.saturating_add(granted);
-                    sum_col_max = sum_col_max.saturating_add(max_res);
-                    sum_col_spike = sum_col_spike.saturating_add(spike);
-                });
-                if finished == 0 {
-                    break;
-                }
-                group_start = group_start.saturating_add(finished);
+            let col_totals = run_column_groups(
+                rows,
+                window,
+                (sw.finished_cols_count, sw.max_width),
+                true,
+                &mut peaks,
                 #[cfg(test)]
-                {
-                    pass_num = pass_num.saturating_add(1);
-                }
-            }
-            let multipass_bound = ka_plus_spike
-                .min(ka_at_arity.saturating_add(sum_col_spike))
-                .saturating_add(sum_col_max);
-            let columnar_row_peak = sw.exact_pre_split_peak.max(multipass_bound);
+                &mut obs,
+            )?;
+            let total_cols_granted = sw
+                .finished_cols_granted
+                .saturating_add(col_totals.granted_at_switch);
             let payload_granted_at_switch = arity_at_switch.saturating_add(total_cols_granted);
             let opaque_after_switch = bytes.saturating_sub(sw.opaque_equiv_at_switch);
             let end_peak = keys_and_ends
                 .saturating_add(payload_granted_at_switch.max(sw.opaque_equiv_at_switch))
                 .saturating_add(opaque_after_switch);
-            Ok((opaque_final.max(columnar_row_peak).max(end_peak), read))
+            let floor = opaque_final.max(end_peak).max(sw.exact_pre_split_peak);
+            let multipass_peak = refine_multipass_peak(
+                rows,
+                window,
+                (sw.max_width, sw.has_var_arity, floor),
+                &mut peaks,
+                #[cfg(test)]
+                &mut obs,
+            )?;
+            Ok((floor.max(multipass_peak), read))
         }
         ExactSizePayload::Columnar {
             group,
             max_width,
             arities,
             arities_deferred,
+            arities_contributed_to_pass,
             single_pass,
+            split_row,
             exact_pre_split_peak,
-            max_ka_at_arity,
-            max_ka_plus_spike,
-            max_k_plus_spike,
             ..
         } => {
             if single_pass {
@@ -4207,76 +4622,60 @@ fn exact_packed_sized(
                 return Ok((final_resident.max(peak_grant), read));
             }
 
+            let window = RowWindow {
+                start: split_row.unwrap_or(total_rows),
+                end: total_rows,
+                shift: peaks.shift,
+            };
+            let pass0_dirty =
+                group.popped_in_window || (arities_deferred && arities_contributed_to_pass);
+            let has_var_arity = arities_deferred || arities.active;
+
             let mut cols_final = 0usize;
             let mut cols_end_grant = 0usize;
-            let mut sum_col_max = 0usize;
-            let mut sum_col_spike = 0usize;
-            let mut group_start = group.active.len();
-            group.active.for_each_consume(|col| {
-                let s = col.finish();
-                cols_final = cols_final.saturating_add(s.final_resident);
-                cols_end_grant = cols_end_grant.saturating_add(s.end_grant);
-                sum_col_max = sum_col_max.saturating_add(s.max_resident);
-                sum_col_spike = sum_col_spike.saturating_add(s.max_spike);
-            });
-
-            #[cfg(test)]
-            let mut pass_num = 1usize;
-            let (arity_sum, ka_at_arity, ka_plus_spike) = if arities_deferred {
-                drop(arities);
-                let s = run_deferred_arity_pass(
-                    rows,
-                    None,
-                    #[cfg(test)]
-                    pass_num,
-                    #[cfg(test)]
-                    &mut observe_pass_row,
-                )?;
-                #[cfg(test)]
-                {
-                    pass_num = pass_num.saturating_add(1);
-                }
-                let arity_peak = s.max_resident.saturating_add(s.max_spike);
-                (
-                    s,
-                    keys_total.saturating_add(arity_peak),
-                    max_k_plus_spike.saturating_add(arity_peak),
-                )
+            let group_start = if pass0_dirty {
+                drop(group);
+                peaks.pass.clear();
+                0
             } else {
-                (arities.finish(), max_ka_at_arity, max_ka_plus_spike)
-            };
-
-            while group_start < max_width {
-                let mut deferred = PassGroup::new(group_start);
-                let mut row_idx = 0usize;
-                rows.each(&mut |_key, row| {
-                    let mut k = 0usize;
-                    for_each_canonical_field(row, |c, _, _, _| {
-                        k = c.saturating_add(1);
-                    });
-                    deferred.push_row_budgeted(row_idx, row, k, 0, false);
-                    #[cfg(test)]
-                    observe_pass_row(pass_num, deferred.live_heap_bytes());
-                    row_idx = row_idx.saturating_add(1);
-                    Ok(())
-                })?;
-                let finished = deferred.active.len();
-                deferred.active.for_each_consume(|col| {
+                peaks.fold_pass();
+                let count = group.active.len();
+                group.active.for_each_consume(|col| {
                     let s = col.finish();
                     cols_final = cols_final.saturating_add(s.final_resident);
                     cols_end_grant = cols_end_grant.saturating_add(s.end_grant);
-                    sum_col_max = sum_col_max.saturating_add(s.max_resident);
-                    sum_col_spike = sum_col_spike.saturating_add(s.max_spike);
                 });
-                if finished == 0 {
-                    break;
-                }
-                group_start = group_start.saturating_add(finished);
+                count
+            };
+
+            let arity_sum = if arities_deferred || (pass0_dirty && has_var_arity) {
+                drop(arities);
+                peaks.pass.clear();
+                let s = run_arity_pass(
+                    rows,
+                    window,
+                    false,
+                    &mut peaks.pass,
+                    #[cfg(test)]
+                    &mut obs,
+                )?;
+                peaks.fold_pass();
+                s
+            } else {
+                arities.finish()
+            };
+
+            let col_totals = run_column_groups(
+                rows,
+                window,
+                (group_start, max_width),
+                false,
+                &mut peaks,
                 #[cfg(test)]
-                {
-                    pass_num = pass_num.saturating_add(1);
-                }
-            }
+                &mut obs,
+            )?;
+            cols_final = cols_final.saturating_add(col_totals.final_resident);
+            cols_end_grant = cols_end_grant.saturating_add(col_totals.end_grant);
 
             let final_resident = keys_and_ends
                 .saturating_add(cols_final)
@@ -4284,11 +4683,16 @@ fn exact_packed_sized(
             let end_peak = keys_and_ends
                 .saturating_add(cols_end_grant)
                 .saturating_add(arity_sum.end_grant);
-            let multipass_bound = ka_plus_spike
-                .min(ka_at_arity.saturating_add(sum_col_spike))
-                .saturating_add(sum_col_max);
-            let row_peak = exact_pre_split_peak.max(multipass_bound);
-            Ok((final_resident.max(end_peak).max(row_peak), read))
+            let floor = final_resident.max(end_peak).max(exact_pre_split_peak);
+            let multipass_peak = refine_multipass_peak(
+                rows,
+                window,
+                (max_width, has_var_arity, floor),
+                &mut peaks,
+                #[cfg(test)]
+                &mut obs,
+            )?;
+            Ok((floor.max(multipass_peak), read))
         }
     }
 }
@@ -8333,5 +8737,598 @@ mod tests {
             })
             .collect();
         check("giant-keys", &giant_keys);
+    }
+
+    /// Measures the exact uncapped peak grant taken from a [`Source`] during a full
+    /// `Columns::<Packed>::rebuild` (one block of all `rows`), alongside the final resident size.
+    fn measure_uncapped_peak_grant(rows: &Rowset) -> (usize, usize) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct PeakSource {
+            held: AtomicU64,
+            peak: AtomicU64,
+        }
+        impl Source for PeakSource {
+            fn take(&self, _what: &'static str, bytes: u64) -> Result<()> {
+                let now = self.held.fetch_add(bytes, Ordering::SeqCst) + bytes;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                Ok(())
+            }
+            fn give(&self, bytes: u64) {
+                self.held.fetch_sub(bytes, Ordering::SeqCst);
+            }
+            fn room(&self) -> Result<u64> {
+                Ok(u64::MAX)
+            }
+        }
+
+        let src = Arc::new(PeakSource {
+            held: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+        });
+        let room: Arc<dyn Source> = src.clone();
+        let copy =
+            Columns::<Packed>::new(Arc::new(Feed::new(77, room.clone(), Box::new(|| 0))), room);
+        copy.rebuild(1, rows, 0).unwrap();
+        let resident = copy.blocks_resident();
+        let peak = usize::try_from(src.peak.load(Ordering::SeqCst)).unwrap();
+        drop(copy);
+        assert_eq!(src.held.load(Ordering::SeqCst), 0);
+        (peak, resident)
+    }
+
+    /// W3C-2d R9 (AC-CB.2.2, `replay_sparse.py` / `rev-w3c2d-r8-codex` P2): staggered sparse
+    /// columns (64 rows x 32 nullable BLOB cols, each column holding 3,000 B zeros in two
+    /// consecutive staggered rows) peak at ~11 KiB during an uncapped build; multi-pass
+    /// `Packed::sized` must track row-coexisting peaks instead of summing disjoint per-column
+    /// maxima (which produced 136,299 B > 131,072 B), so a refused copy rebuilds immediately at
+    /// 128 KiB free.
+    #[test]
+    fn w3c2d_r9_staggered_sparse_sql_resumes_at_128kib() {
+        use crate::io::MemoryIO;
+        use crate::storage::versioned::{
+            columns_sql::Rebuy,
+            memory::{Capped, Source},
+        };
+        use crate::types::{ImmutableRecord, Value};
+        use crate::{ConnectOpts, Connection, Database, SqliteDialect};
+
+        let run_sum = |c: &Arc<Connection>| {
+            let mut rows = 0usize;
+            let mut stmt = c.prepare("SELECT SUM(id) FROM t").unwrap();
+            stmt.run_with_row_callback(|row| {
+                let values: Vec<_> = row.get_values().cloned().collect();
+                assert_eq!(values, vec![Value::from_i64(64 * 65 / 2)]);
+                rows += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rows, 1);
+        };
+        let setup = || {
+            let budget = Arc::new(Capped::new(1 << 30));
+            let db = Database::open_file(
+                Arc::new(MemoryIO::new()),
+                ":memory:",
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            let c = db
+                .connect(
+                    ConnectOpts::new()
+                        .with_versioned_storage()
+                        .with_memory(budget.clone()),
+                )
+                .unwrap();
+            c.versioned_storage().unwrap().set_copy_rebuy(Rebuy::Room);
+            let cols = (0..32)
+                .map(|c| format!("v{c} BLOB"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            c.execute(format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, {cols}) COLUMNAR"
+            ))
+            .unwrap();
+            let payloads = (0..32)
+                .map(|c| {
+                    format!(
+                        "CASE WHEN value IN ({}, {}) THEN zeroblob(3000) ELSE NULL END",
+                        2 * c + 1,
+                        2 * c + 2
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            c.execute(format!(
+                "INSERT INTO t SELECT value, {payloads} FROM generate_series(1, 64)"
+            ))
+            .unwrap();
+            (db, c, budget)
+        };
+        let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            let now = budget.room().unwrap();
+            if now > free {
+                budget.take("other use", now - free).unwrap();
+                *outstanding += now - free;
+            } else {
+                let refund = (*outstanding).min(free - now);
+                budget.give(refund);
+                *outstanding -= refund;
+            }
+        };
+
+        let (_cdb, control, cb) = setup();
+        let (_tdb, test, tb) = setup();
+        let sc = control.versioned_storage().unwrap();
+        let st = test.versioned_storage().unwrap();
+        let mut normal = 0u64;
+        let mut tight = 0u64;
+        run_sum(&control);
+        run_sum(&test);
+        limit_room(&tb, &mut tight, 1_000);
+        run_sum(&test);
+        let waiting = st.copy_waiting();
+        assert_eq!(waiting.len(), 1);
+        let requested = waiting[0].bytes;
+        let room = 128 * 1024;
+        limit_room(&cb, &mut normal, room);
+        run_sum(&control);
+        let built = sc.copy_held();
+        assert!(built.0 > 0, "fresh sparse build must succeed at 128 KiB");
+        assert!(
+            requested >= built.0 && requested <= 20_000,
+            "staggered sparse waiting_bytes={requested} outside [built={}, 20_000]",
+            built.0
+        );
+        limit_room(&tb, &mut tight, room);
+        let rebuys_before = st.copy_counts().rebuys;
+        for _ in 0..3 {
+            run_sum(&test);
+        }
+        assert!(
+            st.copy_counts().rebuys > rebuys_before && st.copy_waiting().is_empty(),
+            "refused sparse copy stayed queued at {room} B free: waiting={:?}",
+            st.copy_waiting()
+        );
+        assert_eq!(st.copy_held(), built);
+
+        // Storage-level checks: forward rotate-16/32/48, reverse rotate-32 (adversarial popping),
+        // rotate-32 + 2,000 NULL rows, and a 4,160-row staggered 64 KiB burst straddling coarse
+        // buckets (proving span-zoom refinement collapses multi-bucket collisions to exact peak).
+        let make_rotate =
+            |cols: usize, reverse: bool, extra_null_rows: usize, blob_a: usize, blob_b: usize| {
+                let total_rows = cols * 2 + extra_null_rows;
+                (0..total_rows)
+                    .map(|r| {
+                        let vals: Vec<Value> = (0..cols)
+                            .map(|c| {
+                                let slot = if reverse { cols - 1 - c } else { c };
+                                if r == 2 * slot {
+                                    Value::from_blob(vec![0u8; blob_a])
+                                } else if r == 2 * slot + 1 {
+                                    Value::from_blob(vec![0u8; blob_b])
+                                } else {
+                                    Value::Null
+                                }
+                            })
+                            .collect();
+                        let rec = ImmutableRecord::from_values(vals.iter(), vals.len())
+                            .unwrap()
+                            .get_payload()
+                            .to_vec();
+                        ((r as u64).to_be_bytes().to_vec(), rec)
+                    })
+                    .collect::<Rowset>()
+            };
+
+        for (label, rows, max_need) in [
+            (
+                "rotate-16",
+                make_rotate(16, false, 0, 3_000, 3_000),
+                12_000usize,
+            ),
+            (
+                "rotate-32",
+                make_rotate(32, false, 0, 3_000, 3_000),
+                15_000usize,
+            ),
+            (
+                "rotate-48",
+                make_rotate(48, false, 0, 3_000, 3_000),
+                20_000usize,
+            ),
+            (
+                "reverse-rotate-32",
+                make_rotate(32, true, 0, 3_000, 3_000),
+                15_000usize,
+            ),
+            (
+                "rotate-32-plus-2000-nulls",
+                make_rotate(32, false, 2_000, 4_090, 4_090),
+                95_000usize,
+            ),
+            (
+                "rotate-16-64k-straddling-4160-rows",
+                make_rotate(16, false, 4_128, 4_090, 64_000),
+                110_000usize,
+            ),
+        ] {
+            let mut max_live = 0usize;
+            let (need, read) = exact_packed_sized(&rows, |_, live| {
+                max_live = max_live.max(live);
+            })
+            .unwrap();
+            assert_eq!(read.rows, as_u64(rows.len()), "{label}");
+            assert!(
+                max_live <= PAGE_SIZE,
+                "{label}: live heap {max_live} exceeded PAGE_SIZE ({PAGE_SIZE})"
+            );
+            let (peak, resident) = measure_uncapped_peak_grant(&rows);
+            assert!(
+                need >= peak && need >= resident,
+                "{label}: underestimate need={need} < peak={peak} / resident={resident}"
+            );
+            assert!(
+                need <= max_need && need <= peak.saturating_add(PAGE_SIZE),
+                "{label}: overestimate need={need} > min({max_need}, peak+PAGE_SIZE={}) (actual peak={peak})",
+                peak.saturating_add(PAGE_SIZE)
+            );
+            let cap = Arc::new(Capped::new(as_u64(need)));
+            let copy = Columns::<Packed>::new(
+                Arc::new(Feed::new(81, cap.clone(), Box::new(|| 0))),
+                cap.clone(),
+            );
+            copy.rebuild(1, &rows, 0)
+                .unwrap_or_else(|e| panic!("{label}: rebuild at sized {need} failed: {e:?}"));
+            assert_eq!(copy.blocks_resident(), resident, "{label}");
+            assert_eq!(copy.scan(1, &rows).unwrap().0, rows, "{label}");
+            drop(copy);
+            assert_eq!(cap.held(), 0, "{label}");
+        }
+    }
+
+    /// W3C-2d R9 (AC-CB.1.1, AC-CB.2.2, CLAUDE.md §2): simultaneous 32-column aligned flushes,
+    /// wide growing tables (`0 -> 1 -> 50 -> 2,000` cols), opaque mid-stream switches, and 512
+    /// seeded randomized tables must ALL keep row-end retained heap `<= PAGE_SIZE` (`4,096 B`)
+    /// with ZERO grant underestimates against the uncapped build peak.
+    #[test]
+    fn w3c2d_r9_wide_simultaneous_and_seeded_matrix_zero_underestimates() {
+        use crate::storage::versioned::memory::Capped;
+        use crate::types::{ImmutableRecord, Value};
+
+        let key = |i: usize| (i as u64).to_be_bytes().to_vec();
+        let rec = |vals: Vec<Value>| {
+            ImmutableRecord::from_values(vals.iter(), vals.len())
+                .unwrap()
+                .get_payload()
+                .to_vec()
+        };
+        let verify_table = |label: &str, rows: &Rowset| {
+            let mut max_live = 0usize;
+            let (need, read) = exact_packed_sized(rows, |_, live| {
+                max_live = max_live.max(live);
+            })
+            .unwrap();
+            assert_eq!(sized::<Packed>(rows).unwrap(), (need, read), "{label}");
+            assert_eq!(read.rows, as_u64(rows.len()), "{label}");
+            assert!(
+                max_live <= PAGE_SIZE,
+                "{label}: retained heap {max_live} > PAGE_SIZE ({PAGE_SIZE})"
+            );
+            let (peak, resident) = measure_uncapped_peak_grant(rows);
+            assert!(
+                need >= peak && need >= resident,
+                "{label}: UNDERESTIMATE need={need} < peak={peak} (resident={resident})"
+            );
+            let cap = Arc::new(Capped::new(as_u64(need)));
+            let copy = Columns::<Packed>::new(
+                Arc::new(Feed::new(82, cap.clone(), Box::new(|| 0))),
+                cap.clone(),
+            );
+            copy.rebuild(1, rows, 0)
+                .unwrap_or_else(|e| panic!("{label}: rebuild at {need} failed: {e:?}"));
+            assert_eq!(copy.blocks_resident(), resident, "{label}");
+            assert_eq!(copy.granted(), resident, "{label}");
+            drop(copy);
+            assert_eq!(cap.held(), 0, "{label}");
+            (need, peak)
+        };
+
+        // 1. Simultaneous 32-column aligned flushes (compressible & incompressible).
+        let mut rng = 0x51a7_9b3c_d4e2_f001_u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let rand_blob = |next: &mut dyn FnMut() -> u64, len: usize| -> Vec<u8> {
+            (0..len).map(|_| (next() >> 24) as u8).collect()
+        };
+        let sim_32_incomp: Rowset = (0..6usize)
+            .map(|r| {
+                let vals: Vec<Value> = (0..32)
+                    .map(|_| {
+                        if r == 0 {
+                            Value::from_blob(vec![0u8; 1_200])
+                        } else if r == 1 {
+                            Value::from_blob(rand_blob(&mut next_u64, 3_000))
+                        } else {
+                            Value::Null
+                        }
+                    })
+                    .collect();
+                (key(r), rec(vals))
+            })
+            .collect();
+        let (sim_incomp_need, sim_incomp_peak) =
+            verify_table("sim-32-incompressible", &sim_32_incomp);
+        assert!(
+            sim_incomp_need <= sim_incomp_peak.saturating_add(PAGE_SIZE),
+            "sim-32-incompressible double-counted flush: need={sim_incomp_need} vs peak={sim_incomp_peak}"
+        );
+
+        let aligned_8_incomp: Rowset = (0..24usize)
+            .map(|r| {
+                let vals: Vec<Value> = (0..8)
+                    .map(|_| {
+                        if r == 0 {
+                            Value::from_blob(vec![0u8; 1_200])
+                        } else if r == 1 {
+                            Value::from_blob(rand_blob(&mut next_u64, 12_000))
+                        } else {
+                            Value::Null
+                        }
+                    })
+                    .collect();
+                (key(r), rec(vals))
+            })
+            .collect();
+        let (aligned_8_need, aligned_8_peak) =
+            verify_table("aligned-8-incompressible", &aligned_8_incomp);
+        assert!(
+            aligned_8_need <= 131_072,
+            "aligned-8-incompressible need={aligned_8_need} > 131,072 (peak={aligned_8_peak})"
+        );
+
+        let sim_32_comp: Rowset = (0..6usize)
+            .map(|r| {
+                let vals: Vec<Value> = (0..32)
+                    .map(|_| {
+                        if r <= 1 {
+                            Value::from_blob(vec![0u8; 3_000])
+                        } else {
+                            Value::Null
+                        }
+                    })
+                    .collect();
+                (key(r), rec(vals))
+            })
+            .collect();
+        verify_table("sim-32-compressible", &sim_32_comp);
+
+        // 2. Growing widths 0 -> 1 -> 50 -> 2,000 + opaque switch variant.
+        let widths = [0usize, 1, 50, 2_000, 1, 50];
+        let late_width: Rowset = widths
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| (key(i), rec(vec![Value::Null; w])))
+            .collect();
+        verify_table("late-width-2000", &late_width);
+
+        let mut late_switch = late_width;
+        late_switch.push((key(widths.len()), vec![0xff, 0x00, 0xab, 0xcd]));
+        late_switch.push((key(widths.len() + 1), rec(vec![Value::from_i64(7); 4])));
+        verify_table("late-switch-2000", &late_switch);
+
+        // 3. 512 deterministic seeded randomized tables across diverse shapes.
+        for seed_idx in 0..512u64 {
+            let mut s = 0x2026_1201_0000_0001_u64
+                .wrapping_add(seed_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s
+            };
+            let nrows = match seed_idx % 8 {
+                0 => 1 + (next() as usize % 8),
+                1 => 8 + (next() as usize % 40),
+                2 => 32 + (next() as usize % 96),
+                3 => 64 + (next() as usize % 200),
+                _ => 4 + (next() as usize % 48),
+            };
+            let base_cols = match seed_idx % 6 {
+                0 => 1 + (next() as usize % 4),
+                1 => 8 + (next() as usize % 24),
+                2 => 24 + (next() as usize % 48),
+                _ => 2 + (next() as usize % 16),
+            };
+            let var_arity = seed_idx % 3 == 0;
+            let opaque_row = if seed_idx % 7 == 0 && nrows > 2 {
+                Some(1 + (next() as usize % (nrows - 1)))
+            } else {
+                None
+            };
+            let mut rows = Vec::with_capacity(nrows);
+            for r in 0..nrows {
+                let mut k = (r as u64).to_be_bytes().to_vec();
+                match seed_idx % 5 {
+                    0 => {}
+                    1 => {
+                        if r % 2 == 1 {
+                            k.push(0x41);
+                        }
+                    }
+                    2 => {
+                        let extra = (next() as usize) % 64;
+                        k.resize(8 + extra, (r & 0xff) as u8);
+                    }
+                    3 if r == 0 => {
+                        k.resize(5_000, 0x55);
+                    }
+                    _ => {}
+                }
+                if opaque_row == Some(r) {
+                    let len = 4 + (next() as usize % 64);
+                    let mut raw = vec![0xffu8];
+                    for _ in 1..len {
+                        raw.push((next() >> 16) as u8);
+                    }
+                    rows.push((k, raw));
+                    continue;
+                }
+                let ncols = if var_arity {
+                    match next() % 5 {
+                        0 => 0,
+                        1 => base_cols / 2,
+                        2 => base_cols + (next() as usize % 8),
+                        _ => base_cols,
+                    }
+                } else {
+                    base_cols
+                };
+                let mut vals = Vec::with_capacity(ncols);
+                for c in 0..ncols {
+                    let roll = next() % 100;
+                    let v = if roll < 55 {
+                        Value::Null
+                    } else if roll < 70 {
+                        Value::from_i64((next() as i64) % 10_000)
+                    } else if roll < 80 {
+                        let len = 1 + (next() as usize % 128);
+                        Value::from_text("a".repeat(len))
+                    } else if roll < 92 {
+                        // Compressible blob (including staggered & near-page lengths).
+                        let len = match next() % 4 {
+                            0 => 300,
+                            1 => 2_500,
+                            2 => 4_090,
+                            _ => 5_000,
+                        };
+                        if seed_idx % 4 == 0 && (r / 2) % base_cols.max(1) != c {
+                            Value::Null
+                        } else {
+                            Value::from_blob(vec![(c & 0xff) as u8; len])
+                        }
+                    } else {
+                        // Incompressible blob.
+                        let len = match next() % 3 {
+                            0 => 200,
+                            1 => 1_800,
+                            _ => 4_500,
+                        };
+                        let bytes: Vec<u8> = (0..len).map(|_| (next() >> 24) as u8).collect();
+                        Value::from_blob(bytes)
+                    };
+                    vals.push(v);
+                }
+                rows.push((k, rec(vals)));
+            }
+            verify_table(&format!("seed-{seed_idx}"), &rows);
+        }
+    }
+
+    /// W3C-2d R9 (`rev-w3c2d-r8-codex` P4): `KeySizer::advance` must reuse existing spare capacity
+    /// when `retained_key_capacity + other_retained_buffers <= PAGE_SIZE`, eliminating per-row
+    /// reallocation churn on alternating short keys (8,192 rows of 8B/9B keys => `<= 2` reallocs
+    /// for both 0-col and 1-integer-col rows) while still shrinking to keep row-end heap
+    /// `<= PAGE_SIZE` on large keys up to 16,384 B and near-page column buffers.
+    #[test]
+    fn w3c2d_r9_key_sizer_reuses_capacity_on_alternating_short_keys_and_bounds_large_keys() {
+        use crate::types::{ImmutableRecord, Value};
+
+        let run_alternating = |with_int_col: bool| -> (usize, usize, usize, usize) {
+            let mut pass0 = ExactPass0::default();
+            let mut peaks = MultiPassPeaks::new();
+            let mut allocs = 0usize;
+            let mut reallocs = 0usize;
+            let mut deallocs = 0usize;
+            let mut max_live = 0usize;
+            let mut prev_ptr = pass0.keys.prev.as_ptr();
+            let mut prev_cap = pass0.keys.prev.capacity();
+
+            for i in 0..8_192u64 {
+                let mut key = i.to_be_bytes().to_vec();
+                if i % 2 == 1 {
+                    key.push(b'x');
+                }
+                let row = if with_int_col {
+                    ImmutableRecord::from_values([Value::from_i64(i as i64)].iter(), 1)
+                        .unwrap()
+                        .get_payload()
+                        .to_vec()
+                } else {
+                    ImmutableRecord::from_values(std::iter::empty::<&Value>(), 0)
+                        .unwrap()
+                        .get_payload()
+                        .to_vec()
+                };
+                pass0.push(&key, &row, &mut peaks);
+                max_live = max_live.max(pass0.live_heap_bytes());
+                let cur_ptr = pass0.keys.prev.as_ptr();
+                let cur_cap = pass0.keys.prev.capacity();
+                if cur_cap != prev_cap || (cur_cap > 0 && cur_ptr != prev_ptr) {
+                    match (prev_cap == 0, cur_cap == 0) {
+                        (true, false) => allocs += 1,
+                        (false, true) => deallocs += 1,
+                        (false, false) => reallocs += 1,
+                        (true, true) => {}
+                    }
+                    prev_ptr = cur_ptr;
+                    prev_cap = cur_cap;
+                }
+            }
+            (allocs, reallocs, deallocs, max_live)
+        };
+
+        let (a0, r0, d0, live0) = run_alternating(false);
+        assert!(
+            r0 <= 2 && a0 <= 2 && d0 == 0,
+            "0-col alternating 8B/9B keys churned: allocs={a0}, reallocs={r0}, deallocs={d0}"
+        );
+        assert!(live0 <= PAGE_SIZE, "0-col live={live0} > PAGE_SIZE");
+
+        let (a1, r1, d1, live1) = run_alternating(true);
+        assert!(
+            r1 <= 2 && a1 <= 2 && d1 == 0,
+            "1-int-col alternating 8B/9B keys churned: allocs={a1}, reallocs={r1}, deallocs={d1}"
+        );
+        assert!(live1 <= PAGE_SIZE, "1-int-col live={live1} > PAGE_SIZE");
+
+        // Large keys (up to 16,384 B) followed by short keys + near-page column data must shrink
+        // cleanly so total row-end retained heap stays <= PAGE_SIZE.
+        let mut mixed_rows: Rowset = Vec::new();
+        for (idx, klen, blen) in [
+            (0usize, 3_500usize, 100usize),
+            (1, 8, 3_900),
+            (2, 9, 50),
+            (3, 16_384, 4_090),
+            (4, 8, 4_090),
+            (5, 9, 4_090),
+        ] {
+            let mut k = (idx as u64).to_be_bytes().to_vec();
+            k.resize(klen, (idx as u8).wrapping_add(1));
+            let rec = ImmutableRecord::from_values([Value::from_blob(vec![0x55; blen])].iter(), 1)
+                .unwrap()
+                .get_payload()
+                .to_vec();
+            mixed_rows.push((k, rec));
+        }
+        let mut max_live = 0usize;
+        let (need, read) = exact_packed_sized(&mixed_rows, |_, live| {
+            max_live = max_live.max(live);
+        })
+        .unwrap();
+        assert_eq!(read.rows, as_u64(mixed_rows.len()));
+        assert!(
+            max_live <= PAGE_SIZE,
+            "large/short mixed keys exceeded PAGE_SIZE: {max_live}"
+        );
+        let (peak, resident) = measure_uncapped_peak_grant(&mixed_rows);
+        assert!(
+            need >= peak && need >= resident,
+            "mixed keys underestimate need={need} < peak={peak} / resident={resident}"
+        );
     }
 }
