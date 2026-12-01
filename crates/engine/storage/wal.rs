@@ -1173,6 +1173,13 @@ trait WalCoordination: Debug + Send + Sync {
     /// switches, restarts, and backfills reclaim obsolete WAL frames and retired generations.
     fn register_shared_pages(&self, _shared: &SharedFile) {}
 
+    /// Amphora (W3E): lock-free monotonic counter incremented whenever a backfill, segment
+    /// switch/restart, or closing-segment reset makes reader-cached WAL frames eligible for
+    /// pruning.
+    fn wal_prune_epoch(&self) -> u64 {
+        0
+    }
+
     /// Whether a process-local "last connection" close may run shutdown checkpointing.
     fn should_checkpoint_on_close(&self) -> bool;
 
@@ -1204,6 +1211,55 @@ trait WalCoordination: Debug + Send + Sync {
 pub struct FrameRef {
     pub segment: SegmentId,
     pub frame: u64,
+}
+
+/// Snapshot of one live WAL segment's generation and committed/backfilled frame bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveSegmentState {
+    pub segment: SegmentId,
+    pub generation: u32,
+    pub max_frame: u64,
+    pub nbackfills: u64,
+}
+
+/// Snapshot of the live WAL segments (current, plus optional closing segment under Decision 45),
+/// taken once before scanning a reader's cached WAL pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveWalState {
+    pub current: LiveSegmentState,
+    pub closing: Option<LiveSegmentState>,
+}
+
+impl Default for LiveWalState {
+    fn default() -> Self {
+        Self {
+            current: LiveSegmentState {
+                segment: SegmentId::First,
+                generation: 0,
+                max_frame: 0,
+                nbackfills: 0,
+            },
+            closing: None,
+        }
+    }
+}
+
+impl LiveWalState {
+    /// Returns whether WAL version `(generation, frame)` is backfilled to the database file or
+    /// belongs to a retired generation (neither current nor live closing segment, nor newer than
+    /// current under RFC 1982 ordering).
+    #[inline]
+    pub fn is_version_backfilled_or_retired(&self, generation: u32, frame: u64) -> bool {
+        if generation == self.current.generation {
+            return frame <= self.current.nbackfills;
+        }
+        if let Some(closing) = self.closing {
+            if generation == closing.generation {
+                return frame <= closing.nbackfills;
+            }
+        }
+        !generation_is_older(self.current.generation, generation)
+    }
 }
 
 pub trait Wal: Debug + Send + Sync {
@@ -1474,10 +1530,17 @@ pub trait Wal: Debug + Send + Sync {
         0
     }
 
-    /// Amphora (W3E): live committed `(checkpoint_seq, max_frame, nbackfills)` of the current
-    /// WAL segment.
-    fn live_wal_watermark(&self) -> (u32, u64, u64) {
-        (0, 0, 0)
+    /// Amphora (W3E): lock-free monotonic counter incremented on WAL backfill advance, segment
+    /// switch/restart, or closing-segment reset so `Pager::end_read_tx` skips pruning with one
+    /// `Acquire` atomic load when nothing changed.
+    fn wal_prune_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Amphora (W3E): snapshots the live WAL segments (current + optional closing, Decision 45)
+    /// once so cache-pruning loops do not re-acquire segment locks per tracked page.
+    fn live_wal_state(&self) -> LiveWalState {
+        LiveWalState::default()
     }
 
     /// Amphora (W3E): whether `frame` for `page_id` is already superseded by a newer committed
@@ -1486,8 +1549,22 @@ pub trait Wal: Debug + Send + Sync {
         false
     }
 
+    /// Amphora (W3E): whether WAL version `(generation, frame)` for `page_id` is superseded
+    /// against a pre-taken [`LiveWalState`] snapshot (retired generation, backfilled, or
+    /// overwritten by a newer committed frame in either live segment).
+    fn is_version_superseded_in_state(
+        &self,
+        _state: &LiveWalState,
+        _page_id: u64,
+        _generation: u32,
+        _frame: u64,
+    ) -> bool {
+        false
+    }
+
     /// Amphora (W3E): whether WAL version `(generation, frame)` for `page_id` is superseded by
-    /// the live WAL state (older generation, backfilled, or overwritten by a newer committed frame).
+    /// the live WAL state (retired generation, backfilled, or overwritten by a newer committed
+    /// frame in either live segment).
     fn is_version_superseded(&self, _page_id: u64, _generation: u32, _frame: u64) -> bool {
         false
     }
@@ -2436,6 +2513,10 @@ impl WalCoordination for InProcessWalCoordination {
 
     fn register_shared_pages(&self, shared: &SharedFile) {
         self.log.register_shared_pages(shared);
+    }
+
+    fn wal_prune_epoch(&self) -> u64 {
+        self.log.wal_prune_epoch()
     }
 
     #[cfg(test)]
@@ -3616,6 +3697,15 @@ impl WalCoordination for ShmWalCoordination {
         self.authority.is_last_process_mapping()
     }
 
+    fn wal_prune_epoch(&self) -> u64 {
+        let snap = self.authority.snapshot();
+        let seg_bits = self.authority.segments().pack();
+        u64::from(snap.checkpoint_seq).rotate_left(32)
+            ^ snap.nbackfills
+            ^ seg_bits
+            ^ self.log.wal_prune_epoch()
+    }
+
     #[cfg(test)]
     fn backend_name(&self) -> &'static str {
         "tshm"
@@ -4410,8 +4500,12 @@ pub struct SharedLog {
     /// restore to let go of what they keep ([`Self::abandon_kept`]).
     kept_files: Mutex<Vec<Weak<super::write_back::WriteBackFile>>>,
     /// Amphora (W3E): non-owning handle to this database's `SharedFile` for purging retired WAL
-    /// generations and backfilled frames without delaying `Member::drop`.
+    /// generations and backfilled frames without holding `Member` alive between purges.
     shared_pages: OnceLock<WeakSharedFile>,
+    /// Amphora (W3E): monotonic sequence counter bumped on backfill advance, segment
+    /// switch/restart, and closing-segment reset so `Pager::end_read_tx` checks for WAL-frame
+    /// pruning with one lock-free `Acquire` load.
+    wal_prune_epoch: AtomicU64,
 }
 
 /// Where a database's mark is, page 1's versions 3 (decision 45, What plain SQLite sees): SQLite
@@ -4624,20 +4718,34 @@ impl SharedLog {
             write_back: OnceLock::new(),
             kept_files: Mutex::default(),
             shared_pages: OnceLock::new(),
+            wal_prune_epoch: AtomicU64::new(0),
         })
     }
 
     /// Amphora (W3E): attaches this database's `SharedFile` weakly so WAL switches, restarts, and
-    /// backfills purge retired WAL frames without delaying `Member::drop`.
+    /// backfills purge retired WAL frames without holding `Member` alive between purges.
     pub(crate) fn register_shared_pages(&self, shared: &SharedFile) {
         if self.shared_pages.get().is_none() {
             let _ = self.shared_pages.set(shared.downgrade());
         }
     }
 
+    /// Amphora (W3E): lock-free monotonic counter bumped when a backfill, segment switch/restart,
+    /// or closing-segment reset makes reader-cached WAL frames eligible for pruning.
+    #[inline]
+    pub(crate) fn wal_prune_epoch(&self) -> u64 {
+        self.wal_prune_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bump_wal_prune_epoch(&self) {
+        self.wal_prune_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Amphora (W3E): purges WAL frames strictly older than `keep_from` from `SharedPages` and
     /// sweeps stale WAL/orphaned shared buffers from idle readers' private caches.
     fn purge_generations_before(&self, keep_from: u32) {
+        self.bump_wal_prune_epoch();
         if let Some(shared) = self.shared_pages.get().and_then(WeakSharedFile::upgrade) {
             shared.forget_older_generations(keep_from);
         }
@@ -4679,6 +4787,7 @@ impl SharedLog {
     /// Amphora (W3E): purges WAL frames backfilled up to `max_frame` in `generation` from
     /// `SharedPages` and sweeps backfilled/orphaned shared buffers from idle readers.
     fn purge_after_backfill(&self, generation: u32, max_frame: u64) {
+        self.bump_wal_prune_epoch();
         if let Some(shared) = self.shared_pages.get().and_then(WeakSharedFile::upgrade) {
             shared.forget_frames_upto(generation, max_frame);
         }
@@ -4982,12 +5091,17 @@ impl SharedLog {
     /// The read that began with `span` is done. A segment this resets needs no I/O: the writer's
     /// next switch writes its header over it.
     pub(crate) fn end_read(&self, span: ReadSpan) {
-        let closing_gen = self.segments.load().closing().map(|id| {
-            (
-                id,
-                self.segment(id).read().metadata.wal_header.checkpoint_seq(),
-            )
-        });
+        let closing_gen = self
+            .segments
+            .load()
+            .closing()
+            .filter(|&id| span.lookup_order().any(|s| s == id))
+            .map(|id| {
+                (
+                    id,
+                    self.segment(id).read().metadata.wal_header.checkpoint_seq(),
+                )
+            });
         if let Some(reset) = self.segments.end_read(span) {
             if let Some((_, gen)) = closing_gen.filter(|(id, _)| *id == reset) {
                 self.purge_generations_before(gen.wrapping_add(1));
@@ -8316,36 +8430,37 @@ impl Wal for WalFile {
         self.min_frame.load(Ordering::Acquire)
     }
 
-    fn live_wal_watermark(&self) -> (u32, u64, u64) {
-        let snap = self.load_coordination_snapshot();
-        (snap.checkpoint_seq, snap.max_frame, snap.nbackfills)
+    fn wal_prune_epoch(&self) -> u64 {
+        self.coordination.wal_prune_epoch()
+    }
+
+    fn live_wal_state(&self) -> LiveWalState {
+        Self::live_wal_state_in(self.coordination.as_ref())
     }
 
     fn is_frame_superseded(&self, page_id: u64, frame: FrameRef) -> bool {
         Self::is_frame_superseded_in(self.coordination.as_ref(), page_id, frame)
     }
 
+    fn is_version_superseded_in_state(
+        &self,
+        state: &LiveWalState,
+        page_id: u64,
+        generation: u32,
+        frame: u64,
+    ) -> bool {
+        Self::is_version_superseded_against(
+            self.coordination.as_ref(),
+            state,
+            page_id,
+            generation,
+            frame,
+        )
+    }
+
     fn is_version_superseded(&self, page_id: u64, generation: u32, frame: u64) -> bool {
-        let current = self.coordination.current_segment();
-        let snap = self.coordination.segment_snapshot(current);
-        if generation != snap.checkpoint_seq {
-            return true;
-        }
-        if frame <= snap.nbackfills {
-            return true;
-        }
-        if frame >= snap.max_frame {
-            return false;
-        }
-        self.coordination
-            .find_frame(
-                current,
-                page_id,
-                frame.saturating_add(1),
-                snap.max_frame,
-                None,
-            )
-            .is_some()
+        let state = self.live_wal_state();
+        self.is_version_superseded_in_state(&state, page_id, generation, frame)
     }
 
     fn is_file_page_superseded(&self, page_id: u64) -> bool {
@@ -8388,6 +8503,102 @@ impl Wal for WalFile {
 }
 
 impl WalFile {
+    fn snapshot_live_wal_once(coordination: &dyn WalCoordination) -> (SegmentId, LiveWalState) {
+        let segments = coordination.segments();
+        let current_id = segments.current();
+        let current_snap = coordination.segment_snapshot(current_id);
+        let current = LiveSegmentState {
+            segment: current_id,
+            generation: current_snap.checkpoint_seq,
+            max_frame: current_snap.max_frame,
+            nbackfills: current_snap.nbackfills,
+        };
+        let closing = segments.closing().and_then(|closing_id| {
+            let closing_snap = coordination.segment_snapshot(closing_id);
+            if generation_is_older(current.generation, closing_snap.checkpoint_seq) {
+                return None;
+            }
+            Some(LiveSegmentState {
+                segment: closing_id,
+                generation: closing_snap.checkpoint_seq,
+                max_frame: closing_snap.max_frame,
+                nbackfills: closing_snap.nbackfills,
+            })
+        });
+        (current_id, LiveWalState { current, closing })
+    }
+
+    /// Snapshots the live WAL segments (current + optional closing, Decision 45) once for batch
+    /// cache pruning without re-acquiring segment locks per page.
+    fn live_wal_state_in(coordination: &dyn WalCoordination) -> LiveWalState {
+        let (current_id, state) = Self::snapshot_live_wal_once(coordination);
+        if coordination.segments().current() != current_id {
+            Self::snapshot_live_wal_once(coordination).1
+        } else {
+            state
+        }
+    }
+
+    /// Checks whether WAL version `(generation, frame)` for `page_id` is superseded against a
+    /// pre-taken [`LiveWalState`] snapshot, checking both the current segment and any live closing
+    /// segment (matching [`Self::is_frame_superseded_in`]).
+    fn is_version_superseded_against(
+        coordination: &dyn WalCoordination,
+        state: &LiveWalState,
+        page_id: u64,
+        generation: u32,
+        frame: u64,
+    ) -> bool {
+        if generation == state.current.generation {
+            if frame <= state.current.nbackfills {
+                return true;
+            }
+            if frame >= state.current.max_frame {
+                return false;
+            }
+            return coordination
+                .find_frame(
+                    state.current.segment,
+                    page_id,
+                    frame.saturating_add(1),
+                    state.current.max_frame,
+                    None,
+                )
+                .is_some();
+        }
+        if let Some(closing) = state.closing {
+            if generation == closing.generation {
+                if frame <= closing.nbackfills {
+                    return true;
+                }
+                if frame < closing.max_frame
+                    && coordination
+                        .find_frame(
+                            closing.segment,
+                            page_id,
+                            frame.saturating_add(1),
+                            closing.max_frame,
+                            None,
+                        )
+                        .is_some()
+                {
+                    return true;
+                }
+                return state.current.max_frame > 0
+                    && coordination
+                        .find_frame(
+                            state.current.segment,
+                            page_id,
+                            1,
+                            state.current.max_frame,
+                            None,
+                        )
+                        .is_some();
+            }
+        }
+        !generation_is_older(state.current.generation, generation)
+    }
+
     /// Checks whether committed frame `at` for `page_id` is already superseded by a newer
     /// committed frame or already backfilled into the database file.
     fn is_frame_superseded_in(
@@ -16886,6 +17097,288 @@ pub mod test {
         assert!(
             result.everything_backfilled(),
             "checkpoint must succeed after rollback, not return Busy"
+        );
+    }
+
+    /// Do: switch the log with unbackfilled frames for tables `a` and `b` in the closing segment
+    /// (decision 45), then overwrite only `b` in the new current segment. Expect: the still-live
+    /// closing-segment frame for `a` is NOT treated as superseded, while `b`'s overwritten closing
+    /// frame and any retired generation ARE superseded; once the closing segment is backfilled and
+    /// reset, `a`'s old frame becomes superseded too.
+    #[test]
+    fn w3e_live_closing_segment_frame_is_not_superseded_while_retired_generation_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("closing_superseded.db");
+        let db = Database::open_file(
+            shared_wal_test_io(),
+            path.to_str().unwrap(),
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(1024));
+        db.share_pages_in(&pool).unwrap();
+
+        let writer = db.connect(ConnectOpts::new()).unwrap();
+        let reader = db.connect(ConnectOpts::new()).unwrap();
+        writer.execute("pragma wal_autocheckpoint=0").unwrap();
+        writer
+            .execute("create table a(id integer primary key, v integer)")
+            .unwrap();
+        writer
+            .execute("create table b(id integer primary key, v integer)")
+            .unwrap();
+        writer.execute("insert into a values(1, 1)").unwrap();
+        writer.execute("insert into b values(1, 1)").unwrap();
+
+        // Mark page 1 in the file so `switch_log` can leave an uncopied closing segment.
+        let passive = CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        };
+        run_checkpoint_until_done(&writer.pager.load(), passive);
+
+        let root_page = |table: &str| -> u64 {
+            let mut stmt = reader
+                .prepare(format!(
+                    "select rootpage from sqlite_schema where name = '{table}'"
+                ))
+                .unwrap();
+            let mut root = 0i64;
+            stmt.run_with_row_callback(|row| {
+                root = row.get(0).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            u64::try_from(root).unwrap()
+        };
+        let a_root = root_page("a");
+        let b_root = root_page("b");
+
+        // Write unbackfilled frames for both `a` and `b` in the current segment (the first write
+        // after a full checkpoint switches segments via `switch_before_write`; subsequent commits
+        // in the same generation must not bump `wal_prune_epoch`), then switch so it becomes a
+        // live closing segment (decision 45).
+        writer.execute("update a set v = 2 where id = 1").unwrap();
+        let epoch_after_first_write = db.shared_wal.wal_prune_epoch();
+        writer.execute("update b set v = 2 where id = 1").unwrap();
+        assert_eq!(
+            db.shared_wal.wal_prune_epoch(),
+            epoch_after_first_write,
+            "same-generation commits must not bump wal_prune_epoch"
+        );
+        let closing_id = db.shared_wal.current_id();
+        let (closing_gen, a_closing_frame, b_closing_frame) = {
+            let shared = db.shared_wal.segment(closing_id).read();
+            let gen = shared.metadata.wal_header.checkpoint_seq();
+            let fc = shared.runtime.frame_cache.read();
+            let a_fr = *fc.get(&a_root).and_then(|v| v.last()).unwrap();
+            let b_fr = *fc.get(&b_root).and_then(|v| v.last()).unwrap();
+            (gen, a_fr, b_fr)
+        };
+        assert!(db.switch_log(None).unwrap());
+        assert_eq!(db.shared_wal.segments.load().closing(), Some(closing_id));
+        let epoch_after_switch = db.shared_wal.wal_prune_epoch();
+        assert!(
+            epoch_after_switch > epoch_after_first_write,
+            "segment switch must advance wal_prune_epoch"
+        );
+
+        // Overwrite only `b` in the new current segment; `a` remains live in the closing segment.
+        writer.execute("update b set v = 3 where id = 1").unwrap();
+        assert_eq!(
+            db.shared_wal.wal_prune_epoch(),
+            epoch_after_switch,
+            "commit on current segment must not bump wal_prune_epoch"
+        );
+        let current_id = db.shared_wal.current_id();
+        let (current_gen, b_current_frame) = {
+            let shared = db.shared_wal.segment(current_id).read();
+            let gen = shared.metadata.wal_header.checkpoint_seq();
+            let fc = shared.runtime.frame_cache.read();
+            let b_fr = *fc.get(&b_root).and_then(|v| v.last()).unwrap();
+            (gen, b_fr)
+        };
+        assert_ne!(closing_gen, current_gen);
+
+        // Reader reads `a` from the still-live closing segment; pure reads must not bump epoch and
+        // `a_root` must remain cached in `reader`'s PageCache across read end/re-begin.
+        let query_a = || -> i64 {
+            let mut stmt = reader.prepare("select v from a where id = 1").unwrap();
+            let mut v = 0i64;
+            stmt.run_with_row_callback(|row| {
+                v = row.get(0).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            v
+        };
+        assert_eq!(query_a(), 2);
+        assert_eq!(db.shared_wal.wal_prune_epoch(), epoch_after_switch);
+        assert_eq!(query_a(), 2);
+        let reader_pager = reader.pager.load();
+        assert!(
+            reader_pager
+                .cache_get(usize::try_from(a_root).unwrap())
+                .unwrap()
+                .is_some(),
+            "still-live closing-segment frame must remain cached across reader transactions"
+        );
+
+        let wal = reader_pager.wal.as_ref().unwrap();
+        let state = wal.live_wal_state();
+        let retired_gen = closing_gen.wrapping_sub(1);
+
+        assert!(
+            !state.is_version_backfilled_or_retired(closing_gen, a_closing_frame),
+            "still-live closing-segment frame must not be classified backfilled/retired"
+        );
+        assert!(
+            state.is_version_backfilled_or_retired(retired_gen, 1),
+            "retired generation strictly older than closing must be classified retired"
+        );
+        assert!(
+            !wal.is_version_superseded(a_root, closing_gen, a_closing_frame),
+            "still-live closing-segment frame must not be treated as superseded"
+        );
+        assert!(
+            wal.is_version_superseded(b_root, closing_gen, b_closing_frame),
+            "closing-segment frame overwritten in current segment must be superseded"
+        );
+        assert!(
+            !wal.is_version_superseded(b_root, current_gen, b_current_frame),
+            "latest current-segment frame must not be superseded"
+        );
+        assert!(
+            wal.is_version_superseded(a_root, retired_gen, 1),
+            "retired generation strictly older than closing must be superseded"
+        );
+
+        // Once the closing segment is copied and reset, epoch advances and its old frame becomes superseded.
+        copy_everything_keeping_the_cache(&db, &writer);
+        assert!(
+            db.shared_wal.wal_prune_epoch() > epoch_after_switch,
+            "backfill/reset must advance wal_prune_epoch"
+        );
+        assert!(
+            wal.is_version_superseded(a_root, closing_gen, a_closing_frame),
+            "closing-segment frame must be superseded once backfilled and reset"
+        );
+        assert!(
+            wal.live_wal_state()
+                .is_version_backfilled_or_retired(closing_gen, a_closing_frame),
+            "closing-segment frame must be retired once backfilled and reset"
+        );
+
+        // RFC 1982 wrap-around boundary check on LiveWalState::is_version_backfilled_or_retired.
+        let wrapped = super::LiveWalState {
+            current: super::LiveSegmentState {
+                segment: SegmentId::Second,
+                generation: 0,
+                max_frame: 4,
+                nbackfills: 2,
+            },
+            closing: Some(super::LiveSegmentState {
+                segment: SegmentId::First,
+                generation: u32::MAX,
+                max_frame: 8,
+                nbackfills: 3,
+            }),
+        };
+        assert!(!wrapped.is_version_backfilled_or_retired(u32::MAX, 4));
+        assert!(wrapped.is_version_backfilled_or_retired(u32::MAX, 3));
+        assert!(wrapped.is_version_backfilled_or_retired(u32::MAX - 1, 1));
+        assert!(!wrapped.is_version_backfilled_or_retired(0, 3));
+        assert!(wrapped.is_version_backfilled_or_retired(0, 2));
+        assert!(!wrapped.is_version_backfilled_or_retired(1, 1));
+    }
+
+    /// Do: build a pager without a WAL and attach one via `Pager::set_wal` (as header validation
+    /// and ATTACH do), load a WAL-frame page into its cache, then leave it idle while another
+    /// connection backfills the WAL. Expect: the idle-reader sweep reaches the `set_wal` pager and
+    /// drops the backfilled WAL buffer.
+    #[test]
+    fn w3e_set_wal_pager_is_swept_by_idle_reader_backfill_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("set_wal_sweep.db");
+        let db = Database::open_file(
+            shared_wal_test_io(),
+            path.to_str().unwrap(),
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(1024));
+        db.share_pages_in(&pool).unwrap();
+
+        let writer = db.connect(ConnectOpts::new()).unwrap();
+        writer.execute("pragma wal_autocheckpoint=0").unwrap();
+        writer
+            .execute("create table t(id integer primary key, v integer)")
+            .unwrap();
+        writer.execute("insert into t values(1, 1)").unwrap();
+        let passive = CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        };
+        run_checkpoint_until_done(&writer.pager.load(), passive);
+
+        let t_root = {
+            let mut stmt = writer
+                .prepare("select rootpage from sqlite_schema where name = 't'")
+                .unwrap();
+            let mut root = 0i64;
+            stmt.run_with_row_callback(|row| {
+                root = row.get(0).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            usize::try_from(root).unwrap()
+        };
+
+        // Write a fresh WAL frame for `t_root`.
+        writer.execute("update t set v = 2 where id = 1").unwrap();
+
+        let writer_pager = writer.pager.load();
+        let last_checksum_and_max_frame =
+            db.shared_wal.current().read().last_checksum_and_max_frame();
+        let wal: Arc<dyn Wal> = Arc::new(WalFile::new(
+            db.io.clone(),
+            db.shared_wal.clone(),
+            last_checksum_and_max_frame,
+            db.buffer_pool.clone(),
+        ));
+        let mut attached_pager = crate::Pager::new(
+            writer_pager.db_file.clone(),
+            None,
+            db.io.clone(),
+            crate::storage::page_cache::PageCache::new(64),
+            db.buffer_pool.clone(),
+            Arc::new(crate::storage::pager::SharedPagerState::new(None)),
+        )
+        .unwrap();
+        attached_pager.set_wal(wal);
+
+        attached_pager.begin_read_tx().unwrap();
+        let (page, io) = db
+            .io
+            .block(|| attached_pager.read_page(i64::try_from(t_root).unwrap()))
+            .unwrap();
+        if let Some(c) = io {
+            db.io.wait_for_completion(c).unwrap();
+        }
+        assert!(page.has_shared_wal_version());
+        let weak_buf = Arc::downgrade(page.get().buffer().unwrap());
+        drop(page);
+        attached_pager.end_read_tx();
+        assert!(attached_pager.cache_get(t_root).unwrap().is_some());
+        assert!(weak_buf.upgrade().is_some());
+
+        // Checkpoint backfills `t_root`'s frame and sweeps all idle registered reader caches.
+        run_checkpoint_until_done(&writer_pager, passive);
+        assert!(
+            attached_pager.cache_get(t_root).unwrap().is_none(),
+            "set_wal pager must be swept by SharedLog::prune_idle_reader_caches"
+        );
+        assert!(
+            weak_buf.upgrade().is_none(),
+            "backfilled WAL buffer pinned only by set_wal pager must drop"
         );
     }
 }

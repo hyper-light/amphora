@@ -38,6 +38,7 @@ use std::sync::OnceLock;
 /// Shards: a lock each, so readers of different pages seldom meet.
 const SHARDS: usize = 64;
 const SHARDS_U64: u64 = 64;
+const _: [(); 1] = [(); if SHARDS <= u64::BITS as usize { 1 } else { 0 }];
 /// A following pool reads its limit again when its count of inserts asked is a multiple of
 /// `SHARDS`: once for every image each shard may take.
 const FOLLOW_MASK: usize = SHARDS - 1;
@@ -69,14 +70,14 @@ fn frame_is_older(old: (u32, u64), newer: (u32, u64)) -> bool {
 /// Thread-local index into [`SharedPages::counts`], assigned once per thread so lookups write
 /// no shared counter line.
 fn count_stripe_index() -> usize {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static INDEX: Cell<Option<usize>> = const { Cell::new(None) };
     }
     INDEX.with(|slot| match slot.get() {
         Some(idx) => idx,
         None => {
-            let idx = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let idx = NEXT.fetch_add(1, Ordering::Relaxed);
             slot.set(Some(idx));
             idx
         }
@@ -225,15 +226,20 @@ struct Shard {
     added: u64,
 }
 
-/// A shard alone on its cache-line pair (AUDIT 2.3): lookup counters live in [`CountStripe`] so
-/// reader lookups never dirty a shard lock's cache line.
+/// A shard alone on its 128-byte cache-line boundary (Apple Silicon 128-byte L1/L2 cache lines and
+/// x86_64 adjacent-line prefetcher pairs, matching `optimistic_pages::Frame` and crossbeam's
+/// `CachePadded`; AUDIT 2.3). Lookup counters live in [`CountStripe`] so reader lookups never
+/// dirty a shard lock's cache line.
 #[derive(Default)]
 #[repr(align(128))]
 struct ShardCell {
     shard: RwLock<Shard>,
 }
 
-/// Cache-line-isolated per-thread lookup counters, sized dynamically from available parallelism.
+/// Per-thread lookup counters isolated on their own 128-byte cache-line boundary (Apple Silicon
+/// 128-byte L1/L2 cache lines and x86_64 adjacent-line prefetcher pairs, matching
+/// `optimistic_pages::Frame` and crossbeam's `CachePadded`), sized dynamically from
+/// `std::thread::available_parallelism()`.
 #[derive(Default)]
 #[repr(align(128))]
 struct CountStripe {
@@ -1053,7 +1059,8 @@ pub struct SharedFile {
     member: Arc<Member>,
 }
 
-/// Non-owning handle to a [`SharedFile`] for WAL generation purges: never delays `Member::drop`.
+/// Non-owning handle to a [`SharedFile`] for WAL generation purges: avoids holding `Member` alive
+/// between purges.
 #[derive(Clone)]
 pub(crate) struct WeakSharedFile {
     member: Weak<Member>,

@@ -1963,6 +1963,9 @@ pub struct Pager {
     has_wal_frames: AtomicBool,
     /// Amphora (W3E): true once this pager registered `db_file.shared_pages()` on `SharedLog`.
     shared_registered: AtomicBool,
+    /// Amphora (W3E): last `Wal::wal_prune_epoch` observed by this pager so `end_read_tx` skips
+    /// WAL-frame pruning with one lock-free atomic load when no backfill or generation switch ran.
+    wal_prune_epoch: AtomicU64,
     #[cfg(test)]
     spill_yield: SpillYieldHook,
     /// Test-only: yields once in `cache_insert` for an armed page, as a spill in flight makes it.
@@ -2343,13 +2346,14 @@ impl Pager {
         };
         let page_cache = Arc::new(RwLock::new(page_cache));
         let mut shared_registered = false;
-        if let Some(wal_ref) = wal.as_ref() {
+        let wal_prune_epoch = wal.as_ref().map_or(0, |wal_ref| {
             wal_ref.register_page_cache(Arc::downgrade(&page_cache));
             if let Some(shared_pages) = db_file.shared_pages() {
                 wal_ref.register_shared_pages(shared_pages);
                 shared_registered = true;
             }
-        }
+            wal_ref.wal_prune_epoch()
+        });
         Ok(Self {
             db_file,
             wal,
@@ -2365,6 +2369,7 @@ impl Pager {
             page_path: AtomicU8::new(PagePath::switched().to_u8()),
             has_wal_frames: AtomicBool::new(false),
             shared_registered: AtomicBool::new(shared_registered),
+            wal_prune_epoch: AtomicU64::new(wal_prune_epoch),
             #[cfg(test)]
             spill_yield: SpillYieldHook::new(),
             #[cfg(test)]
@@ -3118,6 +3123,15 @@ impl Pager {
         // first if page 1 was read unchecked while opening.
         self.resume_checksum();
         wal.set_io_context(self.io_ctx.read().clone());
+        wal.register_page_cache(Arc::downgrade(&self.page_cache));
+        if let Some(shared_pages) = self.db_file.shared_pages() {
+            wal.register_shared_pages(shared_pages);
+            self.shared_registered.store(true, Ordering::Release);
+        } else {
+            self.shared_registered.store(false, Ordering::Release);
+        }
+        self.wal_prune_epoch
+            .store(wal.wal_prune_epoch(), Ordering::Release);
         self.wal = Some(wal);
     }
 
@@ -3768,26 +3782,28 @@ impl Pager {
     }
 
     /// Amphora (W3E): evicts clean, unheld WAL-frame pages from this pager's `page_cache` whose
-    /// frames are already backfilled into the database file or belong to an older WAL generation.
+    /// frames are already backfilled into the database file or belong to a retired WAL generation
+    /// (preserving still-live frames in an active closing segment per Decision 45).
     fn prune_backfilled_wal_pages(&self, wal: &dyn Wal) {
-        let cur_gen = wal.get_checkpoint_seq();
-        let backfilled = wal.local_min_frame().saturating_sub(1);
+        let state = wal.live_wal_state();
         let mut cache = self.page_cache.write();
         cache.evict_wal_frames_where(|_, gen, frame| {
-            gen != cur_gen || (backfilled > 0 && frame <= backfilled)
+            state.is_version_backfilled_or_retired(gen, frame)
         });
         self.has_wal_frames
             .store(cache.has_wal_frames(), Ordering::Release);
     }
 
     /// Amphora (W3E): evicts clean, unheld WAL-frame pages from this pager's `page_cache` that
-    /// were superseded by a newer commit, backfilled to the database file, or belong to an older
-    /// WAL generation, while retaining hot clean `Version::File` and still-live pages.
+    /// were superseded by a newer commit, backfilled to the database file, or belong to a retired
+    /// WAL generation, snapshotting live segments once outside the per-page closure while
+    /// retaining hot clean `Version::File` and still-live pages (including closing-segment frames).
     fn prune_superseded_wal_pages(&self, wal: &dyn Wal) {
+        let state = wal.live_wal_state();
         let mut cache = self.page_cache.write();
         cache.evict_wal_frames_where(|pgno, gen, frame| {
             u64::try_from(pgno).map_or(true, |page_no| {
-                wal.is_version_superseded(page_no, gen, frame)
+                wal.is_version_superseded_in_state(&state, page_no, gen, frame)
             })
         });
         self.has_wal_frames
@@ -3803,12 +3819,16 @@ impl Pager {
         self.try_register_shared_pages();
         let had_wal = self.has_wal_frames.load(Ordering::Relaxed);
         let prev_min_frame = if had_wal { wal.local_min_frame() } else { 0 };
+        let prev_epoch = self.wal_prune_epoch.load(Ordering::Relaxed);
+        let epoch_at_begin = wal.wal_prune_epoch();
         // Forgetting page by page costs less than clearing only while the pages to forget are
         // fewer than the cache holds.
         let most = self.page_cache.read().capacity();
         match wal.begin_read_tx(most)? {
             ReadChange::Unchanged => {
-                if had_wal && wal.local_min_frame() > prev_min_frame {
+                if had_wal
+                    && (wal.local_min_frame() > prev_min_frame || epoch_at_begin != prev_epoch)
+                {
                     self.prune_backfilled_wal_pages(wal.as_ref());
                 }
             }
@@ -3816,7 +3836,9 @@ impl Pager {
             // (Amphora's `docs/design/store.md`, decision 18), where SQLite and Turso forget all.
             ReadChange::Pages(pages) => {
                 self.forget_pages(&pages)?;
-                if had_wal && wal.local_min_frame() > prev_min_frame {
+                if self.has_wal_frames.load(Ordering::Relaxed)
+                    && (wal.local_min_frame() > prev_min_frame || epoch_at_begin != prev_epoch)
+                {
                     self.prune_backfilled_wal_pages(wal.as_ref());
                 }
                 self.set_schema_cookie(None);
@@ -3826,6 +3848,10 @@ impl Pager {
                 // Invalidate cached schema cookie to force re-read on next access
                 self.set_schema_cookie(None);
             }
+        }
+        if epoch_at_begin != prev_epoch {
+            self.wal_prune_epoch
+                .store(epoch_at_begin, Ordering::Release);
         }
         Ok(())
     }
@@ -4163,22 +4189,15 @@ impl Pager {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
-        let local_watermark = if self.has_wal_frames.load(Ordering::Relaxed)
+        let check_prune = self.has_wal_frames.load(Ordering::Relaxed)
             && self.db_file.shared_pages().is_some()
-            && !wal.holds_write_lock()
-        {
-            Some((
-                wal.get_checkpoint_seq(),
-                wal.get_max_frame(),
-                wal.local_min_frame().saturating_sub(1),
-            ))
-        } else {
-            None
-        };
+            && !wal.holds_write_lock();
         wal.end_read_tx();
-        if let Some(local) = local_watermark {
-            if wal.live_wal_watermark() != local {
+        if check_prune {
+            let live_epoch = wal.wal_prune_epoch();
+            if live_epoch != self.wal_prune_epoch.load(Ordering::Relaxed) {
                 self.prune_superseded_wal_pages(wal.as_ref());
+                self.wal_prune_epoch.store(live_epoch, Ordering::Release);
             }
         }
     }
