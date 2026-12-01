@@ -768,9 +768,9 @@ pub fn op_checkpoint(
             }
         };
         // Amphora (W3C-2c, `AC-NS.2.1`): checkpoint the versioned storage only after the MVCC
-        // checkpoint finishes, while `explicit_checkpoint_guard` is held, and never for a
-        // read-only database: the storage opens its files to write whatever the database's flags.
-        if !program.connection.is_readonly(*database) {
+        // checkpoint finishes unskipped, while `explicit_checkpoint_guard` is held, and never for
+        // a read-only database: the storage opens its files to write whatever the database's flags.
+        if !ckpt_sm.was_skipped() && !program.connection.is_readonly(*database) {
             if let Some(switch) = program.connection.versioned_for(*database) {
                 switch.storage().checkpoint(*checkpoint_mode)?;
             }

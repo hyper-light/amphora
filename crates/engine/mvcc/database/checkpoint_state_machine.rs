@@ -375,6 +375,8 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     /// Snapshot-consistent schema built at `snapshot_ts`; drives `index_id_to_index` in PASSIVE mode.
     local_schema: Option<Arc<Schema>>,
     owns_checkpoint_in_progress: bool,
+    /// Set when passive checkpoint returns early because another checkpoint owns `checkpoint_in_progress`.
+    skipped: bool,
     /// Roots allocated this checkpoint; published with `visible_from = durable_txid_max_new`.
     staged_roots: Vec<MVTableId>,
     /// Positive roots materialized this pass whose schema version was already ended
@@ -982,6 +984,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             build_local_schema_began_read_tx: false,
             local_schema: None,
             owns_checkpoint_in_progress: false,
+            skipped: false,
             staged_roots: crate::alloc::vec![],
             ended_created_roots: HashSet::default(),
             freed_root_pages: HashSet::default(),
@@ -990,6 +993,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             unwritten_table_rows: crate::alloc::vec![],
             unwritten_index_rows: crate::alloc::vec![],
         }
+    }
+
+    /// Returns `true` when this checkpoint exited as a no-op because another passive MVCC
+    /// checkpoint already owned `checkpoint_in_progress`.
+    pub fn was_skipped(&self) -> bool {
+        self.skipped
     }
 
     #[cfg(test)]
@@ -2482,6 +2491,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         .is_err()
                     {
                         // Another checkpoint is already running: no-op (no work, no resources).
+                        self.skipped = true;
                         self.state = CheckpointState::Finalize;
                         return Ok(TransitionResult::Done(CheckpointResult::default()));
                     }

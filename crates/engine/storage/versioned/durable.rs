@@ -1334,9 +1334,11 @@ impl Database {
     }
 
     /// A checkpoint (decision 7): the pages written since the last, the rows to correct, the
-    /// redo log before its timestamp cut. Its timestamp. One that fails leaves the database
-    /// making nothing more durable until reopened. An oversized catalog recovered from an older
-    /// journal is refused before the checkpoint changes anything.
+    /// redo log before its timestamp cut. Its timestamp. When nothing has been logged or dirtied
+    /// since the last settled checkpoint, returns the published timestamp without writing or
+    /// advancing the sequence. One that fails leaves the database making nothing more durable
+    /// until reopened. An oversized catalog recovered from an older journal is refused before the
+    /// checkpoint changes anything.
     pub fn checkpoint(&self) -> Result<Ts> {
         self.checkpoint_locked(&mut self.last.lock())
     }
@@ -1353,10 +1355,11 @@ impl Database {
         }
         let seq = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         match self.checkpoint_as(seq) {
-            Ok(ts) => {
+            Ok(Checkpointed::Wrote(ts)) => {
                 *last = seq;
                 Ok(ts)
             }
+            Ok(Checkpointed::Clean(ts)) => Ok(ts),
             Err(Unfinished::Refused(e)) => Err(e),
             Err(Unfinished::Failed(e)) => {
                 self.redo.poison();
@@ -1365,7 +1368,7 @@ impl Database {
         }
     }
 
-    fn checkpoint_as(&self, seq: u64) -> std::result::Result<Ts, Unfinished> {
+    fn checkpoint_as(&self, seq: u64) -> std::result::Result<Checkpointed, Unfinished> {
         // The pause: no page changes and no commit publishes while it lasts. What it takes is
         // bounded by the rows with versions, not by the pages written. The corrections are asked
         // for before the redo log switches turns and the pool's epoch moves on; the copy after the
@@ -1375,6 +1378,9 @@ impl Database {
         let (stamp, list, epoch, from) = {
             let _alone = self.gate.write();
             let ts = self.v.clock.at_publish(|ts| ts);
+            if self.redo.logged() == 0 && !self.v.pool.has_unsettled() {
+                return Ok(Checkpointed::Clean(ts));
+            }
             // The trees' orders go in the list beside the corrections: the redo records naming
             // them are cut once the checkpoint is written.
             let mut list = self.v.corrections(ts).map_err(Unfinished::Refused)?;
@@ -1411,17 +1417,25 @@ impl Database {
             LimboError::MemoryBudget(_) => Unfinished::Refused(e),
             e => Unfinished::Failed(e),
         })?;
-        let finish = || -> Result<Ts> {
+        let finish = || -> Result<Checkpointed> {
             Journal::apply(&*self.disk, &stamp, &pages)?;
             self.v.pool.settle(epoch, stamp.allocated)?;
             // Commits up to T are in the file now; the redo file switched from holds no others.
             self.redo.cut(&*self.disk, from, stamp.ts)?;
             self.checkpointed
                 .store(data_bytes(stamp.allocated)?, Ordering::Release);
-            Ok(stamp.ts)
+            Ok(Checkpointed::Wrote(stamp.ts))
         };
         finish().map_err(Unfinished::Failed)
     }
+}
+
+/// Outcome of a completed checkpoint attempt.
+enum Checkpointed {
+    /// No pending redo records or unsettled pages; disk and sequence left untouched.
+    Clean(Ts),
+    /// Persisted journal and data file and cut the switched redo turn.
+    Wrote(Ts),
 }
 
 /// A checkpoint that didn't finish, by what it left.
@@ -1617,6 +1631,397 @@ mod tests {
             sql_rows(&conn1, "SELECT id, length(s) FROM t ORDER BY id"),
             rows_of(0..64, &wide)
         );
+    }
+
+    /// W3C-2c (rev-w3c2c-r3-codex P2), AC-NS.2.1, CLAUDE.md §3: a file database on the versioned
+    /// storage with experimental passive MVCC enabled and rows committed, a first
+    /// `CheckpointStateMachine` owning `mvstore.checkpoint_in_progress`, then a second SQL
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` and Rust [`crate::Connection::checkpoint`] while the first
+    /// owns the gate; then the first finishes and uncontended zero-frame SQL and API checkpoints
+    /// run with pending versioned writes. Expect: both contended checkpoints skip without advancing
+    /// the versioned sequence, changing the data file, cutting the redo log, or reclaiming pool
+    /// frames; once uncontended, zero-frame MVCC checkpoints still flush pending versioned work and
+    /// reclaim clean frames.
+    #[test]
+    fn w3c2c_contended_passive_mvcc_checkpoint_leaves_versioned_storage_untouched() {
+        use crate::mvcc::database::CheckpointStateMachine;
+        use crate::state_machine::{StateTransition, TransitionResult};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mvcc-contended.db");
+        let wide = "m".repeat(PAGE_SIZE / 8);
+        let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+        let db = crate::Database::open_file_with_flags(
+            io,
+            path.to_str().unwrap(),
+            crate::OpenFlags::default(),
+            crate::DatabaseOpts::new().with_experimental_mvcc_passive_checkpoint(true),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        fill_rows(&conn, "t", 0..64, &wide);
+        sql_rows(&conn, "PRAGMA journal_mode=mvcc");
+        assert!(conn.mv_store().is_some());
+
+        let storage = conn.versioned_storage().unwrap();
+        let before = unsettled(&storage);
+        assert!(before.0 > 0 && before.1 > 0, "{before:?}");
+        let seq_before = *storage.db().last.lock();
+        let data_path = std::path::PathBuf::from(format!("{}-versioned/data", path.display()));
+        let data_before = std::fs::read(&data_path).unwrap();
+
+        let truncate = crate::CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        };
+        let leader = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let mut first = CheckpointStateMachine::new(
+            leader.get_pager(),
+            leader.mv_store().as_ref().unwrap().clone(),
+            leader.clone(),
+            true,
+            leader.get_sync_mode(),
+            crate::MAIN_DB_ID,
+            truncate,
+        );
+        assert!(matches!(
+            first.step(&()).unwrap(),
+            TransitionResult::Continue
+        ));
+
+        let sql_res = sql_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        assert_eq!(
+            sql_res,
+            vec![vec![
+                crate::Value::from_i64(0),
+                crate::Value::from_i64(0),
+                crate::Value::from_i64(0),
+            ]]
+        );
+        assert_eq!(unsettled(&storage), before);
+        assert_eq!(*storage.db().last.lock(), seq_before);
+        assert_eq!(std::fs::read(&data_path).unwrap(), data_before);
+
+        let sql_passive = sql_rows(&conn, "PRAGMA wal_checkpoint(PASSIVE)");
+        assert_eq!(
+            sql_passive,
+            vec![vec![
+                crate::Value::from_i64(0),
+                crate::Value::from_i64(0),
+                crate::Value::from_i64(0),
+            ]]
+        );
+        assert_eq!(unsettled(&storage), before);
+        assert_eq!(*storage.db().last.lock(), seq_before);
+        assert_eq!(std::fs::read(&data_path).unwrap(), data_before);
+
+        let api_res = conn.checkpoint(truncate).unwrap();
+        assert_eq!(
+            (api_res.wal_max_frame, api_res.wal_total_backfilled),
+            (0, 0)
+        );
+        assert_eq!(unsettled(&storage), before);
+        assert_eq!(*storage.db().last.lock(), seq_before);
+        assert_eq!(std::fs::read(&data_path).unwrap(), data_before);
+
+        let passive = crate::CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        };
+        let api_passive = conn.checkpoint(passive).unwrap();
+        assert_eq!(
+            (api_passive.wal_max_frame, api_passive.wal_total_backfilled),
+            (0, 0)
+        );
+        assert_eq!(unsettled(&storage), before);
+        assert_eq!(*storage.db().last.lock(), seq_before);
+        assert_eq!(std::fs::read(&data_path).unwrap(), data_before);
+
+        let mut contended = CheckpointStateMachine::new(
+            conn.get_pager(),
+            conn.mv_store().as_ref().unwrap().clone(),
+            conn.clone(),
+            true,
+            conn.get_sync_mode(),
+            crate::MAIN_DB_ID,
+            truncate,
+        );
+        assert!(matches!(
+            contended.step(&()).unwrap(),
+            TransitionResult::Done(_)
+        ));
+        assert!(contended.was_skipped());
+
+        loop {
+            match first.step(&()).unwrap() {
+                TransitionResult::Continue => {}
+                TransitionResult::Io(io) => io.wait(leader.get_pager().io.as_ref()).unwrap(),
+                TransitionResult::Done(_) => break,
+            }
+        }
+        assert!(!first.was_skipped());
+
+        // Uncontended zero-frame MVCC SQL checkpoint must still checkpoint pending versioned work.
+        let sql_uncontended = sql_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+        assert_eq!(
+            sql_uncontended,
+            vec![vec![
+                crate::Value::from_i64(0),
+                crate::Value::from_i64(0),
+                crate::Value::from_i64(0),
+            ]]
+        );
+        assert_eq!(*storage.db().last.lock(), seq_before + 1);
+        assert_eq!(unsettled(&storage), (0, 0));
+        assert_eq!(
+            sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
+            rows_of(0..64, &wide)
+        );
+
+        // Uncontended zero-frame MVCC API checkpoint must also checkpoint pending versioned work.
+        insert_rows(&conn, "t", 64..80, &wide);
+        let pending = unsettled(&storage);
+        assert!(pending.0 > 0 && pending.1 > 0, "{pending:?}");
+        let api_uncontended = conn.checkpoint(truncate).unwrap();
+        assert_eq!(
+            (
+                api_uncontended.wal_max_frame,
+                api_uncontended.wal_total_backfilled
+            ),
+            (0, 0)
+        );
+        assert_eq!(*storage.db().last.lock(), seq_before + 2);
+        assert_eq!(unsettled(&storage), (0, 0));
+        assert_eq!(
+            sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
+            rows_of(0..80, &wide)
+        );
+    }
+
+    /// W3C-2c (rev-w3c2c-r3-codex P3), AC-NS.2.1: after a settled `TRUNCATE`, three idle
+    /// `PRAGMA wal_checkpoint(PASSIVE)` calls must neither advance the durable versioned sequence
+    /// nor rewrite the data file; after reading rows back into the pool, an idle `TRUNCATE` must
+    /// still reclaim every clean page buffer without advancing the sequence; a subsequent `INSERT`
+    /// followed by `PASSIVE` must checkpoint and advance the sequence; an idle `RESTART` after
+    /// `PASSIVE` must reclaim clean frames without advancing the sequence; every row survives reopen.
+    #[test]
+    fn w3c2c_idle_checkpoints_skip_sync_while_truncate_still_reclaims_clean_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idle.db");
+        let wide = "i".repeat(PAGE_SIZE / 8);
+        let data_path = std::path::PathBuf::from(format!("{}-versioned/data", path.display()));
+        {
+            let (_db, conn) = open_versioned_file(&path, crate::OpenFlags::default());
+            fill_rows(&conn, "t", 0..64, &wide);
+            let storage = conn.versioned_storage().unwrap();
+            let settled = sql_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+            assert_eq!(settled[0][0], crate::Value::from_i64(0));
+            assert_eq!(unsettled(&storage), (0, 0));
+
+            let seq_settled = *storage.db().last.lock();
+            let data_settled = std::fs::read(&data_path).unwrap();
+            for pass in 1..=3 {
+                let row = sql_rows(&conn, "PRAGMA wal_checkpoint(PASSIVE)");
+                assert_eq!(row[0][0], crate::Value::from_i64(0), "pass {pass}");
+                assert_eq!(
+                    *storage.db().last.lock(),
+                    seq_settled,
+                    "idle PASSIVE pass {pass} advanced versioned sequence"
+                );
+                assert_eq!(
+                    std::fs::read(&data_path).unwrap(),
+                    data_settled,
+                    "idle PASSIVE pass {pass} modified data file"
+                );
+                assert_eq!(unsettled(&storage), (0, 0));
+            }
+
+            // Read rows back into the pool, then verify idle TRUNCATE still reclaims without sync.
+            assert_eq!(
+                sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
+                rows_of(0..64, &wide)
+            );
+            assert_eq!(storage.db().redo.logged(), 0);
+            assert!(storage.meter().pool_pages > 0);
+            let trunc = sql_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+            assert_eq!(trunc[0][0], crate::Value::from_i64(0));
+            assert_eq!(
+                *storage.db().last.lock(),
+                seq_settled,
+                "idle TRUNCATE after reads advanced versioned sequence"
+            );
+            assert_eq!(std::fs::read(&data_path).unwrap(), data_settled);
+            assert_eq!(
+                storage.meter().pool_pages,
+                0,
+                "idle TRUNCATE after reads failed to reclaim clean frames"
+            );
+
+            // A subsequent write + PASSIVE must still checkpoint and advance the sequence.
+            insert_rows(&conn, "t", 64..65, &wide);
+            assert!(storage.db().redo.logged() > 0);
+            let after_write = sql_rows(&conn, "PRAGMA wal_checkpoint(PASSIVE)");
+            assert_eq!(after_write[0][0], crate::Value::from_i64(0));
+            assert_eq!(*storage.db().last.lock(), seq_settled + 1);
+            let data_after_write = std::fs::read(&data_path).unwrap();
+            assert_ne!(data_after_write, data_settled);
+            assert_eq!(storage.db().redo.logged(), 0);
+            assert!(storage.meter().pool_pages > 0);
+
+            // An idle RESTART after PASSIVE reclaims clean frames without advancing sequence.
+            let restart = sql_rows(&conn, "PRAGMA wal_checkpoint(RESTART)");
+            assert_eq!(restart[0][0], crate::Value::from_i64(0));
+            assert_eq!(*storage.db().last.lock(), seq_settled + 1);
+            assert_eq!(std::fs::read(&data_path).unwrap(), data_after_write);
+            assert_eq!(storage.meter().pool_pages, 0);
+        }
+        let (_db, conn) = open_versioned_file(&path, crate::OpenFlags::default());
+        assert_eq!(
+            sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
+            rows_of(0..65, &wide)
+        );
+        assert_eq!(
+            sql_rows(&conn, "PRAGMA integrity_check"),
+            vec![vec![crate::Value::build_text("ok")]]
+        );
+    }
+
+    /// W3C-2c (rev-w3c2c-r3-codex P3), AC-NS.2.1: direct [`Database::checkpoint`] performs zero
+    /// writes, syncs, or truncates across ALL files (journal, data, redo, spill) when clean
+    /// (including after a clean reopen), yet still checkpoints when dirty pages exist without redo
+    /// bytes (an aborted transaction, including retry after a memory refusal) or when trees are
+    /// made, ordered, or dropped, and every committed state survives a power cut.
+    #[test]
+    fn w3c2c_idle_checkpoint_writes_zero_disk_ops_but_flushes_dirty_pages_and_tree_changes() {
+        struct AllDiskCounts {
+            inner: Arc<Simulated>,
+            writes: std::sync::atomic::AtomicU64,
+            syncs: std::sync::atomic::AtomicU64,
+            truncates: std::sync::atomic::AtomicU64,
+        }
+        impl AllDiskCounts {
+            fn new(inner: Arc<Simulated>) -> Self {
+                Self {
+                    inner,
+                    writes: std::sync::atomic::AtomicU64::new(0),
+                    syncs: std::sync::atomic::AtomicU64::new(0),
+                    truncates: std::sync::atomic::AtomicU64::new(0),
+                }
+            }
+            fn counted(&self) -> (u64, u64, u64) {
+                use std::sync::atomic::Ordering::Relaxed;
+                (
+                    self.writes.load(Relaxed),
+                    self.syncs.load(Relaxed),
+                    self.truncates.load(Relaxed),
+                )
+            }
+        }
+        impl Disk for AllDiskCounts {
+            fn lanes(&self) -> usize {
+                self.inner.lanes()
+            }
+            fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                self.inner.read_at(file, offset, buf)
+            }
+            fn reads_runs(&self) -> bool {
+                self.inner.reads_runs()
+            }
+            fn read_run(&self, file: File, offset: u64, bufs: &mut [&mut [u8]]) -> Result<usize> {
+                self.inner.read_run(file, offset, bufs)
+            }
+            fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.inner.write_at(file, offset, data)
+            }
+            fn sync(&self, file: File) -> Result<()> {
+                self.syncs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.inner.sync(file)
+            }
+            fn len(&self, file: File) -> Result<u64> {
+                self.inner.len(file)
+            }
+            fn truncate(&self, file: File, len: u64) -> Result<()> {
+                self.truncates
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.inner.truncate(file, len)
+            }
+        }
+
+        let sim = Arc::new(Simulated::new(41, 1).unwrap());
+        let disk = Arc::new(AllDiskCounts::new(sim.clone()));
+        let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        db.put(&mut d, &mut t, 0, b"k1", b"v1").unwrap();
+        db.commit(t, &mut d, db.lane(), true).unwrap();
+        db.checkpoint().unwrap();
+
+        let seq_clean = *db.last.lock();
+        let counts_clean = disk.counted();
+        db.checkpoint().unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(*db.last.lock(), seq_clean);
+        assert_eq!(disk.counted(), counts_clean);
+
+        // An aborted write dirties pages while leaving redo.logged() == 0; even after a memory
+        // refusal advances epoch without settling, the retry must still checkpoint and settle it.
+        let mut aborted = db.begin().unwrap();
+        db.put(&mut d, &mut aborted, 0, b"k2", b"aborted").unwrap();
+        db.abort(aborted, &mut d).unwrap();
+        assert_eq!(db.redo.logged(), 0);
+        db.v.pool.refuse_next_copy();
+        assert!(matches!(db.checkpoint(), Err(LimboError::MemoryBudget(_))));
+        assert_eq!(*db.last.lock(), seq_clean);
+        db.checkpoint().unwrap();
+        assert_eq!(*db.last.lock(), seq_clean + 1);
+        let after_abort = disk.counted();
+        assert!(
+            after_abort.0 > counts_clean.0
+                && after_abort.1 > counts_clean.1
+                && after_abort.2 > counts_clean.2
+        );
+        db.v.pool.reclaim().unwrap();
+        db.v.pool.reclaim().unwrap();
+        assert_eq!(db.v.pool.held().pages, 0);
+        db.checkpoint().unwrap();
+        assert_eq!(*db.last.lock(), seq_clean + 1);
+        assert_eq!(disk.counted(), after_abort);
+
+        // Tree creation, order recording, and drop must each trigger a checkpoint.
+        let seq_before_tree = *db.last.lock();
+        let extra = db.make_tree(&mut d, cmp()).unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(*db.last.lock(), seq_before_tree + 1);
+        db.order_tree(&mut d, extra, b"asc".to_vec()).unwrap();
+        assert!(!db.v.pool.has_unsettled());
+        assert!(db.redo.logged() > 0);
+        db.checkpoint().unwrap();
+        assert_eq!(*db.last.lock(), seq_before_tree + 2);
+        db.drop_tree(&mut d, extra).unwrap();
+        assert!(!db.v.pool.has_unsettled());
+        assert!(db.redo.logged() > 0);
+        db.checkpoint().unwrap();
+        assert_eq!(*db.last.lock(), seq_before_tree + 3);
+
+        drop(db);
+        sim.power_cut().unwrap();
+        let reopened_disk = Arc::new(AllDiskCounts::new(sim));
+        let reopened = Database::open(reopened_disk.clone(), 2_000, 1, cmp).unwrap();
+        let want: BTreeMap<_, _> = [(b"k1".to_vec(), b"v1".to_vec())].into_iter().collect();
+        assert_eq!(rows(&reopened), want);
+        assert!(reopened.v.tree(extra).is_err());
+        let reopened_seq = *reopened.last.lock();
+        let reopened_counts = reopened_disk.counted();
+        reopened.checkpoint().unwrap();
+        assert_eq!(*reopened.last.lock(), reopened_seq);
+        assert_eq!(reopened_disk.counted(), reopened_counts);
     }
 
     /// W3C-2c (rev-w3c2c-agy P3), AC-NS.2.1, CLAUDE.md §3: rows committed on a versioned

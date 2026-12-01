@@ -330,6 +330,8 @@ pub struct Pool {
     /// pages reached the file leaves them to the next ([`Pool::copy_owed`]). Moved on by
     /// [`Pool::settle`].
     settled: AtomicU64,
+    /// The newest epoch in which any page was allocated or written (0: none since open).
+    dirty_epoch: AtomicU64,
     /// The pages' bytes at the pause of the checkpoint copying now, kept by the first write after
     /// it: at most one copy a page written in the epoch, taken by [`Pool::copy_owed`].
     kept: Mutex<HashMap<u64, Box<[u8]>>>,
@@ -377,6 +379,12 @@ pub struct Pool {
     /// Tests' memory refusal of the next page a checkpoint copies.
     #[cfg(test)]
     refuse_copy: AtomicBool,
+    /// Frames inspected by [`Pool::cold_victim`] through CLOCK's `hand`.
+    #[cfg(test)]
+    cold_victim_hand_visits: AtomicUsize,
+    /// Frames inspected by [`Pool::cold_victim`]'s fallback `while *looked < n` sweep.
+    #[cfg(test)]
+    cold_victim_fallback_visits: AtomicUsize,
 }
 
 /// A frame's index and its exclusive latch.
@@ -437,6 +445,7 @@ pub struct PageWrite<'a> {
     guard: RwLockWriteGuard<'a, Box<[u8]>>,
     frame: &'a Frame,
     slot: &'a Slot,
+    dirty_epoch: &'a AtomicU64,
     epoch: u64,
 }
 
@@ -457,7 +466,14 @@ impl Drop for PageWrite<'_> {
     fn drop(&mut self) {
         self.frame.dirty.store(true, Ordering::Relaxed);
         self.slot.written.store(low(self.epoch), Ordering::Release);
+        record_dirty_epoch(self.dirty_epoch, self.epoch);
         self.frame.version.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn record_dirty_epoch(dirty_epoch: &AtomicU64, epoch: u64) {
+    if dirty_epoch.load(Ordering::Acquire) < epoch {
+        dirty_epoch.fetch_max(epoch, Ordering::AcqRel);
     }
 }
 
@@ -549,6 +565,7 @@ impl Pool {
             epoch: AtomicU64::new(1),
             copying: AtomicU64::new(0),
             settled: AtomicU64::new(1),
+            dirty_epoch: AtomicU64::new(0),
             kept: Mutex::new(HashMap::new()),
             loading: (0..stripes).map(|_| Mutex::new(())).collect(),
             unused: AtomicUsize::new(0),
@@ -571,6 +588,10 @@ impl Pool {
             run_pages: AtomicU64::new(0),
             #[cfg(test)]
             refuse_copy: AtomicBool::new(false),
+            #[cfg(test)]
+            cold_victim_hand_visits: AtomicUsize::new(0),
+            #[cfg(test)]
+            cold_victim_fallback_visits: AtomicUsize::new(0),
         }
     }
 
@@ -944,6 +965,7 @@ impl Pool {
                     guard,
                     frame,
                     slot,
+                    dirty_epoch: &self.dirty_epoch,
                     epoch: self.epoch.load(Ordering::Acquire),
                 });
             }
@@ -1002,6 +1024,7 @@ impl Pool {
         if zero {
             g.fill(0);
             fr.dirty.store(true, Ordering::Relaxed);
+            record_dirty_epoch(&self.dirty_epoch, self.epoch.load(Ordering::Acquire));
             return self.install(page, slot, i, fr, g, true);
         }
         if self.sequential(page) {
@@ -1231,7 +1254,15 @@ impl Pool {
         reuse: &mut bool,
     ) -> Result<Option<Latched<'_>>> {
         if *reuse {
-            let hot = match self.reusable()? {
+            #[cfg(test)]
+            let hand_before = self.hand.load(Ordering::Relaxed);
+            let reusable = self.reusable()?;
+            #[cfg(test)]
+            self.cold_victim_hand_visits.fetch_add(
+                self.hand.load(Ordering::Relaxed).wrapping_sub(hand_before),
+                Ordering::Relaxed,
+            );
+            let hot = match reusable {
                 Clean::Cold(cold) => return Ok(Some(cold)),
                 Clean::Hot => true,
                 Clean::None => false,
@@ -1257,6 +1288,9 @@ impl Pool {
         let n = self.frames_made();
         while *looked < n {
             *looked = looked.saturating_add(1);
+            #[cfg(test)]
+            self.cold_victim_fallback_visits
+                .fetch_add(1, Ordering::Relaxed);
             let i = at.checked_rem(n).unwrap_or(0);
             *at = at.wrapping_add(1);
             let fr = self.frame(i)?;
@@ -1442,6 +1476,12 @@ impl Pool {
         }
         self.cleaned.fetch_add(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Whether any page has been allocated or written since the last settled checkpoint
+    /// ([`Pool::settle`]), including resident, spilled, or previously refused checkpoint pages.
+    pub fn has_unsettled(&self) -> bool {
+        self.dirty_epoch.load(Ordering::Acquire) >= self.settled.load(Ordering::Acquire)
     }
 
     /// A checkpoint's pause (call while no page can be written): ends the epoch writes fell in, and
@@ -2580,13 +2620,14 @@ mod tests {
         assert_eq!(pool.held().pages, 3 * page_bytes());
     }
 
-    /// W3C-2c (rev-w3c2c-r2-agy P2), AC-NS.2.1, CLAUDE.md §2: a 128-frame backed pool full of
-    /// cold dirty pages beside one hot clean frame (128 dirty pages written, page 129 read and
-    /// pinned, page 130 read with read-ahead on so `last_in == 130` and its clean frame stays hot,
-    /// then page 129 unpinned), followed by a 64-page sequential read-ahead on page 131. Expect:
-    /// the run reads ahead into the cold dirty frames (`longest == 64`), every page holds its
-    /// bytes, and CLOCK's hand advances at most `2 * n` frames across the whole run (one sweep,
-    /// never `O(want * n)`).
+    /// W3C-2c (rev-w3c2c-r2-agy P2, rev-w3c2c-r3-codex P4), AC-NS.2.1, CLAUDE.md §2: a 128-frame
+    /// backed pool full of cold dirty pages beside one hot clean frame (128 dirty pages written,
+    /// page 129 read and pinned, page 130 read with read-ahead on so `last_in == 130` and its
+    /// clean frame stays hot, then page 129 unpinned), followed by a 64-page sequential read-ahead
+    /// on page 131. Expect: the run reads ahead into the cold dirty frames (`longest == 64`),
+    /// every page holds its bytes, CLOCK's hand advances at most `2 * n`, and total `cold_victim`
+    /// inspections across BOTH the `hand` sweep and the fallback `while *looked < n` sweep are
+    /// at most `2 * n` (never `O(want * n)`).
     #[test]
     fn w3c2c_full_pool_read_run_sweeps_at_most_once_per_run() {
         let n = 128usize;
@@ -2603,12 +2644,33 @@ mod tests {
         drop(pin);
         pool.run_pages.store(run, Ordering::Relaxed);
         let hand_before = pool.hand.load(Ordering::Relaxed);
+        let run_hand_before = pool.cold_victim_hand_visits.load(Ordering::Relaxed);
+        let fallback_before = pool.cold_victim_fallback_visits.load(Ordering::Relaxed);
         assert!(holds(&pool.read(131).unwrap(), 131, 0));
         let swept = pool.hand.load(Ordering::Relaxed) - hand_before;
+        let run_hand = pool.cold_victim_hand_visits.load(Ordering::Relaxed) - run_hand_before;
+        let fallback = pool.cold_victim_fallback_visits.load(Ordering::Relaxed) - fallback_before;
+        let run_visits = run_hand + fallback;
         assert_eq!(pool.counts().longest, run);
         assert!(
             swept <= 2 * n,
             "{swept} frames swept across a {run}-page run in a {n}-frame pool"
+        );
+        assert!(
+            run_hand > 0 && run_hand <= n,
+            "{run_hand} hand frames inspected by cold_victim across a {run}-page run in a {n}-frame pool"
+        );
+        assert!(
+            fallback >= usize::try_from(run - 1).unwrap() && fallback <= n,
+            "{fallback} fallback frames inspected across a {run}-page run in a {n}-frame pool"
+        );
+        assert!(
+            run_visits <= 2 * n,
+            "{run_visits} cold_victim inspections ({run_hand} hand + {fallback} fallback) across a {run}-page run in a {n}-frame pool"
+        );
+        assert!(
+            swept + fallback <= 3 * n,
+            "{swept} hand + {fallback} fallback frames inspected across a {run}-page run in a {n}-frame pool"
         );
         for p in 131..131 + run {
             assert!(holds(&pool.read(p).unwrap(), p, 0), "page {p}");

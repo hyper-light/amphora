@@ -194,11 +194,12 @@ impl Storage {
 
     /// The checkpoint `PRAGMA wal_checkpoint` and [`crate::Connection::checkpoint`] ask of the
     /// versioned storage (W3C-2c, `AC-NS.2.1`): every page written since the last made durable in
-    /// the data file and the redo log before it cut ([`VDatabase::checkpoint`]). A `RESTART` or
-    /// `TRUNCATE` one, which SQLite's log starts over from, also lets go of every clean page
-    /// buffer no one latches: CLOCK's two passes, the first clearing each page's reference bit and
-    /// the second letting go of the pages no one used since ([`super::pool::Pool::reclaim`]), each
-    /// read in again from the data file when next asked for.
+    /// the data file and the redo log before it cut ([`VDatabase::checkpoint`], a no-op when
+    /// nothing has been logged or dirtied since the last checkpoint). A `RESTART` or `TRUNCATE`
+    /// one, which SQLite's log starts over from, still lets go of every clean page buffer no one
+    /// latches: CLOCK's two passes, the first clearing each page's reference bit and the second
+    /// letting go of the pages no one used since ([`super::pool::Pool::reclaim`]), each read in
+    /// again from the data file when next asked for.
     pub fn checkpoint(&self, mode: crate::CheckpointMode) -> Result<()> {
         self.db.checkpoint()?;
         if matches!(
