@@ -22,14 +22,14 @@
 //! no reader reads the log.
 
 use crate::storage::sqlite3_ondisk::WalHeader;
-use crate::storage::wal::HeaderCell;
+use crate::storage::wal::{HeaderCell, PageFrames};
 use crate::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 /// Called with the frame index, under the index's lock.
-pub(crate) type FromIndex<'a> = dyn FnMut(&FxHashMap<u64, Vec<u64>>) + 'a;
+pub(crate) type FromIndex<'a> = dyn FnMut(&FxHashMap<u64, PageFrames>) + 'a;
 /// Takes the index's lock and calls what it is given with it.
 pub(crate) type IndexUnderLock<'a> = dyn Fn(&mut FromIndex<'_>) + 'a;
 
@@ -198,13 +198,31 @@ struct Shard {
 const FIBONACCI: u64 = 0x9E37_79B9_7F4A_7C15;
 
 impl Latest {
-    /// Shards: one for each thread that can read at once where this runs (its reader count), as a
-    /// power of two; slots: twice the pages the log holds, so each shard starts at most half full.
-    fn sized(generation: u64, pages: usize) -> Self {
-        let readers = std::thread::available_parallelism()
+    fn max_shard_count() -> usize {
+        std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1);
-        let shard_count = readers.checked_next_power_of_two().unwrap_or(1);
+            .unwrap_or(1)
+            .checked_next_power_of_two()
+            .unwrap_or(1)
+    }
+
+    fn shard_count_for(pages: usize) -> usize {
+        let max_shards = Self::max_shard_count();
+        let page_shards = pages
+            .max(1)
+            .checked_next_power_of_two()
+            .unwrap_or(max_shards);
+        max_shards.min(page_shards).max(1)
+    }
+
+    /// Shards: scaled smoothly with `pages` up to `available_parallelism().next_power_of_two()`;
+    /// slots: twice `pages` distributed across shards, so each shard starts at most half full.
+    fn sized(generation: u64, pages: usize) -> Self {
+        Self::with_shards(generation, Self::shard_count_for(pages), pages)
+    }
+
+    fn with_shards(generation: u64, shard_count: usize, pages: usize) -> Self {
+        let shard_count = shard_count.max(1);
         let shard_bits = shard_count.trailing_zeros();
         let slots = pages
             .checked_mul(2)
@@ -364,7 +382,7 @@ impl ReadIndex {
     /// An append of `frame` holding `pages`, under the index's lock.
     pub(crate) fn appended(
         &self,
-        index: &FxHashMap<u64, Vec<u64>>,
+        index: &FxHashMap<u64, PageFrames>,
         pages: &mut dyn Iterator<Item = u64>,
         frame: u64,
     ) {
@@ -390,7 +408,7 @@ impl ReadIndex {
     /// `generation`; at twice their size where an append outgrew them (`grow_bits`, `grow_latest`).
     fn build(
         &self,
-        index: &FxHashMap<u64, Vec<u64>>,
+        index: &FxHashMap<u64, PageFrames>,
         generation: u64,
         grow_bits: bool,
         grow_latest: bool,
@@ -409,6 +427,7 @@ impl ReadIndex {
         }
         let previous = self.latest.load();
         let slots: usize = previous.shards.iter().map(|shard| shard.keys.len()).sum();
+        let shard_count = Latest::shard_count_for(index.len());
         let mut pages = index
             .len()
             .max(if grow_latest && previous.generation == generation {
@@ -416,10 +435,11 @@ impl ReadIndex {
             } else {
                 0
             });
-        // A shard the hash fills past half takes the table to twice its size: at most one
-        // doubling a shard (every page in one shard), so the loop ends.
-        for _ in 0..=previous.shards.len().max(1).ilog2().saturating_add(1) {
-            let latest = Latest::sized(generation, pages);
+        // Keep `shard_count` fixed to `index.len()` while doubling `pages` on hash collisions:
+        // at most `shard_count.ilog2() + 1` doublings suffice even if every page hits one shard.
+        let max_doublings = shard_count.ilog2().saturating_add(1);
+        for _ in 0..=max_doublings {
+            let latest = Latest::with_shards(generation, shard_count, pages);
             let whole = index
                 .iter()
                 .all(|(&page, frames)| frames.last().is_none_or(|&frame| latest.put(page, frame)));
@@ -471,5 +491,53 @@ impl ReadIndex {
             Some(Some(frame)) if frame < min_frame => Lookup::Absent,
             Some(Some(frame)) => Lookup::Frame(frame),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_scales_shards_smoothly_with_page_count() {
+        let max_shards = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .checked_next_power_of_two()
+            .unwrap_or(1);
+
+        assert_eq!(Latest::sized(1, 0).shards.len(), 1);
+        assert_eq!(Latest::sized(1, 1).shards.len(), 1);
+        assert_eq!(Latest::sized(1, 2).shards.len(), max_shards.min(2));
+        assert_eq!(Latest::sized(1, 5).shards.len(), max_shards.min(8));
+        assert_eq!(Latest::sized(1, 4096).shards.len(), max_shards);
+    }
+
+    #[test]
+    fn read_index_grows_shards_and_answers_every_page() {
+        let index = ReadIndex::default();
+        assert_eq!(index.latest.load().shards.len(), 1);
+
+        let mut map: FxHashMap<u64, PageFrames> = FxHashMap::default();
+        // Start with 1 page -> builds 1-shard Latest.
+        map.insert(1, PageFrames::One(10));
+        let ask = |build: &mut FromIndex<'_>| build(&map);
+        assert_eq!(index.find(1, 1, 100, &ask), Lookup::Frame(10));
+        assert_eq!(index.find(2, 1, 100, &ask), Lookup::Absent);
+        assert_eq!(index.latest.load().shards.len(), 1);
+
+        // Grow smoothly to 512 pages via `appended`.
+        for p in 2..=512u64 {
+            let frame = p * 10;
+            map.insert(p, PageFrames::One(frame));
+            index.appended(&map, &mut std::iter::once(p), frame);
+        }
+        let expected_max = Latest::max_shard_count();
+        assert_eq!(index.latest.load().shards.len(), expected_max);
+        let ask = |build: &mut FromIndex<'_>| build(&map);
+        for p in 1..=512u64 {
+            assert_eq!(index.find(p, 1, 10_000, &ask), Lookup::Frame(p * 10));
+        }
+        assert_eq!(index.find(999, 1, 10_000, &ask), Lookup::Absent);
     }
 }

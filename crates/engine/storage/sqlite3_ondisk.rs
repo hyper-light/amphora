@@ -3026,7 +3026,7 @@ mod tests {
         assert_ne!(guard.metadata.last_checksum, after_frame3_checksum);
 
         let frame_cache = guard.runtime.frame_cache.read();
-        assert_eq!(frame_cache.get(&1), Some(&vec![1u64]));
+        assert_eq!(frame_cache.get(&1).map(|f| f.as_slice()), Some(&[1u64][..]));
         assert!(frame_cache.get(&2).is_none());
     }
 

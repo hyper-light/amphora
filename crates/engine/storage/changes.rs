@@ -48,6 +48,7 @@ impl ChangeLog {
         }
         if first > self.next {
             self.entries.clear();
+            self.entries.shrink_to_fit();
             self.floor = first.saturating_sub(1);
         }
         if self.entries.len() >= MOST {
@@ -66,6 +67,21 @@ impl ChangeLog {
         }
         self.floor = self.floor.min(frame.saturating_sub(1));
         self.next = self.next.min(frame);
+        self.maybe_shrink();
+    }
+
+    /// Drops frames up through `frame` (already backfilled and below every active reader's mark),
+    /// contracting the backing buffer once load falls to at most a quarter of capacity.
+    pub(crate) fn prune_through(&mut self, frame: u64) {
+        let limit = frame.min(self.next.saturating_sub(1));
+        if limit <= self.floor {
+            return;
+        }
+        while self.entries.front().is_some_and(|&(f, _)| f <= limit) {
+            self.entries.pop_front();
+        }
+        self.floor = self.floor.max(limit);
+        self.maybe_shrink();
     }
 
     /// The log started again from its first frame, or was replaced: nothing before is known.
@@ -128,6 +144,17 @@ impl ChangeLog {
                 self.entries.pop_front();
             }
             self.floor = self.floor.max(last);
+        }
+        self.maybe_shrink();
+    }
+
+    /// Contracts `entries` to twice its live length once load drops to at most a quarter of
+    /// capacity (Cormen et al., Introduction to Algorithms §17.4: O(1) amortized).
+    fn maybe_shrink(&mut self) {
+        if self.entries.is_empty() {
+            self.entries.shrink_to_fit();
+        } else if self.entries.len().saturating_mul(4) <= self.entries.capacity() {
+            self.entries.shrink_to(self.entries.len().saturating_mul(2));
         }
     }
 }
@@ -248,5 +275,64 @@ mod tests {
             log.pages(frames - 2, frames, 100),
             Some(vec![(frames - 1) % 1000, frames % 1000])
         );
+    }
+
+    #[test]
+    fn drop_from_shrinks_backing_capacity_after_large_truncate() {
+        let mut log = ChangeLog::default();
+        for frame in 1..=2048u64 {
+            one(&mut log, frame, frame);
+        }
+        let peak_cap = log.entries.capacity();
+        assert!(peak_cap >= 2048);
+        log.drop_from(1);
+        assert_eq!(log.entries.len(), 0);
+        assert_eq!(
+            log.entries.capacity(),
+            0,
+            "dropping all entries must release backing capacity (was {peak_cap})"
+        );
+    }
+
+    #[test]
+    fn prune_through_drops_backfilled_prefix_and_shrinks_by_quarter_rule() {
+        let mut log = ChangeLog::default();
+        // No-op on empty log.
+        log.prune_through(100);
+        assert_eq!(log.floor, 0);
+        assert_eq!(log.next, 1);
+
+        for frame in 1..=2048u64 {
+            one(&mut log, frame, frame);
+        }
+        let peak_cap = log.entries.capacity();
+        assert!(peak_cap >= 2048);
+
+        // Prune down to 100 live frames (< 1/4 capacity) -> shrinks cleanly while keeping 1949..=2048.
+        log.prune_through(1948);
+        assert_eq!(log.entries.len(), 100);
+        assert!(
+            log.entries.capacity() < peak_cap,
+            "capacity must contract below peak {peak_cap} (got {})",
+            log.entries.capacity()
+        );
+        assert_eq!(log.pages(1947, 2048, 200), None);
+        assert_eq!(log.pages(1948, 1950, 200), Some(vec![1949, 1950]));
+        assert_eq!(
+            latest_frames(&log, 1948, 1950),
+            Some(vec![(1949, 1949), (1950, 1950)])
+        );
+
+        // Prune through the tip -> empties and releases all capacity, while still serving empty tip queries.
+        log.prune_through(2048);
+        assert!(log.entries.is_empty());
+        assert_eq!(log.entries.capacity(), 0);
+        assert_eq!(log.pages(2048, 2048, 100), Some(vec![]));
+        one(&mut log, 2049, 77);
+        assert_eq!(log.pages(2048, 2049, 100), Some(vec![77]));
+
+        // Reset releases backing capacity completely.
+        log.reset();
+        assert_eq!(log.entries.capacity(), 0);
     }
 }

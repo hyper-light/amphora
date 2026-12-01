@@ -809,17 +809,94 @@ impl Record {
     }
 }
 
-/// Bytes the decoded records may hold, the oldest going first past it: what a connection's page
-/// cache holds by default (`page_cache::DEFAULT_PAGE_CACHE_SIZE_IN_PAGES` pages of `page_size`, the
-/// budget Amphora's readers keep, decision 5). A decoded record stands for the pages reads rebuild
-/// from it, so the records kept take no more than the pages a cache keeps (decision 39). The writer
-/// keeps each record it publishes, and reads (a miss's chain back to its image, the checkpoint's
-/// copies) mostly want recent ones: a chain of a page changed at every commit reaches back as many
-/// commits as its deltas take less than the page (decision 17). A record not kept is read again, a
-/// slot (decision 39) or the record it was.
+/// Bytes the decoded records may hold, the oldest going first past it: the engine's minimum
+/// working-set page cache (`page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES` pages of `page_size`,
+/// `page_cache.rs:25`). A record not kept is read again, a slot (decision 39) or the record it was.
 pub(crate) fn decoded_budget(page_size: usize) -> usize {
     // A budget past what memory can address is all of it.
-    crate::storage::page_cache::DEFAULT_PAGE_CACHE_SIZE_IN_PAGES.saturating_mul(page_size)
+    crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES.saturating_mul(page_size)
+}
+
+/// First slots of currently kept decoded records holding a non-superseded entry for one page.
+/// Holds one slot inline on the common path and promotes to a `Vec` only while multiple kept
+/// records hold the same page (for example, a live delta chain).
+#[derive(Debug)]
+enum PageHeads {
+    One(u64),
+    Many(Vec<u64>),
+}
+
+impl PageHeads {
+    fn push(&mut self, head: u64) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                if first != head {
+                    *self = Self::Many(vec![first, head]);
+                }
+            }
+            Self::Many(list) => {
+                if !list.contains(&head) {
+                    list.push(head);
+                }
+            }
+        }
+    }
+
+    /// Removes `head` if present; returns `true` when no slots remain.
+    fn remove(&mut self, head: u64) -> bool {
+        match self {
+            Self::One(only) => *only == head,
+            Self::Many(list) => {
+                if let Some(pos) = list.iter().position(|&h| h == head) {
+                    list.swap_remove(pos);
+                }
+                self.collapse_or_empty()
+            }
+        }
+    }
+
+    /// Removes every slot for which `pred` returns `true`, appending removed slots to `out`.
+    /// Returns `true` when no slots remain.
+    fn drain_matching(&mut self, mut pred: impl FnMut(u64) -> bool, out: &mut Vec<u64>) -> bool {
+        match self {
+            Self::One(only) => {
+                if pred(*only) {
+                    out.push(*only);
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Many(list) => {
+                let mut i = 0usize;
+                while let Some(&h) = list.get(i) {
+                    if pred(h) {
+                        out.push(h);
+                        list.swap_remove(i);
+                    } else {
+                        i = i.saturating_add(1);
+                    }
+                }
+                self.collapse_or_empty()
+            }
+        }
+    }
+
+    fn collapse_or_empty(&mut self) -> bool {
+        if let Self::Many(list) = self {
+            match list.as_slice() {
+                [] => return true,
+                [only] => *self = Self::One(*only),
+                _ => {
+                    if list.len().saturating_mul(4) <= list.capacity() {
+                        list.shrink_to(list.len().saturating_mul(2));
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// What the shared log keeps of its packed records: each record's slot count by its first slot
@@ -837,6 +914,8 @@ pub(crate) struct Records {
     slots: BTreeMap<u64, u32>,
     /// The records kept decoded, by first slot.
     decoded: FxHashMap<u64, Kept>,
+    /// Per-page index of kept decoded records still carrying a non-superseded entry for that page.
+    page_records: FxHashMap<u32, PageHeads>,
     /// The first slots in the order their records were kept, each with its keep's number: an entry
     /// whose record went (published over, dropped, or kept again) no longer matches its number and
     /// is passed over. Stale entries are swept once they outnumber the records kept: a sweep then
@@ -850,11 +929,12 @@ pub(crate) struct Records {
 }
 
 /// A record [`Records`] keeps decoded: the generation it is of, its keep's number in
-/// `Records::order`, and the record.
+/// `Records::order`, its count of entries not yet superseded by a newer image, and the record.
 #[derive(Debug)]
 struct Kept {
     generation: u32,
     number: u64,
+    live_pages: usize,
     record: Arc<Record>,
 }
 
@@ -890,8 +970,9 @@ impl Records {
             .map(|kept| kept.record.clone())
     }
 
-    /// Keeps a decoded record of a log of `page_size` pages, the oldest kept going first past the
-    /// budget ([`decoded_budget`]). One of another generation kept at the same first slot goes.
+    /// Keeps a decoded record of a log of `page_size` pages, evicting older kept records in the
+    /// same generation whose pages are all superseded by a newer `Body::Image`, then dropping the
+    /// oldest kept past [`decoded_budget`]. One of another generation kept at the same slot goes.
     pub(crate) fn keep(
         &mut self,
         generation: u32,
@@ -901,13 +982,15 @@ impl Records {
     ) {
         let budget = decoded_budget(page_size);
         let size = record.size();
-        if size > budget {
-            return;
-        }
         match self.decoded.get(&head) {
             Some(kept) if kept.generation == generation => return,
             Some(_) => self.release(head),
             None => {}
+        }
+        self.evict_superseded(generation, head, &record);
+        if size > budget {
+            self.compact_order();
+            return;
         }
         while self.bytes.saturating_add(size) > budget {
             let Some((oldest, number)) = self.order.pop_front() else {
@@ -923,22 +1006,27 @@ impl Records {
         }
         let number = self.kept;
         self.kept = self.kept.wrapping_add(1);
+        let live_pages = record.entries.len();
+        for entry in &record.entries {
+            match self.page_records.get_mut(&entry.page) {
+                Some(heads) => heads.push(head),
+                None => {
+                    self.page_records.insert(entry.page, PageHeads::One(head));
+                }
+            }
+        }
         self.decoded.insert(
             head,
             Kept {
                 generation,
                 number,
+                live_pages,
                 record,
             },
         );
         self.order.push_back((head, number));
         self.bytes = self.bytes.saturating_add(size);
-        if self.order.len() > self.decoded.len().saturating_mul(2) {
-            let decoded = &self.decoded;
-            self.order.retain(|(head, number)| {
-                decoded.get(head).is_some_and(|kept| kept.number == *number)
-            });
-        }
+        self.compact_order();
     }
 
     /// Forgets the records past `max_frame` (a rollback's).
@@ -947,33 +1035,117 @@ impl Records {
             return;
         };
         drop(self.slots.split_off(&from));
-        let mut freed = 0usize;
-        self.decoded.retain(|head, kept| {
-            if *head > max_frame {
-                freed = freed.saturating_add(kept.record.size());
-                false
-            } else {
-                true
-            }
-        });
-        self.bytes = self.bytes.saturating_sub(freed);
+        let dropped: Vec<u64> = self
+            .decoded
+            .keys()
+            .copied()
+            .filter(|&head| head > max_frame)
+            .collect();
+        for head in dropped {
+            self.release(head);
+        }
         let decoded = &self.decoded;
         self.order
             .retain(|(head, number)| decoded.get(head).is_some_and(|kept| kept.number == *number));
+        self.maybe_shrink();
     }
 
     /// Forgets every record (a restart's or a truncation's).
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
         self.decoded.clear();
+        self.page_records.clear();
         self.order.clear();
         self.bytes = 0;
+        self.maybe_shrink();
+    }
+
+    /// Evicts older kept records in `generation` whose every entry has been superseded by a newer
+    /// full image (`Body::Image`). Runs in O(superseded entries).
+    fn evict_superseded(&mut self, generation: u32, head: u64, record: &Record) {
+        let mut superseded = Vec::new();
+        for entry in &record.entries {
+            if entry.kind != IMAGE {
+                continue;
+            }
+            superseded.clear();
+            let empty = if let Some(heads) = self.page_records.get_mut(&entry.page) {
+                let decoded = &self.decoded;
+                heads.drain_matching(
+                    |old| {
+                        old < head
+                            && decoded
+                                .get(&old)
+                                .is_some_and(|kept| kept.generation == generation)
+                    },
+                    &mut superseded,
+                )
+            } else {
+                false
+            };
+            if empty {
+                self.page_records.remove(&entry.page);
+            }
+            for old in superseded.drain(..) {
+                let evict = if let Some(kept) = self.decoded.get_mut(&old) {
+                    kept.live_pages = kept.live_pages.saturating_sub(1);
+                    kept.live_pages == 0
+                } else {
+                    false
+                };
+                if evict {
+                    self.release(old);
+                }
+            }
+        }
+    }
+
+    fn compact_order(&mut self) {
+        if self.order.len() > self.decoded.len().saturating_mul(2) {
+            let decoded = &self.decoded;
+            self.order.retain(|(head, number)| {
+                decoded.get(head).is_some_and(|kept| kept.number == *number)
+            });
+            self.maybe_shrink();
+        }
+    }
+
+    /// Contracts backing tables to twice live length once load drops to at most a quarter of
+    /// capacity (Cormen et al., Introduction to Algorithms §17.4: O(1) amortized).
+    fn maybe_shrink(&mut self) {
+        if self.decoded.is_empty() {
+            self.decoded.shrink_to_fit();
+        } else if self.decoded.len().saturating_mul(4) <= self.decoded.capacity() {
+            self.decoded.shrink_to(self.decoded.len().saturating_mul(2));
+        }
+        if self.page_records.is_empty() {
+            self.page_records.shrink_to_fit();
+        } else if self.page_records.len().saturating_mul(4) <= self.page_records.capacity() {
+            self.page_records
+                .shrink_to(self.page_records.len().saturating_mul(2));
+        }
+        if self.order.is_empty() {
+            self.order.shrink_to_fit();
+        } else if self.order.len().saturating_mul(4) <= self.order.capacity() {
+            self.order.shrink_to(self.order.len().saturating_mul(2));
+        }
     }
 
     /// Drops the record decoded at `head`, if one is kept; its entry in `order` goes stale.
     fn release(&mut self, head: u64) {
         if let Some(gone) = self.decoded.remove(&head) {
             self.bytes = self.bytes.saturating_sub(gone.record.size());
+            if gone.live_pages > 0 {
+                for entry in &gone.record.entries {
+                    let empty = self
+                        .page_records
+                        .get_mut(&entry.page)
+                        .is_some_and(|heads| heads.remove(head));
+                    if empty {
+                        self.page_records.remove(&entry.page);
+                    }
+                }
+            }
         }
     }
 }
@@ -1249,16 +1421,19 @@ mod tests {
     fn decoded_records_stay_within_their_budget_and_go_with_their_slots() {
         let size = 4096;
         let a = page(1, size);
-        let pages: Vec<(u32, &[u8])> = (1..=256u32).map(|p| (p, &a[..])).collect();
-        let big = Arc::new(encode(&images(&pages), size, true).unwrap().1);
         let mut records = Records::default();
+        let mut record_size = 0usize;
         for head in 1..=40u64 {
+            let base = u32::try_from((head - 1) * 64 + 1).unwrap();
+            let pages: Vec<(u32, &[u8])> = (base..base + 64).map(|p| (p, &a[..])).collect();
+            let big = Arc::new(encode(&images(&pages), size, true).unwrap().1);
+            record_size = big.size();
             records.publish(head * 10, 3);
-            records.keep(1, head * 10, big.clone(), size);
+            records.keep(1, head * 10, big, size);
             assert!(records.bytes <= decoded_budget(size));
         }
         assert!(
-            big.size() * 2 < decoded_budget(size),
+            record_size * 2 < decoded_budget(size),
             "the test keeps two or more"
         );
         assert!(records.decoded(1, 400).is_some(), "the newest is kept");
@@ -1286,11 +1461,14 @@ mod tests {
     fn records_published_over_kept_ones_leave_a_bounded_order() {
         let size = 4096;
         let a = page(1, size);
-        let pages: Vec<(u32, &[u8])> = (1..=2u32).map(|p| (p, &a[..])).collect();
-        let small = Arc::new(encode(&images(&pages), size, true).unwrap().1);
+        let distinct: Vec<Arc<Record>> = (1..=100u32)
+            .map(|p| Arc::new(encode(&images(&[(p, &a[..])]), size, true).unwrap().1))
+            .collect();
+        let small_size = distinct[0].size();
         let mut records = Records::default();
         for round in 0..50u64 {
             for head in 1..=100u64 {
+                let small = &distinct[usize::try_from(head - 1).unwrap()];
                 records.publish(head, 1);
                 records.keep(1, head, small.clone(), size);
                 assert!(
@@ -1301,15 +1479,15 @@ mod tests {
                 );
             }
         }
-        assert_eq!(records.bytes, records.decoded.len() * small.size());
+        assert_eq!(records.bytes, records.decoded.len() * small_size);
         assert!(records.decoded(1, 100).is_some(), "the newest is kept");
-        records.keep(2, 100, small.clone(), size);
+        records.keep(2, 100, distinct[99].clone(), size);
         assert!(
             records.decoded(1, 100).is_none(),
             "another generation's record at the same slot replaced it"
         );
         assert!(records.decoded(2, 100).is_some());
-        assert_eq!(records.bytes, records.decoded.len() * small.size());
+        assert_eq!(records.bytes, records.decoded.len() * small_size);
         records.drop_after(50);
         assert!(records.decoded(1, 50).is_some() && records.decoded(1, 51).is_none());
         assert_eq!(records.order.len(), records.decoded.len());
@@ -1582,5 +1760,95 @@ mod tests {
                 assert_eq!(*s, 1);
             }
         }
+    }
+
+    #[test]
+    fn decoded_budget_matches_minimum_page_cache_working_set() {
+        let min_pages = crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES;
+        assert_eq!(decoded_budget(4096), min_pages * 4096);
+        assert_eq!(decoded_budget(512), min_pages * 512);
+    }
+
+    #[test]
+    fn superseding_image_evicts_older_decoded_records_and_keeps_partial() {
+        let size = 4096;
+        let base = page(1, size);
+        let mut v2 = base.clone();
+        v2[10] ^= 0xff;
+        let runs = diff(&base, &v2, 0, size).unwrap();
+        let rec_img_p10 = Arc::new(encode(&[(10, Body::Image(&base))], size, true).unwrap().1);
+        let rec_delta_p10 = Arc::new(
+            encode(
+                &[(
+                    10,
+                    Body::Delta {
+                        depth: 1,
+                        runs: &runs,
+                    },
+                )],
+                size,
+                true,
+            )
+            .unwrap()
+            .1,
+        );
+        let rec_img_p10_p11 = Arc::new(
+            encode(
+                &[(10, Body::Image(&v2)), (11, Body::Image(&base))],
+                size,
+                true,
+            )
+            .unwrap()
+            .1,
+        );
+        let rec_new_img_p10 = Arc::new(encode(&[(10, Body::Image(&v2))], size, true).unwrap().1);
+        let rec_new_img_p11 = Arc::new(encode(&[(11, Body::Image(&v2))], size, true).unwrap().1);
+
+        let mut records = Records::default();
+        for (head, rec) in [
+            (1u64, &rec_img_p10),
+            (2, &rec_delta_p10),
+            (3, &rec_img_p10_p11),
+        ] {
+            records.publish(head, 1);
+            records.keep(1, head, rec.clone(), size);
+        }
+        // New full image for page 10 at head=4 supersedes head=1 and head=2 completely,
+        // while head=3 still holds live page 11.
+        records.publish(4, 1);
+        records.keep(1, 4, rec_new_img_p10, size);
+        assert!(
+            records.decoded(1, 1).is_none(),
+            "superseded image record at head 1 must evict immediately"
+        );
+        assert!(
+            records.decoded(1, 2).is_none(),
+            "superseded delta record at head 2 must evict immediately"
+        );
+        assert!(
+            records.decoded(1, 3).is_some(),
+            "partially superseded multi-page record at head 3 must stay until page 11 is superseded"
+        );
+        assert!(records.decoded(1, 4).is_some());
+
+        // New full image for page 11 at head=5 supersedes the last live page of head=3.
+        records.publish(5, 1);
+        records.keep(1, 5, rec_new_img_p11, size);
+        assert!(
+            records.decoded(1, 3).is_none(),
+            "head 3 must evict once all of its pages have newer images"
+        );
+        assert!(records.decoded(1, 4).is_some());
+        assert!(records.decoded(1, 5).is_some());
+
+        // An out-of-order historical snapshot keep at head=1 must NOT evict newer records.
+        records.keep(1, 1, rec_img_p10, size);
+        assert!(records.decoded(1, 4).is_some());
+        assert!(records.decoded(1, 5).is_some());
+
+        records.clear();
+        assert_eq!(records.bytes, 0);
+        assert_eq!(records.decoded.capacity(), 0);
+        assert_eq!(records.order.capacity(), 0);
     }
 }

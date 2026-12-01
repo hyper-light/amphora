@@ -1717,20 +1717,36 @@ impl InProcessWalCoordination {
         }
     }
 
-    /// Lowest read-mark frame across slots currently held by a reader (1..5; slot 0 is the
-    /// db-file read mark), or `None` if no reader holds a slot. Read-only / lock-free.
-    fn min_pinned_read_frame_inner(&self) -> Option<u64> {
-        let shared = self.log.current().read();
+    fn min_held_read_frame(shared: &WalFileShared) -> Option<u64> {
         let mut min: Option<u64> = None;
-        for slot in 1..5 {
-            if let Some(v) = shared.runtime.read_locks[slot].held_value() {
+        for lock in shared.runtime.read_locks.iter().take(5).skip(1) {
+            if let Some(v) = lock.held_value() {
                 if v != READMARK_NOT_USED {
-                    let f = v as u64;
+                    let f = u64::from(v);
                     min = Some(min.map_or(f, |m: u64| m.min(f)));
                 }
             }
         }
         min
+    }
+
+    fn prune_backfilled_state(shared: &WalFileShared, max_frame: u64) {
+        let horizon = Self::min_held_read_frame(shared).map_or(max_frame, |m| m.min(max_frame));
+        let format = WalFile::format(&shared.metadata.wal_header.lock());
+        if format == LogFormat::Pages {
+            let mut frame_cache = shared.runtime.frame_cache.write();
+            for frames in frame_cache.values_mut() {
+                frames.prune_before(horizon);
+            }
+        }
+        shared.runtime.changes.lock().prune_through(horizon);
+    }
+
+    /// Lowest read-mark frame across slots currently held by a reader (1..5; slot 0 is the
+    /// db-file read mark), or `None` if no reader holds a slot. Read-only / lock-free.
+    fn min_pinned_read_frame_inner(&self) -> Option<u64> {
+        let shared = self.log.current().read();
+        Self::min_held_read_frame(&shared)
     }
 
     fn try_upgrade_read_mark(&self, slot: usize) -> bool {
@@ -1874,6 +1890,7 @@ impl WalCoordination for InProcessWalCoordination {
                 .metadata
                 .nbackfills
                 .store(max_frame, Ordering::Release);
+            Self::prune_backfilled_state(&shared, max_frame);
             shared.metadata.wal_header.checkpoint_seq()
         };
         self.log.purge_after_backfill(generation, max_frame);
@@ -1939,6 +1956,7 @@ impl WalCoordination for InProcessWalCoordination {
                 .metadata
                 .nbackfills
                 .store(max_frame, Ordering::Release);
+            Self::prune_backfilled_state(&shared, max_frame);
             shared.metadata.wal_header.checkpoint_seq()
         };
         self.log.purge_after_backfill(generation, max_frame);
@@ -2361,7 +2379,7 @@ impl WalCoordination for InProcessWalCoordination {
                 frames.push(frame_id);
             }
             None => {
-                frame_cache.insert(page_id, vec![frame_id]);
+                frame_cache.insert(page_id, PageFrames::One(frame_id));
             }
         }
         shared
@@ -2415,7 +2433,7 @@ impl WalCoordination for InProcessWalCoordination {
             match frame_cache.get_mut(&page_id) {
                 Some(frames) => frames.push(head),
                 None => {
-                    frame_cache.insert(page_id, vec![head]);
+                    frame_cache.insert(page_id, PageFrames::One(head));
                 }
             }
         }
@@ -2474,6 +2492,12 @@ impl WalCoordination for InProcessWalCoordination {
             }
             !frames.is_empty()
         });
+        if frame_cache.is_empty() {
+            frame_cache.shrink_to_fit();
+        } else if frame_cache.len().saturating_mul(4) <= frame_cache.capacity() {
+            let target = frame_cache.len().saturating_mul(2);
+            frame_cache.shrink_to(target);
+        }
         // Amphora: and the packed records past it, and its listed changes.
         records.drop_after(max_frame);
         drop(records);
@@ -2766,7 +2790,11 @@ impl ShmWalCoordination {
         Self::install_local_snapshot(&mut shared, snapshot, true);
         shared.metadata.initialized.store(false, Ordering::Release);
         shared.runtime.read_index.invalidate();
-        shared.runtime.frame_cache.write().clear();
+        {
+            let mut frame_cache = shared.runtime.frame_cache.write();
+            frame_cache.clear();
+            frame_cache.shrink_to_fit();
+        }
         shared
             .runtime
             .frame_cache_high_water
@@ -3085,7 +3113,11 @@ impl ShmWalCoordination {
             Self::install_local_snapshot(&mut shared, restarted, true);
             shared.metadata.initialized.store(false, Ordering::Release);
             shared.runtime.read_index.invalidate();
-            shared.runtime.frame_cache.write().clear();
+            {
+                let mut frame_cache = shared.runtime.frame_cache.write();
+                frame_cache.clear();
+                frame_cache.shrink_to_fit();
+            }
             shared
                 .runtime
                 .frame_cache_high_water
@@ -4140,6 +4172,8 @@ pub struct WalFile {
     rewritten: AtomicU64,
     /// Amphora: the commit's re-chaining under way.
     rechaining: Mutex<Option<Rechain>>,
+    #[cfg(test)]
+    layout_wal_frame_allocs: AtomicU64,
 }
 
 /// Amphora: a commit chaining again the checksums of the frames its transaction wrote over, and of
@@ -4335,15 +4369,148 @@ pub struct WalSharedMetadata {
     pub initialized: AtomicBool,
 }
 
+/// Frame numbers for one page in the active WAL generation, in ascending order.
+/// Holds a single frame inline on the common path and promotes to a `Vec` only when
+/// multiple versions of the page coexist in the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageFrames {
+    One(u64),
+    Many(Vec<u64>),
+}
+
+impl Default for PageFrames {
+    fn default() -> Self {
+        Self::Many(Vec::new())
+    }
+}
+
+impl PageFrames {
+    pub fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::One(frame) => std::slice::from_ref(frame),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
+
+    pub fn push(&mut self, frame: u64) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Many(vec![first, frame]);
+            }
+            Self::Many(list) if list.is_empty() => {
+                *self = Self::One(frame);
+            }
+            Self::Many(list) => {
+                list.push(frame);
+            }
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<u64> {
+        match self {
+            Self::One(frame) => {
+                let frame = *frame;
+                *self = Self::Many(Vec::new());
+                Some(frame)
+            }
+            Self::Many(list) => {
+                let popped = list.pop();
+                self.collapse_if_single();
+                popped
+            }
+        }
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&u64) -> bool) {
+        match self {
+            Self::One(frame) => {
+                if !keep(frame) {
+                    *self = Self::Many(Vec::new());
+                }
+            }
+            Self::Many(list) => {
+                list.retain(|f| keep(f));
+                self.collapse_if_single();
+            }
+        }
+    }
+
+    /// Drops frames strictly older than the latest frame `<= horizon`, keeping that covering frame
+    /// and every frame `> horizon`. Valid only for `LogFormat::Pages` (full page images, never
+    /// delta chains).
+    pub(crate) fn prune_before(&mut self, horizon: u64) {
+        let Self::Many(list) = self else {
+            return;
+        };
+        let at_or_below = list.partition_point(|&frame| frame <= horizon);
+        let drop_count = at_or_below.saturating_sub(1);
+        if drop_count > 0 {
+            list.drain(..drop_count);
+            self.collapse_if_single();
+        }
+    }
+
+    fn collapse_if_single(&mut self) {
+        if let Self::Many(list) = self {
+            match list.as_slice() {
+                [] => *self = Self::Many(Vec::new()),
+                [only] => *self = Self::One(*only),
+                _ => {
+                    if list.len().saturating_mul(4) <= list.capacity() {
+                        list.shrink_to(list.len().saturating_mul(2));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for PageFrames {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        self.as_slice()
+    }
+}
+
+impl Extend<u64> for PageFrames {
+    fn extend<T: IntoIterator<Item = u64>>(&mut self, iter: T) {
+        for frame in iter {
+            self.push(frame);
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a PageFrames {
+    type Item = &'a u64;
+    type IntoIter = std::slice::Iter<'a, u64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl From<u64> for PageFrames {
+    fn from(frame: u64) -> Self {
+        Self::One(frame)
+    }
+}
+
+impl From<Vec<u64>> for PageFrames {
+    fn from(list: Vec<u64>) -> Self {
+        match list.as_slice() {
+            [] => Self::Many(Vec::new()),
+            [only] => Self::One(*only),
+            _ => Self::Many(list),
+        }
+    }
+}
+
 /// Process-local coordination and caches layered around the shared WAL metadata.
 pub struct WalSharedRuntime {
-    // Frame cache maps a Page to all the frames it has stored in WAL in ascending order.
-    // This is to easily find the frame it must checkpoint each connection if a checkpoint is
-    // necessary.
-    // One difference between SQLite and limbo is that we will never support multi process, meaning
-    // we don't need WAL's index file. So we can do stuff like this without shared memory.
-    // TODO: this will need refactoring because this is incredible memory inefficient.
-    pub frame_cache: Arc<RwLock<FxHashMap<u64, Vec<u64>>>>,
+    /// Maps each page number to its frame numbers in the active WAL generation, in ascending order.
+    pub frame_cache: Arc<RwLock<FxHashMap<u64, PageFrames>>>,
     /// Highest frame number currently recorded in `frame_cache` for the active
     /// WAL generation. Used to detect frame-slot reuse / append-position
     /// rewinds: within a generation frames are appended with strictly
@@ -5967,6 +6134,8 @@ impl WalFile {
                     "page {number} is past the pages a mixed log can hold"
                 )));
             }
+            #[cfg(test)]
+            self.layout_wal_frame_allocs.fetch_add(1, Ordering::Relaxed);
             Ok(prepare_wal_frame_header(
                 &self.buffer_pool,
                 header,
@@ -5974,15 +6143,20 @@ impl WalFile {
                 0,
             ))
         };
-        // Each page frame by its page's place in the commit; each entry of a chain with its page's
-        // place, number and logging, its image transformed into a frame of the buffer pool as a
-        // page frame's is (goal 85d06a30): a commit allocates no buffer of its chains' images, and
-        // an entry the packing leaves a page frame is written from that frame as it is.
+        // Delta entries diff directly against the page buffer (or a single reusable transform
+        // scratch buffer when a page transform is active) and allocate no 4,120 B WAL frame;
+        // only full-image entries (`Logging::Ends | Logging::New`) allocate a pool frame.
         let mut framed: Vec<(usize, Arc<Buffer>)> = Vec::with_capacity(pages.len());
-        let mut chained: Vec<(usize, u32, Logging, Arc<Buffer>)> = Vec::new();
+        let mut chained: Vec<(usize, u32, Logging, Option<Arc<Buffer>>)> = Vec::new();
         let mut scratch = Vec::new();
+        let mut transform_scratch = Vec::new();
         for (index, page) in pages.iter().enumerate() {
             let number = u32::try_from(page.get().id()).map_err(|_| LimboError::IntegerOverflow)?;
+            if number >= packed::RECORD_HEAD {
+                return Err(LimboError::InvalidArgument(format!(
+                    "page {number} is past the pages a mixed log can hold"
+                )));
+            }
             // The base is used up whatever is written, and the buffer holds no version of the log
             // until this one is published.
             let base = page.take_log_base();
@@ -6005,25 +6179,45 @@ impl WalFile {
                 framed.push((index, frame));
                 continue;
             };
-            let frame = frame_of(number)?;
-            let image = frame
-                .as_mut_slice()
-                .get_mut(WAL_FRAME_HEADER_SIZE..)
-                .filter(|body| body.len() == page_size)
-                .ok_or_else(unframed)?;
-            Self::transform_page(&page_transform, number, page.get_contents().as_ptr(), image)?;
-            let how = match base.as_deref() {
-                Some(base) => {
-                    Self::extend(version, &base.image, image, tail, &against, &mut scratch)
+            let raw_page: &[u8] = page.get_contents().as_ptr();
+            if raw_page.len() != page_size {
+                return Err(LimboError::InternalError(format!(
+                    "a log page body of {page_size} bytes for a page of {}",
+                    raw_page.len()
+                )));
+            }
+            let image_slice: &[u8] = if matches!(page_transform, PageTransform::None) {
+                raw_page
+            } else {
+                if transform_scratch.len() != page_size {
+                    transform_scratch.resize(page_size, 0);
                 }
-                None => Self::extend(
+                Self::transform_page(&page_transform, number, raw_page, &mut transform_scratch)?;
+                transform_scratch.as_slice()
+            };
+            let how = match base.as_deref() {
+                Some(base) => Self::extend(
                     version,
-                    page.get_contents().as_ptr(),
-                    image,
+                    &base.image,
+                    image_slice,
                     tail,
                     &against,
                     &mut scratch,
                 ),
+                None => Self::extend(version, raw_page, image_slice, tail, &against, &mut scratch),
+            };
+            let frame = match &how {
+                Logging::Delta(..) => None,
+                Logging::Ends | Logging::New => {
+                    let frame = frame_of(number)?;
+                    let body = frame
+                        .as_mut_slice()
+                        .get_mut(WAL_FRAME_HEADER_SIZE..)
+                        .filter(|body| body.len() == page_size)
+                        .ok_or_else(unframed)?;
+                    body.copy_from_slice(image_slice);
+                    Some(frame)
+                }
             };
             chained.push((index, number, how, frame));
         }
@@ -6040,6 +6234,8 @@ impl WalFile {
                         },
                         Logging::Ends | Logging::New => packed::Body::Image(
                             frame
+                                .as_ref()
+                                .ok_or_else(unframed)?
                                 .as_slice()
                                 .get(WAL_FRAME_HEADER_SIZE..)
                                 .ok_or_else(unframed)?,
@@ -6057,6 +6253,7 @@ impl WalFile {
                     "a delta laid out as a page frame".into(),
                 ));
             }
+            let frame = frame.as_ref().ok_or_else(unframed)?;
             framed.push((*index, frame.clone()));
         }
         framed.sort_unstable_by_key(|&(index, _)| index);
@@ -6095,6 +6292,8 @@ impl WalFile {
                 };
                 let last = slot.checked_add(1) == Some(slots);
                 let frame_db_size = if ends && last { db_size } else { 0 };
+                #[cfg(test)]
+                self.layout_wal_frame_allocs.fetch_add(1, Ordering::Relaxed);
                 let frame =
                     prepare_wal_frame_header(&self.buffer_pool, header, field, frame_db_size);
                 let body = frame
@@ -8699,6 +8898,8 @@ impl WalFile {
             dirty: Arc::new(AtomicBool::new(false)),
             rewritten: AtomicU64::new(0),
             rechaining: Mutex::new(None),
+            #[cfg(test)]
+            layout_wal_frame_allocs: AtomicU64::new(0),
         }
     }
 
@@ -10233,7 +10434,11 @@ impl WalFileShared {
             .read_index
             .set_header(self.metadata.wal_header.clone());
         self.runtime.read_index.invalidate();
-        self.runtime.frame_cache.write().clear();
+        {
+            let mut frame_cache = self.runtime.frame_cache.write();
+            frame_cache.clear();
+            frame_cache.shrink_to_fit();
+        }
         self.runtime
             .frame_cache_high_water
             .store(0, Ordering::Release);
@@ -10291,8 +10496,8 @@ pub mod test {
         AuthoritySnapshotValidation, ShmWalCoordination,
     };
     use super::{
-        CheckpointLocks, FrameRef, InProcessWalCoordination, ReadGuardKind, RollbackTo, SharedLog,
-        TryBeginReadResult, Wal, WalAutoActions, WalCommitState, WalConnectionState,
+        CheckpointLocks, FrameRef, InProcessWalCoordination, PageFrames, ReadGuardKind, RollbackTo,
+        SharedLog, TryBeginReadResult, Wal, WalAutoActions, WalCommitState, WalConnectionState,
         WalCoordination, WalFile, WalSnapshot, NO_LOCK_HELD,
     };
     use crate::storage::log_segments::{SegmentId, Segments};
@@ -12122,7 +12327,7 @@ pub mod test {
             tx.send((frames, latest)).unwrap();
         });
         let answer = rx.recv_timeout(std::time::Duration::from_secs(600));
-        assert_eq!(held.get(&7), Some(&vec![3, 5]));
+        assert_eq!(held.get(&7).map(PageFrames::as_slice), Some(&[3u64, 5][..]));
         drop(held);
         drop(log);
         reader.join().unwrap();
@@ -12566,9 +12771,9 @@ pub mod test {
             let guard = shared.current().write();
             guard.runtime.epoch.store(5, Ordering::Release);
             guard.runtime.frame_cache.write().extend([
-                (1, vec![1, 4, 8]),
-                (2, vec![2, 6]),
-                (3, vec![3]),
+                (1, PageFrames::from(vec![1, 4, 8])),
+                (2, PageFrames::from(vec![2, 6])),
+                (3, PageFrames::One(3)),
             ]);
         }
 
@@ -12625,11 +12830,10 @@ pub mod test {
             header.checksum_2 = 233;
             guard.metadata.initialized.store(true, Ordering::Release);
             guard.runtime.epoch.store(5, Ordering::Release);
-            guard
-                .runtime
-                .frame_cache
-                .write()
-                .extend([(1, vec![1, 4, 8]), (2, vec![2, 6])]);
+            guard.runtime.frame_cache.write().extend([
+                (1, PageFrames::from(vec![1, 4, 8])),
+                (2, PageFrames::from(vec![2, 6])),
+            ]);
         }
 
         coordination.publish_backfill(8);
@@ -12692,8 +12896,15 @@ pub mod test {
         );
         assert_eq!(coordination.iter_latest_frames(0, 5), vec![(7, 2), (9, 4)]);
         assert_eq!(
-            shared.current().read().runtime.frame_cache.read().get(&7),
-            Some(&vec![2])
+            shared
+                .current()
+                .read()
+                .runtime
+                .frame_cache
+                .read()
+                .get(&7)
+                .map(PageFrames::as_slice),
+            Some(&[2u64][..])
         );
     }
 
@@ -14490,8 +14701,13 @@ pub mod test {
             .loaded_from_disk_scan
             .load(Ordering::Acquire));
         assert_eq!(
-            shared.runtime.frame_cache.read().get(&7).cloned(),
-            Some(vec![1])
+            shared
+                .runtime
+                .frame_cache
+                .read()
+                .get(&7)
+                .map(PageFrames::as_slice),
+            Some(&[1u64][..])
         );
     }
 
@@ -14582,8 +14798,13 @@ pub mod test {
             .loaded_from_disk_scan
             .load(Ordering::Acquire));
         assert_eq!(
-            shared.runtime.frame_cache.read().get(&7).cloned(),
-            Some(vec![1])
+            shared
+                .runtime
+                .frame_cache
+                .read()
+                .get(&7)
+                .map(PageFrames::as_slice),
+            Some(&[1u64][..])
         );
     }
 
@@ -15143,7 +15364,11 @@ pub mod test {
             header.salt_2 = 23;
             header.checksum_1 = stale.last_checksum.0;
             header.checksum_2 = stale.last_checksum.1;
-            shared.runtime.frame_cache.write().insert(7, vec![2]);
+            shared
+                .runtime
+                .frame_cache
+                .write()
+                .insert(7, PageFrames::One(2));
         }
 
         let (_authority_b, coordination_b) = make_test_shm_coordination(&shared_b, &shm_path);
@@ -15212,8 +15437,8 @@ pub mod test {
             header.checksum_1 = authoritative.last_checksum.0;
             header.checksum_2 = authoritative.last_checksum.1;
             let mut frame_cache = shared.runtime.frame_cache.write();
-            frame_cache.insert(7, vec![2]);
-            frame_cache.insert(9, vec![5]);
+            frame_cache.insert(7, PageFrames::One(2));
+            frame_cache.insert(9, PageFrames::One(5));
         }
 
         let (_authority_b, coordination_b) = make_test_shm_coordination(&shared_b, &shm_path);
@@ -15287,8 +15512,16 @@ pub mod test {
             header.salt_2 = 23;
             header.checksum_1 = authoritative.last_checksum.0;
             header.checksum_2 = authoritative.last_checksum.1;
-            shared.runtime.frame_cache.write().insert(7, vec![2]);
-            shared.runtime.frame_cache.write().insert(9, vec![5]);
+            shared
+                .runtime
+                .frame_cache
+                .write()
+                .insert(7, PageFrames::One(2));
+            shared
+                .runtime
+                .frame_cache
+                .write()
+                .insert(9, PageFrames::One(5));
         }
 
         let (authority, coordination_b) = make_test_shm_coordination(&shared_b, &shm_path);
@@ -17424,5 +17657,555 @@ pub mod test {
             weak_buf.upgrade().is_none(),
             "backfilled WAL buffer pinned only by set_wal pager must drop"
         );
+    }
+
+    #[test]
+    fn w3e_3c_lay_out_allocates_zero_throwaway_wal_frames_for_deltas() {
+        use crate::storage::packed;
+        let page_size = 4096usize;
+        for with_checksum in [false, true] {
+            let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size as u32);
+            let mut io_ctx = IOContext::default();
+            if with_checksum {
+                io_ctx.restore_checksum();
+            } else {
+                io_ctx.reset_checksum();
+            }
+            wal.set_io_context(io_ctx);
+            // Force a mixed-frames header so `lay_out` runs.
+            let mut header = wal.coordination.wal_header();
+            header.file_format = packed::MIXED_FRAMES_FORMAT;
+            wal.with_shared(|shared| {
+                shared
+                    .runtime
+                    .format
+                    .store(packed::MIXED_FRAMES_FORMAT, Ordering::Release);
+                *shared.metadata.wal_header.lock() = header;
+            });
+
+            wal.begin_read_tx(0).unwrap();
+            wal.begin_write_tx(WalAutoActions::empty()).unwrap();
+
+            // Commit 8 initial pages (page frames, new to the log).
+            let pages: Vec<PageRef> = (2..10i64)
+                .map(|id| page_with_pattern(id, id as u8, &buffer_pool))
+                .collect();
+            let base_images: Vec<Vec<u8>> = pages
+                .iter()
+                .map(|p| p.get_contents().as_ptr().to_vec())
+                .collect();
+            let first_batch = wal
+                .prepare_frames(
+                    &pages,
+                    PageSize::new(page_size as u32).unwrap(),
+                    Some(9),
+                    None,
+                )
+                .unwrap();
+            let file = wal.wal_file().unwrap();
+            let c = file
+                .pwritev(
+                    first_batch.offset,
+                    first_batch.bufs.clone(),
+                    Completion::new_write(|_| {}),
+                )
+                .unwrap();
+            io.wait_for_completion(c).unwrap();
+            let committed = [first_batch];
+            wal.commit_prepared_frames(&committed);
+            wal.finish_append_frames_commit().unwrap();
+            wal.finalize_committed_pages(&committed);
+            wal.end_write_tx();
+            wal.end_read_tx();
+
+            // Modify 4 bytes on each page with its base captured so `lay_out` emits deltas.
+            wal.begin_read_tx(0).unwrap();
+            wal.begin_write_tx(WalAutoActions::empty()).unwrap();
+            for (i, page) in pages.iter().enumerate() {
+                page.keep_log_base();
+                let buf = page.get_contents().as_ptr();
+                buf[100 + i] ^= 0x5a;
+                buf[101 + i] ^= 0xa5;
+            }
+            wal.layout_wal_frame_allocs.store(0, Ordering::Relaxed);
+            let prepared = wal
+                .prepare_frames(
+                    &pages,
+                    PageSize::new(page_size as u32).unwrap(),
+                    Some(9),
+                    None,
+                )
+                .unwrap();
+            let allocs = wal.layout_wal_frame_allocs.load(Ordering::Relaxed);
+            assert_eq!(
+                prepared.bufs.len(),
+                1,
+                "8 small deltas must pack into 1 WAL record slot (with_checksum={with_checksum})"
+            );
+            assert_eq!(
+                allocs,
+                prepared.bufs.len() as u64,
+                "lay_out must allocate zero throwaway 4,120 B frames for Logging::Delta entries (with_checksum={with_checksum})"
+            );
+
+            // Verify every delta decodes and rebuilds the exact expected page (including checksum tail).
+            let slot_bytes = prepared.bufs[0].as_slice();
+            let payload = packed::gather(slot_bytes, page_size).unwrap();
+            let decoded = packed::Record::decode(&payload, page_size).unwrap();
+            let page_transform = wal.io_ctx.read().page_transform().clone();
+            for (i, page) in pages.iter().enumerate() {
+                let page_no = u32::try_from(page.get().id()).unwrap();
+                let mut rebuilt = base_images[i].clone();
+                match decoded.body(page_no).unwrap() {
+                    packed::Body::Delta { depth, runs } => {
+                        assert_eq!(depth, 1);
+                        packed::apply(runs, &mut rebuilt).unwrap();
+                    }
+                    packed::Body::Image(_) => panic!("expected delta for page {page_no}"),
+                }
+                let mut expected = vec![0u8; page_size];
+                WalFile::transform_page(
+                    &page_transform,
+                    page_no,
+                    page.get_contents().as_ptr(),
+                    &mut expected,
+                )
+                .unwrap();
+                assert_eq!(
+                    rebuilt, expected,
+                    "delta round-trip mismatch on page {page_no} (with_checksum={with_checksum})"
+                );
+            }
+            wal.end_write_tx();
+            wal.end_read_tx();
+        }
+    }
+
+    #[test]
+    fn w3e_3c_lay_out_codec_and_ends_round_trip() {
+        use crate::storage::packed;
+        let page_size = 4096usize;
+
+        // 1. Encrypted (`PageTransform::Codec` AES-128-GCM) mixed-frames WAL commit + read-back.
+        {
+            let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size as u32);
+            set_test_encryption(&wal, page_size);
+            let mut header = wal.coordination.wal_header();
+            header.file_format = packed::MIXED_FRAMES_FORMAT;
+            wal.with_shared(|shared| {
+                shared
+                    .runtime
+                    .format
+                    .store(packed::MIXED_FRAMES_FORMAT, Ordering::Release);
+                *shared.metadata.wal_header.lock() = header;
+            });
+
+            wal.begin_read_tx(0).unwrap();
+            wal.begin_write_tx(WalAutoActions::empty()).unwrap();
+            let pages: Vec<PageRef> = (2..6i64)
+                .map(|id| {
+                    let p = page_with_pattern(id, (id as u8).wrapping_mul(17), &buffer_pool);
+                    // Clear reserved tail bytes for AES-128-GCM encryption.
+                    let buf = p.get_contents().as_ptr();
+                    let reserved = wal.io_ctx.read().get_reserved_space_bytes() as usize;
+                    let len = buf.len();
+                    buf[len - reserved..].fill(0);
+                    p
+                })
+                .collect();
+            let expected: Vec<Vec<u8>> = pages
+                .iter()
+                .map(|p| p.get_contents().as_ptr().to_vec())
+                .collect();
+            wal.layout_wal_frame_allocs.store(0, Ordering::Relaxed);
+            let batch = wal
+                .prepare_frames(
+                    &pages,
+                    PageSize::new(page_size as u32).unwrap(),
+                    Some(5),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                wal.layout_wal_frame_allocs.load(Ordering::Relaxed),
+                batch.bufs.len() as u64,
+                "encrypted lay_out must allocate exactly one frame per emitted page frame"
+            );
+            let file = wal.wal_file().unwrap();
+            let c = file
+                .pwritev(
+                    batch.offset,
+                    batch.bufs.clone(),
+                    Completion::new_write(|_| {}),
+                )
+                .unwrap();
+            io.wait_for_completion(c).unwrap();
+            let committed = [batch];
+            wal.commit_prepared_frames(&committed);
+            wal.finish_append_frames_commit().unwrap();
+            wal.finalize_committed_pages(&committed);
+            wal.end_write_tx();
+            wal.end_read_tx();
+
+            // Read back every encrypted page through `Wal::read_frame` and verify plaintext matches.
+            wal.begin_read_tx(0).unwrap();
+            for (i, page) in pages.iter().enumerate() {
+                let page_id = page.get().id() as u64;
+                let frame_ref = wal.find_frame(page_id, None).unwrap().unwrap();
+                let dst = Arc::new(crate::Page::new(page.get().id() as i64));
+                dst.get().set_buffer(Arc::new(buffer_pool.get_page()));
+                let c = wal
+                    .read_frame(frame_ref, dst.clone(), buffer_pool.clone(), None)
+                    .unwrap();
+                io.wait_for_completion(c).unwrap();
+                assert_eq!(
+                    dst.get_contents().as_ptr(),
+                    expected[i].as_slice(),
+                    "encrypted page {page_id} must round-trip identically"
+                );
+            }
+            wal.end_read_tx();
+        }
+
+        // 2. Mixed commit containing BOTH deltas and `Logging::Ends` (compressible + incompressible).
+        {
+            let (io, buffer_pool, wal) = make_initialized_memory_wal(page_size as u32);
+            let mut io_ctx = IOContext::default();
+            io_ctx.reset_checksum();
+            wal.set_io_context(io_ctx);
+            let mut header = wal.coordination.wal_header();
+            header.file_format = packed::MIXED_FRAMES_FORMAT;
+            wal.with_shared(|shared| {
+                shared
+                    .runtime
+                    .format
+                    .store(packed::MIXED_FRAMES_FORMAT, Ordering::Release);
+                *shared.metadata.wal_header.lock() = header;
+            });
+
+            wal.begin_read_tx(0).unwrap();
+            wal.begin_write_tx(WalAutoActions::empty()).unwrap();
+            let p_delta = page_with_pattern(2, 0x11, &buffer_pool);
+            let p_ends_comp = page_with_pattern(3, 0x22, &buffer_pool);
+            let p_ends_noise = page_with_pattern(4, 0x33, &buffer_pool);
+            let pages = vec![p_delta.clone(), p_ends_comp.clone(), p_ends_noise.clone()];
+            let first = wal
+                .prepare_frames(
+                    &pages,
+                    PageSize::new(page_size as u32).unwrap(),
+                    Some(4),
+                    None,
+                )
+                .unwrap();
+            let file = wal.wal_file().unwrap();
+            let c = file
+                .pwritev(
+                    first.offset,
+                    first.bufs.clone(),
+                    Completion::new_write(|_| {}),
+                )
+                .unwrap();
+            io.wait_for_completion(c).unwrap();
+            let committed = [first];
+            wal.commit_prepared_frames(&committed);
+            wal.finish_append_frames_commit().unwrap();
+            wal.finalize_committed_pages(&committed);
+            wal.end_write_tx();
+            wal.end_read_tx();
+
+            wal.begin_read_tx(0).unwrap();
+            wal.begin_write_tx(WalAutoActions::empty()).unwrap();
+            for p in &pages {
+                p.keep_log_base();
+            }
+            // Page 2: tiny 2-byte delta.
+            p_delta.get_contents().as_ptr()[16] ^= 0xff;
+            // Page 3: full rewrite of compressible pattern -> Logging::Ends, fits 1-slot record.
+            p_ends_comp.get_contents().as_ptr().fill(0x77);
+            // Page 4: full rewrite with xorshift noise -> Logging::Ends, spills to page frame.
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            for b in p_ends_noise.get_contents().as_ptr().iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x as u8;
+            }
+            let expected: Vec<Vec<u8>> = pages
+                .iter()
+                .map(|p| p.get_contents().as_ptr().to_vec())
+                .collect();
+            wal.layout_wal_frame_allocs.store(0, Ordering::Relaxed);
+            let second = wal
+                .prepare_frames(
+                    &pages,
+                    PageSize::new(page_size as u32).unwrap(),
+                    Some(4),
+                    None,
+                )
+                .unwrap();
+            // 2 `Logging::Ends` frames (pages 3 & 4) + 1 packed record slot = 3 (0 for delta page 2).
+            assert_eq!(wal.layout_wal_frame_allocs.load(Ordering::Relaxed), 3);
+            let c = file
+                .pwritev(
+                    second.offset,
+                    second.bufs.clone(),
+                    Completion::new_write(|_| {}),
+                )
+                .unwrap();
+            io.wait_for_completion(c).unwrap();
+            let committed = [second];
+            wal.commit_prepared_frames(&committed);
+            wal.finish_append_frames_commit().unwrap();
+            wal.finalize_committed_pages(&committed);
+            wal.end_write_tx();
+            wal.end_read_tx();
+
+            // Read back all 3 pages through `Wal::read_frame` (including delta + record + page frame).
+            wal.begin_read_tx(0).unwrap();
+            for (i, page) in pages.iter().enumerate() {
+                let page_id = page.get().id() as u64;
+                let frame_ref = wal.find_frame(page_id, None).unwrap().unwrap();
+                let dst = Arc::new(crate::Page::new(page.get().id() as i64));
+                dst.get().set_buffer(Arc::new(buffer_pool.get_page()));
+                let c = wal
+                    .read_frame(frame_ref, dst.clone(), buffer_pool.clone(), None)
+                    .unwrap();
+                io.wait_for_completion(c).unwrap();
+                assert_eq!(
+                    dst.get_contents().as_ptr(),
+                    expected[i].as_slice(),
+                    "page {page_id} must rebuild identically across delta/ends/frame"
+                );
+            }
+            wal.end_read_tx();
+        }
+    }
+
+    #[test]
+    fn w3e_3c_older_snapshot_reads_evicted_packed_record_from_disk() {
+        use crate::{ConnectOpts, Database, DatabaseOpts, LogFormat, OpenOptions, SqliteDialect};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evicted_snapshot.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open(
+            io,
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new()),
+        )
+        .unwrap();
+        db.wal_format(LogFormat::Packed).unwrap();
+
+        let writer = db.connect(ConnectOpts::new()).unwrap();
+        writer.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+        writer
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+            .unwrap();
+        let after_create = db
+            .shared_wal
+            .current()
+            .read()
+            .metadata
+            .max_frame
+            .load(Ordering::Acquire);
+        // Insert 100 3 KiB rows (~300 KiB > RECORD_BYTES=256 KiB) so the commit spans >=2 packed
+        // records and the later record(s) hold pure table leaf pages (without page 1).
+        writer.execute("BEGIN").unwrap();
+        for id in 1..=100u32 {
+            let body = format!("v0-{id}-{}", "a".repeat(3000));
+            writer
+                .execute(format!("INSERT INTO t VALUES ({id}, '{body}')"))
+                .unwrap();
+        }
+        writer.execute("COMMIT").unwrap();
+        let v0_max = db
+            .shared_wal
+            .current()
+            .read()
+            .metadata
+            .max_frame
+            .load(Ordering::Acquire);
+        let v0_heads: Vec<u64> = {
+            let shared = db.shared_wal.current().read();
+            let gen = shared.metadata.wal_header.checkpoint_seq();
+            let records = shared.runtime.records.read();
+            ((after_create + 1)..=v0_max)
+                .filter(|&head| records.decoded(gen, head).is_some())
+                .collect()
+        };
+        assert!(
+            v0_heads.len() >= 2,
+            "v0 commit must span at least 2 packed records (got {v0_heads:?})"
+        );
+        let v0_tail_head = *v0_heads.last().unwrap();
+
+        // Reader begins a snapshot at v0 without reading `t` yet (so its PageCache has no `t` page).
+        let snap_reader = db.connect(ConnectOpts::new()).unwrap();
+        snap_reader.execute("BEGIN DEFERRED").unwrap();
+        snap_reader
+            .prepare("SELECT count(*) FROM sqlite_schema")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+
+        // Two rounds of 3 KiB updates per row exceed one page of deltas per leaf, emitting full
+        // `Body::Image` records that supersession-evict `v0_tail_head` immediately.
+        for round in 1..=2u32 {
+            writer.execute("BEGIN").unwrap();
+            let ch = char::from(b'b' + (round as u8 % 20));
+            for id in 1..=100u32 {
+                let payload = format!("round-{round}-{id}-{}", ch.to_string().repeat(3000));
+                writer
+                    .execute(format!("UPDATE t SET body = '{payload}' WHERE id = {id}"))
+                    .unwrap();
+            }
+            writer.execute("COMMIT").unwrap();
+        }
+
+        // Verify the superseded v0 leaf record is evicted from `Records::decoded`.
+        {
+            let shared = db.shared_wal.current().read();
+            let gen = shared.metadata.wal_header.checkpoint_seq();
+            let records = shared.runtime.records.read();
+            assert!(
+                records.decoded(gen, v0_tail_head).is_none(),
+                "superseded v0 packed record at head {v0_tail_head} must be evicted from Records::decoded"
+            );
+        }
+
+        // The older snapshot reader MUST still read every v0 row (including rows from the evicted
+        // tail record) cleanly from disk!
+        for id in [1u32, 50, 95, 100] {
+            let rows = snap_reader
+                .prepare(format!("SELECT body FROM t WHERE id = {id}"))
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(
+                rows[0][0].to_string().starts_with(&format!("v0-{id}-")),
+                "snapshot reader must read v0 row {id} from disk, got {}",
+                rows[0][0]
+            );
+        }
+        snap_reader.execute("COMMIT").unwrap();
+
+        // A fresh reader sees the latest committed round.
+        let fresh = db.connect(ConnectOpts::new()).unwrap();
+        let latest = fresh
+            .prepare("SELECT body FROM t WHERE id = 100")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert!(latest[0][0].to_string().starts_with("round-2-100-"));
+    }
+
+    #[test]
+    fn w3e_3c_page_frames_inline_promote_collapse_and_horizon_prune() {
+        use crate::storage::packed;
+
+        // 1. Inline `One`, promotion to `Many`, rollback collapse back to `One`.
+        let (shared, _wal) = make_test_wal();
+        let coordination = make_test_coordination(&shared);
+        coordination.cache_frame(7, 2);
+        assert!(matches!(
+            shared.current().read().runtime.frame_cache.read().get(&7),
+            Some(PageFrames::One(2))
+        ));
+        coordination.cache_frame(7, 5);
+        assert!(matches!(
+            shared.current().read().runtime.frame_cache.read().get(&7),
+            Some(PageFrames::Many(v)) if v.as_slice() == [2, 5]
+        ));
+        coordination.rollback_cache(4);
+        assert!(matches!(
+            shared.current().read().runtime.frame_cache.read().get(&7),
+            Some(PageFrames::One(2))
+        ));
+
+        // 2. `LogFormat::Pages` horizon pruning respects active reader marks and collapses to `One`.
+        coordination.cache_frame(7, 5);
+        coordination.cache_frame(7, 8);
+        coordination.cache_frame(7, 11);
+        // Active reader holds read mark 5 in slot 2.
+        {
+            let guard = shared.current().write();
+            assert!(guard.runtime.read_locks[2].write());
+            guard.runtime.read_locks[2].set_value_exclusive(5);
+            guard.runtime.read_locks[2].downgrade();
+        }
+        coordination.publish_backfill(8);
+        // Horizon is min(8, 5) = 5: frame 2 (< latest<=5 which is 5) drops; [5, 8, 11] stay!
+        assert_eq!(
+            shared
+                .current()
+                .read()
+                .runtime
+                .frame_cache
+                .read()
+                .get(&7)
+                .map(PageFrames::as_slice),
+            Some(&[5u64, 8, 11][..])
+        );
+        // Release reader mark and backfill through 11 -> collapses all the way to `One(11)`.
+        shared.current().read().runtime.read_locks[2].unlock();
+        coordination.publish_backfill(11);
+        assert!(matches!(
+            shared.current().read().runtime.frame_cache.read().get(&7),
+            Some(PageFrames::One(11))
+        ));
+
+        // 3. `LogFormat::Mixed` MUST NOT prune pre-backfill delta-chain frames!
+        let (mixed_shared, _mixed_wal) = make_test_wal();
+        {
+            let guard = mixed_shared.current().write();
+            guard.metadata.wal_header.lock().file_format = packed::MIXED_FRAMES_FORMAT;
+        }
+        let mixed_coord = make_test_coordination(&mixed_shared);
+        mixed_coord.cache_frame(4, 1);
+        mixed_coord.cache_record(2, 1, &mut std::iter::once(4));
+        mixed_coord.cache_record(3, 1, &mut std::iter::once(4));
+        mixed_coord.publish_backfill(2);
+        assert_eq!(
+            mixed_shared
+                .current()
+                .read()
+                .runtime
+                .frame_cache
+                .read()
+                .get(&4)
+                .map(PageFrames::as_slice),
+            Some(&[1u64, 2, 3][..]),
+            "mixed/packed WAL must keep delta-chain base frames across backfill"
+        );
+    }
+
+    #[test]
+    fn w3e_3c_publish_backfill_prunes_changelog_respecting_active_readers() {
+        let (shared, _wal) = make_test_wal();
+        let coordination = make_test_coordination(&shared);
+        for frame in 1..=200u64 {
+            coordination.cache_frame(frame, frame);
+        }
+        // Hold active read mark at frame 150 in slot 2.
+        {
+            let guard = shared.current().write();
+            assert!(guard.runtime.read_locks[2].write());
+            guard.runtime.read_locks[2].set_value_exclusive(150);
+            guard.runtime.read_locks[2].downgrade();
+        }
+        coordination.publish_backfill(180);
+        // Reader pinned at 150 can still ask ChangeLog for changes after 150..=200.
+        assert_eq!(
+            coordination.changed_pages(150, 152, 100),
+            Some(vec![151, 152])
+        );
+        // Frames strictly before 150 were pruned.
+        assert_eq!(coordination.changed_pages(140, 152, 100), None);
+
+        // Once reader releases and backfill reaches 200, ChangeLog empties completely.
+        shared.current().read().runtime.read_locks[2].unlock();
+        coordination.publish_backfill(200);
+        assert_eq!(coordination.changed_pages(200, 200, 100), Some(vec![]));
+        assert_eq!(coordination.changed_pages(199, 200, 100), None);
     }
 }
