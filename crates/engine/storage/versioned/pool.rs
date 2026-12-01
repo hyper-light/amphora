@@ -2267,4 +2267,30 @@ mod tests {
             assert!(holds(&pool.read(w).unwrap(), w, 1), "page {w}");
         }
     }
+
+    /// W3C-2a r8, `AC-NS.2.1`, CLAUDE.md §2: a load of 64 new pages while a reader holds the
+    /// latch of the one clean page. Expect: CLOCK's hand moves at most twice the frames made in all,
+    /// not a sweep of the frames a miss: a clean frame that can't be had keeps no miss sweeping;
+    /// each page as written.
+    #[test]
+    fn w3c2a_a_load_beside_a_latched_clean_page_sweeps_for_it_at_most_twice() {
+        let source = Arc::new(Capped::new(u64::MAX));
+        let pool = Pool::backed_in(Room::Shared(source), data_disk(1), 1).unwrap();
+        let latched = pool.read(1).unwrap();
+        let hand = pool.hand.load(Ordering::Relaxed);
+        let mut pages = Vec::new();
+        for n in 0..64u8 {
+            let p = pool.allocate().unwrap();
+            pool.write(p).unwrap()[0] = n;
+            pages.push((p, n));
+        }
+        let looked = pool.hand.load(Ordering::Relaxed) - hand;
+        let made = pool.frames_made();
+        assert!(looked <= 2 * made, "{looked} frames looked at, {made} made");
+        assert!(holds(&latched, 1, 0));
+        drop(latched);
+        for (p, n) in pages {
+            assert_eq!(pool.read(p).unwrap()[0], n, "page {p}");
+        }
+    }
 }
