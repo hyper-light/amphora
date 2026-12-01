@@ -18,10 +18,12 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::barrier_data;
 #[cfg(target_vendor = "apple")]
 pub(crate) use macos::{len, sync};
 #[cfg(windows)]
-pub(crate) use windows::{len, storage_info};
+pub(crate) use windows::{len, reopen_write_through, storage_info};
 
 /// Whether `file`, opened at `path`, is a device node rather than a regular file.
 #[cfg(unix)]

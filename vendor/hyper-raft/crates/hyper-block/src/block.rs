@@ -16,8 +16,22 @@ pub enum Durable {
     Flushed,
     /// One write the device makes durable on its own (`RWF_DSYNC` on a direct file: a FUA write
     /// where the device has FUA, which the kernel otherwise emulates with a flush the file does
-    /// not see), the rest of the cache left as it was.
+    /// not see; `FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH` on Windows), the rest of the
+    /// cache left as it was.
     Written,
+}
+
+/// How [`BlockFile::barrier_data`] ordered prior writes ahead of later ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Barrier {
+    /// Every completed write before this call is ordered ahead of every write after it on the
+    /// medium (`fcntl(F_BARRIERFSYNC)` on macOS): neither is durable until a later
+    /// [`BlockFile::sync_data`], and a power loss may drop both, never keeping a post-barrier
+    /// write while losing a pre-barrier one.
+    Ordered,
+    /// This file has no ordering barrier separate from [`BlockFile::sync_data`]; the caller must
+    /// flush before writing what depends on prior writes.
+    Unsupported,
 }
 
 /// A file read and written at offsets, whose flush makes completed writes durable.
@@ -72,6 +86,16 @@ pub trait BlockFile: Send {
     /// Makes every completed write durable. A failure leaves durability of those writes
     /// unknown (Rebello et al., ATC 2020): the caller must stop trusting what it wrote.
     fn sync_data(&self) -> Result<(), DiskError>;
+
+    /// Orders every completed write before this call ahead of every write after it without
+    /// waiting for the device's volatile cache to reach permanent storage: a later
+    /// [`BlockFile::sync_data`] makes both durable together, and a power loss may drop both but
+    /// never keeps a post-barrier write while losing a pre-barrier one (`fcntl(F_BARRIERFSYNC)`
+    /// on macOS). Returns [`Barrier::Unsupported`] when the platform, device, or file system has
+    /// no barrier primitive; an I/O error leaves the ordering unknown. By default unsupported.
+    fn barrier_data(&self) -> Result<Barrier, DiskError> {
+        Ok(Barrier::Unsupported)
+    }
 
     /// Whether a writer should write the space it grows the file by with zeros once, before it
     /// uses it, so that its later writes there are overwrites: on Linux's ext4 and XFS a write
@@ -183,6 +207,10 @@ impl BlockFile for DeviceFile {
 
     fn sync_data(&self) -> Result<(), DiskError> {
         DeviceFile::sync_data(self)
+    }
+
+    fn barrier_data(&self) -> Result<Barrier, DiskError> {
+        DeviceFile::barrier_data(self)
     }
 
     fn write_durable_at(&self, buf: &[u8], offset: u64) -> Result<Durable, DiskError> {

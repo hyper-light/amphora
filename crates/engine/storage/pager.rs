@@ -5,7 +5,7 @@ use crate::io::FileSyncType;
 use crate::io::WriteBatch;
 use crate::storage::btree::PinGuard;
 use crate::storage::subjournal::Subjournal;
-use crate::storage::wal::{CheckpointLockSource, PreparedFrames};
+use crate::storage::wal::{CheckpointLockSource, FrameRef, PreparedFrames};
 use crate::storage::{
     buffer_pool::BufferPool,
     database::DatabaseStorage,
@@ -95,6 +95,18 @@ impl Access {
     pub fn overflowed(&self) -> bool {
         self.overflowed
     }
+}
+
+/// Amphora: page images by page number that no log holds yet, which a read takes in place of the
+/// committed ones while they are set (`Pager::set_read_overlay`): the pages the writes a leader
+/// prepared before this one in the same batch wrote (docs/design/replication.md, "Decision (C4)").
+pub type ReadOverlay = HashMap<u32, Arc<[u8]>>;
+
+/// Amphora: whether `frame` is one the write transaction begun at `base` wrote (decision 27): past
+/// `base` in the segment its read holds the generation of, where it appends. A closing segment's
+/// frame is committed, whatever its number: numbers start again in each segment (decision 45).
+fn written_past(wal: &dyn Wal, base: u64, frame: FrameRef) -> bool {
+    frame.frame > base && wal.frame_generation(frame) == wal.connection_wal_pos().0
 }
 
 #[derive(Debug, Clone)]
@@ -2023,6 +2035,10 @@ pub struct Pager {
     /// other read skip the lock.
     access: RwLock<Option<Access>>,
     recording: AtomicBool,
+    /// Amphora: the read overlay while one is set (`set_read_overlay`). `overlaid` lets every
+    /// other read skip the lock.
+    read_overlay: RwLock<Option<Arc<ReadOverlay>>>,
+    overlaid: AtomicBool,
     subjournal: RwLock<Option<Subjournal>>,
     savepoints: Arc<RwLock<Vec<Savepoint>>>,
     commit_info: RwLock<CommitInfo>,
@@ -2421,6 +2437,8 @@ impl Pager {
             transaction_page_limit: AtomicUsize::new(0),
             access: RwLock::new(None),
             recording: AtomicBool::new(false),
+            read_overlay: RwLock::new(None),
+            overlaid: AtomicBool::new(false),
             subjournal: RwLock::new(None),
             savepoints: Arc::new(RwLock::new(Vec::new())),
             commit_info: RwLock::new(CommitInfo {
@@ -4596,11 +4614,19 @@ impl Pager {
 
             self.page_cache_misses.fetch_add(1, Ordering::Relaxed);
             tracing::debug!("read_page(page_idx = {page_idx}) = reading page from disk");
+            let overlaid = if self.overlaid.load(Ordering::Acquire) {
+                self.read_overlaid(page_idx)?
+            } else {
+                None
+            };
             // Amphora: a version another connection read in is shared, and one read now is
             // shared once read (decision 20).
-            let (page, c) = match self.read_shared(page_idx, group.as_deref_mut())? {
-                Some(read) => read,
-                None => self.read_page_uncached(page_idx, group)?,
+            let (page, c) = match overlaid {
+                Some(page) => (page, None),
+                None => match self.read_shared(page_idx, group.as_deref_mut())? {
+                    Some(read) => read,
+                    None => self.read_page_uncached(page_idx, group)?,
+                },
             };
             // Amphora (QT.5): a fetch the shared pages served read no file; one with a read in
             // flight did.
@@ -4959,6 +4985,119 @@ impl Pager {
         self.access.write().take();
     }
 
+    /// Amphora: reads take `overlay`'s pages until `clear_read_overlay`, after this connection's
+    /// cache and its own transaction's spilled frames and before the shared pages, each as a
+    /// private copy never shared (docs/design/replication.md, "Decision (C4)"). A cached page the
+    /// overlay holds is dropped first, so a committed version read before can't shadow it. Set
+    /// between transactions: refused while one is set, a page read is in flight, or a write
+    /// transaction is open or has dirty pages, whose own pages would be read under the overlay's.
+    pub fn set_read_overlay(&self, overlay: Arc<ReadOverlay>) -> Result<()> {
+        let mut slot = self.read_overlay.write();
+        if slot.is_some() {
+            return Err(LimboError::InvalidArgument(
+                "a read overlay is already set".into(),
+            ));
+        }
+        if self.holds_write_lock() || self.dirty_page_count() != 0 {
+            return Err(LimboError::InvalidArgument(
+                "a read overlay is set between transactions, not inside a write".into(),
+            ));
+        }
+        if self.has_pending_reads.load(Ordering::Acquire) {
+            return Err(LimboError::InvalidArgument(
+                "a read overlay is set between transactions, not while a page read is in flight"
+                    .into(),
+            ));
+        }
+        self.purge_overlaid(&overlay)?;
+        *slot = Some(overlay);
+        self.overlaid.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Amphora: ends `set_read_overlay`, dropping every cached page the overlay holds, so what
+    /// reads next sees only committed versions. Called once the transaction that read through it
+    /// has ended. The overlay stays set until its pages are gone, so a failed purge can be
+    /// cleared again.
+    pub fn clear_read_overlay(&self) -> Result<()> {
+        let mut slot = self.read_overlay.write();
+        let Some(overlay) = slot.as_ref() else {
+            return Ok(());
+        };
+        self.purge_overlaid(overlay)?;
+        *slot = None;
+        self.overlaid.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Drops every cached page `overlay` holds, as `forget_pages` drops pages: the versions read
+    /// next differ from the ones cached, so what the descent skip learned, every cursor's page
+    /// stack and the cached schema cookie go with them. A page a cursor still pins, or one being
+    /// read, can't be dropped alone, so then the whole cache is cleared instead.
+    fn purge_overlaid(&self, overlay: &ReadOverlay) -> Result<()> {
+        self.descent_skip.page_left();
+        self.invalidate_all_cursors();
+        self.set_schema_cookie(None);
+        let mut cache = self.page_cache.write();
+        for page in overlay.keys() {
+            let id = usize::try_from(*page).map_err(|_| LimboError::IntegerOverflow)?;
+            let key = PageCacheKey::new(id);
+            if !cache.contains_key(&key) {
+                continue;
+            }
+            match cache.delete(key) {
+                Ok(()) => {}
+                Err(CacheError::Pinned { .. } | CacheError::Locked { .. }) => {
+                    drop(cache);
+                    self.clear_page_cache(false);
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Amphora: page `page_idx` from the read overlay, as a private copy, or None when the overlay
+    /// doesn't hold it or this connection's own transaction spilled a frame of it: the
+    /// transaction's own version wins (decision 27's frames past the write base).
+    fn read_overlaid(&self, page_idx: i64) -> Result<Option<PageRef>> {
+        let Some(overlay) = self.read_overlay.read().clone() else {
+            return Ok(None);
+        };
+        let page_no = u32::try_from(page_idx).map_err(|_| LimboError::IntegerOverflow)?;
+        let Some(image) = overlay.get(&page_no) else {
+            return Ok(None);
+        };
+        if let (Some(wal), Some(base)) = (
+            self.wal.as_ref(),
+            self.wal.as_ref().and_then(|wal| wal.write_base()),
+        ) {
+            if wal
+                .find_frame(u64::from(page_no), None)?
+                .is_some_and(|frame| written_past(wal.as_ref(), base, frame))
+            {
+                return Ok(None);
+            }
+        }
+        let copy = self.buffer_pool.get_page();
+        if copy.len() != image.len() {
+            return Err(LimboError::InvalidArgument(format!(
+                "overlay page {page_no} holds {} bytes, a page {}",
+                image.len(),
+                copy.len()
+            )));
+        }
+        copy.as_mut_slice().copy_from_slice(image.as_ref());
+        let (page, _) = match self.page_path() {
+            PagePath::Plain => self.plain_page(page_idx)?,
+            PagePath::Today => (Arc::new(Page::new(page_idx)), None),
+        };
+        page.get().set_buffer(Arc::new(copy));
+        page.set_loaded();
+        Ok(Some(page))
+    }
+
     fn note_read(&self, page_idx: i64) {
         let mut access = self.access.write();
         let Some(access) = access.as_mut() else {
@@ -5163,7 +5302,7 @@ impl Pager {
         let page_no = u64::try_from(page_idx).map_err(|_| LimboError::IntegerOverflow)?;
         let frame = wal.find_frame(page_no, None)?;
         if let (Some(base), Some(frame)) = (own_after, frame) {
-            if frame.frame > base {
+            if written_past(wal.as_ref(), base, frame) {
                 return Ok(None);
             }
         }
@@ -10311,6 +10450,237 @@ mod ptrmap_tests {
             }
             IOResult::IO(_) => panic!("loaded cache hit must not yield"),
         }
+    }
+
+    fn c4_int(conn: &Arc<crate::Connection>, sql: &str) -> i64 {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        match rows.first().and_then(|row| row.first()) {
+            Some(crate::Value::Numeric(crate::Numeric::Integer(v))) => *v,
+            other => panic!("expected an integer from {sql}, got {other:?}"),
+        }
+    }
+
+    /// The image of every page `sql` dirties, taken in a transaction rolled back: a batch
+    /// prefix's pages as the leader stages them.
+    fn c4_image(conn: &Arc<crate::Connection>, sql: &str) -> super::ReadOverlay {
+        conn.execute("BEGIN IMMEDIATE").unwrap();
+        conn.execute(sql).unwrap();
+        let pages = conn.get_pager().transaction_image(usize::MAX).unwrap();
+        conn.execute("ROLLBACK").unwrap();
+        pages
+            .into_iter()
+            .map(|(page, image)| (page, image.into()))
+            .collect()
+    }
+
+    /// C4 (replication.md, "Decision (C4)"): with shared pages on, under both page paths, do
+    /// cache a committed row's page on a writer and publish it through another connection, set an
+    /// overlay holding a prefix write's image of it, and read it in a write transaction; then
+    /// change it, spill the change past a small cache and evict it, and read it again; then roll
+    /// back and clear; then read through the overlay alone, roll back and clear again. Expect: the
+    /// overlay's image over the cached and the shared committed page (20), the transaction's own
+    /// spilled frame over the overlay (21), and after each clear the committed row (10) on the
+    /// writer, on the other connection and on a fresh one: nothing the overlay served is kept or
+    /// shared.
+    #[test]
+    fn c4_read_overlay_order_own_spills_win_and_nothing_is_shared() {
+        for (n, path) in [super::PagePath::Today, super::PagePath::Plain]
+            .into_iter()
+            .enumerate()
+        {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let db = crate::Database::open(
+                io,
+                &format!("c4-overlay-{n}.db"),
+                crate::OpenOptions::new(Arc::new(crate::SqliteDialect)),
+            )
+            .unwrap();
+            db.share_pages(1024).unwrap();
+            let connect = || {
+                let conn = db.connect(crate::ConnectOpts::new()).unwrap();
+                conn.get_pager().set_page_path(path);
+                conn
+            };
+            let (writer, reader) = (connect(), connect());
+            writer
+                .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            writer.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+            writer.execute("CREATE TABLE big(b BLOB)").unwrap();
+            writer
+                .execute(
+                    "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 64) \
+                     INSERT INTO big SELECT zeroblob(1000) FROM s",
+                )
+                .unwrap();
+            let root = u32::try_from(c4_int(
+                &writer,
+                "SELECT rootpage FROM sqlite_schema WHERE name = 't'",
+            ))
+            .unwrap();
+            let overlay = Arc::new(c4_image(&writer, "UPDATE t SET v = 20 WHERE id = 1"));
+            assert!(overlay.contains_key(&root), "the prefix wrote t's page");
+            assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 10);
+            assert_eq!(c4_int(&reader, "SELECT v FROM t WHERE id = 1"), 10);
+
+            let pager = writer.get_pager();
+            pager.set_read_overlay(Arc::clone(&overlay)).unwrap();
+            assert!(
+                pager.set_read_overlay(Arc::clone(&overlay)).is_err(),
+                "one overlay at a time"
+            );
+            assert!(matches!(
+                pager.change_page_cache_size(4).unwrap(),
+                crate::storage::page_cache::CacheResizeResult::Done
+            ));
+            writer.execute("BEGIN IMMEDIATE").unwrap();
+            assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 20);
+            writer
+                .execute("UPDATE t SET v = v + 1 WHERE id = 1")
+                .unwrap();
+            writer.execute("UPDATE big SET b = zeroblob(999)").unwrap();
+            let wal = pager.wal.as_ref().unwrap();
+            let base = wal.write_base().unwrap();
+            let frame = wal.find_frame(u64::from(root), None).unwrap();
+            assert!(
+                frame.is_some_and(|frame| frame.frame > base),
+                "the transaction's change to t's page spilled"
+            );
+            pager.page_cache.write().test_evict_all_unpinned_clean();
+            assert!(pager.cache_get(root as usize).unwrap().is_none());
+            assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 21);
+            writer.execute("ROLLBACK").unwrap();
+            pager.clear_read_overlay().unwrap();
+            assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 10);
+
+            pager.set_read_overlay(Arc::clone(&overlay)).unwrap();
+            writer.execute("BEGIN IMMEDIATE").unwrap();
+            assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 20);
+            writer.execute("ROLLBACK").unwrap();
+            pager.clear_read_overlay().unwrap();
+            assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 10);
+            assert_eq!(c4_int(&reader, "SELECT v FROM t WHERE id = 1"), 10);
+            assert_eq!(c4_int(&connect(), "SELECT v FROM t WHERE id = 1"), 10);
+        }
+    }
+
+    /// C4 (replication.md, "Decision (C4)"): a read overlay is set between transactions, never
+    /// inside a write, whose own pages would be read under the overlay's. Do: commit a row of 10;
+    /// take a prefix write's image of its page setting it to 20; open a write transaction that
+    /// sets it to 11 and set the overlay; roll back, set the overlay, clear it, and read the row.
+    /// Expect: refused `InvalidArgument` inside the write; set and cleared after it; the row 10.
+    #[test]
+    fn c4_read_overlay_is_refused_inside_a_write() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = crate::Database::open(
+            io,
+            "c4-overlay-in-write.db",
+            crate::OpenOptions::new(Arc::new(crate::SqliteDialect)),
+        )
+        .unwrap();
+        let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+        writer
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        writer.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+        let overlay = Arc::new(c4_image(&writer, "UPDATE t SET v = 20 WHERE id = 1"));
+        let pager = writer.get_pager();
+        writer.execute("BEGIN IMMEDIATE").unwrap();
+        writer.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+        assert!(matches!(
+            pager.set_read_overlay(Arc::clone(&overlay)),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        writer.execute("ROLLBACK").unwrap();
+        pager.set_read_overlay(Arc::clone(&overlay)).unwrap();
+        pager.clear_read_overlay().unwrap();
+        assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 10);
+    }
+
+    /// C4 (replication.md, "Decision (C4)"; store.md, decision 45): under both page paths, do
+    /// commit a row of 10, take a prefix write's image of its page setting it to 20, switch the
+    /// log so its first segment closes with that page's frame uncopied, set the overlay, and read
+    /// the row in a write transaction on the new segment; then roll back and clear. Expect: the
+    /// overlay's image (20), though the closing segment's committed frame is numbered past the
+    /// write's base in the new segment, then the committed row (10).
+    #[test]
+    fn c4_read_overlay_wins_over_a_closing_segments_frame() {
+        for (n, path) in [super::PagePath::Today, super::PagePath::Plain]
+            .into_iter()
+            .enumerate()
+        {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let db = crate::Database::open(
+                io,
+                &format!("c4-closing-{n}.db"),
+                crate::OpenOptions::new(Arc::new(crate::SqliteDialect)),
+            )
+            .unwrap();
+            let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+            writer.get_pager().set_page_path(path);
+            writer
+                .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            writer.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+            let root = u32::try_from(c4_int(
+                &writer,
+                "SELECT rootpage FROM sqlite_schema WHERE name = 't'",
+            ))
+            .unwrap();
+            let overlay = Arc::new(c4_image(&writer, "UPDATE t SET v = 20 WHERE id = 1"));
+            assert!(overlay.contains_key(&root), "the prefix wrote t's page");
+            assert!(db.switch_log(None).unwrap(), "the log switched segments");
+
+            let pager = writer.get_pager();
+            pager.set_read_overlay(Arc::clone(&overlay)).unwrap();
+            writer.execute("BEGIN IMMEDIATE").unwrap();
+            let wal = pager.wal.as_ref().unwrap();
+            let frame = wal.find_frame(u64::from(root), None).unwrap();
+            assert!(
+                frame.is_some_and(|frame| frame.segment != db.shared_wal.current_id()
+                    && frame.frame > wal.get_max_frame()),
+                "t's committed page is a closing segment's frame, numbered past the write's base: \
+                 {frame:?}"
+            );
+            assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 20);
+            writer.execute("ROLLBACK").unwrap();
+            pager.clear_read_overlay().unwrap();
+            assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 10);
+        }
+    }
+
+    /// C4 (replication.md, "Decision (C4)"; AC-T1.10.R4): setting and clearing a read overlay
+    /// forgets the schema cookie the connection cached, as the pages it was read from change
+    /// version both ways; a cleared overlay is gone, and clearing again does nothing. Do: cache a
+    /// cookie, set an overlay of a prefix write's pages, cache it again, clear the overlay, clear
+    /// it once more. Expect: no cookie cached after the set nor after the clear; the committed row
+    /// read after the clear; the second clear Ok.
+    #[test]
+    fn c4_read_overlay_set_and_clear_forget_the_cached_schema_cookie() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = crate::Database::open(
+            io,
+            "c4-cookie.db",
+            crate::OpenOptions::new(Arc::new(crate::SqliteDialect)),
+        )
+        .unwrap();
+        let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+        writer
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        writer.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+        let overlay = Arc::new(c4_image(&writer, "UPDATE t SET v = 20 WHERE id = 1"));
+        let pager = writer.get_pager();
+        pager.set_schema_cookie(Some(7));
+        pager.set_read_overlay(Arc::clone(&overlay)).unwrap();
+        assert_eq!(pager.get_schema_cookie_cached(), None, "set forgets it");
+        pager.set_schema_cookie(Some(7));
+        pager.clear_read_overlay().unwrap();
+        assert_eq!(pager.get_schema_cookie_cached(), None, "clear forgets it");
+        assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 10);
+        pager.clear_read_overlay().unwrap();
+        assert_eq!(c4_int(&writer, "SELECT v FROM t WHERE id = 1"), 10);
     }
 }
 

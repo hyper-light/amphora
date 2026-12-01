@@ -1,7 +1,9 @@
 //! The single owner of a replicated Database. Hosts carry authenticated wire records only.
 //!
-//! One command at a time crosses ReadIndex before evaluation. A captured answer stays here until
-//! hyper-durable releases its matching durable application; no caller sees speculative state.
+//! One command at a time crosses ReadIndex before evaluation; on a leader or a follower holding
+//! its write slot, the writes waiting as it asked join its batch (replication.md, "Decision
+//! (C4)"). A captured answer stays here until hyper-durable releases its matching durable
+//! application; no caller sees speculative state.
 
 use super::*;
 use std::collections::VecDeque;
@@ -16,7 +18,7 @@ use api::replication::{
     CatchUp, Durability, MemberChange, Outbound, ReplicaConfig, ReplicaStatus, Route, Verdict,
 };
 use hyper_block::block::BlockFile;
-use hyper_block::file::{CachingRequest, DeviceFile};
+use hyper_block::file::{Caching, CachingRequest, DeviceFile};
 use hyper_durable::{Bytes, GroupStore, Output, Point, Replica, StateMachine};
 use hyper_raft::proto::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Message, Plan,
@@ -38,6 +40,10 @@ const RECORD_BYTES: usize = hyper_raft::wire::MESSAGE_RECORD_FIXED_BYTES
     .saturating_add(hyper_raft::wire::MESSAGE_TOLD_BYTES);
 /// Format: an entry's context, the request identity `Actor::context` writes: four `u64`s.
 const CONTEXT_BYTES: usize = std::mem::size_of::<u64>().saturating_mul(4);
+/// The copies a leader's chained batch holds of its data until its entries apply: their entries
+/// in the log, charged to the replica's budget, and their pages under the next batch
+/// (`Chain::laid`), which are not (replication.md, "Pipelined leader batches").
+const CHAIN_COPIES: usize = 2;
 /// Format: the byte a barrier's context carries past the request identity when its work writes
 /// nothing (CP-T1.8, lane V11): its leader asks no write slot for it (`Slots::pass`). A context
 /// without it is a write's, as every barrier's was, and a leader before it echoes it unread. A
@@ -79,11 +85,13 @@ fn stated_deadline(context: &[u8]) -> Option<Duration> {
 }
 /// Format: the framing a wire record adds past the command its one entry carries (QB.1, lane
 /// constants-19): the record's, the entry's fixed bytes (hyper-raft `ENTRY_FIXED_BYTES`), its
-/// context, and what a prepared transaction's encoding adds to its pages
-/// (`replication::COMMAND_ENVELOPE`). Derived, no longer the picked 2 MiB.
+/// context, the proposer's time stamped on its data (`replication::closed::STAMP_BYTES`), and
+/// what a prepared transaction's encoding adds to its pages (`replication::COMMAND_ENVELOPE`).
+/// Derived, no longer the picked 2 MiB.
 const FRAMING_BYTES: usize = RECORD_BYTES
     .saturating_add(hyper_raft::wire::ENTRY_FIXED_BYTES)
     .saturating_add(CONTEXT_BYTES)
+    .saturating_add(crate::replication::closed::STAMP_BYTES)
     .saturating_add(crate::replication::COMMAND_ENVELOPE);
 /// A message record that carries one command whole.
 const MESSAGE_BYTES: usize = crate::replication::COMMAND_BYTES.saturating_add(FRAMING_BYTES);
@@ -444,8 +452,20 @@ struct Control {
     // closed time's microseconds: this owner proposes past it, the hybrid logical clock's receive
     // rule, so the group's entries after the step are stamped after every stamp it carried.
     observed: AtomicU64,
+    // Monotonic clock shared with `ReplicaHandle::drain` so per-peer outgoing busy intervals
+    // (`Outgoing::paths`, W3D-3a) are stamped on the same timebase as the owner's steps.
+    clock: Clock,
+    started: Instant,
 }
 impl Control {
+    fn now(&self) -> Result<u64, Refusal> {
+        u64::try_from(
+            (self.clock)()
+                .saturating_duration_since(self.started)
+                .as_nanos(),
+        )
+        .map_err(unavailable)
+    }
     /// Wakes the host's listener, if one is set ([`ReplicaHandle::listen`]). Taken out first, so
     /// the host's waker runs with no lock of this member's held. A slot poisoned (only a panic
     /// while it was held does that) wakes no one, and the host's next `listen` is refused.
@@ -796,15 +816,23 @@ fn resent(kind: hyper_raft::proto::MessageType) -> bool {
         | M::MsgFastVote => false,
     }
 }
+/// Per-member outgoing queue depth and busy-time drain rate (`Outgoing::paths`, W3D-3a).
+#[derive(Default)]
+struct PeerPath {
+    queued: usize,
+    drain: super::drain::Drain,
+}
 #[derive(Default)]
 struct Outgoing {
     bytes: usize,
     messages: VecDeque<Queued>,
     /// Bytes and messages the host drained since the owner last weighed them (QB.1).
     drained: (u64, u64),
-    /// The same, to each member: what its path carried (lane constants-21). At most one a member
-    /// of the configuration, the owner weighing them at each rebound.
-    drained_to: std::collections::BTreeMap<u64, (u64, u64)>,
+    /// Per-member outgoing queue depth and path drain rate (lane constants-21, W3D-3a), weighed
+    /// only over intervals when work was queued for that member (`Drain::came` on 0->1,
+    /// `Drain::dry` on 1->0). Bounded by `max_members` (`limits.members`).
+    paths: std::collections::BTreeMap<u64, PeerPath>,
+    max_members: usize,
     /// What the host drains in an election timeout, as the owner last learned it (QB.1).
     bound: super::drain::Bound,
     /// The memory budget's room for queues, as the owner last read it (MB.1).
@@ -820,6 +848,56 @@ struct Outgoing {
     /// drain rings the owner, which beats once the queue has room for a record to each peer, so
     /// each member's answer brings what it lacks (QB.2). Woken by the drain, never by a tick.
     owed: bool,
+}
+impl Outgoing {
+    fn queued_for(&self, to: u64) -> usize {
+        self.messages
+            .iter()
+            .filter(|queued| queued.outbound.to == to)
+            .count()
+    }
+    fn path_mut(&mut self, to: u64, now: u64) -> Option<&mut PeerPath> {
+        if self.paths.contains_key(&to) {
+            return self.paths.get_mut(&to);
+        }
+        if self.paths.len() >= self.max_members {
+            return None;
+        }
+        let queued = self.queued_for(to);
+        let mut path = PeerPath {
+            queued,
+            drain: super::drain::Drain::default(),
+        };
+        if queued > 0 {
+            path.drain.came(now);
+        }
+        Some(self.paths.entry(to).or_insert(path))
+    }
+    fn enqueued(&mut self, to: u64, now: u64) {
+        if let Some(path) = self.path_mut(to, now) {
+            if path.queued == 0 {
+                path.drain.came(now);
+            }
+            path.queued = path.queued.saturating_add(1);
+        }
+    }
+    fn shed_one(&mut self, to: u64, now: u64) {
+        if let Some(path) = self.paths.get_mut(&to) {
+            path.queued = path.queued.saturating_sub(1);
+            if path.queued == 0 {
+                path.drain.dry(now);
+            }
+        }
+    }
+    fn popped(&mut self, to: u64, bytes: u64, now: u64) {
+        if let Some(path) = self.paths.get_mut(&to) {
+            path.drain.drained(bytes, 1);
+            path.queued = path.queued.saturating_sub(1);
+            if path.queued == 0 {
+                path.drain.dry(now);
+            }
+        }
+    }
 }
 struct Envelope {
     command: Input,
@@ -918,8 +996,313 @@ struct Pending {
     author: Author,
     response: Option<Response<Answered>>,
     phase: Phase,
+    /// The expected contiguous log index of a chained write promoted behind an applied or
+    /// commit-answered predecessor in the same atomic batch, so a snapshot covering that index
+    /// without matching this write's context resolves it fail-closed (`UnknownOutcome`).
+    chained_index: Option<u64>,
     // Keep admission charged while its command is in flight, not just while queued.
     _reservation: Reservation,
+    /// The writes behind this one in a batch, in log order (replication.md, "Decision (C4)"):
+    /// empty for every other pending one.
+    batch: VecDeque<Staged>,
+}
+/// A leader's batches proposed in its term and not yet applied, contiguous at its log's end
+/// (replication.md, "Pipelined leader batches"): the next batch prepares at `tip` over their pages,
+/// so it is proposed while they wait on their flushes, and their commit rides its entries' write.
+/// `Actor::pending` is the chain's first write, its batch the rest.
+struct Chain {
+    term: u64,
+    namespace: String,
+    /// The point the chain's last entry makes: where the next batch prepares.
+    tip: crate::replication::SessionBase,
+    /// Each batch's pages with its last entry's index, oldest first, dropped as that entry
+    /// applies: so they are bounded by the entries not yet applied.
+    laid: VecDeque<Laid>,
+}
+/// One chained batch's pages (`Chain::laid`).
+struct Laid {
+    last: u64,
+    pages: crate::db::ReadOverlay,
+    bytes: usize,
+}
+impl Chain {
+    /// The pages of every batch in the chain, later ones over earlier ones: the state at `tip`
+    /// over the applied database.
+    fn pages(&self) -> Arc<crate::db::ReadOverlay> {
+        let mut pages = crate::db::ReadOverlay::new();
+        for laid in &self.laid {
+            for (page, image) in &laid.pages {
+                pages.insert(*page, Arc::clone(image));
+            }
+        }
+        Arc::new(pages)
+    }
+    /// The bytes of the pages the chain holds: a second copy of its entries' data, charged to
+    /// the room of the batch prepared over it.
+    fn bytes(&self) -> usize {
+        self.laid
+            .iter()
+            .fold(0, |bytes, laid| bytes.saturating_add(laid.bytes))
+    }
+}
+/// A write behind the first in a batch (replication.md, "Decision (C4)"): its own
+/// request identity, deadline, claim, answer and admission; its batch's term, leader and
+/// namespace are its `Pending`'s.
+struct Staged {
+    context: Vec<u8>,
+    until: Instant,
+    application: Option<crate::database::Application>,
+    response: Option<Response<Answered>>,
+    state: Staging,
+    _reservation: Reservation,
+}
+enum Staging {
+    /// Out on the session worker with its batch.
+    Running,
+    /// Its entry proposed behind the writes before it, answered with its own token as it applies.
+    Proposed(Answer),
+    /// A follower's batched write in the replicated class, already answered on its group's commit
+    /// with `result` at `index`, kept until its entry applies or an image covers it.
+    Answered {
+        result: Result<(), Refusal>,
+        index: u64,
+    },
+    /// It wrote nothing, prepared over the pages of a write proposed before it: its result stands
+    /// only once that write applies, so it is answered then, and refused if that write doesn't.
+    Held(Result<Answered, Refusal>),
+}
+/// What becomes of a batch's write that wrote nothing, or failed (`Actor::unwritten`).
+enum Unwritten {
+    /// Refused now, whatever the writes before it do.
+    Refused(Staged, Refusal),
+    /// Its result, which stands once the writes it was prepared over apply (`stand`).
+    Stands(Staged, Result<Answered, Refusal>),
+    /// Back to wait in line, its operation unspent.
+    Again(Staged),
+}
+impl Unwritten {
+    /// Answered now, or, `over` the pages of a write proposed before it, held with its
+    /// `operation` to stand once that write applies; or back to wait in line.
+    fn stand(
+        self,
+        operation: Operation,
+        over: bool,
+        proposed: &mut VecDeque<(Staged, Operation)>,
+        back_to_waiting: &mut Vec<(Staged, Operation)>,
+    ) {
+        match self {
+            Unwritten::Refused(staged, refusal) => staged.respond(Err(refusal)),
+            Unwritten::Stands(mut staged, result) if over => {
+                staged.state = Staging::Held(result);
+                proposed.push_back((staged, operation));
+            }
+            Unwritten::Stands(staged, result) => staged.respond(result),
+            Unwritten::Again(staged) => back_to_waiting.push((staged, operation)),
+        }
+    }
+}
+impl Staged {
+    /// Answers this write with `result`, if its answer is still owed.
+    fn respond(mut self, result: Result<Answered, Refusal>) {
+        if let Some(response) = self.response.take() {
+            answer(response, result);
+        }
+    }
+    /// Answers this write as its batch ends unapplied: unknown if its entry was proposed, and
+    /// `unproposed` if it proposed nothing (out on the worker, or held behind a write that won't
+    /// apply).
+    fn end(self, unproposed: Refusal) {
+        if let Some(response) = self.response {
+            let refusal = match self.state {
+                Staging::Proposed(_) => unknown(),
+                Staging::Running | Staging::Held(_) => unproposed,
+                Staging::Answered { .. } => return,
+            };
+            answer(response, Err(refusal));
+        }
+    }
+}
+impl Pending {
+    /// The batch's next write once the one before it applied, or was refused (`applied`), at the
+    /// index preceding `next_index` when known: the writes held behind that one are answered, each
+    /// with its own result if it applied and refused if not, as each read what it wrote; then the
+    /// first proposed or commit-answered one leads the rest.
+    fn next(
+        term: u64,
+        leader: u64,
+        namespace: String,
+        mut batch: VecDeque<Staged>,
+        applied: bool,
+        next_index: Option<u64>,
+    ) -> Result<Option<Pending>, Refusal> {
+        while let Some(staged) = batch.pop_front() {
+            match staged.state {
+                Staging::Held(result) => {
+                    if let Some(response) = staged.response {
+                        answer(response, if applied { result } else { Err(voided()) });
+                    }
+                }
+                Staging::Answered { result, index } => {
+                    if !applied && result.is_ok() {
+                        return Err(fenced(
+                            "a batch's chained write was answered Ok after a write before it was refused",
+                        ));
+                    }
+                    return Ok(Some(Pending {
+                        context: staged.context,
+                        term,
+                        leader,
+                        until: staged.until,
+                        namespace,
+                        author: Author::Application(staged.application),
+                        response: None,
+                        phase: Phase::Answered { result, index },
+                        chained_index: None,
+                        _reservation: staged._reservation,
+                        batch,
+                    }));
+                }
+                // Each entry's base is the point the one before it makes. A follower's batch
+                // whose base moved before the leader appended it has every entry refused at apply;
+                // `Phase::RefusedChained` answers each refusal and fences if any chained write
+                // ever applies over pages a refused predecessor never wrote.
+                Staging::Proposed(_) if !applied => {
+                    return Ok(Some(Pending {
+                        context: staged.context,
+                        term,
+                        leader,
+                        until: staged.until,
+                        namespace,
+                        author: Author::Application(staged.application),
+                        response: staged.response,
+                        phase: Phase::RefusedChained,
+                        chained_index: next_index,
+                        _reservation: staged._reservation,
+                        batch,
+                    }));
+                }
+                Staging::Proposed(value) => {
+                    return Ok(Some(Pending {
+                        context: staged.context,
+                        term,
+                        leader,
+                        until: staged.until,
+                        namespace,
+                        author: Author::Application(staged.application),
+                        response: staged.response,
+                        phase: Phase::Proposed(value),
+                        chained_index: next_index,
+                        _reservation: staged._reservation,
+                        batch,
+                    }));
+                }
+                Staging::Running => {
+                    return Err(fenced(
+                        "a batch's write applied before its batch was decided",
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+/// The refusal of a write that wrote nothing over the pages of a write before it in its batch,
+/// once that write won't apply: what it read never committed, so its result does not stand.
+fn voided() -> Refusal {
+    Refusal::Serialization {
+        what: "prepared transaction".into(),
+        why: "a write before it in its batch did not apply".into(),
+    }
+}
+/// The refusal of a write that wrote nothing over the pages of a write before it in its batch,
+/// once the lead moved before that write applied: whether what it read commits is unknown here.
+fn moved_under() -> Refusal {
+    Refusal::Serialization {
+        what: "prepared transaction".into(),
+        why: "the lead moved before a write before it in its batch applied".into(),
+    }
+}
+/// The refusal of a write that changed state past the room its batch's proposal had left
+/// ([`BatchRoom`]): it was never proposed, so it never applies, and its caller may run it again.
+fn no_room() -> Refusal {
+    Refusal::Serialization {
+        what: "prepared transaction".into(),
+        why: "its batch's proposal had no room left for it".into(),
+    }
+}
+/// Answers each write behind the first in its batch whose deadline passed by `at`: unknown if its
+/// entry was proposed, `Timeout` if it was held, each kept until its batch applies through it, as
+/// the first is. One out on the worker is decided when its batch comes back.
+fn expire_batch(batch: &mut VecDeque<Staged>, at: Instant) {
+    for staged in batch {
+        if at < staged.until {
+            continue;
+        }
+        let refusal = match staged.state {
+            Staging::Running | Staging::Answered { .. } => continue,
+            Staging::Proposed(_) => unknown(),
+            Staging::Held(_) => Refusal::Timeout,
+        };
+        if let Some(response) = staged.response.take() {
+            answer(response, Err(refusal));
+        }
+    }
+}
+/// What one proposal of a batch may carry (replication.md, "Decision (C4)"), read from
+/// the bounds the core and the replica hold it to as the batch is handed off and again as it is
+/// decided, so a write past any of them ends the batch before it and the writes before it are
+/// still proposed: the bytes of entries' bodies one append carries whole (the core's page,
+/// `max_size_per_msg`, within a wire record's bound less a record's own bytes), the entries one
+/// append carries (`Limits::entries_per_message`) and the log may still hold not yet durable
+/// (`Limits::unstable_entries` less those it holds), the bytes of data the log may still hold
+/// uncommitted (`max_uncommitted_size` less what it holds), and the bytes the replica's budget may
+/// still reserve. Each is a live reading; none is picked. `alone` is whether the batch is behind
+/// no chain: a batch behind one is held to every bound, the chain's pages charged to its budget.
+#[derive(Clone, Copy, Debug)]
+struct BatchRoom {
+    page: usize,
+    entries: usize,
+    uncommitted: usize,
+    budget: usize,
+    alone: bool,
+}
+/// What a batch's entries take of its [`BatchRoom`]: their bodies' bytes, their count, their data's
+/// bytes and their contexts' and data's bytes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Taken {
+    page: usize,
+    entries: usize,
+    uncommitted: usize,
+    budget: usize,
+}
+impl BatchRoom {
+    /// What the entries `taken` and one more of `context` and `data` take, if the room holds it.
+    /// The first entry is taken whatever its size behind no chain (`alone`), as a write alone
+    /// is: the core sends an entry larger than a page alone
+    /// (hyper-raft `Log::page`), and admits one proposal over none uncommitted
+    /// (`Raft::admit_uncommitted`); what it and the replica refuse of it, they refuse of the
+    /// write alone. A batch behind a chain is never alone, its entries committed or not.
+    fn takes(&self, taken: Taken, context: usize, data: usize) -> Option<Taken> {
+        let next = Taken {
+            page: taken
+                .page
+                .saturating_add(hyper_raft::wire::ENTRY_FIXED_BYTES)
+                .saturating_add(context)
+                .saturating_add(data),
+            entries: taken.entries.saturating_add(1),
+            uncommitted: taken.uncommitted.saturating_add(data),
+            budget: taken.budget.saturating_add(context).saturating_add(data),
+        };
+        let within = next.page <= self.page
+            && next.entries <= self.entries
+            && next.uncommitted <= self.uncommitted
+            && next.budget <= self.budget;
+        if (taken.entries == 0 && self.alone) || within {
+            Some(next)
+        } else {
+            None
+        }
+    }
 }
 /// A submitted operation's answer, with its write's own session token (`tokens`): the index and
 /// time of the entry its group's log took for it, so a session that reads with the token waits
@@ -928,12 +1311,26 @@ pub(super) struct Answered {
     pub(super) answer: Answer,
     pub(super) token: Option<Token>,
 }
+/// Where an input `Actor::receive` takes came from, which decides a submit's place in the
+/// waiting line if it can't start (replication.md, "Pipelined leader batches": the line keeps
+/// its order).
+#[derive(Clone, Copy)]
+enum Arrival {
+    /// The command queue: a submit waits behind every submit already in line, so none passes
+    /// one that came before it.
+    New,
+    /// The line's first, taken to start: it keeps its place at the front.
+    Front,
+}
 enum Phase {
     Barrier(Option<Operation>),
     /// A caller's session out on the owner's session worker (replication.md, "Decision (lane
     /// P6)"): past its barrier, nothing proposed for it yet, its result decided when it comes back.
     Running,
     Proposed(Answer),
+    /// A chained write behind one refused at its apply: its entry must refuse at apply too,
+    /// never applying over pages its refused predecessor never wrote.
+    RefusedChained,
     Bootstrap(Option<Operation>),
     /// A follower's write in the replicated class, answered on its group's commit with `result`,
     /// kept until its entry, at `index`, applies (`Actor::answer_committed`).
@@ -952,6 +1349,15 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     changed: Arc<Changed>,
     control: Arc<Control>,
     pending: Option<Pending>,
+    // A leader's batch past `pending`'s chain (`Chain`), at its own barrier or out on the session
+    // worker: only while `pending` is Some, which it becomes once `pending` ends (`settle_chain`).
+    next: Option<Pending>,
+    // Some while `pending` is this leader's proposed chain and the next batch may extend it.
+    chain: Option<Chain>,
+    // The highest index of an answered entry whose apply was refused, whatever write of this
+    // owner's it was (`release`): a batch handed off over a chain's pages, past the index applied
+    // then, read them as written only if none was refused since (`decide_back`).
+    refused: u64,
     changing: Option<Changing>,
     transferring: Option<Transferring>,
     // The application this member's handles are bound to, which it keeps attested.
@@ -995,9 +1401,6 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     slot_deferred: bool,
     // The close a follower's write owes its slot's leader, by the barrier's term and leader.
     closing: Option<(u64, u64)>,
-    // A close sent behind a forward (`close_behind`) since the step's drive: the next step
-    // drives again at once.
-    behind: bool,
     // At the leader: the request identity of the last forward each member's arrived with, so that
     // the close behind it is consumed, its read round unneeded (`follows`).
     forwarded: std::collections::BTreeMap<u64, Vec<u8>>,
@@ -1012,8 +1415,15 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     lag: crate::replication::closed::Lag,
     ticked: Instant,
     // Whether this step's drive left more to drive without waiting for the log
-    // (`Driven::more`): the next step comes at once, without waiting for an input.
+    // (`Driven::more`), or work came after it that a drive sends (`send_slot_close`,
+    // `propose_entries`): the next step comes at once, without waiting for an input.
     driving: bool,
+    // The wire bound the records the core and its durable shell hold were built under, at the
+    // most: a rebound that lowers the wire sizes what the core builds from then on
+    // (`Replica::set_max_size_per_msg`), and a record built before it leaves under the bound it
+    // was built to (`release`); once neither holds one (no record in the core, no write out, no
+    // stall), the wire's.
+    built: usize,
     /// Inputs taken while QB.2's pause held the owner, in order.
     paused_inputs: VecDeque<Envelope>,
     // The log's writes and compactions wake the owner through this, its bell's waker.
@@ -1055,9 +1465,8 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     // queues' bytes charged to the memory budget (`rebound`; QB.1).
     intake: super::drain::Drain,
     outgo: super::drain::Drain,
-    /// What the host drained to each member, the path's drain (lane constants-21), and the window
-    /// rule the owner opened with.
-    paths: std::collections::BTreeMap<u64, super::drain::Drain>,
+    /// The window rule the owner opened with (lane constants-21; per-peer drains live in
+    /// `Outgoing::paths`).
     window: super::drain::Window,
     queues: Option<crate::memory::Charge>,
     // The ticks since the pace was last derived: it is derived once an election timeout, the
@@ -1081,6 +1490,10 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     // While set, this leader holds no write slot: today's rule alone, a test's control.
     #[cfg(test)]
     slot_off: bool,
+    // While set, this leader starts no batch behind its chain: one batch in flight, a test's
+    // control for what pipelining saves.
+    #[cfg(test)]
+    pipelines_off: bool,
     // While set, this leader moves no stale base by its read set: the exact base alone, a test's
     // control; and the mutant the isolation checks must catch, which moves every one unchecked.
     #[cfg(test)]
@@ -1101,9 +1514,16 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     turns: (u64, u64),
     #[cfg(test)]
     turn_context: Option<Vec<u8>>,
+    // The writes that joined a batch behind its first (`drain`): read by tests, so that a test of
+    // a batch tests one.
+    #[cfg(test)]
+    batched: u64,
     // The steps whose drive left more to drive (`driving`): read by tests.
     #[cfg(test)]
     drove_more: u64,
+    // Log-tip lookups (`last_point`): read by tests proving idle settle_chain skips them.
+    #[cfg(test)]
+    last_point_reads: std::cell::Cell<u64>,
 }
 
 /// The flushes of the machine's database log, in every class (docs/design/replication.md, "Fast
@@ -1137,26 +1557,163 @@ struct Sessions {
 }
 /// A caller's session as the worker runs it: prepared at the base the owner handed over.
 type Session = Box<dyn FnOnce(&mut Db) -> Back + Send>;
-/// What a session prepared, as its entry, and its answer, or why it failed.
-type Ran = Result<(Encoded, Answer), Refusal>;
-/// A prepared write's entry, encoded and stamped where the write was prepared, its proposer's
-/// clock written in as it is proposed (`Actor::propose_stamped`): none if the write changed
-/// nothing, and the encoding's refusal if it is past the entry's bound.
-type Encoded = Option<Result<Vec<u8>, Refusal>>;
+/// What a session prepared, as its entry, and its answer, or why it failed: its entry encoded
+/// and stamped where the write was prepared, its proposer's clock written in as it is proposed
+/// (`Actor::stamped`), none if the write changed nothing.
+type Ran = Result<(Option<Vec<u8>>, Answer), Refusal>;
 
 /// `prepared`'s entry, made on the thread that prepared it: a caller's on the session worker, so
 /// the copies of a large write never hold the owner's ticks, heartbeats and votes (CP-T1.13,
-/// replication.md "Decision (lane P9)", part 3).
-fn encoded(prepared: &crate::replication::Prepared) -> Encoded {
-    (!prepared.is_empty()).then(|| {
-        prepared
-            .encode()
-            .map(|bytes| crate::replication::closed::stamp(0, &bytes))
-    })
+/// replication.md "Decision (lane P9)", part 3). None if it changed nothing; refused if it is
+/// past the entry's bound.
+fn encoded(prepared: &crate::replication::Prepared) -> Result<Option<Vec<u8>>, Refusal> {
+    if prepared.is_empty() {
+        return Ok(None);
+    }
+    prepared
+        .encode()
+        .map(|bytes| Some(crate::replication::closed::stamp(0, &bytes)))
 }
-/// A session's result with its operation handed back: data, which a lead moved while it ran
-/// sends back to wait for the next lead, or a call, spent (`Actor::decide`).
-type Back = (Ran, Operation);
+/// What a batch's writes run against on the session worker (`run_batch`): the base the first is
+/// prepared at, over a leader's chain's pages (`laid`) when it extends one, the index applied as
+/// it was handed off (a chain's pages are its entries' past it), the term the batch is proposed
+/// in, its namespace, the owner's clock and control, and the room its proposal had as it was
+/// handed off.
+struct Batch {
+    base: crate::replication::SessionBase,
+    laid: Option<Arc<crate::db::ReadOverlay>>,
+    applied: u64,
+    term: u64,
+    namespace: String,
+    clock: Clock,
+    room: BatchRoom,
+    control: Arc<Control>,
+}
+/// A batch's sessions as they came back (`Actor::decide`): the point the batch was prepared at,
+/// whether over a chain's pages (`over`, with the index applied as it was handed off: it read the
+/// pages of the chain's entries past it), and each write's result in the batch's order, none for
+/// one behind a schema change, which ended the batch (`Prepared::ends_batch`), with its operation
+/// handed back: data, which a lead moved while it ran sends back to wait for the next lead, or a
+/// call, spent. `tip` is the point its last entry whose pages it holds makes, none if a schema
+/// change ended it; `entries` how many entries those are, the batch's first writes that made
+/// one; and `pages` their pages: what a chain it starts or extends lays under the next.
+struct Back {
+    at: Point,
+    over: Option<u64>,
+    writes: Vec<(Option<Ran>, Operation)>,
+    tip: Option<crate::replication::SessionBase>,
+    entries: usize,
+    pages: crate::db::ReadOverlay,
+}
+/// A write in a batch as the session worker runs it: its operation, its handle's claim and its
+/// deadline.
+type Job = (
+    Operation,
+    Option<Option<crate::database::Application>>,
+    Instant,
+);
+
+/// A batch on the session worker (replication.md, "Decision (C4)"): each write prepared
+/// in turn, the first at the session base and each after it over the pages the writes before it
+/// wrote, at the point the last of them makes in the batch's `term`. A write that wrote nothing,
+/// failed, or made no entry leaves both as they were. A write that changed the schema ends the
+/// batch: its connection would refuse the next statement over it, so the writes behind it come
+/// back unrun, to wait for its commit. So does the deadline of a write whose pages the rest are
+/// prepared over, once it passes: that write is never proposed, so nothing prepared over it
+/// stands. A write already past its own deadline comes back unrun, refused as it goes back.
+/// The writes' entries are held to the room their proposal had (`BatchRoom`): a write whose entry is
+/// past it ends the batch at it, and once no entry fits, the rest come back unrun, as the log
+/// would refuse their proposals. `decide` holds each to the room as it is then. The overlay holds
+/// the pages those entries carry, so it is bounded with them.
+fn run_batch(db: &mut Db, batch: &Batch, jobs: Vec<Job>) -> Back {
+    let Batch {
+        base,
+        laid,
+        applied,
+        term,
+        namespace,
+        clock,
+        room,
+        control,
+    } = batch;
+    let term = *term;
+    let mut writes = Vec::with_capacity(jobs.len());
+    let mut chained: Option<crate::replication::SessionBase> = None;
+    let mut entries: usize = 0;
+    let mut overlay = laid.clone().unwrap_or_default();
+    let mut own = crate::db::ReadOverlay::new();
+    let mut schema = false;
+    // The soonest deadline of the writes the rest are prepared over.
+    let mut under: Option<Instant> = None;
+    let mut taken = Taken::default();
+    let mut ended = false;
+    for (operation, claim, until) in jobs {
+        let now = clock();
+        ended = ended
+            || under.is_some_and(|under| now >= under)
+            || room.takes(taken, CONTEXT_BYTES, 0).is_none();
+        if ended || now >= until {
+            writes.push((None, operation));
+            continue;
+        }
+        let at = chained.as_ref().unwrap_or(base);
+        let over = (chained.is_some() || laid.is_some()).then(|| Arc::clone(&overlay));
+        let ran = crate::replication::prepare_at(db, at, over, |db| {
+            run_session(
+                db,
+                &operation,
+                namespace,
+                claim.as_ref(),
+                until,
+                Arc::clone(clock),
+                control,
+            )
+        });
+        let mut lays = false;
+        let ran = ran.and_then(|(prepared, answer)| {
+            let entry = encoded(&prepared)?;
+            if let Some(bytes) = &entry {
+                match room.takes(taken, CONTEXT_BYTES, bytes.len()) {
+                    Some(next) => {
+                        taken = next;
+                        let mut pages = crate::db::ReadOverlay::new();
+                        prepared.overlay(&mut pages);
+                        let overlay = Arc::make_mut(&mut overlay);
+                        for (page, image) in pages {
+                            overlay.insert(page, Arc::clone(&image));
+                            own.insert(page, image);
+                        }
+                        // The group's first stamped entry makes the closed time's table as it
+                        // applies (`prepare_at`), past any entry's pages: none prepares over it.
+                        ended = !at.timed() || prepared.ends_batch();
+                        schema = schema || ended;
+                        lays = true;
+                    }
+                    None => ended = true,
+                }
+            }
+            Ok((entry, answer))
+        });
+        // Only a write whose pages the rest read moves the point they are prepared at: one past
+        // the room laid none, so neither it nor any after it is under the chain this batch lays.
+        if lays {
+            let next = at.after(term);
+            ended = ended || next.is_none();
+            chained = next;
+            entries = entries.saturating_add(1);
+            under = Some(under.map_or(until, |under| under.min(until)));
+        }
+        writes.push((Some(ran), operation));
+    }
+    Back {
+        at: base.point(),
+        over: laid.as_ref().map(|_| *applied),
+        writes,
+        tip: chained.filter(|_| !schema),
+        entries,
+        pages: own,
+    }
+}
 
 impl Sessions {
     /// The worker, its connection opened as the owner starts: it waits on its job channel and
@@ -1231,6 +1788,7 @@ fn run_session(
     claim: Option<&Option<crate::database::Application>>,
     until: Instant,
     clock: Clock,
+    control: &Control,
 ) -> anyhow::Result<Answer> {
     // The guard ends with application evaluation, before prepare_pages rolls back its
     // speculative transaction. Cleanup must run even after the SQL deadline elapsed.
@@ -1241,11 +1799,13 @@ fn run_session(
     // The floor its claim was checked against, read again inside the traced session:
     // its pages join the write's read set, so a raise appended after its base
     // conflicts in the leader's walk (`rebase`) and the exact base refuses it, as the
-    // claim's check above assumes.
+    // claim's check above assumes. Refused here, it is counted under its reason as the owner's
+    // check counts it: in a batch, a raise by a write staged before it refuses it here.
     if let Some(application) = claim
         && let Some(refused) =
             super::application::claim_refused(db, application.as_ref(), operation)?
     {
+        floor_refused(control, refused.reason, &refused.refusal);
         return Err(refused.refusal.into());
     }
     match operation {
@@ -1469,20 +2029,9 @@ fn queue_bounds(
     members: usize,
 ) -> Result<Bounds, Refusal> {
     let room = crate::memory::process().room(crate::memory::Use::Queues)?;
-    let image = u64::try_from(crate::replication::image_room()?).unwrap_or(u64::MAX);
-    let request = u64::try_from(api::REQUEST_MAX).unwrap_or(u64::MAX);
-    // A wire record's room: an image's and its framing, no more than an equal share of the queue's
-    // room between the wire record and the application calls beside it, nor than the room less one
-    // call. Images and queues draw on one memory budget, so an image's room is about the queue's
-    // whole room: held back whole, it would leave the calls one call's room. The equal share among
-    // a queue's holders is the rule the logs and the image share the disk by
-    // (`log_bound::image_disk_room`; QB.1).
-    let record = image_record(image, members)
-        .min(room.checked_div(2).unwrap_or(0))
-        .min(room.saturating_sub(request));
     // The command queue's bytes: the room, which holds one wire record beside one call.
     let queued = room;
-    let wire = record.min(queued);
+    let wire = wire_room(room, members)?;
     // A wire record's room is held back from application calls, so that waiting calls cannot
     // block the record that finds a leader: its bytes and its envelope (lane constants-21).
     let envelope = u64::try_from(ENVELOPE_BYTES).unwrap_or(u64::MAX);
@@ -1512,6 +2061,34 @@ fn queue_bounds(
         outgoing: outgoing.bound(timeout, one, room),
         room,
     })
+}
+
+/// A wire record's most bytes, from the memory budget's `room` for queues (QB.1): an image's and
+/// its framing for a group of `members`, no more than an equal share of the queue's room between
+/// the wire record and the application calls beside it, nor than the room less one call. Images
+/// and queues draw on one memory budget, so an image's room is about the queue's whole room: held
+/// back whole, it would leave the calls one call's room. The equal share among a queue's holders
+/// is the rule the logs and the image share the disk by (`log_bound::image_disk_room`). The
+/// command queue's bytes are the room, so the record is within them.
+fn wire_room(room: u64, members: usize) -> Result<u64, Refusal> {
+    let image = u64::try_from(crate::replication::image_room()?).unwrap_or(u64::MAX);
+    let request = u64::try_from(api::REQUEST_MAX).unwrap_or(u64::MAX);
+    Ok(image_record(image, members)
+        .min(room.checked_div(2).unwrap_or(0))
+        .min(room.saturating_sub(request))
+        .min(room))
+}
+
+/// The bytes of entries one append carries (the core's page, `Config::max_size_per_msg`) under a
+/// wire record's bound of `wire`: what is left of a message that carries one command whole, and of
+/// the wire record, once the record's own bytes are counted, so an append of many entries is never
+/// larger than either; held to the core's `uncommitted` bytes, past which the core refuses a page.
+/// An entry larger than a page still goes, alone (hyper-raft `Log::page`), as one command did
+/// before any batch.
+fn wire_page(wire: usize, uncommitted: u64) -> u64 {
+    u64::try_from(MESSAGE_BYTES.min(wire).saturating_sub(RECORD_BYTES))
+        .unwrap_or(u64::MAX)
+        .min(uncommitted)
 }
 
 /// The command queue's inputs, counted (QB.1, lane constants-20): what the owner takes in `timeout`
@@ -1779,6 +2356,11 @@ impl ReplicaHandle {
         {
             return Err(error.clone());
         }
+        let path_now = if !outgoing.messages.is_empty() && limit > 0 {
+            Some(self.shared.now()?)
+        } else {
+            None
+        };
         let mut messages = Vec::with_capacity(limit.min(outgoing.messages.len()));
         for _ in 0..limit {
             let Some(Queued {
@@ -1791,18 +2373,14 @@ impl ReplicaHandle {
                 .bytes
                 .checked_sub(message.bytes.len())
                 .ok_or_else(|| fenced("outgoing accounting underflow"))?;
+            let len = u64::try_from(message.bytes.len()).unwrap_or(u64::MAX);
             outgoing.drained = (
-                outgoing
-                    .drained
-                    .0
-                    .saturating_add(u64::try_from(message.bytes.len()).unwrap_or(u64::MAX)),
+                outgoing.drained.0.saturating_add(len),
                 outgoing.drained.1.saturating_add(1),
             );
-            let to = outgoing.drained_to.entry(message.to).or_default();
-            *to = (
-                to.0.saturating_add(u64::try_from(message.bytes.len()).unwrap_or(u64::MAX)),
-                to.1.saturating_add(1),
-            );
+            if let Some(now) = path_now {
+                outgoing.popped(message.to, len, now);
+            }
             messages.push(message);
         }
         if outgoing.messages.is_empty() {
@@ -2181,13 +2759,15 @@ fn open(
         bound,
     )?;
     machine.set_snapshot_bytes(image_within(first.wire, bound));
-    let file = DeviceFile::open(
-        log_path,
-        true,
-        CachingRequest::Buffered,
-        hyper_block::buf::Alignment::new(4096).map_err(unavailable)?,
-    )
-    .map_err(unavailable)?;
+    let log_len = match std::fs::metadata(log_path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(unavailable(e)),
+    };
+    if log_len == 0 && machine.durable().index != 0 {
+        return Err(fenced("state exists but its replication log is missing"));
+    }
+    let file = open_raft_log_file(log_path, machine.durable().index == 0)?;
     let file = LogDevice {
         file,
         disk: disk_switch(log_path)?,
@@ -2402,6 +2982,10 @@ impl BlockFile for LogDevice {
         self.up("a flush")?;
         BlockFile::sync_data(&self.file)
     }
+    fn barrier_data(&self) -> Result<hyper_block::block::Barrier, hyper_block::DiskError> {
+        self.up("a barrier")?;
+        BlockFile::barrier_data(&self.file)
+    }
     fn fills_new_space(&self) -> bool {
         BlockFile::fills_new_space(&self.file)
     }
@@ -2472,6 +3056,61 @@ fn member_bound(machine: &crate::replication::Machine, config: &ReplicaConfig) -
         .map_or(first, |bound| bound.max(first))
 }
 
+/// Opens the Raft log preserving its buffered framing unit (`layout_block`) across upgrades and
+/// rollbacks on volumes whose preferred block differs from 4 KiB (e.g. HFS+ 16 KiB, 64 KiB
+/// Linux/ZFS), then upgrades to direct I/O at that exact layout when the volume accepts it.
+fn open_raft_log_file(log_path: &Path, create: bool) -> Result<DeviceFile, Refusal> {
+    let min_block = hyper_block::buf::Alignment::new(4096).map_err(unavailable)?;
+    let buffered = DeviceFile::open(log_path, create, CachingRequest::Buffered, min_block)
+        .map_err(unavailable)?;
+    let layout = buffered.layout_block();
+    if layout < min_block {
+        return Ok(buffered);
+    }
+    match DeviceFile::open(log_path, false, CachingRequest::PreferDirect, layout) {
+        Ok(direct) if direct.caching() == Caching::Direct && direct.layout_block() == layout => {
+            Ok(direct)
+        }
+        _ => Ok(buffered),
+    }
+}
+
+fn open_log<F: BlockFile + 'static>(
+    file: F,
+    node_id: u64,
+    durable_index: u64,
+) -> Result<(hyper_log::Log<F>, GroupStore<F>), Refusal> {
+    let log_config = hyper_log::Config {
+        segment_bytes: 64 << 20,
+        max_segments: 16,
+        max_groups: 1,
+        group_entries: 65_536,
+        // A 256 MiB seed needs its chunk envelopes and election/configuration entries too.
+        // 512 MiB payload admission stays below the 16 x 64 MiB segment ring (plus fixed
+        // persist metadata). Even one 32 MiB chunk per segment uses at most nine segments;
+        // seven remain, including hyper-log's final segment reserved for making room.
+        group_bytes: 512 << 20,
+        group_cache: 64 << 20,
+        queue_submissions: 16,
+        waits: hyper_log::Waits::Never,
+    };
+    let log = if file.len().map_err(unavailable)? == 0 {
+        if durable_index != 0 {
+            return Err(fenced("state exists but its replication log is missing"));
+        }
+        hyper_log::Log::create(file, log_config, u128::from(node_id)).map_err(unavailable)?
+    } else {
+        let (log, recovery) =
+            hyper_log::Log::open(file, log_config, u128::from(node_id)).map_err(unavailable)?;
+        if !recovery.damaged.is_empty() {
+            return Err(fenced("replication log recovery found acknowledged damage"));
+        }
+        log
+    };
+    let group = GroupStore::claim(&log, 1).map_err(unavailable)?;
+    Ok((log, group))
+}
+
 /// The write slot's bounds, stated from the core's, so the slot adds no number of its own: a
 /// member's first slot is the core's election timeout in this owner's ticks of `period`, its pace
 /// in force; a learned gap is believed for one to two of its member's own recurrences (`slot`). A
@@ -2518,39 +3157,12 @@ fn open_on<F: BlockFile + 'static>(
     machine.set_image_disk(flushing.image_disk());
     let sessions = Sessions::start(&machine, Arc::clone(&bell))?;
     let reader = machine.reader();
-    let log_config = hyper_log::Config {
-        segment_bytes: 64 << 20,
-        max_segments: 16,
-        max_groups: 1,
-        group_entries: 65_536,
-        // A 256 MiB seed needs its chunk envelopes and election/configuration entries too.
-        // 512 MiB payload admission stays below the 16 x 64 MiB segment ring (plus fixed
-        // persist metadata). Even one 32 MiB chunk per segment uses at most nine segments;
-        // seven remain, including hyper-log's final segment reserved for making room.
-        group_bytes: 512 << 20,
-        group_cache: 64 << 20,
-        queue_submissions: 16,
-        waits: hyper_log::Waits::Never,
-    };
-    let log = if file.len().map_err(unavailable)? == 0 {
-        if machine.durable().index != 0 {
-            return Err(fenced("state exists but its replication log is missing"));
-        }
-        hyper_log::Log::create(file, log_config, u128::from(config.node_id)).map_err(unavailable)?
-    } else {
-        let (log, recovery) = hyper_log::Log::open(file, log_config, u128::from(config.node_id))
-            .map_err(unavailable)?;
-        if !recovery.damaged.is_empty() {
-            return Err(fenced("replication log recovery found acknowledged damage"));
-        }
-        log
-    };
-    let group = GroupStore::claim(&log, 1).map_err(unavailable)?;
+    let (log, group) = open_log(file, config.node_id, machine.durable().index)?;
     // The replica's resident bytes (its core's and its shell's) are held to the memory budget's
     // room for queues, the memory its core's limits are derived from (lane constants-20; was a
     // picked 512 MiB).
     let resident = crate::memory::process().room(crate::memory::Use::Queues)?;
-    let replica =
+    let mut replica =
         Replica::open(&settings, group, machine, Bytes::new(resident)).map_err(unavailable)?;
     let local = Local::new(
         reader,
@@ -2567,6 +3179,15 @@ fn open_on<F: BlockFile + 'static>(
         0,
         replica.core().raft.config().limits.members,
     )?;
+    // The room `settings` read may have fallen since: the core's page follows the wire stated
+    // here, which `release` holds the first records to (`built`), as each `rebound`'s does.
+    let page = wire_page(
+        first.wire,
+        replica.core().raft.config().max_uncommitted_size,
+    );
+    replica.set_max_size_per_msg(page).map_err(raft_error)?;
+    let at = clock();
+    let max_members = replica.core().raft.config().limits.members;
     let control = Arc::new(Control {
         room: Room::new(
             first.queued,
@@ -2580,6 +3201,7 @@ fn open_on<F: BlockFile + 'static>(
         floor_status: Mutex::default(),
         floor_meter: FloorMeter::default(),
         outgoing: Mutex::new(Outgoing {
+            max_members,
             bound: first.outgoing,
             room: first.room,
             ..Outgoing::default()
@@ -2600,13 +3222,14 @@ fn open_on<F: BlockFile + 'static>(
         moved: std::sync::Condvar::new(),
         sessions: tokens::SessionMeter::default(),
         observed: AtomicU64::new(0),
+        clock: Arc::clone(&clock),
+        started: at,
     });
     let election = replica.core().raft.config().election_tick;
     // The members its core was opened for: the voters a leader measures (lane constants-20).
     let members = replica.core().raft.config().limits.members;
     let slots = super::slot::Slots::new(slot_bounds(election, TICK)?);
     let (sender, receiver) = mpsc::channel();
-    let at = clock();
     let mut actor = Actor {
         published: replica.applied().index,
         flushing,
@@ -2619,6 +3242,9 @@ fn open_on<F: BlockFile + 'static>(
         changed,
         control: Arc::clone(&control),
         pending: None,
+        next: None,
+        chain: None,
+        refused: 0,
         changing: None,
         transferring: None,
         attesting: None,
@@ -2639,7 +3265,6 @@ fn open_on<F: BlockFile + 'static>(
         slots,
         slot_deferred: false,
         closing: None,
-        behind: false,
         forwarded: std::collections::BTreeMap::new(),
         serial: 0,
         transferred: None,
@@ -2654,7 +3279,6 @@ fn open_on<F: BlockFile + 'static>(
         paced: 0,
         intake: super::drain::Drain::default(),
         outgo: super::drain::Drain::default(),
-        paths: std::collections::BTreeMap::new(),
         window,
         queues: None,
         #[cfg(test)]
@@ -2663,6 +3287,8 @@ fn open_on<F: BlockFile + 'static>(
         class_held: false,
         #[cfg(test)]
         slot_off: false,
+        #[cfg(test)]
+        pipelines_off: false,
         #[cfg(test)]
         read_sets_off: false,
         #[cfg(test)]
@@ -2676,7 +3302,11 @@ fn open_on<F: BlockFile + 'static>(
         #[cfg(test)]
         turn_context: None,
         #[cfg(test)]
+        batched: 0,
+        #[cfg(test)]
         drove_more: 0,
+        #[cfg(test)]
+        last_point_reads: std::cell::Cell::new(0),
         detected: std::collections::BTreeSet::new(),
         gated: std::collections::BTreeSet::new(),
         class_proposed: None,
@@ -2686,6 +3316,7 @@ fn open_on<F: BlockFile + 'static>(
         lag: crate::replication::closed::Lag::default(),
         ticked: at,
         driving: false,
+        built: first.wire,
         paused_inputs: VecDeque::new(),
         waker: std::task::Waker::from(Arc::clone(&bell)),
         at,
@@ -2844,6 +3475,10 @@ fn settings(
     // gives alone past the second (lane constants-20; were a picked 64 MiB each).
     let message = u64::try_from(MESSAGE_BYTES).map_err(unavailable)?;
     let held = memory.max(message);
+    // The core's page under the wire record's bound (`wire_room`, the bound `release` holds each
+    // record to); `open` and each `rebound` set it again from the wire they state.
+    let wire = usize::try_from(wire_room(memory, members)?).unwrap_or(usize::MAX);
+    let page = wire_page(wire, held);
     // The window to each member (lane constants-21): under `Carried`, no count of its own and,
     // before its path is measured, the memory room, the only bound known before a path has
     // drained, as the queues' bounds start (QB.1); `Actor::carry` then follows twice what the path
@@ -2860,7 +3495,7 @@ fn settings(
         answer_beats_now: true,
         check_quorum: true,
         pre_vote: true,
-        max_size_per_msg: message,
+        max_size_per_msg: page,
         max_uncommitted_size: held,
         max_committed_size_per_ready: held,
         max_inflight_msgs,
@@ -3018,16 +3653,28 @@ impl<F: BlockFile + 'static> Actor<F> {
             Ok(()) => fenced("replica owner stopped"),
             Err(error) => fenced(error),
         };
-        if let Some(mut pending) = self.pending.take()
-            && let Some(response) = pending.response.take()
-        {
-            // A session out on the worker proposed nothing: its outcome is known.
-            let result = if matches!(pending.phase, Phase::Running) {
-                Err(reason.clone())
-            } else {
-                Err(unknown())
-            };
-            answer(response, result);
+        if let Some(mut pending) = self.pending.take() {
+            if let Some(response) = pending.response.take() {
+                // A session out on the worker proposed nothing: its outcome is known.
+                let result = if matches!(pending.phase, Phase::Running) {
+                    Err(reason.clone())
+                } else {
+                    Err(unknown())
+                };
+                answer(response, result);
+            }
+            for staged in pending.batch {
+                staged.end(reason.clone());
+            }
+        }
+        // The batch past the chain proposed nothing, at its barrier or out on the worker.
+        if let Some(next) = self.next.take() {
+            if let Some(response) = next.response {
+                answer(response, Err(reason.clone()));
+            }
+            for staged in next.batch {
+                staged.end(reason.clone());
+            }
         }
         if let Some(changing) = self.changing.take() {
             let result = match changing.stage {
@@ -3061,6 +3708,19 @@ impl<F: BlockFile + 'static> Actor<F> {
         while let Some(envelope) = self.waiting.pop_front() {
             if let Input::Submit { response, .. } = envelope.command {
                 answer(response, Err(reason.clone()));
+            }
+        }
+        while let Some(envelope) = self.paused_inputs.pop_front() {
+            match envelope.command {
+                Input::Submit { response, .. } => answer(response, Err(reason.clone())),
+                Input::Receive { response, .. } | Input::Verdict { response, .. } => {
+                    answer(response, Err(reason.clone()))
+                }
+                Input::Change { response, .. } | Input::Transfer { response, .. } => {
+                    answer(response, Err(reason.clone()))
+                }
+                Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
+                Input::Attest { .. } => (),
             }
         }
         // The ingress channel holds the inputs `commands` counts. Notify callers before closing it.
@@ -3113,7 +3773,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                     }
                 }
             };
-            self.run_step(input)?;
+            self.run_step(input, Some(receiver))?;
         }
     }
     /// The intake found its channel empty at `now`: unless inputs wait behind a pause, the
@@ -3159,9 +3819,48 @@ impl<F: BlockFile + 'static> Actor<F> {
             .ticked
             .checked_add(self.pace.period())
             .unwrap_or(self.at);
+        // A pending write and its batch's writes each wake the owner at their own deadline while
+        // `expire` has something to do there: never while their session runs, whose result is
+        // decided when it comes back, nor once a proposed write's answer is given, as it waits
+        // for its apply.
+        let first = self
+            .pending
+            .as_ref()
+            .and_then(|pending| match pending.phase {
+                Phase::Barrier(_) => Some(pending.until),
+                Phase::Proposed(_) | Phase::RefusedChained | Phase::Bootstrap(_)
+                    if pending.response.is_some() =>
+                {
+                    Some(pending.until)
+                }
+                Phase::Proposed(_)
+                | Phase::RefusedChained
+                | Phase::Bootstrap(_)
+                | Phase::Running
+                | Phase::Answered { .. } => None,
+            });
+        let batch = self.pending.as_ref().and_then(|pending| {
+            pending
+                .batch
+                .iter()
+                .filter(|staged| {
+                    staged.response.is_some()
+                        && !matches!(staged.state, Staging::Running | Staging::Answered { .. })
+                })
+                .map(|staged| staged.until)
+                .min()
+        });
+        // The batch past the chain at its barrier, whose deadline `settle_chain` answers.
+        let next = self
+            .next
+            .as_ref()
+            .filter(|next| matches!(next.phase, Phase::Barrier(_)))
+            .map(|next| next.until);
         let held = [
             self.waiting.next_deadline(),
-            self.pending.as_ref().map(|pending| pending.until),
+            first,
+            batch,
+            next,
             self.changing.as_ref().map(|changing| changing.until),
             self.transferring
                 .as_ref()
@@ -3172,7 +3871,11 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// One step at its clock's reading: the input first, then a tick if one is due, the core's
     /// work, deadlines, and what waits.
-    fn run_step(&mut self, input: Option<Envelope>) -> Result<(), Refusal> {
+    fn run_step(
+        &mut self,
+        input: Option<Envelope>,
+        receiver: Option<&mpsc::Receiver<Envelope>>,
+    ) -> Result<(), Refusal> {
         let at = (self.clock)();
         self.at = at;
         // A step that begins with no more input queued than a restart found ends its hold
@@ -3216,7 +3919,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             // The command queue's reader is this intake (QB.1).
             let bytes = u64::try_from(envelope._reservation.bytes).unwrap_or(u64::MAX);
             self.intake.drained(bytes, 1);
-            self.receive(envelope)?;
+            self.receive(envelope, Arrival::New, receiver)?;
         }
         #[cfg(test)]
         if let Some(stalls) = &self.stalls {
@@ -3260,14 +3963,17 @@ impl<F: BlockFile + 'static> Actor<F> {
             }
         }
         // One drive a step, which takes at most one `Ready` (hyper-durable's own quantum: its
-        // owner.rs, docs/durable.md section 7), and one input a step: the two take turns, the
-        // deficit round robin of Shreedhar and Varghese ("Efficient Fair Queuing Using Deficit
-        // Round Robin", SIGCOMM 1995, Theorem 4.5: fair within one unit when every quantum is at
-        // least the largest unit, here one `Ready`), so no count of drives is picked. A drive that
+        // owner.rs, docs/durable.md section 7), taking turns with inputs (the deficit round robin
+        // of Shreedhar and Varghese, "Efficient Fair Queuing Using Deficit Round Robin", SIGCOMM
+        // 1995, Theorem 4.5: fair within one unit when every quantum is at least the largest unit,
+        // here one `Ready`, so no count of drives is picked). When an input is a `Submit`,
+        // `pre_drain_submits` pre-drains up to `command_bound()` consecutive leading `Submit`s
+        // into `waiting` in strict FIFO order, stopping at the first non-`Submit`. A drive that
         // leaves more steps again at once (`run_loop`).
         if paused {
             self.driving = false;
-            self.expire();
+            self.expire()?;
+            self.settle_chain();
             self.expire_change();
             *locked(&self.control.status)? = Ok(status(&self.replica));
             return Ok(());
@@ -3282,6 +3988,8 @@ impl<F: BlockFile + 'static> Actor<F> {
         let mut output = Output::default();
         let nanos = self.now()?;
         let (began, applying) = ((self.clock)(), self.replica.machine().applied_bytes());
+        // This drive takes what was asked of a drive so far; what comes after it asks again.
+        self.driving = false;
         let driven = self
             .replica
             .drive(nanos, &self.waker, &mut output)
@@ -3302,10 +4010,10 @@ impl<F: BlockFile + 'static> Actor<F> {
             locked(stalls)?.wrote(Duration::from_nanos(taken.saturating_sub(submitted)));
         }
         self.release(output)?;
-        // Inputs a pause kept are taken at once, one a step; so is the forward a close follows, which
-        // this step's drive left behind it in the core (`close_behind`).
-        let behind = std::mem::take(&mut self.behind);
-        self.driving = driven.more || !self.paused_inputs.is_empty() || behind;
+        self.settle_chain();
+        // Inputs a pause kept are taken at once, one a step; so is a close `release` sent since the
+        // drive (`send_slot_close`).
+        self.driving = self.driving || driven.more || !self.paused_inputs.is_empty();
         #[cfg(test)]
         if driven.more {
             self.drove_more = self.drove_more.saturating_add(1);
@@ -3316,7 +4024,8 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.refresh()?;
         }
         self.decide()?;
-        self.expire();
+        self.expire()?;
+        self.settle_chain();
         self.close()?;
         self.expire_change();
         self.settle_change();
@@ -3332,12 +4041,13 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
         self.keep_floor()?;
         if !self.replica.machine().bootstrap_pending()
-            && self.pending.is_none()
+            && ((self.pending.is_none() && self.next.is_none()) || self.front_pipelines())
             && self.replica.leader() != 0
             && !self.class_in_flight()
             && let Some(envelope) = self.waiting.pop_front()
         {
-            self.receive(envelope)?;
+            self.receive(envelope, Arrival::Front, receiver)?;
+            self.driving = self.driving || self.pending.is_some() || !self.paused_inputs.is_empty();
         }
         if self.replica.machine().bootstrap_pending() && self.replica.is_stalled() {
             return Err(fenced(
@@ -3354,11 +4064,12 @@ impl<F: BlockFile + 'static> Actor<F> {
             && self.replica.compaction_due(self.compacting.rule())
             && self.replica.machine_mut().image_fits()?;
         if due || (ready && self.replica.is_stalled()) {
+            let keep = self.compact_keep();
             let nanos = self.now()?;
             let began = (self.clock)();
             let imaged = self
                 .replica
-                .compact(0, nanos, &self.waker)
+                .compact(keep, nanos, &self.waker)
                 .map_err(raft_error)?;
             if imaged {
                 let bytes = self.replica.machine().imaged_bytes();
@@ -3632,7 +4343,6 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.outgo.drained(bytes, messages);
         let busy = !outgoing.messages.is_empty();
         self.outgo.sample(now, busy);
-        let drained_to = std::mem::take(&mut outgoing.drained_to);
         let bounds = queue_bounds(
             &self.intake,
             &self.outgo,
@@ -3664,30 +4374,32 @@ impl<F: BlockFile + 'static> Actor<F> {
             .room
             .command_bound
             .store(bounds.commands, Ordering::SeqCst);
-        self.control.wire.store(bounds.wire, Ordering::Release);
+        // The core builds its appends to the wire from here on (`wire_page`), as `open` first gave
+        // it; what it built before leaves under the bound it was built to (`built`).
+        let before = self.control.wire.swap(bounds.wire, Ordering::AcqRel);
+        self.built = self.built.max(before);
+        let page = wire_page(
+            bounds.wire,
+            self.replica.core().raft.config().max_uncommitted_size,
+        );
+        self.replica
+            .set_max_size_per_msg(page)
+            .map_err(raft_error)?;
         // A call in line fits the bounds just learned, if they rose.
         self.control.room.line.room_came();
         self.queues = None;
         self.queues = crate::memory::process()
             .take(crate::memory::Use::Queues, queued.saturating_add(held))
             .ok();
-        self.carry(now, &drained_to, busy)
+        self.carry()
     }
     /// The window to each member under `Window::Carried` (lane constants-21; hyper-raft's rule,
-    /// mantle note 32 R16): twice what its path carries in a round trip
-    /// (`Replica::set_carriage`), the bytes the host drained to it over its round trip as `pace`
-    /// measured it, at least a record's own bytes: a window that holds nothing still sends one
-    /// entry, however large (hyper-raft's `Inflights::full`). A path carries what its window let
-    /// out, so the window doubles each round a path
-    /// keeps up and holds where it doesn't: a slow member is sent what it takes, a fast one what
-    /// it can. A member whose round trip isn't measured keeps what it had. Each path's drain is
-    /// weighed at every rebound, the leader's or not, so a new leader starts from what it saw.
-    fn carry(
-        &mut self,
-        now: u64,
-        drained: &std::collections::BTreeMap<u64, (u64, u64)>,
-        busy: bool,
-    ) -> Result<(), Refusal> {
+    /// mantle note 32 R16; W3D-3a busy-time fix): twice what its path carries in a round trip
+    /// (`Replica::set_carriage`), the bytes the host drained to it over its busy queue intervals
+    /// (`Drain::came` on 0->1, `Drain::dry` on 1->0) scaled to its measured round trip, at least a
+    /// record's own bytes. A member whose round trip or path drain rate isn't measured yet
+    /// (`carried == None`) keeps what it had rather than clamping down to `RECORD_BYTES`.
+    fn carry(&mut self) -> Result<(), Refusal> {
         let id = self.replica.id();
         let configuration = self.replica.configuration();
         let members: std::collections::BTreeSet<u64> = configuration
@@ -3699,29 +4411,131 @@ impl<F: BlockFile + 'static> Actor<F> {
             .copied()
             .filter(|member| *member != id)
             .collect();
-        self.paths.retain(|member, _| members.contains(member));
         let carries =
             matches!(self.window, super::drain::Window::Carried) && self.replica.is_leader();
         let record = u64::try_from(RECORD_BYTES).unwrap_or(u64::MAX);
-        for member in members {
-            let path = self.paths.entry(member).or_default();
-            let (bytes, messages) = drained.get(&member).copied().unwrap_or_default();
-            path.drained(bytes, messages);
-            path.sample(now, busy);
-            if !carries {
-                continue;
+        let max_members = self.replica.core().raft.config().limits.members;
+        let mut updates = Vec::with_capacity(if carries { members.len() } else { 0 });
+        {
+            let mut outgoing = locked(&self.control.outgoing)?;
+            outgoing.max_members = max_members;
+            outgoing.paths.retain(|member, _| members.contains(member));
+            let path_now = self.control.now()?;
+            for &member in &members {
+                let Some(path) = outgoing.path_mut(member, path_now) else {
+                    continue;
+                };
+                path.drain.sample(path_now, path.queued > 0);
+                if !carries {
+                    continue;
+                }
+                let Some(round_trip) = self.pace.round_trip(member) else {
+                    continue;
+                };
+                let Some(carried) = path.drain.carried(round_trip) else {
+                    continue;
+                };
+                updates.push((member, carried.max(record)));
             }
-            let Some(round_trip) = self.pace.round_trip(member) else {
-                continue;
-            };
-            let carried = path.carried(round_trip).unwrap_or(0).max(record);
+        }
+        for (member, carried) in updates {
             self.replica
                 .set_carriage(member, carried)
                 .map_err(raft_error)?;
         }
         Ok(())
     }
-    fn expire(&mut self) {
+    /// Entries to keep past `durable` on a leader's scheduled compaction (never during an
+    /// admission stall): retains the tail still needed by live, unsuspected `Replicate` peers
+    /// whose progress advanced past `start` and whose missing tail `(at + 1)..=applied` fits
+    /// within one learned compaction threshold (`image * expansion`, Ongaro's thesis §5.1.2).
+    /// This keeps a follower actively streaming its own batched entries on `MsgAppend` rather
+    /// than replacing them with a snapshot that erases their contexts, while guaranteeing that
+    /// compaction drops below threshold in one pass and no slow or dead peer can pin the log.
+    fn compact_keep(&self) -> u64 {
+        if !self.replica.is_leader() || self.replica.is_stalled() {
+            return 0;
+        }
+        let durable = hyper_durable::StateMachine::durable(self.replica.machine()).index;
+        let applied = self.replica.applied().index;
+        let image = match self.replica.machine().imaged_bytes() {
+            0 => hyper_durable::StateMachine::image_bytes(self.replica.machine()).unwrap_or(0),
+            bytes => bytes,
+        };
+        let threshold = image.saturating_mul(self.compacting.rule().expansion);
+        let raft = &self.replica.core().raft;
+        let log = raft.log();
+        let start = log.first_index().unwrap_or(1).saturating_sub(1);
+        let id = raft.id();
+        let Some(high) = applied.checked_add(1) else {
+            return 0;
+        };
+        let keep_from = raft
+            .tracker()
+            .iter()
+            .filter(|&(member, progress)| {
+                member != id
+                    && !self.detected.contains(&member)
+                    && matches!(
+                        progress.state,
+                        hyper_raft::progress::ProgressState::Replicate
+                    )
+            })
+            .map(|(_, progress)| progress.matched.max(progress.held))
+            .filter(|&at| at > start && at < durable)
+            .filter(|&at| {
+                let Some(low) = at.checked_add(1) else {
+                    return false;
+                };
+                if low >= high {
+                    return true;
+                }
+                let mut bytes = 0u64;
+                matches!(
+                    log.any_entry(low, high, |entry| {
+                        bytes = bytes.saturating_add(hyper_raft::proto::encoded_bytes(entry));
+                        bytes > threshold
+                    }),
+                    Ok(false)
+                )
+            })
+            .min();
+        keep_from.map_or(0, |at| durable.saturating_sub(at))
+    }
+    /// Advances any `Phase::Answered` prefix whose exact-context committed index is already
+    /// covered through `through`: each such write was already answered from its own committed
+    /// verdict, so an image covering its index leaves nothing left to verify for it. Never
+    /// advances or answers `Phase::Proposed` or `Phase::RefusedChained` writes.
+    fn advance_answered(&mut self, through: u64) -> Result<(), Refusal> {
+        while let Some(Pending {
+            phase: Phase::Answered { index, .. },
+            ..
+        }) = self.pending.as_ref()
+            && through >= *index
+        {
+            let Some(Pending {
+                term,
+                leader,
+                namespace,
+                phase: Phase::Answered { result, index },
+                batch,
+                ..
+            }) = self.pending.take()
+            else {
+                break;
+            };
+            self.pending = Pending::next(
+                term,
+                leader,
+                namespace,
+                batch,
+                result.is_ok(),
+                index.checked_add(1),
+            )?;
+        }
+        Ok(())
+    }
+    fn expire(&mut self) -> Result<(), Refusal> {
         // Expired callers relinquish queued operations even while a seed or proposal is held;
         // surviving requests retain their FIFO order.
         for envelope in self.waiting.expire(self.at) {
@@ -3729,27 +4543,40 @@ impl<F: BlockFile + 'static> Actor<F> {
                 answer(response, Err(Refusal::Timeout));
             }
         }
-        let Some(pending) = self.pending.as_ref() else {
-            return;
+        // Entries covered by an installed snapshot never arrive in `output.answers`: advance only
+        // `Phase::Answered` writes whose exact-context committed index is covered by `applied`.
+        // Promoted `Phase::Proposed` / `Phase::RefusedChained` writes are never answered `Ok` from
+        // index coverage alone and must pass term and leader checks before snapshot-coverage
+        // handling.
+        self.advance_answered(self.replica.applied().index)?;
+        let Some(pending) = self.pending.as_mut() else {
+            return Ok(());
         };
-        if let Phase::Answered { index, .. } = pending.phase {
+        if matches!(pending.phase, Phase::Answered { .. }) {
             // Committed and answered: its entry applies in whatever term, and `release` checks
-            // the apply against the answer, so neither a new term nor the deadline ends it. Applied
-            // through it with no apply answered, an image covered it: nothing is left to check.
-            if self.replica.applied().index >= index {
-                self.pending = None;
-            }
-            return;
+            // the apply against the answer, so neither a new term nor the deadline ends it.
+            expire_batch(&mut pending.batch, self.at);
+            return Ok(());
         }
         let expired = self.at >= pending.until;
         let changed_term = pending.term != self.replica.term()
             || pending.leader != self.replica.leader()
             || self.replica.leader() == 0;
-        if !expired && !changed_term {
-            return;
+        let covered_unmatched = !changed_term
+            && match (&pending.phase, pending.chained_index) {
+                (Phase::Proposed(_) | Phase::RefusedChained, Some(index)) => {
+                    self.replica.applied().index >= index
+                }
+                _ => false,
+            };
+        if !changed_term && !covered_unmatched {
+            expire_batch(&mut pending.batch, self.at);
+        }
+        if !expired && !changed_term && !covered_unmatched {
+            return Ok(());
         }
         let Some(mut pending) = self.pending.take() else {
-            return;
+            return Ok(());
         };
         match &pending.phase {
             Phase::Barrier(operation) => {
@@ -3780,17 +4607,33 @@ impl<F: BlockFile + 'static> Actor<F> {
             // Its session's deadline guard ends it on the worker, and its result is decided
             // when it comes back (`Actor::decide`): nothing was proposed, so it is never unknown.
             Phase::Running => self.pending = Some(pending),
-            Phase::Proposed(_) | Phase::Bootstrap(_) | Phase::Answered { .. } => {
+            Phase::Proposed(_)
+            | Phase::RefusedChained
+            | Phase::Bootstrap(_)
+            | Phase::Answered { .. } => {
                 if let Some(response) = pending.response.take() {
                     answer(response, Err(unknown()));
                 }
                 // The captured base cannot be used by another write until this one applies. A
                 // caller timing out relinquishes its response, never an unresolved proposal.
-                if !changed_term {
+                // Once the term/leader moved or an installed snapshot covered a promoted chained
+                // write's index without matching its context, fail closed with `UnknownOutcome`
+                // and end the remaining batch.
+                if !changed_term && !covered_unmatched {
                     self.pending = Some(pending);
+                } else {
+                    let unproposed = if changed_term {
+                        moved_under()
+                    } else {
+                        voided()
+                    };
+                    for staged in pending.batch {
+                        staged.end(unproposed.clone());
+                    }
                 }
             }
         }
+        Ok(())
     }
     fn requeue(&mut self, mut pending: Pending) {
         // Only an untouched application operation may move back. A fresh dispatch assigns a new
@@ -3970,7 +4813,83 @@ impl<F: BlockFile + 'static> Actor<F> {
             answer(changing.response, result);
         }
     }
-    fn receive(&mut self, envelope: Envelope) -> Result<(), Refusal> {
+    /// Drains consecutive leading `Input::Submit` envelopes into `self.waiting`, inspecting at
+    /// most `Room::command_bound` envelopes per step, keeping strict FIFO order across
+    /// `paused_inputs` and `receiver`: drains from `paused_inputs` first, and touches `receiver`
+    /// only once `paused_inputs` is empty. Stops at the first non-`Submit` (leaving it at the
+    /// front of `paused_inputs`, or pushing it via `paused_inputs.push_back` if read from
+    /// `receiver`).
+    fn pre_drain_submits(
+        &mut self,
+        receiver: Option<&mpsc::Receiver<Envelope>>,
+    ) -> Result<(), Refusal> {
+        let bound = self.control.room.command_bound.load(Ordering::Acquire);
+        let mut drained = false;
+        let mut inspected = 0usize;
+        while inspected < bound
+            && matches!(
+                self.paused_inputs.front().map(|envelope| &envelope.command),
+                Some(Input::Submit { .. })
+            )
+        {
+            let Some(envelope) = self.paused_inputs.pop_front() else {
+                break;
+            };
+            inspected = inspected.saturating_add(1);
+            if !drained {
+                self.intake.came(self.now()?);
+                drained = true;
+            }
+            self.push_pre_drained_submit(envelope);
+        }
+        if !self.paused_inputs.is_empty() {
+            return Ok(());
+        }
+        let Some(receiver) = receiver else {
+            return Ok(());
+        };
+        while inspected < bound {
+            let Ok(mut envelope) = receiver.try_recv() else {
+                break;
+            };
+            inspected = inspected.saturating_add(1);
+            envelope._reservation.taken();
+            if !matches!(envelope.command, Input::Submit { .. }) {
+                if !drained {
+                    self.intake.came(self.now()?);
+                }
+                self.paused_inputs.push_back(envelope);
+                break;
+            }
+            if !drained {
+                self.intake.came(self.now()?);
+                drained = true;
+            }
+            self.push_pre_drained_submit(envelope);
+        }
+        Ok(())
+    }
+    fn push_pre_drained_submit(&mut self, envelope: Envelope) {
+        let bytes = u64::try_from(envelope._reservation.bytes).unwrap_or(u64::MAX);
+        self.intake.drained(bytes, 1);
+        match envelope.command {
+            Input::Submit {
+                until, response, ..
+            } if self.at >= until => {
+                answer(response, Err(Refusal::Timeout));
+            }
+            Input::Submit { until, .. } => {
+                self.waiting.push_back(until, envelope);
+            }
+            _ => {}
+        }
+    }
+    fn receive(
+        &mut self,
+        envelope: Envelope,
+        arrival: Arrival,
+        receiver: Option<&mpsc::Receiver<Envelope>>,
+    ) -> Result<(), Refusal> {
         let Envelope {
             command,
             _reservation: reservation,
@@ -4023,23 +4942,29 @@ impl<F: BlockFile + 'static> Actor<F> {
                 } else if let Some(full) = &self.log_full {
                     answer(response, Err(Refusal::Unavailable(full.clone())));
                 } else if self.replica.leader() == 0
-                    || self.pending.is_some()
+                    || (matches!(arrival, Arrival::New) && !self.waiting.is_empty())
+                    || ((self.pending.is_some() || self.next.is_some())
+                        && !self.pipelines(&namespace, &operation))
                     || self.replica.machine().bootstrap_pending()
                     || self.class_in_flight()
                 {
-                    self.waiting.push_back(
-                        until,
-                        Envelope {
-                            command: Input::Submit {
-                                namespace,
-                                operation,
-                                application,
-                                until,
-                                response,
-                            },
-                            _reservation: reservation,
+                    let envelope = Envelope {
+                        command: Input::Submit {
+                            namespace,
+                            operation,
+                            application,
+                            until,
+                            response,
                         },
-                    );
+                        _reservation: reservation,
+                    };
+                    match arrival {
+                        Arrival::New => {
+                            self.waiting.push_back(until, envelope);
+                            self.pre_drain_submits(receiver)?;
+                        }
+                        Arrival::Front => self.waiting.push_front(until, envelope),
+                    }
                 } else {
                     let context = if operation.writes() {
                         self.write_context(until)
@@ -4053,9 +4978,16 @@ impl<F: BlockFile + 'static> Actor<F> {
                             return Err(refusal);
                         }
                     };
+                    if let Err(refusal) = self.pre_drain_submits(receiver) {
+                        answer(response, Err(refusal.clone()));
+                        return Err(refusal);
+                    }
                     match self.replica.read(context.clone()) {
                         Ok(()) => {
-                            self.pending = Some(Pending {
+                            // The submits waiting now came before this barrier: they may join
+                            // this write's batch, and no later one (`Actor::drain`).
+                            self.waiting.fence();
+                            let barrier = Pending {
                                 context,
                                 term: self.replica.term(),
                                 leader: self.replica.leader(),
@@ -4064,8 +4996,16 @@ impl<F: BlockFile + 'static> Actor<F> {
                                 author: Author::Application(application),
                                 response: Some(response),
                                 phase: Phase::Barrier(Some(operation)),
+                                chained_index: None,
                                 _reservation: reservation,
-                            })
+                                batch: VecDeque::new(),
+                            };
+                            // Behind this leader's chain, it is the next batch (`pipelines`).
+                            if self.pending.is_some() {
+                                self.next = Some(barrier);
+                            } else {
+                                self.pending = Some(barrier);
+                            }
                         }
                         Err(error) => answer(response, Err(raft_error(error))),
                     }
@@ -4432,7 +5372,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         if self.replica.is_leader() && !self.slot_off() {
             match message.msg_type {
                 hyper_raft::proto::MessageType::MsgPropose => {
-                    if let [entry] = message.entries.as_slice()
+                    if let Some(entry) = message.entries.last()
                         && let Some(identity) = entry.context.get(..CONTEXT_BYTES)
                     {
                         self.forwarded.insert(from, identity.to_vec());
@@ -4551,83 +5491,164 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// The write `data`, prepared on a base older than `before`, with its base moved to `before`
     /// if no entry the leader's log holds after its base wrote a page it read or wrote; `None`
-    /// leaves it to the exact base, which refuses it at apply. The walk is over the log between
-    /// the base and `before`, which the log's own bound bounds, one entry at a time, ending at the
-    /// first conflict (replication.md, "A follower's write that read nothing written since its
-    /// base: read sets"; goal ceea4e0a).
+    /// leaves it to the exact base, which refuses it at apply.
     fn rebase(&mut self, data: &[u8], before: Point) -> Result<Option<Vec<u8>>, Refusal> {
+        Ok(self
+            .rebase_writes(&[data], before)?
+            .and_then(|mut rebased| rebased.pop()))
+    }
+    /// Atomically rebases a single write or a follower's chained batch `[E_1, ..., E_k]` onto
+    /// `before`, checking EVERY entry `E_1..=E_k`'s read and write sets against the SAME leader
+    /// log slice `(E_1.base.index + 1)..=before.index` (never using `E_j`'s chained `base.index`).
+    /// Returns `Some` only when every entry decodes a read set, preserves the sequential chain
+    /// from `E_1.base`, conflicts with no log entry in that slice, and re-encodes cleanly; returns
+    /// `None` on any conflict or mismatch so the caller leaves every entry at its stale base.
+    fn rebase_writes(
+        &mut self,
+        entries: &[&[u8]],
+        before: Point,
+    ) -> Result<Option<Vec<Vec<u8>>>, Refusal> {
         use crate::replication::readsets;
-        let Some(write) = readsets::Write::decode(data) else {
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut writes = Vec::with_capacity(entries.len());
+        for data in entries {
+            let Some(write) = readsets::Write::decode(data) else {
+                return Ok(None);
+            };
+            writes.push(write);
+        }
+        let Some(orig_base) = writes.first().map(|write| write.base) else {
             return Ok(None);
         };
-        if write.base.index >= before.index {
+        if orig_base.index >= before.index {
             return Ok(None);
+        }
+        let chain_term = writes.get(1).map(|write| write.base.term);
+        for (offset, write) in writes.iter().enumerate().skip(1) {
+            let Ok(delta) = u64::try_from(offset) else {
+                return Ok(None);
+            };
+            let Some(expected_index) = orig_base.index.checked_add(delta) else {
+                return Ok(None);
+            };
+            if write.base.index != expected_index || Some(write.base.term) != chain_term {
+                return Ok(None);
+            }
         }
         #[cfg(test)]
         if self.read_sets_off {
             return Ok(None);
         }
         #[cfg(test)]
-        if self.read_sets_unchecked {
-            self.read_sets_moved += 1;
-            return Ok(write.rebased(data, before));
-        }
-        // A leader without the closed time's table holds no write that carries a read set
-        // (`Machine::prepare_db`): its refusal leaves the write to the exact base.
-        let Ok(applied) = self.replica.machine().applied_pages() else {
-            Self::read_set_event("unknown_base", write.base, before);
-            return Ok(None);
-        };
-        let log = self.replica.core().raft.log();
-        let held = log.first_index().map_err(unavailable)?.saturating_sub(1);
-        if write.base.index < held
-            || log.term(write.base.index).map_err(unavailable)? != write.base.term
-        {
-            Self::read_set_event("unknown_base", write.base, before);
-            return Ok(None);
-        }
-        let bound = u64::try_from(crate::replication::COMMAND_BYTES).unwrap_or(u64::MAX);
-        let high = before.index.saturating_add(1);
-        let mut low = write.base.index.saturating_add(1);
-        while low < high {
-            let entries = log.slice(low, high, bound).map_err(unavailable)?;
-            let Some(last) = entries.last().map(|entry| entry.index) else {
+        let unchecked = self.read_sets_unchecked;
+        #[cfg(not(test))]
+        let unchecked = false;
+        if !unchecked {
+            // A leader without the closed time's table holds no write that carries a read set
+            // (`Machine::prepare_db`): its refusal leaves the write to the exact base.
+            let Ok(applied) = self.replica.machine().applied_pages() else {
+                Self::read_set_event("unknown_base", orig_base, before);
                 return Ok(None);
             };
-            for entry in &entries {
-                let wrote = if entry.entry_type == hyper_raft::proto::EntryType::EntryNormal {
-                    readsets::wrote(&entry.data)
-                } else {
-                    readsets::Wrote::Opaque
-                };
-                if !write.untouched_by(&wrote, &applied) {
-                    Self::read_set_event("conflict", write.base, before);
-                    #[cfg(test)]
-                    {
-                        self.read_sets_conflicts.0 = self.read_sets_conflicts.0.saturating_add(1);
-                    }
-                    return Ok(None);
-                }
+            let log = self.replica.core().raft.log();
+            let held = log.first_index().map_err(unavailable)?.saturating_sub(1);
+            if orig_base.index < held
+                || log.term(orig_base.index).map_err(unavailable)? != orig_base.term
+            {
+                Self::read_set_event("unknown_base", orig_base, before);
+                return Ok(None);
             }
-            low = last.saturating_add(1);
+            let Some(high) = before.index.checked_add(1) else {
+                return Ok(None);
+            };
+            let bound = u64::try_from(crate::replication::COMMAND_BYTES).unwrap_or(u64::MAX);
+            let mut low = orig_base.index.saturating_add(1);
+            while low < high {
+                let slice = log.slice(low, high, bound).map_err(unavailable)?;
+                let Some(last) = slice.last().map(|entry| entry.index) else {
+                    return Ok(None);
+                };
+                for entry in &slice {
+                    let wrote = if entry.entry_type == hyper_raft::proto::EntryType::EntryNormal {
+                        readsets::wrote(&entry.data)
+                    } else {
+                        readsets::Wrote::Opaque
+                    };
+                    if writes
+                        .iter()
+                        .any(|write| !write.untouched_by(&wrote, &applied))
+                    {
+                        Self::read_set_event("conflict", orig_base, before);
+                        #[cfg(test)]
+                        {
+                            self.read_sets_conflicts.0 =
+                                self.read_sets_conflicts.0.saturating_add(1);
+                        }
+                        return Ok(None);
+                    }
+                }
+                low = last.saturating_add(1);
+            }
         }
-        Self::read_set_event("rebased", write.base, before);
+        let term = self.replica.term();
+        let mut rebased = Vec::with_capacity(writes.len());
+        for (offset, (data, write)) in entries.iter().zip(&writes).enumerate() {
+            let target = if offset == 0 {
+                before
+            } else {
+                let Ok(delta) = u64::try_from(offset) else {
+                    return Ok(None);
+                };
+                let Some(index) = before.index.checked_add(delta) else {
+                    return Ok(None);
+                };
+                Point { index, term }
+            };
+            let Some(moved) = write.rebased(data, target) else {
+                return Ok(None);
+            };
+            if !matches!(crate::replication::verdict(&moved, target), Ok(Ok(()))) {
+                return Ok(None);
+            }
+            rebased.push(moved);
+        }
+        Self::read_set_event("rebased", orig_base, before);
         #[cfg(test)]
         {
-            self.read_sets_moved += 1;
+            self.read_sets_moved = self
+                .read_sets_moved
+                .saturating_add(u64::try_from(writes.len()).unwrap_or(u64::MAX));
         }
-        Ok(write.rebased(data, before))
+        Ok(Some(rebased))
     }
-    /// A member's forwarded proposal, at the leader: one write forwarded alone appends right after
-    /// `before`, the leader's last entry, so a stale base that read nothing written since moves
-    /// to it (`readsets`).
+    /// A member's forwarded proposal, at the leader: a single write or chained batch appends right
+    /// after `before`, the leader's last entry, moving atomically onto `before` only if every
+    /// entry passes read-set validation against `(E_1.base.index + 1)..=before.index` (`readsets`).
     fn rebase_forward(&mut self, message: &mut Message, before: Point) -> Result<(), Refusal> {
-        if let [entry] = message.entries.as_mut_slice()
-            && entry.entry_type == hyper_raft::proto::EntryType::EntryNormal
-            && let Ok(Err(_)) = crate::replication::verdict(&entry.data, before)
-            && let Some(data) = self.rebase(&entry.data, before)?
+        let Some(first) = message.entries.first() else {
+            return Ok(());
+        };
+        if message
+            .entries
+            .iter()
+            .any(|entry| entry.entry_type != hyper_raft::proto::EntryType::EntryNormal)
         {
-            entry.data = data;
+            return Ok(());
+        }
+        if !matches!(crate::replication::verdict(&first.data, before), Ok(Err(_))) {
+            return Ok(());
+        }
+        let slices: Vec<&[u8]> = message
+            .entries
+            .iter()
+            .map(|entry| entry.data.as_slice())
+            .collect();
+        if let Some(rebased) = self.rebase_writes(&slices, before)? {
+            for (entry, data) in message.entries.iter_mut().zip(rebased) {
+                entry.data = data;
+            }
         }
         Ok(())
     }
@@ -4712,34 +5733,39 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// Begins the next write slot if a barrier waits for one and none is held; none while this
     /// member doesn't lead, or a change of members, a hand-off or a bootstrap is under way. None
-    /// either while the leader's own write is out on the session worker: it is appended when it
-    /// comes back, which a slot begun meanwhile would not hold, so the holder would prepare on a
-    /// base that write then passes (replication.md, "the write slot": the leader appends nothing
-    /// of its own while a slot is held; "Decision (lane P6)": the worker moves where a session
-    /// runs, not when).
+    /// either while the leader's own write is out on the session worker, its first batch's or one
+    /// pipelined behind its chain (`next`): it is appended when it comes back, which a slot begun
+    /// meanwhile would not hold, so the holder would prepare on a base that write then passes
+    /// (replication.md, "the write slot": the leader appends nothing of its own while a slot is
+    /// held; "Decision (lane P6)": the worker moves where a session runs, not when).
     fn start_slot(&mut self) -> Result<(), Refusal> {
+        let ours = [self.pending.as_ref(), self.next.as_ref()];
+        let any = |of: fn(&Phase) -> bool| ours.iter().flatten().any(|ours| of(&ours.phase));
+        let running = any(|phase| matches!(phase, Phase::Running));
+        let own = any(|phase| matches!(phase, Phase::Barrier(_)));
         if !self.replica.is_leader()
             || self.slot_off()
             || self.changing.is_some()
             || self.transferring.is_some()
             || self.replica.machine().bootstrap_pending()
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| matches!(pending.phase, Phase::Running))
+            || running
         {
             return Ok(());
         }
         let log = self.replica.core().raft.log();
         let (last, commit) = (log.last_index().map_err(unavailable)?, log.committed());
-        let own = self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| matches!(pending.phase, Phase::Barrier(_)));
         if let Some((_, length)) = self.slots.start(self.at, last, commit, own) {
             self.control.meter.slot_began(length);
         }
         Ok(())
+    }
+    /// Whether a test's control has turned pipelining off.
+    fn pipelines_off(&self) -> bool {
+        #[cfg(test)]
+        let off = self.pipelines_off;
+        #[cfg(not(test))]
+        let off = false;
+        off
     }
     /// Whether a test's control has turned the write slot off.
     fn slot_off(&self) -> bool {
@@ -4872,11 +5898,22 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.publish_closed()?;
         }
         for applied in output.answers {
+            // A refused write's pages never apply, whatever its place: no batch prepares over them
+            // again, and one out that read them is decided as read over pages that never stood.
+            if applied.result.is_err() {
+                self.chain = None;
+                self.refused = self.refused.max(applied.index);
+            }
+            if let Some(before) = applied.index.checked_sub(1) {
+                self.advance_answered(before)?;
+            }
             let matches = self
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.context == applied.context);
             if matches && let Some(mut pending) = self.pending.take() {
+                let batch = std::mem::take(&mut pending.batch);
+                let next_index = applied.index.checked_add(1);
                 let result = match pending.phase {
                     // The write's own token: its entry's index and time (`tokens`).
                     Phase::Proposed(value) => applied.result.map(|()| Answered {
@@ -4886,13 +5923,30 @@ impl<F: BlockFile + 'static> Actor<F> {
                             index: applied.index,
                         }),
                     }),
+                    Phase::RefusedChained => match applied.result {
+                        Ok(()) => {
+                            return Err(fenced(
+                                "a batch's chained write applied after a write before it was refused",
+                            ));
+                        }
+                        Err(refusal) => Err(refusal),
+                    },
                     // Answered on the commit: the apply must decide as the log did.
+                    // Its batch goes on behind it as any batch does.
                     Phase::Answered { result: given, .. } => {
                         if given.is_ok() != applied.result.is_ok() {
                             return Err(fenced(
                                 "a follower's answer on the commit differs from its write's apply",
                             ));
                         }
+                        self.pending = Pending::next(
+                            pending.term,
+                            pending.leader,
+                            pending.namespace,
+                            batch,
+                            applied.result.is_ok(),
+                            next_index,
+                        )?;
                         continue;
                     }
                     Phase::Barrier(_) | Phase::Running => {
@@ -4934,27 +5988,59 @@ impl<F: BlockFile + 'static> Actor<F> {
                         Err(_) => {}
                     }
                 }
+                let applied = result.is_ok();
                 if let Some(response) = pending.response.take() {
                     answer(response, result);
                 }
+                self.pending = Pending::next(
+                    pending.term,
+                    pending.leader,
+                    pending.namespace,
+                    batch,
+                    applied,
+                    next_index,
+                )?;
             }
         }
+        // The chain kept to what the applies left, `next` in `pending`'s place if it ended, before
+        // a read barrier lets a write go on: each barrier finds the write it is for where it is.
+        self.settle_chain();
         for (context, _) in output.reads {
             if self.pending.as_ref().is_some_and(|p| p.context == context) {
                 self.prepare()?;
+            } else if self
+                .next
+                .as_ref()
+                .is_some_and(|next| next.context == context)
+            {
+                self.prepare_next()?;
             } else if self.changing.as_ref().is_some_and(|c| c.context == context) {
                 self.propose_change();
             }
         }
+        // A displaced entry takes every entry after it with it: its write and the batch's writes
+        // behind it end unapplied.
         for entry in output.displaced {
-            if self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.context == entry.context)
-                && let Some(mut pending) = self.pending.take()
-                && let Some(response) = pending.response.take()
+            let Some(pending) = self.pending.as_mut() else {
+                continue;
+            };
+            if pending.context == entry.context {
+                if let Some(mut pending) = self.pending.take() {
+                    if let Some(response) = pending.response.take() {
+                        answer(response, Err(unknown()));
+                    }
+                    for staged in pending.batch {
+                        staged.end(voided());
+                    }
+                }
+            } else if let Some(at) = pending
+                .batch
+                .iter()
+                .position(|staged| staged.context == entry.context)
             {
-                answer(response, Err(unknown()));
+                for staged in pending.batch.split_off(at) {
+                    staged.end(voided());
+                }
             }
         }
         // The heartbeats unanswered at which the core takes a peer for lost: an election timeout's.
@@ -4970,11 +6056,19 @@ impl<F: BlockFile + 'static> Actor<F> {
         )
         .unwrap_or(u64::MAX);
         let wire = self.control.wire.load(Ordering::Acquire);
+        // A record the core built before a rebound lowered the wire leaves under the bound it was
+        // built to; what it builds after is held to the wire (`built`).
+        let bound = wire.max(self.built);
         let egress = super::drain::Egress::from_code(self.control.egress.load(Ordering::Acquire));
         // The members a shed record was for: told to the core as unreachable, as etcd's
         // transport reports a peer whose stream dropped a message (QB.2).
         let mut unreachable: Vec<u64> = Vec::new();
         let mut outgoing = locked(&self.control.outgoing)?;
+        let path_now = if output.messages.is_empty() {
+            0
+        } else {
+            self.control.now()?
+        };
         let any = !output.messages.is_empty();
         for message in output.messages {
             // A record the core passes on for a peer (a follower sends a read or a proposal a peer
@@ -4989,7 +6083,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.pace.sent(&message, now, lost);
             let mut bytes = Vec::new();
             message.encode(&mut bytes);
-            api::bound("replica outgoing record", bytes.len(), wire)?;
+            api::bound("replica outgoing record", bytes.len(), bound)?;
             // QB.2's shed: the oldest records raft sends again go until the new one fits the
             // bound, each counted, as over a lossy link; a record it sends once is never shed.
             if matches!(egress, super::drain::Egress::Shed) {
@@ -5013,6 +6107,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                         .bytes
                         .checked_sub(oldest.outbound.bytes.len())
                         .ok_or_else(|| fenced("outgoing accounting underflow"))?;
+                    outgoing.shed_one(oldest.outbound.to, path_now);
                     outgoing.shed = outgoing.shed.saturating_add(1);
                     outgoing.owed = true;
                     if !unreachable.contains(&oldest.outbound.to) {
@@ -5047,6 +6142,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 }
             }
             outgoing.bytes = total;
+            outgoing.enqueued(message.to, path_now);
             outgoing.messages.push_back(Queued {
                 outbound: Outbound {
                     to: message.to,
@@ -5071,6 +6167,16 @@ impl<F: BlockFile + 'static> Actor<F> {
         if any {
             self.control.listened();
         }
+        // Neither the core nor its durable shell holds a record built before the wire's last
+        // rebound: each from here on is held to the wire. The shell holds a member's records
+        // behind its log's writes out (hyper-raft's I1: a follower's, and a leader's while its
+        // term is not durable) and a stall's refused writes.
+        if self.replica.core().raft.messages().is_empty()
+            && self.replica.in_flight() == 0
+            && !self.replica.is_stalled()
+        {
+            self.built = wire;
+        }
         Ok(())
     }
     /// The replicated class at a follower (replication.md, "A write made at a follower is answered
@@ -5084,66 +6190,99 @@ impl<F: BlockFile + 'static> Actor<F> {
         if raft.config().fates.is_none() || self.replica.is_leader() {
             return;
         }
-        let Some(pending) = self.pending.as_ref() else {
-            return;
-        };
-        if !matches!(pending.phase, Phase::Proposed(_)) {
-            return;
-        }
-        let log = raft.log();
-        let committed = log.committed();
-        let Some(entry) = log
-            .unstable()
-            .entries()
-            .iter()
-            .take_while(|entry| entry.index <= committed)
-            .find(|entry| entry.context == pending.context)
-        else {
-            return;
-        };
-        // An entry whose predecessor's term this member no longer has is answered at its apply.
-        let Some(before) = entry.index.checked_sub(1).and_then(|index| {
-            Some(Point {
-                index,
-                term: log.term(index).ok()?,
-            })
-        }) else {
-            return;
-        };
-        let index = entry.index;
-        // The entry's stamp: a lower bound of the time its apply gives it, which is the larger of
-        // the stamp and one past its predecessor's (`closed::next`).
-        let stamp = crate::replication::closed::open(&entry.data)
-            .ok()
-            .and_then(|(stamp, _)| stamp);
-        let result = match crate::replication::verdict(&entry.data, before) {
-            Ok(result) => result,
-            // A malformed entry fences at its apply, which answers.
-            Err(_) => return,
-        };
         let Some(mut pending) = self.pending.take() else {
             return;
         };
-        if let Phase::Proposed(value) = std::mem::replace(
-            &mut pending.phase,
-            Phase::Answered {
-                result: result.clone(),
-                index,
-            },
-        ) && let Some(response) = pending.response.take()
+        let log = raft.log();
+        let committed = log.committed();
+        let unstable = log.unstable().entries();
+        let committed_verdict = |context: &[u8]| {
+            let entry = unstable
+                .iter()
+                .take_while(|entry| entry.index <= committed)
+                .find(|entry| entry.context == context)?;
+            // An entry whose predecessor's term this member no longer has is answered at its apply.
+            let before = entry.index.checked_sub(1).and_then(|index| {
+                Some(Point {
+                    index,
+                    term: log.term(index).ok()?,
+                })
+            })?;
+            // The entry's stamp: a lower bound of the time its apply gives it, which is the larger
+            // of the stamp and one past its predecessor's (`closed::next`).
+            let stamp = crate::replication::closed::open(&entry.data)
+                .ok()
+                .and_then(|(stamp, _)| stamp);
+            // A malformed entry fences at its apply, which answers.
+            let result = crate::replication::verdict(&entry.data, before).ok()?;
+            Some((entry.index, stamp, result))
+        };
+        if matches!(pending.phase, Phase::Proposed(_))
+            && let Some((index, stamp, result)) = committed_verdict(&pending.context)
+            && let Phase::Proposed(value) = std::mem::replace(
+                &mut pending.phase,
+                Phase::Answered {
+                    result: result.clone(),
+                    index,
+                },
+            )
         {
-            // The write's own token (`tokens`): its index, and its stamp for its time. A read with
-            // it here waits for this member to apply the entry.
-            answer(
-                response,
-                result.map(|()| Answered {
-                    answer: value,
-                    token: Some(Token {
-                        micros: stamp.unwrap_or(0),
-                        index,
+            pending.chained_index = None;
+            if let Some(response) = pending.response.take() {
+                // The write's own token (`tokens`): its index, and its stamp for its time. A read
+                // with it here waits for this member to apply the entry.
+                answer(
+                    response,
+                    result.map(|()| Answered {
+                        answer: value,
+                        token: Some(Token {
+                            micros: stamp.unwrap_or(0),
+                            index,
+                        }),
                     }),
-                }),
-            );
+                );
+            }
+        }
+        if let Phase::Answered { result: head, .. } = &pending.phase {
+            let mut all_ok = head.is_ok();
+            for staged in &mut pending.batch {
+                match &staged.state {
+                    Staging::Answered { result, .. } => {
+                        all_ok &= result.is_ok();
+                    }
+                    Staging::Held(_) => {}
+                    Staging::Proposed(_) => {
+                        let Some((index, stamp, result)) = committed_verdict(&staged.context)
+                        else {
+                            break;
+                        };
+                        if !all_ok && result.is_ok() {
+                            break;
+                        }
+                        all_ok &= result.is_ok();
+                        if let Staging::Proposed(value) = std::mem::replace(
+                            &mut staged.state,
+                            Staging::Answered {
+                                result: result.clone(),
+                                index,
+                            },
+                        ) && let Some(response) = staged.response.take()
+                        {
+                            answer(
+                                response,
+                                result.map(|()| Answered {
+                                    answer: value,
+                                    token: Some(Token {
+                                        micros: stamp.unwrap_or(0),
+                                        index,
+                                    }),
+                                }),
+                            );
+                        }
+                    }
+                    Staging::Running => break,
+                }
+            }
         }
         self.pending = Some(pending);
     }
@@ -5189,12 +6328,27 @@ impl<F: BlockFile + 'static> Actor<F> {
         {
             return Ok(());
         }
-        let context = self.read_context()?;
-        self.replica.read(context).map_err(raft_error)?;
-        // The read waits in the core for a drive, and this step's one drive is behind it: the
-        // owner drives again at once, not at its next wake (CP-T1.8, lane V16).
-        self.driving = true;
+        self.send_slot_close()?;
         Ok(())
+    }
+    /// Sends a barrier marked a read's ([`READ_BARRIER`]), which ends the write slot this member
+    /// holds at its leader at once (`Slots::pass`): whether it was sent. A read the core drops
+    /// (its budget, its stall, its reads' bound) leaves the slot's bound its write's deadline, as
+    /// a lost close does (lane V14), so only a fenced core's error ends the step. One sent waits
+    /// in the core for a drive, and this step's one drive is behind it: the owner drives again at
+    /// once, so it leaves now, not at the next wake (CP-T1.8, lane V16).
+    fn send_slot_close(&mut self) -> Result<bool, Refusal> {
+        let context = self.read_context()?;
+        if let Err(error) = self.replica.read(context) {
+            let refusal = raft_error(error);
+            if matches!(refusal, Refusal::Fenced(_)) {
+                return Err(refusal);
+            }
+            tracing::debug!(target: "amphora.replication", event = "replication.slot_close_dropped", ?refusal, "a close of a follower's write slot was not sent; the slot ends by its write's deadline");
+            return Ok(false);
+        }
+        self.driving = true;
+        Ok(true)
     }
     /// Sends a close right behind the forward a follower just proposed: a barrier marked a read's
     /// ([`READ_BARRIER`]), which the leader steps at once and takes as the end of a slot its
@@ -5202,24 +6356,10 @@ impl<F: BlockFile + 'static> Actor<F> {
     /// same ordered link, so a forward lost on the way leaves its slot, and the leader's other
     /// writes, waiting no longer than this close takes to arrive (CP-T1.8, lane V18; before it, the
     /// slot held to its write's stated deadline, or the host's detector). The forward's write stays
-    /// this member's to answer; the close's own read state matches nothing here and is dropped. A
-    /// read the core drops leaves the bound the deadline's, so only a fenced core's error ends
-    /// the step.
+    /// this member's to answer; the close's own read state matches nothing here and is dropped
+    /// (`send_slot_close`).
     fn close_behind(&mut self) -> Result<(), Refusal> {
-        let context = self.read_context()?;
-        if let Err(error) = self.replica.read(context) {
-            let refusal = raft_error(error);
-            if matches!(refusal, Refusal::Fenced(_)) {
-                return Err(refusal);
-            }
-            tracing::debug!(target: "amphora.replication", event = "replication.close_behind_dropped", ?refusal, "a close behind a follower's forward was not sent; the forward's slot ends by its deadline");
-            return Ok(());
-        }
-        // The forward and its close wait in the core past the step's one drive: the owner drives
-        // again at once, so both leave now, not at the next wake (`close`, lane V16).
-        self.driving = true;
-        self.behind = true;
-        Ok(())
+        self.send_slot_close().map(|_| ())
     }
     fn bootstrap(&mut self) -> Result<(), Refusal> {
         if !self.replica.machine().bootstrap_pending() || self.pending.is_some() {
@@ -5267,7 +6407,9 @@ impl<F: BlockFile + 'static> Actor<F> {
             author: Author::Owner,
             response: None,
             phase: Phase::Barrier(None),
+            chained_index: None,
             _reservation: Reservation::none(&self.control.room),
+            batch: VecDeque::new(),
         });
         Ok(())
     }
@@ -5442,7 +6584,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                 Mutex::new(Some(call)),
                 AnswerMax::<()>::fixed().get(),
             ))),
+            chained_index: None,
             _reservation: Reservation::none(&self.control.room),
+            batch: VecDeque::new(),
         });
         self.floor_inflight = true;
         Ok(())
@@ -5462,10 +6606,21 @@ impl<F: BlockFile + 'static> Actor<F> {
     fn propose(&mut self, context: &[u8], bytes: Vec<u8>) -> Result<(), Refusal> {
         self.propose_stamped(context, crate::replication::closed::stamp(0, &bytes))
     }
-    /// Proposes `stamped`, an entry `closed::stamp` made, its stamp written now: the copy was
-    /// made before, where the write was prepared, so this step's work does not grow with the
-    /// entry (CP-T1.13).
-    fn propose_stamped(&mut self, context: &[u8], mut stamped: Vec<u8>) -> Result<(), Refusal> {
+    /// Proposes `stamped`, an entry `closed::stamp` made, alone, after the log's last entry.
+    fn propose_stamped(&mut self, context: &[u8], stamped: Vec<u8>) -> Result<(), Refusal> {
+        let entry = self.stamped(context.len(), stamped, None)?;
+        self.propose_entries(vec![(context.to_vec(), entry)])
+    }
+    /// `stamped`, an entry `closed::stamp` made, ready to propose with `context_len` context bytes
+    /// right after `after`: the log's last entry if none, or the entry proposed before it in its
+    /// batch. It is held to the entry's bound and its stamp written now: the copy was made before,
+    /// where the write was prepared, so this step's work does not grow with the entry (CP-T1.13).
+    fn stamped(
+        &mut self,
+        context_len: usize,
+        mut stamped: Vec<u8>,
+        after: Option<Point>,
+    ) -> Result<Vec<u8>, Refusal> {
         let entry = stamped
             .len()
             .checked_sub(crate::replication::closed::STAMP_BYTES)
@@ -5473,7 +6628,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         api::bound(
             "replication log entry",
             entry,
-            self.entry_room(context.len())?,
+            self.entry_room(context_len)?,
         )?;
         // The receive rule (Kulkarni et al., OPODIS 2014): past every stamp a step carried in.
         let observed = self.control.observed.load(Ordering::Acquire);
@@ -5485,11 +6640,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         // round after round while followers write (the persisted class's longest, its commit
         // waiting on a quorum's flush).
         if self.replica.is_leader() {
-            let log = self.replica.core().raft.log();
-            let last = log.last_index().map_err(unavailable)?;
-            let before = Point {
-                index: last,
-                term: log.term(last).map_err(unavailable)?,
+            let before = match after {
+                Some(after) => after,
+                None => self.last_point()?,
             };
             #[cfg(test)]
             let conflicts = self.read_sets_conflicts.0;
@@ -5504,9 +6657,15 @@ impl<F: BlockFile + 'static> Actor<F> {
                 self.read_sets_conflicts.1 = self.read_sets_conflicts.1.saturating_add(own);
             }
         }
-        self.replica
-            .propose(context.to_vec(), stamped)
-            .map_err(raft_error)?;
+        Ok(stamped)
+    }
+    /// Proposes `entries`, each a context and the entry `stamped` made for it, in their order, as
+    /// one message (`Replica::propose_batch`): the log appends them all at consecutive indexes and
+    /// writes them in one flush, or appends none. Each follower is sent them in appends held to
+    /// the core's page and entries per message, one append where its window holds them all
+    /// (`decide` holds a batch to that room, [`BatchRoom`]).
+    fn propose_entries(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), Refusal> {
+        self.replica.propose_batch(entries).map_err(raft_error)?;
         // A proposal made after this step's drive (a worker's session decided, `Actor::decide`)
         // is the next drive's work: the owner steps again at once to send its append and write
         // it, never waiting for its next tick or input (CP-T1.13).
@@ -5582,8 +6741,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             && !self.replica.is_leader()
             && (self.replica.term(), self.replica.leader()) == lead
         {
-            let context = self.read_context()?;
-            self.replica.read(context).map_err(raft_error)?;
+            self.send_slot_close()?;
         }
         Ok(())
     }
@@ -5723,24 +6881,13 @@ impl<F: BlockFile + 'static> Actor<F> {
         // The claim is checked at the base the session prepares at (nothing applies between),
         // and its refusal is its caller's answer, counted under its reason: never the poison rule
         // below, which is for a compaction's own failures.
-        if let Some(application) = &claim {
-            let checked = self.replica.machine_mut().read_db(|db| {
-                super::application::claim_refused(db, application.as_ref(), &operation)
-            });
-            let refusal = match checked {
-                Ok(None) => None,
-                Ok(Some(refused)) => {
-                    floor_refused(&self.control, refused.reason, &refused.refusal);
-                    Some(refused.refusal)
-                }
-                Err(refusal) => Some(refusal),
-            };
-            if let Some(refusal) = refusal {
-                if let Some(response) = pending.response.take() {
-                    answer(response, Err(refusal));
-                }
-                return Ok(());
+        if let Some(application) = &claim
+            && let Some(refusal) = self.claim_refused(application.as_ref(), &operation)
+        {
+            if let Some(response) = pending.response.take() {
+                answer(response, Err(refusal));
             }
+            return Ok(());
         }
         let prepared = if let Operation::Mutation(Mutation::CompactStep { before, .. }) = &operation
         {
@@ -5755,7 +6902,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             // P6)").
             return self.hand_off(pending, operation, claim);
         } else {
-            let clock = Arc::clone(&self.clock);
+            let (clock, control) = (Arc::clone(&self.clock), Arc::clone(&self.control));
             self.replica.machine_mut().prepare_db(|db| {
                 run_session(
                     db,
@@ -5764,6 +6911,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                     claim.as_ref(),
                     pending.until,
                     clock,
+                    &control,
                 )
             })
         };
@@ -5775,7 +6923,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         if bounded && let Err(Refusal::Fenced(reason)) = &prepared {
             return Err(fenced(reason));
         }
-        let ran = prepared.map(|(prepared, answer)| (encoded(&prepared), answer));
+        let ran = prepared.and_then(|(prepared, answer)| Ok((encoded(&prepared)?, answer)));
         self.settle(pending, ran, false, writes)
     }
     /// Hands a caller's session to the session worker, lent the database's write lock: this
@@ -5787,71 +6935,927 @@ impl<F: BlockFile + 'static> Actor<F> {
         operation: Operation,
         claim: Option<Option<crate::database::Application>>,
     ) -> Result<(), Refusal> {
+        match self.hand_batch(&mut pending, operation, claim) {
+            Ok(true) => {
+                self.replica.hold_apply(true);
+                pending.phase = Phase::Running;
+                self.pending = Some(pending);
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            // Nothing was proposed for it or the writes it took: each is a known outcome, the
+            // refusal that ends the owner.
+            Err(refusal) => {
+                if let Some(response) = pending.response.take() {
+                    answer(response, Err(refusal.clone()));
+                }
+                for staged in std::mem::take(&mut pending.batch) {
+                    staged.end(refusal.clone());
+                }
+                Err(refusal)
+            }
+        }
+    }
+    /// `hand_off`'s batch, `pending`'s and the writes it takes, handed to the worker: false if
+    /// none was, `pending` answered.
+    fn hand_batch(
+        &mut self,
+        pending: &mut Pending,
+        operation: Operation,
+        claim: Option<Option<crate::database::Application>>,
+    ) -> Result<bool, Refusal> {
         // A restart due and ready runs before the write lock is lent, as after a session run
         // inline; none runs while the session is out (CP-T1.13, lane P15's trace).
         self.flush()?;
-        let base = match self.replica.machine().session_base() {
-            Ok(base) => base,
-            Err(refusal) => {
-                if let Some(response) = pending.response.take() {
-                    answer(response, Err(refusal));
+        // A batch extending this leader's chain prepares at its tip, over its pages; any other at
+        // the applied point.
+        let (base, laid) = match self.extending() {
+            Some(chain) => (chain.tip.clone(), Some(chain.pages())),
+            None => match self.replica.machine().session_base() {
+                Ok(base) => (base, None),
+                Err(refusal) => {
+                    if let Some(response) = pending.response.take() {
+                        answer(response, Err(refusal));
+                    }
+                    return Ok(false);
                 }
+            },
+        };
+        let writes = operation.writes();
+        let mut jobs = vec![(operation, claim, pending.until)];
+        let room = self.batch_room()?;
+        if writes && self.batches(pending)? {
+            self.drain(pending, &mut jobs, room.entries)?;
+        }
+        let (namespace, term, clock) = (
+            pending.namespace.clone(),
+            pending.term,
+            Arc::clone(&self.clock),
+        );
+        let batch = Batch {
+            base,
+            laid,
+            applied: self.replica.applied().index,
+            term,
+            namespace,
+            clock,
+            room,
+            control: Arc::clone(&self.control),
+        };
+        self.sessions
+            .hand(Box::new(move |db: &mut Db| run_batch(db, &batch, jobs)))?;
+        Ok(true)
+    }
+    /// The room one proposal of a batch has now ([`BatchRoom`]): the core's page within the wire
+    /// record's bound as `rebound` last set it, less a record's own bytes, so an append of the
+    /// batch's entries is never past what `release` sends; the entries an append carries and the
+    /// log may still hold not yet durable, which under the replicated class holds entries applied
+    /// before they are durable; what the log may still hold uncommitted; and what the replica's
+    /// budget may still reserve, less the pages a chain this batch extends holds (`Chain::bytes`),
+    /// and of that a share for each copy the batch's data is held in behind the chain
+    /// (`CHAIN_COPIES`), so its entries and the pages it lays fit the budget together.
+    fn batch_room(&mut self) -> Result<BatchRoom, Refusal> {
+        let wire = self.control.wire.load(Ordering::Acquire);
+        let raft = &self.replica.core().raft;
+        let config = raft.config();
+        let page = usize::try_from(config.max_size_per_msg)
+            .unwrap_or(usize::MAX)
+            .min(wire.saturating_sub(RECORD_BYTES));
+        let unstable = raft.log().unstable().entries().len();
+        let entries = config
+            .limits
+            .entries_per_message
+            .min(config.limits.unstable_entries.saturating_sub(unstable));
+        let uncommitted = match config.max_uncommitted_size {
+            u64::MAX => usize::MAX,
+            bound => usize::try_from(bound)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(raft.uncommitted_bytes()),
+        };
+        let held = self.extending().map(Chain::bytes);
+        let alone = held.is_none();
+        let budget = hyper_durable::Budget::room(self.replica.budget_mut()).unwrap_or(usize::MAX);
+        let budget = match held {
+            None => budget,
+            Some(held) => budget
+                .saturating_sub(held)
+                .checked_div(CHAIN_COPIES)
+                .unwrap_or(0),
+        };
+        Ok(BatchRoom {
+            page,
+            entries,
+            uncommitted,
+            budget,
+            alone,
+        })
+    }
+    /// Whether the writes waiting behind the one this owner hands off may join it in one batch
+    /// (replication.md, "Decision (C4)"): on a leader holding no member's write slot, or on a
+    /// follower that completed its leader-granted write-slot barrier (`stated_deadline`), with no
+    /// seed, class, member change or transfer under way, and its log applied to its end, or ending
+    /// at the tip of the chain the batch extends, so each write's chained base is the entry
+    /// before it in the log.
+    fn batches(&self, pending: &Pending) -> Result<bool, Refusal> {
+        let role_allows = if self.replica.is_leader() {
+            !self.slots.holds()
+        } else {
+            self.replica.leader() != 0 && stated_deadline(&pending.context).is_some()
+        };
+        let last = self.last_point()?;
+        let at_end = match self.extending() {
+            Some(chain) => chain.tip.point() == last,
+            None => last.index == self.replica.applied().index,
+        };
+        Ok(role_allows
+            && !self.replica.machine().bootstrap_pending()
+            && !self.class_in_flight()
+            && self.changing.is_none()
+            && self.transferring.is_none()
+            && at_end)
+    }
+    /// The chain a batch handed or decided now extends: this leader's, while `pending` holds its
+    /// first write (`Chain`).
+    fn extending(&self) -> Option<&Chain> {
+        self.chain.as_ref().filter(|_| self.pending.is_some())
+    }
+    /// Whether a caller's `operation` in `namespace` may start its batch while this leader's
+    /// chain is in flight (replication.md, "Pipelined leader batches"): a write to the chain's
+    /// namespace, no batch already past it, this member leading the chain's term with no write
+    /// slot, turn, seed, class, member change or transfer under way, the log ending at the
+    /// chain's tip, and room for one more entry behind it. The bounds are the batch's room and
+    /// the waiting line's, never a picked depth.
+    fn pipelines(&mut self, namespace: &str, operation: &Operation) -> bool {
+        self.joins_chain(namespace, operation) && self.chain_room()
+    }
+    /// Whether this leader's own log has a write in flight or unstable entries waiting to flush:
+    /// while busy, arriving submits wait in `self.waiting` so they coalesce into one batch when
+    /// the flush completes (`Bell::ring` -> `drive()`, W3D-3a).
+    fn leader_log_busy(&self) -> bool {
+        self.replica.in_flight() > 0
+            || !self
+                .replica
+                .core()
+                .raft
+                .log()
+                .unstable()
+                .entries()
+                .is_empty()
+    }
+    /// `pipelines` but for the chain's room.
+    fn joins_chain(&self, namespace: &str, operation: &Operation) -> bool {
+        let Some(chain) = self.extending() else {
+            return false;
+        };
+        !self.pipelines_off()
+            && self.next.is_none()
+            && !self.leader_log_busy()
+            && chain.namespace == namespace
+            && chain.term == self.replica.term()
+            && self.replica.is_leader()
+            && operation.writes()
+            && !matches!(operation, Operation::Mutation(Mutation::CompactStep { .. }))
+            && !self.slots.holds()
+            && !self.slots.turn()
+            && !self.replica.machine().bootstrap_pending()
+            && !self.class_in_flight()
+            && self.changing.is_none()
+            && self.transferring.is_none()
+            && self
+                .last_point()
+                .is_ok_and(|last| last == chain.tip.point())
+    }
+    /// Whether one more entry that writes fits behind the chain ([`BatchRoom`], never alone): the
+    /// fewest bytes the stamped entry of a write prepared at the chain's tip takes (`encoded`,
+    /// `Prepared::min_encoded_len`), so a call never starts where no write of it could fit.
+    fn chain_room(&mut self) -> bool {
+        let Some(least) = self.extending().map(|chain| {
+            crate::replication::closed::STAMP_BYTES
+                .saturating_add(crate::replication::Prepared::min_encoded_len(&chain.tip))
+        }) else {
+            return false;
+        };
+        self.batch_room()
+            .is_ok_and(|room| room.takes(Taken::default(), CONTEXT_BYTES, least).is_some())
+    }
+    /// Whether the first submit waiting may start its batch behind this leader's chain.
+    fn front_pipelines(&mut self) -> bool {
+        let joins = match self.waiting.front() {
+            Some(Envelope {
+                command:
+                    Input::Submit {
+                        namespace,
+                        operation,
+                        ..
+                    },
+                ..
+            }) => self.joins_chain(namespace, operation),
+            _ => false,
+        };
+        joins && self.chain_room()
+    }
+    /// The batch past the chain (`next`), its own barrier passed: handed to the session worker at
+    /// the chain's tip, over its pages, if the chain still stands as its barrier was asked;
+    /// otherwise back to wait in line, its operation unspent.
+    fn prepare_next(&mut self) -> Result<(), Refusal> {
+        let Some(mut next) = self.next.take() else {
+            return Ok(());
+        };
+        let operation = match std::mem::replace(&mut next.phase, Phase::Running) {
+            Phase::Barrier(Some(operation)) => operation,
+            other => {
+                next.phase = other;
+                self.next = Some(next);
                 return Ok(());
             }
         };
-        let (namespace, until, clock) = (
-            pending.namespace.clone(),
-            pending.until,
-            Arc::clone(&self.clock),
-        );
-        self.sessions.hand(Box::new(move |db: &mut Db| {
-            let ran = crate::replication::prepare_at(db, &base, |db| {
-                run_session(db, &operation, &namespace, claim.as_ref(), until, clock)
-            })
-            .map(|(prepared, answer)| (encoded(&prepared), answer));
-            (ran, operation)
-        }))?;
-        self.replica.hold_apply(true);
-        pending.phase = Phase::Running;
-        self.pending = Some(pending);
-        Ok(())
+        if self.at >= next.until {
+            if let Some(response) = next.response.take() {
+                answer(response, Err(Refusal::Timeout));
+            }
+            return Ok(());
+        }
+        if next.term != self.replica.term()
+            || next.leader != self.replica.leader()
+            || !self.pipelines(&next.namespace, &operation)
+        {
+            next.phase = Phase::Barrier(Some(operation));
+            self.requeue(next);
+            return Ok(());
+        }
+        let Author::Application(application) = &next.author else {
+            return Err(fenced("an owner's session waited behind a leader's chain"));
+        };
+        let claim = Some(application.clone());
+        if let Some(application) = &claim
+            && let Some(refusal) = self.claim_refused(application.as_ref(), &operation)
+        {
+            if let Some(response) = next.response.take() {
+                answer(response, Err(refusal));
+            }
+            return Ok(());
+        }
+        match self.hand_batch(&mut next, operation, claim) {
+            Ok(true) => {
+                self.replica.hold_apply(true);
+                self.next = Some(next);
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(refusal) => {
+                if let Some(response) = next.response.take() {
+                    answer(response, Err(refusal.clone()));
+                }
+                for staged in std::mem::take(&mut next.batch) {
+                    staged.end(refusal.clone());
+                }
+                Err(refusal)
+            }
+        }
+    }
+    /// Keeps the chain to what it states (`Chain`), once `pending` or the lead moved: the pages
+    /// of batches applied are dropped; the chain ends with its first write or this leader's
+    /// term; and once `pending` ends, `next` takes its place. A `next` at its barrier past its
+    /// deadline is answered.
+    fn settle_chain(&mut self) {
+        let applied = self.replica.applied().index;
+        let stands = self.pending.is_some() && self.replica.is_leader();
+        let term = self.replica.term();
+        let keep = self
+            .chain
+            .as_ref()
+            .filter(|chain| stands && chain.term == term)
+            .is_some_and(|chain| self.last_point().ok() == Some(chain.tip.point()));
+        if keep && let Some(chain) = &mut self.chain {
+            while chain.laid.front().is_some_and(|laid| laid.last <= applied) {
+                chain.laid.pop_front();
+            }
+        } else {
+            self.chain = None;
+        }
+        if let Some(next) = &mut self.next
+            && matches!(next.phase, Phase::Barrier(_))
+            && self.at >= next.until
+        {
+            if let Some(response) = next.response.take() {
+                answer(response, Err(Refusal::Timeout));
+            }
+            self.next = None;
+        }
+        // Promoted, it is driven at once, as any write that takes `pending`'s place.
+        if self.pending.is_none() && self.next.is_some() {
+            self.pending = self.next.take();
+            self.driving = true;
+        }
+    }
+    /// Takes the writes waiting behind `pending` into its batch, in their order of arrival, up to
+    /// the first that can't join it: one that came after `pending`'s read barrier was asked for,
+    /// or anything but a caller's write to the same namespace, or a compaction. So each write in
+    /// the batch crossed a barrier asked for after it came, as a write of its own does: what it
+    /// reads at the batch's base is the group's state at some point after it came, never a
+    /// deposed leader's. Its bound is the waiting line's (`command_bound`), each entry's the log's
+    /// (`entry_room`, at its proposal), their entries' their proposal's room ([`BatchRoom`]: no more
+    /// writes than its `entries`, and their bytes held to it by `run_batch` and `decide`), and
+    /// their memory their admissions'. Each joins with its own request identity, its claim checked
+    /// at the batch's base as the first's was; one refused or past its deadline is answered, and the
+    /// rest go on.
+    fn drain(
+        &mut self,
+        pending: &mut Pending,
+        jobs: &mut Vec<Job>,
+        entries: usize,
+    ) -> Result<(), Refusal> {
+        loop {
+            let joins = jobs.len() < entries
+                && match self.waiting.fenced_front() {
+                    Some(Envelope {
+                        command:
+                            Input::Submit {
+                                namespace,
+                                operation,
+                                ..
+                            },
+                        ..
+                    }) => {
+                        *namespace == pending.namespace
+                            && operation.writes()
+                            && !matches!(
+                                operation,
+                                Operation::Mutation(Mutation::CompactStep { .. })
+                            )
+                    }
+                    _ => false,
+                };
+            if !joins {
+                return Ok(());
+            }
+            let Some(Envelope {
+                command:
+                    Input::Submit {
+                        operation,
+                        application,
+                        until,
+                        response,
+                        ..
+                    },
+                _reservation,
+            }) = self.waiting.pop_front()
+            else {
+                return Ok(());
+            };
+            if self.at >= until {
+                answer(response, Err(Refusal::Timeout));
+                continue;
+            }
+            if let Some(refusal) = self.claim_refused(application.as_ref(), &operation) {
+                answer(response, Err(refusal));
+                continue;
+            }
+            jobs.push((operation, Some(application.clone()), until));
+            #[cfg(test)]
+            {
+                self.batched = self.batched.saturating_add(1);
+            }
+            // Context identity is assigned in `decide` only when an entry is actually proposed so
+            // `self.serial` advances in exact step with proposed entries and `close_behind()`'s
+            // serial immediately follows the batch's last proposed entry (`follows`).
+            pending.batch.push_back(Staged {
+                context: Vec::new(),
+                until,
+                application,
+                response: Some(response),
+                state: Staging::Running,
+                _reservation,
+            });
+        }
+    }
+    /// Why a caller's `operation` may not run under its handle's claim (`application`), checked
+    /// at the base its session prepares at, nothing applying between: counted under its reason
+    /// (replication.md, "Writers").
+    fn claim_refused(
+        &mut self,
+        application: Option<&crate::database::Application>,
+        operation: &Operation,
+    ) -> Option<Refusal> {
+        let checked = self
+            .replica
+            .machine_mut()
+            .read_db(|db| super::application::claim_refused(db, application, operation));
+        match checked {
+            Ok(None) => None,
+            Ok(Some(refused)) => {
+                floor_refused(&self.control, refused.reason, &refused.refusal);
+                Some(refused.refusal)
+            }
+            Err(refusal) => Some(refusal),
+        }
     }
     /// Decides the write whose session came back from the worker, once this step's drive applied
     /// what committed while it ran: proposed if this member keeps the lead it had in the write's
     /// term. If the lead moved, nothing was proposed for it: data waits for the next lead, as a
     /// write whose lead moved before its preparation does (`requeue`), and a call, its closure
     /// spent, is refused `NotLeader`, a known outcome, never run again (CP-T1.13).
+    ///
+    /// A batch (replication.md, "Decision (C4)") is walked in its order, its entries proposed as
+    /// one message once the walk ends, so the log flushes and sends them together, all or none
+    /// (`propose_entries`). A write that wrote nothing is answered, or held until the write
+    /// proposed before it applies if it read that write's pages. The first write that changed
+    /// state and isn't proposed ends the walk: every write behind it ran over its pages, so none
+    /// of their results stands; data goes back to wait in its order, a spent call is refused, and
+    /// a write the batch never ran goes back as it was. A write whose base is chained on the one
+    /// before it is proposed only on the log the batch was prepared on, as an entry appended while
+    /// it ran would come between the two. A write whose entry is past the room the proposal has
+    /// as the walk begins ([`BatchRoom`]) ends the walk before it, and the writes before it are still
+    /// proposed: data goes back to wait, and a spent call is refused (`no_room`).
     fn decide(&mut self) -> Result<(), Refusal> {
-        let Some((ran, operation)) = self.ran.take() else {
+        let result = self.decide_back();
+        self.settle_chain();
+        result
+    }
+    /// `decide`'s walk of the batch that came back: `next`'s if it is the one out, else
+    /// `pending`'s. A batch prepared over a chain's pages (`Back::over`) reads them: each write
+    /// proposed extends the chain while it stands at the batch's base, and one that wrote nothing
+    /// is held behind its last write; once all of it applied, the batch is decided as one
+    /// prepared at the applied point; otherwise nothing it read stands.
+    fn decide_back(&mut self) -> Result<(), Refusal> {
+        let Some(back) = self.ran.take() else {
             return Ok(());
         };
-        let Some(mut pending) = self.pending.take() else {
+        let chained = self
+            .next
+            .as_ref()
+            .is_some_and(|next| matches!(next.phase, Phase::Running));
+        let taken = if chained {
+            self.next.take()
+        } else {
+            self.pending.take()
+        };
+        let Some(pending) = taken else {
             return Ok(());
         };
-        if !matches!(pending.phase, Phase::Running) {
-            self.pending = Some(pending);
-            return Err(fenced("a session came back to no write waiting for it"));
+        let refuse = |actor: &mut Self, pending: Pending, refusal: Refusal| {
+            if chained {
+                actor.next = Some(pending);
+            } else {
+                actor.pending = Some(pending);
+            }
+            Err(refusal)
+        };
+        if !matches!(pending.phase, Phase::Running)
+            || back.writes.len() != pending.batch.len().saturating_add(1)
+        {
+            return refuse(
+                self,
+                pending,
+                fenced("a session came back to no write waiting for it"),
+            );
+        }
+        if !matches!(pending.author, Author::Application(_)) {
+            return refuse(
+                self,
+                pending,
+                fenced("an owner's session came back from the session worker"),
+            );
         }
         self.at = (self.clock)();
         let moved = pending.term != self.replica.term()
             || pending.leader != self.replica.leader()
             || self.replica.leader() == 0;
-        let writes = operation.writes();
-        if moved
-            && writes
-            && !matches!(operation, Operation::Call(..))
-            && ran.as_ref().is_ok_and(|(entry, _)| entry.is_some())
+        let (last, room) = match self
+            .last_point()
+            .and_then(|last| Ok((last, self.batch_room()?)))
         {
-            pending.phase = Phase::Barrier(Some(operation));
-            self.requeue(pending);
-            return Ok(());
+            Ok(read) => read,
+            Err(refusal) => return refuse(self, pending, refusal),
+        };
+        let extends = chained
+            && self
+                .extending()
+                .is_some_and(|chain| chain.tip.point() == back.at && chain.term == pending.term);
+        // Every entry whose pages it read applied, and none of them refused (`refused`): only
+        // then is it as one prepared at the applied point.
+        let settled = last == back.at
+            && self.replica.applied().index == back.at.index
+            && back.over.is_none_or(|applied| self.refused <= applied);
+        // Prepared over pages not all applied: what it read stands only behind the chain.
+        let laid = back.over.is_some() && !settled;
+        let on_log = last == back.at && (!laid || extends);
+        let Pending {
+            context,
+            term,
+            leader,
+            until,
+            namespace,
+            author: Author::Application(application),
+            response,
+            phase: _,
+            chained_index: _,
+            _reservation,
+            batch,
+        } = pending
+        else {
+            return Err(fenced(
+                "an owner's session came back from the session worker",
+            ));
+        };
+        let first = Staged {
+            context,
+            until,
+            application,
+            response,
+            state: Staging::Running,
+            _reservation,
+        };
+        let leads = self.replica.is_leader();
+        let mut walk: VecDeque<(Staged, (Option<Ran>, Operation))> = std::iter::once(first)
+            .chain(batch)
+            .zip(back.writes)
+            .collect();
+        let mut proposed: VecDeque<(Staged, Operation)> = VecDeque::new();
+        // The entries of the writes the walk proposes, sent as one proposal once it ends
+        // (`propose_entries`), what they take of its room, and the point the next of them
+        // appends after.
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut taken = Taken::default();
+        let mut after = last;
+        let mut back_to_waiting: Vec<(Staged, Operation)> = Vec::new();
+        let mut ended = false;
+        let mut writes = false;
+        let mut fence: Option<Refusal> = None;
+        while let Some((mut staged, (ran, operation))) = walk.pop_front() {
+            writes = writes || operation.writes();
+            let Some(ran) = ran else {
+                back_to_waiting.push((staged, operation));
+                continue;
+            };
+            if ended {
+                if matches!(operation, Operation::Call(..)) {
+                    let refusal = if self.at >= staged.until {
+                        Refusal::Timeout
+                    } else if moved {
+                        not_leader(self.replica.leader())
+                    } else {
+                        voided()
+                    };
+                    staged.respond(Err(refusal));
+                } else {
+                    back_to_waiting.push((staged, operation));
+                }
+                continue;
+            }
+            let over = laid || !proposed.is_empty();
+            let (entry, value) = match ran {
+                Ok((Some(entry), value)) => (entry, value),
+                Ok((None, value)) => {
+                    let result = Ok(Answered {
+                        answer: value,
+                        token: None,
+                    });
+                    self.unwritten(staged, &operation, result, over && !on_log)
+                        .stand(operation, over, &mut proposed, &mut back_to_waiting);
+                    continue;
+                }
+                Err(error) => {
+                    self.unwritten(staged, &operation, Err(error), over && !on_log)
+                        .stand(operation, over, &mut proposed, &mut back_to_waiting);
+                    continue;
+                }
+            };
+            ended = true;
+            if moved && operation.writes() && !matches!(operation, Operation::Call(..)) {
+                back_to_waiting.push((staged, operation));
+                continue;
+            }
+            let proposal = match self.unproposable(staged.until, operation.writes(), moved) {
+                Some(refusal) => Err(refusal),
+                None if over && !on_log => {
+                    if matches!(operation, Operation::Call(..)) {
+                        staged.respond(Err(voided()));
+                    } else {
+                        back_to_waiting.push((staged, operation));
+                    }
+                    continue;
+                }
+                // Appended at the point after the entry before it, in the batch's term: the point
+                // the next write's base is chained on.
+                None => match after.index.checked_add(1) {
+                    Some(index) => {
+                        let context_len = if staged.context.is_empty() {
+                            CONTEXT_BYTES
+                        } else {
+                            staged.context.truncate(CONTEXT_BYTES);
+                            staged.context.len()
+                        };
+                        self.stamped(context_len, entry, Some(after))
+                            .map(|entry| (entry, context_len, Point { index, term }))
+                    }
+                    None => Err(unavailable(hyper_raft::Error::Capacity(
+                        "the log's indexes",
+                    ))),
+                },
+            };
+            match proposal {
+                Ok((entry, context_len, at)) => match room.takes(taken, context_len, entry.len()) {
+                    Some(next) => {
+                        if staged.context.is_empty() {
+                            match self.context() {
+                                Ok(context) => staged.context = context,
+                                Err(refusal) => {
+                                    staged.respond(Err(refusal.clone()));
+                                    fence = Some(refusal);
+                                    break;
+                                }
+                            }
+                        }
+                        taken = next;
+                        ended = false;
+                        after = at;
+                        entries.push((staged.context.clone(), entry));
+                        staged.state = Staging::Proposed(value);
+                        proposed.push_back((staged, operation));
+                    }
+                    // Past the proposal's room: the batch ends before it, and the writes before
+                    // it are proposed. Data waits for the next batch; a spent call is refused.
+                    // A batch past the chain whose first entry has no room behind it ends the
+                    // chain, so what waits starts once the chain applied, never again behind it.
+                    None => {
+                        if chained && entries.is_empty() {
+                            self.chain = None;
+                        }
+                        if matches!(operation, Operation::Call(..)) {
+                            staged.respond(Err(no_room()));
+                        } else {
+                            back_to_waiting.push((staged, operation));
+                        }
+                    }
+                },
+                Err(refusal @ Refusal::Fenced(_)) => {
+                    staged.respond(Err(refusal.clone()));
+                    fence = Some(refusal);
+                    break;
+                }
+                // Refused over the pages of a write proposed before it (past the entry's bound
+                // there), on the log it was prepared on, in its lead: it stands only once that
+                // write applies, as one that wrote nothing. Anywhere else it is answered now.
+                Err(refusal)
+                    if over && on_log && !moved && !matches!(refusal, Refusal::Timeout) =>
+                {
+                    staged.state = Staging::Held(Err(refusal));
+                    proposed.push_back((staged, operation));
+                }
+                Err(refusal) => staged.respond(Err(refusal)),
+            }
         }
-        let lead = (pending.term, pending.leader);
-        self.settle(pending, ran, moved, writes)?;
+        // A fenced proposal ends the owner: the writes the walk never reached proposed nothing.
+        if let Some(refusal) = &fence {
+            for (staged, _) in walk {
+                staged.end(refusal.clone());
+            }
+        }
+        // The walk's entries go as one proposal: all of them append, or none (`propose_entries`),
+        // and none goes once the owner is fenced. With none appended, the first write is refused
+        // as it would be alone, and each after it, prepared over its pages, as behind any write
+        // that isn't proposed: data goes back to wait in its order, ahead of the writes the walk
+        // sent back, and a spent call is refused; under a fence, each is refused with it.
+        let appending = entries.len();
+        let proposal = match &fence {
+            Some(refusal) => Err(refusal.clone()),
+            None if entries.is_empty() => Ok(()),
+            None => self.propose_entries(entries),
+        };
+        let appended = appending > 0 && proposal.is_ok();
+        if appended {
+            self.control.meter.batch_proposed(appending);
+        }
+        if let Err(refusal) = proposal {
+            // The writes held before the first proposed one read only the chain's pages: they
+            // stand behind it as they were. The proposal's refusal is its first write's.
+            let first = proposed
+                .iter()
+                .position(|(staged, _)| matches!(staged.state, Staging::Proposed(_)))
+                .unwrap_or(proposed.len());
+            let mut unproposed = proposed.split_off(first).into_iter();
+            if let Some((first, _)) = unproposed.next() {
+                first.respond(Err(refusal.clone()));
+            }
+            let mut again = Vec::new();
+            for (staged, operation) in unproposed {
+                if matches!(refusal, Refusal::Fenced(_)) {
+                    staged.respond(Err(refusal.clone()));
+                } else if self.at >= staged.until {
+                    staged.respond(Err(Refusal::Timeout));
+                } else if matches!(operation, Operation::Call(..)) {
+                    staged.respond(Err(voided()));
+                } else {
+                    again.push((staged, operation));
+                }
+            }
+            again.append(&mut back_to_waiting);
+            back_to_waiting = again;
+            if matches!(refusal, Refusal::Fenced(_)) {
+                fence = Some(refusal);
+            }
+        }
+        let mut proposed: VecDeque<Staged> =
+            proposed.into_iter().map(|(staged, _)| staged).collect();
+        let mut proposing = false;
+        if laid {
+            // Behind the chain it extends, each write proposed or held joins the batch of the
+            // chain's first write, answered in its turn as its entry applies.
+            match self.pending.as_mut() {
+                Some(head) if extends => head.batch.append(&mut proposed),
+                _ if proposed.is_empty() => {}
+                _ => {
+                    let refusal = fenced("a batch read over a chain that no longer stands");
+                    for staged in proposed {
+                        staged.end(refusal.clone());
+                    }
+                    for (staged, _) in back_to_waiting {
+                        staged.respond(Err(refusal.clone()));
+                    }
+                    return Err(refusal);
+                }
+            }
+        } else if let Some(first) = proposed.pop_front() {
+            let Staging::Proposed(value) = first.state else {
+                let refusal = fenced("a batch's first write held behind no proposed write");
+                if let Some(response) = first.response {
+                    answer(response, Err(refusal.clone()));
+                }
+                for staged in proposed {
+                    staged.end(refusal.clone());
+                }
+                for (staged, _) in back_to_waiting {
+                    staged.respond(Err(refusal.clone()));
+                }
+                return Err(refusal);
+            };
+            if leads {
+                #[cfg(test)]
+                if self.slots.turn() {
+                    self.turn_context = Some(first.context.clone());
+                    self.turns.0 = self.turns.0.saturating_add(1);
+                }
+                self.slots.took_turn();
+            }
+            self.pending = Some(Pending {
+                context: first.context,
+                term,
+                leader,
+                until: first.until,
+                namespace: namespace.clone(),
+                author: Author::Application(first.application),
+                response: first.response,
+                phase: Phase::Proposed(value),
+                chained_index: None,
+                _reservation: first._reservation,
+                batch: proposed,
+            });
+            proposing = true;
+        }
+        // A fenced owner ends: what would wait in its line is refused with the fence, never
+        // put back to wait for a step that won't come, nor refused as a full line.
+        if let Some(refusal) = fence {
+            for (staged, _) in back_to_waiting {
+                staged.respond(Err(refusal.clone()));
+            }
+            return Err(refusal);
+        }
+        // A leader's batch whose every entry was proposed, contiguous at its log's end on the log
+        // it was prepared on, and each with its pages under the next, starts the chain or extends
+        // it (`Chain`): the next batch prepares at its tip. Any other proposal ends the chain, so
+        // the next batch waits for it to apply. So does one whose pages, a second copy of its
+        // entries' data, would pass what the replica's budget has left past those entries with
+        // the pages the chain already holds: the two copies never pass its limit together.
+        if leads && appended {
+            let bytes = back
+                .pages
+                .values()
+                .fold(0, |bytes: usize, image| bytes.saturating_add(image.len()));
+            let held = if laid {
+                self.chain.as_ref().map_or(0, Chain::bytes)
+            } else {
+                0
+            };
+            let fits = hyper_durable::Budget::room(self.replica.budget_mut())
+                .is_none_or(|room| held.saturating_add(bytes) <= room);
+            match back
+                .tip
+                .filter(|tip| fits && on_log && appending == back.entries && tip.point() == after)
+            {
+                Some(tip) => {
+                    let pages = Laid {
+                        last: after.index,
+                        pages: back.pages,
+                        bytes,
+                    };
+                    match self.chain.as_mut() {
+                        Some(chain) if laid => {
+                            chain.tip = tip;
+                            chain.laid.push_back(pages);
+                        }
+                        _ => {
+                            self.chain = Some(Chain {
+                                term,
+                                namespace: namespace.clone(),
+                                tip,
+                                laid: VecDeque::from([pages]),
+                            });
+                        }
+                    }
+                }
+                None => self.chain = None,
+            }
+        }
+        self.requeue_batch(back_to_waiting, term, leader, &namespace);
+        if proposing && !leads {
+            self.close_behind()?;
+        }
         if writes {
-            self.end_slot(lead)?;
+            self.end_slot((term, leader))?;
         }
         Ok(())
+    }
+    /// This member's last log entry's point.
+    fn last_point(&self) -> Result<Point, Refusal> {
+        #[cfg(test)]
+        self.last_point_reads
+            .set(self.last_point_reads.get().saturating_add(1));
+        let log = self.replica.core().raft.log();
+        let index = log.last_index().map_err(unavailable)?;
+        Ok(Point {
+            index,
+            term: log.term(index).map_err(unavailable)?,
+        })
+    }
+    /// A batch's write that wrote nothing, or failed, with its `result`: refused if past its
+    /// deadline. One prepared over the writes proposed before it on a log that moved while the
+    /// batch ran (`fractured`) read a state the log never holds, as the walk moves the first of
+    /// them past what came between: data reads again behind them, and a spent call is refused.
+    fn unwritten(
+        &self,
+        staged: Staged,
+        operation: &Operation,
+        result: Result<Answered, Refusal>,
+        fractured: bool,
+    ) -> Unwritten {
+        if self.at >= staged.until {
+            Unwritten::Refused(staged, Refusal::Timeout)
+        } else if !fractured {
+            Unwritten::Stands(staged, result)
+        } else if matches!(operation, Operation::Call(..)) {
+            Unwritten::Refused(staged, voided())
+        } else {
+            Unwritten::Again(staged)
+        }
+    }
+    /// Back to the front of the line in their order, from a batch of `term`, `leader` and
+    /// `namespace`: every call not past its deadline already holds its queue reservation and
+    /// keeps its place in line (`requeue`; QB.1, lane perf-A26).
+    fn requeue_batch(
+        &mut self,
+        back_to_waiting: Vec<(Staged, Operation)>,
+        term: u64,
+        leader: u64,
+        namespace: &str,
+    ) {
+        let mut kept = Vec::with_capacity(back_to_waiting.len());
+        for (staged, operation) in back_to_waiting {
+            if self.at >= staged.until {
+                staged.respond(Err(Refusal::Timeout));
+            } else {
+                kept.push((staged, operation));
+            }
+        }
+        // Each goes in ahead of the one after it.
+        for (staged, operation) in kept.into_iter().rev() {
+            self.requeue(Pending {
+                context: staged.context,
+                term,
+                leader,
+                until: staged.until,
+                namespace: namespace.to_owned(),
+                author: Author::Application(staged.application),
+                response: staged.response,
+                phase: Phase::Barrier(Some(operation)),
+                chained_index: None,
+                _reservation: staged._reservation,
+                batch: VecDeque::new(),
+            });
+        }
+    }
+    /// Why a prepared write that wrote pages is not proposed: past its deadline, work that writes
+    /// nothing (lane V11), or a lead that `moved` while its session ran.
+    fn unproposable(&self, until: Instant, writes: bool, moved: bool) -> Option<Refusal> {
+        if self.at >= until {
+            Some(Refusal::Timeout)
+        } else if !writes {
+            Some(api::invalid("read", "the session attempted to write"))
+        } else if moved {
+            Some(not_leader(self.replica.leader()))
+        } else {
+            None
+        }
     }
     /// A prepared write proposed, or answered: at once if it wrote nothing, refused if past its
     /// deadline, or `NotLeader` if the lead `moved` while its session ran. A session that wrote
@@ -5869,15 +7873,11 @@ impl<F: BlockFile + 'static> Actor<F> {
                 if self.at >= pending.until {
                     Err(Refusal::Timeout)
                 } else if let Some(entry) = entry {
-                    if !writes {
-                        Err(api::invalid("read", "the session attempted to write"))
-                    } else if moved {
-                        Err(not_leader(self.replica.leader()))
+                    if let Some(refusal) = self.unproposable(pending.until, writes, moved) {
+                        Err(refusal)
                     } else {
                         pending.context.truncate(CONTEXT_BYTES);
-                        match entry
-                            .and_then(|stamped| self.propose_stamped(&pending.context, stamped))
-                        {
+                        match self.propose_stamped(&pending.context, entry) {
                             Ok(()) => {
                                 let leads = self.replica.is_leader();
                                 if leads {
@@ -6025,7 +8025,12 @@ mod tests {
         .core;
         assert_eq!(core.max_uncommitted_size, core.max_committed_size_per_ready);
         assert!(core.max_uncommitted_size >= core.max_size_per_msg);
-        assert_eq!(core.max_size_per_msg, u64::try_from(MESSAGE_BYTES).unwrap());
+        // A page of entries and a record's own bytes are one message that carries one command
+        // whole, so an append of many entries is never past it (C4; `release`'s wire bound).
+        assert_eq!(
+            core.max_size_per_msg,
+            u64::try_from(MESSAGE_BYTES - RECORD_BYTES).unwrap()
+        );
         core.validate().unwrap();
     }
 
@@ -6679,7 +8684,7 @@ mod tests {
                     if matches!(input.command, Input::Submit { .. }) {
                         came.push(input._reservation.called - fixed);
                     }
-                    owner.run_step(Some(input)).unwrap();
+                    owner.run_step(Some(input), None).unwrap();
                 }
                 Err(_) => std::thread::yield_now(),
             }
@@ -6911,7 +8916,13 @@ mod tests {
         let hung = |what: &str| {
             assert!(began.elapsed() < crate::transport::HANG, "{what}");
         };
-        while driven.owner(leader).waiting.len() < WRITERS - 1 {
+        let held_by_leader = |driven: &Driven| {
+            let owner = driven.owner(leader);
+            let in_pending = owner.pending.as_ref().map_or(0, |p| 1 + p.batch.len());
+            let in_next = owner.next.as_ref().map_or(0, |n| 1 + n.batch.len());
+            owner.waiting.len() + in_pending + in_next
+        };
+        while held_by_leader(&driven) < WRITERS {
             hung("the burst never came to the leader");
             driven.round(&mut pump);
         }
@@ -7131,7 +9142,7 @@ mod tests {
     fn take_one(driven: &mut Driven) {
         let (owner, inputs) = driven.owners.first_mut().unwrap().as_mut().unwrap();
         let input = inputs.try_recv().unwrap();
-        owner.run_step(Some(input)).unwrap();
+        owner.run_step(Some(input), None).unwrap();
     }
 
     /// QB.1 (T-QB.1.21, lane perf-A27): a call granted a place whose budget room went meanwhile gives
@@ -8187,6 +10198,24 @@ mod tests {
             self.ring();
         }
     }
+    /// Observable protocol progress for one driven owner across a moving-time round.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OwnerProgress {
+        Stopped,
+        Running {
+            term: u64,
+            leader: u64,
+            last: u64,
+            committed: u64,
+            applied: u64,
+            phase: u8,
+            waiting: usize,
+            slot_holder: Option<u64>,
+            slot_turn: bool,
+            slot_deferred: bool,
+            tail: Option<u64>,
+        },
+    }
     /// The time a driven clock reads past its shell's base.
     fn offset(clock: &AtomicU64) -> Duration {
         Duration::from_nanos(clock.load(Ordering::Acquire))
@@ -8394,6 +10423,75 @@ mod tests {
                 .flatten()
                 .any(|(owner, _)| owner.sessions.out)
         }
+        /// Whether any running owner has a replication log write in flight off the driver's thread.
+        fn log_in_flight(&self) -> bool {
+            self.owners
+                .iter()
+                .flatten()
+                .any(|(owner, _)| owner.replica.in_flight() > 0)
+        }
+        /// Observable protocol progress state across every running owner, excluding periodic
+        /// tick heartbeats so a round stalled on an off-thread log write is distinguished from
+        /// active protocol progress.
+        fn progress_snapshot(&self) -> Vec<OwnerProgress> {
+            self.owners
+                .iter()
+                .map(|slot| match slot {
+                    None => OwnerProgress::Stopped,
+                    Some((owner, _)) => {
+                        let log = owner.replica.core().raft.log();
+                        let phase =
+                            owner
+                                .pending
+                                .as_ref()
+                                .map_or(0, |pending| match &pending.phase {
+                                    Phase::Barrier(_) => 1,
+                                    Phase::Running => 2,
+                                    Phase::Proposed(_) => 3,
+                                    Phase::Bootstrap(_) => 4,
+                                    Phase::Answered { .. } => 5,
+                                    Phase::RefusedChained => 6,
+                                });
+                        OwnerProgress::Running {
+                            term: owner.replica.term(),
+                            leader: owner.replica.leader(),
+                            last: log.last_index().unwrap_or(0),
+                            committed: log.committed(),
+                            applied: owner.replica.applied().index,
+                            phase,
+                            waiting: owner.waiting.len(),
+                            slot_holder: owner.slots.holder(),
+                            slot_turn: owner.slots.turn(),
+                            slot_deferred: owner.slot_deferred,
+                            tail: owner.tail,
+                        }
+                    }
+                })
+                .collect()
+        }
+        /// One moving-time round (`docs/design/replication.md`, "The owner's time" and
+        /// "Decision (lane P6)", 5: "The worker moves where a session runs, not when"): drives the
+        /// relay and owners once, then advances every running owner's clock one tick of its pace
+        /// unless off-thread work holds the clocks — either a session running on its worker
+        /// (`session_out`), or an in-flight log write (`log_in_flight`) during a round with no
+        /// protocol progress (`answered` or any owner state transition). Without that hold, slow
+        /// host disk flushes (such as macOS `F_FULLFSYNC`) spin periodic heartbeats hundreds of
+        /// times in milliseconds, burning simulated time past writer deadlines while waiting on one
+        /// flush. Returns whether the clocks moved.
+        fn moving_round(&mut self, pump: &mut Pump<'_>, answered: bool) -> bool {
+            let before = self.progress_snapshot();
+            self.round(pump);
+            let progressed = answered || self.progress_snapshot() != before;
+            if !self.session_out() && (!self.log_in_flight() || progressed) {
+                for owner in 0..self.owners.len() {
+                    if self.owners.get(owner).is_some_and(Option::is_some) {
+                        self.advance_tick(owner);
+                    }
+                }
+                return true;
+            }
+            false
+        }
         /// After a round that relayed nothing and left nothing in transit, the driver waits for
         /// work out off its thread to end or come to a held gate ([`Driven::movers`]); with none
         /// out it waits for nothing, as only its own steps can move the group.
@@ -8473,6 +10571,20 @@ mod tests {
             }
             panic!("owner {owner} did not flush in {ROUNDS} driven rounds");
         }
+        /// Rounds, time standing still, until no database log flush is out off the driver's
+        /// thread.
+        fn drain_held_reads(&mut self, pump: &mut Pump<'_>) {
+            for _ in 0..ROUNDS {
+                let clear = self.owners.iter().flatten().all(|(owner, _)| {
+                    !matches!(owner.flushing, Flushing::Thread { out: true, .. })
+                });
+                if clear {
+                    return;
+                }
+                self.round(pump);
+            }
+            panic!("database flush still out after {ROUNDS} driven rounds");
+        }
         /// A new member's clock: its reading, which only the test moves, and the clock its owner
         /// reads it through.
         fn reading(&self) -> (Arc<AtomicU64>, Clock) {
@@ -8487,9 +10599,9 @@ mod tests {
             self.looked = self.moved.seen();
             for (owner, inputs) in self.owners.iter_mut().flatten() {
                 while let Ok(input) = inputs.try_recv() {
-                    owner.run_step(Some(input)).unwrap();
+                    owner.run_step(Some(input), Some(inputs)).unwrap();
                 }
-                owner.run_step(None).unwrap();
+                owner.run_step(None, Some(inputs)).unwrap();
             }
         }
         /// One relay round and one step; a round with nothing to relay waits for work out off the
@@ -8659,6 +10771,7 @@ mod tests {
                             Phase::Barrier(None) => "barrier(none)".to_string(),
                             Phase::Running => "running".to_string(),
                             Phase::Proposed(_) => "proposed".to_string(),
+                            Phase::RefusedChained => "refused_chained".to_string(),
                             Phase::Bootstrap(_) => "bootstrap".to_string(),
                             Phase::Answered { index, .. } => format!("answered@{index}"),
                         };
@@ -9245,6 +11358,9 @@ mod tests {
         fn sync_data(&self) -> Result<(), hyper_block::DiskError> {
             self.gate.pass()?;
             self.log.sync_data()
+        }
+        fn barrier_data(&self) -> Result<hyper_block::block::Barrier, hyper_block::DiskError> {
+            self.log.barrier_data()
         }
         fn fills_new_space(&self) -> bool {
             self.log.fills_new_space()
@@ -11153,9 +13269,9 @@ mod tests {
                 };
                 let mut stepped = Ok(());
                 while let Ok(input) = inputs.try_recv() {
-                    stepped = stepped.and_then(|()| owner.run_step(Some(input)));
+                    stepped = stepped.and_then(|()| owner.run_step(Some(input), Some(inputs)));
                 }
-                if let Err(refusal) = stepped.and_then(|()| owner.run_step(None)) {
+                if let Err(refusal) = stepped.and_then(|()| owner.run_step(None, Some(inputs))) {
                     assert_eq!(at, 2, "member {} ended: {refusal:?}", at + 1);
                     ended = Some(refusal);
                     *slot = None;
@@ -12394,8 +14510,8 @@ mod tests {
             .unwrap()
     }
     /// Rounds, time standing still, until owner `owner` has applied all that owner `leader` has.
-    fn catch_up(
-        driven: &mut Driven,
+    fn catch_up<F: BlockFile + 'static>(
+        driven: &mut Driven<F>,
         pump: &mut Pump<'_>,
         clients: &[Client],
         leader: usize,
@@ -13201,6 +15317,353 @@ mod tests {
             assert!(report.slow_rounds.is_some(), "{said}");
         }
     }
+
+    /// W3D-3a (replication.md, "Decision (W3D-3a): peer busy-time carriage and natural group
+    /// commit"; CP-T1.13, QB.1): quiet heartbeats drained quickly over idle ticks must never
+    /// collapse a peer's `Window::Carried` byte cap to `2 * RECORD_BYTES` (240 B) and throttle
+    /// multi-entry batches to 1 entry per round trip; nor may an unmeasured (`None`) drain rate
+    /// clamp `carried` down to `RECORD_BYTES`. Do: 3-node driven cluster (`Window::Carried`), 40
+    /// quiet heartbeat ticks where each 10 ms tick drains in 10 µs with a 2 ms RTT, then propose
+    /// 4 writes in one batch and inspect `byte_cap` and the first `MsgAppend` sent to follower 2;
+    /// also verify a zero-time (`dt == 0`) drain keeps an uncollapsed `byte_cap`. Expect: RTT is
+    /// measured, `byte_cap > 4 * PAGE_BYTES` in both cases, and the first `MsgAppend` carries all
+    /// 4 entries.
+    #[test]
+    fn w3d3a_idle_heartbeats_never_collapse_carried_window_below_entry_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|id| driven.open(dir.path(), id, vec![1, 2, 3], None))
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("CREATE TABLE member_items(value)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.drain(&mut pump);
+
+        let advance_all = |driven: &mut Driven, by: Duration| {
+            for owner in 0..3 {
+                driven.advance(owner, by);
+            }
+        };
+        let period = driven.owner(leader).pace.period();
+        for _ in 0..40 {
+            advance_all(&mut driven, period);
+            driven.step();
+            advance_all(&mut driven, Duration::from_micros(10));
+            pump.drive_until(driven.until());
+            advance_all(&mut driven, Duration::from_millis(2));
+            driven.step();
+            advance_all(&mut driven, Duration::from_micros(10));
+            pump.drive_until(driven.until());
+            driven.step();
+        }
+
+        let min_window = u64::try_from(4 * crate::replication::PAGE_BYTES).unwrap();
+        for peer in [2u64, 3u64] {
+            let rtt = driven.owner(leader).pace.round_trip(peer);
+            assert!(rtt.is_some(), "expected measured RTT for peer {peer}");
+            let cap = driven
+                .owner(leader)
+                .replica
+                .core()
+                .raft
+                .tracker()
+                .get(peer)
+                .unwrap()
+                .inflights
+                .byte_cap();
+            assert!(
+                cap > min_window,
+                "idle heartbeats collapsed peer {peer} inflight byte_cap to {cap} (<= {min_window}, rtt={rtt:?})"
+            );
+        }
+
+        // Propose 4 writes in one batch and prove the first MsgAppend to peer 2 carries all 4.
+        let until = driven.until() + Duration::from_secs(3600);
+        let (began, started) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let hold = submit(&clients[leader], until, move |_db| {
+            let _ = began.send(());
+            let _ = wait.recv();
+            Ok(Vec::new())
+        });
+        for _ in 0..ROUNDS {
+            if started.try_recv().is_ok() {
+                break;
+            }
+            if pump.drive_until(driven.until()) == 0 {
+                std::thread::park_timeout(POLL);
+            }
+            driven.step();
+        }
+        let writes: Vec<_> = (1..=4)
+            .map(|n| {
+                submit(&clients[leader], until, move |db| {
+                    db.exec(&format!("INSERT INTO member_items VALUES({n})"))?;
+                    Ok(Vec::new())
+                })
+            })
+            .collect();
+        for _ in 0..ROUNDS {
+            if driven.owner(leader).waiting.len() == 4 {
+                break;
+            }
+            if pump.drive_until(driven.until()) == 0 {
+                std::thread::park_timeout(POLL);
+            }
+            driven.step();
+        }
+        let waiting_len = driven.owner(leader).waiting.len();
+        go.send(()).unwrap();
+        assert_eq!(waiting_len, 4);
+        let before = driven
+            .owner(leader)
+            .replica
+            .core()
+            .raft
+            .log()
+            .last_index()
+            .unwrap();
+        let mut first_append_entries = None;
+        for _ in 0..ROUNDS {
+            driven.step();
+            let outbound = clients[leader].handle().drain_all().unwrap();
+            for record in outbound {
+                let decoded = Message::decode(&record.bytes).unwrap();
+                if record.to == 2
+                    && decoded.msg_type == hyper_raft::proto::MessageType::MsgAppend
+                    && !decoded.entries.is_empty()
+                    && first_append_entries.is_none()
+                {
+                    first_append_entries = Some(decoded.entries.len());
+                }
+                let target = usize::try_from(record.to - 1).unwrap();
+                let _ = clients[target]
+                    .handle()
+                    .admit_receive(1, record.bytes, until)
+                    .unwrap();
+            }
+            for peer in 0..3 {
+                if peer == leader {
+                    continue;
+                }
+                let outbound = clients[peer].handle().drain_all().unwrap();
+                for record in outbound {
+                    let target = usize::try_from(record.to - 1).unwrap();
+                    let _ = clients[target]
+                        .handle()
+                        .admit_receive(u64::try_from(peer + 1).unwrap(), record.bytes, until)
+                        .unwrap();
+                }
+            }
+            if first_append_entries.is_some()
+                && driven
+                    .owner(leader)
+                    .replica
+                    .core()
+                    .raft
+                    .log()
+                    .last_index()
+                    .unwrap()
+                    >= before + 4
+            {
+                break;
+            }
+            std::thread::park_timeout(POLL);
+        }
+        assert_eq!(
+            first_append_entries,
+            Some(4),
+            "expected all 4 batched entries in one MsgAppend to peer 2"
+        );
+        driven.answer(&mut pump, &hold).unwrap();
+        for w in &writes {
+            driven.answer(&mut pump, w).unwrap();
+        }
+        driven.drain(&mut pump);
+        pump.finish();
+
+        // Also check the zero-time (`dt == 0`) drain case: `path.drain.carried()` returns `None`
+        // and must leave the unmeasured peer window uncollapsed rather than clamping to 240 B.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut driven2 = Driven::new();
+        let clients2: Vec<Client> = (1..=3)
+            .map(|id| driven2.open(dir2.path(), id, vec![1, 2, 3], None))
+            .collect();
+        let mut pump2 = Pump::new(&clients2);
+        let leader2 = driven2.elect(&mut pump2, &clients2, 0, 1);
+        let period2 = driven2.owner(leader2).pace.period();
+        for _ in 0..10 {
+            for owner in 0..3 {
+                driven2.advance(owner, period2);
+            }
+            driven2.step();
+            pump2.drive_until(driven2.until());
+            for owner in 0..3 {
+                driven2.advance(owner, Duration::from_millis(2));
+            }
+            driven2.step();
+            pump2.drive_until(driven2.until());
+            driven2.step();
+        }
+        assert!(
+            driven2.owner(leader2).pace.round_trip(2).is_some(),
+            "expected measured RTT on zero-time drain cluster"
+        );
+        let cap2 = driven2
+            .owner(leader2)
+            .replica
+            .core()
+            .raft
+            .tracker()
+            .get(2)
+            .unwrap()
+            .inflights
+            .byte_cap();
+        assert!(
+            cap2 > min_window,
+            "zero-time drain (`None` carried) collapsed peer 2 byte_cap to {cap2} (<= {min_window})"
+        );
+        driven2.drain(&mut pump2);
+        pump2.finish();
+    }
+
+    /// W3D-3a / rev-w3d3a-codex P2 (`no-picked-constants`; CP-T1.13): `BATCH_BUCKETS` and
+    /// `batch_bucket` derive their last finite power-of-two upper bound directly from the most
+    /// minimally charged 4 KiB page writes `BatchRoom::takes` can fit in `wire_page(MAX, MAX)`.
+    #[test]
+    fn w3d3a_batch_bucket_ceiling_matches_wire_page_and_room_takes() {
+        let page = usize::try_from(wire_page(usize::MAX, u64::MAX)).unwrap();
+        let room = BatchRoom {
+            page,
+            entries: usize::MAX,
+            uncommitted: usize::MAX,
+            budget: usize::MAX,
+            alone: true,
+        };
+        let mut taken = Taken::default();
+        while let Some(next) = room.takes(taken, CONTEXT_BYTES, crate::replication::PAGE_BYTES) {
+            taken = next;
+        }
+        let format_bound = taken.entries.next_power_of_two();
+        let overflow = crate::meter::batch_bucket(usize::MAX);
+        let first_overflow = (1..usize::BITS)
+            .map(|shift| (1usize << shift) + 1)
+            .find(|&n| crate::meter::batch_bucket(n) == overflow)
+            .unwrap();
+        let last_finite = first_overflow - 1;
+        assert_eq!(
+            last_finite, format_bound,
+            "batch_bucket last finite bound ({last_finite}) must equal format bound ({format_bound} for {} writes)",
+            taken.entries
+        );
+        assert_eq!(crate::meter::BATCH_BUCKETS, 15);
+    }
+
+    /// W3D-3a / rev-w3d3a-codex P3 (`no-implicit-states`; CP-T1.13): when a removed peer rejoins
+    /// while an outbound record for it is still queued, `Actor::carry` reconciles its `PeerPath`
+    /// depth from the queue under the `outgoing` lock, so a partial drain never calls `dry()`
+    /// prematurely while work remains queued.
+    #[test]
+    fn w3d3a_rejoining_peer_reconciles_queued_depth_and_preserves_busy_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|id| driven.open(dir.path(), id, vec![1, 2, 3], None))
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        driven.drain(&mut pump);
+
+        let push_record = |owner: &Actor, peer: u64, len: usize| {
+            let now = owner.control.now().unwrap();
+            let mut outgoing = locked(&owner.control.outgoing).unwrap();
+            outgoing.enqueued(peer, now);
+            outgoing.bytes += len;
+            outgoing.messages.push_back(Queued {
+                outbound: Outbound {
+                    to: peer,
+                    bytes: vec![0u8; len],
+                    route: Route::Log,
+                },
+                kind: hyper_raft::proto::MessageType::MsgAppend,
+            });
+        };
+        let depth = |owner: &Actor, peer: u64| -> (usize, usize) {
+            let outgoing = locked(&owner.control.outgoing).unwrap();
+            let actual = outgoing
+                .messages
+                .iter()
+                .filter(|queued| queued.outbound.to == peer)
+                .count();
+            let tracked = outgoing.paths.get(&peer).map_or(0, |path| path.queued);
+            (actual, tracked)
+        };
+
+        // Queue one record for peer 2, then drop peer 2 from `paths` (as `carry` does when peer 2
+        // leaves the configuration while its queued record has not yet been drained).
+        driven.advance(leader, Duration::from_millis(1));
+        push_record(driven.owner(leader), 2, 1000);
+        assert_eq!(depth(driven.owner(leader), 2), (1, 1));
+        {
+            let mut outgoing = locked(&driven.owner(leader).control.outgoing).unwrap();
+            outgoing.paths.remove(&2);
+        }
+
+        // Peer 2 rejoins the configuration: `carry` must seed `queued = 1` and begin its busy
+        // interval rather than starting at depth 0.
+        driven.advance(leader, Duration::from_millis(2));
+        driven.owner_mut(leader).carry().unwrap();
+        assert_eq!(
+            depth(driven.owner(leader), 2),
+            (1, 1),
+            "rejoining peer must inherit its buffered record count"
+        );
+
+        // Enqueue a second record, then drain only the first record.
+        driven.advance(leader, Duration::from_millis(1));
+        push_record(driven.owner(leader), 2, 1000);
+        assert_eq!(depth(driven.owner(leader), 2), (2, 2));
+
+        driven.advance(leader, Duration::from_millis(1));
+        let first = clients[leader].handle().drain(1).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            depth(driven.owner(leader), 2),
+            (1, 1),
+            "draining one of two records must leave depth 1"
+        );
+        {
+            let outgoing = locked(&driven.owner(leader).control.outgoing).unwrap();
+            assert_eq!(
+                outgoing.paths[&2].drain.carried(Duration::from_millis(10)),
+                None,
+                "partial drain with 1 record still queued must not call dry() prematurely"
+            );
+            assert!(outgoing.paths.len() <= outgoing.max_members);
+        }
+
+        // Drain the second record 10 ms later: now the busy interval ends and is weighed.
+        driven.advance(leader, Duration::from_millis(10));
+        let second = clients[leader].handle().drain(1).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(depth(driven.owner(leader), 2), (0, 0));
+        {
+            let outgoing = locked(&driven.owner(leader).control.outgoing).unwrap();
+            assert_eq!(
+                outgoing.paths[&2].drain.carried(Duration::from_millis(12)),
+                Some(2000),
+                "final drain must weigh all 2000 bytes across the full 12 ms busy interval"
+            );
+        }
+        driven.drain(&mut pump);
+        pump.finish();
+    }
     /// What [`window_scenario`] measured.
     #[derive(Default)]
     struct WindowReport {
@@ -13406,9 +15869,9 @@ mod tests {
             while result.is_ok()
                 && let Ok(input) = inputs.try_recv()
             {
-                result = owner.run_step(Some(input));
+                result = owner.run_step(Some(input), Some(inputs));
             }
-            if let Err(error) = result.and_then(|()| owner.run_step(None)) {
+            if let Err(error) = result.and_then(|()| owner.run_step(None, Some(inputs))) {
                 assert!(matches!(error, Refusal::Fenced(_)), "{error:?}");
                 fenced.insert(index);
                 pump.lost.push(u64::try_from(index + 1).unwrap());
@@ -17866,9 +20329,9 @@ mod tests {
         let (actor, inputs) = driven.owners.get_mut(owner).unwrap().as_mut().unwrap();
         for _ in 0..rounds {
             while let Ok(input) = inputs.try_recv() {
-                actor.run_step(Some(input)).unwrap();
+                actor.run_step(Some(input), Some(inputs)).unwrap();
             }
-            actor.run_step(None).unwrap();
+            actor.run_step(None, Some(inputs)).unwrap();
         }
     }
     /// AC-T1.10.L1, T-T1.10.L1, Amphora goal 13f90c05 (replication.md, "A local read on a
@@ -19637,7 +22100,9 @@ mod tests {
         let mut after = None;
         for _ in 0..ROUNDS {
             ask();
-            learner.run_step(Some(inputs.try_recv().unwrap())).unwrap();
+            learner
+                .run_step(Some(inputs.try_recv().unwrap()), Some(&inputs))
+                .unwrap();
             if after.is_none() && handle.counters().database_log_restarts > restarts {
                 after = Some(0);
             }
@@ -19790,7 +22255,7 @@ mod tests {
         gate.open();
         let mut ended = None;
         for _ in 0..ROUNDS {
-            if let Err(refusal) = learner.run_step(None) {
+            if let Err(refusal) = learner.run_step(None, Some(&inputs)) {
                 ended = Some(refusal);
                 break;
             }
@@ -21104,6 +23569,7 @@ mod tests {
                     "{durability:?}: unanswered: {}",
                     inflight.iter().flatten().count()
                 );
+                let mut answered = false;
                 for (w, slot) in inflight.iter_mut().enumerate() {
                     let Some((k, answer)) = slot.take() else {
                         continue;
@@ -21113,11 +23579,15 @@ mod tests {
                         Err(mpsc::TryRecvError::Empty) => *slot = Some((k, answer)),
                         Err(error) => panic!("owner ended: {error}"),
                         Ok(Ok(_)) if k + 1 < ROWS => {
+                            answered = true;
                             let next = submit(&clients[w % 3], driven.until(), write(id + WRITERS));
                             *slot = Some((k + 1, next));
                         }
-                        Ok(Ok(_)) => {}
+                        Ok(Ok(_)) => {
+                            answered = true;
+                        }
                         Ok(Err(Refusal::Serialization { .. })) => {
+                            answered = true;
                             refused += 1;
                             *slot = Some((k, submit(&clients[w % 3], driven.until(), write(id))));
                         }
@@ -21129,14 +23599,7 @@ mod tests {
                         }
                     }
                 }
-                driven.round(&mut pump);
-                // A session out on a worker holds every clock, as main's ran inside its owner's
-                // step: the worker moves where a session runs, not when (replication.md,
-                // "Decision (lane P6)", 5).
-                if !driven.session_out() {
-                    for owner in 0..3 {
-                        driven.advance_tick(owner);
-                    }
+                if driven.moving_round(&mut pump, answered) {
                     moved += 1;
                 }
                 rounds += 1;
@@ -22390,5 +24853,201 @@ mod tests {
         driven.quiet(&mut pump);
         driven.drain(&mut pump);
         pump.finish();
+    }
+
+    /// W3D-3b: `LogDevice` delegates `BlockFile::barrier_data()` through `DiskSwitch` (so `Cut`
+    /// refuses barriers and `Back` uses the underlying `DeviceFile`'s barrier), and opening a
+    /// Raft log via `open_raft_log_file` confirms solo frames in 1 full flush per frame whenever
+    /// the volume supports `F_BARRIERFSYNC` (`Barrier::Ordered`), while cleanly falling back when
+    /// a mount reports `Barrier::Unsupported`.
+    #[test]
+    fn w3d3b_log_device_delegates_barrier_and_prefer_direct_flushes_once_per_solo_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft.log");
+        let file = open_raft_log_file(&path, true).unwrap();
+        let expected_barrier = file.barrier_data().unwrap();
+        let switch = disk_switch(&path).unwrap();
+        let device = LogDevice {
+            file,
+            disk: Arc::clone(&switch),
+        };
+        let barrier = BlockFile::barrier_data(&device).unwrap();
+        assert_eq!(
+            barrier, expected_barrier,
+            "LogDevice must delegate barrier_data() faithfully"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(barrier, hyper_block::block::Barrier::Unsupported);
+
+        switch.set(LogDisk::Cut).unwrap();
+        assert!(
+            BlockFile::barrier_data(&device).is_err(),
+            "a cut disk must refuse barrier_data"
+        );
+        switch.set(LogDisk::Back).unwrap();
+
+        let (log, group) = open_log(device, 1, 0).unwrap();
+        drop(group);
+        let before = log.stats(None).unwrap();
+        for index in 1..=4u64 {
+            log.write(
+                1,
+                hyper_log::Update {
+                    entries: Some(hyper_log::Entries {
+                        first: index,
+                        entries: vec![hyper_log::Entry {
+                            term: 1,
+                            bytes: vec![u8::try_from(index).unwrap(); 64],
+                        }],
+                    }),
+                    ..hyper_log::Update::default()
+                },
+            )
+            .unwrap();
+        }
+        let after = log.stats(None).unwrap();
+        assert_eq!(after.frames - before.frames, 4);
+        match barrier {
+            hyper_block::block::Barrier::Ordered => {
+                assert_eq!(
+                    after.barrier_confirmations - before.barrier_confirmations,
+                    4
+                );
+                assert_eq!(after.flushes - before.flushes, 4);
+            }
+            hyper_block::block::Barrier::Unsupported => {
+                assert_eq!(
+                    after.barrier_confirmations - before.barrier_confirmations,
+                    0
+                );
+                let confirmed =
+                    (after.durable_writes + after.flushed_confirmations + after.durable_fallbacks)
+                        - (before.durable_writes
+                            + before.flushed_confirmations
+                            + before.durable_fallbacks);
+                assert_eq!(confirmed, 4);
+            }
+        }
+        drop(log.close().unwrap());
+    }
+
+    /// W3D-3b (`safe-to-deploy`): `open_raft_log_file` preserves the buffered framing unit
+    /// (`layout_block`) across `Buffered <-> PreferDirect` upgrades and rollbacks, both on the
+    /// host volume and on non-4 KiB layouts (16 KiB HFS+, 64 KiB Linux/ZFS), whereas reopening a
+    /// non-4 KiB buffered log directly at hardcoded 4 KiB fails recovery.
+    #[test]
+    fn w3d3b_open_raft_log_file_preserves_buffered_layout_across_upgrade_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |index: u64, byte: u8| hyper_log::Update {
+            entries: Some(hyper_log::Entries {
+                first: index,
+                entries: vec![hyper_log::Entry {
+                    term: 1,
+                    bytes: vec![byte; 64],
+                }],
+            }),
+            ..hyper_log::Update::default()
+        };
+
+        // 1. Host volume upgrade (base Buffered -> candidate open_raft_log_file) and rollback.
+        let path = dir.path().join("upgrade-host.log");
+        let base_align = hyper_block::buf::Alignment::new(4096).unwrap();
+        let base_file =
+            DeviceFile::open(&path, true, CachingRequest::Buffered, base_align).unwrap();
+        let base_layout = base_file.layout_block();
+        let (log, group) = open_log(base_file, 1, 0).unwrap();
+        drop(group);
+        log.write(1, entry(1, 42)).unwrap();
+        drop(log.close().unwrap());
+
+        let upgraded = open_raft_log_file(&path, false).unwrap();
+        assert_eq!(
+            upgraded.layout_block(),
+            base_layout,
+            "open_raft_log_file must preserve base Buffered layout_block"
+        );
+        let (log, group) = open_log(upgraded, 1, 1).unwrap();
+        drop(group);
+        let read = log.entries(1, 1, 2, u64::MAX).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].bytes, vec![42u8; 64]);
+        log.write(1, entry(2, 99)).unwrap();
+        drop(log.close().unwrap());
+
+        let rolled_back =
+            DeviceFile::open(&path, false, CachingRequest::Buffered, base_align).unwrap();
+        assert_eq!(rolled_back.layout_block(), base_layout);
+        let (log, group) = open_log(rolled_back, 1, 2).unwrap();
+        drop(group);
+        let read = log.entries(1, 1, 3, u64::MAX).unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].bytes, vec![42u8; 64]);
+        assert_eq!(read[1].bytes, vec![99u8; 64]);
+        drop(log.close().unwrap());
+
+        // 1b. Fresh candidate create -> base Buffered rollback.
+        let fresh_path = dir.path().join("fresh-rollback.log");
+        let fresh = open_raft_log_file(&fresh_path, true).unwrap();
+        assert_eq!(fresh.layout_block(), base_layout);
+        let (log, group) = open_log(fresh, 1, 0).unwrap();
+        drop(group);
+        log.write(1, entry(1, 0x55)).unwrap();
+        drop(log.close().unwrap());
+        let base_reopen =
+            DeviceFile::open(&fresh_path, false, CachingRequest::Buffered, base_align).unwrap();
+        assert_eq!(base_reopen.layout_block(), base_layout);
+        let (log, group) = open_log(base_reopen, 1, 1).unwrap();
+        drop(group);
+        let read = log.entries(1, 1, 2, u64::MAX).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].bytes, vec![0x55u8; 64]);
+        drop(log.close().unwrap());
+
+        // 2. Non-4 KiB layouts (16 KiB HFS+ and 64 KiB Linux/ZFS): preserving the log's layout
+        //    unit across opens recovers all entries, while opening directly at hardcoded 4 KiB
+        //    refuses the existing frames with a damage error.
+        for block_bytes in [16_384usize, 65_536usize] {
+            let layout = hyper_block::buf::Alignment::new(block_bytes).unwrap();
+            let p = dir.path().join(format!("layout-{block_bytes}.log"));
+            let created = DeviceFile::open(&p, true, CachingRequest::PreferDirect, layout).unwrap();
+            if created.caching() != Caching::Direct {
+                continue;
+            }
+            assert_eq!(created.layout_block(), layout);
+            let (log, group) = open_log(created, 1, 0).unwrap();
+            drop(group);
+            log.write(1, entry(1, 0x42)).unwrap();
+            drop(log.close().unwrap());
+
+            // Negative proof: hardcoded 4 KiB direct open rejects the 16 KiB / 64 KiB log.
+            let mismatched =
+                DeviceFile::open(&p, false, CachingRequest::PreferDirect, base_align).unwrap();
+            assert_eq!(mismatched.layout_block(), base_align);
+            assert!(
+                open_log(mismatched, 1, 1).is_err(),
+                "mismatched 4 KiB direct open must not accept a {block_bytes}-byte log"
+            );
+
+            // Reopening with the preserved `layout` succeeds, reads entry 1, and appends entry 2.
+            let direct = DeviceFile::open(&p, false, CachingRequest::PreferDirect, layout).unwrap();
+            assert_eq!(direct.layout_block(), layout);
+            let (log, group) = open_log(direct, 1, 1).unwrap();
+            drop(group);
+            let read = log.entries(1, 1, 2, u64::MAX).unwrap();
+            assert_eq!(read.len(), 1);
+            assert_eq!(read[0].bytes, vec![0x42u8; 64]);
+            log.write(1, entry(2, 0x77)).unwrap();
+            drop(log.close().unwrap());
+
+            let reopened =
+                DeviceFile::open(&p, false, CachingRequest::PreferDirect, layout).unwrap();
+            let (log, group) = open_log(reopened, 1, 2).unwrap();
+            drop(group);
+            let read = log.entries(1, 1, 3, u64::MAX).unwrap();
+            assert_eq!(read.len(), 2);
+            assert_eq!(read[0].bytes, vec![0x42u8; 64]);
+            assert_eq!(read[1].bytes, vec![0x77u8; 64]);
+            drop(log.close().unwrap());
+        }
     }
 }

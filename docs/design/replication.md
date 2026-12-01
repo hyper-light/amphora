@@ -538,6 +538,7 @@ goes, and its host reads the counts through `ReplicaHandle::counters`, a plain s
 | `amphora_replica_flush_backlog_entries` | gauge | entries the member applied that its database's log hasn't flushed: what a whole-site power cut can take in the replicated class; in the persisted class, what a restart applies again from the raft log ("A replica's database log") |
 | `amphora_replica_flush_seconds` | histogram | each flush the flushing thread completed, timed on that thread (a failed flush fences the owner, so none is counted); buckets of at most 62.5 µs · 2^i, 62.5 µs to 16.384 s (19 bounds), then the rest |
 | `amphora_replica_commits_total{quorum}` | counter | entries the member committed as leader, by the quorum that committed each first: `held` or `classic`; leader only, so a follower's stays at 0 |
+| `amphora_replica_batch_writes` | histogram | writes proposed together in one replicated batch (`Actor::decide_back`, when `propose_entries` succeeds); buckets of at most 2^i writes from 1 to 8,192 (14 finite bounds derived from the append page format ceiling), then the rest |
 
 - The names are the Kiln Metrics agent's agreement (kiln agent 01a14bf7, message key
   `amphora-class-metrics/names/v1`, 2026-11-06): "Agreed on all three names, with one change to (2)'s buckets".
@@ -568,6 +569,8 @@ in its Grafana overview (deploy/grafana/dashboards/kiln-overview.json):
 | Commits by quorum, stacked: the held share is the bars' proportion | `sum by (quorum) (rate(amphora_replica_commits_total[5m]))` | `sum:amphora_replica_commits_total{$host} by {quorum}.as_count()` |
 | Quorum patience (seconds), the leader's ("The leader's quorum patience") | `max by (instance, db) (amphora_replica_quorum_patience_seconds)` | `max:amphora_replica_quorum_patience_seconds{$host} by {host,db}` |
 | Answer gaps refused for the patience, their voter suspected | `sum by (db) (rate(amphora_replica_quorum_patience_refused_total[5m]))` | `sum:amphora_replica_quorum_patience_refused_total{$host} by {db}.as_count()` |
+| Proposed batch size (writes) p50 / p99 | `histogram_quantile(0.5, sum by (le, db) (rate(amphora_replica_batch_writes_bucket[5m])))` and `histogram_quantile(0.99, sum by (le, db) (rate(amphora_replica_batch_writes_bucket[5m])))` | `p50:` and `p99:amphora_replica_batch_writes{$host} by {db}` |
+| Proposed batches/s | `sum by (db) (rate(amphora_replica_batch_writes_count[5m]))` | `count:amphora_replica_batch_writes{$host} by {db}` |
 
 Its tests: the counts a host reads, through a held flush and the flushing thread's, and in the persisted class its
 own thread's flushes and no held commit (`the_replicated_class_counts_its_backlog_flushes_and_commits`); the buckets
@@ -1691,9 +1694,20 @@ AC-T1.8.D1 and AC-T1.8.D2, tests T-T1.8.D1 and T-T1.8.D2 (docs/requirements.toml
 1. **Every class flushes on the owner's flushing thread** (AC-T1.8.D2). `Flushing::start` spawns
    `amphora.replica.flush` in both classes, and `Machine::apply` flushes no ordinary entry in either. The owner hands
    the thread the point it applied, one flush out at a time, and takes the point back once the flush made it durable
-   (`flushed_through`); `durable()` stays at what a finished flush covers. Still flushed inline, all rare:
-   `apply_change` (its join rows ride it), `install` (durable before it returns: durable.md, I8), the seed, `open`,
-   and `persist`, which hyper-durable's compaction asks before it moves the raft log's start (I8).
+   (`flushed_through`); `durable()` stays at what a finished flush covers. That ask after every apply wave is
+   load-bearing, not only for compaction. An attempt to ask only when a restart, a compaction or a whole owner
+   period waits on the flush (2026-11-30, W3D-1) lost frames:
+   `v7_a_hundred_and_twenty_eight_spread_writers_are_each_answered_with_no_stale_base` fenced on a page in neither
+   the log nor the file in 4 of 4 runs, against 0 of 4 with the ask kept. The likely cause, not yet proven: a
+   restart copies only flushed frames (store.md, decision 15) and switches segments (decision 45), so with rare
+   flushes the closing segment keeps a long unflushed tail that must be made durable and copied before the segment
+   is reused. Asking a flush also while the last pass left frames uncopied made that test pass 4 of 4, but
+   `c4_follower_chained_batch_rebase_detects_conflict_on_later_entry_and_never_commits_stale` then read two
+   answered writes as missing on a caught-up member in 3 of 30 runs, against 0 of 30 with the ask kept, so a second
+   path depends on the per-wave flush too. Still flushed inline, all rare:
+   `apply_change` (its join rows ride it), `install` (durable before it returns: durable.md, I8), the seed and
+   `open`. `persist`, which hyper-durable's compaction asks before it moves the raft log's start, flushes nothing
+   (G12 step 2, `Machine::persist`): the start waits for what the flushing thread made durable (I8).
    It is safe for the persisted class because `acts_at_start` stays true for each of its entries. hyper-durable
    applies such an entry only once this member's own raft log holds it durably (durable.md §4.1, I5), and an answer
    leaves only after that apply. A power cut that loses the database log's unflushed tail reopens at `durable()`, the
@@ -3285,7 +3299,8 @@ length, and the owner takes none until it has the result back.
    - past its deadline: `Timeout`, as today (the deadline guard ends the SQL inside the worker too);
    - the session's error: that error, as today.
 5. **Ordering.** Unchanged: one pending write per owner; later submits wait in `waiting` in arrival order and are
-   received once it ends. The worker moves where a session runs, not when. An entry committed during the hold (a
+   received once it ends. (Superseded on the leader and on a follower holding its write slot by "Decision (C4)": the
+   writes waiting behind the one handed to its worker when that write asked its barrier join that write's batch.) The worker moves where a session runs, not when. An entry committed during the hold (a
    member's forward, a change of members, the class entry) keeps its place in the log before the session's entry and
    applies when the hold lifts, before the proposal. The session's base is then behind it: the leader's walk moves
    the base past it if the session read nothing it wrote, or the base fence refuses the write at apply, typed, as for
@@ -3443,3 +3458,560 @@ commit rate and on small-write commit latency at 1 and 32 writers before the nex
 - a 20 MiB write's leader stepping down with no other fault once parts 1 to 3 are in;
 - commit latency at 1 or 32 writers worse than before beyond run-to-run noise (part 1 adds a connection and a
   thread per peer and nothing to a small write's path).
+
+## Decision (C4): a leader stages a batch of writes over a read overlay, one entry each (2026-11-30, CP-T1.13; built)
+
+### What was wrong
+
+A three-member group commits about 11.8 writes a second whether 1 or 32 callers write, against rqlite's 67.5 (the
+lead's run, as the clamber wave-1 plan records it; not rerun here). The rate is flat because the leader prepares
+one write at a time ("Decision (lane P6)", point 5: one pending write per owner): each write waits for the one
+before it to be proposed, flushed and acknowledged, so each pays a leader flush (`F_FULLFSYNC` on a Mac) and a
+round trip to a quorum, and adding callers only queues them.
+
+### The decision
+
+The leader prepares the ready writes in its queue as one batch, each as its own entry in today's format, and
+proposes them as one message, so one log write carries them all. The entries go in one `MsgPropose`
+(`Replica::propose_batch` and `RawNode::propose_batch`, the vendored change
+`vendor/patches/hyper-raft/0011-c4-batch-propose-as-one-message.patch`). The leader's core appends the message's
+entries at consecutive indexes or refuses the message whole (`Raft::propose`: one `admit_uncommitted` for their bytes,
+one `append_entry`). It then sends each follower what follows its progress (`bcast_append`): one append carries them
+all to a follower whose window holds them, and each follower writes what it takes in one flush. Every append is held to
+the core's page (`max_size_per_msg`) and to `Limits::entries_per_message`; a lagging, probing or narrow-window follower
+is paced by its window (`Progress::page_bytes`), as any entries are. The page is what is left of a message that
+carries one command whole and of a wire record (`wire_room`, the bound `Actor::release` holds every outgoing record
+to) once a record's own bytes are counted, so an append of many entries is never larger than either; an entry larger
+than a page still goes alone, as one command did before any batch (hyper-raft `Log::page`).
+
+The leader holds each batch to the room its one proposal has (`Room`), read live as the batch is handed off and again
+as it is decided: the core's page within the wire record's bound as `rebound` last set it, less a record's own bytes;
+the entries an append carries and the log may still hold not yet durable (`Limits::unstable_entries` less those it
+holds, which under the replicated class include entries applied before they are durable); what the log may still
+hold uncommitted (`max_uncommitted_size` less what it holds); and what the replica's budget may still reserve. Each
+is a reading of the bound the core or the replica checks the proposal against, so none is picked. Each `rebound` says
+the core's page from the wire record's bound it sets (`wire_page`, `Replica::set_max_size_per_msg`, hyper-raft change
+`0012`), as `open` does from the first wire it states (the room `settings` read may have fallen since), so every
+append the core builds after it, a lagging follower's catch-up among them, is held to that bound. A record built
+before it leaves under the bound it was built to (`Actor::built`), wherever it waits: in the core, or in its durable
+shell, which holds a member's records behind its log's writes out (hyper-raft's I1: a follower's, and a leader's
+while its term is not durable) and a stall's refused writes. `built` is the wire's again only once neither holds one
+(`raft.messages()` empty, `in_flight() == 0` and `!is_stalled()`), so a rebound that lowers the wire never meets a
+record already built past it. Before the built-to bound, `release` refused the leader's own record past a lowered
+wire and fenced it (rev-c4-r3); before it counted the shell, a follower's forward held behind its log's flush met
+the lowered wire once the flush ended, and fenced the follower (rev-c4-r4). The batch's first
+write is taken whatever its size, as a write alone is, unless it is behind a leader's chain, where every bound holds
+it ("Decision (W3D-1 fix A): pipelined leader batches", Run). A write past the room ends the batch before it, and the writes
+before it are still proposed: data past it waits for the next batch, and a call already run past it is refused
+`Serialization`, typed, and never run again. Raft allows this:
+entries proposed together are appended, sent and committed together (Ongaro, *Consensus: Bridging Theory and
+Practice*, Stanford 2014, chapter 10, batching and pipelining), as a database's group commit shares one log flush
+among the transactions that reach it together (DeWitt et al., *Implementation Techniques for Main Memory Database
+Systems*, SIGMOD 1984). The core hands every unstable entry to the log in one write (`hyper-durable`'s
+`hyperlog.rs`, `update_of`), so entries proposed in one step take one flush.
+
+Writes are never merged into one entry, and never chained as savepoints inside one shared transaction: a write's
+`INSERT OR ROLLBACK` would roll back the writes before it, a no-op after a write would carry that write's dirty
+pages, and a write's `COMMAND_BYTES` would be charged with every write before it. Each write instead runs in a
+transaction of its own and reads the pages of the writes before it in the batch through a read overlay:
+
+- **Part 1, built: the read overlay.** `Pager::set_read_overlay` takes page images by page number that no log holds
+  yet; until `clear_read_overlay`, a read that misses the connection's cache takes the connection's own
+  transaction's spilled frames first (frames past its write base, store.md decision 27), then the overlay, then the
+  shared pages. A frame is the transaction's own only if it is past the base in the segment its read holds the
+  generation of (`written_past`): frame numbers start again in each of the log's two segments (store.md decision
+  45), and a closing segment's frame is committed whatever its number. A page the overlay serves is a private copy in the connection's cache, never published to the
+  shared pages, and setting and clearing both drop the overlay's pages from that cache, so a committed version
+  cached earlier can't hide the overlay and nothing the overlay served outlives it. `Db::prepare_traced`, given an
+  overlay, runs one write in its own `BEGIN IMMEDIATE ... ROLLBACK` over it: its pages, read set and page 1 are its
+  own, a failure rolls back only it, and the overlay is cleared whatever the outcome.
+- **Part 2, built: staging at a chained base.** `replication::prepare_at` takes the overlay of the writes staged
+  before a write and the base that write is prepared at. The first write of a batch is prepared at the session base
+  `(index, term)`; write k after it at `(index + k - 1, T)`, where T is the term the batch is proposed in, the
+  leader's term at its barrier. The point an applied entry makes carries that entry's term, and the base fence
+  (`on_base`) compares index and term, so a chained base that kept the session base's term would be refused
+  whenever the session base's entry is of an earlier term. A write that fails or writes nothing takes no entry and
+  leaves the overlay and the next base where they were. The owner's inline sessions pass no overlay; the batch below
+  does.
+- **Part 2, built: the leader's batch.** Once a write is ready to prepare (its barrier passed, no bootstrap, class
+  change, member change, transfer or write slot in the way, the log applied to its end), the leader drains the next
+  application writes of the same namespace from `waiting` in arrival order, bounded by the queue's own bound, into
+  one `Pending` (`batch`, each write `Running`, `Proposed` or `Held`), and stops at anything else, and at the first
+  write that came after this write asked its read barrier (`Waiting::fence`): each write in a batch crossed a
+  barrier asked after it came, as a write of its own does, so a write that reads nothing new is never answered from
+  a deposed leader's state. Each write's
+  claim is checked at the batch's base and refused alone, as are writes past their deadline. On the session worker
+  (`run_batch`), write k runs over the overlay of the writes before it that wrote, at the chained base above, so
+  every replica's base fence passes them in order; a write that wrote nothing gets no entry and no token
+  (AC-T1.10.R4) and moves neither the overlay nor the base; a write that fails rolls back alone; a write that
+  changed page 1 past the database's size ends the batch (`Prepared::ends_batch`: its read set's page 1 is
+  `Other`, or, without a read set, any write of page 1), and the writes after it go back to `waiting` unrun, in
+  order. So do the writes behind one past its deadline whose pages they would be prepared over, and the writes
+  behind entries that fill the room the batch's one proposal has (`Room`, above: the core's page within the wire
+  record's bound, the entries an append carries and the log may hold not yet durable, what the log may still hold
+  uncommitted, and what the replica's budget may reserve): the batch's entries and its overlay, which holds the
+  pages they carry, are bounded by it. A write already past its deadline comes back unrun and is refused `Timeout`. When
+  the batch comes back (`decide`), the leader walks the writes in order and collects their entries, each made
+  ready by `stamped`: held to the entry's bound, its stamp written, and at the leader checked against the point it
+  appends after (the log's last for the first, the entry before it for the rest). Once the walk ends it proposes
+  them as one message (`propose_entries`). The first write gets the read-set rebase a single write gets; a chained
+  write is proposed only while the log's last point is still the batch's base. All the entries append or none
+  does. If the proposal is refused whole (the log's uncommitted room, the budget, a lost lead), the first write is
+  refused as it would be alone. Every write after it was prepared over its pages, so data goes back to `waiting`
+  in its order, ahead of the writes the walk already sent back, and a spent call is refused `Serialization`. If
+  the owner is fenced, before the proposal or by it, nothing is proposed and every write the walk proposed or held
+  is refused with the fence. A write that wrote nothing or failed after a proposed one is
+  held until that write applies, since its answer read that write's pages, and refused `Serialization` if it
+  doesn't; if the log moved while the batch ran, so the first write's entry lands past what came between, such a
+  write read a state the log never holds: data goes back to `waiting` and a spent call is refused `Serialization`.
+  A write refused at its proposal after a proposed one (past the entry's bound over its pages) is held the same
+  way. A fenced proposal ends the owner, every write it never reached refused with the fence. The first state-changing write not proposed ends the walk: every write after it read its pages, so data
+  goes back to `waiting` in order and a spent call is refused without running again (`NotLeader` if the lead
+  moved, else `Serialization`). Each committed entry answers its own caller with its own token
+  (`a.index < b.index`); displacement, expiry and shutdown are per write. A batch whose first write the replicated
+  class answered on its commit goes on behind that write's apply, or behind the image that covered it, as any
+  batch does (`Pending::next`), whatever term it applies in.
+- **Why a schema change ends the batch.** A connection reparses its schema when page 1's schema cookie differs
+  from the one it holds (`Connection::maybe_reparse_schema`, before a transaction begins), and it reads page 1
+  through the pager, so through the overlay. A write staged over a `CREATE TABLE`'s page 1 therefore sees the
+  uncommitted table and succeeds, but its connection keeps that schema after the rollback, and its next statement,
+  a write or a read, is refused `Unavailable("Database schema changed")`. Measured once with a throwaway probe on
+  this branch (not kept as a test): `CREATE TABLE t2` wrote pages 1, 31 and 43, and an `INSERT INTO t2` over its
+  pages wrote page 43; then an insert without the overlay and a read of `sqlite_schema` on the same connection
+  were both refused. So no write is ever staged over a page 1 whose schema cookie changed: the batch ends after
+  that write.
+- **Found building the batch, and fixed: a closing segment's frame taken for the writer's own.** The batch's
+  first build lost writes. Eight inserts were batched behind one write on a three-member driven group. Each got its
+  own token, in order, in fewer than eight leader flushes, yet in 4 of 12 runs every member held only the last
+  insert and the write before the batch: each write k had read the committed page, not the overlay's image of it,
+  and its entry overwrote the rows of the writes before it. With the leader's flushes held
+  (`Driven::hold_flushes`) it passed 12 of 12. A trace of every page read under an overlay (a throwaway probe, not
+  kept) showed which step: in the failing run each write read the leaf with its write base at 0 and the leaf's
+  newest frame at 3, in the closing segment. The flushing pass had let the log switch segments (store.md decision
+  45), so the new segment was empty while the leaf's committed frame waited, uncopied, in the closing one.
+  `read_overlaid` compared frame numbers alone, took that committed frame for the write's own spill, and gave up
+  the overlay. In the passing runs the leaf's frame had been copied and the overlay was read. The own-frame test
+  now checks the segment as well (`written_past`), and `read_shared`, which asked the same question by number, uses
+  it too: a writer reads a closing segment's committed frame through the shared pages, as a reader does.
+
+- **Part 3, built: strict-FIFO submit pre-drain, symmetric follower batching, atomic chained-base rebase, and
+  fail-closed commit/snapshot resolution.**
+  - **Strict-FIFO `pre_drain_submits`:** Taking one input per step left 31 pre-queued writes sitting in the channel
+    when write 1 called `waiting.fence()`, splitting a 32-writer burst into batches of 1 and 31. When an owner receives
+    an `Input::Submit`, `pre_drain_submits` now drains up to `command_bound()` (derived from QB.1's `queue_bounds`, no
+    picked constant) consecutive leading `Input::Submit` envelopes into `waiting` before issuing `ReadIndex` and
+    fencing `waiting`. It drains `paused_inputs` first and touches the ingress channel only once `paused_inputs` is
+    empty, stopping at the first non-`Submit` (leaving it at the front of `paused_inputs`) so control records and
+    membership changes keep strict FIFO ordering beside the DRR drive quantum (Shreedhar and Varghese, SIGCOMM 1995,
+    Theorem 4.5).
+  - **Symmetric follower batching:** `Actor::batches` admits both a leader holding no write slot and a follower that
+    completed its leader-granted write-slot barrier (`stated_deadline`). The follower runs the same `run_batch`,
+    `Room`, and `propose_entries` path as the leader, forwarding its batch as one multi-entry `MsgPropose` bounded by
+    `wire_room`. Request identities (`self.serial`) are assigned in `decide` only for entries actually proposed so
+    `close_behind()`'s serial immediately follows the batch's last proposed entry; the leader records the last entry's
+    identity in `self.forwarded` so `follows()` suppresses redundant slot-close barriers, while budget refusals and
+    dropped forwards still release the slot cleanly (`end_slot`, `close_behind`).
+  - **Atomic chained-base `rebase_writes`:** When a follower's forwarded batch arrives at a leader whose log has moved
+    past `E_1.base`, `rebase_forward` calls `rebase_writes`, which validates every entry `E_1..=E_k`'s read and write
+    sets against the same leader log slice `(E_1.base.index + 1)..=before.index`—never against `E_j`'s chained
+    `base.index`, which would skip intervening leader entries and violate strict serializability (Bernstein,
+    Hadzilacos and Goodman, *Concurrency Control and Recovery in Database Systems*, 1987, ch. 2). Either every entry
+    decodes, keeps the contiguous chain, conflicts with nothing in that slice, and re-encodes onto
+    `before, (before.index + 1, T), ...`, or none is rebased so all fail the base fence together.
+  - **`Phase::RefusedChained`:** Because a follower's un-rebased batch can commit past a moved base and have its first
+    entry refused at apply, `Pending::next` promotes a `Staging::Proposed` entry behind a refused predecessor to
+    `Phase::RefusedChained`, which answers each chained refusal honestly and fences if a chained entry ever applies
+    `Ok` over pages a refused predecessor never wrote.
+  - **Exact-context `Staging::Answered` commit answering and fail-closed `UnknownOutcome` on unmatched snapshot
+    coverage:** Under `Durability::Replicated`, `answer_committed()` matches both the head
+    (`Phase::Proposed -> Phase::Answered`) and trailing batch entries (`Staging::Proposed -> Staging::Answered`)
+    strictly by exact request context (`entry.context == staged.context`) against committed unstable entries, stopping
+    at the first unmatched entry and never answering `Ok` behind a refused predecessor. In `release()` and `expire()`,
+    `advance_answered()` advances only `Phase::Answered` writes whose exact-context committed index is already covered
+    by `applied` (in `release()`, before matching each `Applied` at `applied.index`, it advances any `Phase::Answered`
+    with `index < applied.index` so a snapshot-covered head followed by a normal apply in the same drive still matches
+    the next entry by exact context). A promoted `Phase::Proposed` or `Phase::RefusedChained` write is never answered
+    `Ok` from index coverage alone: `expire()` runs term and leader checks first (while uncovered `Phase::Answered`
+    heads still survive term changes), and if the term/leader changed or an installed snapshot covered `chained_index`
+    without matching the write's context, it fails closed with `Refusal::UnknownOutcome`, voids any `Staging::Held`
+    writes behind it (`Refusal::Serialization`), ends trailing `Staging::Proposed` writes with `UnknownOutcome`, and
+    clears `pending`. (An earlier revision, `8957e9d4`, answered `Phase::Proposed` writes `Ok` from
+    `applied >= chained_index` before checking term/leader; `rev-w3d1-claude` proved this could falsely acknowledge an
+    uncommitted tail overwritten after a leader change or a snapshot-covered refused write.)
+  - **Live-follower compaction tail retention (`compact_keep`):** Under follower batching in `Durability::Replicated`,
+    a leader calling `compact(0)` once `compactable` crossed twice the initial image (`HELD_FOR_FOLLOWERS`) could
+    delete the tail of a live follower's own forwarded batch before the follower received it, forcing a snapshot that
+    erased entry contexts and forced fail-closed `UnknownOutcome` answers. On a leader's scheduled compaction (never
+    during an admission stall), `compact_keep()` now retains `(at + 1)..=applied` for live, unsuspected
+    `ProgressState::Replicate` peers whose `matched.max(held)` advanced past the log's current `start` and whose
+    missing tail fits within one learned compaction threshold (`image * expansion`; Ongaro, Stanford 2014, §5.1.2).
+    This keeps live followers streaming their batched entries on `MsgAppend`, guarantees compaction drops below
+    threshold in one pass, and ignores dead, suspected, probing, snapshotting, or far-behind peers so none can pin the
+    log.
+
+Point 5 of "Decision (lane P6)", one pending write per owner, is superseded on the leader and on a follower holding
+its write slot: the writes waiting behind the one handed to its session worker join that write's batch, as above. An
+owner's inline session still prepares one write at a time.
+
+### Evidence
+
+- Part 1: `storage::pager`'s `c4_read_overlay_order_own_spills_win_and_nothing_is_shared` (both page paths, shared
+  pages on): the overlay's image over the cached and the shared committed page, the transaction's own spilled frame
+  over the overlay, and the committed row on every connection after a clear. It fails with the own-frame check
+  removed (it reads the overlay's 20 for the spilled 21) and with the cache purge removed (it reads the cached
+  committed 10 for the overlay's 20). `db`'s `c4_isolated_overlay_writes_chain_and_fail_alone`: two increments of one
+  row staged through the overlay and applied in order leave both; an `INSERT OR ROLLBACK`, a `UNIQUE` conflict and a
+  write past the byte cap each fail alone with the overlay unchanged; a zero-match `UPDATE` writes no page; two
+  writes each near the cap pass together.
+- Part 2's staging, through `Machine::apply` on a leader's machine and a follower's: `replication`'s
+  `c4_staged_writes_chain_bases_and_pass_every_replicas_fence` stages two increments of one row and an insert in
+  term 2 on a term-1 base; all three pass every replica's fence and both increments survive. On two more replicas,
+  the second increment prepared at its chained base without the overlay passes the fence and loses the first
+  increment, and one chained at the session base's term is refused `Serialization`.
+  `c4_a_failed_or_empty_write_moves_neither_the_overlay_nor_the_base`: an interrupted insert and a zero-match
+  `UPDATE` between two increments take no entry, and the second increment applies right after the first. With the
+  overlay ignored in `prepare_at`, the first test leaves `(rows, sum, row 1) = (2, 7, 0)` for `(2, 9, 2)` and the
+  second `(1, 1, 1)` for `(1, 2, 2)`.
+- Part 1 beside a closing segment: `storage::pager`'s `c4_read_overlay_wins_over_a_closing_segments_frame` (both
+  page paths) commits a row of 10, images a prefix setting it to 20, switches the log, and reads the row in a write
+  transaction over the overlay: 20, though the row's committed frame is in the closing segment, numbered past the
+  write's base. Before the fix it read 10.
+- Part 2's batch in the owner, on a three-member driven group with the leader's flushes free:
+  `c4_a_leaders_batch_answers_each_write_with_its_own_token_in_fewer_flushes` (seven of eight writes join the first's
+  batch, eight tokens in order, fewer than eight leader flushes, every member holds all eight and the write before),
+  `c4_a_batchs_writes_read_their_prefix_and_a_failed_or_empty_write_ends_alone`,
+  `c4_a_schema_change_ends_its_batch_and_the_write_behind_it_runs_after_it_commits` and
+  `c4_a_batch_whose_lead_moved_while_it_ran_proposes_nothing_and_runs_each_call_once`. With
+  `c4_a_failed_or_empty_write_moves_neither_the_overlay_nor_the_base`, the five passed in 20 of 20 consecutive
+  runs, and 20 of 20 again one test at a time (debug build, Apple M-series, 2026-11-30); before the fix, test (a)
+  failed 4 of 12. The commit rate the batch targets, the 1-to-32-writer rate above, is not measured yet.
+- The batch's review fixes (a blind review of `eb863009..1f32e642`), each test red before its fix:
+  `waiting`'s `c4_waiting_fences_only_the_submits_waiting_at_the_barrier` (it took a submit that came after the
+  barrier); `c4_a_write_that_came_after_its_batchs_barrier_was_asked_waits_for_its_own` (it joined the batch, 1
+  write for 0); `c4_a_session_running_past_its_deadline_never_wakes_its_owner_at_once` (the owner's next deadline
+  was due at once, round after round, while the session ran); `c4_a_batched_write_past_its_deadline_is_refused_timeout_and_never_runs`
+  (its session ran, 1 for 0); `storage::pager`'s `c4_read_overlay_set_and_clear_forget_the_cached_schema_cookie`
+  (the cookie cached before the overlay survived it, `Some(7)` for `None`). The lead-moved test above now queues its
+  two writes behind a held write, so they wait at the barrier of the write they join.
+- The batch's third review's fixes (rev-c4-r2): `c4_a_batch_past_its_wire_room_proposes_its_prefix_and_never_fences_its_leader`
+  (a wire lowered before a batch is decided: its prefix proposed, the leader not fenced),
+  `cp_t1_8_a_followers_slot_close_refused_by_a_full_budget_never_fences_it`,
+  `c4_writes_behind_a_first_answered_at_commit_expire_and_never_wake_their_owner_at_once`,
+  `c4_a_batchs_room_takes_its_first_entry_and_each_after_it_only_within_every_bound` and `storage::pager`'s
+  `c4_read_overlay_is_refused_inside_a_write`. The fourth's (rev-c4-r3):
+  `c4_a_wire_lowered_under_built_appends_and_a_lagging_follower_never_fences_its_leader` lowers the test's memory
+  budget so the leader's own `rebound` takes the wire to an insert's entry and a half, in the step whose drive takes
+  a batch's three-entry appends, and then lets a follower five entries behind catch up. At `9d1a5d1d` the leader's
+  step failed `TooLarge("replica outgoing record")` (12674 bytes past 6834), its own append refused and the leader
+  fenced; with the fix every write commits and the follower catches up, the leader in its term. The window its
+  members measure (`carry`) holds that follower's catch-up appends to one entry, so with the built-to bound alone
+  the test passes too: the page that follows the wire bounds a catch-up only where a window doesn't, which no test
+  here drives apart yet. The fifth's (rev-c4-r4):
+  `c4_a_wire_lowered_under_a_followers_forward_held_behind_its_flush_never_fences_it`, on three members whose logs
+  each sit behind a gate, holds a follower's flush with the leader's append in it, lets the follower's write
+  propose, so its forward waits in the shell behind that flush with none in the core, and lowers the follower's wire
+  under it. At `7232ed58` the follower's step after the flush failed `TooLarge("replica outgoing record")` (4286
+  bytes past 2511) and fenced it; with the fix the forward leaves, the follower's write is answered `Serialization`
+  (the leader's insert took its base, the write slot being off) and every member holds the leader's rows.
+- One proposal per batch: `c4_a_leaders_batch_goes_to_each_follower_as_one_append_made_durable_at_once` sees every
+  record the members send in the driven group, under the persisted class and the replicated class. It batches eight
+  inserts behind a held write and checks four things: their tokens are at contiguous indexes; exactly one `MsgAppend`
+  to each follower carries any of their entries, and it carries all eight; each follower's first durable
+  acknowledgment reaching any of their indexes reaches the last; and every member holds all eight. Before
+  `propose_batch` was wired into `decide`, it failed with eight appends to follower 2, one entry each
+  (`[[4], [5], ..., [11]]`). Under the replicated class a follower's held answers, sent before it is durable, are
+  capped by its durable promise (hyper-raft's `answer_held`): follower 2's said 4 while it held the whole batch, and
+  its first durable answer said 11.
+  `c4_a_batch_refused_whole_appends_nothing_and_answers_each_write_truly` covers a batch the core refuses whole. It
+  offers the lead to a follower while a batch of four runs, and its records stay unrelayed, so the core refuses
+  the proposal `Dropped::Transferring` in the same term. The leader's log stays as long as before. The first write
+  is refused `Unavailable` and the three after it `Serialization`, each session runs once, and no member holds a
+  row of the batch. The vendored change's own tests are
+  `hyper-raft`'s `a_batch_proposed_as_one_message_appends_all_or_none_and_goes_out_in_one_append` (one append per
+  follower; a batch past `max_uncommitted_size` and an empty batch change nothing) and `hyper-durable`'s
+  `a_batch_proposed_as_one_message_is_written_once_and_refused_whole` (one write, applied in order; refused
+  whole past the budget). They need upstream's `hyper-check`, which `vendor/MANIFEST.toml` doesn't take, so they
+  run in a copy of the vendored tree with that crate added, not in this workspace.
+- Part 3 (strict-FIFO pre-drain, symmetric follower batching, atomic chained-base rebase, and `rev-w3d1-claude` F1
+  fail-closed fix):
+  - `c4_pre_drain_batches_32_submits_on_round_1_and_stops_at_non_submit_in_strict_fifo_order`: 32 pre-queued submits
+    on an idle leader form one batch of 32 (`batched == 31`) in one `MsgAppend` per follower; a `Receive` stops
+    pre-drain in strict FIFO order both in normal intake and across `Egress::Pause` / unpause backlogs.
+  - `c4_follower_chained_batch_rebase_detects_conflict_on_later_entry_and_never_commits_stale`: a follower's 2-entry
+    chained batch `[E1(writes P), E2(reads P+Q, writes R=P+Q)]` captured while the leader commits `Q=50` is refused
+    atomically (`read_sets_moved == 0`, both `Serialization`, follower not fenced, stale `E2` never commits); the
+    disjoint positive control (`S=99`) rebases and commits both consecutively.
+  - `c4_follower_batch_respects_wire_room_closes_slot_via_forwarded_and_recovers_on_drop`: 4 follower writes forward
+    in one `MsgPropose`, update `self.forwarded`, suppress `close_behind()` (`seen_close_resps == 0`), respect tight
+    `wire_room` without fencing, and recover cleanly from both local budget refusal and dropped multi-entry forwards.
+  - `c4_expire_fails_closed_on_unmatched_chained_writes_across_term_change_and_snapshot` and
+    `c4_release_advances_snapshot_covered_answered_head_before_matching_next_applied_entry` (plus the independent
+    `rev-w3d1-claude` repro `run.sh`, which failed with exit 101 at `8957e9d4` and exited 0 after the fix): unmatched
+    chained `Phase::Proposed` and `Phase::RefusedChained` writes never answer `Ok` on term change or snapshot coverage
+    (always `UnknownOutcome`, voiding trailing `Held` writes and clearing `pending`), while exact-context
+    `Staging::Answered` entries and same-drive `release()` exact-context matches answer cleanly and uncovered
+    `Phase::Answered` heads survive term changes.
+  - `v7_a_hundred_and_twenty_eight_spread_writers_are_each_answered_with_no_stale_base` passes 5 of 5 consecutive runs
+    in both `Persisted` and `Replicated` classes with zero stale-base refusals and zero `UnknownOutcome` answers once
+    `compact_keep()` preserves live followers' in-threshold batch tails.
+  - `c4_compaction_keeps_a_replicating_followers_tail_and_none_for_a_probing_or_suspected_one` and
+    `c4_compaction_keeps_no_tail_for_a_replicating_follower_behind_past_its_threshold` (`rev-w3d1-r2-claude` P3) test
+    the `compact_keep()` falsifier below, with member 3 cut off. A replicating peer keeps exactly `durable - matched`.
+    A suspected or probing peer keeps nothing. A peer behind by more than one threshold lets the leader's log start
+    past it. Removing the `Replicate` filter, the threshold filter, or both fails at least one of the two tests. With
+    both removed, all 52 targeted tests passed before these two were added.
+
+### Falsified by
+
+- a batched write's answer or token computed on pages of a write that was never proposed;
+- two state-changing writes sharing one entry, or a write's entry carrying another write's pages or bytes;
+- a page an overlay served found in the shared pages, or read by a later transaction, after the overlay is cleared;
+- a write prepared over an overlay reading the committed version of a page the overlay holds, as the first build
+  did beside a closing segment (the finding above);
+- a batched write acknowledged with a token whose rows a member doesn't hold once the batch has applied;
+- a chained `Phase::Proposed` or `Phase::RefusedChained` write answered `Ok` from log-index coverage alone without its
+  own exact-context `Applied` or `committed_verdict` match, across either a term/leader change or an installed
+  snapshot;
+- a follower's chained batch rebased across an intervening leader write that conflicts with any entry `E_2..=E_k`, or
+  partially rebased;
+- `pre_drain_submits` reordering a `Submit` ahead of an earlier non-`Submit` input or draining past `command_bound()`;
+- a dead, suspected, probing, or behind-by-more-than-threshold peer pinning the leader's compaction via
+  `compact_keep()`;
+- a batch's entries reaching a follower whose window holds them in more than one append, any member's record (a
+  leader's append, a follower's forward) past the wire record's bound it was built to, a write refused because a
+  write behind it in its batch was past its proposal's room, a follower acknowledging only a prefix of them, or a
+  refused proposal leaving some of them in the log;
+- the 32-writer commit rate on three members no better than the 1-writer rate.
+
+## Decision (W3D-1 fix A): pipelined leader batches (2026-12-01, CP-T1.13; built)
+
+### What was wrong
+
+A leader had one batch in flight (`Actor::pending`). The next batch waited in line until the one before it applied,
+so its barrier never overlapped the flushes before it, and each batch's commit was a write of its own: hyper-durable
+writes a commit that moved alone when the fence asks for it (`Writes::fenced`), because no later entries write was
+there for it to ride (`replica.rs` take_ready, "A commit that moved alone rides a later write").
+
+### The decision
+
+- **State.** `Actor::chain: Option<Chain>` is Some while `pending` is this leader's proposed chain: its term, its
+  namespace, its `tip` (the point its last entry makes) and each batch's pages with its last entry's index
+  (`Chain::laid`), dropped as that entry applies. `Actor::next: Option<Pending>` is at most one batch past the
+  chain, at its own barrier or out on the session worker. `settle_chain` keeps them true after release, decide and
+  expire: the chain ends when `pending` ends or the term or lead moves, and once `pending` ends, `next` takes its
+  place, so `pending.is_none()` still means nothing of this member's is in flight for every other waiter (owner
+  sessions, slots, member changes, compactions).
+- **Start (`pipelines`).** A submit starts `next` while the chain is in flight only if it writes to the chain's
+  namespace (never a compaction step), no batch is past the chain already, this member leads the chain's term with
+  no write slot, turn, seed, class, member change or transfer under way, its log ends at the chain's tip, and the
+  batch's room ([`Room`]) holds one more entry that writes, at its fewest bytes (`Prepared::min_encoded_len`, with
+  the stamp `encoded` adds): the stamp (24 bytes), the baseline's prefix and declaration where one is declared,
+  the tip's index and term as varints, one whole page (`validate_pages`: the list's length, the lowest page id,
+  the 4096-byte page's two-byte length and its bytes) and, on a timed base, an empty read set's two bytes; 4126
+  bytes untimed at the fewest, never a bare page's 4096. A write whose session read more pages than its entry
+  carries goes without its read set, two bytes fewer: held to this, it waits for the chain to apply instead. So a
+  call never starts where no write of it could fit. There is no picked depth: the bounds are the room and the
+  waiting line's. Each batch crosses its own ReadIndex barrier, asked after its writes arrived
+  (`waiting.fence()`); at it, its deadline wakes the owner (`Actor::deadline`).
+- **The line's order (`Arrival`).** `Actor::receive` is told where a submit came from. One from the command queue
+  (`Arrival::New`) waits behind every submit already in line, so a write never pipelines past a query or another
+  namespace's write that came before it, and a stream of writes can't hold the line back while the chain grows. The
+  line's first, taken to start (`Arrival::Front`), keeps its place at the front if it can't, so the line stays in
+  its order of arrival.
+- **The write slot.** No follower's write slot begins while `pending` or `next` is out on the session worker
+  (`start_slot`): the leader appends that batch's entries when it comes back, which a slot begun meanwhile would not
+  hold ("the write slot": the leader appends nothing of its own while a slot is held). A batch at its barrier, either
+  one, is the leader's own write to prepare when its turn is owed.
+- **Run.** A batch extending the chain prepares at `chain.tip` over the chain's pages, later batches' over earlier
+  ones' (`Chain::pages`), and its first write is held to the room: behind a chain it is never alone
+  (`Room::alone`), whether or not the chain's entries committed, as the chain's pages hold the budget's room
+  whatever the log holds uncommitted. The chain's pages are a second copy of its entries' data, held outside the
+  replica's budget, so the budget's room is charged with them (`Chain::bytes`), and a batch behind the chain takes
+  half of what is left past them (`CHAIN_COPIES`): each byte it proposes is held twice until it applies, in the
+  log (charged to the budget) and in the pages it lays. As a batch is decided, the chain starts or extends only
+  while its pages and the pages it already holds fit what the budget has left past the batch's entries; past that
+  the chain ends, so the entries and the pages together never pass the budget's limit. Only a write whose entry
+  took the room lays its pages under the next and moves the point the next is prepared at (`Back::tip`,
+  `Back::entries`): one past the room ends the batch and lays nothing. The group's first stamped entry (a base not
+  `timed`) ends its batch, as its apply makes the closed time's table beyond its pages.
+- **Decide.** A batch prepared over a chain's pages (`Back::over`, with the index applied as it was handed off)
+  proposes only while the chain still stands at the point it was prepared at, its writes joining the chain's
+  batch; a write that wrote nothing, or refused there in its lead, is held behind the chain's last write and
+  answered as it applies. Once every entry it read applied and none of them was refused since it was handed off
+  (`Actor::refused`, raised by every answered entry whose apply was refused, first thing in `release`), it is
+  decided as one prepared at the applied point; otherwise nothing it read stands: its data waits in line again,
+  and a call, or a refusal (`NotLeader` once the lead moved), is answered now. A batch starts or extends the chain
+  only if it is on the log it was prepared on and every entry whose pages the worker laid was proposed,
+  contiguously at the log's end; any other proposal ends it, and so does a batch past the chain whose first entry
+  finds no room, so its write waits for the chain to apply instead of starting behind it again. A proposal refused
+  whole answers its first proposed write with the refusal; writes held before it stand.
+- **End.** A refused, displaced or term-ended chain ends as a batch does (`Pending::next`, `expire`, displaced):
+  a proposed write is answered `UnknownOutcome`, never a guess (7d995d60's fail-closed rule), and a write that
+  proposed nothing gets a known outcome: requeued at its barrier, or decided as any batch whose lead moved. An
+  owner that ends answers `next`'s writes with its reason, as they proposed nothing. `release` settles the chain
+  before it lets a read barrier's write go on, so a `next` whose `pending` just applied goes on in its place.
+
+### Evidence
+
+- Red first on `68822efd`: `c4_pipelined_a_leaders_next_batch_is_proposed_while_the_one_before_it_waits_on_its_flush`
+  failed, the write of 2 not proposed while the write of 1 (at 4) waited on the leader's held flush (applied 3).
+- `c4_pipelined_a_chained_batchs_commit_rides_the_next_batchs_write`: the same two writes with the leader's flushes
+  held, pipelining off and on (a test's control). The leader wrote its commit alone twice off and once on. A commit
+  rides the first write whose `Ready` states it, so the test lets the leader's flushes go only once the write of 2
+  is proposed and the leader knows the write of 1 committed; without that wait, followers acknowledging late under
+  load made it fail about 1 run in 15.
+- `c4_pipelined_a_write_never_passes_a_query_waiting_before_it`: red first on `70deacf8`'s production code (the write
+  of 2 was proposed past the query waiting before it); with `Arrival`, the query runs first and counts one row.
+- `c4_pipelined_a_followers_write_slot_waits_for_the_leaders_next_batch`: with `next` out on the session worker and a
+  follower's barrier waiting at the leader, no slot begins; it begins once `next`'s entries are proposed.
+- `c4_pipelined_a_batch_reads_and_rewrites_the_unapplied_rows_of_the_batch_before_it`: a batch adding 10 to every
+  row, proposed behind the unapplied insert of 1 and 2, leaves exactly 11 and 12 on every member.
+- `c4_pipelined_a_chain_whose_lead_moves_ends_unknown_and_leaks_nothing`: two chained batches proposed and a third
+  submitted, the lead handed off with the flushes held. Both proposed writes are answered `UnknownOutcome`, the
+  third gets a known outcome every member agrees with, and the old leader's admission gives back every byte.
+- Round 7 (blind review of `bb438f41`), red first on `bb438f41`'s production code:
+  `c4_pipelined_a_write_past_its_batchs_room_lays_no_pages_and_no_write_behind_it_is_lost` (a write past its
+  batch's room on the worker, proposed once the room grew, left its pages out of the chain: every member held
+  1, 10 and 30, the acknowledged 20 lost); `c4_pipelined_a_next_call_whose_lead_moved_while_it_ran_is_refused_not_leader_never_fenced`
+  (the old leader fenced, "a batch read over a chain that no longer stands");
+  `c4_pipelined_a_next_batch_at_its_barrier_wakes_its_owner_at_its_deadline` (the leader's next wake was its tick,
+  5 ms past the next batch's deadline); `c4_pipelined_a_call_without_a_pages_room_behind_the_chain_waits_and_commits`
+  (no pass on the base: the run did not end in 90 s; the cause is inferred, not traced: the call, behind a chain
+  its followers had committed, taken as alone past half a page of room).
+- Round 8 (blind review of `ef2a6d70`), red first on `949b3d0d`'s production code:
+  `c4_pipelined_a_call_with_a_pages_room_and_no_more_behind_the_chain_waits_and_commits` (with room for exactly a
+  page's data behind the chain, the call started there and the leader sent a 4294-byte record past the 4273-byte
+  wire); `c4_pipelined_a_chains_pages_never_pass_what_its_replicas_budget_has_left` (the chain held 4096 bytes of
+  pages with 0 bytes of the budget left at its start, and 8192 with 5880 left at its extension). The fewest bytes
+  of a write's entry are counted by hand in `a_writes_fewest_encoded_bytes_are_a_one_page_writes_counted_by_hand`
+  (4102, 4104 with an empty read set, 4153 under a declared baseline).
+- The throughput effect (about 2x by the diagnosis: a batch's commit rides the next batch's write, and its barrier
+  overlaps the flushes before it) is inferred, not measured; it is measured at load average under 2 (§7).
+
+### Falsified by
+
+- a batch proposed behind a chain whose tip is not its log's last entry, or in another term;
+- a write prepared over a chain's pages answered before the chain's write it read applies, or answered `Ok` when
+  that write is refused;
+- a chain's pages kept after the entries that carry them applied, or a batch handed off past the room the chain's
+  pages leave;
+- a chain's pages more than what the replica's budget has left past its entries, or a call started behind a chain
+  whose room is short of `Prepared::min_encoded_len` and its stamp;
+- a proposed write of a chain whose lead moved answered with anything but `UnknownOutcome`;
+- a leader's commits written alone no fewer with pipelining on than off for the same writes;
+- a submit started, or taken into a batch, before one that waited in the line before it;
+- a follower's write slot begun while the leader's `pending` or `next` is out on the session worker;
+- a chain whose pages lack an entry it proposed, or hold one it did not, or a batch decided as prepared at the
+  applied point over a chain entry refused at its apply;
+- a leader fenced, or a call answered other than `NotLeader`, as a lead moves while `next` runs;
+- a batch's write prepared behind the group's first stamped entry before it applied.
+
+## Decision (W3D-3a): peer busy-time carriage and natural group commit (2026-12-01, CP-T1.13; built)
+
+### What was wrong
+
+Live 3-node persisted-class benchmarks at 32 writers on `33ba3b26` were bimodal between ~30 w/s (`p50 ~1,065 ms`) and ~145 w/s, collapsing whenever the host was calm. Two defects compounded:
+
+1. **Collapsed per-peer carriage window (`Actor::carry`).** `Actor::carry` weighed each peer's `Drain` once per tick without calling `Drain::came` or `Drain::dry` on per-peer queues, and converted an unmeasured `None` rate via `.unwrap_or(0).max(RECORD_BYTES)`. Quiet 129-byte heartbeats drained in microseconds were divided by the full 10 ms tick interval (`~12.9 KB/s`), collapsing `carried` to `RECORD_BYTES` (`120 B`) and `inflight_window` to `240 B` (`<<` one ~20.5 KB write entry). Under `hyper-raft`'s `Inflights`, a 30-entry batch was throttled to 1 entry per follower `F_FULLFSYNC` round trip until a host stall inflated RTT above 20 ms.
+2. **Eager 1-write pipelining during leader disk flush.** Because `Actor::joins_chain` allowed starting `next` while the leader's own log flush was still in flight (`in_flight() > 0` or `unstable` non-empty), the very first writer arriving after batch 1 proposed immediately peeled off as a 1-write `next` batch, fragmenting concurrent writers instead of coalescing them while the leader's disk was already busy.
+3. **Stale chain retention on diverged log tip (`rev-w3d1-fixa-r3-agy` P3).** `Actor::settle_chain` only cleared `self.chain` when `pending` ended or the leader/term changed, keeping `Chain::laid` overlay pages allocated when an unrelated entry appended past `chain.tip.point()` in the same term.
+
+### The decision
+
+- **Per-peer busy-time carriage (`Outgoing::paths`).** Each peer's outgoing queue depth (`queued`) and `Drain` live together in `Outgoing::paths` (bounded by `limits.members`, pruned on every `carry()` to active configuration members, and seeded from any records still in `Outgoing::messages` when a removed peer rejoins so partial drains never call `Drain::dry` prematurely) using a monotonic clock shared on `Control::{clock, started}`. `Actor::release` calls `Drain::came` on `0 -> 1` (and `Drain::dry` if `Egress::Shed` empties a peer); `ReplicaHandle::drain` calls `Drain::drained` and `Drain::dry` on `1 -> 0` under the same `outgoing` lock. `self.outgo` (overall QB.1/QB.2 bound) is untouched. In `Actor::carry`, when `path.drain.carried(round_trip)` is `None` (unmeasured or sub-tick drain), `set_carriage` is skipped instead of clamping to `RECORD_BYTES`.
+- **Event-driven natural group commit (`Actor::leader_log_busy`, zero picked constants).** `Actor::joins_chain` requires `!self.leader_log_busy()`, where `leader_log_busy() = self.replica.in_flight() > 0 || !self.replica.core().raft.log().unstable().entries().is_empty()`. When `pending.is_none() && next.is_none()`, a lone writer starts immediately (zero coalescing delay, zero timers). While the leader's log is flushing, arriving submits accumulate in `self.waiting` in strict FIFO order; when the flush completes (`Bell::ring` -> `drive()` drains `in_flight() == 0` and `unstable.is_empty()`), `Actor::step` immediately pops the front of `self.waiting`, pre-drains channel submits, asks one ReadIndex barrier, fences all waiting writes (`waiting.fence()`), and drains every compatible write up to `Room` into one batch over `Chain`.
+- **Observability (`amphora_replica_batch_writes`).** `ReplicaMeter::batch_proposed` records proposed batch write counts (`appending > 0 && proposal.is_ok()`) in `Actor::decide_back` into 15 power-of-two buckets (14 finite bounds `<= 1, 2, 4, ..., 8,192` derived in `const` arithmetic from the append page format ceiling `(COMMAND_BYTES + ENTRY_FIXED_BYTES + 4 * size_of::<u64>() + STAMP_BYTES + COMMAND_ENVELOPE) / (ENTRY_FIXED_BYTES + 4 * size_of::<u64>() + PAGE_BYTES) = 8,093 -> 2^13 = 8,192`, plus `+Inf`) exported via `REPLICA_METRICS` and `ReplicaCounters::{batch_writes, batch_writes_total}`.
+- **Diverged-tip chain cleanup (`Actor::settle_chain`).** `settle_chain` clears `self.chain = None` whenever no chain stands or its term differs (skipping `self.last_point()` when idle or unstanding), and clears `self.chain = None` whenever a standing chain's `chain.tip.point()` diverges from `self.last_point()`, freeing stale overlay pages immediately.
+
+```mermaid
+flowchart LR
+    Submits["Arriving submits"] --> Check{"pending / next none?"}
+    Check -- "Yes (idle)" --> StartNow["Start immediately (0 ms delay)"]
+    Check -- "No (chain active)" --> Busy{"leader_log_busy()?"}
+    Busy -- "Yes (in_flight > 0 or unstable)" --> Wait["Accumulate FIFO in waiting"]
+    FlushDone["Leader F_FULLFSYNC ends (Bell::ring -> drive)"] --> Pop["Pop front, pre-drain, 1 ReadIndex, waiting.fence()"]
+    Wait --> Pop
+    Busy -- "No (leader flush idle)" --> Pop
+    Pop --> Batch["Drain up to Room -> 1 propose_entries -> amphora_replica_batch_writes"]
+    Batch --> Send["Outgoing::enqueued (Drain::came 0->1) -> Host drain (Drain::dry 1->0) -> carry()"]
+```
+
+### Evidence
+
+- **Red-first unit tests on unpatched `33ba3b26`:**
+  - `w3d3a_idle_heartbeats_never_collapse_carried_window_below_entry_size`: failed before fix with `idle heartbeats collapsed peer 2 inflight byte_cap to 240 (<= 16384, rtt=Some(1.880202ms))`. Passes after fix with all 4 batched entries delivered in one `MsgAppend` and `byte_cap > 4 * PAGE_BYTES` for both timed and zero-time (`None`) drains.
+  - `w3d3a_submits_arriving_during_an_in_flight_leader_flush_coalesce_into_one_batch`: failed before fix (`left: 5, right: 4`: W2 proposed alone during W1's held leader flush). Passes after fix: all 8 staggered writes coalesce into 1 batch observed in `amphora_replica_batch_writes` (`batch_bucket(8)` count = 1, `batch_writes_total` delta = 8).
+  - `w3d3a_query_between_batched_writes_keeps_strict_fifo_order`: failed before fix (writes jumped ahead of `waiting`); passes after fix (`Q == 3`, tokens strictly ordered `1..5`).
+  - `w3d3a_settle_chain_clears_chain_on_diverged_log_tip`: failed before fix (`self.chain` stayed `Some` after an unrelated log entry appended); passes after fix.
+  - `w3d3a_single_writer_starts_immediately_with_zero_coalescing_delay`: passes with zero clock advance.
+  - `w3d3a_batch_bucket_ceiling_matches_wire_page_and_room_takes`: failed before fix (`16384 != 8192`); passes after deriving `LAST_BATCH`/`BATCH_BUCKETS` (`15` slots, last finite `8,192`) directly from the append page format ceiling.
+  - `w3d3a_rejoining_peer_reconciles_queued_depth_and_preserves_busy_interval`: failed before fix (`(1, 0) != (1, 1)`); passes after seeding rejoining `PeerPath` depth from `Outgoing::messages` under the `outgoing` lock (`(1, 1) -> (2, 2) -> (1, 1) -> (0, 0)`, no premature `dry()`, full 12 ms busy interval weighed).
+  - `w3d3a_settle_chain_skips_last_point_when_no_chain_can_stand`: failed before fix (`last_point_reads` delta `1 != 0` when idle); passes after short-circuiting `last_point()` unless `chain.is_some() && stands && chain.term == term`.
+  - Regression gates: `queue_bound_a_burst_at_start_is_held_by_the_room`, `window_slow_flooded_fast_starved`, `meter::tests::the_replica_metrics_are_the_ones_the_design_names`, and all `database::replicated` tests pass (7 W3D-1 `c4_pipelined_*` test setups updated from holding `gates[leader]` to holding followers' gates so leader flush completes while `first` remains unapplied; `overlap` releases followers and delivers their quorum acknowledgement to the leader before `second`'s durable write while keeping the original `leader.log().committed() >= first_at` assertion in both pipelining modes).
+- **Live release benchmark (`amphora-bench --repl commit --system amphora --class persisted --batch 1 --text-bytes 600 --deadline-s 10 --relay-records 128 --warmup-s 1 --seconds 4`, macOS `Darwin 25.4.0 arm64`, 18 CPUs, 128 GiB RAM, 2026-12-01, built from `33ba3b26` + W3D-3a patch; host `load1` was `9.0–19.0` due to parallel host activity, above CLAUDE.md §7's `< 2` calm-host bar):**
+  - Writer sweep (`--route leader`, `load1 = 9.27–10.89`, 0 deadline misses throughout):
+    - `1w`: `19.00 w/s`, `p50 = 52.74 ms`, `p99 = 79.87 ms` (no regression vs `~17.25 w/s` baseline)
+    - `2w`: `23.25 w/s`, `p50 = 88.06 ms`, `p99 = 299.01 ms`
+    - `4w`: `34.50 w/s`, `p50 = 112.64 ms`, `p99 = 182.27 ms`
+    - `8w`: `65.50 w/s`, `p50 = 109.57 ms`, `p99 = 229.38 ms` (vs `29.25 w/s` baseline)
+    - `16w`: `100.25 w/s`, `p50 = 141.31 ms`, `p99 = 495.62 ms`
+    - `32w`: `254.00 w/s`, `p50 = 96.26 ms`, `p99 = 311.30 ms` (vs `27–31 w/s` bimodal baseline)
+  - 5-run `32w` stability (`--route leader`, Pass 1 under host spike `load1 = 9.01–18.13`): `198.75, 126.00, 255.25, 148.50, 170.50 w/s` (mean `179.80 w/s`, median `170.50 w/s`, `CV = 27.83%`, 0 misses, zero collapse to 30 w/s).
+  - 5-run `32w` stability (`--route leader`, Pass 2 at `load1 = 11.95–13.53`): `209.50, 249.00, 245.00, 291.75, 219.75 w/s` (mean `243.00 w/s`, median `245.00 w/s`, `p50_median = 129.02 ms`, `CV = 13.14%`, 0 misses).
+  - Spot check (`--route spread --writers 32`, `load1 = 19.00`): `68.00 w/s`, `p50 = 393.22 ms`, `p99 = 1,024.00 ms`, 0 misses.
+
+### Falsified by
+
+- quiet heartbeats drained within microseconds collapsing any peer's `inflights.byte_cap()` below one write entry or throttling a multi-entry batch to 1 entry per round trip;
+- an unmeasured (`None`) per-peer drain clamping `set_carriage` to `RECORD_BYTES`;
+- writes arriving staggered during an in-flight leader log flush peeling off into 1-write batches instead of coalescing into one proposal observed in `amphora_replica_batch_writes`;
+- a lone writer on an idle leader waiting for any timer or coalescing delay;
+- a query queued between writes during an in-flight flush observing a write submitted after it;
+- `Actor::settle_chain` retaining `self.chain` after `last_point()` diverges from `chain.tip.point()`.
+
+## Decision (W3D-3b): one full flush per solo Raft log frame via barrier-ordered confirm and 5-target direct FUA / write-through (2026-12-01, CP-T1.13; built)
+
+### What was wrong
+
+Each solo Raft log frame in `hyper-log::Device::frame()` paid **2 full device flushes** on macOS and Windows (and on Linux in Amphora):
+1. Write `frame S` + `record S (confirms = S-1)` -> `sync_data()` (#1).
+2. `Device::confirm()` writes `confirm S (confirms = S)` via `write_durable_at()` -> fell back to `write_all_at + sync_data()` (#2) because:
+   - macOS has no single-write FUA primitive (only `fcntl(F_BARRIERFSYNC)` ordering and `fcntl(F_FULLFSYNC)` flush);
+   - Amphora opened its Raft log with `CachingRequest::Buffered` (`replicated.rs:2925`), leaving Linux `pwritev2(..., RWF_DSYNC)` FUA unused;
+   - Windows `DeviceFile` had no paired `FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH` handle (`FILE_FLAG_WRITE_THROUGH` is per-handle in Win32 `CreateFileW`, not per-write).
+
+Collapsing the two persist records into one single-record frame (Option B) was **rejected** because it breaks `FORMAT = 3` / `FORMAT_SEALED = 4` and violates **AGL+18 §3.3.3** (Alagappan et al., FAST '18, "Protocol-Aware Recovery for Consensus-Based Storage", https://www.usenix.org/conference/fast18/presentation/alagappan), which requires distinguishing an unacknowledged torn tail from post-ack corruption (`Record::Uncertain`).
+
+### The decision (Option A — zero picked constants, 5 first-class targets)
+
+- **Ordering barrier primitive (`hyper-block` `BlockFile::barrier_data() -> Result<Barrier, DiskError>`):**
+  - **macOS arm64:** On regular files (`!self.node`), `node/macos.rs` (in `hyper-raft`'s `UNSAFE_ALLOWED`, leaving `file.rs` 100% `unsafe`-free) issues `libc::fcntl(fd, libc::F_BARRIERFSYNC)` (Apple `fcntl(2)`: enforces write ordering without flushing the drive's volatile cache). On `ENOTSUP`, `EOPNOTSUPP`, or `EINVAL`, `DeviceFile` latches `barrier_supported = false` and returns `Ok(Barrier::Unsupported)` for seamless runtime fallback; real I/O errors (`EIO`, etc.) return `Err(DiskError::Io)`.
+  - **Linux amd64/arm64 & safe-to-deploy layout preservation:** `barrier_data()` returns `Ok(Barrier::Unsupported)`. `replicated.rs` (`open_raft_log_file`) opens the Raft log with `CachingRequest::Buffered` at `4096` first (preserving creation semantics, btrfs `FS_NOCOW_FL` on empty files, and the volume's buffered `layout_block()` — `4 KiB` on APFS/ext4/XFS/NTFS, `16 KiB` on HFS+, `64 KiB` on 64K Linux/ZFS — across upgrades and rollbacks), then upgrades to `CachingRequest::PreferDirect` at that exact `layout` when accepted (`direct.caching() == Caching::Direct && direct.layout_block() == layout`), falling back cleanly to the already-open buffered handle otherwise. On Linux this unlocks `O_DIRECT` + `pwritev2(..., RWF_DSYNC)` FUA, and `pwritev2(..., RWF_DSYNC)` also runs on `Caching::Buffered` handles (checking alignment only when `Direct`) with a per-handle `dsync_supported` latch falling back to `write_all_at + fdatasync` on `EOPNOTSUPP`, `EINVAL`, or `ENOSYS` — raced dynamically by `Costs::flushing_is_cheaper()` (zero picked constants).
+  - **Windows amd64/arm64:** `barrier_data()` returns `Ok(Barrier::Unsupported)`. `refuses_direct` falls back cleanly on both `ERROR_INVALID_PARAMETER` and `ERROR_NOT_SUPPORTED`. On regular files (`!node`), `node/windows.rs` (in `UNSAFE_ALLOWED`) reopens the paired write-through handle directly from the primary handle via Win32 `ReOpenFile` with `FILE_GENERIC_WRITE`, `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, and matching caching flags (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH` when `Direct`, `FILE_FLAG_WRITE_THROUGH` alone when `Buffered` so both handles bind to the exact same kernel file object across concurrent renames and Windows Cache Manager never mixes cached and unbuffered handles), used by `write_durable_at()` (`Ok(Durable::Written)`) and raced dynamically by `Costs::flushing_is_cheaper()`; reopen failure falls back cleanly to `write_all_at + FlushFileBuffers`.
+  - **`LogDevice` delegation (`replicated.rs`):** `LogDevice::barrier_data()` routes through `DiskSwitch::pass("a barrier")` to `DeviceFile::barrier_data()`, preserving `LogDisk::{Hung, Cut}` fire drills.
+- **Deferred-publication barriered solo confirm (`hyper-log` `Device::frame()`):**
+  - After writing `f.frame` + `f.record (confirms = S-1)`, latch `f.more = f.more || self.follows(f.sequence)` once (so a consumed successor notification on `self.more` is never lost by `frame_unbarriered()`'s post-flush check). If `!f.more` and `barrier_data()` returns `Ok(Barrier::Ordered)`:
+    1. Do **NOT** publish `Completion::Frame` and do **NOT** answer `f.before` yet.
+    2. Write `f.confirm (confirms = S)` at `f.record_at`.
+    3. Call `sync_data()` (**1 single `F_FULLFSYNC`**).
+    4. **ONLY AFTER** `sync_data()` returns `Ok(())`: publish `Completion::Frame`, answer `f.before` and `f.these` durable, record 1 flush (`LogStats::flushes += 1`, `LogStats::barrier_confirmations += 1`), and return `Completion::Confirm`.
+    5. On `Barrier::Unsupported` or `f.more`, execute the existing unbarriered `sync_data()` -> `confirm()` path unchanged (re-checking `self.follows(f.sequence)` post-flush when `!f.more`).
+- **Ordered-epoch crash model (`hyper-sim` & `hyper-block::sim`):**
+  - `Device` tracks barrier-sealed epochs (`sealed: Vec<BTreeMap<u64, Vec<u8>>>`) ahead of the open dirty epoch (`dirty: BTreeSet<u64>`). `Device::barrier()` seals an epoch without updating `durable`. `Device::write_durable()` settles every sealed predecessor epoch in order (and drops their recorded entries) before making the durable write persistent while leaving unrelated open-epoch writes volatile. `Device::states_since_flush()` records barrier epoch boundaries per write so omissions occur only within the last epoch represented in a crash image (keeping no-barrier enumeration bit-for-bit identical). `Crash::LoseAll` drops all epochs; `Crash::Random` and `Crash::Partial { complete_epochs }` enforce prefix ordering so no sector of epoch `k + 1` (`confirm S`) can survive unless every sector of epochs `<= k` (`frame S` + `record S`) survived, while accurately modeling a torn `confirm S` over `record S`.
+
+### Evidence
+
+- **Red-first tests (failed on unpatched code, green after):**
+  - `hyper-log::barrier`: 6 tests covering 1-sync solo frames, non-vacuous torn-confirm recovery across real 512-byte sectors (`Partial { complete_epochs: 1 }`), AGL+18 §3.3.3 `Record::Uncertain` on post-ack bit-flip, dynamic `Ordered -> Unsupported` fallback, deferred-publication fault injection (`sync_data()`, `write(confirm)`, `barrier_data()`), and pipelined successor admission during frame 1's write (3 full flushes + 1 standalone confirm on `Barrier::Unsupported`, 2 full flushes + 1 barrier confirm on `Barrier::Ordered`).
+  - `amphora::database::replicated::tests::w3d3b_log_device_delegates_barrier_and_prefer_direct_flushes_once_per_solo_frame` & `w3d3b_open_raft_log_file_preserves_buffered_layout_across_upgrade_and_rollback`: verify `LogDevice` barrier delegation, capability-probed 1-flush confirmation, and `Buffered <-> PreferDirect` upgrade/rollback preservation across host, 16 KiB, and 64 KiB layouts.
+  - `hyper-sim::storage::tests`: barrier epoch ordering, `write_durable` settling sealed predecessors while keeping open-epoch writes volatile, and barrier-ordered `states_since_flush()` enumeration.
+  - `hyper-block::file::tests`: capability-probed macOS barrier + clone round-trip, Linux/Windows policy unit tests, and 0 upstream `check-contracts.py` violations across all crates.
+  - All 24 recorded `hyper-log::equivalence` FNV-1a hashes remain bit-for-bit unchanged.
+
+### Falsified by
+
+- a solo frame on a barrier-capable file issuing more than 1 `sync_data()`;
+- a failed final `sync_data()`, confirm write, or barrier after `barrier_data()` answering `f.before` or `f.these` durable or publishing `Completion::Frame`;
+- any crash state where `confirm S` survives while any sector of `frame S` is missing or torn;
+- a post-ack bit-flip on a barrier-confirmed frame failing to surface `Record::Uncertain` (AGL+18 §3.3.3);
+- `ENOTSUP`/`EOPNOTSUPP`/`EINVAL` on `F_BARRIERFSYNC` failing the log instead of latching fallback to `Barrier::Unsupported`.

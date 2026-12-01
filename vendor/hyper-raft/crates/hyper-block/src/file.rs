@@ -58,6 +58,19 @@ pub struct DeviceFile {
     /// Whether new space is written with zeros before use ([`DeviceFile::fills_new_space`]),
     /// asked of the file system once, at open.
     fills: bool,
+    /// Whether `fcntl(F_BARRIERFSYNC)` is supported on this regular file; latched `false` once
+    /// the file system refuses it with `ENOTSUP`, `EOPNOTSUPP`, or `EINVAL`.
+    #[cfg(target_os = "macos")]
+    barrier_supported: std::sync::atomic::AtomicBool,
+    /// Whether `pwritev2(..., RWF_DSYNC)` is supported on this file; latched `false` if the
+    /// kernel, seccomp profile, or file system refuses it with `EOPNOTSUPP`, `EINVAL`, or `ENOSYS`.
+    #[cfg(target_os = "linux")]
+    dsync_supported: std::sync::atomic::AtomicBool,
+    /// Paired write-through handle (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH` when
+    /// direct, `FILE_FLAG_WRITE_THROUGH` when buffered) for per-write durability on regular
+    /// files; Win32 `FILE_FLAG_WRITE_THROUGH` is per-handle, not per-write.
+    #[cfg(windows)]
+    write_through: Option<File>,
 }
 
 impl DeviceFile {
@@ -113,6 +126,12 @@ impl DeviceFile {
                 .map_err(wrap("ask whether reads from memory are taken"))?,
         };
         let fills = caching == Caching::Direct && sys::journals_allocation(&file);
+        #[cfg(windows)]
+        let write_through = if !node {
+            sys::open_write_through(&file, caching)
+        } else {
+            None
+        };
         Ok(Self {
             file,
             path: path.to_path_buf(),
@@ -123,6 +142,12 @@ impl DeviceFile {
             resident,
             epoch: crate::resident::Epoch::new(),
             fills,
+            #[cfg(target_os = "macos")]
+            barrier_supported: std::sync::atomic::AtomicBool::new(!node),
+            #[cfg(target_os = "linux")]
+            dsync_supported: std::sync::atomic::AtomicBool::new(true),
+            #[cfg(windows)]
+            write_through,
         })
     }
 
@@ -153,6 +178,21 @@ impl DeviceFile {
             epoch: crate::resident::Epoch::new(),
             // The same file, on the same file system.
             fills: self.fills,
+            #[cfg(target_os = "macos")]
+            barrier_supported: std::sync::atomic::AtomicBool::new(
+                self.barrier_supported
+                    .load(std::sync::atomic::Ordering::Acquire),
+            ),
+            #[cfg(target_os = "linux")]
+            dsync_supported: std::sync::atomic::AtomicBool::new(
+                self.dsync_supported
+                    .load(std::sync::atomic::Ordering::Acquire),
+            ),
+            #[cfg(windows)]
+            write_through: self
+                .write_through
+                .as_ref()
+                .and_then(|wt| wt.try_clone().ok()),
         })
     }
 
@@ -187,28 +227,39 @@ impl DeviceFile {
     }
 
     /// Writes all of `buf` at `offset` and makes that write durable before it returns. On Linux a
-    /// direct file's write goes with `RWF_DSYNC` (pwritev2(2)): the block layer issues it as a FUA
-    /// write where the device advertises FUA (`/sys/block/<dev>/queue/fua`) and the write is an
-    /// overwrite the file system need not log, and otherwise writes and flushes, so the device's
-    /// whole cache is not flushed for one write. Elsewhere, and where the kernel does not take the
-    /// flag, a write and [`DeviceFile::sync_data`] (macOS has no durable write of its own:
-    /// `F_BARRIERFSYNC` orders and does not persist).
+    /// direct or buffered file's write goes with `RWF_DSYNC` (`pwritev2(2)`, kernel >= 4.7),
+    /// latching fallback on `EOPNOTSUPP`, `EINVAL`, or `ENOSYS`. On Windows a regular file writes
+    /// through its paired `FILE_FLAG_WRITE_THROUGH` handle (with matching `FILE_FLAG_NO_BUFFERING`
+    /// when direct). Elsewhere, and where the kernel or file system does not take per-write
+    /// durability, falls back to a write and [`DeviceFile::sync_data`] (macOS uses
+    /// [`DeviceFile::barrier_data`] to order behind one flush instead).
     pub fn write_durable_at(
         &self,
         buf: &[u8],
         offset: u64,
     ) -> Result<crate::block::Durable, DiskError> {
         #[cfg(target_os = "linux")]
-        if self.caching == Caching::Direct {
-            self.check_alignment(offset, buf.len())?;
-            self.check_address(buf.as_ptr().addr(), offset, buf.len())?;
+        if self
+            .dsync_supported
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if self.caching == Caching::Direct {
+                self.check_alignment(offset, buf.len())?;
+                self.check_address(buf.as_ptr().addr(), offset, buf.len())?;
+            }
             match sys::write_durable_at(&self.file, buf, offset) {
                 Ok(()) => return Ok(crate::block::Durable::Written),
-                // A kernel before 4.7 takes no flag: nothing was written.
-                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::OPNOTSUPP.raw_os_error()) => {
+                Err(e) if linux_policy::refuses_dsync(e.raw_os_error()) => {
+                    self.dsync_supported
+                        .store(false, std::sync::atomic::Ordering::Release);
                 }
                 Err(e) => return Err(self.io_error("write durable", e)),
             }
+        }
+        #[cfg(windows)]
+        if let Some(wt) = &self.write_through {
+            self.write_all_to(wt, "write durable", buf, offset)?;
+            return Ok(crate::block::Durable::Written);
         }
         self.write_all_at(buf, offset)?;
         self.sync_data()?;
@@ -217,6 +268,16 @@ impl DeviceFile {
 
     /// Writes all of `buf` at `offset`.
     pub fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<(), DiskError> {
+        self.write_all_to(&self.file, "write", buf, offset)
+    }
+
+    fn write_all_to(
+        &self,
+        file: &File,
+        op: &'static str,
+        buf: &[u8],
+        offset: u64,
+    ) -> Result<(), DiskError> {
         self.check_alignment(offset, buf.len())?;
         self.check_address(buf.as_ptr().addr(), offset, buf.len())?;
         let mut done = 0usize;
@@ -224,13 +285,13 @@ impl DeviceFile {
             let at = offset
                 .checked_add(u64::try_from(done).map_err(|_| self.overflow(offset))?)
                 .ok_or_else(|| self.overflow(offset))?;
-            match sys::write_at(&self.file, rest, at) {
+            match sys::write_at(file, rest, at) {
                 Ok(0) => {
-                    return Err(self.io_error("write", io::Error::from(io::ErrorKind::WriteZero)));
+                    return Err(self.io_error(op, io::Error::from(io::ErrorKind::WriteZero)));
                 }
                 Ok(n) => done = done.saturating_add(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(self.io_error("write", e)),
+                Err(e) => return Err(self.io_error(op, e)),
             }
         }
         Ok(())
@@ -374,6 +435,31 @@ impl DeviceFile {
             self.file.sync_data()
         };
         synced.map_err(|e| self.io_error("sync_data", e))
+    }
+
+    /// Orders every completed write before this call ahead of every write after it without
+    /// flushing the device's volatile cache to permanent storage (`fcntl(F_BARRIERFSYNC)` on
+    /// macOS regular files). Returns [`Barrier::Unsupported`](crate::block::Barrier::Unsupported)
+    /// on raw device nodes, on platforms without a barrier primitive (Linux, Windows), or once a
+    /// macOS file system refuses `F_BARRIERFSYNC` with `ENOTSUP`, `EOPNOTSUPP`, or `EINVAL`.
+    pub fn barrier_data(&self) -> Result<crate::block::Barrier, DiskError> {
+        #[cfg(target_os = "macos")]
+        if !self.node
+            && self
+                .barrier_supported
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            match sys::barrier_data(&self.file) {
+                Ok(()) => return Ok(crate::block::Barrier::Ordered),
+                Err(e) if sys::refuses_barrier(&e) => {
+                    self.barrier_supported
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    return Ok(crate::block::Barrier::Unsupported);
+                }
+                Err(e) => return Err(self.io_error("barrier_data", e)),
+            }
+        }
+        Ok(crate::block::Barrier::Unsupported)
     }
 
     /// Whether the file system writes the file in place where it would copy it on write: `Some`
@@ -661,6 +747,99 @@ fn journals_allocation(f_type: i128) -> bool {
     f_type == EXT_SUPER_MAGIC || f_type == XFS_SUPER_MAGIC
 }
 
+/// Linux `O_DIRECT` and `pwritev2(..., RWF_DSYNC)` fallback classification across kernels,
+/// container mounts (overlayfs/tmpfs/FUSE/virtiofs/9p/NFS), and seccomp profiles.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+mod linux_policy {
+    /// Linux `EINVAL` (`open(2)` / `pwritev2(2)` refusal; `include/uapi/asm-generic/errno-base.h`).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) const INVAL: i32 = rustix::io::Errno::INVAL.raw_os_error();
+    /// Linux `EINVAL` (`include/uapi/asm-generic/errno-base.h`, 22) for cross-target policy tests.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(super) const INVAL: i32 = 22;
+
+    /// Linux `ENOSYS` (`pwritev2(2)` absent on pre-4.7 kernels or seccomp; `include/uapi/asm-generic/errno.h`).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) const NOSYS: i32 = rustix::io::Errno::NOSYS.raw_os_error();
+    /// Linux `ENOSYS` (`include/uapi/asm-generic/errno.h`, 38) for cross-target policy tests.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(super) const NOSYS: i32 = 38;
+
+    /// Linux `EOPNOTSUPP` (`open(2)` `O_DIRECT` / `pwritev2(2)` `RWF_DSYNC` refusal; `include/uapi/asm-generic/errno.h`).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) const OPNOTSUPP: i32 = rustix::io::Errno::OPNOTSUPP.raw_os_error();
+    /// Linux `EOPNOTSUPP` (`include/uapi/asm-generic/errno.h`, 95) for cross-target policy tests.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(super) const OPNOTSUPP: i32 = 95;
+
+    /// `open(2)` with `O_DIRECT`: `EINVAL` on filesystems refusing direct I/O (tmpfs, overlayfs)
+    /// and `EOPNOTSUPP` on FUSE/virtiofs/9p/NFS/container mounts.
+    pub(super) fn refuses_direct(raw_os_error: Option<i32>) -> bool {
+        matches!(raw_os_error, Some(code) if code == INVAL || code == OPNOTSUPP)
+    }
+
+    /// `pwritev2(2)` with `RWF_DSYNC`: `EOPNOTSUPP` or `EINVAL` on filesystems/kernels that do
+    /// not support `RWF_DSYNC`, and `ENOSYS` on pre-4.7 kernels or seccomp filters.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn refuses_dsync(raw_os_error: Option<i32>) -> bool {
+        matches!(raw_os_error, Some(code) if code == OPNOTSUPP || code == INVAL || code == NOSYS)
+    }
+}
+
+/// Win32 `CreateFileW` / `ReOpenFile` caching/write-through flags (`WinBase.h`) and direct-I/O
+/// refusal codes (`WinError.h`).
+#[cfg(any(windows, test))]
+mod win_policy {
+    use super::Caching;
+
+    /// Win32 `FILE_FLAG_NO_BUFFERING` (`CreateFileW` / `ReOpenFile`, `WinBase.h`).
+    #[cfg(windows)]
+    pub(super) const NO_BUFFERING: u32 =
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+    /// Win32 `FILE_FLAG_NO_BUFFERING` (`WinBase.h`, `0x2000_0000`) for cross-target policy tests.
+    #[cfg(not(windows))]
+    pub(super) const NO_BUFFERING: u32 = 0x2000_0000;
+
+    /// Win32 `FILE_FLAG_WRITE_THROUGH` (`CreateFileW` / `ReOpenFile`, `WinBase.h`).
+    #[cfg(windows)]
+    pub(super) const WRITE_THROUGH: u32 =
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH;
+    /// Win32 `FILE_FLAG_WRITE_THROUGH` (`WinBase.h`, `0x8000_0000`) for cross-target policy tests.
+    #[cfg(not(windows))]
+    pub(super) const WRITE_THROUGH: u32 = 0x8000_0000;
+
+    /// Win32 `ERROR_INVALID_PARAMETER` (`WinError.h`, system error code 87).
+    #[cfg(windows)]
+    pub(super) const INVALID_PARAMETER: u32 =
+        windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    /// Win32 `ERROR_INVALID_PARAMETER` (`WinError.h`, 87) for cross-target policy tests.
+    #[cfg(not(windows))]
+    pub(super) const INVALID_PARAMETER: u32 = 87;
+
+    /// Win32 `ERROR_NOT_SUPPORTED` (`WinError.h`, system error code 50).
+    #[cfg(windows)]
+    pub(super) const NOT_SUPPORTED: u32 = windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
+    /// Win32 `ERROR_NOT_SUPPORTED` (`WinError.h`, 50) for cross-target policy tests.
+    #[cfg(not(windows))]
+    pub(super) const NOT_SUPPORTED: u32 = 50;
+
+    /// Matching `CreateFileW` flags for the paired write-through handle so Windows Cache Manager
+    /// never mixes cached and unbuffered handles on the same file.
+    pub(super) fn write_through_flags(caching: Caching) -> u32 {
+        match caching {
+            Caching::Direct => NO_BUFFERING | WRITE_THROUGH,
+            Caching::Buffered => WRITE_THROUGH,
+        }
+    }
+
+    /// `CreateFileW` with `FILE_FLAG_NO_BUFFERING`: `ERROR_INVALID_PARAMETER` or
+    /// `ERROR_NOT_SUPPORTED` on volumes/filters/network shares refusing unbuffered I/O.
+    pub(super) fn refuses_direct(raw_os_error: Option<i32>) -> bool {
+        raw_os_error == i32::try_from(INVALID_PARAMETER).ok()
+            || raw_os_error == i32::try_from(NOT_SUPPORTED).ok()
+    }
+}
+
 #[cfg(unix)]
 mod sys {
     use std::fs::File;
@@ -725,18 +904,19 @@ mod sys {
     /// All of `buf` at `offset` with `RWF_DSYNC`: each part durable before the call returns.
     #[cfg(target_os = "linux")]
     pub(super) fn write_durable_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
-        use rustix::io::{ReadWriteFlags, pwritev2};
+        use rustix::io::{Errno, ReadWriteFlags, pwritev2};
         let mut done = 0usize;
         while let Some(rest) = buf.get(done..).filter(|r| !r.is_empty()) {
             let at = u64::try_from(done)
                 .ok()
                 .and_then(|done| offset.checked_add(done))
                 .ok_or(io::ErrorKind::InvalidInput)?;
-            let wrote = pwritev2(file, &[io::IoSlice::new(rest)], at, ReadWriteFlags::DSYNC)
-                .map_err(io::Error::from)?;
-            if wrote == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
+            let wrote = match pwritev2(file, &[io::IoSlice::new(rest)], at, ReadWriteFlags::DSYNC) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => n,
+                Err(Errno::INTR) => continue,
+                Err(e) => return Err(io::Error::from(e)),
+            };
             done = done.saturating_add(wrote);
         }
         Ok(())
@@ -835,8 +1015,7 @@ mod sys {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(super) fn refuses_direct(e: &io::Error) -> bool {
-        // open(2): EINVAL "The filesystem does not support the O_DIRECT flag".
-        e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error())
+        super::linux_policy::refuses_direct(e.raw_os_error())
     }
 
     #[cfg(target_vendor = "apple")]
@@ -852,6 +1031,22 @@ mod sys {
             e.raw_os_error(),
             Some(code) if code == rustix::io::Errno::INVAL.raw_os_error()
                 || code == rustix::io::Errno::NOTSUP.raw_os_error()
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn barrier_data(file: &File) -> io::Result<()> {
+        crate::node::barrier_data(file)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn refuses_barrier(e: &io::Error) -> bool {
+        matches!(
+            e.raw_os_error(),
+            Some(code)
+                if code == libc::ENOTSUP
+                    || code == libc::EOPNOTSUPP
+                    || code == libc::EINVAL
         )
     }
 
@@ -873,7 +1068,6 @@ mod sys {
     use std::os::windows::fs::{FileExt, OpenOptionsExt};
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
     pub(super) fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
@@ -930,8 +1124,13 @@ mod sys {
         options.open(path)
     }
 
+    pub(super) fn open_write_through(file: &File, caching: super::Caching) -> Option<File> {
+        crate::node::reopen_write_through(file, super::win_policy::write_through_flags(caching))
+            .ok()
+    }
+
     pub(super) fn refuses_direct(e: &io::Error) -> bool {
-        e.raw_os_error() == i32::try_from(ERROR_INVALID_PARAMETER).ok()
+        super::win_policy::refuses_direct(e.raw_os_error())
     }
 }
 
@@ -1354,5 +1553,137 @@ mod tests {
             let mut buf = vec![0u8; 4096];
             assert!(!file.read_resident_at(&mut buf, 0).unwrap());
         }
+    }
+
+    /// Do: on macOS open both buffered and `PreferDirect` files in a temp directory, write a
+    /// frame block and record block, issue `barrier_data()` (`F_BARRIERFSYNC`), overwrite the
+    /// record block, issue `sync_data()` (`F_FULLFSYNC`), and read back. Expect: `barrier_data()`
+    /// succeeds with the volume's actual capability (`Ordered` or latched `Unsupported`), a repeat
+    /// call and a cloned handle report the exact same capability, and the round-trip bytes match.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_barrier_and_full_sync_round_trip_on_buffered_and_direct() {
+        use crate::block::BlockFile;
+        for request in [CachingRequest::Buffered, CachingRequest::PreferDirect] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("barrier.log");
+            let file = DeviceFile::open(&path, true, request, align()).unwrap();
+            let mut frame = AlignedBuf::zeroed(4096, align()).unwrap();
+            frame.extend_from_slice(&[0x11; 4096]).unwrap();
+            let mut record = AlignedBuf::zeroed(4096, align()).unwrap();
+            record.extend_from_slice(&[0x22; 4096]).unwrap();
+            let mut confirm = AlignedBuf::zeroed(4096, align()).unwrap();
+            confirm.extend_from_slice(&[0x33; 4096]).unwrap();
+
+            file.write_all_at(frame.as_slice(), 4096).unwrap();
+            file.write_all_at(record.as_slice(), 0).unwrap();
+            let outcome = file.barrier_data().unwrap();
+            assert_eq!(file.barrier_data().unwrap(), outcome);
+            file.write_all_at(confirm.as_slice(), 0).unwrap();
+            file.sync_data().unwrap();
+
+            let clone = file.try_clone().unwrap();
+            assert_eq!(BlockFile::barrier_data(&clone).unwrap(), outcome);
+
+            let mut back = AlignedBuf::zeroed(4096, align()).unwrap();
+            back.set_len(4096).unwrap();
+            clone.read_exact_at(back.as_mut_slice(), 0).unwrap();
+            assert_eq!(back.as_slice(), confirm.as_slice());
+            clone.read_exact_at(back.as_mut_slice(), 4096).unwrap();
+            assert_eq!(back.as_slice(), frame.as_slice());
+        }
+    }
+
+    /// Do: classify macOS `F_BARRIERFSYNC` error codes. Expect: `ENOTSUP`, `EOPNOTSUPP`, and
+    /// `EINVAL` trigger graceful fallback to `Barrier::Unsupported`, while real I/O failures
+    /// (`EIO`, `ENOSPC`, `EBADF`) surface as errors.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_barrier_refusal_codes_fall_back_while_io_errors_surface() {
+        for code in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL] {
+            assert!(
+                sys::refuses_barrier(&io::Error::from_raw_os_error(code)),
+                "errno {code} must fall back"
+            );
+        }
+        for code in [libc::EIO, libc::ENOSPC, libc::EBADF] {
+            assert!(
+                !sys::refuses_barrier(&io::Error::from_raw_os_error(code)),
+                "errno {code} must surface as an I/O error"
+            );
+        }
+    }
+
+    /// Do: open a `DeviceFile` with `CachingRequest::PreferDirect`, write and sync an aligned
+    /// block, and call `barrier_data()`. Expect: the block round-trips cleanly, `barrier_data()`
+    /// reports `Barrier::Unsupported` off macOS and consistent volume capability on macOS.
+    #[test]
+    fn prefer_direct_opens_and_round_trips_aligned_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = DeviceFile::open(
+            &dir.path().join("prefer-direct.log"),
+            true,
+            CachingRequest::PreferDirect,
+            align(),
+        )
+        .unwrap();
+        let mut block = AlignedBuf::zeroed(4096, align()).unwrap();
+        block.extend_from_slice(&[0x5a; 4096]).unwrap();
+        file.write_all_at(block.as_slice(), 0).unwrap();
+        let barrier = file.barrier_data().unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(file.barrier_data().unwrap(), barrier);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(barrier, crate::block::Barrier::Unsupported);
+        file.sync_data().unwrap();
+        let mut back = AlignedBuf::zeroed(4096, align()).unwrap();
+        back.set_len(4096).unwrap();
+        file.read_exact_at(back.as_mut_slice(), 0).unwrap();
+        assert_eq!(back.as_slice(), block.as_slice());
+    }
+
+    /// Do: verify Linux `O_DIRECT` and `pwritev2(..., RWF_DSYNC)` fallback classification.
+    /// Expect: `EINVAL`/`EOPNOTSUPP` fall back from `O_DIRECT` to buffered,
+    /// `EOPNOTSUPP`/`EINVAL`/`ENOSYS` latch fallback from `RWF_DSYNC` to `write + sync_data`,
+    /// and real I/O errors (`EIO` = 5, `ENOSPC` = 28) never silently fall back.
+    #[test]
+    fn linux_direct_and_dsync_fallback_policies() {
+        assert!(linux_policy::refuses_direct(Some(linux_policy::INVAL)));
+        assert!(linux_policy::refuses_direct(Some(linux_policy::OPNOTSUPP)));
+        assert!(!linux_policy::refuses_direct(Some(linux_policy::NOSYS)));
+        assert!(!linux_policy::refuses_direct(Some(5))); // EIO
+        assert!(!linux_policy::refuses_direct(None));
+
+        assert!(linux_policy::refuses_dsync(Some(linux_policy::OPNOTSUPP)));
+        assert!(linux_policy::refuses_dsync(Some(linux_policy::INVAL)));
+        assert!(linux_policy::refuses_dsync(Some(linux_policy::NOSYS)));
+        assert!(!linux_policy::refuses_dsync(Some(5))); // EIO
+        assert!(!linux_policy::refuses_dsync(Some(28))); // ENOSPC
+        assert!(!linux_policy::refuses_dsync(None));
+    }
+
+    /// Do: verify Windows paired write-through flag selection and direct-I/O refusal codes.
+    /// Expect: `Caching::Direct` sets `FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH`,
+    /// `Caching::Buffered` sets `FILE_FLAG_WRITE_THROUGH` alone (never mixing cached and
+    /// unbuffered handles), and both `ERROR_INVALID_PARAMETER` and `ERROR_NOT_SUPPORTED` fall
+    /// back to buffered while unrelated errors (e.g. `ERROR_ACCESS_DENIED` = 5) surface.
+    #[test]
+    fn windows_write_through_flags_match_caching_and_direct_refusal_codes() {
+        assert_eq!(
+            win_policy::write_through_flags(Caching::Direct),
+            win_policy::NO_BUFFERING | win_policy::WRITE_THROUGH
+        );
+        assert_eq!(
+            win_policy::write_through_flags(Caching::Buffered),
+            win_policy::WRITE_THROUGH
+        );
+        assert!(win_policy::refuses_direct(
+            i32::try_from(win_policy::INVALID_PARAMETER).ok()
+        ));
+        assert!(win_policy::refuses_direct(
+            i32::try_from(win_policy::NOT_SUPPORTED).ok()
+        ));
+        assert!(!win_policy::refuses_direct(Some(5))); // ERROR_ACCESS_DENIED
+        assert!(!win_policy::refuses_direct(None));
     }
 }

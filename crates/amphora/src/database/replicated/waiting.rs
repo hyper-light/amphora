@@ -7,10 +7,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 pub(super) struct Waiting<T> {
-    /// Each by its place in line: a submit moved back to the front takes a place before the first.
-    line: BTreeMap<i64, (Instant, T)>,
+    /// Each by its place in line, with its arrival: a submit moved back to the front takes a
+    /// place before the first.
+    line: BTreeMap<i64, (Instant, u64, T)>,
     /// The same places by deadline, ties in line order.
     deadlines: BTreeSet<(Instant, i64)>,
+    /// The submits that came to the back of the line so far: each is numbered by it as it comes,
+    /// from 1. One moved back to the front is numbered 0: it came before any still waiting.
+    arrivals: u64,
+    /// One past the arrivals as the owner last asked for a read barrier (`fence`): a submit
+    /// numbered below it was waiting then, so that barrier was asked for after it came.
+    fenced: u64,
 }
 
 impl<T> Waiting<T> {
@@ -18,6 +25,8 @@ impl<T> Waiting<T> {
         Self {
             line: BTreeMap::new(),
             deadlines: BTreeSet::new(),
+            arrivals: 0,
+            fenced: 0,
         }
     }
 
@@ -39,7 +48,9 @@ impl<T> Waiting<T> {
                 None => self.renumbered().saturating_add(1),
             },
         };
-        self.insert(place, until, item);
+        // 2^64 arrivals: past them every arrival is numbered alike, and none counts as fenced.
+        self.arrivals = self.arrivals.saturating_add(1);
+        self.insert(place, until, self.arrivals, item);
     }
 
     /// `item`, due by `until`, first in line.
@@ -55,12 +66,32 @@ impl<T> Waiting<T> {
                 }
             },
         };
-        self.insert(place, until, item);
+        self.insert(place, until, 0, item);
+    }
+
+    /// Every submit waiting now counts as fenced: the owner asks for a read barrier after each
+    /// of them came (replication.md, "Decision (C4)").
+    pub(super) fn fence(&mut self) {
+        self.fenced = self.arrivals.saturating_add(1);
+    }
+
+    /// The first in line, left in it, if it was waiting as the owner last asked for a read
+    /// barrier (`fence`).
+    pub(super) fn fenced_front(&self) -> Option<&T> {
+        self.line
+            .first_key_value()
+            .filter(|(_, (_, arrival, _))| *arrival < self.fenced)
+            .map(|(_, (_, _, item))| item)
+    }
+
+    /// The first in line, left in it.
+    pub(super) fn front(&self) -> Option<&T> {
+        self.line.first_key_value().map(|(_, (_, _, item))| item)
     }
 
     /// The first in line.
     pub(super) fn pop_front(&mut self) -> Option<T> {
-        let (place, (until, item)) = self.line.pop_first()?;
+        let (place, (until, _, item)) = self.line.pop_first()?;
         self.deadlines.remove(&(until, place));
         Some(item)
     }
@@ -78,16 +109,16 @@ impl<T> Waiting<T> {
             && until <= at
         {
             self.deadlines.pop_first();
-            if let Some((_, item)) = self.line.remove(&place) {
+            if let Some((_, _, item)) = self.line.remove(&place) {
                 expired.push(item);
             }
         }
         expired
     }
 
-    fn insert(&mut self, place: i64, until: Instant, item: T) {
+    fn insert(&mut self, place: i64, until: Instant, arrival: u64, item: T) {
         self.deadlines.insert((until, place));
-        self.line.insert(place, (until, item));
+        self.line.insert(place, (until, arrival, item));
     }
 
     /// Every place numbered again from 0 in line order, for a line that drifted to the end of
@@ -96,8 +127,8 @@ impl<T> Waiting<T> {
         let line = std::mem::take(&mut self.line);
         self.deadlines.clear();
         let mut last = -1;
-        for (place, (_, (until, item))) in (0_i64..).zip(line) {
-            self.insert(place, until, item);
+        for (place, (_, (until, arrival, item))) in (0_i64..).zip(line) {
+            self.insert(place, until, arrival, item);
             last = place;
         }
         last
@@ -144,14 +175,45 @@ mod tests {
     fn audit6_waiting_renumbers_at_the_end_of_its_numbers() {
         let until = Instant::now();
         let mut waiting = Waiting::new();
-        waiting.insert(i64::MIN, until, 1);
-        waiting.insert(i64::MAX, until, 2);
+        waiting.insert(i64::MIN, until, 0, 1);
+        waiting.insert(i64::MAX, until, 0, 2);
         waiting.push_front(until, 0);
-        waiting.insert(i64::MAX, until, 3);
+        waiting.insert(i64::MAX, until, 0, 3);
         waiting.push_back(until, 4);
         let order: Vec<i32> = std::iter::from_fn(|| waiting.pop_front()).collect();
         assert_eq!(order, vec![0, 1, 2, 3, 4]);
         assert!(waiting.deadlines.is_empty());
+    }
+
+    /// C4 (replication.md, "Decision (C4)"; AC-T1.10.R4): only a submit waiting as the owner
+    /// asked for its last read barrier counts as fenced. Do: two submits, a fence, a third
+    /// submit, one moved back to the front, then the first two taken and the rest expired and
+    /// a fourth submit. Expect: the moved one and the first two fenced, in line order; the third
+    /// not, nor the fourth after the line emptied, until the next fence.
+    #[test]
+    fn c4_waiting_fences_only_the_submits_waiting_at_the_barrier() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut waiting = Waiting::new();
+        assert_eq!(waiting.fenced_front(), None);
+        waiting.push_back(at(10), "a");
+        waiting.push_back(at(10), "b");
+        assert_eq!(waiting.fenced_front(), None, "no barrier asked for yet");
+        waiting.fence();
+        waiting.push_back(at(5), "late");
+        waiting.push_front(at(10), "moved");
+        assert_eq!(waiting.fenced_front(), Some(&"moved"));
+        assert_eq!(waiting.pop_front(), Some("moved"));
+        assert_eq!(waiting.fenced_front(), Some(&"a"));
+        assert_eq!(waiting.pop_front(), Some("a"));
+        assert_eq!(waiting.fenced_front(), Some(&"b"));
+        assert_eq!(waiting.pop_front(), Some("b"));
+        assert_eq!(waiting.fenced_front(), None, "it came after the barrier");
+        assert_eq!(waiting.expire(at(5)), vec!["late"]);
+        waiting.push_back(at(10), "next");
+        assert_eq!(waiting.fenced_front(), None, "it came after the barrier");
+        waiting.fence();
+        assert_eq!(waiting.fenced_front(), Some(&"next"));
     }
 
     /// AUDIT 6 item 2's A/B: the owner's per-step work on its waiting submits with N waiting and

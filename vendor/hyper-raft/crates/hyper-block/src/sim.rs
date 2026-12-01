@@ -70,6 +70,20 @@ impl SimFile {
         Ok(self.lock()?.durable_image())
     }
 
+    /// Enables or disables ordering barriers ([`BlockFile::barrier_data`]) on this simulated
+    /// file: disabled by default (modeling a Linux direct file with FUA), enabled to model
+    /// barrier-ordered storage such as macOS APFS `F_BARRIERFSYNC`.
+    pub fn set_barriers(&self, enabled: bool) -> Result<(), DiskError> {
+        self.lock()?.set_barriers(enabled);
+        Ok(())
+    }
+
+    /// Builder form of [`Self::set_barriers`].
+    pub fn with_barriers(self, enabled: bool) -> Result<Self, DiskError> {
+        self.set_barriers(enabled)?;
+        Ok(self)
+    }
+
     /// The file's state, for one operation: no operation runs inside another, so it is never
     /// borrowed already, and a borrow that fails is refused rather than unwound.
     fn lock(&self) -> Result<RefMut<'_, Disk>, DiskError> {
@@ -87,6 +101,7 @@ impl SimFile {
 pub(crate) struct Disk {
     device: Device,
     name: std::path::PathBuf,
+    barriers: bool,
 }
 
 impl Disk {
@@ -98,7 +113,12 @@ impl Disk {
         Ok(Self {
             device: Device::new(sector, seed).map_err(|e| sim_error(&e.to_string()))?,
             name: std::path::PathBuf::from(format!("sim-{seed:016x}")),
+            barriers: false,
         })
+    }
+
+    pub(crate) fn set_barriers(&mut self, enabled: bool) {
+        self.barriers = enabled;
     }
 
     pub(crate) fn inject(&mut self, fault: Fault) {
@@ -174,6 +194,17 @@ impl Disk {
     pub(crate) fn sync(&mut self) -> Result<(), DiskError> {
         self.device.sync().map_err(|e| self.error(e))
     }
+
+    /// Orders prior writes ahead of later ones when barriers are enabled, without flushing.
+    pub(crate) fn barrier(&mut self) -> Result<crate::block::Barrier, DiskError> {
+        if !self.barriers {
+            return Ok(crate::block::Barrier::Unsupported);
+        }
+        self.device
+            .barrier()
+            .map(|()| crate::block::Barrier::Ordered)
+            .map_err(|e| self.error(e))
+    }
 }
 
 /// Refuses what a direct-I/O file would refuse: misaligned offsets, lengths and buffer
@@ -248,6 +279,10 @@ impl BlockFile for SimFile {
 
     fn sync_data(&self) -> Result<(), DiskError> {
         self.lock()?.sync()
+    }
+
+    fn barrier_data(&self) -> Result<crate::block::Barrier, DiskError> {
+        self.lock()?.barrier()
     }
 }
 
@@ -450,5 +485,31 @@ mod tests {
             f.write_all_at(&buf.as_slice()[1..4097], 0),
             Err(DiskError::Misaligned { .. })
         ));
+    }
+
+    #[test]
+    fn sim_file_barrier_mode_toggles_and_enforces_epoch_ordering() {
+        use crate::block::Barrier;
+        let f = file(29);
+        assert_eq!(f.barrier_data().unwrap(), Barrier::Unsupported);
+        f.set_barriers(true).unwrap();
+
+        f.write_all_at(block(1).as_slice(), 0).unwrap();
+        f.sync_data().unwrap();
+        f.write_all_at(block(2).as_slice(), 0).unwrap();
+        f.write_all_at(block(3).as_slice(), 4096).unwrap();
+        assert_eq!(f.barrier_data().unwrap(), Barrier::Ordered);
+        let stats = f.stats().unwrap();
+        assert_eq!((stats.barriers, stats.syncs), (1, 1));
+        assert_eq!(f.durable_image().unwrap(), bytes(&block(1)));
+        f.write_all_at(block(4).as_slice(), 0).unwrap();
+
+        f.crash(Crash::LoseAll).unwrap();
+        let mut back = block(0);
+        f.read_exact_at(back.as_mut_slice(), 0).unwrap();
+        assert_eq!(bytes(&back), bytes(&block(1)));
+
+        f.set_barriers(false).unwrap();
+        assert_eq!(f.barrier_data().unwrap(), Barrier::Unsupported);
     }
 }

@@ -1,0 +1,67 @@
+Subject: C4: the page follows the owner's wire bound
+Why: Amphora's owner lowers its wire record's bound as its memory room moves (QB.1); the core's max_size_per_msg was fixed at open, so a lagging follower's catch-up append was built past the lowered bound and the owner refused its own record, fencing the leader (rev-c4-r3 P2). Raft::set_max_size_per_msg, RawNode::set_max_size_per_msg and Replica::set_max_size_per_msg let the owner say the page as its bound moves; additive, refused typed past max_uncommitted_size as Config::validate refuses it.
+
+diff --git a/crates/hyper-durable/src/replica.rs b/crates/hyper-durable/src/replica.rs
+index b537de15c90ffeb4bdde370b82646fe4962fdedd..d0c505d8b0402d57a315daea4b86cbe148623b38 100644
+--- a/crates/hyper-durable/src/replica.rs
++++ b/crates/hyper-durable/src/replica.rs
+@@ -1370,6 +1370,16 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+             .map_err(ReplicaError::Refused)
+     }
+ 
++    /// The bytes of entries one message carries from the next append on
++    /// (`hyper_raft::RawNode::set_max_size_per_msg`): what the owner's transport carries in a
++    /// record, less the record's own bytes, said whenever that bound moves. Appends already built
++    /// keep their size. Refused, nothing changed, past what may be uncommitted.
++    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<(), ReplicaError> {
++        self.node
++            .set_max_size_per_msg(bytes)
++            .map_err(ReplicaError::Refused)
++    }
++
+     /// What the member does with an append that arrives ahead of a hole
+     /// (`hyper_raft::RawNode::set_ahead`): policy its owner sets once every peer can read a kept
+     /// refusal, never part of what is durable.
+diff --git a/crates/hyper-raft/src/node.rs b/crates/hyper-raft/src/node.rs
+index f03b69e105ac80545ddd62b7c89be8904d9b0846..6b7ea3e3b2d8aeb8b584cd9b59ab71d6b14e9a44 100644
+--- a/crates/hyper-raft/src/node.rs
++++ b/crates/hyper-raft/src/node.rs
+@@ -638,6 +638,11 @@ impl<S: Storage> RawNode<S> {
+     pub fn set_inflight_bytes(&mut self, member: u64, bytes: u64) -> bool {
+         self.raft.set_inflight_bytes(member, bytes)
+     }
++    /// The bytes of entries one message carries from the next append on
++    /// ([`Raft::set_max_size_per_msg`]).
++    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<()> {
++        self.raft.set_max_size_per_msg(bytes)
++    }
+     /// Where catching up the learner `member` stands, for its owner to
+     /// promote it once ready ([`Raft::catch_up`], `crate::CatchUp`).
+     pub fn catch_up(&mut self, member: NodeId) -> Result<crate::CatchUp> {
+diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
+index eebde9c7977c627c151b399dc141d1ddaee59b46..ded3ba2e788f18e2a41857295a151a982dc598f4 100644
+--- a/crates/hyper-raft/src/raft.rs
++++ b/crates/hyper-raft/src/raft.rs
+@@ -1859,6 +1859,22 @@ impl<S: Storage> Raft<S> {
+             _ => false,
+         }
+     }
++    /// The bytes of entries one message carries from the next append on
++    /// ([`Config::max_size_per_msg`]), and what a whole append costs each
++    /// member's window with it: an owner whose transport's record bound
++    /// moves says so, so no append is built past it. Messages already built
++    /// keep their size. Refused, typed, nothing changed, past what may be
++    /// uncommitted ([`Config::validate`]'s rule).
++    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<()> {
++        if self.config.max_uncommitted_size < bytes {
++            return Err(Error::Settings(
++                "a message larger than all that may be uncommitted",
++            ));
++        }
++        self.config.max_size_per_msg = bytes;
++        self.tracker.set_page(bytes);
++        Ok(())
++    }
+     /// A member that has no term has no log to defend, and every candidate
+     /// is current against it: its priority judges nothing. Nor does that of
+     /// a member that may not campaign — one its configuration names no

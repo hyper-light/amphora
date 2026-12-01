@@ -62,7 +62,7 @@ pub(crate) fn image_room() -> Result<usize, Refusal> {
     crate::memory::process().image_room()
 }
 /// Format: a database page's bytes, the only page size `validate_pages` admits.
-const PAGE_BYTES: usize = 4096;
+pub(crate) const PAGE_BYTES: usize = 4096;
 /// Format (postcard's wire format, "Varint encoded integers"): a `u64` or `usize` takes at most
 /// ten bytes, a `u32` at most five, seven bits a byte.
 const U64_MOST: usize = 10;
@@ -183,25 +183,56 @@ pub struct Prepared {
 }
 
 /// The state a session is prepared at (`Machine::session_base`).
+#[derive(Clone)]
 pub(crate) struct SessionBase {
     point: Point,
     baseline: Option<api::replication::Bootstrap>,
     timed: bool,
 }
 
+impl SessionBase {
+    /// The point this base is.
+    pub(crate) fn point(&self) -> Point {
+        self.point
+    }
+
+    /// Whether this base's state has the closed time's table: false until the group's first
+    /// stamped entry applies, which makes it beyond that entry's pages (`prepare_at`).
+    pub(crate) fn timed(&self) -> bool {
+        self.timed
+    }
+
+    /// The base of the write staged behind one prepared at this base in a leader's batch: the
+    /// point that write's entry makes, proposed in `term` (replication.md, "Decision (C4)"). None
+    /// past the last index.
+    pub(crate) fn after(&self, term: u64) -> Option<SessionBase> {
+        Some(SessionBase {
+            point: Point {
+                index: self.point.index.checked_add(1)?,
+                term,
+            },
+            baseline: self.baseline.clone(),
+            timed: self.timed,
+        })
+    }
+}
+
 /// Runs `f` in a traced session on `db` at `base`, as the owner's own preparation does, on its
 /// connection or on one of its own (replication.md, "Decision (lane P6)"): the same bounds, and
-/// the transaction always rolled back.
+/// the transaction always rolled back. With `overlay`, the session reads the pages of the writes
+/// staged before it in a leader's batch in place of the committed ones, and `base` is the point
+/// the last of them makes (replication.md, "Decision (C4)").
 pub(crate) fn prepare_at<R>(
     db: &mut Db,
     base: &SessionBase,
+    overlay: Option<std::sync::Arc<crate::db::ReadOverlay>>,
     f: impl FnOnce(&mut Db) -> anyhow::Result<R>,
 ) -> Result<(Prepared, R), Refusal> {
     // Each page number takes at least one byte of the entry, so a session that read more
     // pages than the entry has bytes could not carry its read set.
     let bound = u64::try_from(COMMAND_BYTES.saturating_add(COMMAND_ENVELOPE)).unwrap_or(u64::MAX);
     let (answer, pages, traced) = db
-        .prepare_traced(COMMAND_BYTES, bound, f)
+        .prepare_traced(COMMAND_BYTES, bound, overlay, f)
         .map_err(|e| crate::database::refused(&e))?;
     validate_pages(&pages, COMMAND_BYTES)?;
     let page1 = match pages.iter().find(|(page, _)| *page == 1) {
@@ -302,6 +333,29 @@ impl Prepared {
         self.pages.is_empty()
     }
 
+    /// Lays this write's pages over `overlay`, for the writes staged behind it in a leader's batch:
+    /// a page it wrote replaces an earlier write's image (replication.md, "Decision (C4)").
+    pub(crate) fn overlay(&self, overlay: &mut crate::db::ReadOverlay) {
+        for (page, image) in &self.pages {
+            overlay.insert(*page, std::sync::Arc::from(image.as_slice()));
+        }
+    }
+
+    /// Whether a leader's batch ends after this write: it changed page 1 past the database's size
+    /// (the schema, the free list), after which its connection refuses a statement staged over it
+    /// (replication.md, "Decision (C4)", why a schema change ends the batch), or it carries a
+    /// cross-group lock stamp (`self.lock`) that `apply` writes with its closed time beyond
+    /// `self.pages` (T-T1.9.R30). Without its read set, any write of page 1 ends it.
+    pub(crate) fn ends_batch(&self) -> bool {
+        if self.lock.is_some() {
+            return true;
+        }
+        match &self.reads {
+            Some(reads) => reads.page1 == readsets::Page1::Other,
+            None => self.pages.iter().any(|(page, _)| *page == 1),
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, Refusal> {
         let mut prefix = Vec::new();
         if let Some(txn) = self.lock {
@@ -329,6 +383,38 @@ impl Prepared {
             }
         }
         Ok(bytes)
+    }
+
+    /// The fewest bytes `encode` makes of a write that writes, prepared at `base`: the baseline's
+    /// prefix and declaration where one is declared, its base's index and term, and one page, as
+    /// `validate_pages` admits only whole ones (the list's length, the lowest page id, the page's
+    /// length and its bytes). On a timed base its read set rides after it (`prepare_at`), an empty
+    /// one at the fewest: a write whose session read more pages than its entry carries goes
+    /// without one, so a room held to this keeps that write waiting where the read set's bytes
+    /// would leave a write that carries one no room.
+    pub(crate) fn min_encoded_len(base: &SessionBase) -> usize {
+        // A varint's bytes grow with its value: a value past `usize` takes at least the widest's.
+        let varint = |n: u64| varint_bytes(usize::try_from(n).unwrap_or(usize::MAX));
+        let baseline = base.baseline.as_ref().map_or(0, |declaration| {
+            BASELINE_DELTA
+                .len()
+                .saturating_add(varint(declaration.source_node))
+                .saturating_add(declaration.source_id.len())
+        });
+        let page = varint_bytes(1)
+            .saturating_add(varint_bytes(1))
+            .saturating_add(varint_bytes(PAGE_BYTES))
+            .saturating_add(PAGE_BYTES);
+        let reads = if base.timed {
+            varint_bytes(0).saturating_add(varint_bytes(0))
+        } else {
+            0
+        };
+        baseline
+            .saturating_add(varint(base.point.index))
+            .saturating_add(varint(base.point.term))
+            .saturating_add(page)
+            .saturating_add(reads)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, Refusal> {
@@ -1014,7 +1100,7 @@ impl Machine {
         f: impl FnOnce(&mut Db) -> anyhow::Result<R>,
     ) -> Result<(Prepared, R), Refusal> {
         let base = self.session_base()?;
-        prepare_at(&mut self.db, &base, f)
+        prepare_at(&mut self.db, &base, None, f)
     }
 
     /// A connection of its own for the owner's session worker, its page cache the owner's own: a
@@ -1642,6 +1728,76 @@ mod envelope_tests {
         assert!(Prepared::decode(&bytes).is_ok());
     }
 
+    /// W3D-1 round 8, P2 1 (replication.md, "Pipelined leader batches"; QB.1, CP-T1.13): the
+    /// fewest bytes a write that writes encodes to is what a one-page write with the lowest
+    /// varints encodes to, counted by hand. Do: encode a page of 4096 bytes (id 2, a one-byte
+    /// varint; its length a two-byte one) at base (5, 1) untimed and without a read set; the same
+    /// timed with an empty read set; the same at base (300, 2) under a declared baseline (17
+    /// bytes of prefix, a one-byte node and a 32-byte identity; 300 a two-byte varint); and a
+    /// wider one, timed, page id 200 with a read set of two pages. Expect: 4102, 4104 and 4153
+    /// bytes, each `min_encoded_len` of its base; the wider one past its base's.
+    #[test]
+    fn a_writes_fewest_encoded_bytes_are_a_one_page_writes_counted_by_hand() {
+        let page = || vec![(2, vec![0; PAGE_BYTES])];
+        let base = |index, term, timed, baseline| SessionBase {
+            point: Point { index, term },
+            baseline,
+            timed,
+        };
+        let empty = readsets::ReadSet {
+            reads: Vec::new(),
+            page1: readsets::Page1::Unwritten,
+        };
+        let declaration = api::replication::Bootstrap {
+            source_node: 3,
+            source_id: [7; 32],
+        };
+        let cases = [
+            (base(5, 1, false, None), None, 4102),
+            (base(5, 1, true, None), Some(empty.clone()), 4104),
+            (base(300, 2, false, Some(declaration)), None, 4153),
+        ];
+        for (at, reads, bytes) in cases {
+            let prepared = Prepared {
+                base_index: at.point.index,
+                base_term: at.point.term,
+                pages: page(),
+                baseline: at.baseline.clone(),
+                lock: None,
+                reads,
+            };
+            assert_eq!(prepared.encode().unwrap().len(), bytes);
+            assert_eq!(Prepared::min_encoded_len(&at), bytes);
+        }
+        let at = base(5, 1, true, None);
+        let wider = Prepared {
+            base_index: 5,
+            base_term: 1,
+            pages: vec![(200, vec![0; PAGE_BYTES])],
+            baseline: None,
+            lock: None,
+            reads: Some(readsets::ReadSet {
+                reads: vec![1, 200],
+                page1: readsets::Page1::Unwritten,
+            }),
+        };
+        assert!(wider.encode().unwrap().len() > Prepared::min_encoded_len(&at));
+        let locked = Prepared {
+            base_index: 5,
+            base_term: 1,
+            pages: page(),
+            baseline: None,
+            lock: Some(crate::xgroup::TxnId {
+                coordinator: 1,
+                epoch: 2,
+                seq: 3,
+            }),
+            reads: None,
+        };
+        assert!(locked.ends_batch(), "a lock-stamped delta must end a batch");
+        assert!(locked.encode().unwrap().len() > Prepared::min_encoded_len(&at));
+    }
+
     /// Lane P11 (CP-T1.13): a write's pages encode as they did before they were byte strings, and
     /// an entry from either side decodes the same on the other. Do: encode pages whose images
     /// take a length of one, two and three varint bytes, empty and whole, as a `Prepared` and as
@@ -1908,5 +2064,255 @@ mod image_room_tests {
             matches!(&refused, Err(Refusal::TooLarge { limit, .. }) if *limit == 32 << 10),
             "{refused:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn apply(machine: &mut Machine, at: Point, data: &[u8]) -> Result<(), Refusal> {
+        let mut answers = Vec::new();
+        machine
+            .apply(
+                &EntryRef {
+                    index: at.index,
+                    term: at.term,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"c4",
+                    data,
+                },
+                &mut answers,
+            )
+            .unwrap();
+        assert_eq!(answers.len(), 1);
+        answers.pop().unwrap().result
+    }
+
+    /// The rows' count and their `n` summed, and row 1's `n`.
+    fn rows(machine: &mut Machine) -> (i64, i64, i64) {
+        machine
+            .read(|c| {
+                let (count, sum) = c.query_row("SELECT count(*), sum(n) FROM items", [], |r| {
+                    Ok((r.get::<_, i64>(0usize)?, r.get::<_, i64>(1usize)?))
+                })?;
+                let one = c.query_row("SELECT n FROM items WHERE id = 1", [], |r| {
+                    r.get::<_, i64>(0usize)
+                })?;
+                Ok((count, sum, one))
+            })
+            .unwrap()
+    }
+
+    /// The base of the write staged after one at `base`: the point that write's entry makes,
+    /// proposed in `term`.
+    fn after(base: &SessionBase, term: u64) -> SessionBase {
+        SessionBase {
+            point: Point {
+                index: base.point.index + 1,
+                term,
+            },
+            baseline: base.baseline.clone(),
+            timed: base.timed,
+        }
+    }
+
+    fn staged(
+        machine: &mut Machine,
+        base: &SessionBase,
+        overlay: Option<&crate::db::ReadOverlay>,
+        sql: &str,
+    ) -> Prepared {
+        let overlay = overlay.map(|overlay| std::sync::Arc::new(overlay.clone()));
+        prepare_at(&mut machine.db, base, overlay, |db| db.exec(sql))
+            .unwrap()
+            .0
+    }
+
+    fn extend(overlay: &mut crate::db::ReadOverlay, prepared: &Prepared) {
+        assert!(!prepared.pages.is_empty());
+        for (page, image) in &prepared.pages {
+            overlay.insert(*page, std::sync::Arc::from(image.as_slice()));
+        }
+    }
+
+    /// C4 (replication.md, "Decision (C4)"; CP-T1.13): do commit a table, then row 1 at n = 0, at
+    /// indexes 1 and 2 of term 1; then stage a leader's batch in term 2 at the session base: two
+    /// increments of row 1 and an insert of row 2 at n = 7, each prepared over the pages of the
+    /// writes before it at the point the write before it makes, in term 2; apply them at indexes 3
+    /// to 5 of term 2 on the leader's machine and on a follower's. Expect: every write passes every replica's base fence,
+    /// and both hold the two rows with row 1 at n = 2 (both increments) and n summed to 9. And on
+    /// two more replicas past the first write: the second increment prepared at its chained base
+    /// without the overlay, as one write at a time read the database, would pass the fence and lose
+    /// the first increment, so the overlay is what keeps it; one chained at the session base's term
+    /// (1) instead of the batch's (2) is refused `Serialization`.
+    #[test]
+    fn c4_staged_writes_chain_bases_and_pass_every_replicas_fence() {
+        let configuration = || ConfState {
+            voters: vec![1, 2, 3],
+            ..ConfState::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut machines: Vec<Machine> = ["leader", "follower", "lost", "term"]
+            .into_iter()
+            .map(|name| Machine::open(&dir.path().join(name), configuration()).unwrap())
+            .collect();
+        let base = machines[0].session_base().unwrap();
+        let table = staged(
+            &mut machines[0],
+            &base,
+            None,
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, n INTEGER)",
+        );
+        let table = table.encode().unwrap();
+        for machine in &mut machines {
+            apply(machine, Point { index: 1, term: 1 }, &table).unwrap();
+        }
+        let base = machines[0].session_base().unwrap();
+        let row = staged(
+            &mut machines[0],
+            &base,
+            None,
+            "INSERT INTO items VALUES (1, 0)",
+        );
+        let row = row.encode().unwrap();
+        for machine in &mut machines {
+            apply(machine, Point { index: 2, term: 1 }, &row).unwrap();
+        }
+
+        let term = 2;
+        let first_base = machines[0].session_base().unwrap();
+        assert_eq!(first_base.point, Point { index: 2, term: 1 });
+        let increment = "UPDATE items SET n = n + 1 WHERE id = 1";
+        let mut overlay = crate::db::ReadOverlay::new();
+        let first = staged(&mut machines[0], &first_base, None, increment);
+        extend(&mut overlay, &first);
+        let second_base = after(&first_base, term);
+        let lost = staged(&mut machines[0], &second_base, None, increment);
+        let stale_term = staged(
+            &mut machines[0],
+            &after(&first_base, first_base.point.term),
+            Some(&overlay),
+            increment,
+        );
+        let second = staged(&mut machines[0], &second_base, Some(&overlay), increment);
+        extend(&mut overlay, &second);
+        let third = staged(
+            &mut machines[0],
+            &after(&second_base, term),
+            Some(&overlay),
+            "INSERT INTO items VALUES (2, 7)",
+        );
+        let batch = [&first, &second, &third].map(|prepared| prepared.encode().unwrap());
+        // Nothing staged is committed before its entry applies.
+        assert_eq!(rows(&mut machines[0]), (1, 0, 0));
+
+        for machine in &mut machines[..2] {
+            for (index, entry) in (3..).zip(&batch) {
+                apply(machine, Point { index, term }, entry).unwrap();
+            }
+            assert_eq!(rows(machine), (2, 9, 2));
+        }
+
+        let [.., lost_replica, term_replica] = &mut machines[..] else {
+            panic!("four machines");
+        };
+        apply(lost_replica, Point { index: 3, term }, &batch[0]).unwrap();
+        apply(
+            lost_replica,
+            Point { index: 4, term },
+            &lost.encode().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows(lost_replica), (1, 1, 1), "one increment lost");
+
+        apply(term_replica, Point { index: 3, term }, &batch[0]).unwrap();
+        let refused = apply(
+            term_replica,
+            Point { index: 4, term },
+            &stale_term.encode().unwrap(),
+        );
+        assert!(
+            matches!(refused, Err(Refusal::Serialization { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(rows(term_replica), (1, 1, 1));
+    }
+
+    /// C4 (replication.md, "Decision (C4)"; CP-T1.13, AC-T1.10.R4 for the no-op): do commit row 1
+    /// at n = 0, then stage a batch: an increment of row 1; an insert of ten million rows
+    /// interrupted at its deadline; a zero-match `UPDATE`; another increment. Expect: the
+    /// interrupted write fails with the engine's interrupt and the no-op writes no page, so
+    /// neither takes an entry nor moves the overlay or the base: the second increment, prepared
+    /// at the point the first makes over the first's pages, applies right after it on the
+    /// leader's machine and a follower's, and both hold row 1 alone at n = 2.
+    #[test]
+    fn c4_a_failed_or_empty_write_moves_neither_the_overlay_nor_the_base() {
+        let configuration = || ConfState {
+            voters: vec![1, 2, 3],
+            ..ConfState::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut machines: Vec<Machine> = ["leader", "follower"]
+            .into_iter()
+            .map(|name| Machine::open(&dir.path().join(name), configuration()).unwrap())
+            .collect();
+        for (index, sql) in (1..).zip([
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO items VALUES (1, 0)",
+        ]) {
+            let base = machines[0].session_base().unwrap();
+            let entry = staged(&mut machines[0], &base, None, sql).encode().unwrap();
+            for machine in &mut machines {
+                apply(machine, Point { index, term: 1 }, &entry).unwrap();
+            }
+        }
+
+        let term = 2;
+        let increment = "UPDATE items SET n = n + 1 WHERE id = 1";
+        let first_base = machines[0].session_base().unwrap();
+        let mut overlay = crate::db::ReadOverlay::new();
+        let first = staged(&mut machines[0], &first_base, None, increment);
+        extend(&mut overlay, &first);
+        let next_base = after(&first_base, term);
+        let interrupted = prepare_at(
+            &mut machines[0].db,
+            &next_base,
+            Some(std::sync::Arc::new(overlay.clone())),
+            |db| {
+                let until = std::time::Instant::now();
+                let _deadline = db.deadline_on(until, move || until);
+                let err = db
+                    .exec(
+                        "INSERT INTO items(id, n) WITH RECURSIVE r(x) AS (VALUES(10) UNION ALL \
+                         SELECT x + 1 FROM r WHERE x < 10000000) SELECT x, 0 FROM r",
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        err.downcast_ref::<amphora_engine::LimboError>(),
+                        Some(amphora_engine::LimboError::Interrupt)
+                    ),
+                    "{err:#}"
+                );
+                Err::<(), _>(err)
+            },
+        );
+        assert!(interrupted.is_err());
+        let empty = staged(
+            &mut machines[0],
+            &next_base,
+            Some(&overlay),
+            "UPDATE items SET n = n + 1 WHERE id = 99",
+        );
+        assert!(empty.is_empty());
+        let second = staged(&mut machines[0], &next_base, Some(&overlay), increment);
+        let batch = [&first, &second].map(|prepared| prepared.encode().unwrap());
+        for machine in &mut machines {
+            for (index, entry) in (3..).zip(&batch) {
+                apply(machine, Point { index, term }, entry).unwrap();
+            }
+            assert_eq!(rows(machine), (1, 2, 2));
+        }
     }
 }

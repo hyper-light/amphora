@@ -1859,6 +1859,22 @@ impl<S: Storage> Raft<S> {
             _ => false,
         }
     }
+    /// The bytes of entries one message carries from the next append on
+    /// ([`Config::max_size_per_msg`]), and what a whole append costs each
+    /// member's window with it: an owner whose transport's record bound
+    /// moves says so, so no append is built past it. Messages already built
+    /// keep their size. Refused, typed, nothing changed, past what may be
+    /// uncommitted ([`Config::validate`]'s rule).
+    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<()> {
+        if self.config.max_uncommitted_size < bytes {
+            return Err(Error::Settings(
+                "a message larger than all that may be uncommitted",
+            ));
+        }
+        self.config.max_size_per_msg = bytes;
+        self.tracker.set_page(bytes);
+        Ok(())
+    }
     /// A member that has no term has no log to defend, and every candidate
     /// is current against it: its priority judges nothing. Nor does that of
     /// a member that may not campaign — one its configuration names no

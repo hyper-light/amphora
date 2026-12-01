@@ -86,6 +86,7 @@ impl<F: BlockFile + 'static> Owner<F> {
         out.durable_writes = tally.durable_writes;
         out.durable_fallbacks = tally.durable_fallbacks;
         out.flushed_confirmations = tally.flushed_confirmations;
+        out.barrier_confirmations = tally.barrier_confirmations;
         out.zeroed_bytes = tally.zeroed_bytes;
         out.fills = tally.fills;
         out.fill_pieces = tally.fill_pieces;

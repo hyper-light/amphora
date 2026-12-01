@@ -38,7 +38,7 @@ use super::{Crash, Disk, Fault, SimStats, check, sim_error};
 #[cfg(doc)]
 use super::{MAX_SIM_LEN, SimFile};
 use crate::DiskError;
-use crate::block::{BlockFile, Durable};
+use crate::block::{Barrier, BlockFile, Durable};
 use crate::buf::Alignment;
 
 /// The test's hold on a simulated device: it makes handles, arms faults and cuts power.
@@ -92,6 +92,8 @@ enum Op {
         buf: Vec<u8>,
         offset: u64,
     },
+    Barrier,
+    SetBarriers(bool),
     Sync,
     Len,
     /// A new handle, whose answers come through the queue this brings: the link opening it makes
@@ -111,6 +113,7 @@ enum Reply {
     /// A read or a write, with the transfer buffer handed back.
     Transfer(Result<(), DiskError>, Vec<u8>),
     Durable(Result<Durable, DiskError>, Vec<u8>),
+    Barrier(Result<Barrier, DiskError>),
     Done(Result<(), DiskError>),
     Len(Result<u64, DiskError>),
     /// The new handle's slot.
@@ -203,6 +206,11 @@ impl SimDevice {
             _ => Err(mismatched()),
         }
     }
+
+    /// Enables or disables ordering barriers ([`BlockFile::barrier_data`]) on every handle.
+    pub fn set_barriers(&self, enabled: bool) -> Result<(), DiskError> {
+        self.link.done(Op::SetBarriers(enabled))
+    }
 }
 
 impl Link {
@@ -280,6 +288,11 @@ fn serve(mut disk: Disk, requests: &Receiver<Request>, mut answer: Vec<Option<Sy
             Op::WriteDurable { buf, offset } => {
                 let outcome = disk.write_durable(&buf, offset);
                 Reply::Durable(outcome, buf)
+            }
+            Op::Barrier => Reply::Barrier(disk.barrier()),
+            Op::SetBarriers(enabled) => {
+                disk.set_barriers(enabled);
+                Reply::Done(Ok(()))
             }
             Op::Sync => Reply::Done(disk.sync()),
             Op::Len => Reply::Len(disk.len()),
@@ -412,6 +425,14 @@ impl BlockFile for SimHandle {
     /// written (module docs).
     fn sync_data(&self) -> Result<(), DiskError> {
         self.link.done(Op::Sync)
+    }
+
+    /// Orders prior writes ahead of later ones when barriers are enabled on the device.
+    fn barrier_data(&self) -> Result<Barrier, DiskError> {
+        match self.link.call(Op::Barrier)? {
+            Reply::Barrier(outcome) => outcome,
+            _ => Err(mismatched()),
+        }
     }
 
     /// Another handle onto the same device; refused when every handle is open.

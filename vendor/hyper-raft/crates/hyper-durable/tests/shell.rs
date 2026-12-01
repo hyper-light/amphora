@@ -2734,3 +2734,63 @@ fn the_quorum_patience_reaches_the_core_and_an_overflow_is_refused() {
     ));
     assert_eq!(r.core().raft.quorum_patience(), 9);
 }
+
+/// Amphora's C4 (its replication.md, "Decision (C4)"): a batch proposed as one message is made
+/// durable in one write and applied whole, in order, at consecutive indexes; refused, it leaves
+/// the log as it was. Do: a sole voter on a budget of 1 MiB; three entries proposed in one batch,
+/// driven until durable; then a batch whose two entries are each under the room and together past
+/// it; then an empty batch. Expect: one write held the three, and the machine applied them in
+/// order at the three indexes past the log's last; the batch past the room refused `Budget` and
+/// the empty one refused `Dropped::Empty`, the log's last index unmoved by either.
+#[test]
+fn a_batch_proposed_as_one_message_is_written_once_and_refused_whole() {
+    let mut r = sole(2, Bytes::new(1 << 20), |_| {});
+    let last = r.core().raft.log().last_index().unwrap();
+    let before = r.writes();
+    r.propose_batch(vec![
+        (Vec::new(), b"a".to_vec()),
+        (Vec::new(), b"b".to_vec()),
+        (Vec::new(), b"c".to_vec()),
+    ])
+    .unwrap();
+    assert_eq!(r.core().raft.log().last_index().unwrap(), last + 3);
+    pump(&mut r);
+    assert_eq!(
+        r.writes().readies - before.readies,
+        1,
+        "one write of the batch"
+    );
+    let applied: Vec<(u64, Vec<u8>)> = r
+        .machine()
+        .now
+        .entries
+        .iter()
+        .filter(|(index, _, _)| *index > last)
+        .map(|(index, _, data)| (*index, data.clone()))
+        .collect();
+    assert_eq!(
+        applied,
+        vec![
+            (last + 1, b"a".to_vec()),
+            (last + 2, b"b".to_vec()),
+            (last + 3, b"c".to_vec()),
+        ]
+    );
+    // Past the room and all the replica holds, which a trim could give back.
+    let past = r.budget_mut().room().unwrap() + usize::try_from(r.charged()).unwrap() + 1;
+    assert!(matches!(
+        r.propose_batch(vec![
+            (Vec::new(), vec![0; past / 2 + 1]),
+            (Vec::new(), vec![0; past / 2 + 1]),
+        ]),
+        Err(ReplicaError::Budget(_))
+    ));
+    assert_eq!(r.core().raft.log().last_index().unwrap(), last + 3);
+    assert!(matches!(
+        r.propose_batch(Vec::new()),
+        Err(ReplicaError::Refused(hyper_raft::Error::ProposalDropped(
+            hyper_raft::Dropped::Empty
+        )))
+    ));
+    assert_eq!(r.core().raft.log().last_index().unwrap(), last + 3);
+}

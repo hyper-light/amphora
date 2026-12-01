@@ -37,7 +37,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 
-use hyper_block::block::BlockFile;
+use hyper_block::block::{Barrier, BlockFile};
 use hyper_block::buf::{AlignedBuf, Alignment, Pool};
 
 use crate::format::{self, FRAME_HEADER_BYTES, FRAME_HEADER_LEN, Owned};
@@ -328,7 +328,7 @@ pub(crate) struct Frame {
     pub(crate) before: Vec<Answering>,
     /// The answers of this frame's updates.
     pub(crate) these: Vec<Answering>,
-    /// The owner knew when it laid the frame out that another follows.
+    /// Another frame is known to follow (when laid out, or observed via `self.more`).
     pub(crate) more: bool,
 }
 
@@ -614,14 +614,120 @@ impl<F: BlockFile> Device<F> {
 
     /// A frame, its record and one flush; the frame before answered; this one confirmed and
     /// answered unless another frame follows.
+    ///
+    /// On a solo frame whose file supports an ordering barrier (`BlockFile::barrier_data`), the
+    /// confirmation is ordered behind the frame and its record and made durable together under one
+    /// `sync_data()`. Publication (`Completion::Frame`) and all durable answers (`before` and
+    /// `these`) are deferred strictly until that single `sync_data()` succeeds.
     fn frame(
         &mut self,
         mut f: Frame,
         answers: &mut Vec<Answering>,
         lines: &Lines<F>,
     ) -> Completion {
-        let (result, timing) =
-            self.write_then_flush((&mut f.frame, f.at), Some((&mut f.record, f.record_at)));
+        let (wrote, timing, started, written) =
+            self.write_frame_and_record(&mut f.frame, f.at, &mut f.record, f.record_at);
+        if let Err(e) = wrote {
+            return failed_frame(f, Err(e), timing);
+        }
+        // Latch any successor notification observed after the write so `frame_unbarriered`
+        // cannot lose a consumed `self.more` message across its flush.
+        f.more = f.more || self.follows(f.sequence);
+        if !f.more {
+            match guarded(|| self.file.barrier_data().map_err(LogError::from)) {
+                Ok(Barrier::Ordered) => {
+                    return self.frame_barriered(f, started, timing, answers, lines);
+                }
+                Ok(Barrier::Unsupported) => {}
+                Err(e) => return failed_frame(f, Err(e), timing),
+            }
+        }
+        self.frame_unbarriered(f, started, written, timing, answers, lines)
+    }
+
+    /// Completes a solo frame whose `frame` and `record` are ordered behind `barrier_data()`:
+    /// writes `confirm`, issues ONE `sync_data()`, and publishes `Completion::Frame` and answers
+    /// `before` and `these` only once `sync_data()` returns `Ok(())`.
+    fn frame_barriered(
+        &mut self,
+        mut f: Frame,
+        started: std::time::Instant,
+        mut timing: Timing,
+        answers: &mut Vec<Answering>,
+        lines: &Lines<F>,
+    ) -> Completion {
+        let confirm_started = stats::now();
+        let confirm_wrote = guarded(|| self.write(&mut f.confirm, f.record_at));
+        let confirm_written = stats::now();
+        let confirm_bytes = match confirm_wrote {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                timing.took_ns = stats::nanos(started, confirm_written);
+                return failed_frame(f, Err(e), timing);
+            }
+        };
+        let flushed = guarded(|| self.file.sync_data().map_err(LogError::from));
+        let ended = stats::now();
+        let flush_ns = stats::nanos(confirm_written, ended);
+        timing.took_ns = stats::nanos(started, ended);
+        timing.flush_ns = Some(flush_ns);
+        if let Err(e) = flushed {
+            timing.bytes = timing.bytes.saturating_add(confirm_bytes);
+            return failed_frame(f, Err(e), timing);
+        }
+        timing.flushed_at = Some(ended);
+        self.costs.flush.add(flush_ns);
+
+        // Both the frame and its confirmation are now durable under the single sync_data().
+        // Queue Completion::Frame before Carrier::run queues Completion::Confirm so the owner
+        // always processes them in order before any newly woken caller's next message.
+        let flushed_word = Completion::Frame {
+            frame: f.frame,
+            record: f.record,
+            confirm: AlignedBuf::empty(),
+            result: Ok(()),
+            timing,
+            confirming: true,
+            before: Vec::new(),
+            these: Vec::new(),
+        };
+        if publish_flushed(flushed_word, lines) {
+            answers.append(&mut f.before);
+            answers.append(&mut f.these);
+        }
+        let confirm_write_ns = stats::nanos(confirm_started, confirm_written);
+        let confirm_timing = Timing {
+            took_ns: confirm_write_ns,
+            write_ns: confirm_write_ns,
+            flush_ns: None,
+            bytes: confirm_bytes,
+            flushed_at: Some(ended),
+            durable_write: false,
+            durable_fallback: false,
+            flushed_confirmation: false,
+            barrier_confirmation: true,
+            zeroed: 0,
+        };
+        Completion::Confirm {
+            record: f.confirm,
+            result: Ok(()),
+            these: f.these,
+            timing: confirm_timing,
+        }
+    }
+
+    /// Completes a frame without a barrier: flushes the frame + record, publishes `Completion::Frame`
+    /// and answers `before`, then runs `Device::confirm` when no other frame follows.
+    fn frame_unbarriered(
+        &mut self,
+        mut f: Frame,
+        started: std::time::Instant,
+        written: std::time::Instant,
+        mut timing: Timing,
+        answers: &mut Vec<Answering>,
+        lines: &Lines<F>,
+    ) -> Completion {
+        let result = self.flush_frame(started, written, &mut timing);
         let confirming = result.is_ok() && !(f.more || self.follows(f.sequence));
         if result.is_ok() {
             // This frame's record confirms the frame before.
@@ -651,16 +757,7 @@ impl<F: BlockFile> Device<F> {
             before: f.before,
             these: Vec::new(),
         };
-        // The owner reads the word before any message a caller sends on hearing its answer. It
-        // has read the last frame's word before it hands over the next frame, so the slot is free;
-        // should it not be, the word goes through the inbox.
-        let heard = match lines.flushed.try_send(flushed) {
-            Ok(()) => true,
-            Err(TrySendError::Full(word) | TrySendError::Disconnected(word)) => {
-                lines.inbox.send(Message::Done(word)).is_ok()
-            }
-        };
-        if heard {
+        if publish_flushed(flushed, lines) {
             for answering in answers.drain(..) {
                 answering.durable();
             }
@@ -689,34 +786,36 @@ impl<F: BlockFile> Device<F> {
         }
     }
 
-    /// Writes `first`, then `second` if there is one, each at its offset, then flushes the file
-    /// once: nothing after a failed write, and a failed flush never retried (mantle
-    /// docs/design/raft-log.md §3). The writes and the flush are timed apart, and the record's
-    /// write and the flush counted in what a record made durable by a write and a flush costs
-    /// ([`Costs`]).
-    fn write_then_flush(
+    /// Writes `frame` at `at`, then `record` at `record_at`, timing both and recording the
+    /// record's write cost ([`Costs`]). Nothing after a failed write.
+    fn write_frame_and_record(
         &mut self,
-        first: (&mut AlignedBuf, u64),
-        second: Option<(&mut AlignedBuf, u64)>,
-    ) -> (Result<(), LogError>, Timing) {
+        frame: &mut AlignedBuf,
+        at: u64,
+        record: &mut AlignedBuf,
+        record_at: u64,
+    ) -> (
+        Result<(), LogError>,
+        Timing,
+        std::time::Instant,
+        std::time::Instant,
+    ) {
         let started = stats::now();
         let mut bytes = 0u64;
         let mut record_ns = None;
         // Every call into the file is inside the boundary: the file is the caller's code.
         let wrote = guarded(|| {
-            bytes = self.write(first.0, first.1)?;
-            if let Some((buf, at)) = second {
-                let from = stats::now();
-                bytes = bytes.saturating_add(self.write(buf, at)?);
-                record_ns = Some(stats::nanos(from, stats::now()));
-            }
+            bytes = self.write(frame, at)?;
+            let from = stats::now();
+            bytes = bytes.saturating_add(self.write(record, record_at)?);
+            record_ns = Some(stats::nanos(from, stats::now()));
             Ok(())
         });
         if let Some(ns) = record_ns {
             self.costs.record.add(ns);
         }
         let written = stats::now();
-        let mut timing = Timing {
+        let timing = Timing {
             took_ns: stats::nanos(started, written),
             write_ns: stats::nanos(started, written),
             flush_ns: None,
@@ -725,20 +824,29 @@ impl<F: BlockFile> Device<F> {
             durable_write: false,
             durable_fallback: false,
             flushed_confirmation: false,
+            barrier_confirmation: false,
             zeroed: 0,
         };
-        if wrote.is_err() {
-            return (wrote, timing);
-        }
+        (wrote, timing, started, written)
+    }
+
+    /// Flushes the file once for a frame whose writes succeeded, updating `timing` and [`Costs`].
+    fn flush_frame(
+        &mut self,
+        started: std::time::Instant,
+        written: std::time::Instant,
+        timing: &mut Timing,
+    ) -> Result<(), LogError> {
         let flushed = guarded(|| self.file.sync_data().map_err(LogError::from));
         let ended = stats::now();
+        let flush_ns = stats::nanos(written, ended);
         timing.took_ns = stats::nanos(started, ended);
-        timing.flush_ns = Some(stats::nanos(written, ended));
-        timing.flushed_at = flushed.is_ok().then_some(ended);
+        timing.flush_ns = Some(flush_ns);
         if flushed.is_ok() {
-            self.costs.flush.add(stats::nanos(written, ended));
+            timing.flushed_at = Some(ended);
+            self.costs.flush.add(flush_ns);
         }
-        (flushed, timing)
+        flushed
     }
 
     /// Makes a confirmation, `buf` at `at`, durable before it returns, the cheaper of the two ways
@@ -779,6 +887,7 @@ impl<F: BlockFile> Device<F> {
             durable_write: false,
             durable_fallback: false,
             flushed_confirmation: true,
+            barrier_confirmation: false,
             zeroed: 0,
         };
         let wrote = guarded(|| self.write(buf, at));
@@ -815,6 +924,7 @@ impl<F: BlockFile> Device<F> {
             durable_write: false,
             durable_fallback: false,
             flushed_confirmation: false,
+            barrier_confirmation: false,
             zeroed: 0,
         };
         let written = guarded(|| {
@@ -859,6 +969,7 @@ impl<F: BlockFile> Device<F> {
             durable_write: false,
             durable_fallback: false,
             flushed_confirmation: false,
+            barrier_confirmation: false,
             zeroed: 0,
         };
         match wrote {
@@ -1022,4 +1133,30 @@ pub(crate) fn span(align: Alignment, offset: u64, len: u32) -> Option<(u64, u64)
         .checked_add(u64::from(len))
         .and_then(|e| align.up_u64(e))?;
     Some((align.down_u64(offset), end))
+}
+
+/// Builds an unconfirmed failure completion that returns every buffer and unanswered ticket to
+/// the owner without publishing the frame or answering any caller durable.
+fn failed_frame(f: Frame, result: Result<(), LogError>, timing: Timing) -> Completion {
+    Completion::Frame {
+        frame: f.frame,
+        record: f.record,
+        confirm: f.confirm,
+        result,
+        timing,
+        confirming: false,
+        before: f.before,
+        these: f.these,
+    }
+}
+
+/// Delivers `flushed` (`Completion::Frame`) to the owner's flushed slot, falling back to the
+/// inbox if the slot is full or disconnected.
+fn publish_flushed<F>(flushed: Completion, lines: &Lines<F>) -> bool {
+    match lines.flushed.try_send(flushed) {
+        Ok(()) => true,
+        Err(TrySendError::Full(word) | TrySendError::Disconnected(word)) => {
+            lines.inbox.send(Message::Done(word)).is_ok()
+        }
+    }
 }

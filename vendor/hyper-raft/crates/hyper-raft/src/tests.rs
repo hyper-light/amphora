@@ -5235,3 +5235,76 @@ fn a_quieted_member_drops_its_promise_once_its_disk_holds_what_it_answered_for()
     assert!(node.held_settled());
     assert_eq!(promise_of(Some(node.raft.hard_state())), Some((0, 0)));
 }
+
+/// Amphora's C4 (its replication.md, "Decision (C4)"): a batch proposed as one message appends
+/// every entry at consecutive indexes, in order, and goes to each follower in one append; a batch
+/// the leader may not hold uncommitted, or an empty one, appends nothing. Do: a leader of three,
+/// both followers answered through its first entry; three entries proposed in one batch; then,
+/// with those uncommitted, a batch past the uncommitted bound; then an empty batch. Expect: the
+/// log grows by exactly three, their data and contexts in order; one MsgAppend to each follower
+/// carrying all three; the batch past the bound refused `Dropped::Uncommitted` and the empty one
+/// `Dropped::Empty`, each leaving the log, the uncommitted bytes and the messages as they were.
+#[test]
+fn a_batch_proposed_as_one_message_appends_all_or_none_and_goes_out_in_one_append() {
+    // As much uncommitted as one message carries, the least the settings allow.
+    let mut node = leader_with(Config {
+        max_uncommitted_size: 1 << 20,
+        ..config(1)
+    });
+    for member in [2, 3] {
+        let mut append = answer(MessageType::MsgAppendResponse, member, 1, 1);
+        append.index = 1;
+        node.step(append).unwrap();
+    }
+    drain(&mut node);
+    let last = node.raft.log().last_index().unwrap();
+    node.propose_batch(vec![
+        (b"a".to_vec(), vec![1; 10]),
+        (b"b".to_vec(), vec![2; 10]),
+        (b"c".to_vec(), vec![3; 10]),
+    ])
+    .unwrap();
+    assert_eq!(node.raft.log().last_index().unwrap(), last + 3);
+    let messages = drain(&mut node);
+    for member in [2, 3] {
+        let sent: Vec<Vec<(u64, Vec<u8>, Vec<u8>)>> = messages
+            .iter()
+            .filter(|message| {
+                message.to == member
+                    && message.msg_type == MessageType::MsgAppend
+                    && !message.entries.is_empty()
+            })
+            .map(|message| {
+                message
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.index, entry.context.clone(), entry.data.clone()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![vec![
+                (last + 1, b"a".to_vec(), vec![1; 10]),
+                (last + 2, b"b".to_vec(), vec![2; 10]),
+                (last + 3, b"c".to_vec(), vec![3; 10]),
+            ]],
+            "one append to {member} carries the batch"
+        );
+    }
+    let uncommitted = node.raft.uncommitted_bytes();
+    assert_eq!(uncommitted, 30);
+    let hard = node.raft.hard_state();
+    assert_eq!(
+        node.propose_batch(vec![(vec![], vec![4; 1 << 19]), (vec![], vec![5; 1 << 19])]),
+        Err(Error::ProposalDropped(crate::Dropped::Uncommitted))
+    );
+    unchanged(&node, &hard, last + 3);
+    assert_eq!(node.raft.uncommitted_bytes(), uncommitted);
+    assert_eq!(
+        node.propose_batch(Vec::new()),
+        Err(Error::ProposalDropped(crate::Dropped::Empty))
+    );
+    unchanged(&node, &hard, last + 3);
+    assert_eq!(node.raft.uncommitted_bytes(), uncommitted);
+}

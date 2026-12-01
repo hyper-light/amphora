@@ -1225,6 +1225,27 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         })
     }
 
+    /// Proposes an entry for each `(context, data)`, in their order, as one message
+    /// (`RawNode::propose_batch`): the leader appends them all at consecutive indexes and flushes
+    /// them in one write, or appends none, and sends each follower appends held to the core's page
+    /// and entries per message, one where the follower's window holds them all. Their bytes are
+    /// reserved together, moved into the log, not copied.
+    pub fn propose_batch(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), ReplicaError> {
+        self.guarded(|r| {
+            r.takes()?;
+            let total = entries.iter().fold(0usize, |total, (context, data)| {
+                total
+                    .saturating_add(context.len())
+                    .saturating_add(data.len())
+            });
+            r.reserve(bytes(total))?;
+            let proposed = r.node.propose_batch(entries);
+            let outcome = r.heard(proposed);
+            r.settle();
+            outcome
+        })
+    }
+
     /// Proposes by the fast track (`hyper_raft::fast`); the index proposed for.
     pub fn propose_fast(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<u64, ReplicaError> {
         self.guarded(|r| {
@@ -1346,6 +1367,16 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         self.node
             .raft
             .set_quorum_patience(ticks)
+            .map_err(ReplicaError::Refused)
+    }
+
+    /// The bytes of entries one message carries from the next append on
+    /// (`hyper_raft::RawNode::set_max_size_per_msg`): what the owner's transport carries in a
+    /// record, less the record's own bytes, said whenever that bound moves. Appends already built
+    /// keep their size. Refused, nothing changed, past what may be uncommitted.
+    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<(), ReplicaError> {
+        self.node
+            .set_max_size_per_msg(bytes)
             .map_err(ReplicaError::Refused)
     }
 

@@ -11,9 +11,10 @@
     clippy::disallowed_macros
 )]
 
+use hyper_block::block::Barrier;
 use hyper_block::buf::Alignment;
 use hyper_block::file::{CachingRequest, DeviceFile};
-use hyper_log::{Config, Entries, Entry, Facts, Log, Update};
+use hyper_log::{Config, Entries, Entry, Facts, Log, LogStats, Update};
 
 const ID: u128 = 0x6275_6666_6572_6564;
 
@@ -27,12 +28,38 @@ fn buffered(path: &std::path::Path) -> DeviceFile {
     .unwrap()
 }
 
+fn assert_confirmation_stats(barrier: Barrier, stats: &LogStats) {
+    match barrier {
+        Barrier::Ordered => {
+            assert_eq!(stats.durable_writes, 0, "{stats:?}");
+            assert_eq!(stats.barrier_confirmations, stats.frames, "{stats:?}");
+            assert_eq!(stats.flushes, stats.frames, "{stats:?}");
+            assert_eq!(stats.durable_fallbacks, 0, "{stats:?}");
+        }
+        Barrier::Unsupported => {
+            assert_eq!(stats.barrier_confirmations, 0, "{stats:?}");
+            #[cfg(any(target_os = "linux", windows))]
+            assert_eq!(
+                stats.durable_writes + stats.flushed_confirmations + stats.durable_fallbacks,
+                stats.frames,
+                "{stats:?}"
+            );
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                assert_eq!(stats.durable_writes, 0, "{stats:?}");
+                assert!(stats.durable_fallbacks > 0, "{stats:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_log_on_a_buffered_file_is_written_closed_reopened_and_read_back() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("log");
     let file = buffered(&path);
     assert_eq!(file.alignment(), Alignment::BYTE);
+    let barrier = file.barrier_data().unwrap();
     // Derived for the block the file is laid out in.
     let config = Config::derive(&Facts {
         align: file.layout_block(),
@@ -70,11 +97,8 @@ fn a_log_on_a_buffered_file_is_written_closed_reopened_and_read_back() {
         .wait()
         .unwrap();
     }
-    // A buffered file has no durable write of its own: every confirmation is a write and a flush,
-    // and is counted as having fallen back.
     let stats = log.stats(None).unwrap();
-    assert_eq!(stats.durable_writes, 0, "{stats:?}");
-    assert!(stats.durable_fallbacks > 0, "{stats:?}");
+    assert_confirmation_stats(barrier, &stats);
     drop(log.close().unwrap());
     let (log, _) = Log::open(buffered(&path), config, ID).unwrap();
     let read = log.entries(7, 1, 21, u64::MAX).unwrap();

@@ -638,6 +638,11 @@ impl<S: Storage> RawNode<S> {
     pub fn set_inflight_bytes(&mut self, member: u64, bytes: u64) -> bool {
         self.raft.set_inflight_bytes(member, bytes)
     }
+    /// The bytes of entries one message carries from the next append on
+    /// ([`Raft::set_max_size_per_msg`]).
+    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<()> {
+        self.raft.set_max_size_per_msg(bytes)
+    }
     /// Where catching up the learner `member` stands, for its owner to
     /// promote it once ready ([`Raft::catch_up`], `crate::CatchUp`).
     pub fn catch_up(&mut self, member: NodeId) -> Result<crate::CatchUp> {
@@ -733,6 +738,31 @@ impl<S: Storage> RawNode<S> {
                 context,
                 ..Entry::default()
             });
+            raft.step(message)
+        })
+    }
+    /// Proposes an entry for each `(context, data)`, in their order, as one
+    /// message: the leader appends them all at consecutive indexes, or appends
+    /// none (`Raft::propose` refuses the message whole), and sends each
+    /// follower what follows its progress, each append held to
+    /// `Config::max_size_per_msg` and `Limits::entries_per_message`: one append
+    /// to a follower whose window holds them all. Refused `Dropped::Empty` with
+    /// none.
+    pub fn propose_batch(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        self.operate(|raft| {
+            let mut message = proto::message(0, MessageType::MsgPropose);
+            message.from = raft.id();
+            message
+                .entries
+                .try_reserve_exact(entries.len())
+                .map_err(|_| Error::Capacity("a proposal"))?;
+            message
+                .entries
+                .extend(entries.into_iter().map(|(context, data)| Entry {
+                    data,
+                    context,
+                    ..Entry::default()
+                }));
             raft.step(message)
         })
     }

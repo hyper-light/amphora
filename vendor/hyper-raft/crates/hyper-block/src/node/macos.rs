@@ -1,4 +1,5 @@
-//! macOS: a disk node's capacity and full flush, from the disk ioctls of <sys/disk.h>.
+//! macOS: a disk node's capacity and full flush from the disk ioctls of <sys/disk.h>, and a
+//! regular file's write-ordering barrier (`fcntl(2)` `F_BARRIERFSYNC`).
 //!
 //! The capacity is DKIOCGETBLOCKCOUNT blocks of DKIOCGETBLOCKSIZE bytes. F_FULLFSYNC, the
 //! full flush of a file (fcntl(2)), fails on a disk node with ENOTTY (measured on a disk
@@ -6,6 +7,8 @@
 //! So a node's flush is fsync(2), which writes the node's cached blocks to the device and
 //! waits for them, then DKIOCSYNCHRONIZE over the whole media, which asks the device to
 //! empty its cache: the request the file systems send their device for F_FULLFSYNC.
+//! For a regular file, `F_BARRIERFSYNC` orders prior writes ahead of later writes without
+//! flushing the drive's volatile cache (`fcntl(2)`).
 #![allow(unsafe_code)]
 
 use std::fs::File;
@@ -56,4 +59,23 @@ pub(crate) fn sync(file: &File) -> io::Result<()> {
     // repeats field for field; the setter owns it for the call.
     unsafe { ioctl(file, Setter::<SYNCHRONIZE, Synchronize>::new(whole)) }?;
     Ok(())
+}
+
+/// Orders prior writes on regular file `file` ahead of later writes without flushing the drive's
+/// volatile cache (`fcntl(2)` `F_BARRIERFSYNC`, macOS).
+#[cfg(target_os = "macos")]
+pub(crate) fn barrier_data(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: `file` is a valid open descriptor owned by the caller for the call's duration,
+        // and `F_BARRIERFSYNC` takes no third argument (macOS `fcntl(2)`).
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) };
+        if rc != -1 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
 }

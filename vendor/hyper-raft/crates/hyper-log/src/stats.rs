@@ -51,6 +51,9 @@ pub struct LogStats {
     /// own: the device measured a write and a flush of its cache cheaper than its durable write (a
     /// consumer NVMe drive's FUA write costs more than a flush). Each also counts in `flushes`.
     pub flushed_confirmations: u64,
+    /// Solo frames whose confirmation was ordered behind the frame and its persist record via
+    /// `BlockFile::barrier_data` and made durable together under one `BlockFile::sync_data`.
+    pub barrier_confirmations: u64,
     /// Bytes of zeros written over the slots the file grew by, ahead of their first frames while
     /// the device had nothing else to do (`docs/durable.md` §6.3), counted in `bytes` too: what
     /// growing the log wrote that no record holds.
@@ -89,6 +92,7 @@ impl LogStats {
             durable_writes: 0,
             durable_fallbacks: 0,
             flushed_confirmations: 0,
+            barrier_confirmations: 0,
             zeroed_bytes: 0,
             fills: 0,
             fill_pieces: 0,
@@ -134,6 +138,9 @@ pub(crate) struct Timing {
     /// A confirmation written and flushed, the device having measured that cheaper than a write
     /// made durable on its own (`device::Device::confirm`).
     pub(crate) flushed_confirmation: bool,
+    /// A confirmation ordered behind its frame via `BlockFile::barrier_data` and flushed together
+    /// with the frame under one `sync_data`.
+    pub(crate) barrier_confirmation: bool,
     /// Bytes of zeros written over a slot the file grew by, before its first frame (`zero_fill`);
     /// counted in `bytes` too.
     pub(crate) zeroed: u64,
@@ -155,6 +162,8 @@ pub(crate) struct Tally {
     pub(crate) durable_fallbacks: u64,
     /// Confirmations written and flushed by the device's choice (`Timing::flushed_confirmation`).
     pub(crate) flushed_confirmations: u64,
+    /// Confirmations ordered behind their frame by `BlockFile::barrier_data`.
+    pub(crate) barrier_confirmations: u64,
     /// Bytes of zeros written ahead of the frames of the slots the file grew by.
     pub(crate) zeroed_bytes: u64,
     /// Slots filled ahead whole, the pieces written, and fills ahead that failed.
@@ -177,6 +186,7 @@ impl Tally {
             durable_writes: 0,
             durable_fallbacks: 0,
             flushed_confirmations: 0,
+            barrier_confirmations: 0,
             zeroed_bytes: 0,
             fills: 0,
             fill_pieces: 0,
@@ -209,6 +219,9 @@ impl Tally {
         self.zeroed_bytes = self.zeroed_bytes.saturating_add(timing.zeroed);
         if timing.flushed_confirmation {
             self.flushed_confirmations = self.flushed_confirmations.saturating_add(1);
+        }
+        if timing.barrier_confirmation {
+            self.barrier_confirmations = self.barrier_confirmations.saturating_add(1);
         }
     }
 

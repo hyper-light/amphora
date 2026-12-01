@@ -292,6 +292,10 @@ fn in_place(_path: &Path) {}
 /// A connection on a Turso database, with the statements it prepared kept.
 pub(crate) type Pages = Vec<(u32, Vec<u8>)>;
 
+/// Page images by page number that a preparation reads in place of the committed ones
+/// (`Db::prepare_traced`): the engine's `ReadOverlay`.
+pub(crate) type ReadOverlay = std::collections::HashMap<u32, Arc<[u8]>>;
+
 /// What a traced preparation read (`Db::prepare_traced`): its read set, `None` past its bound,
 /// page 1 as it stood at the session's base and the lock vote to publish at apply, if any.
 pub(crate) struct Traced {
@@ -1425,16 +1429,26 @@ impl Db {
     /// record ends before capture: capturing reads every dirty page again, which the session itself
     /// may not have read (replication.md, "A follower's write that read nothing written since its
     /// base: read sets").
+    ///
+    /// With `overlay`, the transaction reads its pages in place of the committed ones: the pages
+    /// of the writes a leader prepared before this one in its batch, page 1 among them
+    /// (replication.md, "Decision (C4)"). Its pages, read set and page 1 are this write's alone,
+    /// and its failure rolls back only this write; the overlay is cleared once the transaction
+    /// ends, whatever its outcome.
     pub(crate) fn prepare_traced<R>(
         &mut self,
         max_bytes: usize,
         bound: u64,
+        overlay: Option<Arc<ReadOverlay>>,
         f: impl FnOnce(&mut Self) -> anyhow::Result<R>,
     ) -> anyhow::Result<(R, Pages, Traced)> {
-        self.exec("BEGIN IMMEDIATE")?;
-        self.lock = None;
         let pager = self.conn.get_pager();
-        let result = self.page_one().and_then(|page_one| {
+        if let Some(overlay) = overlay {
+            pager.set_read_overlay(overlay).map_err(fail)?;
+        }
+        let result = self.exec("BEGIN IMMEDIATE").and_then(|()| {
+            self.lock = None;
+            let page_one = self.page_one()?;
             pager.record_access(bound).map_err(fail)?;
             let answer = f(self)?;
             let access = pager.take_access().map_err(fail)?;
@@ -1453,8 +1467,29 @@ impl Db {
         self.lock = None;
         pager.end_access();
         // A prepared transaction never leaves an engine commit marker, even when capture fails.
-        self.exec("ROLLBACK")?;
-        result
+        // Skip ROLLBACK if BEGIN failed or the statement already rolled back to autocommit (e.g.
+        // `INSERT OR ROLLBACK`), so the primary error is preserved and the overlay always clears.
+        let rolled_back = if self.conn.get_auto_commit() {
+            Ok(())
+        } else {
+            self.exec("ROLLBACK")
+        };
+        let ended = match (result, rolled_back) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(rollback)) => Err(rollback),
+            (Err(err), Ok(())) => Err(err),
+            (Err(err), Err(rollback)) => {
+                Err(err.context(format!("cleanup ROLLBACK also failed: {rollback:#}")))
+            }
+        };
+        match (ended, pager.clear_read_overlay().map_err(fail)) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(cleared)) => Err(cleared),
+            (Err(err), Ok(())) => Err(err),
+            (Err(err), Err(cleared)) => Err(err.context(format!(
+                "clearing the read overlay also failed: {cleared:#}"
+            ))),
+        }
     }
 
     /// Page 1's bytes in the transaction under way.
@@ -3300,5 +3335,142 @@ mod tests {
         );
         drop(unshared);
         assert_eq!(probe(), READER_PAGES);
+    }
+
+    fn c4_ints(db: &Db, sql: &'static str) -> Vec<i64> {
+        let mut out = Vec::new();
+        db.query(sql, [], |row| {
+            out.push(row.get::<i64>(0)?);
+            Ok(true)
+        })
+        .unwrap();
+        out
+    }
+
+    /// One write of a batch as the leader stages it: in a transaction of its own over `overlay`,
+    /// whose pages, if it wrote any, join the overlay for the writes after it.
+    fn c4_stage(
+        db: &mut Db,
+        overlay: &mut ReadOverlay,
+        cap: usize,
+        sql: &str,
+    ) -> anyhow::Result<(Pages, Traced)> {
+        let (_, pages, traced) =
+            db.prepare_traced(cap, 1024, Some(Arc::new(overlay.clone())), |tx| {
+                tx.exec(sql)
+            })?;
+        for (page, image) in &pages {
+            overlay.insert(*page, Arc::from(image.as_slice()));
+        }
+        Ok((pages, traced))
+    }
+
+    /// C4 (replication.md, "Decision (C4)"; AC-T1.10.R4 for the no-op): with process-shared pages,
+    /// under both page paths, do stage a batch on one `Db`, each write in a transaction of its own
+    /// reading the pages of the writes before it through the overlay: two increments of one row;
+    /// an `INSERT OR ROLLBACK` and a plain `UNIQUE` conflict; a zero-match `UPDATE`; two writes
+    /// each near the byte cap and one past it; then apply the writes that wrote, in order, as the
+    /// log does. Expect: each failure its own error with the overlay unchanged; the no-op no
+    /// pages; the cap charged to each write alone; page 1 as the overlay held it before a write;
+    /// nothing committed before the apply; and after it, both increments and every successful
+    /// write, nothing of the failed ones.
+    #[test]
+    fn c4_isolated_overlay_writes_chain_and_fail_alone() {
+        for path in [
+            amphora_engine::PagePath::Today,
+            amphora_engine::PagePath::Plain,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = Db::open_sharing(&dir.path().join("c4.db"), &Sharing::Process).unwrap();
+            db.conn.get_pager().set_page_path(path);
+            db.exec("CREATE TABLE c(id INTEGER PRIMARY KEY, n INTEGER NOT NULL)")
+                .unwrap();
+            db.exec("CREATE TABLE u(k INTEGER PRIMARY KEY, b BLOB)")
+                .unwrap();
+            db.exec("INSERT INTO c VALUES (1, 0)").unwrap();
+            db.exec("INSERT INTO u VALUES (1, x'00')").unwrap();
+            db.exec("CREATE TABLE m(x INTEGER NOT NULL)").unwrap();
+            db.exec("INSERT INTO m VALUES (0)").unwrap();
+            let cap = 64 * 1024;
+            let mut overlay = ReadOverlay::new();
+            let increment = "UPDATE c SET n = n + 1 WHERE id = 1";
+            let (a, _) = c4_stage(&mut db, &mut overlay, cap, increment).unwrap();
+            let (b, _) = c4_stage(&mut db, &mut overlay, cap, increment).unwrap();
+            assert!(!a.is_empty() && !b.is_empty());
+
+            let before = overlay.clone();
+            for failing in [
+                "INSERT OR ROLLBACK INTO u VALUES (1, x'01')",
+                "INSERT INTO u VALUES (1, x'02')",
+            ] {
+                let err = c4_stage(&mut db, &mut overlay, cap, failing)
+                    .err()
+                    .expect("the write fails");
+                let limbo = err
+                    .downcast_ref::<amphora_engine::LimboError>()
+                    .expect("an engine error");
+                assert!(
+                    matches!(limbo, amphora_engine::LimboError::Constraint(_)),
+                    "{failing}: {limbo:?}"
+                );
+                assert_eq!(overlay, before, "{failing} left the overlay as it was");
+            }
+            let (noop, _) = c4_stage(
+                &mut db,
+                &mut overlay,
+                cap,
+                "UPDATE c SET n = n + 100 WHERE id = 999",
+            )
+            .unwrap();
+            assert!(
+                noop.is_empty(),
+                "a write that matched nothing wrote nothing"
+            );
+            assert_eq!(overlay, before);
+
+            let near = |k: i64| format!("INSERT INTO u VALUES ({k}, zeroblob({}))", cap / 2);
+            let (first, _) = c4_stage(&mut db, &mut overlay, cap, &near(2)).unwrap();
+            let held = overlay.get(&1).cloned();
+            let (second, traced) = c4_stage(&mut db, &mut overlay, cap, &near(3)).unwrap();
+            if let Some(held) = held {
+                assert_eq!(
+                    traced.page_one.as_slice(),
+                    &held[..],
+                    "page 1 before the write"
+                );
+            }
+            let charged = |pages: &Pages| pages.iter().map(|(_, image)| image.len()).sum::<usize>();
+            assert!(
+                charged(&first) + charged(&second) > cap,
+                "together past the cap"
+            );
+            let before = overlay.clone();
+            let past = format!("INSERT INTO u VALUES (4, zeroblob({}))", cap * 2);
+            assert!(c4_stage(&mut db, &mut overlay, cap, &past).is_err());
+            assert_eq!(overlay, before, "the oversized write failed alone");
+
+            assert_eq!(
+                c4_ints(&db, "SELECT n FROM c"),
+                vec![0],
+                "nothing committed"
+            );
+            assert_eq!(c4_ints(&db, "SELECT k FROM u ORDER BY k"), vec![1]);
+            // Each apply ends with its marker's write, as a replica's does: its commit frame.
+            for pages in [&a, &b, &first, &second] {
+                db.apply_pages(pages, |tx| tx.exec("UPDATE m SET x = x + 1"))
+                    .unwrap();
+            }
+            assert_eq!(c4_ints(&db, "SELECT x FROM m"), vec![4]);
+            assert_eq!(c4_ints(&db, "SELECT n FROM c"), vec![2], "both increments");
+            assert_eq!(c4_ints(&db, "SELECT k FROM u ORDER BY k"), vec![1, 2, 3]);
+            assert_eq!(
+                c4_ints(&db, "SELECT hex(b) = '00' FROM u WHERE k = 1"),
+                vec![1]
+            );
+            assert_eq!(
+                c4_ints(&db, "SELECT length(b) FROM u WHERE k > 1 ORDER BY k"),
+                vec![i64::try_from(cap / 2).unwrap(); 2]
+            );
+        }
     }
 }

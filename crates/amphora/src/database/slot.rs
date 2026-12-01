@@ -357,6 +357,12 @@ impl<T> Slots<T> {
         self.holding.is_some()
     }
 
+    /// The barriers waiting for their slots to begin.
+    #[cfg(test)]
+    pub(super) fn barriers_waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
     /// Whether the leader's own turn is owed: a slot ended, and the leader has not written since.
     pub(super) fn turn(&self) -> bool {
         self.turn

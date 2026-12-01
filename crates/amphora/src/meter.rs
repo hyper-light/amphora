@@ -276,9 +276,46 @@ pub fn flush_bucket(d: Duration) -> usize {
     usize::try_from(bucket).unwrap_or(FLUSH_BUCKETS.saturating_sub(1))
 }
 
+/// Writes proposed together in one replicated batch (`amphora_replica_batch_writes`), counted by
+/// power of two: bucket `i` holds batches of at most `2^i` writes from `1` through the first power
+/// of two covering the most minimally charged 4 KiB page writes one append page can hold
+/// (`(COMMAND_BYTES + ENTRY_FIXED_BYTES + 4 * size_of::<u64>() + STAMP_BYTES + COMMAND_ENVELOPE) /
+/// (ENTRY_FIXED_BYTES + 4 * size_of::<u64>() + PAGE_BYTES)` = `8,093` -> `2^13 = 8,192`, 14 finite
+/// bounds), and the last (`+Inf`) holds the rest (`15` buckets total).
+pub const BATCH_BUCKETS: usize = (LAST_BATCH as usize).saturating_add(1);
+const LAST_BATCH: u32 = usize::BITS
+    .saturating_sub(
+        match crate::replication::COMMAND_BYTES
+            .saturating_add(hyper_raft::wire::ENTRY_FIXED_BYTES)
+            .saturating_add(std::mem::size_of::<u64>().saturating_mul(4))
+            .saturating_add(crate::replication::closed::STAMP_BYTES)
+            .saturating_add(crate::replication::COMMAND_ENVELOPE)
+            .checked_div(
+                hyper_raft::wire::ENTRY_FIXED_BYTES
+                    .saturating_add(std::mem::size_of::<u64>().saturating_mul(4))
+                    .saturating_add(crate::replication::PAGE_BYTES),
+            ) {
+            Some(writes) => writes,
+            None => 0,
+        }
+        .saturating_sub(1)
+        .leading_zeros(),
+    )
+    .saturating_add(1);
+
+/// The bucket a proposed batch of `writes` counts in.
+#[must_use]
+pub fn batch_bucket(writes: usize) -> usize {
+    let count = u64::try_from(writes).unwrap_or(u64::MAX);
+    let bucket = u64::BITS
+        .saturating_sub(count.saturating_sub(1).leading_zeros())
+        .min(LAST_BATCH);
+    usize::try_from(bucket).unwrap_or(BATCH_BUCKETS.saturating_sub(1))
+}
+
 /// The replicated class's metrics, as their host exports them: name, type and help, in the
 /// order of [`ReplicaCounters`]' fields (docs/design/replication.md, "Metrics").
-pub const REPLICA_METRICS: [(&str, &str, &str); 16] = [
+pub const REPLICA_METRICS: [(&str, &str, &str); 17] = [
     (
         "amphora_replica_flush_backlog_entries",
         "gauge",
@@ -370,6 +407,11 @@ pub const REPLICA_METRICS: [(&str, &str, &str); 16] = [
         "gauge",
         "The length of the write slot this replica last began while it led, learned from its members' retries, in seconds; zero before its first.",
     ),
+    (
+        "amphora_replica_batch_writes",
+        "histogram",
+        "Writes proposed together in one replicated batch; buckets of at most 2^i writes from 1 to 8,192, then the rest.",
+    ),
 ];
 
 /// How a write slot ended: `amphora_replica_write_slot_holds_total`'s `outcome`, a closed set.
@@ -457,6 +499,8 @@ pub struct ReplicaMeter {
     slot_held_us: AtomicU64,
     slot_us: AtomicU64,
     own_expired: AtomicU64,
+    batch_writes: [AtomicU64; BATCH_BUCKETS],
+    batch_writes_total: AtomicU64,
 }
 
 /// What a replica owner's counters say now ([`REPLICA_METRICS`]).
@@ -497,6 +541,9 @@ pub struct ReplicaCounters {
     pub write_slot_length: Duration,
     /// The owner's own sessions that reached their lease at their barrier while it led their term.
     pub own_sessions_expired: u64,
+    /// Writes proposed together in each replicated batch, by [`batch_bucket`], and their sum.
+    pub batch_writes: [u64; BATCH_BUCKETS],
+    pub batch_writes_total: u64,
 }
 
 impl ReplicaCounters {
@@ -602,6 +649,18 @@ impl ReplicaMeter {
         self.log_bytes.store(0, Ordering::Relaxed);
     }
 
+    /// A batch of `writes` entries was proposed together.
+    pub fn batch_proposed(&self, writes: usize) {
+        if writes == 0 {
+            return;
+        }
+        if let Some(b) = self.batch_writes.get(batch_bucket(writes)) {
+            b.fetch_add(1, Ordering::Relaxed);
+        }
+        self.batch_writes_total
+            .fetch_add(u64::try_from(writes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn counters(&self) -> ReplicaCounters {
         ReplicaCounters {
@@ -638,6 +697,12 @@ impl ReplicaMeter {
             write_slot_held: Duration::from_micros(self.slot_held_us.load(Ordering::Relaxed)),
             write_slot_length: Duration::from_micros(self.slot_us.load(Ordering::Relaxed)),
             own_sessions_expired: self.own_expired.load(Ordering::Relaxed),
+            batch_writes: std::array::from_fn(|i| {
+                self.batch_writes
+                    .get(i)
+                    .map_or(0, |b| b.load(Ordering::Relaxed))
+            }),
+            batch_writes_total: self.batch_writes_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -838,6 +903,30 @@ mod tests {
             FLUSH_BUCKETS - 1
         );
         assert_eq!(flush_bucket(Duration::from_secs(600)), FLUSH_BUCKETS - 1);
+    }
+
+    /// Proposed batch write counts land in the first power-of-two bucket holding them (CP-T1.13).
+    #[test]
+    fn batch_writes_count_in_the_first_power_of_two_bucket() {
+        assert_eq!(BATCH_BUCKETS, 15);
+        assert_eq!(batch_bucket(1), 0);
+        assert_eq!(batch_bucket(2), 1);
+        assert_eq!(batch_bucket(3), 2);
+        assert_eq!(batch_bucket(4), 2);
+        assert_eq!(batch_bucket(5), 3);
+        assert_eq!(batch_bucket(8), 3);
+        assert_eq!(batch_bucket(9), 4);
+        assert_eq!(batch_bucket(8_192), 13);
+        assert_eq!(batch_bucket(8_193), BATCH_BUCKETS - 1);
+        assert_eq!(batch_bucket(usize::MAX), BATCH_BUCKETS - 1);
+        let meter = ReplicaMeter::default();
+        meter.batch_proposed(0);
+        meter.batch_proposed(1);
+        meter.batch_proposed(8);
+        let counters = meter.counters();
+        assert_eq!(counters.batch_writes[0], 1);
+        assert_eq!(counters.batch_writes[3], 1);
+        assert_eq!(counters.batch_writes_total, 9);
     }
 
     /// CP-T1.8, doc truth (CLAUDE.md sections 6 and 10): the replicated class's metrics are the
