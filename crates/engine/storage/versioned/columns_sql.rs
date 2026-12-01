@@ -1269,21 +1269,25 @@ fn rebuild(
     // expecting the generation these rows make, sized by a read that keeps none of them. That
     // read refused for memory too, it expects the piece the build was refused at least: the
     // statement that asked has its answer from the rows either way.
-    let read = match copy.columns.rebuild(snap.start, &rows, tick(base)) {
+    let read = match copy
+        .columns
+        .rebuild_with_need(snap.start, &rows, tick(base))
+    {
         Ok(read) => read,
-        Err(LimboError::MemoryBudget(full)) => {
+        Err((LimboError::MemoryBudget(full), refused_need)) => {
             let asked = full.asked;
+            let need_floor = as_u64(refused_need);
             let expected = match sized::<Packed>(&rows) {
                 Ok((wants, read)) => {
                     copies.read_for_build(tree, read.rows, read.bytes);
-                    as_u64(wants)
+                    as_u64(wants).max(need_floor)
                 }
-                Err(LimboError::MemoryBudget(_)) => asked,
+                Err(LimboError::MemoryBudget(_)) => asked.max(need_floor),
                 Err(other) => return Err(other),
             };
             return copies.let_go(db, tree, LimboError::MemoryBudget(full), expected);
         }
-        Err(other) => return Err(other),
+        Err((other, _)) => return Err(other),
     };
     copies.read_for_build(tree, read.rows, read.bytes);
     copy.columns.rebuilt(clock().saturating_sub(start));
@@ -4479,5 +4483,102 @@ mod tests {
         assert!(table_copy.columns.total_column_decompressions(4) > 0);
         assert!(table_copy.columns.total_column_decompressions(5) > 0);
         assert!(copies(&on).counts().copy > 0);
+    }
+
+    /// W3C-2d R3 (`retry`, AC-CB.2.1): when `Rebuy::Room` lets a compressible `COLUMNAR` table go
+    /// under tight memory, `Wait::bytes` must reflect `Packed`'s compressed need rather than its
+    /// uncompressed size: (1) a fresh build at `requested / 2` must not succeed while the waiting
+    /// copy stalls forever, (2) freeing half of uncompressed room (or enough for the compressed
+    /// build) resumes and rebuilds cleanly, and (3) sitting in a sub-minimum room gap does not
+    /// thrash with repeated full-table scans.
+    #[test]
+    fn w3c2d_rebuy_room_resumes_on_compressed_need_and_matches_fresh_build() {
+        let query = "SELECT SUM(id) FROM t";
+        let want = vec![vec![Value::from_i64(2000 * 2001 / 2)]];
+        let setup = || {
+            let room = Arc::new(Capped::new(1 << 30));
+            let shared: Arc<dyn Source> = room.clone();
+            let (db, conn) = connect_in(Some(shared));
+            copies(&conn).set_rebuy(Rebuy::Room);
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT) COLUMNAR")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO t SELECT value, replace(hex(zeroblob(500)), '00', 'ab') \
+                 FROM generate_series(1, 2000)",
+            )
+            .unwrap();
+            (db, conn, room)
+        };
+        let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            let now = budget.room().unwrap();
+            if now > free {
+                budget.take("other use", now - free).unwrap();
+                *outstanding = outstanding.saturating_add(now - free);
+            } else {
+                let refund = (*outstanding).min(free - now);
+                budget.give(refund);
+                *outstanding = outstanding.saturating_sub(refund);
+            }
+        };
+
+        let (_control_db, control, cb) = setup();
+        let (_test_db, test, tb) = setup();
+        let mut normal = 0u64;
+        let mut tight = 0u64;
+
+        // First query pays the rent on both databases.
+        assert_eq!(rows(&control, query), want);
+        assert_eq!(rows(&test, query), want);
+
+        // Fail build on `test` at 1,000 B free.
+        limit_room(&tb, &mut tight, 1_000);
+        assert_eq!(rows(&test, query), want);
+        let waiting = copies(&test).waiting();
+        assert_eq!(waiting.len(), 1);
+        let requested = waiting[0].bytes;
+        assert!(
+            requested < 100_000,
+            "Wait::bytes must reflect compressed Packed need, not ~2 MB uncompressed: got {requested}"
+        );
+
+        // Exact `retry.rs` oracle: at `requested / 2`, fresh `control` must NOT succeed while
+        // `test` stays waiting with 0 rebuys.
+        let half = requested / 2;
+        limit_room(&cb, &mut normal, half);
+        assert_eq!(rows(&control, query), want);
+        let built = copies(&control).held();
+        limit_room(&tb, &mut tight, half);
+        let rebuys_before = copies(&test).counts().rebuys;
+        for _ in 0..3 {
+            assert_eq!(rows(&test, query), want);
+        }
+        let resumed = copies(&test).counts().rebuys - rebuys_before;
+        assert!(
+            !(built.0 > 0 && copies(&test).waiting().len() == 1 && resumed == 0),
+            "Rebuy::Room stalled at {half} B (requested={requested}) while fresh build succeeded ({built:?})"
+        );
+
+        // Mid-gap check: if room sits at 20,000 B (above compressed resident ~15.8 KB yet below
+        // the compacted build minimum), one failed attempt raises `Wait::bytes` above 20,000 B so
+        // repeated queries do NOT thrash with full-table scans.
+        limit_room(&tb, &mut tight, 20_000);
+        assert_eq!(rows(&test, query), want);
+        let after_first_gap = copies(&test).counts();
+        for _ in 0..3 {
+            assert_eq!(rows(&test, query), want);
+        }
+        let after_more_gap = copies(&test).counts();
+        assert_eq!(
+            after_more_gap.build_rows, after_first_gap.build_rows,
+            "Rebuy::Room must not thrash with repeated table scans at steady insufficient room"
+        );
+
+        // Freeing half of uncompressed size (~1 MB) resumes immediately and builds cleanly.
+        limit_room(&tb, &mut tight, 1_000_000);
+        assert_eq!(rows(&test, query), want);
+        assert!(copies(&test).waiting().is_empty());
+        assert!(copies(&test).counts().rebuys >= 1);
+        let (resident, granted) = copies(&test).held();
+        assert!(resident > 0 && resident == granted);
     }
 }

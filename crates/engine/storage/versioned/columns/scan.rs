@@ -8656,20 +8656,96 @@ mod tests {
         assert_granule_bit_eq(&placed_touched[0].granule, &ref_touched, "touched [0]");
         db.close_snapshot(snap2);
 
-        // 6. Invalid UTF-8 in a canonical SQLite TEXT column returns Corrupt on projected read.
-        // Header size 2, serial type 17 (TEXT of length (17 - 13) / 2 = 2), invalid UTF-8 [0xFF, 0xFE].
+        // 6. Invalid UTF-8 in a SQLite TEXT column routes to Opaque (matching Plain/base) and
+        // returns Corrupt on granule reads.
         let bad_utf8_rows = vec![(0u32.to_be_bytes().to_vec(), vec![2u8, 17, 0xFF, 0xFE])];
         let bad_blk = Packed::make(&bad_utf8_rows).unwrap();
-        let bad_res = Granule::project_untouched(
-            &bad_blk,
-            bad_blk.column_width().unwrap(),
-            Records.record_transform().unwrap(),
-            None,
+        assert!(
+            bad_blk.column_width().is_none(),
+            "non-UTF-8 TEXT record must route to Opaque to match Plain"
+        );
+        let bad_copy = Columns::<Packed>::new(
+            Arc::new(Feed::new(
+                9,
+                crate::storage::versioned::memory::capped(1024 * 1024),
+                Box::new(|| 0),
+            )),
+            crate::storage::versioned::memory::capped(1024 * 1024),
+        );
+        bad_copy.rebuild(1, &bad_utf8_rows, 0).unwrap();
+        let bad_cache = Cache::new(crate::storage::versioned::memory::capped(1024 * 1024));
+        let bad_res = bad_copy.granules(
+            1,
+            &bad_utf8_rows,
+            &Records,
+            &bad_cache,
+            &KeyRange::default(),
             &Wanted::of([0]),
         );
         assert!(
             matches!(bad_res, Err(LimboError::Corrupt(_))),
             "invalid UTF-8 TEXT column must return Corrupt, got {bad_res:?}"
+        );
+    }
+
+    /// W3C-2d R3 (`text_projection`, `never-trade-functionality`): a valid native SQLite 3.54.1
+    /// 5-byte record `(42, CAST(X'80' AS TEXT))` (`[0x03, 0x01, 0x0f, 0x2a, 0x80]`) must behave
+    /// identically on `Plain` and `Packed` across untouched, queued (`feed.offer`), and applied
+    /// (`catch_up`) projections (`Err(Corrupt)` for both col 0 and col 1, never flipping from
+    /// `Int(42)` to `Corrupt` on an identical rewrite), while `scan()` round-trips the raw bytes
+    /// losslessly.
+    #[test]
+    fn w3c2d_non_utf8_text_record_matches_plain_across_untouched_queued_and_applied() {
+        use crate::storage::versioned::memory::Capped;
+        use crate::storage::versioned::redo::Op as RedoOp;
+
+        // Exact 5-byte SQLite 3.54.1 record for `INSERT INTO sample VALUES (42, CAST(X'80' AS TEXT))`.
+        let native_record = vec![0x03u8, 0x01, 0x0f, 0x2a, 0x80];
+        let rows: Rowset = vec![(vec![1], native_record)];
+
+        fn probe<B: Block>(rows: &Rowset) -> [bool; 4] {
+            let source = Arc::new(Capped::new(1024 * 1024));
+            let feed = Arc::new(Feed::new(1, source.clone(), Box::new(|| 0)));
+            let copy = Columns::<B>::new(feed.clone(), source.clone());
+            copy.rebuild(1, rows, 0).unwrap();
+            assert_eq!(copy.scan(1, rows).unwrap().0, *rows);
+            let cache = Cache::new(source);
+            let is_corrupt = |ts, col| {
+                matches!(
+                    copy.granules(
+                        ts,
+                        rows,
+                        &Records,
+                        &cache,
+                        &KeyRange::default(),
+                        &Wanted::of([col]),
+                    ),
+                    Err(LimboError::Corrupt(_))
+                )
+            };
+            let untouched_c0 = is_corrupt(1, 0);
+            let untouched_c1 = is_corrupt(1, 1);
+            feed.offer(
+                2,
+                &[RedoOp::Put {
+                    tree: 1,
+                    key: rows[0].0.clone(),
+                    value: rows[0].1.clone(),
+                }],
+            );
+            let queued_c0 = is_corrupt(2, 0);
+            copy.catch_up(2).unwrap();
+            let applied_c0 = is_corrupt(2, 0);
+            assert_eq!(copy.scan(2, rows).unwrap().0, *rows);
+            [untouched_c0, untouched_c1, queued_c0, applied_c0]
+        }
+
+        let plain = probe::<Plain>(&rows);
+        let packed = probe::<Packed>(&rows);
+        assert_eq!(plain, [true, true, true, true]);
+        assert_eq!(
+            packed, plain,
+            "Packed must match Plain across untouched/queued/applied projections"
         );
     }
 }
