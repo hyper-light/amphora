@@ -2231,4 +2231,26 @@ mod tests {
         assert_eq!(pool.len(), window + 1);
         assert_shard_invariants(&pool);
     }
+
+    /// W3E-2 (AC-MB.1.2, ARC's ghost hit): a page put out on trial and missed again is kept off
+    /// trial, so a scan after it never puts it out. Do: as a reader whose cache keeps 64 pages
+    /// (one a shard), miss page 0, then page 64 of its shard; miss page 0 again; scan 10,000
+    /// pages once, page 0 not read meanwhile. Expect: page 64's miss puts page 0 out; its second
+    /// miss keeps it; after a scan of 10,000 more pages of its shard it is found with its second
+    /// image's bytes.
+    #[test]
+    fn w3e2_a_ghost_hit_is_kept_off_trial_through_a_scan() {
+        let pool = SharedPages::new((1 << 30) / 4096);
+        let window = SHARDS;
+        miss_by(&pool, file(0), 1, window);
+        miss_by(&pool, file(SHARDS as u64), 2, window);
+        assert!(pool.take_count(&file(0)).is_none(), "put out on trial");
+        miss_by(&pool, file(0), 3, window);
+        for page in 2..10_002u64 {
+            miss_by(&pool, file(page * SHARDS as u64), 4, window);
+        }
+        let image = pool.take_count(&file(0)).expect("a ghost hit stays");
+        assert_eq!(image.as_slice(), vec![3u8; 4096].as_slice());
+        assert_shard_invariants(&pool);
+    }
 }

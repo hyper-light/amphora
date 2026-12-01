@@ -8702,6 +8702,73 @@ mod ptrmap_tests {
         }
     }
 
+    /// W3E-2 R2 (AC-MB.1.2, CLAUDE.md §2): a reader's scan leaves in the shared pages its own
+    /// cache's window of the table, not the table. Do: share a pool of 1 GiB of pages; write a
+    /// table of over a thousand pages and checkpoint it; scan it through a reader whose
+    /// `PRAGMA cache_size` is 200 pages (the engine's least), on each page path. Expect: the
+    /// reader read over a thousand pages from the file, and the pool keeps at most twice its
+    /// window's 256 pages (200 a shard's slice at a time: 4 in each of 64 shards).
+    #[test]
+    fn w3e2_a_scan_leaves_its_readers_window_in_the_shared_pages_not_the_table() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        for path in [PagePath::Today, PagePath::Plain] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("scan.db");
+            let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+            let db = crate::Database::open_file_with_flags(
+                io,
+                db_path.to_str().unwrap(),
+                OpenFlags::default(),
+                crate::DatabaseOpts::new(),
+                None,
+                Arc::new(crate::SqliteDialect),
+            )
+            .unwrap();
+            let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(
+                (1 << 30) / 4096,
+            ));
+            db.share_pages_in(&pool).unwrap();
+            let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+            writer
+                .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+                .unwrap();
+            writer
+                .execute(
+                    "INSERT INTO t SELECT value, hex(zeroblob(100)) FROM generate_series(1, 20000)",
+                )
+                .unwrap();
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let reader = db.connect(crate::ConnectOpts::new()).unwrap();
+            reader.execute("PRAGMA cache_size = 200").unwrap();
+            reader.get_pager().set_page_path(path);
+            let before = reader.get_pager().page_file_reads();
+            let rows = reader
+                .prepare("SELECT count(*), sum(length(v)) FROM t")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![vec![
+                    crate::Value::from_i64(20_000),
+                    crate::Value::from_i64(4_000_000)
+                ]],
+                "{path:?}"
+            );
+            let read = reader.get_pager().page_file_reads() - before;
+            assert!(read > 1000, "{path:?}: the scan read {read} pages");
+            assert!(
+                pool.len() <= 2 * 256,
+                "{path:?}: the pool keeps {} of the {read} pages the scan read",
+                pool.len()
+            );
+        }
+    }
+
     /// Cache-hit fast path: `read_page_nonblock` must return `Done` with no
     /// disk-read completion and must not touch `pending_reads`.
     #[test]
