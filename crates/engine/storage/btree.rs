@@ -629,6 +629,12 @@ enum CurrentTableLeafSeek {
     NotFoundAtEnd,
 }
 
+enum CurrentIndexLeafSeek {
+    SearchFromRoot,
+    SearchCurrentLeaf,
+    NotFoundAtEnd,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LeafPageBinarySearchState {
     min_cell_idx: isize,
@@ -847,6 +853,15 @@ pub trait CursorTrait: Any + Send + Sync {
         false
     }
 
+    /// Returns `true` only when this cursor is a valid B-tree cursor positioned on a
+    /// loaded, non-empty rightmost leaf page (`TableLeaf` or `IndexLeaf`) whose root and
+    /// ancestor chain on the cursor stack are all verified at their rightmost child.
+    ///
+    /// Non-B-tree cursors (MVCC, versioned, ephemeral/mock) default to `false`.
+    fn is_on_valid_rightmost_leaf(&self) -> bool {
+        false
+    }
+
     // --- start: BTreeCursor specific functions ----
     fn invalidate_record(&mut self);
     fn has_rowid(&self) -> bool;
@@ -1028,6 +1043,8 @@ pub struct BTreeCursor {
     yield_injector: Option<Arc<dyn crate::mvcc::yield_points::YieldInjector>>,
     #[cfg(any(test, injected_yields))]
     yield_instance_id: u64,
+    #[cfg(test)]
+    index_seek_root_descents: u64,
 }
 
 /// See [`BTreeCursor::noted_payload`]. A payload is never empty (its header
@@ -1327,6 +1344,8 @@ impl BTreeCursor {
             yield_injector: None,
             #[cfg(any(test, injected_yields))]
             yield_instance_id: 0,
+            #[cfg(test)]
+            index_seek_root_descents: 0,
         }
     }
 
@@ -3173,18 +3192,32 @@ impl BTreeCursor {
         record_comparer: RecordCompare,
         key_values: &[ValueRef<'_>],
     ) -> IOResultOr<SeekResult> {
-        if matches!(
-            self.seek_state,
-            CursorSeekState::Start
-                | CursorSeekState::MovingBetweenPages { .. }
-                | CursorSeekState::InteriorPageBinarySearch { .. }
-        ) {
+        let search_tree = if matches!(self.seek_state, CursorSeekState::Start) {
+            match self.try_start_seek_on_current_index_leaf(seek_op, record_comparer, key_values)? {
+                CurrentIndexLeafSeek::SearchCurrentLeaf => false,
+                CurrentIndexLeafSeek::NotFoundAtEnd => {
+                    return Ok(IOResult::Done(SeekResult::NotFound));
+                }
+                CurrentIndexLeafSeek::SearchFromRoot => true,
+            }
+        } else {
+            matches!(
+                self.seek_state,
+                CursorSeekState::MovingBetweenPages { .. }
+                    | CursorSeekState::InteriorPageBinarySearch { .. }
+            )
+        };
+        if search_tree {
             if matches!(self.seek_state, CursorSeekState::Start) {
                 if let Some(c) = return_if_io!(self.move_to_root_nonblock()) {
                     return Ok(IOResult::IO(IOCompletions(c)));
                 }
             }
             return_if_io!(self.indexbtree_move_to_internal(seek_op, record_comparer, key_values));
+            #[cfg(test)]
+            {
+                self.index_seek_root_descents = self.index_seek_root_descents.saturating_add(1);
+            }
             let CursorSeekState::FoundLeaf { eq_seen } = &self.seek_state else {
                 unreachable!(
                     "We must still be in FoundLeaf state after indexbtree_move_to_internal, got: {:?}",
@@ -3245,6 +3278,282 @@ impl BTreeCursor {
         // retries the same cell.
         self.seek_state = CursorSeekState::LeafPageBinarySearch { state };
         Ok(result)
+    }
+
+    #[inline(never)]
+    fn try_start_seek_on_current_index_leaf(
+        &mut self,
+        seek_op: SeekOp,
+        record_comparer: RecordCompare,
+        key_values: &[ValueRef<'_>],
+    ) -> Result<CurrentIndexLeafSeek> {
+        if self.valid_state != CursorValidState::Valid
+            || !matches!(self.state, CursorState::None)
+            || !matches!(self.move_to_state, MoveToState::Start)
+            || self.going_upwards
+            || self.stood.is_some()
+            || self.redescent.is_some()
+            || self.iteration_pending_descent.is_some()
+            || !self.stack.holds_root(self.root_page)
+            || key_values.is_empty()
+        {
+            return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+        }
+        let Ok(depth) = usize::try_from(self.stack.current_page) else {
+            return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+        };
+
+        let (seek, cell_count_i32, last_idx_isize) = {
+            let Some(index_info) = self.index_info.as_ref() else {
+                return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+            };
+            let Some(leaf_page) = self.stack.stack.get(depth).and_then(Option::as_ref) else {
+                return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+            };
+            if !leaf_page.is_loaded() {
+                return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+            }
+            let contents = leaf_page.get_contents();
+            if !contents.overflow_cells.is_empty()
+                || !matches!(contents.page_type(), Ok(PageType::IndexLeaf))
+            {
+                return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+            }
+            let cell_count = contents.cell_count();
+            let Some(last_idx) = cell_count.checked_sub(1) else {
+                return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+            };
+            let (Ok(cell_count_i32), Ok(last_idx_isize)) =
+                (i32::try_from(cell_count), isize::try_from(last_idx))
+            else {
+                return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+            };
+
+            // Both boundary cells must be inline so bound comparisons need zero overflow I/O.
+            let (first_payload, _, first_overflow) =
+                contents.cell_read_payload_ptr(0, self.payload_limits)?;
+            if first_overflow.is_some() || first_payload.is_empty() {
+                return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+            }
+            let (last_payload, _, last_overflow) = if last_idx == 0 {
+                (first_payload, 0, first_overflow)
+            } else {
+                contents.cell_read_payload_ptr(last_idx, self.payload_limits)?
+            };
+            if last_overflow.is_some() || last_payload.is_empty() {
+                return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+            }
+
+            // SQLite index B-trees store real keys inside 0x02 interior pages, so boundary checks
+            // require Ordering::Equal tie-breaking and strict inequality: an equal prefix at
+            // either leaf edge can match a separator key on an ancestor or adjacent subtree.
+            let last_cmp = record_comparer.compare_payload(
+                last_payload,
+                key_values,
+                index_info,
+                Ordering::Equal,
+            )?;
+            let seek = match last_cmp {
+                Ordering::Less => {
+                    if !matches!(seek_op, SeekOp::GE { .. } | SeekOp::GT)
+                        || !self.validate_rightmost_ancestors(depth, PageType::IndexInterior)
+                    {
+                        return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+                    }
+                    CurrentIndexLeafSeek::NotFoundAtEnd
+                }
+                Ordering::Greater => {
+                    if last_idx == 0 {
+                        return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+                    }
+                    let first_cmp = record_comparer.compare_payload(
+                        first_payload,
+                        key_values,
+                        index_info,
+                        Ordering::Equal,
+                    )?;
+                    if first_cmp != Ordering::Less {
+                        return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+                    }
+                    CurrentIndexLeafSeek::SearchCurrentLeaf
+                }
+                Ordering::Equal => return Ok(CurrentIndexLeafSeek::SearchFromRoot),
+            };
+            (seek, cell_count_i32, last_idx_isize)
+        };
+
+        match seek {
+            CurrentIndexLeafSeek::SearchCurrentLeaf => {
+                if !self.validate_and_align_index_ancestors(depth, seek_op.iteration_direction()) {
+                    return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+                }
+                self.start_index_leaf_search(cell_count_i32, last_idx_isize, seek_op);
+                Ok(CurrentIndexLeafSeek::SearchCurrentLeaf)
+            }
+            CurrentIndexLeafSeek::NotFoundAtEnd => {
+                self.stack.set_cell_index(cell_count_i32);
+                self.has_record = false;
+                Ok(CurrentIndexLeafSeek::NotFoundAtEnd)
+            }
+            CurrentIndexLeafSeek::SearchFromRoot => Ok(CurrentIndexLeafSeek::SearchFromRoot),
+        }
+    }
+
+    fn start_index_leaf_search(&mut self, cell_count: i32, max_cell_idx: isize, seek_op: SeekOp) {
+        self.seek_state = CursorSeekState::LeafPageBinarySearch {
+            state: LeafPageBinarySearchState {
+                min_cell_idx: 0,
+                max_cell_idx,
+                nearest_matching_cell: None,
+                eq_seen: false,
+                target_cell_when_not_found: match seek_op.iteration_direction() {
+                    IterationDirection::Forwards => cell_count,
+                    IterationDirection::Backwards => -1,
+                },
+            },
+        };
+    }
+
+    fn validate_rightmost_ancestors(&self, depth: usize, expected_ancestor_type: PageType) -> bool {
+        for level in 0..depth {
+            let Some(parent) = self.stack.stack.get(level).and_then(Option::as_ref) else {
+                return false;
+            };
+            let Some(next_level) = level.checked_add(1) else {
+                return false;
+            };
+            let Some(child) = self.stack.stack.get(next_level).and_then(Option::as_ref) else {
+                return false;
+            };
+            if !parent.is_loaded() || !child.is_loaded() {
+                return false;
+            }
+            let parent_contents = parent.get_contents();
+            if !parent_contents.overflow_cells.is_empty()
+                || parent_contents.page_type().ok() != Some(expected_ancestor_type)
+            {
+                return false;
+            }
+            let Ok(parent_cell_count) = i32::try_from(parent_contents.cell_count()) else {
+                return false;
+            };
+            let Some(past_rightmost) = parent_cell_count.checked_add(1) else {
+                return false;
+            };
+            let Some(node_state) = self.stack.node_states.get(level) else {
+                return false;
+            };
+            if node_state.cell_count != Some(parent_cell_count)
+                || node_state.cell_idx != past_rightmost
+            {
+                return false;
+            }
+            let Ok(child_id) = u32::try_from(child.get().id()) else {
+                return false;
+            };
+            if parent_contents.rightmost_pointer().ok() != Some(Some(child_id)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn validate_and_align_index_ancestors(
+        &mut self,
+        depth: usize,
+        iter_dir: IterationDirection,
+    ) -> bool {
+        if depth == 0 {
+            return true;
+        }
+        if depth > BTCURSOR_MAX_DEPTH {
+            return false;
+        }
+        let mut aligned_indices = [0i32; BTCURSOR_MAX_DEPTH];
+        for (level, aligned_slot) in aligned_indices.iter_mut().take(depth).enumerate() {
+            let Some(parent) = self.stack.stack.get(level).and_then(Option::as_ref) else {
+                return false;
+            };
+            let Some(next_level) = level.checked_add(1) else {
+                return false;
+            };
+            let Some(child) = self.stack.stack.get(next_level).and_then(Option::as_ref) else {
+                return false;
+            };
+            if !parent.is_loaded() || !child.is_loaded() {
+                return false;
+            }
+            let parent_contents = parent.get_contents();
+            if !parent_contents.overflow_cells.is_empty()
+                || parent_contents.page_type().ok() != Some(PageType::IndexInterior)
+            {
+                return false;
+            }
+            let parent_cell_count = parent_contents.cell_count();
+            let Ok(parent_cc_i32) = i32::try_from(parent_cell_count) else {
+                return false;
+            };
+            let Some(past_rightmost) = parent_cc_i32.checked_add(1) else {
+                return false;
+            };
+            let Some(node_state) = self.stack.node_states.get(level) else {
+                return false;
+            };
+            if node_state.cell_count != Some(parent_cc_i32) {
+                return false;
+            }
+            let Ok(child_id) = u32::try_from(child.get().id()) else {
+                return false;
+            };
+            let idx = node_state.cell_idx;
+            if idx == past_rightmost {
+                if parent_contents.rightmost_pointer().ok() != Some(Some(child_id)) {
+                    return false;
+                }
+                *aligned_slot = past_rightmost;
+                continue;
+            }
+            // Non-rightmost index ancestors store `c` after a forward descent into `left_child(c)`
+            // and `c - 1` after a backward descent; re-align to match `iter_dir` so subsequent
+            // `next()`/`prev()` traversal across 0x02 interior dividers matches a fresh descent.
+            let matches_left_child = |candidate_idx: i32| -> bool {
+                let Ok(cell_idx) = usize::try_from(candidate_idx) else {
+                    return false;
+                };
+                cell_idx < parent_cell_count
+                    && parent_contents
+                        .cell_interior_read_left_child_page(cell_idx)
+                        .ok()
+                        == Some(child_id)
+            };
+            let forward_cell_idx = if matches_left_child(idx) {
+                idx
+            } else {
+                let Some(next_idx) = idx.checked_add(1) else {
+                    return false;
+                };
+                if matches_left_child(next_idx) {
+                    next_idx
+                } else {
+                    return false;
+                }
+            };
+            *aligned_slot = match iter_dir {
+                IterationDirection::Forwards => forward_cell_idx,
+                IterationDirection::Backwards => {
+                    let Some(retreated) = forward_cell_idx.checked_sub(1) else {
+                        return false;
+                    };
+                    retreated
+                }
+            };
+        }
+        for (level, aligned_idx) in aligned_indices.iter().take(depth).enumerate() {
+            if let Some(node_state) = self.stack.node_states.get_mut(level) {
+                node_state.cell_idx = *aligned_idx;
+            }
+        }
+        true
     }
 
     fn indexbtree_seek_inner(
@@ -6772,6 +7081,47 @@ impl BTreeCursor {
             && !self.ancestor_pages_have_more_children()
     }
 
+    /// Returns `true` only when this cursor is valid, idle, and positioned on a loaded,
+    /// non-empty rightmost leaf page (`TableLeaf` or `IndexLeaf`) whose root and ancestor
+    /// chain on `self.stack` are all verified at their rightmost child.
+    ///
+    /// Intended for read-only fast-path guards (such as sequential `NewRowid` allocation)
+    /// that must fall back to a full traversal whenever the tree is empty, invalidated,
+    /// mid-operation, on a non-rightmost leaf, or altered by a peer write/split.
+    pub fn is_on_valid_rightmost_leaf(&self) -> bool {
+        if self.valid_state != CursorValidState::Valid
+            || !matches!(self.state, CursorState::None)
+            || !matches!(self.move_to_state, MoveToState::Start)
+            || !matches!(self.seek_state, CursorSeekState::Start)
+            || self.going_upwards
+            || self.stood.is_some()
+            || self.redescent.is_some()
+            || self.iteration_pending_descent.is_some()
+            || !self.stack.holds_root(self.root_page)
+        {
+            return false;
+        }
+        let Ok(depth) = usize::try_from(self.stack.current_page) else {
+            return false;
+        };
+        let Some(leaf_page) = self.stack.stack.get(depth).and_then(Option::as_ref) else {
+            return false;
+        };
+        if !leaf_page.is_loaded() {
+            return false;
+        }
+        let leaf_contents = leaf_page.get_contents();
+        if !leaf_contents.overflow_cells.is_empty() || leaf_contents.cell_count() == 0 {
+            return false;
+        }
+        let expected_ancestor_type = match leaf_contents.page_type() {
+            Ok(PageType::TableLeaf) => PageType::TableInterior,
+            Ok(PageType::IndexLeaf) => PageType::IndexInterior,
+            _ => return false,
+        };
+        self.validate_rightmost_ancestors(depth, expected_ancestor_type)
+    }
+
     /// Rowid of the table-leaf cell the cursor currently sits on, or `None` when the
     /// cursor is not cleanly positioned on a table leaf (index cursors, sentinel
     /// stacks, mid-operation states). Callers that use `None` must treat it as
@@ -7996,6 +8346,11 @@ impl CursorTrait for BTreeCursor {
     }
 
     #[inline]
+    fn is_on_valid_rightmost_leaf(&self) -> bool {
+        BTreeCursor::is_on_valid_rightmost_leaf(self)
+    }
+
+    #[inline]
     fn invalidate_record(&mut self) {
         self.forget_noted_payload();
         if let Some(record) = self.reusable_immutable_record.as_mut() {
@@ -8088,9 +8443,12 @@ impl CursorTrait for BTreeCursor {
         self.move_to_right_state.1 = None;
         self.invalidate_count_cache();
         if self.valid_state != CursorValidState::Valid || !self.has_record() {
-            // Nothing to save: cursor has no live position. No invalidation
-            // needed either — the stack is already in a state where the next
-            // entry point will re-navigate from the root.
+            // No live row position to save, but an unpositioned cursor can still hold a
+            // cached page stack from a prior seek or index insert. Drop it so a peer write
+            // or balance cannot leave stale pages or ancestor cell counts on the stack.
+            if self.valid_state == CursorValidState::Valid && self.stack.current_page >= 0 {
+                self.invalidate_btree_cache();
+            }
             return Ok(IOResult::Done(SavePositionResult::Saved));
         }
         // A peer mid-Insert/Delete may not yet have reached its own
@@ -16134,5 +16492,1420 @@ mod tests {
             run_until_done(|| cursor.next(), pager.deref()).unwrap();
         }
         assert_eq!(rowids, (1..=65).collect::<Vec<i64>>());
+    }
+
+    mod index_current_leaf_and_rightmost_tests {
+        use super::*;
+        use crate::storage::pager::CreateBTreeFlags;
+        use amphora_engine_parser::ast::SortOrder;
+        use test_log::test;
+
+        const ALL_SEEK_OPS: [SeekOp; 6] = [
+            SeekOp::GE { eq_only: true },
+            SeekOp::GE { eq_only: false },
+            SeekOp::GT,
+            SeekOp::LE { eq_only: true },
+            SeekOp::LE { eq_only: false },
+            SeekOp::LT,
+        ];
+
+        fn make_int_text_index(root_page: i64) -> Index {
+            Index {
+                name: "idx_int_pad".to_string(),
+                where_clause: None,
+                columns: vec![
+                    IndexColumn {
+                        name: "k".to_string(),
+                        order: SortOrder::Asc,
+                        nulls_order: None,
+                        pos_in_table: 0,
+                        collation: None,
+                        default: None,
+                        expr: None,
+                    },
+                    IndexColumn {
+                        name: "pad".to_string(),
+                        order: SortOrder::Asc,
+                        nulls_order: None,
+                        pos_in_table: 1,
+                        collation: None,
+                        default: None,
+                        expr: None,
+                    },
+                ],
+                table_name: "t".to_string(),
+                root_page,
+                unique: false,
+                ephemeral: false,
+                has_rowid: true,
+                index_method: None,
+                on_conflict: None,
+                state: crate::schema::IndexState::Public,
+            }
+        }
+
+        fn make_composite_desc_index(root_page: i64) -> Index {
+            Index {
+                name: "idx_comp_desc".to_string(),
+                where_clause: None,
+                columns: vec![
+                    IndexColumn {
+                        name: "k1".to_string(),
+                        order: SortOrder::Asc,
+                        nulls_order: None,
+                        pos_in_table: 0,
+                        collation: None,
+                        default: None,
+                        expr: None,
+                    },
+                    IndexColumn {
+                        name: "k2".to_string(),
+                        order: SortOrder::Desc,
+                        nulls_order: None,
+                        pos_in_table: 1,
+                        collation: None,
+                        default: None,
+                        expr: None,
+                    },
+                    IndexColumn {
+                        name: "pad".to_string(),
+                        order: SortOrder::Asc,
+                        nulls_order: None,
+                        pos_in_table: 2,
+                        collation: None,
+                        default: None,
+                        expr: None,
+                    },
+                ],
+                table_name: "t".to_string(),
+                root_page,
+                unique: false,
+                ephemeral: false,
+                has_rowid: true,
+                index_method: None,
+                on_conflict: None,
+                state: crate::schema::IndexState::Public,
+            }
+        }
+
+        fn build_record(values: &[Value]) -> ImmutableRecord {
+            let regs: Vec<Register> = values.iter().cloned().map(Register::Value).collect();
+            ImmutableRecord::from_registers(&regs, regs.len()).unwrap()
+        }
+
+        fn insert_index_entry(
+            cursor: &mut BTreeCursor,
+            pager: &Arc<Pager>,
+            record: &ImmutableRecord,
+        ) {
+            run_until_done(
+                || {
+                    cursor.seek(
+                        SeekKey::IndexKey(record.as_record_ref()),
+                        SeekOp::GE { eq_only: true },
+                    )
+                },
+                pager.deref(),
+            )
+            .unwrap();
+            run_until_done(
+                || cursor.insert(&BTreeKey::new_index_key(record.as_record_ref())),
+                pager.deref(),
+            )
+            .unwrap();
+        }
+
+        fn read_current_values(cursor: &mut BTreeCursor, pager: &Arc<Pager>) -> Option<Vec<Value>> {
+            if !cursor.has_record() {
+                return None;
+            }
+            let rec = loop {
+                match cursor.record().unwrap() {
+                    IOResult::Done(r) => break r,
+                    IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+                }
+            }?;
+            Some(
+                rec.get_values()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_owned().unwrap())
+                    .collect(),
+            )
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct SeekTrace {
+            found: bool,
+            landed: Option<Vec<Value>>,
+            not_found_pos: Option<(usize, i32, bool)>,
+            next_vals: Vec<Vec<Value>>,
+            prev_vals: Vec<Vec<Value>>,
+        }
+
+        fn collect_seek_trace(
+            cursor: &mut BTreeCursor,
+            pager: &Arc<Pager>,
+            key_regs: &[Register],
+            op: SeekOp,
+            use_unpacked: bool,
+            walk_steps: usize,
+        ) -> (SeekResult, SeekTrace) {
+            let raw_res = if use_unpacked {
+                run_until_done(|| cursor.seek_unpacked(key_regs, op), pager.deref()).unwrap()
+            } else {
+                let rec = ImmutableRecord::from_registers(key_regs, key_regs.len()).unwrap();
+                run_until_done(
+                    || cursor.seek(SeekKey::IndexKey(rec.as_record_ref()), op),
+                    pager.deref(),
+                )
+                .unwrap()
+            };
+            let found = match raw_res {
+                SeekResult::Found => true,
+                SeekResult::NotFound => false,
+                SeekResult::TryAdvance => {
+                    match op.iteration_direction() {
+                        IterationDirection::Forwards => {
+                            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+                        }
+                        IterationDirection::Backwards => {
+                            run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+                        }
+                    }
+                    cursor.has_record()
+                }
+            };
+            let landed = if found {
+                read_current_values(cursor, pager)
+            } else {
+                None
+            };
+            let not_found_pos = if !found && op.eq_only() {
+                Some((
+                    cursor.stack.top_ref().get().id(),
+                    cursor.stack.current_cell_index(),
+                    cursor.has_record(),
+                ))
+            } else {
+                None
+            };
+
+            let mut next_vals = Vec::new();
+            let mut prev_vals = Vec::new();
+            if found {
+                // Walk in the seek's natural iteration direction to verify ancestor stack alignment
+                // across leaf boundaries and 0x02 interior separator cells.
+                match op.iteration_direction() {
+                    IterationDirection::Forwards => {
+                        for _ in 0..walk_steps {
+                            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+                            let Some(v) = read_current_values(cursor, pager) else {
+                                break;
+                            };
+                            next_vals.push(v);
+                        }
+                    }
+                    IterationDirection::Backwards => {
+                        for _ in 0..walk_steps {
+                            run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+                            let Some(v) = read_current_values(cursor, pager) else {
+                                break;
+                            };
+                            prev_vals.push(v);
+                        }
+                    }
+                }
+            } else if matches!(op, SeekOp::GE { eq_only: false } | SeekOp::GT) {
+                // For range forward seeks, NotFound means EOF: next() must stay empty.
+                run_until_done(|| cursor.next(), pager.deref()).unwrap();
+                assert!(!cursor.has_record());
+            }
+
+            (
+                raw_res,
+                SeekTrace {
+                    found,
+                    landed,
+                    not_found_pos,
+                    next_vals,
+                    prev_vals,
+                },
+            )
+        }
+
+        fn oracle_seek(
+            pager: &Arc<Pager>,
+            root_page: i64,
+            index_def: &Index,
+            key_regs: &[Register],
+            op: SeekOp,
+            walk_steps: usize,
+        ) -> SeekTrace {
+            let mut fresh = BTreeCursor::new_index(
+                pager.clone(),
+                root_page,
+                index_def,
+                index_def.columns.len() + usize::from(index_def.has_rowid),
+            )
+            .unwrap();
+            let (_raw, trace) =
+                collect_seek_trace(&mut fresh, pager, key_regs, op, false, walk_steps);
+            trace
+        }
+
+        fn first_int_of_cell(
+            contents: &PageContent,
+            cell_idx: usize,
+            limits: PayloadLimits,
+        ) -> i64 {
+            let (payload, _, overflow) = contents.cell_read_payload_ptr(cell_idx, limits).unwrap();
+            assert!(overflow.is_none());
+            let mut rec = ImmutableRecord::new(payload.len()).unwrap();
+            rec.start_serialization(payload).unwrap();
+            match rec.get_values().unwrap()[0] {
+                ValueRef::Numeric(Numeric::Integer(v)) => v,
+                ref other => panic!("expected integer key, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn index_current_leaf_fast_path_matches_root_descent_across_depth3_and_all_seek_ops() {
+            let (pager, _, _db, _conn) = empty_btree();
+            let root_page = pager
+                .io
+                .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
+                .unwrap() as i64;
+            let index_def = make_int_text_index(root_page);
+            let num_cols = index_def.columns.len() + 1;
+            let mut cursor =
+                BTreeCursor::new_index(pager.clone(), root_page, &index_def, num_cols).unwrap();
+
+            // Insert 900 evenly spaced keys (even numbers 2..=1800) with a 180-byte padding column
+            // so each 4 KiB page holds ~20 entries and the index reaches depth >= 3 with real 0x02
+            // interior separator cells at multiple levels.
+            let pad = "p".repeat(180);
+            for i in 1..=900i64 {
+                let k = i * 2;
+                let rec = build_record(&[
+                    Value::from_i64(k),
+                    Value::from_text(pad.clone()),
+                    Value::from_i64(i),
+                ]);
+                insert_index_entry(&mut cursor, &pager, &rec);
+            }
+
+            // Seek to a key in the middle of the tree and confirm depth >= 3 and 0x02 interior cells.
+            let mid_reg = [Register::Value(Value::from_i64(900))];
+            let _ = run_until_done(
+                || cursor.seek_unpacked(&mid_reg, SeekOp::GE { eq_only: false }),
+                pager.deref(),
+            )
+            .unwrap();
+            assert!(
+                cursor.stack.current_page >= 2,
+                "expected multi-level index with depth >= 3, got current_page={}",
+                cursor.stack.current_page
+            );
+            assert!(
+                cursor.ancestor_pages_have_more_children(),
+                "expected middle leaf to be non-rightmost"
+            );
+
+            // Extract real leaf bounds and real 0x02 interior separator keys from the live ancestors.
+            let depth = cursor.stack.current();
+            let limits = cursor.payload_limits;
+            let (mid_leaf_id, mid_first_key, mid_last_key, mid_leaf_count) = {
+                let leaf = cursor.stack.top_ref();
+                let contents = leaf.get_contents();
+                assert_eq!(contents.page_type().unwrap(), PageType::IndexLeaf);
+                let count = contents.cell_count();
+                assert!(count >= 4, "expected at least 4 cells on middle leaf");
+                (
+                    leaf.get().id(),
+                    first_int_of_cell(contents, 0, limits),
+                    first_int_of_cell(contents, count - 1, limits),
+                    count,
+                )
+            };
+            assert!(mid_first_key + 4 <= mid_last_key);
+
+            let parent_sep_key = {
+                let parent = cursor.stack.get_page_at_level(depth - 1).unwrap();
+                let contents = parent.get_contents();
+                assert_eq!(contents.page_type().unwrap(), PageType::IndexInterior);
+                let parent_idx = cursor.stack.node_states[depth - 1].cell_idx;
+                let sep_idx = usize::try_from(parent_idx)
+                    .ok()
+                    .filter(|&i| i < contents.cell_count())
+                    .unwrap_or(0);
+                first_int_of_cell(contents, sep_idx, limits)
+            };
+            let root_sep_key = {
+                let root = cursor.stack.get_page_at_level(0).unwrap();
+                let contents = root.get_contents();
+                assert_eq!(contents.page_type().unwrap(), PageType::IndexInterior);
+                first_int_of_cell(contents, 0, limits)
+            };
+            let walk_steps = mid_leaf_count + 4;
+
+            // 1. Keys strictly inside the middle leaf (both present even key and missing odd key)
+            //    must take the current-leaf fast path (0 root descents) across ALL 6 SeekOps,
+            //    including alternating forward/backward direction flips and scanning across 0x02
+            //    interior separators afterwards.
+            let interior_present = mid_first_key + 2;
+            let interior_missing = mid_first_key + 3;
+            let reposition_mid = |cur: &mut BTreeCursor| {
+                let probe = [Register::Value(Value::from_i64(interior_present))];
+                let _ = run_until_done(
+                    || cur.seek_unpacked(&probe, SeekOp::GE { eq_only: true }),
+                    pager.deref(),
+                )
+                .unwrap();
+                assert_eq!(cur.stack.top_ref().get().id(), mid_leaf_id);
+            };
+
+            for &target_k in &[interior_present, interior_missing] {
+                let key_regs = [Register::Value(Value::from_i64(target_k))];
+                for (op_idx, &op) in ALL_SEEK_OPS.iter().enumerate() {
+                    reposition_mid(&mut cursor);
+                    // Also alternate starting from a backward seek so direction-flip alignment is exercised.
+                    if op_idx % 2 == 1 {
+                        let flip_regs = [Register::Value(Value::from_i64(mid_last_key - 2))];
+                        let _ = run_until_done(
+                            || cursor.seek_unpacked(&flip_regs, SeekOp::LE { eq_only: false }),
+                            pager.deref(),
+                        )
+                        .unwrap();
+                        assert_eq!(cursor.stack.top_ref().get().id(), mid_leaf_id);
+                    }
+                    let before = cursor.index_seek_root_descents;
+                    let (_raw, got) = collect_seek_trace(
+                        &mut cursor,
+                        &pager,
+                        &key_regs,
+                        op,
+                        op_idx % 2 == 0,
+                        walk_steps,
+                    );
+                    let after = cursor.index_seek_root_descents;
+                    assert_eq!(
+                        after - before,
+                        0,
+                        "expected 0 root descents for strictly interior key {target_k} with {op:?}"
+                    );
+                    let expected =
+                        oracle_seek(&pager, root_page, &index_def, &key_regs, op, walk_steps);
+                    assert_eq!(
+                        got, expected,
+                        "fast-path mismatch vs root descent for interior key {target_k} with {op:?}"
+                    );
+                }
+            }
+
+            // 2. Boundary equalities (key == first_leaf_key, key == last_leaf_key) MUST fall back
+            //    to root descent (never take shortcut) and match oracle across all 6 SeekOps.
+            for &boundary_k in &[mid_first_key, mid_last_key] {
+                let key_regs = [Register::Value(Value::from_i64(boundary_k))];
+                for &op in &ALL_SEEK_OPS {
+                    reposition_mid(&mut cursor);
+                    let before = cursor.index_seek_root_descents;
+                    let (_raw, got) =
+                        collect_seek_trace(&mut cursor, &pager, &key_regs, op, true, walk_steps);
+                    assert_eq!(
+                        cursor.index_seek_root_descents - before,
+                        1,
+                        "boundary key {boundary_k} with {op:?} must NOT skip root descent"
+                    );
+                    let expected =
+                        oracle_seek(&pager, root_page, &index_def, &key_regs, op, walk_steps);
+                    assert_eq!(
+                        got, expected,
+                        "boundary key {boundary_k} mismatch with {op:?}"
+                    );
+                }
+            }
+
+            // 3. Ancestor 0x02 interior separator keys (parent & root) MUST fall back to root
+            //    descent and find the exact interior separator match across all 6 SeekOps.
+            for &sep_k in &[parent_sep_key, root_sep_key] {
+                let key_regs = [Register::Value(Value::from_i64(sep_k))];
+                for &op in &ALL_SEEK_OPS {
+                    reposition_mid(&mut cursor);
+                    let before = cursor.index_seek_root_descents;
+                    let (_raw, got) =
+                        collect_seek_trace(&mut cursor, &pager, &key_regs, op, false, 6);
+                    assert_eq!(
+                        cursor.index_seek_root_descents - before,
+                        1,
+                        "0x02 interior separator key {sep_k} with {op:?} must NOT skip root descent"
+                    );
+                    let expected = oracle_seek(&pager, root_page, &index_def, &key_regs, op, 6);
+                    assert_eq!(got, expected, "0x02 separator {sep_k} mismatch with {op:?}");
+                    if matches!(op, SeekOp::GE { .. } | SeekOp::LE { .. }) {
+                        assert!(got.found, "0x02 separator {sep_k} must be found for {op:?}");
+                    }
+                }
+            }
+
+            // 4. Key strictly greater than last_leaf_key on a NON-rightmost leaf MUST fall back
+            //    to root descent across ALL 6 SeekOps.
+            let past_mid_regs = [Register::Value(Value::from_i64(mid_last_key + 2))];
+            for &op in &ALL_SEEK_OPS {
+                reposition_mid(&mut cursor);
+                let before = cursor.index_seek_root_descents;
+                let (_raw, got) =
+                    collect_seek_trace(&mut cursor, &pager, &past_mid_regs, op, true, 6);
+                assert_eq!(
+                    cursor.index_seek_root_descents - before,
+                    1,
+                    "past-last key on non-rightmost leaf must fall back for {op:?}"
+                );
+                let expected = oracle_seek(&pager, root_page, &index_def, &past_mid_regs, op, 6);
+                assert_eq!(got, expected);
+            }
+
+            // 5. Rightmost leaf: key strictly greater than last_leaf_key takes Case 2 (0 descents)
+            //    ONLY for GE/GT (returning NotFound positioned at cell_count with has_record=false),
+            //    and MUST fall back to root descent for LE/LT so LE/LT still find the max key.
+            let reposition_rightmost = |cur: &mut BTreeCursor| {
+                run_until_done(|| cur.last(), pager.deref()).unwrap();
+                assert!(cur.is_on_valid_rightmost_leaf());
+            };
+            reposition_rightmost(&mut cursor);
+            let (rightmost_id, rightmost_last_key, rightmost_cell_count) = {
+                let leaf = cursor.stack.top_ref();
+                let contents = leaf.get_contents();
+                let count = contents.cell_count();
+                (
+                    leaf.get().id(),
+                    first_int_of_cell(contents, count - 1, limits),
+                    count,
+                )
+            };
+            let past_max_regs = [Register::Value(Value::from_i64(rightmost_last_key + 100))];
+
+            for &op in &[
+                SeekOp::GE { eq_only: true },
+                SeekOp::GE { eq_only: false },
+                SeekOp::GT,
+            ] {
+                reposition_rightmost(&mut cursor);
+                // Explicitly verify Case 2 works even when has_record == false (post-index-insert state).
+                cursor.set_has_record(false);
+                let before = cursor.index_seek_root_descents;
+                let raw =
+                    run_until_done(|| cursor.seek_unpacked(&past_max_regs, op), pager.deref())
+                        .unwrap();
+                assert_eq!(
+                    cursor.index_seek_root_descents - before,
+                    0,
+                    "expected 0 root descents past rightmost leaf for {op:?}"
+                );
+                assert_eq!(raw, SeekResult::NotFound);
+                assert!(!cursor.has_record());
+                assert_eq!(cursor.stack.top_ref().get().id(), rightmost_id);
+                assert_eq!(
+                    cursor.stack.current_cell_index(),
+                    rightmost_cell_count as i32
+                );
+                // prev() from end-of-rightmost-leaf must land cleanly on the last cell.
+                run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+                assert!(cursor.has_record());
+                let prev_val = read_current_values(&mut cursor, &pager).unwrap();
+                assert_eq!(prev_val[0], Value::from_i64(rightmost_last_key));
+            }
+
+            for &op in &[
+                SeekOp::LE { eq_only: true },
+                SeekOp::LE { eq_only: false },
+                SeekOp::LT,
+            ] {
+                reposition_rightmost(&mut cursor);
+                let before = cursor.index_seek_root_descents;
+                let (_raw, got) =
+                    collect_seek_trace(&mut cursor, &pager, &past_max_regs, op, true, 6);
+                assert_eq!(
+                    cursor.index_seek_root_descents - before,
+                    1,
+                    "LE/LT past rightmost leaf must fall back to root descent for {op:?}"
+                );
+                let expected = oracle_seek(&pager, root_page, &index_def, &past_max_regs, op, 6);
+                assert_eq!(got, expected);
+                if matches!(op, SeekOp::LE { eq_only: false } | SeekOp::LT) {
+                    assert!(got.found, "{op:?} past rightmost leaf must find max key");
+                    assert_eq!(
+                        got.landed.as_ref().unwrap()[0],
+                        Value::from_i64(rightmost_last_key)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn index_current_leaf_fast_path_handles_prefix_keys_and_desc_indexes() {
+            let (pager, _, _db, _conn) = empty_btree();
+            let root_page = pager
+                .io
+                .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
+                .unwrap() as i64;
+            let index_def = make_composite_desc_index(root_page);
+            let num_cols = index_def.columns.len() + 1;
+            let mut cursor =
+                BTreeCursor::new_index(pager.clone(), root_page, &index_def, num_cols).unwrap();
+
+            // Populate 60 distinct k1 groups x 12 k2 values = 720 rows (multi-level, with groups
+            // straddling leaf boundaries and 0x02 separators!).
+            let pad = "q".repeat(160);
+            let mut rowid = 1i64;
+            for k1 in 1..=60i64 {
+                for k2 in 1..=12i64 {
+                    let rec = build_record(&[
+                        Value::from_i64(k1),
+                        Value::from_i64(k2),
+                        Value::from_text(pad.clone()),
+                        Value::from_i64(rowid),
+                    ]);
+                    insert_index_entry(&mut cursor, &pager, &rec);
+                    rowid += 1;
+                }
+            }
+
+            // Land on a leaf that contains at least 3 distinct k1 values so we have a strictly
+            // interior k1 as well as boundary k1 values that may also exist in adjacent leaves /
+            // 0x02 interior separators.
+            let mut chosen_leaf = None;
+            for probe_k1 in 10..=50i64 {
+                let probe = [Register::Value(Value::from_i64(probe_k1))];
+                let _ = run_until_done(
+                    || cursor.seek_unpacked(&probe, SeekOp::GE { eq_only: false }),
+                    pager.deref(),
+                )
+                .unwrap();
+                let leaf = cursor.stack.top_ref();
+                let contents = leaf.get_contents();
+                if contents.page_type().unwrap() != PageType::IndexLeaf {
+                    continue;
+                }
+                let count = contents.cell_count();
+                if count < 3 {
+                    continue;
+                }
+                let first_k1 = first_int_of_cell(contents, 0, cursor.payload_limits);
+                let last_k1 = first_int_of_cell(contents, count - 1, cursor.payload_limits);
+                if first_k1 + 2 <= last_k1 {
+                    chosen_leaf = Some((leaf.get().id(), first_k1, first_k1 + 1, last_k1));
+                    break;
+                }
+            }
+            let (leaf_id, first_k1, mid_k1, last_k1) =
+                chosen_leaf.expect("expected a leaf spanning at least 3 k1 values");
+
+            // Prefix seek on strictly interior k1 MUST take fast path (0 descents) and match oracle.
+            let mid_prefix = [Register::Value(Value::from_i64(mid_k1))];
+            for &op in &ALL_SEEK_OPS {
+                let _ = run_until_done(
+                    || cursor.seek_unpacked(&mid_prefix, SeekOp::GE { eq_only: false }),
+                    pager.deref(),
+                )
+                .unwrap();
+                assert_eq!(cursor.stack.top_ref().get().id(), leaf_id);
+                let before = cursor.index_seek_root_descents;
+                let (_raw, got) = collect_seek_trace(&mut cursor, &pager, &mid_prefix, op, true, 8);
+                assert_eq!(
+                    cursor.index_seek_root_descents - before,
+                    0,
+                    "strictly interior prefix k1={mid_k1} should hit fast path for {op:?}"
+                );
+                let expected = oracle_seek(&pager, root_page, &index_def, &mid_prefix, op, 8);
+                assert_eq!(got, expected);
+            }
+
+            // Prefix seeks equal to boundary k1 (first_k1 or last_k1) MUST fall back to root
+            // descent so duplicate k1 entries in 0x02 separators / sibling leaves are never missed.
+            for &boundary_k1 in &[first_k1, last_k1] {
+                let prefix = [Register::Value(Value::from_i64(boundary_k1))];
+                for &op in &ALL_SEEK_OPS {
+                    let _ = run_until_done(
+                        || cursor.seek_unpacked(&mid_prefix, SeekOp::GE { eq_only: false }),
+                        pager.deref(),
+                    )
+                    .unwrap();
+                    assert_eq!(cursor.stack.top_ref().get().id(), leaf_id);
+                    let before = cursor.index_seek_root_descents;
+                    let (_raw, got) = collect_seek_trace(&mut cursor, &pager, &prefix, op, true, 8);
+                    assert_eq!(
+                        cursor.index_seek_root_descents - before,
+                        1,
+                        "boundary prefix k1={boundary_k1} must NOT skip root descent for {op:?}"
+                    );
+                    let expected = oracle_seek(&pager, root_page, &index_def, &prefix, op, 8);
+                    assert_eq!(got, expected);
+                }
+            }
+
+            // Full (k1, k2 DESC) seek strictly between first and last on that leaf hits fast path.
+            let desc_key = [
+                Register::Value(Value::from_i64(mid_k1)),
+                Register::Value(Value::from_i64(7)),
+            ];
+            for &op in &ALL_SEEK_OPS {
+                let _ = run_until_done(
+                    || cursor.seek_unpacked(&mid_prefix, SeekOp::GE { eq_only: false }),
+                    pager.deref(),
+                )
+                .unwrap();
+                assert_eq!(cursor.stack.top_ref().get().id(), leaf_id);
+                let before = cursor.index_seek_root_descents;
+                let (_raw, got) = collect_seek_trace(&mut cursor, &pager, &desc_key, op, true, 6);
+                assert_eq!(
+                    cursor.index_seek_root_descents - before,
+                    0,
+                    "strictly interior DESC key should hit fast path for {op:?}"
+                );
+                let expected = oracle_seek(&pager, root_page, &index_def, &desc_key, op, 6);
+                assert_eq!(got, expected);
+            }
+        }
+
+        #[test]
+        fn index_current_leaf_fast_path_guards_invalid_overflow_and_peer_mutation() {
+            let (pager, _, _db, _conn) = empty_btree();
+            let root_page = pager
+                .io
+                .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
+                .unwrap() as i64;
+            let index_def = make_int_text_index(root_page);
+            let num_cols = index_def.columns.len() + 1;
+            let mut cursor =
+                BTreeCursor::new_index(pager.clone(), root_page, &index_def, num_cols).unwrap();
+
+            // Build a leaf with 5 inline entries: keys 10, 20, 30, 40, 50.
+            for k in [10i64, 20, 30, 40, 50] {
+                let rec = build_record(&[
+                    Value::from_i64(k),
+                    Value::from_text("short".to_string()),
+                    Value::from_i64(k),
+                ]);
+                insert_index_entry(&mut cursor, &pager, &rec);
+            }
+
+            let target = [Register::Value(Value::from_i64(30))];
+            let reset_valid_on_leaf = |cur: &mut BTreeCursor| {
+                let p = [Register::Value(Value::from_i64(20))];
+                let _ = run_until_done(
+                    || cur.seek_unpacked(&p, SeekOp::GE { eq_only: true }),
+                    pager.deref(),
+                )
+                .unwrap();
+            };
+
+            // Positive baseline control: with valid inline leaf state, seeking 30 takes the fast path.
+            reset_valid_on_leaf(&mut cursor);
+            let before = cursor.index_seek_root_descents;
+            let res = run_until_done(
+                || cursor.seek_unpacked(&target, SeekOp::GE { eq_only: true }),
+                pager.deref(),
+            )
+            .unwrap();
+            assert_eq!(cursor.index_seek_root_descents - before, 0);
+            assert_eq!(res, SeekResult::Found);
+
+            // Invalid, RequireSeek, RequireAdvance, going_upwards, and non-Start move_to_state
+            // must all fail closed and descend from root.
+            for guard_case in 0..5 {
+                reset_valid_on_leaf(&mut cursor);
+                match guard_case {
+                    0 => cursor.valid_state = CursorValidState::Invalid,
+                    1 => cursor.valid_state = CursorValidState::RequireSeek,
+                    2 => {
+                        cursor.valid_state =
+                            CursorValidState::RequireAdvance(IterationDirection::Forwards);
+                    }
+                    3 => cursor.going_upwards = true,
+                    4 => cursor.move_to_state = MoveToState::MoveToPage,
+                    _ => unreachable!(),
+                }
+                let before = cursor.index_seek_root_descents;
+                let res = run_until_done(
+                    || cursor.seek_unpacked(&target, SeekOp::GE { eq_only: true }),
+                    pager.deref(),
+                )
+                .unwrap();
+                cursor.move_to_state = MoveToState::Start;
+                assert_eq!(
+                    cursor.index_seek_root_descents - before,
+                    1,
+                    "guard_case={guard_case} must fall back to root descent"
+                );
+                assert_eq!(res, SeekResult::Found);
+            }
+
+            // Overflow-bearing first cell must force root descent.
+            let big = "X".repeat(2500);
+            let overflow_first = build_record(&[
+                Value::from_i64(1),
+                Value::from_text(big.clone()),
+                Value::from_i64(1),
+            ]);
+            insert_index_entry(&mut cursor, &pager, &overflow_first);
+            {
+                let p = [Register::Value(Value::from_i64(20))];
+                let _ = run_until_done(
+                    || cursor.seek_unpacked(&p, SeekOp::GE { eq_only: true }),
+                    pager.deref(),
+                )
+                .unwrap();
+                let leaf = cursor.stack.top_ref();
+                let contents = leaf.get_contents();
+                let (_, _, first_ov) = contents
+                    .cell_read_payload_ptr(0, cursor.payload_limits)
+                    .unwrap();
+                assert!(
+                    first_ov.is_some(),
+                    "expected first cell on leaf to carry an overflow page"
+                );
+            }
+            let before = cursor.index_seek_root_descents;
+            let res = run_until_done(
+                || cursor.seek_unpacked(&target, SeekOp::GE { eq_only: true }),
+                pager.deref(),
+            )
+            .unwrap();
+            assert_eq!(
+                cursor.index_seek_root_descents - before,
+                1,
+                "overflow-bearing first cell must fall back to root descent"
+            );
+            assert_eq!(res, SeekResult::Found);
+
+            // Overflow-bearing last cell on a fresh index must also force root descent.
+            let root2 = pager
+                .io
+                .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
+                .unwrap() as i64;
+            let index_def2 = make_int_text_index(root2);
+            let mut cur2 =
+                BTreeCursor::new_index(pager.clone(), root2, &index_def2, num_cols).unwrap();
+            for k in [10i64, 20, 30, 40] {
+                let rec = build_record(&[
+                    Value::from_i64(k),
+                    Value::from_text("short".to_string()),
+                    Value::from_i64(k),
+                ]);
+                insert_index_entry(&mut cur2, &pager, &rec);
+            }
+            let overflow_last = build_record(&[
+                Value::from_i64(100),
+                Value::from_text(big),
+                Value::from_i64(100),
+            ]);
+            insert_index_entry(&mut cur2, &pager, &overflow_last);
+            let p2 = [Register::Value(Value::from_i64(20))];
+            let _ = run_until_done(
+                || cur2.seek_unpacked(&p2, SeekOp::GE { eq_only: true }),
+                pager.deref(),
+            )
+            .unwrap();
+            {
+                let contents = cur2.stack.top_ref().get_contents();
+                let last_idx = contents.cell_count() - 1;
+                let (_, _, last_ov) = contents
+                    .cell_read_payload_ptr(last_idx, cur2.payload_limits)
+                    .unwrap();
+                assert!(
+                    last_ov.is_some(),
+                    "expected last cell on leaf to carry an overflow page"
+                );
+            }
+            for &probe_k in &[30i64, 200] {
+                let _ = run_until_done(
+                    || cur2.seek_unpacked(&p2, SeekOp::GE { eq_only: true }),
+                    pager.deref(),
+                )
+                .unwrap();
+                let key_regs = [Register::Value(Value::from_i64(probe_k))];
+                let before = cur2.index_seek_root_descents;
+                let _ = run_until_done(
+                    || cur2.seek_unpacked(&key_regs, SeekOp::GE { eq_only: true }),
+                    pager.deref(),
+                )
+                .unwrap();
+                assert_eq!(
+                    cur2.index_seek_root_descents - before,
+                    1,
+                    "overflow-bearing last cell must fall back for key {probe_k}"
+                );
+            }
+
+            // Registered peer mutation while cursor_a has valid_state=Valid and has_record=false
+            // (the exact state after BTreeCursor::insert on an index): when peer splits the
+            // rightmost leaf, cursor_a MUST NOT trust its stale stack!
+            let root3 = pager
+                .io
+                .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
+                .unwrap() as i64;
+            let index_def3 = make_int_text_index(root3);
+            let mut cursor_a =
+                BTreeCursor::new_index_boxed(pager.clone(), root3, &index_def3, num_cols).unwrap();
+            let mut cursor_b =
+                BTreeCursor::new_index_boxed(pager.clone(), root3, &index_def3, num_cols).unwrap();
+            cursor_a.register_with_pager();
+            cursor_b.register_with_pager();
+
+            let pad = "m".repeat(180);
+            for k in 1..=10i64 {
+                let rec = build_record(&[
+                    Value::from_i64(k),
+                    Value::from_text(pad.clone()),
+                    Value::from_i64(k),
+                ]);
+                insert_index_entry(&mut cursor_a, &pager, &rec);
+            }
+            assert_eq!(cursor_a.valid_state, CursorValidState::Valid);
+            assert!(
+                !cursor_a.has_record(),
+                "index insert without balance leaves has_record == false"
+            );
+
+            // Peer inserts enough keys to split the rightmost leaf multiple times.
+            for k in 11..=120i64 {
+                let rec = build_record(&[
+                    Value::from_i64(k),
+                    Value::from_text(pad.clone()),
+                    Value::from_i64(k),
+                ]);
+                insert_index_entry(&mut cursor_b, &pager, &rec);
+            }
+
+            // cursor_a seeking key 115 (which is strictly > 10 and DOES exist in the new rightmost
+            // leaf!) MUST descend from root and return Found, never stale NotFoundAtEnd!
+            let key_115 = [Register::Value(Value::from_i64(115))];
+            let before = cursor_a.index_seek_root_descents;
+            let res = run_until_done(
+                || cursor_a.seek_unpacked(&key_115, SeekOp::GE { eq_only: true }),
+                pager.deref(),
+            )
+            .unwrap();
+            assert_eq!(
+                cursor_a.index_seek_root_descents - before,
+                1,
+                "peer-mutated index cursor with has_record=false must fall back to root descent"
+            );
+            assert_eq!(res, SeekResult::Found);
+            let found_vals = read_current_values(&mut cursor_a, &pager).unwrap();
+            assert_eq!(found_vals[0], Value::from_i64(115));
+        }
+
+        #[test]
+        fn monotonic_index_inserts_avoid_root_descents_and_pass_integrity_check() {
+            // Part A: Direct BTreeCursor monotonic index inserts on a depth >= 3 B-tree.
+            // Every non-splitting append after establishing the rightmost leaf triggers 0 root descents.
+            let (pager, _, _db, _conn) = empty_btree();
+            let root_page = pager
+                .io
+                .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
+                .unwrap() as i64;
+            let index_def = make_int_text_index(root_page);
+            let num_cols = index_def.columns.len() + 1;
+            let mut cursor =
+                BTreeCursor::new_index(pager.clone(), root_page, &index_def, num_cols).unwrap();
+
+            let pad = "a".repeat(180);
+            // Seed 650 keys so the index reaches depth >= 3.
+            for k in 1..=650i64 {
+                let rec = build_record(&[
+                    Value::from_i64(k),
+                    Value::from_text(pad.clone()),
+                    Value::from_i64(k),
+                ]);
+                insert_index_entry(&mut cursor, &pager, &rec);
+            }
+            assert!(
+                cursor.stack.current_page >= 2,
+                "expected depth >= 3 index, got current_page={}",
+                cursor.stack.current_page
+            );
+            assert!(cursor.is_on_valid_rightmost_leaf());
+
+            // Advance until the very next insert splits, so the fresh rightmost leaf has maximal
+            // headroom, then assert a contiguous run of monotonic inserts triggers 0 root descents!
+            let mut next_k = 651i64;
+            let start_leaf = cursor.stack.top_ref().get().id();
+            while cursor.stack.top_ref().get().id() == start_leaf {
+                let rec = build_record(&[
+                    Value::from_i64(next_k),
+                    Value::from_text(pad.clone()),
+                    Value::from_i64(next_k),
+                ]);
+                insert_index_entry(&mut cursor, &pager, &rec);
+                next_k += 1;
+            }
+            let fresh_rightmost_leaf = cursor.stack.top_ref().get().id();
+            let descents_before = cursor.index_seek_root_descents;
+            let mut zero_descent_inserts = 0usize;
+            for offset in 0..10i64 {
+                let k = next_k + offset;
+                let rec = build_record(&[
+                    Value::from_i64(k),
+                    Value::from_text(pad.clone()),
+                    Value::from_i64(k),
+                ]);
+                // Simulate NoConflict + IdxInsert (two consecutive seeks before insert, then insert).
+                let r1 = run_until_done(
+                    || {
+                        cursor.seek(
+                            SeekKey::IndexKey(rec.as_record_ref()),
+                            SeekOp::GE { eq_only: true },
+                        )
+                    },
+                    pager.deref(),
+                )
+                .unwrap();
+                assert_eq!(r1, SeekResult::NotFound);
+                let r2 = run_until_done(
+                    || {
+                        cursor.seek(
+                            SeekKey::IndexKey(rec.as_record_ref()),
+                            SeekOp::GE { eq_only: true },
+                        )
+                    },
+                    pager.deref(),
+                )
+                .unwrap();
+                assert_eq!(r2, SeekResult::NotFound);
+                run_until_done(
+                    || cursor.insert(&BTreeKey::new_index_key(rec.as_record_ref())),
+                    pager.deref(),
+                )
+                .unwrap();
+                assert_eq!(
+                    cursor.stack.top_ref().get().id(),
+                    fresh_rightmost_leaf,
+                    "expected insert {k} to fit in fresh rightmost leaf without splitting"
+                );
+                zero_descent_inserts += 1;
+            }
+            assert_eq!(zero_descent_inserts, 10);
+            assert_eq!(
+                cursor.index_seek_root_descents, descents_before,
+                "expected 0 root descents across 10 monotonic appends on established rightmost leaf"
+            );
+
+            // Verify all inserted keys exist in strict ascending order via full forward scan.
+            let total_keys = next_k + 9;
+            run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
+            let mut seen = 0i64;
+            while cursor.has_record() {
+                seen += 1;
+                let vals = read_current_values(&mut cursor, &pager).unwrap();
+                assert_eq!(vals[0], Value::from_i64(seen));
+                run_until_done(|| cursor.next(), pager.deref()).unwrap();
+            }
+            assert_eq!(seen, total_keys);
+
+            // Part B: End-to-end SQL monotonic inserts into UNIQUE & non-unique indexes with
+            // PRAGMA integrity_check.
+            #[allow(clippy::arc_with_non_send_sync)]
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+            let conn = db.connect(ConnectOpts::new()).unwrap();
+            conn.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, k TEXT, v INTEGER)",
+            )
+            .unwrap();
+            conn.execute("CREATE INDEX idx_k ON t(k)").unwrap();
+            conn.execute("CREATE INDEX idx_v_desc ON t(v DESC)")
+                .unwrap();
+            conn.execute("BEGIN").unwrap();
+            let mut insert_stmt = conn
+                .prepare("INSERT INTO t(u, k, v) VALUES (?, ?, ?)")
+                .unwrap();
+            for i in 1..=1200i64 {
+                insert_stmt.reset().unwrap();
+                insert_stmt
+                    .bind_at(1.try_into().unwrap(), Value::from_i64(i))
+                    .unwrap();
+                insert_stmt
+                    .bind_at(
+                        2.try_into().unwrap(),
+                        Value::from_text(format!("key-{i:06}-{}", "x".repeat(64))),
+                    )
+                    .unwrap();
+                insert_stmt
+                    .bind_at(3.try_into().unwrap(), Value::from_i64(i))
+                    .unwrap();
+                loop {
+                    match insert_stmt.step().unwrap() {
+                        StepResult::Done => break,
+                        StepResult::IO | StepResult::Yield => continue,
+                        other => panic!("unexpected step result: {other:?}"),
+                    }
+                }
+            }
+            conn.execute("COMMIT").unwrap();
+
+            assert_eq!(query_single_text(&conn, "PRAGMA integrity_check"), "ok");
+            assert_eq!(query_single_i64(&conn, "SELECT COUNT(*) FROM t"), 1200);
+            assert_eq!(
+                query_single_i64(&conn, "SELECT COUNT(*) FROM t WHERE u >= 500 AND u <= 700"),
+                201
+            );
+            assert_eq!(
+                query_single_i64(&conn, "SELECT MIN(u) FROM t WHERE u > 1199"),
+                1200
+            );
+            assert_eq!(
+                query_single_i64(&conn, "SELECT MAX(v) FROM t WHERE v < 500"),
+                499
+            );
+        }
+
+        #[test]
+        fn is_on_valid_rightmost_leaf_tracks_empty_single_multilevel_invalidated_and_split() {
+            // 1. Default CursorTrait impl returns false for non-BTree cursors.
+            struct DummyNonBTreeCursor;
+            impl CursorTrait for DummyNonBTreeCursor {
+                fn last(&mut self) -> IOResultOr<()> {
+                    Ok(IOResult::Done(()))
+                }
+                fn next(&mut self) -> IOResultOr<()> {
+                    Ok(IOResult::Done(()))
+                }
+                fn prev(&mut self) -> IOResultOr<()> {
+                    Ok(IOResult::Done(()))
+                }
+                fn rowid(&mut self) -> IOResultOr<Option<i64>> {
+                    Ok(IOResult::Done(None))
+                }
+                fn record(&mut self) -> IOResultOr<Option<&ImmutableRecord>> {
+                    Ok(IOResult::Done(None))
+                }
+                fn seek(&mut self, _key: SeekKey<'_>, _op: SeekOp) -> IOResultOr<SeekResult> {
+                    Ok(IOResult::Done(SeekResult::NotFound))
+                }
+                fn seek_unpacked(
+                    &mut self,
+                    _registers: &[Register],
+                    _op: SeekOp,
+                ) -> IOResultOr<SeekResult> {
+                    Ok(IOResult::Done(SeekResult::NotFound))
+                }
+                fn insert(&mut self, _key: &BTreeKey) -> IOResultOr<()> {
+                    Ok(IOResult::Done(()))
+                }
+                fn delete(&mut self) -> IOResultOr<()> {
+                    Ok(IOResult::Done(()))
+                }
+                fn set_null_flag(&mut self, _flag: bool) {}
+                fn get_null_flag(&self) -> bool {
+                    false
+                }
+                fn exists(&mut self, _key: &Value) -> IOResultOr<bool> {
+                    Ok(IOResult::Done(false))
+                }
+                fn clear_btree(&mut self) -> IOResultOr<u64> {
+                    Ok(IOResult::Done(0))
+                }
+                fn btree_destroy(&mut self) -> IOResultOr<Option<usize>> {
+                    Ok(IOResult::Done(None))
+                }
+                fn count(&mut self) -> IOResultOr<usize> {
+                    Ok(IOResult::Done(0))
+                }
+                fn is_empty(&self) -> bool {
+                    true
+                }
+                fn root_page(&self) -> i64 {
+                    0
+                }
+                fn rewind(&mut self) -> IOResultOr<()> {
+                    Ok(IOResult::Done(()))
+                }
+                fn has_record(&self) -> bool {
+                    false
+                }
+                fn set_has_record(&mut self, _has_record: bool) {}
+                fn index_info(&self) -> Option<&Arc<IndexInfo>> {
+                    None
+                }
+                fn seek_end(&mut self) -> IOResultOr<()> {
+                    Ok(IOResult::Done(()))
+                }
+                fn seek_to_last(&mut self) -> IOResultOr<()> {
+                    Ok(IOResult::Done(()))
+                }
+                fn invalidate_record(&mut self) {}
+                fn has_rowid(&self) -> bool {
+                    false
+                }
+                fn get_pager(&self) -> Arc<Pager> {
+                    unreachable!()
+                }
+                fn get_skip_advance(&self) -> bool {
+                    false
+                }
+            }
+            let dummy: &dyn CursorTrait = &DummyNonBTreeCursor;
+            assert!(!dummy.is_on_valid_rightmost_leaf());
+
+            // 2. Empty table B-tree: fresh, after rewind, after last, after seek_to_last -> false.
+            let (pager, root_page, _db, _conn) = empty_btree();
+            let mut cursor = Box::new(BTreeCursor::new_table(pager.clone(), root_page, 1));
+            cursor.register_with_pager();
+            assert!(!cursor.is_on_valid_rightmost_leaf());
+            run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
+            assert!(!cursor.is_on_valid_rightmost_leaf());
+            run_until_done(|| cursor.last(), pager.deref()).unwrap();
+            assert!(!cursor.is_on_valid_rightmost_leaf());
+            run_until_done(|| cursor.seek_to_last(), pager.deref()).unwrap();
+            assert!(!cursor.is_on_valid_rightmost_leaf());
+
+            // 3. Single-leaf non-empty table -> true.
+            let payload = crate::alloc::vec![b'Z'; 512];
+            let rec = build_record(&[Value::Blob(payload)]);
+            for rowid in 1..=3i64 {
+                run_until_done(
+                    || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                    pager.deref(),
+                )
+                .unwrap();
+                let key = BTreeKey::new_table_rowid(rowid, Some(&rec));
+                run_until_done(|| cursor.insert(&key), pager.deref()).unwrap();
+            }
+            assert_eq!(cursor.stack.current_page, 0);
+            assert!(cursor.is_on_valid_rightmost_leaf());
+            {
+                let as_trait: &dyn CursorTrait = &*cursor;
+                assert!(as_trait.is_on_valid_rightmost_leaf());
+            }
+
+            // 4. Grow into a multi-level table (depth >= 2) and test non-rightmost vs rightmost.
+            for rowid in 4..=120i64 {
+                run_until_done(
+                    || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                    pager.deref(),
+                )
+                .unwrap();
+                let key = BTreeKey::new_table_rowid(rowid, Some(&rec));
+                run_until_done(|| cursor.insert(&key), pager.deref()).unwrap();
+            }
+            assert!(cursor.stack.current_page >= 1);
+            assert!(
+                cursor.is_on_valid_rightmost_leaf(),
+                "monotonic inserts through splits must keep writing cursor on valid rightmost leaf"
+            );
+
+            run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
+            assert!(
+                !cursor.is_on_valid_rightmost_leaf(),
+                "leftmost leaf in multi-level table is not rightmost"
+            );
+
+            run_until_done(
+                || cursor.seek(SeekKey::TableRowId(60), SeekOp::GE { eq_only: true }),
+                pager.deref(),
+            )
+            .unwrap();
+            assert!(
+                !cursor.is_on_valid_rightmost_leaf(),
+                "middle leaf in multi-level table is not rightmost"
+            );
+
+            run_until_done(|| cursor.seek_to_last(), pager.deref()).unwrap();
+            assert!(cursor.is_on_valid_rightmost_leaf());
+
+            // Advancing past last cell (append slot, has_record=false) is still on rightmost leaf.
+            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+            assert!(!cursor.has_record());
+            assert!(cursor.is_on_valid_rightmost_leaf());
+
+            // 5. Invalidated states must all return false.
+            run_until_done(|| cursor.last(), pager.deref()).unwrap();
+            assert!(cursor.is_on_valid_rightmost_leaf());
+
+            cursor.valid_state = CursorValidState::Invalid;
+            assert!(!cursor.is_on_valid_rightmost_leaf());
+            cursor.valid_state = CursorValidState::RequireSeek;
+            assert!(!cursor.is_on_valid_rightmost_leaf());
+            cursor.valid_state = CursorValidState::RequireAdvance(IterationDirection::Forwards);
+            assert!(!cursor.is_on_valid_rightmost_leaf());
+            cursor.valid_state = CursorValidState::Valid;
+            cursor.going_upwards = true;
+            assert!(!cursor.is_on_valid_rightmost_leaf());
+            cursor.going_upwards = false;
+            cursor.stood = Some(120);
+            assert!(!cursor.is_on_valid_rightmost_leaf());
+            cursor.stood = None;
+            assert!(cursor.is_on_valid_rightmost_leaf());
+
+            cursor.invalidate_btree_cache();
+            assert!(!cursor.is_on_valid_rightmost_leaf());
+
+            // 6. After leaf split by a peer cursor: both registered and unregistered peers sitting
+            //    on the old rightmost leaf must report false once the rightmost leaf splits.
+            let mut peer_registered = Box::new(BTreeCursor::new_table(pager.clone(), root_page, 1));
+            peer_registered.register_with_pager();
+            let mut peer_unregistered = BTreeCursor::new_table(pager.clone(), root_page, 1);
+
+            run_until_done(|| peer_registered.last(), pager.deref()).unwrap();
+            run_until_done(|| peer_unregistered.last(), pager.deref()).unwrap();
+            assert!(peer_registered.is_on_valid_rightmost_leaf());
+            assert!(peer_unregistered.is_on_valid_rightmost_leaf());
+            let old_rightmost_id = peer_unregistered.stack.top_ref().get().id();
+
+            // Writer appends until the rightmost leaf splits to a new page.
+            let mut next_rowid = 121i64;
+            loop {
+                run_until_done(
+                    || {
+                        cursor.seek(
+                            SeekKey::TableRowId(next_rowid),
+                            SeekOp::GE { eq_only: true },
+                        )
+                    },
+                    pager.deref(),
+                )
+                .unwrap();
+                let key = BTreeKey::new_table_rowid(next_rowid, Some(&rec));
+                run_until_done(|| cursor.insert(&key), pager.deref()).unwrap();
+                next_rowid += 1;
+                if cursor.stack.top_ref().get().id() != old_rightmost_id {
+                    break;
+                }
+            }
+            assert!(
+                cursor.is_on_valid_rightmost_leaf(),
+                "writer must be on new valid rightmost leaf after split"
+            );
+            assert!(
+                !peer_registered.is_on_valid_rightmost_leaf(),
+                "registered peer must return false after peer split"
+            );
+            assert!(
+                !peer_unregistered.is_on_valid_rightmost_leaf(),
+                "unregistered peer with stale ancestor rightmost_pointer must also return false"
+            );
+
+            // Non-monotonic insert that splits the rightmost leaf and lands in the left sibling
+            // must leave the writing cursor reporting false (not rightmost).
+            let (split_pager, split_root, _split_db, _split_conn) = empty_btree();
+            let mut split_cur = BTreeCursor::new_table(split_pager.clone(), split_root, 1);
+            let mut gap_rowid = 100i64;
+            let mut after_split = 0usize;
+            while split_cur.stack.current_page <= 0 || after_split < 4 {
+                run_until_done(
+                    || split_cur.seek(SeekKey::TableRowId(gap_rowid), SeekOp::GE { eq_only: true }),
+                    split_pager.deref(),
+                )
+                .unwrap();
+                let key = BTreeKey::new_table_rowid(gap_rowid, Some(&rec));
+                run_until_done(|| split_cur.insert(&key), split_pager.deref()).unwrap();
+                if split_cur.stack.current_page > 0 {
+                    after_split += 1;
+                }
+                gap_rowid += 100;
+            }
+            // Insert strictly decreasing keys just above `first_on_rightmost` (always at cell 1
+            // of the rightmost leaf, well below its upper cells) until it splits so the newly
+            // inserted row lands in a non-rightmost sibling.
+            let first_on_rightmost = split_cur
+                .stack
+                .top_ref()
+                .get_contents()
+                .cell_table_leaf_read_rowid(0)
+                .unwrap();
+            let mut mid_insert = first_on_rightmost + 99;
+            let mut landed_left = false;
+            for _ in 0..32 {
+                run_until_done(
+                    || {
+                        split_cur.seek(
+                            SeekKey::TableRowId(mid_insert),
+                            SeekOp::GE { eq_only: true },
+                        )
+                    },
+                    split_pager.deref(),
+                )
+                .unwrap();
+                let key = BTreeKey::new_table_rowid(mid_insert, Some(&rec));
+                run_until_done(|| split_cur.insert(&key), split_pager.deref()).unwrap();
+                if split_cur.ancestor_pages_have_more_children() {
+                    landed_left = true;
+                    break;
+                }
+                mid_insert -= 1;
+            }
+            assert!(
+                landed_left,
+                "expected lower-half inserts into rightmost leaf to split and land in left sibling"
+            );
+            assert!(
+                !split_cur.is_on_valid_rightmost_leaf(),
+                "non-monotonic split landing on left sibling must return false"
+            );
+
+            // Deleting the sole row from a single-leaf table must transition back to false.
+            let (del_pager, del_root, _del_db, _del_conn) = empty_btree();
+            let mut del_cur = BTreeCursor::new_table(del_pager.clone(), del_root, 1);
+            run_until_done(
+                || del_cur.seek(SeekKey::TableRowId(1), SeekOp::GE { eq_only: true }),
+                del_pager.deref(),
+            )
+            .unwrap();
+            let sole_key = BTreeKey::new_table_rowid(1, Some(&rec));
+            run_until_done(|| del_cur.insert(&sole_key), del_pager.deref()).unwrap();
+            assert!(del_cur.is_on_valid_rightmost_leaf());
+            run_until_done(|| del_cur.delete(), del_pager.deref()).unwrap();
+            assert!(
+                !del_cur.is_on_valid_rightmost_leaf(),
+                "empty leaf after deleting the sole row must return false"
+            );
+
+            // 7. Index cursor: rightmost IndexLeaf -> true, non-rightmost IndexLeaf -> false,
+            //    IndexInterior separator cell -> false.
+            let idx_root = pager
+                .io
+                .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
+                .unwrap() as i64;
+            let index_def = make_int_text_index(idx_root);
+            let mut idx_cur = BTreeCursor::new_index(
+                pager.clone(),
+                idx_root,
+                &index_def,
+                index_def.columns.len() + 1,
+            )
+            .unwrap();
+            assert!(!idx_cur.is_on_valid_rightmost_leaf());
+            let idx_pad = "i".repeat(180);
+            for k in 1..=60i64 {
+                let r = build_record(&[
+                    Value::from_i64(k),
+                    Value::from_text(idx_pad.clone()),
+                    Value::from_i64(k),
+                ]);
+                insert_index_entry(&mut idx_cur, &pager, &r);
+            }
+            assert!(idx_cur.stack.current_page >= 1);
+            assert!(idx_cur.is_on_valid_rightmost_leaf());
+            run_until_done(|| idx_cur.rewind(), pager.deref()).unwrap();
+            assert!(!idx_cur.is_on_valid_rightmost_leaf());
+            // Advance until landing on an IndexInterior separator cell.
+            let mut landed_on_interior = false;
+            while idx_cur.has_record() {
+                if idx_cur.stack.top_ref().get_contents().page_type().unwrap()
+                    == PageType::IndexInterior
+                {
+                    landed_on_interior = true;
+                    assert!(!idx_cur.is_on_valid_rightmost_leaf());
+                    break;
+                }
+                run_until_done(|| idx_cur.next(), pager.deref()).unwrap();
+            }
+            assert!(
+                landed_on_interior,
+                "expected forward scan of multi-level index to visit an IndexInterior cell"
+            );
+        }
     }
 }
