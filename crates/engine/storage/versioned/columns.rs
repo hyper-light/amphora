@@ -1277,7 +1277,7 @@ impl<B: Block> Columns<B> {
         st.behind = st
             .behind
             .filter(|(_, last)| *last > made)
-            .map(|(_, last)| (made.saturating_add(1), last));
+            .map(|(first, last)| (first.max(made.saturating_add(1)), last));
         st.rebuilds.delta_cost = 0;
         Ok(read)
     }

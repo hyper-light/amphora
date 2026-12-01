@@ -606,7 +606,11 @@ impl Database {
         Self::apply(&v, changes, &comparator)?;
         v.clear_versions(&mut Descender::new())?;
         v.clock.recovered(replay.newest);
-        // Each checkpoint switches the turn appends go to: after checkpoint `seq`, turn `seq % 2`.
+        // Appends go to turn `seq % 2` after checkpoint `seq`, unless a checkpoint refused after
+        // its switch moved them. Either turn may take them: the replay cut each file after the
+        // last record it replayed, so every record either holds is older than the next commit,
+        // and [`Redo::new`] counts what each holds, for the next checkpoints to cut
+        // ([`Redo::switch`]).
         let turn = usize::from(!stamp.seq.is_multiple_of(2));
         Ok(Self {
             disk,
@@ -1363,8 +1367,11 @@ impl Database {
 
     fn checkpoint_as(&self, seq: u64) -> std::result::Result<Ts, Unfinished> {
         // The pause: no page changes and no commit publishes while it lasts. What it takes is
-        // bounded by the rows with versions, not by the pages written. Everything that can be
-        // refused is asked before the redo log switches turns and the pool's epoch moves on.
+        // bounded by the rows with versions, not by the pages written. The corrections are asked
+        // for before the redo log switches turns and the pool's epoch moves on; the copy after the
+        // pause may still be refused for memory ([`Pool::copy_owed`]), which cuts no redo file and
+        // leaves every byte of the log counted ([`Redo::logged`]), so the next commit finds the
+        // checkpoint due still and runs it again, cutting the turn this one switched from.
         let (stamp, list, epoch, from) = {
             let _alone = self.gate.write();
             let ts = self.v.clock.at_publish(|ts| ts);
@@ -2900,6 +2907,132 @@ mod tests {
             db.commit(t, &mut d, db.lane(), true).unwrap();
             db.checkpoint().unwrap();
         }
+        let db = Database::open(sim, 2_000, 1, cmp).unwrap();
+        assert_eq!(rows(&db), want);
+    }
+
+    /// Commits keys `keys` (big-endian), 40 bytes of `fill` each, in one durable commit, and
+    /// records them in `want`.
+    fn commit_rows(
+        db: &Database,
+        d: &mut Descender,
+        want: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+        keys: std::ops::Range<u16>,
+        fill: u8,
+    ) {
+        let mut t = db.begin().unwrap();
+        for k in keys {
+            db.put(d, &mut t, 0, &k.to_be_bytes(), &[fill; 40]).unwrap();
+            want.insert(k.to_be_bytes().to_vec(), vec![fill; 40]);
+        }
+        db.commit(t, d, db.lane(), true).unwrap();
+    }
+
+    /// The bytes lane 0's redo files hold on `sim`, by turn.
+    fn redo_on_disk(sim: &Simulated) -> [u64; 2] {
+        [0, 1].map(|turn| sim.len(File::Redo { lane: 0, turn }).unwrap())
+    }
+
+    /// W3C-2a r9, CLAUDE.md §2: a commit whose checkpoint is refused for memory after it switched
+    /// the redo log's turns, then a checkpoint at once. Expect: the refused one leaves the log's
+    /// bytes counted, still at least what makes a checkpoint due; the one after cuts both turns to
+    /// nothing; a reopen reads every row.
+    #[test]
+    fn w3c2a_a_checkpoint_after_a_refused_one_cuts_every_turn_it_left() {
+        let sim = Arc::new(Simulated::new(29, 1).unwrap());
+        let mut want = BTreeMap::new();
+        {
+            let db = Database::open(sim.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            db.v.pool.refuse_next_copy();
+            commit_rows(&db, &mut d, &mut want, 0..200, 7);
+            assert!(!db.v.pool.copy_refusal_pending(), "its checkpoint ran");
+            let due = db.checkpointed.load(Ordering::Acquire);
+            let logged = db.redo.logged();
+            assert!(
+                logged >= due,
+                "{logged} bytes logged, {due} make a checkpoint due"
+            );
+            db.checkpoint().unwrap();
+            assert_eq!(redo_on_disk(&sim), [0, 0]);
+            assert_eq!(db.redo.logged(), 0);
+        }
+        let db = Database::open(sim, 2_000, 1, cmp).unwrap();
+        assert_eq!(rows(&db), want);
+    }
+
+    /// W3C-2a r9, CLAUDE.md §2: a commit whose checkpoint is refused for memory, then one more
+    /// commit, no checkpoint asked for. Expect: that commit runs the checkpoint again (its
+    /// sequence number taken), which cuts the turn holding the first commit's record, leaving at
+    /// most the second's, fewer bytes than the data file; a checkpoint after it cuts both turns
+    /// to nothing; a reopen reads every row.
+    #[test]
+    fn w3c2a_the_commit_after_a_refused_checkpoint_runs_it_again_and_cuts_what_it_left() {
+        let sim = Arc::new(Simulated::new(31, 1).unwrap());
+        let mut want = BTreeMap::new();
+        {
+            let db = Database::open(sim.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            db.v.pool.refuse_next_copy();
+            commit_rows(&db, &mut d, &mut want, 0..200, 7);
+            assert!(!db.v.pool.copy_refusal_pending(), "its checkpoint ran");
+            let left = redo_on_disk(&sim);
+            let first = left.iter().position(|n| *n > 0).unwrap();
+            let seq = *db.last.lock();
+            commit_rows(&db, &mut d, &mut want, 200..201, 8);
+            assert_eq!(
+                *db.last.lock(),
+                seq + 1,
+                "the commit ran the checkpoint again"
+            );
+            let after = redo_on_disk(&sim);
+            assert_eq!(after[first], 0, "{left:?} before, {after:?} after");
+            let data = db.checkpointed.load(Ordering::Acquire);
+            assert!(after.iter().sum::<u64>() < left[first].min(data));
+            db.checkpoint().unwrap();
+            assert_eq!(redo_on_disk(&sim), [0, 0]);
+        }
+        let db = Database::open(sim, 2_000, 1, cmp).unwrap();
+        assert_eq!(rows(&db), want);
+    }
+
+    /// W3C-2a r9, CLAUDE.md §2: three commits, each one's checkpoint refused for memory, then a
+    /// reopen (no checkpoint ever finished, so recovery appends to turn `0 % 2` while the refused
+    /// switches left appends going to the other), a commit and a checkpoint, then a power cut.
+    /// Expect: each refused checkpoint leaves the log's bytes counted; after the reopen every row,
+    /// the commit runs a checkpoint by itself, the checkpoint after it cuts both turns to nothing;
+    /// after the power cut every row.
+    #[test]
+    fn w3c2a_refused_checkpoints_then_a_reopen_cut_both_turns_and_lose_no_row() {
+        let sim = Arc::new(Simulated::new(37, 1).unwrap());
+        let mut want = BTreeMap::new();
+        {
+            let db = Database::open(sim.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            for round in 0..3u8 {
+                db.v.pool.refuse_next_copy();
+                let from = u16::from(round) * 200;
+                commit_rows(&db, &mut d, &mut want, from..from + 200, round);
+                assert!(
+                    !db.v.pool.copy_refusal_pending(),
+                    "round {round}: its checkpoint ran"
+                );
+                let (logged, due) = (db.redo.logged(), db.checkpointed.load(Ordering::Acquire));
+                assert!(logged >= due, "round {round}: {logged} logged, {due} due");
+            }
+            assert_eq!(*db.last.lock(), 0, "every checkpoint refused");
+            assert!(redo_on_disk(&sim).iter().all(|n| *n > 0));
+        }
+        let db = Database::open(sim.clone(), 2_000, 1, cmp).unwrap();
+        assert_eq!(rows(&db), want);
+        let mut d = Descender::new();
+        commit_rows(&db, &mut d, &mut want, 600..601, 9);
+        assert_eq!(*db.last.lock(), 1, "the commit ran a checkpoint");
+        db.checkpoint().unwrap();
+        assert_eq!(redo_on_disk(&sim), [0, 0]);
+        commit_rows(&db, &mut d, &mut want, 601..602, 10);
+        drop(db);
+        sim.power_cut().unwrap();
         let db = Database::open(sim, 2_000, 1, cmp).unwrap();
         assert_eq!(rows(&db), want);
     }

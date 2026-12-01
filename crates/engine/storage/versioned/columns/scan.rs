@@ -5111,16 +5111,16 @@ impl Cache {
     /// generation's decoded blocks go with it rather than at the next granule kept.
     pub fn keep_live<B: Block>(&self, copy: &Columns<B>) {
         let mut live = copy.live();
+        // A copy names a live generation from its first on (its current one is never let go
+        // without another in its place): naming none, it had none when read, and every
+        // generation kept since is its first or newer, so nothing is dropped.
+        let Some(newest) = live.iter().copied().max() else {
+            return;
+        };
         let mut slots = self.slots.lock();
         // Generation ids only grow ([`super::next_generation`]): one newer than every generation
         // `live` named was made after it was read, so it is kept too.
-        let newest = live.iter().copied().max();
-        live.extend(
-            slots
-                .iter()
-                .map(|(m, _)| *m)
-                .filter(|m| newest.is_some_and(|n| *m > n)),
-        );
+        live.extend(slots.iter().map(|(m, _)| *m).filter(|m| *m > newest));
         self.retain(&mut slots, &live);
     }
 
@@ -7574,6 +7574,29 @@ mod tests {
         assert!(cache.put(newer, &[newer], 1, 0, Arc::new(g)));
         cache.keep_live(&copy);
         assert!(cache.get(newer, 0).is_some());
+        assert_eq!(room.held(), as_u64(cache.resident()));
+    }
+
+    /// W3C-2a r9, CLAUDE.md §2: a granule kept for a copy's first generation, made after the
+    /// copy's live generations were read while it had none (as its first rebuild racing
+    /// [`Cache::keep_live`] makes one), then `keep_live`. Expect: that generation's granule still
+    /// kept, and the source holding exactly what the cache keeps.
+    #[test]
+    fn w3c2a_keep_live_before_a_copys_first_generation_drops_nothing() {
+        let feed = Arc::new(Feed::new(
+            0,
+            crate::storage::versioned::memory::capped(u64::MAX),
+            Box::new(|| 0),
+        ));
+        let copy = Columns::<Packed>::new(feed, crate::storage::versioned::memory::machine());
+        assert!(copy.live().is_empty());
+        let first = super::super::next_generation();
+        let room = Arc::new(crate::storage::versioned::memory::Capped::new(u64::MAX));
+        let cache = Cache::new(room.clone());
+        let g = Granule::build(&four_column_rows(), &Records, &Wanted::of([0])).unwrap();
+        assert!(cache.put(first, &[first], 1, 0, Arc::new(g)));
+        cache.keep_live(&copy);
+        assert!(cache.get(first, 0).is_some());
         assert_eq!(room.held(), as_u64(cache.resident()));
     }
 }

@@ -16,7 +16,9 @@
 //! the last record it replayed (records past a gap were never acknowledged, and must not be read
 //! back beside the commits that take their timestamps next). Two files a lane take turns: a
 //! checkpoint switches appends to the other turn at its timestamp T, so the turn it switched from
-//! holds only commits at or before T and is cut once the checkpoint is durable.
+//! holds only commits at or before T and is cut once the checkpoint is durable. A checkpoint
+//! refused after its switch cuts nothing; the next one keeps appends where they go and cuts the
+//! turn that one switched from ([`Redo::switch`]).
 //!
 //! A record: `magic` (`u32`), the body's length (`u32`), the body's XXH3 (`u64`), then the body:
 //! the commit timestamp (`u64`), the change count (`u32`), and each change: the tree (`u64`), its
@@ -264,9 +266,10 @@ pub struct Redo {
     handed: AtomicUsize,
     flushes: AtomicU64,
     flushed: AtomicU64,
-    /// The bytes of the records a recovery would replay: those appended since the last switch,
-    /// with what the log held as it was recovered ([`Redo::logged`]).
-    logged: AtomicU64,
+    /// The bytes of the records each turn's files hold, flushed or pending: those appended since
+    /// a checkpoint last cut the turn ([`Redo::cut`]), with what they held as the log was
+    /// recovered ([`Redo::logged`]).
+    logged: [AtomicU64; 2],
     /// A flush failed, of the log or a checkpoint: what it held may be lost, so nothing more is
     /// logged or made durable (as the store's flusher, store.md decision 9).
     failed: AtomicBool,
@@ -291,11 +294,12 @@ impl Redo {
                 "versioned storage: a redo log needs a lane".into(),
             ));
         }
-        let logged = ends
-            .iter()
-            .flatten()
-            .try_fold(0u64, |a, n| a.checked_add(*n))
-            .ok_or(LimboError::IntegerOverflow)?;
+        let mut logged = [0u64; 2];
+        for lane in &ends {
+            for (sum, n) in logged.iter_mut().zip(lane) {
+                *sum = sum.checked_add(*n).ok_or(LimboError::IntegerOverflow)?;
+            }
+        }
         Ok(Self {
             lanes: ends
                 .into_iter()
@@ -313,7 +317,7 @@ impl Redo {
             handed: AtomicUsize::new(0),
             flushes: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
-            logged: AtomicU64::new(logged),
+            logged: logged.map(AtomicU64::new),
             failed: AtomicBool::new(false),
         })
     }
@@ -355,6 +359,7 @@ impl Redo {
         let Ready { lane, ts, record } = ready;
         let n = u64::try_from(record.len()).map_err(|_| LimboError::IntegerOverflow)?;
         let turn = self.turn.load(Ordering::Acquire);
+        let logged = self.logged.get(turn).ok_or_else(missing)?;
         {
             let mut p = self.get(lane.0)?.pending.lock();
             p.bytes
@@ -365,19 +370,31 @@ impl Redo {
                 *n = n.saturating_add(1);
             }
         }
-        self.logged.fetch_add(n, Ordering::AcqRel);
+        logged.fetch_add(n, Ordering::AcqRel);
         self.appended.store(ts, Ordering::Release);
         Ok(())
     }
 
-    /// Switches appends to the other turn (call under the clock's publish lock, at a checkpoint's
-    /// timestamp): the turn switched from, which holds only commits up to now.
+    /// The turn a checkpoint cuts once it is durable (call under the clock's publish lock, at the
+    /// checkpoint's timestamp): it holds only commits up to now and takes no appends until a later
+    /// switch. Appends switch to the other turn unless that one still holds records, left uncut by
+    /// a checkpoint refused after its switch: they are all older than now, so that turn is the one
+    /// cut and appends stay where they go.
     pub fn switch(&self) -> usize {
-        self.logged.store(0, Ordering::Release);
         let from = self.turn.load(Ordering::Acquire);
-        self.turn
-            .store(1usize.saturating_sub(from), Ordering::Release);
+        let other = 1usize.saturating_sub(from);
+        if self.held(other) > 0 {
+            return other;
+        }
+        self.turn.store(other, Ordering::Release);
         from
+    }
+
+    /// The bytes turn `turn`'s files hold, flushed or pending.
+    fn held(&self, turn: usize) -> u64 {
+        self.logged
+            .get(turn)
+            .map_or(0, |n| n.load(Ordering::Acquire))
     }
 
     /// Makes every commit through `ts` durable, `lane`'s first (where its writer's record is),
@@ -454,10 +471,10 @@ impl Redo {
         }
     }
 
-    /// The bytes of the records appended since the last switch (a checkpoint's), with what the
-    /// log held as it was recovered: what the next recovery replays if no checkpoint comes first.
+    /// The bytes of the records both turns hold, flushed or pending, that no checkpoint has cut:
+    /// what the next recovery reads if no checkpoint comes first.
     pub fn logged(&self) -> u64 {
-        self.logged.load(Ordering::Acquire)
+        self.held(0).saturating_add(self.held(1))
     }
 
     /// The newest commit through which every lane is durable.
@@ -504,6 +521,9 @@ impl Redo {
                 *e = 0;
             }
             lane.durable.fetch_max(covered, Ordering::AcqRel);
+        }
+        if let Some(n) = self.logged.get(turn) {
+            n.store(0, Ordering::Release);
         }
         Ok(())
     }
