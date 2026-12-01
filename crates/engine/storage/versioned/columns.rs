@@ -1044,13 +1044,13 @@ pub trait Rows {
     }
 }
 
-/// Rows given in key order, as a test hands them to a rebuild.
-#[cfg(test)]
+/// Rows a caller already read, in key order (bytewise, as the copy orders them).
 impl Rows for Rowset {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(self
-            .iter()
-            .find(|(k, _)| k.as_slice() == key)
+            .binary_search_by(|(k, _)| k.as_slice().cmp(key))
+            .ok()
+            .and_then(|i| <[_]>::get(self, i))
             .map(|(_, v)| v.clone()))
     }
     fn all(&self) -> Result<Rowset> {
