@@ -1226,6 +1226,27 @@ impl VTree {
         })
     }
 
+    /// `f` on each row from `from` on as `snap` sees it, in key order, while it returns true.
+    fn rows_while(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        snap: &Snapshot,
+        from: Option<&[u8]>,
+        mut f: impl FnMut(&[u8], Vec<u8>) -> bool,
+    ) -> Result<()> {
+        self.tree.scan_with(pool, d, from, |key, cell| {
+            let row = if cell.flags.versioned {
+                let heads = self.heads(key)?.lock();
+                Self::visible(clock, snap, Some(cell), heads.get(key))?
+            } else {
+                row_of(Some(cell))
+            };
+            Ok(row.is_none_or(|row| f(key, row)))
+        })
+    }
+
     /// Up to `most` rows from `from` on as `snap` sees them, in key order.
     pub fn scan(
         &self,
@@ -1240,17 +1261,34 @@ impl VTree {
         if most == 0 {
             return Ok(out);
         }
-        self.tree.scan_with(pool, d, from, |key, cell| {
-            let row = if cell.flags.versioned {
-                let heads = self.heads(key)?.lock();
-                Self::visible(clock, snap, Some(cell), heads.get(key))?
-            } else {
-                row_of(Some(cell))
-            };
-            if let Some(row) = row {
-                out.push((key.to_vec(), row));
+        self.rows_while(pool, d, clock, snap, from, |key, row| {
+            out.push((key.to_vec(), row));
+            out.len() < most
+        })?;
+        Ok(out)
+    }
+
+    /// The rows after `after` (from the least with none) as `snap` sees them, in key order, up to
+    /// the first whose keys' and rows' bytes with the ones before reach `bytes`: at least one row
+    /// unless none is left.
+    pub fn page(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        snap: &Snapshot,
+        after: Option<&[u8]>,
+        bytes: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let mut held = 0usize;
+        self.rows_while(pool, d, clock, snap, after, |key, row| {
+            if after == Some(key) {
+                return true;
             }
-            Ok(out.len() < most)
+            held = held.saturating_add(key.len()).saturating_add(row.len());
+            out.push((key.to_vec(), row));
+            held < bytes
         })?;
         Ok(out)
     }

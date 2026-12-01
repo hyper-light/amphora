@@ -46,11 +46,12 @@ use super::columns::scan::{
     Agg, Cache, Cell, Counts, Data, Decode, Filter, KeyRange, Op, Placed, Plan, Query, Records,
     Sources,
 };
-use super::columns::{as_u64, Block, Columns, Feed, Packed, Rows, Rowset};
+use super::columns::{as_u64, sized, Block, Columns, Feed, Packed, RowSink, Rows, Rowset};
 use super::columns_path::{self, CopyScan, OnCopy, Scanned};
 use super::cursor::{key_rowid, rowid_key};
 use super::durable::Database as VDatabase;
 use super::memory::{self, Source};
+use super::page::PAGE_SIZE;
 use super::switch::{tree_of, Switch};
 use super::version::{Snapshot, Ts, Txn};
 use crate::error::LimboError;
@@ -748,6 +749,25 @@ impl Rows for At<'_> {
             usize::MAX,
         )
     }
+    /// A page at a time: the rows whose cells fill one of the tree's pages ([`PAGE_SIZE`], a
+    /// format value), each with its chunks, so a rebuild holds one page of rows beside its blocks
+    /// and never the table's.
+    fn each(&self, f: &mut RowSink<'_>) -> Result<()> {
+        let mut d = Descender::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = self
+                .db
+                .page(&mut d, self.snap, self.tree, after.as_deref(), PAGE_SIZE)?;
+            for (key, row) in &page {
+                f(key, row)?;
+            }
+            match page.into_iter().next_back() {
+                Some((last, _)) => after = Some(last),
+                None => return Ok(()),
+            }
+        }
+    }
 }
 
 /// A SQL table's rows: record payloads, an INTEGER PRIMARY KEY's column (stored as NULL) read
@@ -1238,20 +1258,20 @@ fn rebuild(
     let base = copies.base;
     let rows = At { db, snap, tree };
     let start = clock();
-    let all = rows.all()?;
-    let n = as_u64(all.len());
-    let read = all.iter().fold(0u64, |b, (k, v)| {
-        b.saturating_add(as_u64(k.len()))
-            .saturating_add(as_u64(v.len()))
-    });
-    copies.read_for_build(tree, n, read);
-    // Each block's bytes granted before it is built (AC-CB.1.1); refused, the copy is let go,
-    // expecting the generation these rows make.
-    if let Err(refused) = copy.columns.rebuild(snap.start, &all, tick(base)) {
-        return copies.let_go(db, tree, refused, as_u64(Packed::bytes(&all)));
-    }
+    // Each row's bytes granted before it is kept (AC-CB.1.1); refused, the copy is let go,
+    // expecting the generation these rows make, sized by a read that keeps none of them.
+    let read = match copy.columns.rebuild(snap.start, &rows, tick(base)) {
+        Ok(read) => read,
+        Err(refused @ LimboError::MemoryBudget(_)) => {
+            let (wants, read) = sized::<Packed>(&rows)?;
+            copies.read_for_build(tree, read.rows, read.bytes);
+            return copies.let_go(db, tree, refused, as_u64(wants));
+        }
+        Err(other) => return Err(other),
+    };
+    copies.read_for_build(tree, read.rows, read.bytes);
     copy.columns.rebuilt(clock().saturating_sub(start));
-    copies.built(tree, n);
+    copies.built(tree, read.rows);
     Ok(())
 }
 
@@ -4254,6 +4274,73 @@ mod tests {
                 assert_eq!(bits(&got), bits(&want), "{mode:?} {label}");
             }
         }
+    }
+
+    /// W3C-2a (AC-NS.2.4, CLAUDE.md §2): a table of many pages, some rows wider than a cell (their
+    /// tails in chunks), some removed, read at a snapshot a page at a time while later commits
+    /// change it. Expect: the pages, each starting past the last, give exactly the rows a whole
+    /// scan at the snapshot gives, the wide ones whole, and none of the later changes.
+    #[test]
+    fn w3c2a_a_rebuild_reads_the_rows_a_page_at_a_time_as_a_whole_scan_does() {
+        let (_db, conn) = connect();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INT, s TEXT)")
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        for i in 0..3_000i64 {
+            let wide = if i % 97 == 0 { 3 * PAGE_SIZE } else { 0 };
+            let len = usize::try_from(i % 61).unwrap() + wide;
+            conn.execute(format!(
+                "INSERT INTO t VALUES ({i}, {}, '{}')",
+                i % 7,
+                "x".repeat(len)
+            ))
+            .unwrap();
+        }
+        conn.execute("COMMIT").unwrap();
+        conn.execute("DELETE FROM t WHERE id % 13 = 0").unwrap();
+        let tree = tree_of(root(&conn)).unwrap();
+        let storage = conn.versioned.as_ref().unwrap().storage();
+        let db = storage.db();
+        let snap = db.snapshot().unwrap();
+        conn.execute("UPDATE t SET s = 'changed' WHERE g = 3")
+            .unwrap();
+        conn.execute("DELETE FROM t WHERE g = 5").unwrap();
+        let rows = At {
+            db,
+            snap: &snap,
+            tree,
+        };
+        let whole = rows.all().unwrap();
+        let mut each = Vec::new();
+        rows.each(&mut |k, v| {
+            each.push((k.to_vec(), v.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        let mut pages = 0usize;
+        let mut after: Option<Vec<u8>> = None;
+        let mut paged = Vec::new();
+        loop {
+            let page = db
+                .page(
+                    &mut Descender::new(),
+                    &snap,
+                    tree,
+                    after.as_deref(),
+                    PAGE_SIZE,
+                )
+                .unwrap();
+            let Some((last, _)) = page.last() else { break };
+            after = Some(last.clone());
+            pages += 1;
+            paged.extend(page);
+        }
+        db.close_snapshot(snap);
+        assert_eq!(whole.len(), 3_000 - 3_000usize.div_ceil(13));
+        assert!(whole.iter().any(|(_, v)| v.len() > 3 * PAGE_SIZE));
+        assert!(pages > 1, "{pages}");
+        assert_eq!(each, whole);
+        assert_eq!(paged, whole);
     }
 
     fn root(conn: &Arc<crate::Connection>) -> i64 {

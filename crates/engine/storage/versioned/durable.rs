@@ -917,10 +917,40 @@ impl Database {
         most: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let tree = self.user_tree(tree)?;
-        let mut rows = self
+        let rows = self
             .v
             .tree(tree)?
             .scan(&self.v.pool, d, &self.v.clock, snap, from, most)?;
+        self.joined(d, snap, tree, rows)
+    }
+
+    /// The rows of `tree` after `after` (from the least with none) as `snap` sees them, in key
+    /// order, up to the first whose cells' bytes with the ones before reach `bytes`, each with its
+    /// chunks put back (`AC-NS.2.4`): at least one row unless none is left.
+    pub fn page(
+        &self,
+        d: &mut Descender,
+        snap: &Snapshot,
+        tree: u64,
+        after: Option<&[u8]>,
+        bytes: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let tree = self.user_tree(tree)?;
+        let rows = self
+            .v
+            .tree(tree)?
+            .page(&self.v.pool, d, &self.v.clock, snap, after, bytes)?;
+        self.joined(d, snap, tree, rows)
+    }
+
+    /// `rows` of `tree`, each with the chunks `snap` sees put back.
+    fn joined(
+        &self,
+        d: &mut Descender,
+        snap: &Snapshot,
+        tree: u64,
+        mut rows: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         for (key, value) in &mut rows {
             self.join(d, snap, tree, key, value)?;
         }

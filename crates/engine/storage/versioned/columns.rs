@@ -222,14 +222,49 @@ pub type Rowset = Vec<(Vec<u8>, Vec<u8>)>;
 /// What a block's rows are handed to: each row's position, key and row; false stops.
 pub type RowVisit<'a> = dyn FnMut(usize, &[u8], &[u8]) -> Result<bool> + 'a;
 
+/// What a read of rows hands each row to, in key order: its key and row.
+pub type RowSink<'a> = dyn FnMut(&[u8], &[u8]) -> Result<()> + 'a;
+
+/// A block made a row at a time, its rows pushed in key order.
+pub trait Making<B>: Default {
+    /// The bytes [`Making::push`] of `key` and `row` next adds to the block's resident bytes,
+    /// from the format alone: what the row is granted before it's kept (AC-CB.1.1).
+    fn adds(&self, key: &[u8], row: &[u8]) -> usize;
+    fn push(&mut self, key: &[u8], row: &[u8]);
+    /// The row counted as pushed, its bytes not kept: how a block not made is sized.
+    fn pass(&mut self, key: &[u8], row: &[u8]);
+    /// The bytes [`Making::done`] adds past its rows'.
+    fn ends(&self) -> usize;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn done(self) -> Result<B>;
+}
+
 /// One block's rows as a format holds them, cut in key order.
 pub trait Block: Send + Sync + Sized {
+    type Making: Making<Self>;
     /// The block of `rows` (in key order, none empty of keys).
-    fn make(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<Self>;
+    fn make(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<Self> {
+        let mut making = Self::Making::default();
+        for (key, row) in rows {
+            making.push(key, row);
+        }
+        making.done()
+    }
     /// The bytes `make(rows)` keeps resident, from the format alone, before it's made: what the
     /// block is granted before it's built (AC-CB.1.1). Equal to the made block's
     /// [`Block::resident`].
-    fn bytes(rows: &[(Vec<u8>, Vec<u8>)]) -> usize;
+    fn bytes(rows: &[(Vec<u8>, Vec<u8>)]) -> usize {
+        let mut making = Self::Making::default();
+        let mut n = 0usize;
+        for (key, row) in rows {
+            n = n.saturating_add(making.adds(key, row));
+            making.pass(key, row);
+        }
+        n.saturating_add(making.ends())
+    }
     fn first(&self) -> &[u8];
     fn last(&self) -> &[u8];
     fn len(&self) -> usize;
@@ -245,6 +280,7 @@ pub trait Block: Send + Sync + Sized {
 }
 
 /// Prototype A's block: the key and row columns in memory, uncompressed.
+#[derive(Default)]
 pub struct Plain {
     keys: Vec<Vec<u8>>,
     values: Vec<Vec<u8>>,
@@ -253,20 +289,40 @@ pub struct Plain {
 /// What a `Vec<u8>`'s header takes beside its bytes: a format value (pointer, capacity, length).
 const VEC_HEAD: usize = std::mem::size_of::<Vec<u8>>();
 
+/// A [`Plain`] block made a row at a time.
+#[derive(Default)]
+pub struct PlainMaking {
+    block: Plain,
+    n: usize,
+}
+
+impl Making<Plain> for PlainMaking {
+    fn adds(&self, key: &[u8], row: &[u8]) -> usize {
+        key.len()
+            .saturating_add(row.len())
+            .saturating_add(VEC_HEAD.saturating_mul(2))
+    }
+    fn push(&mut self, key: &[u8], row: &[u8]) {
+        self.block.keys.push(key.to_vec());
+        self.block.values.push(row.to_vec());
+        self.n = self.n.saturating_add(1);
+    }
+    fn pass(&mut self, _key: &[u8], _row: &[u8]) {
+        self.n = self.n.saturating_add(1);
+    }
+    fn ends(&self) -> usize {
+        0
+    }
+    fn len(&self) -> usize {
+        self.n
+    }
+    fn done(self) -> Result<Plain> {
+        Ok(self.block)
+    }
+}
+
 impl Block for Plain {
-    fn bytes(rows: &[(Vec<u8>, Vec<u8>)]) -> usize {
-        rows.iter().fold(0usize, |n, (k, v)| {
-            n.saturating_add(k.len())
-                .saturating_add(v.len())
-                .saturating_add(VEC_HEAD.saturating_mul(2))
-        })
-    }
-    fn make(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<Self> {
-        Ok(Self {
-            keys: rows.iter().map(|(k, _)| k.clone()).collect(),
-            values: rows.iter().map(|(_, v)| v.clone()).collect(),
-        })
-    }
+    type Making = PlainMaking;
     fn first(&self) -> &[u8] {
         self.keys.first().map_or(&[], Vec::as_slice)
     }
@@ -352,8 +408,9 @@ fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
 }
 
 /// Prototype B's block: the key column front-coded (each key the length it shares with the one
-/// before and the rest), then the row column, lengths as LEB128, in one buffer; its first and last
-/// keys whole, for finding a key's block.
+/// before and the rest), and the row column, lengths as LEB128, each in its own buffer, so a block
+/// made a row at a time writes each where it stays (encoded, the row column follows the key
+/// column in one body); its first and last keys whole, for finding a key's block.
 ///
 /// A key whose entry starts a page or more past the last restart's is a restart: written whole
 /// (sharing nothing) and its place kept, so [`Block::rank`] bisects the restarts and reads at most
@@ -361,9 +418,8 @@ fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
 /// the engine's page, a format value). The restarts follow from the key column alone, so a block
 /// read back finds the same ones; they cost 16 bytes a page of keys, as the pool's slots do.
 pub struct Packed {
-    bytes: Vec<u8>,
-    /// Where the row column starts.
-    values_at: usize,
+    keys: Vec<u8>,
+    values: Vec<u8>,
     n: usize,
     first: Vec<u8>,
     last: Vec<u8>,
@@ -384,33 +440,125 @@ fn common(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// Each key's entry as the key column writes it, in order: the bytes it shares with the key before
-/// (none at a restart), the rest, and where the entry starts in the column if it is a restart.
-fn entries<'a>(
-    keys: impl Iterator<Item = &'a [u8]>,
-    mut f: impl FnMut(usize, &'a [u8], Option<usize>),
-) {
-    let mut prev: &[u8] = &[];
-    let mut at = 0usize;
-    let mut last: Option<usize> = None;
-    for k in keys {
-        let restart = is_restart(last, at);
-        let shared = if restart { 0 } else { common(prev, k) };
+/// A key column's front-coding as its keys come, in order.
+#[derive(Default)]
+struct Coding {
+    first: Vec<u8>,
+    /// The key before the next, whole: the last once all are in.
+    prev: Vec<u8>,
+    /// The column's bytes so far: where the next entry starts.
+    at: usize,
+    /// Where the last restart's entry starts.
+    last: Option<usize>,
+    n: usize,
+}
+
+impl Coding {
+    /// Key `k`'s entry next: the bytes it shares with the key before (none at a restart), the
+    /// rest, and where the entry starts if it is a restart.
+    fn entry<'a>(&self, k: &'a [u8]) -> (usize, &'a [u8], Option<usize>) {
+        let restart = is_restart(self.last, self.at);
+        let shared = if restart { 0 } else { common(&self.prev, k) };
         let rest = k.get(shared..).unwrap_or(&[]);
-        if restart {
-            last = Some(at);
+        (shared, rest, restart.then_some(self.at))
+    }
+
+    /// The bytes key `k`'s entry takes: its lengths, its rest and its restart's slot if any.
+    fn entry_bytes(&self, k: &[u8]) -> usize {
+        let (shared, rest, restart) = self.entry(k);
+        leb_len(shared)
+            .saturating_add(leb_len(rest.len()))
+            .saturating_add(rest.len())
+            .saturating_add(if restart.is_some() { RESTART } else { 0 })
+    }
+
+    /// Key `k` written next.
+    fn advance(&mut self, k: &[u8]) {
+        let (shared, rest, restart) = self.entry(k);
+        if restart.is_some() {
+            self.last = Some(self.at);
         }
-        f(shared, rest, restart.then_some(at));
-        at = at
+        self.at = self
+            .at
             .saturating_add(leb_len(shared))
             .saturating_add(leb_len(rest.len()))
             .saturating_add(rest.len());
-        prev = k;
+        if self.n == 0 {
+            self.first = k.to_vec();
+        }
+        self.prev.clear();
+        self.prev.extend_from_slice(k);
+        self.n = self.n.saturating_add(1);
     }
 }
 
+/// A [`Packed`] block made a row at a time.
+#[derive(Default)]
+pub struct PackedMaking {
+    keys: Vec<u8>,
+    values: Vec<u8>,
+    restarts: Vec<(usize, usize)>,
+    coding: Coding,
+}
+
+impl Making<Packed> for PackedMaking {
+    fn adds(&self, key: &[u8], row: &[u8]) -> usize {
+        self.coding
+            .entry_bytes(key)
+            .saturating_add(leb_len(row.len()))
+            .saturating_add(row.len())
+    }
+    fn push(&mut self, key: &[u8], row: &[u8]) {
+        let (shared, rest, restart) = self.coding.entry(key);
+        if let Some(at) = restart {
+            self.restarts.push((at, self.coding.n));
+        }
+        push_leb(&mut self.keys, shared);
+        push_leb(&mut self.keys, rest.len());
+        self.keys.extend_from_slice(rest);
+        push_leb(&mut self.values, row.len());
+        self.values.extend_from_slice(row);
+        self.coding.advance(key);
+    }
+    fn pass(&mut self, key: &[u8], _row: &[u8]) {
+        self.coding.advance(key);
+    }
+    fn ends(&self) -> usize {
+        self.coding
+            .first
+            .len()
+            .saturating_add(self.coding.prev.len())
+            .saturating_add(VEC_HEAD.saturating_mul(PACKED_VECS))
+    }
+    fn len(&self) -> usize {
+        self.coding.n
+    }
+    fn done(self) -> Result<Packed> {
+        let Self {
+            mut keys,
+            mut values,
+            mut restarts,
+            coding,
+        } = self;
+        keys.shrink_to_fit();
+        values.shrink_to_fit();
+        restarts.shrink_to_fit();
+        Ok(Packed {
+            keys,
+            values,
+            n: coding.n,
+            first: coding.first,
+            last: coding.prev,
+            restarts,
+        })
+    }
+}
+
+/// The `Vec`s a [`Packed`] holds: its key and row columns, first and last keys, and restarts.
+const PACKED_VECS: usize = 5;
+
 /// The restarts of the `n`-key front-coded column `keys`, each handed to `f` with its key's
-/// position: every entry the rule of [`entries`] makes one that shares nothing. A column written
+/// position: every entry the rule of [`Coding`] makes one that shares nothing. A column written
 /// before restarts were kept has none forced, and its entries that share nothing are restarts.
 fn restarts_of(keys: &[u8], n: usize, mut f: impl FnMut(usize, usize)) -> Result<()> {
     let mut at = 0usize;
@@ -429,15 +577,15 @@ fn restarts_of(keys: &[u8], n: usize, mut f: impl FnMut(usize, usize)) -> Result
 }
 
 impl Packed {
-    /// Each key in order, with its position, while `f` returns true; where the row column starts.
+    /// Each key in order, with its position, while `f` returns true.
     fn keys(&self, f: &mut dyn FnMut(usize, &[u8]) -> Result<bool>) -> Result<()> {
         let mut at = 0usize;
         let mut key: Vec<u8> = Vec::new();
         for i in 0..self.n {
-            let shared = read_leb(&self.bytes, &mut at)?;
-            let rest = read_leb(&self.bytes, &mut at)?;
+            let shared = read_leb(&self.keys, &mut at)?;
+            let rest = read_leb(&self.keys, &mut at)?;
             key.truncate(shared);
-            key.extend_from_slice(take(&self.bytes, &mut at, rest)?);
+            key.extend_from_slice(take(&self.keys, &mut at, rest)?);
             if !f(i, &key)? {
                 break;
             }
@@ -447,9 +595,10 @@ impl Packed {
 
     fn encode(&self, out: &mut Vec<u8>) {
         push_leb(out, self.n);
-        push_leb(out, self.values_at);
-        push_leb(out, self.bytes.len());
-        out.extend_from_slice(&self.bytes);
+        push_leb(out, self.keys.len());
+        push_leb(out, self.keys.len().saturating_add(self.values.len()));
+        out.extend_from_slice(&self.keys);
+        out.extend_from_slice(&self.values);
         push_leb(out, self.first.len());
         out.extend_from_slice(&self.first);
         push_leb(out, self.last.len());
@@ -478,27 +627,28 @@ impl Packed {
             .saturating_add(fl)
             .saturating_add(ll)
             .saturating_add(restarts.saturating_mul(RESTART))
-            .saturating_add(VEC_HEAD.saturating_mul(4)))
+            .saturating_add(VEC_HEAD.saturating_mul(PACKED_VECS)))
     }
 
     fn decode(bytes: &[u8], at: &mut usize) -> Result<Self> {
         let n = read_leb(bytes, at)?;
         let values_at = read_leb(bytes, at)?;
         let len = read_leb(bytes, at)?;
-        let body = take(bytes, at, len)?.to_vec();
+        let body = take(bytes, at, len)?;
         let fl = read_leb(bytes, at)?;
         let first = take(bytes, at, fl)?.to_vec();
         let ll = read_leb(bytes, at)?;
         let last = take(bytes, at, ll)?.to_vec();
-        let keys = body
-            .get(..values_at)
-            .ok_or_else(|| corrupt("a row column past the block's end"))?;
+        let (keys, values) = (body.get(..values_at), body.get(values_at..));
+        let (Some(keys), Some(values)) = (keys, values) else {
+            return Err(corrupt("a row column past the block's end"));
+        };
         let mut restarts = Vec::new();
         restarts_of(keys, n, |at, i| restarts.push((at, i)))?;
         restarts.shrink_to_fit();
         Ok(Self {
-            bytes: body,
-            values_at,
+            keys: keys.to_vec(),
+            values: values.to_vec(),
             n,
             first,
             last,
@@ -513,72 +663,17 @@ impl Packed {
             .get(r)
             .ok_or_else(|| corrupt("a restart past the block's"))?;
         let mut at = start;
-        if read_leb(&self.bytes, &mut at)? != 0 {
+        if read_leb(&self.keys, &mut at)? != 0 {
             return Err(corrupt("a restart that shares bytes"));
         }
-        let rest = read_leb(&self.bytes, &mut at)?;
-        let key = take(&self.bytes, &mut at, rest)?;
+        let rest = read_leb(&self.keys, &mut at)?;
+        let key = take(&self.keys, &mut at, rest)?;
         Ok((key, i, at))
     }
 }
 
 impl Block for Packed {
-    fn bytes(rows: &[(Vec<u8>, Vec<u8>)]) -> usize {
-        let mut n = 0usize;
-        entries(
-            rows.iter().map(|(k, _)| k.as_slice()),
-            |shared, rest, at| {
-                n = n
-                    .saturating_add(leb_len(shared))
-                    .saturating_add(leb_len(rest.len()))
-                    .saturating_add(rest.len());
-                if at.is_some() {
-                    n = n.saturating_add(RESTART);
-                }
-            },
-        );
-        for (_, v) in rows {
-            n = n.saturating_add(leb_len(v.len())).saturating_add(v.len());
-        }
-        let ends = rows
-            .first()
-            .map_or(0, |(k, _)| k.len())
-            .saturating_add(rows.last().map_or(0, |(k, _)| k.len()));
-        n.saturating_add(ends)
-            .saturating_add(VEC_HEAD.saturating_mul(4))
-    }
-    fn make(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<Self> {
-        let mut bytes = Vec::new();
-        let mut restarts = Vec::new();
-        let mut i = 0usize;
-        entries(
-            rows.iter().map(|(k, _)| k.as_slice()),
-            |shared, rest, at| {
-                if let Some(at) = at {
-                    restarts.push((at, i));
-                }
-                push_leb(&mut bytes, shared);
-                push_leb(&mut bytes, rest.len());
-                bytes.extend_from_slice(rest);
-                i = i.saturating_add(1);
-            },
-        );
-        let values_at = bytes.len();
-        for (_, v) in rows {
-            push_leb(&mut bytes, v.len());
-            bytes.extend_from_slice(v);
-        }
-        bytes.shrink_to_fit();
-        restarts.shrink_to_fit();
-        Ok(Self {
-            bytes,
-            values_at,
-            n: rows.len(),
-            first: rows.first().map(|(k, _)| k.clone()).unwrap_or_default(),
-            last: rows.last().map(|(k, _)| k.clone()).unwrap_or_default(),
-            restarts,
-        })
-    }
+    type Making = PackedMaking;
     fn first(&self) -> &[u8] {
         &self.first
     }
@@ -610,9 +705,9 @@ impl Block for Packed {
         let mut matched = common(first, key);
         i = i.saturating_add(1);
         while i < end {
-            let shared = read_leb(&self.bytes, &mut at)?;
-            let len = read_leb(&self.bytes, &mut at)?;
-            let rest = take(&self.bytes, &mut at, len)?;
+            let shared = read_leb(&self.keys, &mut at)?;
+            let len = read_leb(&self.keys, &mut at)?;
+            let rest = take(&self.keys, &mut at, len)?;
             // Keys ascend: one that leaves the key before it where that key still matched `key`
             // has the greater byte there; one that keeps more than matched has the lesser.
             if shared < matched {
@@ -633,8 +728,8 @@ impl Block for Packed {
         Ok(end)
     }
     fn rows(&self, f: &mut RowVisit<'_>) -> Result<()> {
-        let mut vat = self.values_at;
-        let bytes = &self.bytes;
+        let mut vat = 0usize;
+        let bytes = &self.values;
         self.keys(&mut |i, k| {
             let len = read_leb(bytes, &mut vat)?;
             let v = take(bytes, &mut vat, len)?;
@@ -642,12 +737,13 @@ impl Block for Packed {
         })
     }
     fn resident(&self) -> usize {
-        self.bytes
+        self.keys
             .len()
+            .saturating_add(self.values.len())
             .saturating_add(self.first.len())
             .saturating_add(self.last.len())
             .saturating_add(self.restarts.len().saturating_mul(RESTART))
-            .saturating_add(VEC_HEAD.saturating_mul(4))
+            .saturating_add(VEC_HEAD.saturating_mul(PACKED_VECS))
     }
 }
 
@@ -687,27 +783,34 @@ fn next_generation() -> u64 {
 }
 
 impl<B: Block> Generation<B> {
-    /// The generation of `rows` cut in blocks of `size`, each block's bytes taken from `room`
-    /// before it is made; refused, what it took goes back with the blocks made (AC-CB.1.2).
-    fn new(
-        made: Ts,
-        rows: &[(Vec<u8>, Vec<u8>)],
-        size: usize,
-        room: &Arc<dyn Source>,
-    ) -> Result<Self> {
+    /// The generation of `rows` cut in blocks of `size`, read a row at a time: each row's bytes
+    /// taken from `room` before it is kept, and each block's ends before it is made; refused, what
+    /// it took goes back with the blocks made (AC-CB.1.2). With it, what it read.
+    fn new(made: Ts, rows: &dyn Rows, size: usize, room: &Arc<dyn Source>) -> Result<(Self, Read)> {
         // Declared before the blocks, so the blocks go first when a refusal returns early.
         let mut grant = Grant::new(room.clone());
         let mut blocks = Vec::new();
-        for chunk in rows.chunks(size.max(1)) {
-            grant.take(B::bytes(chunk))?;
-            blocks.push(B::make(chunk)?);
+        let mut making = B::Making::default();
+        let mut read = Read::default();
+        let size = size.max(1);
+        rows.each(&mut |key, row| {
+            read.add(key, row);
+            grant.take(making.adds(key, row))?;
+            making.push(key, row);
+            if making.len() >= size {
+                let full = std::mem::take(&mut making);
+                grant.take(full.ends())?;
+                blocks.push(full.done()?);
+            }
+            Ok(())
+        })?;
+        // The rows past the last full block; an empty table's generation still has a block, for
+        // its deltas to be filed under.
+        if !making.is_empty() || blocks.is_empty() {
+            grant.take(making.ends())?;
+            blocks.push(making.done()?);
         }
-        // An empty table's generation still has a block, for its deltas to be filed under.
-        if blocks.is_empty() {
-            grant.take(B::bytes(&[]))?;
-            blocks.push(B::make(&[])?);
-        }
-        Ok(Self {
+        let g = Self {
             grant,
             id: next_generation(),
             made,
@@ -715,7 +818,8 @@ impl<B: Block> Generation<B> {
             deltas: BTreeMap::new(),
             delta_bytes: 0,
             delta_versions: 0,
-        })
+        };
+        Ok((g, read))
     }
 
     /// Where `key` is filed: its block (the first whose last key is at or after it, else the last)
@@ -850,6 +954,20 @@ impl Sizer {
 
     /// The size to cut a generation of `rows` rows at.
     pub fn size(&mut self, rows: usize) -> usize {
+        let size = self.choose(rows);
+        self.made(size, rows);
+        size
+    }
+
+    /// A generation of `rows` rows was cut at `size`: one block of them when fewer, its size its
+    /// rows, the size its scans are measured at.
+    fn made(&mut self, size: usize, rows: usize) {
+        self.current = Some(size.min(rows.max(1)));
+    }
+
+    /// The size to cut a generation of at most `rows` rows at: all of them, one block, while no
+    /// size is measured.
+    fn choose(&self, rows: usize) -> usize {
         let rows = rows.max(1);
         // Least measured cost per row: a*rb < b*ra compares a/ra with b/rb without division.
         let best = self
@@ -858,7 +976,7 @@ impl Sizer {
             .filter(|(size, (_, r))| **size <= rows && *r > 0)
             .min_by(|(_, (a, ra)), (_, (b, rb))| a.saturating_mul(*rb).cmp(&b.saturating_mul(*ra)))
             .map(|(size, _)| *size);
-        let size = match best {
+        match best {
             None => rows,
             Some(best) => {
                 let half = best.checked_shr(1).unwrap_or(0);
@@ -868,9 +986,7 @@ impl Sizer {
                     best
                 }
             }
-        };
-        self.current = Some(size);
-        size
+        }
     }
 
     /// A scan of `rows` rows took `nanos` at the current size.
@@ -918,6 +1034,66 @@ struct State<B> {
 pub trait Rows {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
     fn all(&self) -> Result<Rowset>;
+    /// `f` on each row, in key order: what a rebuild reads. From [`Rows::all`] unless the rows
+    /// are read a part at a time.
+    fn each(&self, f: &mut RowSink<'_>) -> Result<()> {
+        for (key, row) in self.all()? {
+            f(&key, &row)?;
+        }
+        Ok(())
+    }
+}
+
+/// Rows given in key order, as a test hands them to a rebuild.
+#[cfg(test)]
+impl Rows for Rowset {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .iter()
+            .find(|(k, _)| k.as_slice() == key)
+            .map(|(_, v)| v.clone()))
+    }
+    fn all(&self) -> Result<Rowset> {
+        Ok(self.clone())
+    }
+    fn each(&self, f: &mut RowSink<'_>) -> Result<()> {
+        for (key, row) in self {
+            f(key, row)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a read of a table's rows read: how many, and their keys' and rows' bytes.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Read {
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+impl Read {
+    fn add(&mut self, key: &[u8], row: &[u8]) {
+        self.rows = self.rows.saturating_add(1);
+        self.bytes = self
+            .bytes
+            .saturating_add(as_u64(key.len()))
+            .saturating_add(as_u64(row.len()));
+    }
+}
+
+/// The bytes one block of `rows` would keep resident ([`Block::bytes`]), read a row at a time and
+/// none kept; with what it read.
+pub fn sized<B: Block>(rows: &dyn Rows) -> Result<(usize, Read)> {
+    let mut making = B::Making::default();
+    let mut read = Read::default();
+    let mut n = 0usize;
+    rows.each(&mut |key, row| {
+        read.add(key, row);
+        n = n.saturating_add(making.adds(key, row));
+        making.pass(key, row);
+        Ok(())
+    })?;
+    Ok((n.saturating_add(making.ends()), read))
 }
 
 /// Where a scan's rows came from.
@@ -1026,17 +1202,19 @@ impl<B: Block> Columns<B> {
                 && st.current.as_ref().is_some_and(|g| g.delta_versions > 0))
     }
 
-    /// Makes a new generation from `rows`, the tree's rows at snapshot `made`, which took `nanos`
-    /// to read before this call; this call's own time is added by the caller through
-    /// [`Columns::rebuilt`]. Changes after `made` already applied are carried over; the generation
-    /// replaced is kept for older snapshots.
-    pub fn rebuild(&self, made: Ts, rows: &[(Vec<u8>, Vec<u8>)], now: u64) -> Result<()> {
+    /// Makes a new generation from `rows`, the tree's rows at snapshot `made`, read a row at a
+    /// time as its blocks are made, outside the copy's lock; the time this takes is the caller's
+    /// to give [`Columns::rebuilt`]. Changes after `made` already applied are carried over; the
+    /// generation replaced is kept for older snapshots. What it read of `rows`.
+    pub fn rebuild(&self, made: Ts, rows: &dyn Rows, now: u64) -> Result<Read> {
+        // The rows are not counted until read: every size measured is a candidate.
+        let size = self.state.read().sizer.choose(usize::MAX);
+        let (mut g, read) = Generation::<B>::new(made, rows, size, &self.room)?;
         // Records committed up to now go to the old generation first, so it still answers every
         // snapshot before `made`.
         self.catch_up(now)?;
         let mut st = self.state.write();
-        let size = st.sizer.size(rows.len());
-        let mut g = Generation::<B>::new(made, rows, size, &self.room)?;
+        st.sizer.made(size, g.rows());
         if let Some(old) = st.current.take() {
             for ((_, _, key), versions) in &old.deltas {
                 for (ts, value) in versions.iter().filter(|(ts, _)| *ts > made) {
@@ -1075,7 +1253,7 @@ impl<B: Block> Columns<B> {
             .filter(|(_, last)| *last > made)
             .map(|(_, last)| (made.saturating_add(1), last));
         st.rebuilds.delta_cost = 0;
-        Ok(())
+        Ok(read)
     }
 
     /// The last rebuild took `nanos`, its read of the rows included.
@@ -1484,6 +1662,86 @@ mod tests {
     /// block keeps resident; at every step the source holds exactly the bytes granted the
     /// generations and the queue, the generations never more than granted; a build refused part
     /// way gives back all it took and leaves the copy as it was; all given back when it goes.
+    /// W3C-2a (CLAUDE.md §2, AC-CB.1.1): a table's rows whose reading takes their bytes from the
+    /// copy's own memory source while they are held, the source's room the table's block and one
+    /// row. Expect: the rebuild succeeds, granted exactly its block, every row given back; its
+    /// scans give the rows. Holding the rows all at once beside the block would not fit.
+    #[test]
+    fn w3c2a_a_rebuild_holds_its_blocks_and_one_row_never_the_table() {
+        use crate::storage::versioned::memory::Capped;
+        struct Held<'a> {
+            rows: &'a Rowset,
+            room: &'a Capped,
+            /// Bytes [`Rows::all`] took: held while its answer is, to the end.
+            all: std::cell::Cell<u64>,
+        }
+        impl Rows for Held<'_> {
+            fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+                self.rows.get(key)
+            }
+            fn all(&self) -> Result<Rowset> {
+                let bytes = self
+                    .rows
+                    .iter()
+                    .map(|(k, v)| as_u64(k.len() + v.len()))
+                    .sum();
+                self.room.take("rows", bytes)?;
+                self.all.set(self.all.get() + bytes);
+                Ok(self.rows.clone())
+            }
+            fn each(&self, f: &mut RowSink<'_>) -> Result<()> {
+                for (k, v) in self.rows {
+                    let bytes = as_u64(k.len() + v.len());
+                    self.room.take("rows", bytes)?;
+                    let done = f(k, v);
+                    self.room.give(bytes);
+                    done?;
+                }
+                Ok(())
+            }
+        }
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.room.give(self.all.get());
+            }
+        }
+        let rows: Rowset = (0u32..2_000)
+            .map(|i| {
+                (
+                    i.to_be_bytes().to_vec(),
+                    vec![3u8; 40 + usize::try_from(i % 50).unwrap()],
+                )
+            })
+            .collect();
+        let row_most = rows.iter().map(|(k, v)| k.len() + v.len()).max().unwrap();
+        let table: usize = rows.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let block = Packed::bytes(&rows);
+        let limit = as_u64(block + row_most);
+        assert!(
+            as_u64(table + block) > limit,
+            "the rows at once must not fit"
+        );
+        let room = Arc::new(Capped::new(limit));
+        let feed = Arc::new(Feed::new(7, room.clone(), Box::new(|| 0)));
+        let copy = Columns::<Packed>::new(feed, room.clone());
+        let held = Held {
+            rows: &rows,
+            room: &room,
+            all: std::cell::Cell::new(0),
+        };
+        let read = copy.rebuild(1, &held, 0).unwrap();
+        assert_eq!(read.rows, as_u64(rows.len()));
+        assert_eq!(read.bytes, as_u64(table));
+        assert_eq!(copy.granted(), block);
+        assert_eq!(room.held(), as_u64(block));
+        let (got, counts) = copy.scan(1, &held).unwrap();
+        assert_eq!(counts.fallbacks, 0);
+        assert_eq!(got, rows);
+        drop(held);
+        drop(copy);
+        assert_eq!(room.held(), 0);
+    }
+
     #[test]
     fn cb1_blocks_are_granted_before_they_are_built() {
         let rows: Rowset = (0u32..600)
@@ -1952,8 +2210,8 @@ mod tests {
         for keys in key_sets() {
             let rows = rows_of(&keys);
             for size in [rows.len(), 300] {
-                let mut plain = Generation::<Plain>::new(1, &rows, size, &room).unwrap();
-                let mut packed = Generation::<Packed>::new(1, &rows, size, &room).unwrap();
+                let mut plain = Generation::<Plain>::new(1, &rows, size, &room).unwrap().0;
+                let mut packed = Generation::<Packed>::new(1, &rows, size, &room).unwrap().0;
                 let mut model: BTreeMap<Vec<u8>, Vec<u8>> = rows.iter().cloned().collect();
                 let mut states = vec![(1, model.clone())];
                 let mut x = 0x9e37_79b9_7f4a_7c15u64;
