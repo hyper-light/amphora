@@ -77,11 +77,14 @@ fn align_up(value: usize, align: usize) -> Option<usize> {
 /// Cross-platform segmented VM slab pool distributing page and WAL-frame [`ArenaBuffer`]s.
 ///
 /// When the active [`IO`] backend supports `io_uring` fixed-buffer registration, each size class
-/// keeps one registered primary arena (`fixed_id < UNREGISTERED_START`) and overflows seamlessly
-/// into OS-page-aligned dynamic VM slabs (`64 = u64::BITS` slots each). When fixed buffers are
-/// unsupported (macOS, Windows, buffered Linux, `MemoryIO`), no eager upfront arenas are mapped;
-/// all allocations come from dynamic slabs that reclaim excess empty slabs immediately back to
-/// the OS while retaining at most one purged standby slab per class.
+/// keeps one registered primary arena (`fixed_id < UNREGISTERED_START`) and overflows into
+/// OS-page-aligned dynamic VM slabs (`64 = u64::BITS` slots each). During finalization with an
+/// attached [`IO`] handle, a temporary candidate arena may be mapped and presented to
+/// [`IO::register_fixed_buffer`]; if the backend declines registration (macOS, Windows, buffered
+/// Linux, `MemoryIO`, or `RLIMIT_MEMLOCK` exhaustion), that candidate mapping is immediately
+/// released (`0` retained primary arenas) and all allocations come from dynamic slabs that
+/// reclaim excess empty slabs back to the OS while retaining at most one purged standby slab per
+/// class.
 pub struct BufferPool {
     io: Option<Arc<dyn IO>>,
     arena_size: usize,
@@ -224,6 +227,10 @@ impl BufferPool {
     }
 
     /// Finalize the pool for `page_size`.
+    ///
+    /// When an [`IO`] handle is attached, initialization may map a temporary candidate primary
+    /// arena to probe [`IO::register_fixed_buffer`] and immediately release it if the backend
+    /// declines registration (`0` retained primary arenas).
     ///
     /// Idempotent when called again with the same `page_size`; returns
     /// [`LimboError::InvalidArgument`] if `page_size == 0` or if the pool was already finalized
@@ -472,9 +479,11 @@ impl MappedBudget {
 ///    the lock with exclusive ownership.
 /// 4. `standby` holds at most one already-purged empty slab, invisible to `state.read()`.
 ///    Reactivation removes it from `standby` under `state.write()`, runs `Slab::reactivate`
-///    exclusively outside `state`, claims a slot, and publishes it to `active`. If the OS refuses
-///    to purge a drained slab, `on_slab_empty` drops and unmaps it immediately instead of retaining
-///    an unpurged resident slab in `standby`.
+///    exclusively outside `state`, and publishes it to `active` only if reactivation succeeds;
+///    if the OS refuses reactivation, `alloc` drops and unmaps the refused standby immediately and
+///    falls through to mapping a fresh slab (or temporary heap fallback if growth fails). Likewise,
+///    if the OS refuses to purge a drained slab, `on_slab_empty` drops and unmaps it immediately
+///    instead of retaining an unpurged resident slab in `standby`.
 #[derive(Debug)]
 struct SlabClass {
     slot_size: usize,
@@ -547,19 +556,22 @@ impl SlabClass {
             table.standby.take()
         };
 
-        let slab = if let Some(slab) = standby {
-            slab.reactivate();
-            #[cfg(test)]
-            self.standby_reactivations.fetch_add(1, Ordering::Relaxed);
-            slab
-        } else {
-            let mapped_len = self.mapped_len()?;
-            Slab::try_new_dynamic(
-                self.slot_size,
-                mapped_len,
-                Arc::clone(&self.budget),
-                Arc::downgrade(self),
-            )?
+        let slab = match standby {
+            Some(slab) if slab.reactivate() => {
+                #[cfg(test)]
+                self.standby_reactivations.fetch_add(1, Ordering::Relaxed);
+                slab
+            }
+            refused => {
+                drop(refused);
+                let mapped_len = self.mapped_len()?;
+                Slab::try_new_dynamic(
+                    self.slot_size,
+                    mapped_len,
+                    Arc::clone(&self.budget),
+                    Arc::downgrade(self),
+                )?
+            }
         };
 
         let buf = Slab::try_alloc(&slab, len)?;
@@ -866,8 +878,9 @@ impl Slab {
         self.mapping.purge()
     }
 
-    fn reactivate(&self) {
-        self.mapping.reactivate();
+    #[must_use]
+    fn reactivate(&self) -> bool {
+        self.mapping.reactivate()
     }
 
     fn free_slot(&self, slot_idx: u32) {
@@ -927,10 +940,17 @@ mod arena {
     pub(super) enum PurgeState {
         /// Active read/write slab; no reactivation call needed before use.
         Active,
-        /// Purged via `MADV_FREE_REUSABLE`, `MADV_DONTNEED`, or `DiscardVirtualMemory`.
+        /// macOS/Apple: purged via `MADV_FREE_REUSABLE`; requires `MADV_FREE_REUSE` returning `0`
+        /// before transitioning back to `Active`.
+        #[cfg(any(all(unix, target_vendor = "apple", not(miri)), test))]
+        Reusable,
+        /// Purged via `MADV_DONTNEED`, Windows `DiscardVirtualMemory`, or portable fallback;
+        /// requires no OS call to transition back to `Active`.
+        #[cfg(any(not(all(unix, target_vendor = "apple", not(miri))), test))]
         Reclaimed,
-        /// Windows only: purged via `VirtualAlloc(MEM_RESET)`; requires `MEM_RESET_UNDO` on
-        /// reactivation (never paired with `DiscardVirtualMemory`).
+        /// Windows only: purged via `VirtualAlloc(MEM_RESET)`; requires `MEM_RESET_UNDO` returning
+        /// non-null before transitioning back to `Active` (never paired with
+        /// `DiscardVirtualMemory`).
         #[cfg(any(all(windows, not(miri)), test))]
         Reset,
     }
@@ -944,10 +964,30 @@ mod arena {
                 PurgeOutcome::Refused => self,
             }
         }
+    }
 
-        #[cfg(any(all(windows, not(miri)), test))]
-        const fn needs_windows_reset_undo(self) -> bool {
-            matches!(self, Self::Reset)
+    /// Apple/macOS reactivation state transition: invoke `MADV_FREE_REUSE` strictly when the
+    /// mapping was purged via `MADV_FREE_REUSABLE` (`PurgeState::Reusable`). Transitions to
+    /// `PurgeState::Active` and returns `true` only if `MADV_FREE_REUSE` succeeds; on refusal,
+    /// preserves `PurgeState::Reusable` and returns `false`.
+    #[cfg(any(all(unix, target_vendor = "apple", not(miri)), test))]
+    pub(super) fn apple_reactivate_transition(
+        state: PurgeState,
+        try_free_reuse: impl FnOnce() -> bool,
+    ) -> (PurgeState, bool) {
+        match state {
+            PurgeState::Active => (PurgeState::Active, true),
+            PurgeState::Reusable => {
+                if try_free_reuse() {
+                    (PurgeState::Active, true)
+                } else {
+                    (PurgeState::Reusable, false)
+                }
+            }
+            #[cfg(test)]
+            PurgeState::Reclaimed => (PurgeState::Active, true),
+            #[cfg(test)]
+            PurgeState::Reset => (PurgeState::Reset, false),
         }
     }
 
@@ -971,21 +1011,35 @@ mod arena {
 
     /// Windows reactivation state transition: invoke `MEM_RESET_UNDO` strictly when the mapping
     /// was purged via `MEM_RESET` (`PurgeState::Reset`), never after `DiscardVirtualMemory`.
+    /// Transitions to `PurgeState::Active` and returns `true` only if `MEM_RESET_UNDO` succeeds;
+    /// on refusal, preserves `PurgeState::Reset` and returns `false`.
     #[cfg(any(all(windows, not(miri)), test))]
     pub(super) fn windows_reactivate_transition(
         state: PurgeState,
-        run_reset_undo: impl FnOnce(),
-    ) -> PurgeState {
-        if state.needs_windows_reset_undo() {
-            run_reset_undo();
+        try_reset_undo: impl FnOnce() -> bool,
+    ) -> (PurgeState, bool) {
+        match state {
+            PurgeState::Active | PurgeState::Reclaimed => (PurgeState::Active, true),
+            PurgeState::Reset => {
+                if try_reset_undo() {
+                    (PurgeState::Active, true)
+                } else {
+                    (PurgeState::Reset, false)
+                }
+            }
+            #[cfg(test)]
+            PurgeState::Reusable => (PurgeState::Reusable, false),
         }
-        PurgeState::Active
     }
 
     #[cfg(test)]
     crate::thread::thread_local! {
         /// Thread-local one-shot purge refusal injector for deterministic unit tests.
         static FAIL_NEXT_PURGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Thread-local one-shot OS release (`munmap`/`VirtualFree`) refusal injector for tests.
+        static FAIL_NEXT_DEALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Thread-local one-shot OS reactivation refusal injector for deterministic unit tests.
+        static FAIL_NEXT_REACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[cfg(test)]
@@ -996,6 +1050,30 @@ mod arena {
     #[cfg(test)]
     fn take_fail_next_purge() -> bool {
         FAIL_NEXT_PURGE
+            .try_with(|flag| flag.replace(false))
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_next_dealloc(fail: bool) {
+        let _ = FAIL_NEXT_DEALLOC.try_with(|flag| flag.set(fail));
+    }
+
+    #[cfg(test)]
+    fn take_fail_next_dealloc() -> bool {
+        FAIL_NEXT_DEALLOC
+            .try_with(|flag| flag.replace(false))
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fail_next_reactivate(fail: bool) {
+        let _ = FAIL_NEXT_REACTIVATE.try_with(|flag| flag.set(fail));
+    }
+
+    #[cfg(test)]
+    fn take_fail_next_reactivate() -> bool {
+        FAIL_NEXT_REACTIVATE
             .try_with(|flag| flag.replace(false))
             .unwrap_or(false)
     }
@@ -1171,17 +1249,44 @@ mod arena {
         }
 
         /// Reactivate a previously purged standby mapping before exposing any slot for I/O.
-        pub(super) fn reactivate(&self) {
+        /// Returns `true` only when the mapping is in [`PurgeState::Active`]; on OS refusal,
+        /// preserves the prior purge state and returns `false`.
+        #[must_use]
+        pub(super) fn reactivate(&self) -> bool {
             let mut state = self.purge_state.lock();
-            *state = os_reactivate(self.base, self.len, *state);
+            #[cfg(test)]
+            if !matches!(*state, PurgeState::Active) && take_fail_next_reactivate() {
+                return false;
+            }
+            let (next_state, ok) = os_reactivate(self.base, self.len, *state);
+            *state = next_state;
+            ok
+        }
+
+        #[cfg(test)]
+        pub(super) fn purge_state(&self) -> PurgeState {
+            *self.purge_state.lock()
         }
     }
 
     impl Drop for Mapping {
         fn drop(&mut self) {
-            os_dealloc(self.base, self.len);
-            self.budget.release(self.len);
+            if release_mapping(self.base, self.len) {
+                self.budget.release(self.len);
+            }
         }
+    }
+
+    #[must_use]
+    fn release_mapping(ptr: NonNull<u8>, len: usize) -> bool {
+        #[cfg(test)]
+        if take_fail_next_dealloc() {
+            // Release the underlying test mapping so unit tests and Miri never leak VM, while
+            // reporting OS release refusal so `Mapping::drop` retains the budget charge.
+            let _released = os_dealloc(ptr, len);
+            return false;
+        }
+        os_dealloc(ptr, len)
     }
 
     #[cfg(all(unix, not(miri)))]
@@ -1208,7 +1313,8 @@ mod arena {
     }
 
     #[cfg(all(unix, not(miri)))]
-    fn os_dealloc(ptr: NonNull<u8>, len: usize) {
+    #[must_use]
+    fn os_dealloc(ptr: NonNull<u8>, len: usize) -> bool {
         use std::ffi::c_void;
 
         // SAFETY: `ptr..ptr+len` is a live mapping returned by `os_alloc(len)` and `Mapping::drop`
@@ -1216,6 +1322,9 @@ mod arena {
         let result = unsafe { libc::munmap(ptr.as_ptr().cast::<c_void>(), len) };
         if result != 0 {
             tracing::warn!("munmap({len}) failed: {}", std::io::Error::last_os_error());
+            false
+        } else {
+            true
         }
     }
 
@@ -1232,7 +1341,7 @@ mod arena {
                 libc::madvise(ptr.as_ptr().cast::<c_void>(), len, libc::MADV_FREE_REUSABLE)
             };
             if rc == 0 {
-                (PurgeState::Reclaimed, PurgeOutcome::Reclaimed)
+                (PurgeState::Reusable, PurgeOutcome::Reclaimed)
             } else {
                 tracing::debug!(
                     "madvise(MADV_FREE_REUSABLE, {len}) failed: {}",
@@ -1260,30 +1369,38 @@ mod arena {
     }
 
     #[cfg(all(unix, not(miri)))]
-    fn os_reactivate(ptr: NonNull<u8>, len: usize, state: PurgeState) -> PurgeState {
+    fn os_reactivate(ptr: NonNull<u8>, len: usize, state: PurgeState) -> (PurgeState, bool) {
         #[cfg(target_vendor = "apple")]
         {
             use std::ffi::c_void;
 
-            if matches!(state, PurgeState::Reclaimed) {
+            apple_reactivate_transition(state, || {
                 // SAFETY: `ptr..ptr+len` is an OS-page-aligned mapping owned exclusively by the
                 // caller; `MADV_FREE_REUSE` pairs with `MADV_FREE_REUSABLE`.
                 let rc = unsafe {
                     libc::madvise(ptr.as_ptr().cast::<c_void>(), len, libc::MADV_FREE_REUSE)
                 };
-                if rc != 0 {
+                if rc == 0 {
+                    true
+                } else {
                     tracing::debug!(
                         "madvise(MADV_FREE_REUSE, {len}) failed: {}",
                         std::io::Error::last_os_error()
                     );
+                    false
                 }
-            }
-            PurgeState::Active
+            })
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            let _ = (ptr, len, state);
-            PurgeState::Active
+            let _ = (ptr, len);
+            match state {
+                PurgeState::Active | PurgeState::Reclaimed => (PurgeState::Active, true),
+                #[cfg(test)]
+                PurgeState::Reusable => (PurgeState::Reusable, false),
+                #[cfg(test)]
+                PurgeState::Reset => (PurgeState::Reset, false),
+            }
         }
     }
 
@@ -1314,7 +1431,8 @@ mod arena {
     }
 
     #[cfg(all(windows, not(miri)))]
-    fn os_dealloc(ptr: NonNull<u8>, _len: usize) {
+    #[must_use]
+    fn os_dealloc(ptr: NonNull<u8>, _len: usize) -> bool {
         use std::ffi::c_void;
         use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
 
@@ -1323,6 +1441,9 @@ mod arena {
         let ok = unsafe { VirtualFree(ptr.as_ptr().cast::<c_void>(), 0, MEM_RELEASE) };
         if ok == 0 {
             tracing::warn!("VirtualFree failed: {}", std::io::Error::last_os_error());
+            false
+        } else {
+            true
         }
     }
 
@@ -1366,7 +1487,7 @@ mod arena {
     }
 
     #[cfg(all(windows, not(miri)))]
-    fn os_reactivate(ptr: NonNull<u8>, len: usize, state: PurgeState) -> PurgeState {
+    fn os_reactivate(ptr: NonNull<u8>, len: usize, state: PurgeState) -> (PurgeState, bool) {
         use std::ffi::c_void;
         use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_RESET_UNDO, PAGE_READWRITE};
 
@@ -1386,6 +1507,9 @@ mod arena {
                     "VirtualAlloc(MEM_RESET_UNDO, {len}) returned null: {}",
                     std::io::Error::last_os_error()
                 );
+                false
+            } else {
+                true
             }
         })
     }
@@ -1399,11 +1523,15 @@ mod arena {
     }
 
     #[cfg(any(not(any(unix, windows)), miri))]
-    fn os_dealloc(ptr: NonNull<u8>, len: usize) {
+    #[must_use]
+    fn os_dealloc(ptr: NonNull<u8>, len: usize) -> bool {
         if let Ok(layout) = std::alloc::Layout::from_size_align(len, std::mem::align_of::<u8>()) {
             // SAFETY: `ptr` and `layout` match the original `os_alloc(len)` call and no live
             // references remain.
             unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
+            true
+        } else {
+            false
         }
     }
 
@@ -1413,8 +1541,14 @@ mod arena {
     }
 
     #[cfg(any(not(any(unix, windows)), miri))]
-    fn os_reactivate(_ptr: NonNull<u8>, _len: usize, _state: PurgeState) -> PurgeState {
-        PurgeState::Active
+    fn os_reactivate(_ptr: NonNull<u8>, _len: usize, state: PurgeState) -> (PurgeState, bool) {
+        match state {
+            PurgeState::Active | PurgeState::Reclaimed => (PurgeState::Active, true),
+            #[cfg(test)]
+            PurgeState::Reusable => (PurgeState::Reusable, false),
+            #[cfg(test)]
+            PurgeState::Reset => (PurgeState::Reset, false),
+        }
     }
 }
 
@@ -2178,8 +2312,8 @@ mod shuttle_tests {
         );
     }
 
-    /// Test the race between `ArenaBuffer::drop` releasing a slot while the owning `BufferPool`
-    /// and its `SlabClass` are being dropped concurrently.
+    /// Test concurrent slot recycling via `ArenaBuffer::drop` while another thread drops a
+    /// cloned `Arc<BufferPool>` handle and a third thread allocates from the still-live pool.
     #[test]
     fn shuttle_weak_reference_upgrade_during_drop() {
         shuttle::check_random(
@@ -3673,6 +3807,36 @@ mod slab_pool_tests {
         }
     }
 
+    struct FailNextDeallocGuard;
+
+    impl FailNextDeallocGuard {
+        fn arm() -> Self {
+            arena::set_fail_next_dealloc(true);
+            Self
+        }
+    }
+
+    impl Drop for FailNextDeallocGuard {
+        fn drop(&mut self) {
+            arena::set_fail_next_dealloc(false);
+        }
+    }
+
+    struct FailNextReactivateGuard;
+
+    impl FailNextReactivateGuard {
+        fn arm() -> Self {
+            arena::set_fail_next_reactivate(true);
+            Self
+        }
+    }
+
+    impl Drop for FailNextReactivateGuard {
+        fn drop(&mut self) {
+            arena::set_fail_next_reactivate(false);
+        }
+    }
+
     struct OsPageSizeOverrideGuard;
 
     impl OsPageSizeOverrideGuard {
@@ -3748,29 +3912,54 @@ mod slab_pool_tests {
         assert!(!reset_called);
 
         let mut undo_calls = 0usize;
-        let next = arena::windows_reactivate_transition(state, || undo_calls += 1);
+        let (next, ok) = arena::windows_reactivate_transition(state, || {
+            undo_calls += 1;
+            true
+        });
+        assert!(ok);
         assert_eq!(next, arena::PurgeState::Active);
         assert_eq!(
             undo_calls, 0,
             "MEM_RESET_UNDO must never be called after DiscardVirtualMemory"
         );
 
-        // 2. DiscardVirtualMemory fails, MEM_RESET succeeds -> Reset; reactivation calls
-        //    MEM_RESET_UNDO strictly once and transitions back to Active.
+        // 2. DiscardVirtualMemory fails, MEM_RESET succeeds -> Reset; refused MEM_RESET_UNDO
+        //    preserves Reset and returns false, while successful MEM_RESET_UNDO transitions back
+        //    to Active strictly once.
         let (state, outcome) =
             arena::windows_purge_transition(arena::PurgeState::Active, false, || true);
         assert_eq!(outcome, arena::PurgeOutcome::Reset);
         assert!(outcome.succeeded());
         assert_eq!(state, arena::PurgeState::Reset);
 
-        let next = arena::windows_reactivate_transition(state, || undo_calls += 1);
-        assert_eq!(next, arena::PurgeState::Active);
-        assert_eq!(undo_calls, 1, "MEM_RESET_UNDO must pair with MEM_RESET");
+        let (failed_state, failed_ok) = arena::windows_reactivate_transition(state, || {
+            undo_calls += 1;
+            false
+        });
+        assert!(!failed_ok);
+        assert_eq!(
+            failed_state,
+            arena::PurgeState::Reset,
+            "refused MEM_RESET_UNDO must preserve PurgeState::Reset"
+        );
+        assert_eq!(undo_calls, 1);
 
-        let repeated = arena::windows_reactivate_transition(next, || undo_calls += 1);
+        let (next, ok) = arena::windows_reactivate_transition(failed_state, || {
+            undo_calls += 1;
+            true
+        });
+        assert!(ok);
+        assert_eq!(next, arena::PurgeState::Active);
+        assert_eq!(undo_calls, 2, "MEM_RESET_UNDO must pair with MEM_RESET");
+
+        let (repeated, repeated_ok) = arena::windows_reactivate_transition(next, || {
+            undo_calls += 1;
+            true
+        });
+        assert!(repeated_ok);
         assert_eq!(repeated, arena::PurgeState::Active);
         assert_eq!(
-            undo_calls, 1,
+            undo_calls, 2,
             "already-active slab must not repeat MEM_RESET_UNDO"
         );
 
@@ -3781,9 +3970,13 @@ mod slab_pool_tests {
         assert!(!outcome.succeeded());
         assert_eq!(state, arena::PurgeState::Active);
 
-        let next = arena::windows_reactivate_transition(state, || undo_calls += 1);
+        let (next, ok) = arena::windows_reactivate_transition(state, || {
+            undo_calls += 1;
+            true
+        });
+        assert!(ok);
         assert_eq!(next, arena::PurgeState::Active);
-        assert_eq!(undo_calls, 1);
+        assert_eq!(undo_calls, 2);
     }
 
     /// G1 + no-picked-constants: when the host OS page size is unavailable, dynamic slab mapping
@@ -3888,5 +4081,236 @@ mod slab_pool_tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// G1 + no-hidden-flow-control: `Mapping::drop` refunds `MappedBudget` only when OS unmap
+    /// succeeds; when OS release is refused, `mapped_bytes()` retains the still-mapped charge and
+    /// enforces budget ceilings against it.
+    #[test]
+    fn g1_release_refusal_keeps_mapped_bytes_charged_until_release_succeeds() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let host_page = os_page_size().expect("supported test host must report OS page size");
+        let one_slab = dynamic_slab_mapped_len(4096, host_page).unwrap();
+
+        // Refused release keeps mapped_bytes charged and counts against the budget ceiling.
+        let pool = BufferPool::begin_init_capped(&io, BufferPool::TEST_ARENA_SIZE, 2 * one_slab);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        let first: Vec<Buffer> = (0..DYNAMIC_SLAB_SLOTS).map(|_| pool.get_page()).collect();
+        let second = pool.get_page();
+        assert_eq!(pool.page_slab_counts(), (2, 0));
+        assert_eq!(pool.mapped_bytes(), 2 * one_slab);
+
+        drop(first);
+        assert_eq!(pool.page_slab_counts(), (1, 1));
+        assert_eq!(pool.mapped_bytes(), 2 * one_slab);
+
+        {
+            let _fail_dealloc = FailNextDeallocGuard::arm();
+            drop(second);
+        }
+        assert_eq!(pool.page_slab_counts(), (0, 1));
+        assert_eq!(
+            pool.mapped_bytes(),
+            2 * one_slab,
+            "refused OS release must keep the still-mapped slab charged in MappedBudget"
+        );
+
+        // Standby can still serve 64 slots, but the 65th slot must not map past the 2-slab cap.
+        let reused: Vec<Buffer> = (0..DYNAMIC_SLAB_SLOTS).map(|_| pool.get_page()).collect();
+        assert!(reused.iter().all(|b| b.is_pooled() && !b.is_heap()));
+        let overflow = pool.get_page();
+        assert!(
+            !overflow.is_pooled() && overflow.is_heap(),
+            "budget must still count the un-released slab and refuse a third mapping"
+        );
+        drop(overflow);
+        drop(reused);
+        let budget = Arc::clone(&pool.budget);
+        drop(pool);
+        assert_eq!(
+            budget.mapped_bytes(),
+            one_slab,
+            "cleanly releasing standby refunds only the standby slab, leaving the failed release charged"
+        );
+
+        // Successful release control refunds immediately.
+        let ok_pool = BufferPool::begin_init_capped(&io, BufferPool::TEST_ARENA_SIZE, 2 * one_slab);
+        ok_pool.finalize_with_page_size(4096).unwrap();
+        let ok_first: Vec<Buffer> = (0..DYNAMIC_SLAB_SLOTS)
+            .map(|_| ok_pool.get_page())
+            .collect();
+        let ok_second = ok_pool.get_page();
+        assert_eq!(ok_pool.mapped_bytes(), 2 * one_slab);
+        drop(ok_first);
+        drop(ok_second);
+        assert_eq!(ok_pool.page_slab_counts(), (0, 1));
+        assert_eq!(
+            ok_pool.mapped_bytes(),
+            one_slab,
+            "successful OS release must refund the released slab"
+        );
+        let ok_budget = Arc::clone(&ok_pool.budget);
+        drop(ok_pool);
+        assert_eq!(ok_budget.mapped_bytes(), 0);
+    }
+
+    /// G1 + no-implicit-states: when OS reactivation of a purged standby slab is refused,
+    /// `SlabClass::alloc` retires and unmaps the refused standby immediately instead of reissuing
+    /// it, serving the caller from a fresh slab or falling back cleanly to a temporary buffer.
+    #[test]
+    fn g1_reactivation_refusal_retires_standby_and_serves_fresh_slab_or_fallback() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let host_page = os_page_size().expect("supported test host must report OS page size");
+        let one_slab = dynamic_slab_mapped_len(4096, host_page).unwrap();
+
+        // Tight 1-slab cap proves the refused standby is dropped and refunded before mapping the
+        // replacement slab.
+        let pool = BufferPool::begin_init_capped(&io, BufferPool::TEST_ARENA_SIZE, one_slab);
+        pool.finalize_with_page_size(4096).unwrap();
+
+        let first = pool.get_page();
+        assert!(first.is_pooled() && !first.is_heap());
+        first.as_mut_slice().fill(0xA5);
+        drop(first);
+        assert_eq!(pool.page_slab_counts(), (0, 1));
+        assert_eq!(pool.page_standby_counters(), (1, 0));
+        assert_eq!(pool.mapped_bytes(), one_slab);
+
+        let second = {
+            let _fail_reactivate = FailNextReactivateGuard::arm();
+            pool.get_page()
+        };
+        assert!(
+            second.is_pooled() && !second.is_heap(),
+            "refused standby must be dropped before mapping a fresh replacement slab"
+        );
+        assert_eq!(pool.page_slab_counts(), (1, 0));
+        assert_eq!(
+            pool.page_standby_counters(),
+            (1, 0),
+            "refused reactivation must not count as a standby reactivation"
+        );
+        assert_eq!(pool.mapped_bytes(), one_slab);
+        assert!(
+            second.as_slice().iter().all(|&b| b == 0),
+            "fresh replacement mapping must be zero-filled rather than reissuing the old slab"
+        );
+        fill_sentinel(second.as_mut_slice(), 42);
+        verify_sentinel(second.as_slice(), 42);
+        drop(second);
+
+        assert_eq!(pool.page_slab_counts(), (0, 1));
+        assert_eq!(pool.page_standby_counters(), (2, 0));
+
+        // Subsequent normal allocation reactivates the healthy standby slab.
+        let third = pool.get_page();
+        assert!(third.is_pooled() && !third.is_heap());
+        assert_eq!(pool.page_standby_counters(), (2, 1));
+        drop(third);
+        assert_eq!(pool.page_slab_counts(), (0, 1));
+
+        // When replacement growth also fails (OS page size unavailable), caller gets a clean heap
+        // fallback and the refused standby is dropped/unmapped (never left in standby).
+        std::thread::spawn(move || {
+            let fallback = {
+                let _fail_reactivate = FailNextReactivateGuard::arm();
+                let _unknown_page = OsPageSizeOverrideGuard::set(None);
+                pool.get_page()
+            };
+            assert!(!fallback.is_pooled() && fallback.is_heap());
+            assert_eq!(pool.page_slab_counts(), (0, 0));
+            assert_eq!(pool.mapped_bytes(), 0);
+            fill_sentinel(fallback.as_mut_slice(), 99);
+            verify_sentinel(fallback.as_slice(), 99);
+        })
+        .join()
+        .unwrap();
+
+        // When reactivation is refused AND dropping the refused standby also fails OS release,
+        // budget retains the refused standby charge and a 1-slab capped pool falls back to heap.
+        let capped = BufferPool::begin_init_capped(&io, BufferPool::TEST_ARENA_SIZE, one_slab);
+        capped.finalize_with_page_size(4096).unwrap();
+        drop(capped.get_page());
+        assert_eq!(capped.page_slab_counts(), (0, 1));
+        assert_eq!(capped.mapped_bytes(), one_slab);
+
+        let fallback = {
+            let _fail_reactivate = FailNextReactivateGuard::arm();
+            let _fail_dealloc = FailNextDeallocGuard::arm();
+            capped.get_page()
+        };
+        assert!(!fallback.is_pooled() && fallback.is_heap());
+        assert_eq!(capped.page_slab_counts(), (0, 0));
+        assert_eq!(capped.mapped_bytes(), one_slab);
+
+        // Direct `Mapping::reactivate` preserves purged state on refusal and transitions to Active
+        // only on success.
+        let budget = Arc::new(MappedBudget::new(Some(one_slab)));
+        let mapping = arena::Mapping::alloc(one_slab, Arc::clone(&budget)).unwrap();
+        assert_eq!(mapping.purge_state(), arena::PurgeState::Active);
+        assert!(mapping.reactivate());
+        assert!(mapping.purge().succeeded());
+        let purged_state = mapping.purge_state();
+        #[cfg(all(unix, target_vendor = "apple", not(miri)))]
+        assert_eq!(purged_state, arena::PurgeState::Reusable);
+        #[cfg(all(windows, not(miri)))]
+        assert!(matches!(
+            purged_state,
+            arena::PurgeState::Reclaimed | arena::PurgeState::Reset
+        ));
+        #[cfg(not(any(all(unix, target_vendor = "apple", not(miri)), all(windows, not(miri)))))]
+        assert_eq!(purged_state, arena::PurgeState::Reclaimed);
+
+        {
+            let _fail_reactivate = FailNextReactivateGuard::arm();
+            assert!(!mapping.reactivate());
+        }
+        assert_eq!(
+            mapping.purge_state(),
+            purged_state,
+            "refused Mapping::reactivate must not falsely mark the mapping Active"
+        );
+        assert!(mapping.reactivate());
+        assert_eq!(mapping.purge_state(), arena::PurgeState::Active);
+        drop(mapping);
+        assert_eq!(budget.mapped_bytes(), 0);
+
+        // Pure Apple reactivation transition: refusal keeps `Reusable`, success moves to `Active`,
+        // and `Active`/`Reclaimed` require no `MADV_FREE_REUSE` syscall.
+        let mut reuse_calls = 0usize;
+        assert_eq!(
+            arena::apple_reactivate_transition(arena::PurgeState::Active, || {
+                reuse_calls += 1;
+                true
+            }),
+            (arena::PurgeState::Active, true)
+        );
+        assert_eq!(
+            arena::apple_reactivate_transition(arena::PurgeState::Reclaimed, || {
+                reuse_calls += 1;
+                true
+            }),
+            (arena::PurgeState::Active, true)
+        );
+        assert_eq!(reuse_calls, 0);
+
+        assert_eq!(
+            arena::apple_reactivate_transition(arena::PurgeState::Reusable, || {
+                reuse_calls += 1;
+                false
+            }),
+            (arena::PurgeState::Reusable, false)
+        );
+        assert_eq!(reuse_calls, 1);
+
+        assert_eq!(
+            arena::apple_reactivate_transition(arena::PurgeState::Reusable, || {
+                reuse_calls += 1;
+                true
+            }),
+            (arena::PurgeState::Active, true)
+        );
+        assert_eq!(reuse_calls, 2);
     }
 }
