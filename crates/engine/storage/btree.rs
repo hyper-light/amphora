@@ -1039,6 +1039,10 @@ pub struct BTreeCursor {
     /// itself into the registry). Direct BTreeCursor::new callers (tests,
     /// internal utilities) bypass that path; their Drop skips unregister.
     did_register: crate::sync::atomic::AtomicBool,
+    /// Set by `try_save_position_for_external_balance` and cleared on root descent
+    /// or `invalidate_btree_cache`, disabling current-leaf fast paths without
+    /// discarding a `SeekResult::TryAdvance` stack before the caller advances.
+    external_balance_invalidated_fast_seek: bool,
     #[cfg(any(test, injected_yields))]
     yield_injector: Option<Arc<dyn crate::mvcc::yield_points::YieldInjector>>,
     #[cfg(any(test, injected_yields))]
@@ -1340,6 +1344,7 @@ impl BTreeCursor {
             has_peers: crate::sync::atomic::AtomicBool::new(false),
             peers_epoch: crate::sync::atomic::AtomicU64::new(0),
             did_register: crate::sync::atomic::AtomicBool::new(false),
+            external_balance_invalidated_fast_seek: false,
             #[cfg(any(test, injected_yields))]
             yield_injector: None,
             #[cfg(any(test, injected_yields))]
@@ -1733,6 +1738,7 @@ impl BTreeCursor {
                 EmptyTableState::ReadPage { page } => {
                     turso_assert!(page.is_loaded(), "page should be loaded");
                     let cell_count = page.get_contents().cell_count();
+                    self.is_empty_table_state = EmptyTableState::Start;
                     break Ok(IOResult::Done(cell_count == 0));
                 }
             }
@@ -2252,14 +2258,26 @@ impl BTreeCursor {
         // The stack still holds the pinned root page from the last descent
         // unless the cursor was invalidated, which clears the stack. Keep it
         // and drop the pages below it, like SQLite's moveToRoot, instead of
-        // going through the page cache again.
-        if self.stack.holds_root(self.root_page) {
+        // going through the page cache again. Unregistered cursors do not
+        // receive rollback invalidations, so verify the cached root matches
+        // the live pager cache before reusing it.
+        if self.stack.holds_root(self.root_page)
+            && (self.is_registered_with_pager()
+                || self
+                    .stack
+                    .stack
+                    .first()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|root| self.page_matches_live_cache(root)))
+        {
             self.stack.pop_to_root();
+            self.external_balance_invalidated_fast_seek = false;
             return Ok(IOResult::Done(None));
         }
         let (mem_page, c) = return_if_io!(self.read_page(self.root_page));
         self.stack.clear();
         self.stack.push(mem_page)?;
+        self.external_balance_invalidated_fast_seek = false;
         Ok(IOResult::Done(c))
     }
 
@@ -3280,6 +3298,68 @@ impl BTreeCursor {
         Ok(result)
     }
 
+    #[inline]
+    fn is_registered_with_pager(&self) -> bool {
+        self.did_register
+            .load(crate::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn page_matches_live_cache(&self, page: &PageRef) -> bool {
+        if !page.is_loaded() || page.is_locked() {
+            return false;
+        }
+        matches!(
+            self.pager.cache_get(page.get().id()),
+            Ok(Some(cached)) if Arc::ptr_eq(&cached, page)
+        )
+    }
+
+    fn stack_pages_match_live_cache(&self, depth: usize) -> bool {
+        let Some(levels) = depth.checked_add(1) else {
+            return false;
+        };
+        let Some(slice) = self.stack.stack.get(..levels) else {
+            return false;
+        };
+        for slot in slice {
+            let Some(page) = slot.as_ref() else {
+                return false;
+            };
+            if !self.page_matches_live_cache(page) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn is_idle_for_leaf_fast_path(&self) -> bool {
+        self.valid_state == CursorValidState::Valid
+            && !self.external_balance_invalidated_fast_seek
+            && !self.null_flag
+            && !self.going_upwards
+            && matches!(self.state, CursorState::None)
+            && matches!(self.balance_state.sub_state, BalanceSubState::Start)
+            && self.balance_state.balance_info.is_none()
+            && self.balance_state.sibling_load_group.is_none()
+            && matches!(self.overflow_state, OverflowState::Start)
+            && matches!(self.seek_state, CursorSeekState::Start)
+            && self.read_overflow_state.is_none()
+            && matches!(self.is_empty_table_state, EmptyTableState::Start)
+            && matches!(self.move_to_right_state.0, MoveToRightState::Start)
+            && matches!(self.seek_to_last_state, SeekToLastState::Start)
+            && matches!(self.rewind_state, RewindState::Start)
+            && matches!(self.advance_state, AdvanceState::Start)
+            && matches!(self.count_state, CountState::Start | CountState::Finish)
+            && matches!(self.seek_end_state, SeekEndState::Start)
+            && matches!(self.move_to_state, MoveToState::Start)
+            && self.stood.is_none()
+            && self.redescent.is_none()
+            && self.iteration_pending_descent.is_none()
+            && self.pending_peer_save.is_none()
+    }
+
     #[inline(never)]
     fn try_start_seek_on_current_index_leaf(
         &mut self,
@@ -3287,13 +3367,7 @@ impl BTreeCursor {
         record_comparer: RecordCompare,
         key_values: &[ValueRef<'_>],
     ) -> Result<CurrentIndexLeafSeek> {
-        if self.valid_state != CursorValidState::Valid
-            || !matches!(self.state, CursorState::None)
-            || !matches!(self.move_to_state, MoveToState::Start)
-            || self.going_upwards
-            || self.stood.is_some()
-            || self.redescent.is_some()
-            || self.iteration_pending_descent.is_some()
+        if !self.is_idle_for_leaf_fast_path()
             || !self.stack.holds_root(self.root_page)
             || key_values.is_empty()
         {
@@ -3302,6 +3376,10 @@ impl BTreeCursor {
         let Ok(depth) = usize::try_from(self.stack.current_page) else {
             return Ok(CurrentIndexLeafSeek::SearchFromRoot);
         };
+        if !self.is_registered_with_pager() && !self.stack_pages_match_live_cache(depth) {
+            self.invalidate_btree_cache();
+            return Ok(CurrentIndexLeafSeek::SearchFromRoot);
+        }
 
         let (seek, cell_count_i32, last_idx_isize) = {
             let Some(index_info) = self.index_info.as_ref() else {
@@ -3310,7 +3388,7 @@ impl BTreeCursor {
             let Some(leaf_page) = self.stack.stack.get(depth).and_then(Option::as_ref) else {
                 return Ok(CurrentIndexLeafSeek::SearchFromRoot);
             };
-            if !leaf_page.is_loaded() {
+            if !leaf_page.is_loaded() || leaf_page.is_locked() {
                 return Ok(CurrentIndexLeafSeek::SearchFromRoot);
             }
             let contents = leaf_page.get_contents();
@@ -3425,7 +3503,8 @@ impl BTreeCursor {
             let Some(child) = self.stack.stack.get(next_level).and_then(Option::as_ref) else {
                 return false;
             };
-            if !parent.is_loaded() || !child.is_loaded() {
+            if !parent.is_loaded() || parent.is_locked() || !child.is_loaded() || child.is_locked()
+            {
                 return false;
             }
             let parent_contents = parent.get_contents();
@@ -3480,7 +3559,8 @@ impl BTreeCursor {
             let Some(child) = self.stack.stack.get(next_level).and_then(Option::as_ref) else {
                 return false;
             };
-            if !parent.is_loaded() || !child.is_loaded() {
+            if !parent.is_loaded() || parent.is_locked() || !child.is_loaded() || child.is_locked()
+            {
                 return false;
             }
             let parent_contents = parent.get_contents();
@@ -7089,25 +7169,19 @@ impl BTreeCursor {
     /// that must fall back to a full traversal whenever the tree is empty, invalidated,
     /// mid-operation, on a non-rightmost leaf, or altered by a peer write/split.
     pub fn is_on_valid_rightmost_leaf(&self) -> bool {
-        if self.valid_state != CursorValidState::Valid
-            || !matches!(self.state, CursorState::None)
-            || !matches!(self.move_to_state, MoveToState::Start)
-            || !matches!(self.seek_state, CursorSeekState::Start)
-            || self.going_upwards
-            || self.stood.is_some()
-            || self.redescent.is_some()
-            || self.iteration_pending_descent.is_some()
-            || !self.stack.holds_root(self.root_page)
-        {
+        if !self.is_idle_for_leaf_fast_path() || !self.stack.holds_root(self.root_page) {
             return false;
         }
         let Ok(depth) = usize::try_from(self.stack.current_page) else {
             return false;
         };
+        if !self.is_registered_with_pager() && !self.stack_pages_match_live_cache(depth) {
+            return false;
+        }
         let Some(leaf_page) = self.stack.stack.get(depth).and_then(Option::as_ref) else {
             return false;
         };
-        if !leaf_page.is_loaded() {
+        if !leaf_page.is_loaded() || leaf_page.is_locked() {
             return false;
         }
         let leaf_contents = leaf_page.get_contents();
@@ -8381,6 +8455,7 @@ impl CursorTrait for BTreeCursor {
         self.move_to_right_state.1 = None;
         self.invalidate_count_cache();
         self.blob_cache.reset();
+        self.external_balance_invalidated_fast_seek = false;
     }
 
     fn note_external_row_write(&mut self, rowid: Option<i64>) {
@@ -8442,13 +8517,11 @@ impl CursorTrait for BTreeCursor {
         // Idempotent, so safe across IO re-entry into this function.
         self.move_to_right_state.1 = None;
         self.invalidate_count_cache();
+        self.external_balance_invalidated_fast_seek = true;
         if self.valid_state != CursorValidState::Valid || !self.has_record() {
-            // No live row position to save, but an unpositioned cursor can still hold a
-            // cached page stack from a prior seek or index insert. Drop it so a peer write
-            // or balance cannot leave stale pages or ancestor cell counts on the stack.
-            if self.valid_state == CursorValidState::Valid && self.stack.current_page >= 0 {
-                self.invalidate_btree_cache();
-            }
+            // Leave `self.stack` intact so a `SeekResult::TryAdvance` cursor can still
+            // complete its promised `next()`/`prev()`; `external_balance_invalidated_fast_seek`
+            // blocks current-leaf fast seeks and rightmost-leaf reuse until the next root descent.
             return Ok(IOResult::Done(SavePositionResult::Saved));
         }
         // A peer mid-Insert/Delete may not yet have reached its own
@@ -16509,6 +16582,140 @@ mod tests {
             SeekOp::LT,
         ];
 
+        fn test_memory_io() -> Arc<dyn IO> {
+            #[allow(clippy::arc_with_non_send_sync)]
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            io
+        }
+
+        struct DeferredReadIO {
+            inner: Arc<dyn IO>,
+            pending: Arc<crate::sync::Mutex<std::collections::VecDeque<(Completion, i32)>>>,
+        }
+
+        struct DeferredReadFile {
+            inner: Arc<dyn crate::io::File>,
+            pending: Arc<crate::sync::Mutex<std::collections::VecDeque<(Completion, i32)>>>,
+        }
+
+        impl DeferredReadIO {
+            fn into_io() -> Arc<dyn IO> {
+                Arc::new(Self {
+                    inner: test_memory_io(),
+                    pending: Arc::new(crate::sync::Mutex::new(std::collections::VecDeque::new())),
+                })
+            }
+        }
+
+        impl crate::io::Clock for DeferredReadIO {
+            fn current_time_monotonic(&self) -> crate::io::clock::MonotonicInstant {
+                self.inner.current_time_monotonic()
+            }
+
+            fn current_time_wall_clock(&self) -> crate::io::clock::WallClockInstant {
+                self.inner.current_time_wall_clock()
+            }
+        }
+
+        impl IO for DeferredReadIO {
+            fn open_file(
+                &self,
+                path: &str,
+                flags: OpenFlags,
+                direct: bool,
+            ) -> Result<Arc<dyn crate::io::File>> {
+                let inner = self.inner.open_file(path, flags, direct)?;
+                Ok(Arc::new(DeferredReadFile {
+                    inner,
+                    pending: Arc::clone(&self.pending),
+                }))
+            }
+
+            fn remove_file(&self, path: &str) -> Result<()> {
+                self.inner.remove_file(path)
+            }
+
+            fn step(&self) -> Result<()> {
+                let drained = {
+                    let mut pending = self.pending.lock();
+                    std::mem::take(&mut *pending)
+                };
+                for (completion, result) in drained {
+                    completion.complete(result);
+                }
+                self.inner.step()
+            }
+
+            fn registry_scope(&self) -> Option<crate::io::RegistryScope> {
+                self.inner.registry_scope()
+            }
+        }
+
+        impl crate::io::File for DeferredReadFile {
+            fn lock_file(&self, exclusive: bool) -> Result<()> {
+                self.inner.lock_file(exclusive)
+            }
+
+            fn unlock_file(&self) -> Result<()> {
+                self.inner.unlock_file()
+            }
+
+            fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+                let buf = c.as_read().buf_arc();
+                let bytes = Arc::new(crate::sync::atomic::AtomicI32::new(0));
+                let bytes_cb = Arc::clone(&bytes);
+                let inner_c = Completion::new_read(buf, move |res| {
+                    if let Ok((_, len)) = res {
+                        bytes_cb.store(len, crate::sync::atomic::Ordering::Relaxed);
+                    }
+                    None
+                });
+                drop(self.inner.pread(pos, inner_c)?);
+                self.pending.lock().push_back((
+                    c.clone(),
+                    bytes.load(crate::sync::atomic::Ordering::Relaxed),
+                ));
+                Ok(c)
+            }
+
+            fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
+                self.inner.pwrite(pos, buffer, c)
+            }
+
+            fn sync(
+                &self,
+                c: Completion,
+                sync_type: crate::io::FileSyncType,
+            ) -> Result<Completion> {
+                self.inner.sync(c, sync_type)
+            }
+
+            fn pwritev(
+                &self,
+                pos: u64,
+                buffers: Vec<Arc<Buffer>>,
+                c: Completion,
+            ) -> Result<Completion> {
+                self.inner.pwritev(pos, buffers, c)
+            }
+
+            fn size(&self) -> Result<u64> {
+                self.inner.size()
+            }
+
+            fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+                self.inner.truncate(len, c)
+            }
+
+            fn has_hole(&self, pos: usize, len: usize) -> Result<bool> {
+                self.inner.has_hole(pos, len)
+            }
+
+            fn punch_hole(&self, pos: usize, len: usize) -> Result<()> {
+                self.inner.punch_hole(pos, len)
+            }
+        }
+
         fn make_int_text_index(root_page: i64) -> Index {
             Index {
                 name: "idx_int_pad".to_string(),
@@ -17506,8 +17713,7 @@ mod tests {
 
             // Part B: End-to-end SQL monotonic inserts into UNIQUE & non-unique indexes with
             // PRAGMA integrity_check.
-            #[allow(clippy::arc_with_non_send_sync)]
-            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let io = test_memory_io();
             let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
             let conn = db.connect(ConnectOpts::new()).unwrap();
             conn.execute(
@@ -17906,6 +18112,526 @@ mod tests {
                 landed_on_interior,
                 "expected forward scan of multi-level index to visit an IndexInterior cell"
             );
+        }
+
+        #[test]
+        fn unregistered_backing_cursor_sees_savepoint_rollback_restored_maximum() {
+            use crate::index_method::{
+                backing_btree::BackingBtreeIndexMethod, BackingIndex, IndexMethod,
+                IndexMethodConfiguration, IndexMethodContext,
+            };
+
+            for &(count, removed, register) in &[
+                (64i64, 1i64, false),
+                (64i64, 1i64, true),
+                (10i64, 1i64, false),
+                (240i64, 1i64, false),
+                (240i64, 200i64, false),
+            ] {
+                let io = test_memory_io();
+                let db =
+                    Database::open_file(io.clone(), ":memory:", Arc::new(SqliteDialect)).unwrap();
+                let conn = db.connect(ConnectOpts::new()).unwrap();
+                conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)")
+                    .unwrap();
+                conn.execute("CREATE INDEX ix ON t(k, pad)").unwrap();
+                conn.execute("BEGIN").unwrap();
+                let pad = "x".repeat(120);
+                for k in 1..=count {
+                    conn.execute(format!("INSERT INTO t VALUES ({k}, {k}, '{pad}')"))
+                        .unwrap();
+                }
+                conn.execute("COMMIT").unwrap();
+
+                conn.execute("BEGIN").unwrap();
+                conn.execute("SAVEPOINT sp").unwrap();
+                conn.execute(format!("DELETE FROM t WHERE k > {}", count - removed))
+                    .unwrap();
+
+                let index = conn
+                    .with_schema_mut(|s| s.get_index("t", "ix").unwrap().clone())
+                    .unwrap();
+                let keys = IndexInfo::new_from_index(&index).unwrap().key_info;
+                let attachment = BackingBtreeIndexMethod
+                    .attach(&IndexMethodConfiguration {
+                        table_name: "t".into(),
+                        index_name: "ix".into(),
+                        columns: Default::default(),
+                        parameters: Default::default(),
+                    })
+                    .unwrap();
+                let ctx = IndexMethodContext::new(&conn, 0, &attachment.definition()).unwrap();
+                let store = ctx
+                    .backing_store(&BackingIndex::on_table(
+                        "t",
+                        "ix",
+                        vec!["k".into(), "pad".into()],
+                        keys.to_vec(),
+                    ))
+                    .unwrap()
+                    .unwrap();
+                let mut warm = store.open_cursor().unwrap();
+                if register {
+                    warm.register_with_pager();
+                }
+
+                io.block(|| warm.last()).unwrap();
+                assert!(
+                    warm.is_on_valid_rightmost_leaf(),
+                    "pre-rollback rightmost control (count={count}, register={register})"
+                );
+                let key = [Register::Value(Value::from_i64(count))];
+                let op = SeekOp::GE { eq_only: true };
+                assert_eq!(
+                    io.block(|| warm.seek_unpacked(&key, op)).unwrap(),
+                    SeekResult::NotFound
+                );
+
+                conn.execute("ROLLBACK TO sp").unwrap();
+                conn.execute("RELEASE sp").unwrap();
+                assert_eq!(query_single_i64(&conn, "SELECT max(k) FROM t"), count);
+
+                assert!(
+                    !warm.is_on_valid_rightmost_leaf(),
+                    "rolled-back stale leaf must not report valid rightmost (count={count}, register={register})"
+                );
+
+                let mut fresh = store.open_cursor().unwrap();
+                let expected = io.block(|| fresh.seek_unpacked(&key, op)).unwrap();
+                let actual = io.block(|| warm.seek_unpacked(&key, op)).unwrap();
+                assert_eq!(expected, SeekResult::Found);
+                assert_eq!(
+                    actual, expected,
+                    "restored maximum must be visible to existing backing cursor (count={count}, register={register})"
+                );
+
+                // After COMMIT + clear_page_cache(false), an unregistered cursor still holding old
+                // page refs must also report !is_on_valid_rightmost_leaf() and recover on seek.
+                conn.execute("COMMIT").unwrap();
+                conn.execute("BEGIN").unwrap();
+                conn.execute("SELECT id FROM t LIMIT 1").unwrap();
+                io.block(|| warm.last()).unwrap();
+                assert!(warm.is_on_valid_rightmost_leaf());
+                conn.get_pager().clear_page_cache(false);
+                assert!(
+                    !warm.is_on_valid_rightmost_leaf(),
+                    "cleared page cache must invalidate rightmost predicate (count={count}, register={register})"
+                );
+                assert_eq!(
+                    io.block(|| warm.seek_unpacked(&key, op)).unwrap(),
+                    SeekResult::Found
+                );
+                conn.execute("COMMIT").unwrap();
+            }
+        }
+
+        #[test]
+        fn registered_cursor_try_advance_survives_peer_insert_and_invalidates_fast_seek() {
+            use crate::index_method::{
+                backing_btree::BackingBtreeIndexMethod, BackingIndex, IndexMethod,
+                IndexMethodConfiguration, IndexMethodContext,
+            };
+
+            let count = 240i64;
+            let io = test_memory_io();
+            let db = Database::open_file(io.clone(), ":memory:", Arc::new(SqliteDialect)).unwrap();
+            let conn = db.connect(ConnectOpts::new()).unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)")
+                .unwrap();
+            conn.execute("CREATE INDEX ix ON t(k, pad)").unwrap();
+            conn.execute("BEGIN").unwrap();
+            let pad = "x".repeat(120);
+            for k in 1..=count {
+                conn.execute(format!("INSERT INTO t VALUES ({k}, {k}, '{pad}')"))
+                    .unwrap();
+            }
+            conn.execute("COMMIT").unwrap();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("SAVEPOINT sp").unwrap();
+
+            let index = conn
+                .with_schema_mut(|s| s.get_index("t", "ix").unwrap().clone())
+                .unwrap();
+            let keys = IndexInfo::new_from_index(&index).unwrap().key_info;
+            let attachment = BackingBtreeIndexMethod
+                .attach(&IndexMethodConfiguration {
+                    table_name: "t".into(),
+                    index_name: "ix".into(),
+                    columns: Default::default(),
+                    parameters: Default::default(),
+                })
+                .unwrap();
+            let ctx = IndexMethodContext::new(&conn, 0, &attachment.definition()).unwrap();
+            let store = ctx
+                .backing_store(&BackingIndex::on_table(
+                    "t",
+                    "ix",
+                    vec!["k".into(), "pad".into()],
+                    keys.to_vec(),
+                ))
+                .unwrap()
+                .unwrap();
+            let mut warm = store.open_cursor().unwrap();
+            warm.register_with_pager();
+
+            let mut checked_separator = false;
+            for k in 2..count {
+                let query = [Register::Value(Value::from_i64(k))];
+                let seek = io
+                    .block(|| warm.seek_unpacked(&query, SeekOp::GE { eq_only: true }))
+                    .unwrap();
+                if seek != SeekResult::TryAdvance || warm.has_record() {
+                    continue;
+                }
+                let mut control = store.open_cursor().unwrap();
+                assert_eq!(
+                    io.block(|| control.seek_unpacked(&query, SeekOp::GE { eq_only: true }))
+                        .unwrap(),
+                    SeekResult::TryAdvance
+                );
+                io.block(|| control.next()).unwrap();
+                assert!(control.has_record());
+
+                // Separate write in the same transaction triggers try_save_position_for_external_balance
+                // on the registered TryAdvance cursor.
+                conn.execute(format!("INSERT INTO t VALUES ({0}, {0}, 'x')", count + 1))
+                    .unwrap();
+                assert!(
+                    !warm.is_on_valid_rightmost_leaf(),
+                    "peer write must invalidate rightmost fast-path predicate"
+                );
+                io.block(|| warm.next()).unwrap();
+
+                let mut fresh = store.open_cursor().unwrap();
+                let res = io
+                    .block(|| fresh.seek_unpacked(&query, SeekOp::GE { eq_only: true }))
+                    .unwrap();
+                if res == SeekResult::TryAdvance {
+                    io.block(|| fresh.next()).unwrap();
+                }
+                let value_at = |record: &ImmutableRecord| {
+                    record.get_value(0).unwrap().to_owned().unwrap().to_string()
+                };
+                let read_first_col = |cursor: &mut dyn CursorTrait| -> Option<String> {
+                    loop {
+                        match cursor.record().unwrap() {
+                            IOResult::Done(row) => return row.map(value_at),
+                            IOResult::IO(wait) => wait.wait(io.as_ref()).unwrap(),
+                        }
+                    }
+                };
+                let fresh_key = read_first_col(fresh.as_mut());
+                let seen_key = read_first_col(warm.as_mut());
+                assert_eq!(fresh_key, Some(k.to_string()));
+                assert_eq!(
+                    seen_key, fresh_key,
+                    "resuming TryAdvance after peer insert must still find separator key {k}"
+                );
+
+                // Re-seek to the separator and force a rightmost-leaf split via multiple peer
+                // inserts while warm is in TryAdvance: next() must still find key `k`, and a
+                // subsequent seek must rebuild the stack cleanly.
+                let seek2 = io
+                    .block(|| warm.seek_unpacked(&query, SeekOp::GE { eq_only: true }))
+                    .unwrap();
+                if seek2 == SeekResult::TryAdvance && !warm.has_record() {
+                    for extra in (count + 2)..=(count + 45) {
+                        conn.execute(format!("INSERT INTO t VALUES ({extra}, {extra}, '{pad}')"))
+                            .unwrap();
+                    }
+                    assert!(
+                        !warm.is_on_valid_rightmost_leaf(),
+                        "peer split must invalidate rightmost predicate"
+                    );
+                    io.block(|| warm.next()).unwrap();
+                    assert_eq!(
+                        read_first_col(warm.as_mut()),
+                        Some(k.to_string()),
+                        "TryAdvance cursor must still find separator key {k} after peer split"
+                    );
+                    let max_query = [Register::Value(Value::from_i64(count + 45))];
+                    assert_eq!(
+                        io.block(|| warm.seek_unpacked(&max_query, SeekOp::GE { eq_only: true }))
+                            .unwrap(),
+                        SeekResult::Found
+                    );
+                    assert!(
+                        warm.is_on_valid_rightmost_leaf(),
+                        "fresh root descent must restore valid rightmost predicate"
+                    );
+                }
+
+                checked_separator = true;
+                break;
+            }
+            assert!(
+                checked_separator,
+                "fixture must contain at least one 0x02 interior separator key"
+            );
+        }
+
+        #[test]
+        fn is_on_valid_rightmost_leaf_returns_false_while_overflow_record_read_yields() {
+            use crate::index_method::{
+                backing_btree::BackingBtreeIndexMethod, IndexMethod, IndexMethodConfiguration,
+                IndexMethodContext,
+            };
+
+            let io = DeferredReadIO::into_io();
+            let db = Database::open_file(io.clone(), "cursor-fixture.db", Arc::new(SqliteDialect))
+                .unwrap();
+            let conn = db.connect(ConnectOpts::new()).unwrap();
+            conn.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, tag TEXT COLLATE NOCASE, pad TEXT)",
+            )
+            .unwrap();
+            conn.execute("CREATE INDEX ix ON t(k, tag DESC, pad)")
+                .unwrap();
+            conn.execute("BEGIN").unwrap();
+            for start in (1..=520).step_by(20) {
+                let rows = (start..start + 20)
+                    .map(|id| {
+                        let k = id / 4;
+                        let tag = if id % 5 == 0 {
+                            "NULL".to_string()
+                        } else if id % 2 == 0 {
+                            "'Beta'".to_string()
+                        } else {
+                            "'bETA'".to_string()
+                        };
+                        let pad = "p".repeat(if id % 31 == 0 || id == 520 { 5300 } else { 130 });
+                        format!("({id}, {k}, {tag}, '{pad}')")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conn.execute(format!("INSERT INTO t VALUES {rows}"))
+                    .unwrap();
+            }
+            conn.execute("COMMIT").unwrap();
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("SELECT id FROM t LIMIT 1").unwrap();
+
+            let attach = BackingBtreeIndexMethod
+                .attach(&IndexMethodConfiguration {
+                    table_name: "t".into(),
+                    index_name: "ix".into(),
+                    columns: Default::default(),
+                    parameters: Default::default(),
+                })
+                .unwrap();
+            let ctx = IndexMethodContext::new(&conn, 0, &attach.definition()).unwrap();
+            let pager = conn.get_pager();
+            let mut table = ctx.open_table_cursor("t").unwrap();
+            pager.clear_page_cache(false);
+
+            // Step last() across yields: predicate must stay false until last() finishes.
+            let mut last_yields = 0usize;
+            loop {
+                match table.last().unwrap() {
+                    IOResult::Done(()) => break,
+                    IOResult::IO(wait) => {
+                        last_yields += 1;
+                        assert!(
+                            !table.is_on_valid_rightmost_leaf(),
+                            "predicate returned true while last() was yielding (yield {last_yields})"
+                        );
+                        wait.wait(io.as_ref()).unwrap();
+                    }
+                }
+            }
+            assert!(last_yields > 0, "fixture must enter pending last() I/O");
+            assert!(
+                table.is_on_valid_rightmost_leaf(),
+                "idle positive control after last()"
+            );
+
+            // Step overflow record() across yields: predicate must return false on every yield
+            // and return true once record() completes.
+            let mut record_yields = 0usize;
+            loop {
+                match table.record().unwrap() {
+                    IOResult::Done(row) => {
+                        assert!(row.is_some());
+                        break;
+                    }
+                    IOResult::IO(wait) => {
+                        record_yields += 1;
+                        assert!(
+                            !table.is_on_valid_rightmost_leaf(),
+                            "rightmost predicate returned true while overflow record read was pending (yield {record_yields})"
+                        );
+                        wait.wait(io.as_ref()).unwrap();
+                    }
+                }
+            }
+            assert!(
+                record_yields > 0,
+                "fixture must enter pending overflow record I/O"
+            );
+            assert!(
+                table.is_on_valid_rightmost_leaf(),
+                "completed read positive control"
+            );
+
+            // Step seek_to_last(), seek_end(), and count() across yields after clear_page_cache:
+            // predicate must stay false on every yield, and CountState::Finish must not poison
+            // subsequent idle last() checks.
+            let mut seek_last_cur = ctx.open_table_cursor("t").unwrap();
+            pager.clear_page_cache(false);
+            let mut seek_last_yields = 0usize;
+            loop {
+                match seek_last_cur.seek_to_last().unwrap() {
+                    IOResult::Done(()) => break,
+                    IOResult::IO(wait) => {
+                        seek_last_yields += 1;
+                        assert!(
+                            !seek_last_cur.is_on_valid_rightmost_leaf(),
+                            "predicate returned true while seek_to_last() was yielding"
+                        );
+                        wait.wait(io.as_ref()).unwrap();
+                    }
+                }
+            }
+            assert!(seek_last_yields > 0);
+            assert!(seek_last_cur.is_on_valid_rightmost_leaf());
+
+            let mut seek_end_cur = ctx.open_table_cursor("t").unwrap();
+            pager.clear_page_cache(false);
+            let mut seek_end_yields = 0usize;
+            loop {
+                match seek_end_cur.seek_end().unwrap() {
+                    IOResult::Done(()) => break,
+                    IOResult::IO(wait) => {
+                        seek_end_yields += 1;
+                        assert!(
+                            !seek_end_cur.is_on_valid_rightmost_leaf(),
+                            "predicate returned true while seek_end() was yielding"
+                        );
+                        wait.wait(io.as_ref()).unwrap();
+                    }
+                }
+            }
+            assert!(seek_end_yields > 0);
+            assert!(seek_end_cur.is_on_valid_rightmost_leaf());
+
+            let mut count_cur = ctx.open_table_cursor("t").unwrap();
+            pager.clear_page_cache(false);
+            let mut count_yields = 0usize;
+            let row_count = loop {
+                match count_cur.count().unwrap() {
+                    IOResult::Done(n) => break n,
+                    IOResult::IO(wait) => {
+                        count_yields += 1;
+                        assert!(
+                            !count_cur.is_on_valid_rightmost_leaf(),
+                            "predicate returned true while count() was yielding"
+                        );
+                        wait.wait(io.as_ref()).unwrap();
+                    }
+                }
+            };
+            assert!(count_yields > 0);
+            assert_eq!(row_count, 520);
+            io.block(|| count_cur.last()).unwrap();
+            assert!(
+                count_cur.is_on_valid_rightmost_leaf(),
+                "completed CountState::Finish must not block idle rightmost predicate after last()"
+            );
+
+            // Also verify 3-phase SAVEPOINT / DELETE+UPDATE / ROLLBACK TO parity between reused
+            // backing cursors (both unregistered and registered) and fresh cursors with NULL,
+            // COLLATE NOCASE, DESC, overflow payloads, and all 6 SeekOps.
+            let index = conn
+                .with_schema_mut(|s| s.get_index("t", "ix").unwrap().clone())
+                .unwrap();
+            let info = IndexInfo::new_from_index(&index).unwrap();
+            let backing = ctx
+                .backing_store(&crate::index_method::BackingIndex::on_table(
+                    "t",
+                    "ix",
+                    vec!["k".into(), "tag".into(), "pad".into()],
+                    info.key_info.to_vec(),
+                ))
+                .unwrap()
+                .unwrap();
+            for register in [false, true] {
+                let mut warm = backing.open_cursor().unwrap();
+                if register {
+                    warm.register_with_pager();
+                }
+                let read_rowid = |cursor: &mut dyn CursorTrait| -> Option<String> {
+                    if !cursor.has_record() {
+                        return None;
+                    }
+                    loop {
+                        match cursor.record().unwrap() {
+                            IOResult::Done(row) => {
+                                return row.map(|r| {
+                                    r.get_value(3).unwrap().to_owned().unwrap().to_string()
+                                });
+                            }
+                            IOResult::IO(wait) => wait.wait(io.as_ref()).unwrap(),
+                        }
+                    }
+                };
+                for phase in 0..3usize {
+                    if phase == 1 {
+                        conn.execute("SAVEPOINT changes").unwrap();
+                        conn.execute("DELETE FROM t WHERE id % 4 != 1").unwrap();
+                        conn.execute("UPDATE t SET k = k + 20 WHERE id % 7 = 1")
+                            .unwrap();
+                    } else if phase == 2 {
+                        conn.execute("ROLLBACK TO changes").unwrap();
+                        conn.execute("RELEASE changes").unwrap();
+                    }
+                    for i in 0..96i64 {
+                        let group = (i / 4 * 17 + i % 4) % 139;
+                        let mut key = vec![Register::Value(Value::from_i64(group))];
+                        if i % 3 == 1 {
+                            key.push(Register::Value(Value::Null));
+                        } else if i % 3 == 2 {
+                            key.push(Register::Value(Value::from_text("Beta".to_string())));
+                        }
+                        let op = ALL_SEEK_OPS[(i as usize * 5 + phase) % ALL_SEEK_OPS.len()];
+                        let mut fresh = backing.open_cursor().unwrap();
+                        let mut traces = Vec::new();
+                        for cursor in [warm.as_mut(), fresh.as_mut()] {
+                            let raw = io.block(|| cursor.seek_unpacked(&key, op)).unwrap();
+                            if raw == SeekResult::TryAdvance {
+                                match op {
+                                    SeekOp::GE { .. } | SeekOp::GT => {
+                                        io.block(|| cursor.next()).unwrap()
+                                    }
+                                    SeekOp::LE { .. } | SeekOp::LT => {
+                                        io.block(|| cursor.prev()).unwrap()
+                                    }
+                                }
+                            }
+                            let mut trace = vec![read_rowid(cursor)];
+                            if trace[0].is_some() {
+                                for _ in 0..12 {
+                                    if (i % 2 == 0) == matches!(op, SeekOp::GE { .. } | SeekOp::GT)
+                                    {
+                                        io.block(|| cursor.next()).unwrap();
+                                    } else {
+                                        io.block(|| cursor.prev()).unwrap();
+                                    }
+                                    trace.push(read_rowid(cursor));
+                                    if trace.last() == Some(&None) {
+                                        break;
+                                    }
+                                }
+                            }
+                            traces.push(trace);
+                        }
+                        assert_eq!(
+                            traces[0], traces[1],
+                            "3-phase parity mismatch (register={register}, phase={phase}, i={i}, op={op:?})"
+                        );
+                    }
+                }
+            }
         }
     }
 }
