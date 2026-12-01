@@ -2828,6 +2828,20 @@ pub fn insn_to_row(
             0,
             format!("skipping({table}.{column}) = {kind:?}, build {build:?}, lists {lists:?}"),
         ),
+        Insn::BulkInsert { data } => (
+            "BulkInsert",
+            i64::try_from(data.table_cursor_id).unwrap_or(i64::MAX),
+            i64::try_from(data.indices.len()).unwrap_or(i64::MAX),
+            i64::try_from(data.child_fks.len()).unwrap_or(i64::MAX),
+            Value::build_text(data.table_name.clone()),
+            0,
+            format!(
+                "bulk insert into {} ({} indexes, {} fks)",
+                data.table_name,
+                data.indices.len(),
+                data.child_fks.len()
+            ),
+        ),
         Insn::TreePages {
             cursor_id,
             target_reg,

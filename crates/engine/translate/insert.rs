@@ -329,6 +329,26 @@ pub fn translate_insert(
     let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
     program.begin_write_on_database(database_id, schema_cookie)?;
 
+    if inserting_multiple_rows
+        && upsert_actions.is_empty()
+        && returning.is_empty()
+        && cdc_table.is_none()
+        && with_around_select.is_none()
+        && try_emit_bulk_insert(
+            program,
+            resolver,
+            &btree_table,
+            &columns,
+            &body,
+            on_conflict,
+            database_id,
+            connection,
+            is_mvcc,
+        )?
+    {
+        return Ok(());
+    }
+
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
             table: Table::BTree(
@@ -4506,4 +4526,155 @@ fn without_rowid_preflight(
         &replacements,
     )?;
     Ok(())
+}
+
+/// Fail-closed translator for plain multi-row `INSERT INTO t (...) VALUES (...), (...)`.
+/// Returns `Ok(true)` if the sorted-batch bulk-insert opcode was emitted, or `Ok(false)` without
+/// mutating `program` when the statement must fall back to the standard VDBE loop.
+#[allow(clippy::too_many_arguments)]
+fn try_emit_bulk_insert(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &Arc<BTreeTable>,
+    columns: &[ast::Name],
+    body: &InsertBody,
+    on_conflict: Option<ResolveType>,
+    database_id: usize,
+    connection: &Arc<Connection>,
+    is_mvcc: bool,
+) -> Result<bool> {
+    use crate::storage::bulk_insert::{
+        analyze_eligibility, emit_bulk_insert_program_body, eval_pure_constant_expr,
+        is_pure_bulk_value_expr, BulkBatchSource, BulkEligibility, BulkRowidInput, BulkValueSource,
+        FkCheckMode,
+    };
+
+    let InsertBody::Select(select, None) = body else {
+        return Ok(false);
+    };
+    if !select.body.compounds.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.with.is_some()
+    {
+        return Ok(false);
+    }
+    let OneSelect::Values(rows) = &select.body.select else {
+        return Ok(false);
+    };
+    if rows.len() < 2 {
+        return Ok(false);
+    }
+
+    let col_names: Vec<&str> = columns.iter().map(ast::Name::as_str).collect();
+    let is_subprogram = program.flags.is_subprogram() || program.trigger.is_some();
+    let has_other_temp = database_id != crate::TEMP_DB_ID && resolver.has_temp_database();
+    let eligibility = resolver.with_schema(database_id, |target_schema| {
+        if has_other_temp {
+            resolver.with_schema(crate::TEMP_DB_ID, |temp_schema| {
+                analyze_eligibility(
+                    table,
+                    target_schema,
+                    Some(temp_schema),
+                    database_id,
+                    connection,
+                    on_conflict,
+                    &col_names,
+                    false,
+                    is_subprogram,
+                )
+            })
+        } else {
+            analyze_eligibility(
+                table,
+                target_schema,
+                None,
+                database_id,
+                connection,
+                on_conflict,
+                &col_names,
+                false,
+                is_subprogram,
+            )
+        }
+    })?;
+    let BulkEligibility::Eligible(plan) = eligibility else {
+        return Ok(false);
+    };
+
+    // Pass 1 (read-only): validate arities and pureness of every cell before mutating `program`.
+    let rowid_in_idx = match &plan.rowid_input {
+        BulkRowidInput::ExplicitRowid { input_idx } => Some((*input_idx, false)),
+        BulkRowidInput::RowidAlias {
+            input_idx: Some(idx),
+            forbids_null,
+            ..
+        } => Some((*idx, *forbids_null)),
+        _ => None,
+    };
+    let mut mvcc_saw_explicit_rowid = false;
+    let mut mvcc_saw_nullable_rowid = false;
+
+    for row in rows {
+        if row.len() != plan.input_width {
+            return Ok(false);
+        }
+        for expr in row {
+            if !is_pure_bulk_value_expr(expr) {
+                return Ok(false);
+            }
+        }
+        if is_mvcc {
+            if let Some((idx, forbids_null)) = rowid_in_idx {
+                if !forbids_null {
+                    if let Some(expr) = row.get(idx) {
+                        match expr.as_ref() {
+                            Expr::Variable(_) => mvcc_saw_nullable_rowid = true,
+                            other => match eval_pure_constant_expr(other) {
+                                Some(crate::Value::Null) => mvcc_saw_nullable_rowid = true,
+                                Some(_) => mvcc_saw_explicit_rowid = true,
+                                None => return Ok(false),
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if is_mvcc && mvcc_saw_explicit_rowid && mvcc_saw_nullable_rowid {
+        return Ok(false);
+    }
+
+    // Pass 2: materialize template cells and register bound variables in exact row-major order.
+    let total_cells = rows
+        .len()
+        .checked_mul(plan.input_width)
+        .ok_or(LimboError::OutOfMemory)?;
+    let mut cells = Vec::new();
+    cells
+        .try_reserve_exact(total_cells)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    for row in rows {
+        for expr in row {
+            let cell = match expr.as_ref() {
+                Expr::Variable(var) => BulkValueSource::Param(program.register_variable(var)),
+                other => {
+                    let Some(val) = eval_pure_constant_expr(other) else {
+                        return Ok(false);
+                    };
+                    BulkValueSource::Const(val)
+                }
+            };
+            cells.push(cell);
+        }
+    }
+
+    let row_width = plan.input_width;
+    emit_bulk_insert_program_body(
+        program,
+        plan,
+        BulkBatchSource::Template { row_width, cells },
+        FkCheckMode::PostBatch,
+    )?;
+    Ok(true)
 }

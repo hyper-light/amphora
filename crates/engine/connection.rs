@@ -972,6 +972,7 @@ impl Drop for Connection {
                 .n_connections
                 .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
         }
+        crate::storage::bulk_insert::clear_fast_path_runs(self.skipping_id());
     }
 }
 
@@ -2849,6 +2850,412 @@ impl Connection {
             remaining = &remaining[byte_offset_end..];
         }
         Ok(())
+    }
+
+    /// Number of sorted-batch bulk-insert fast-path executions completed on this connection.
+    pub fn bulk_insert_fast_path_runs(&self) -> u64 {
+        crate::storage::bulk_insert::fast_path_runs(self.skipping_id())
+    }
+
+    pub(crate) fn record_bulk_insert_fast_path_run(&self) {
+        crate::storage::bulk_insert::record_fast_path_run(self.skipping_id());
+    }
+
+    /// Inserts a typed batch of rows into `table` using the synchronous sorted-batch bulk-insert
+    /// engine when the table is eligible, or fails closed atomically to prepared-statement
+    /// execution inside a transaction/savepoint when ineligible (e.g., triggers, `WITHOUT ROWID`,
+    /// `AUTOINCREMENT`, `GENERATED`, `STRICT`, partial/expression indexes, self-referencing FKs).
+    #[instrument(skip_all, level = Level::DEBUG)]
+    #[amphora_engine_macros::trace_stack]
+    pub fn bulk_insert_rows<R: AsRef<[Value]>>(
+        self: &Arc<Connection>,
+        table: &str,
+        columns: Option<&[&str]>,
+        rows: &[R],
+        opts: crate::BulkInsertOpts,
+    ) -> Result<crate::BulkInsertOutcome> {
+        use crate::storage::bulk_insert::{
+            analyze_eligibility, emit_bulk_insert_program_body, BulkBatchSource, BulkEligibility,
+            BulkInsertOutcome, BulkRowidInput, DirectRows,
+        };
+        use crate::translate::planner::ROWID_STRS;
+        use crate::util::normalize_ident;
+        use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
+
+        if self.is_closed() {
+            return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+        if self.get_query_only() {
+            crate::bail_parse_error!("Cannot execute write statement in query_only mode");
+        }
+        self.maybe_update_schema();
+
+        let norm_table = normalize_ident(table);
+        let temp_schema: Option<Arc<Schema>> = self
+            .temp
+            .database
+            .read()
+            .as_ref()
+            .map(|t| t.db.schema.lock().clone());
+        let main_schema = self.schema.read().clone();
+
+        let (database_id, target_schema, resolved_table) = if let Some(ref ts) = temp_schema {
+            if let Some(tbl) = ts.get_table(&norm_table) {
+                (crate::TEMP_DB_ID, Arc::clone(ts), tbl)
+            } else if let Some(tbl) = main_schema.get_table(&norm_table) {
+                (crate::MAIN_DB_ID, Arc::clone(&main_schema), tbl)
+            } else {
+                crate::bail_parse_error!("no such table: {table}");
+            }
+        } else if let Some(tbl) = main_schema.get_table(&norm_table) {
+            (crate::MAIN_DB_ID, Arc::clone(&main_schema), tbl)
+        } else {
+            crate::bail_parse_error!("no such table: {table}");
+        };
+
+        if !self.is_nested_stmt()
+            && !self.is_mvcc_bootstrap_connection()
+            && !crate::schema::allow_user_dml(&norm_table)
+        {
+            crate::bail_parse_error!("table {table} may not be modified");
+        }
+        if target_schema.is_materialized_view(&norm_table) {
+            crate::bail_parse_error!("cannot modify materialized view {table}");
+        }
+
+        let col_slice: &[&str] = columns.unwrap_or(&[]);
+        let expected_width = if col_slice.is_empty() {
+            resolved_table
+                .columns()
+                .iter()
+                .filter(|c| !c.is_generated() && !c.dropped() && !c.hidden())
+                .count()
+        } else {
+            for col_name in col_slice {
+                let norm_col = normalize_ident(col_name);
+                if let Some((_, col)) = resolved_table.get_column_by_name(&norm_col) {
+                    col.ensure_not_generated("INSERT into", &norm_col)?;
+                } else if !ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&norm_col)) {
+                    crate::bail_parse_error!(
+                        "table {} has no column named {norm_col}",
+                        resolved_table.get_name()
+                    );
+                }
+            }
+            col_slice.len()
+        };
+
+        for row in rows {
+            let slice = row.as_ref();
+            if slice.len() != expected_width {
+                crate::bail_parse_error!(
+                    "table {} has {expected_width} columns but {} values were supplied",
+                    resolved_table.get_name(),
+                    slice.len()
+                );
+            }
+        }
+
+        let cdc_active = self.get_capture_data_changes_info().is_some();
+        let is_mvcc = self.mv_store_for_db(database_id).is_some();
+        let has_rowid = resolved_table.btree().is_some_and(|bt| bt.has_rowid);
+
+        let eligibility = if let Some(btree_table) = resolved_table.btree() {
+            let other_temp = if database_id == crate::TEMP_DB_ID {
+                None
+            } else {
+                temp_schema.as_deref()
+            };
+            analyze_eligibility(
+                &btree_table,
+                &target_schema,
+                other_temp,
+                database_id,
+                self,
+                None,
+                col_slice,
+                cdc_active,
+                false,
+            )?
+        } else {
+            BulkEligibility::Ineligible
+        };
+
+        // Check MVCC mixed explicit + NULL rowids before committing to fast path.
+        let plan_opt = match eligibility {
+            BulkEligibility::Eligible(plan) => {
+                let mixed_mvcc = is_mvcc && {
+                    let rowid_in_idx = match &plan.rowid_input {
+                        BulkRowidInput::ExplicitRowid { input_idx } => Some((*input_idx, false)),
+                        BulkRowidInput::RowidAlias {
+                            input_idx: Some(idx),
+                            forbids_null,
+                            ..
+                        } => Some((*idx, *forbids_null)),
+                        _ => None,
+                    };
+                    if let Some((idx, forbids_null)) = rowid_in_idx {
+                        if forbids_null {
+                            false
+                        } else {
+                            let mut saw_explicit = false;
+                            let mut saw_null = false;
+                            for row in rows {
+                                match row.as_ref().get(idx) {
+                                    Some(Value::Null) => saw_null = true,
+                                    Some(_) => saw_explicit = true,
+                                    None => {}
+                                }
+                            }
+                            saw_explicit && saw_null
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if mixed_mvcc {
+                    None
+                } else {
+                    Some(plan)
+                }
+            }
+            BulkEligibility::Ineligible => None,
+        };
+
+        if rows.is_empty() {
+            self.set_changes(0);
+            return Ok(BulkInsertOutcome {
+                rows_inserted: 0,
+                last_insert_rowid: None,
+                used_fast_path: plan_opt.is_some(),
+            });
+        }
+
+        if let Some(plan) = plan_opt {
+            let row_width = plan.input_width;
+            let total_cells = rows
+                .len()
+                .checked_mul(row_width)
+                .ok_or(LimboError::OutOfMemory)?;
+            let mut flat = Vec::new();
+            flat.try_reserve_exact(total_cells)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            for row in rows {
+                flat.extend(row.as_ref().iter().cloned());
+            }
+
+            let mut program =
+                ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(1, 16, 4));
+            program.prologue();
+            program.begin_write_on_database(database_id, target_schema.schema_version)?;
+            emit_bulk_insert_program_body(
+                &mut program,
+                plan,
+                BulkBatchSource::Direct(Arc::new(crate::sync::Mutex::new(Some(DirectRows {
+                    row_width,
+                    values: flat,
+                })))),
+                opts.fk_check_mode,
+            )?;
+            program.epilogue(&main_schema);
+
+            let built = program.build(Arc::clone(self), true, "")?;
+            let pager = self.pager.load().clone();
+            Statement::new(built, pager, QueryMode::Normal, 0).run_ignore_rows()?;
+
+            let rows_inserted = u64::try_from(rows.len()).map_err(|_| {
+                LimboError::InternalError("bulk insert row count exceeds u64".into())
+            })?;
+            return Ok(BulkInsertOutcome {
+                rows_inserted,
+                last_insert_rowid: Some(self.last_insert_rowid()),
+                used_fast_path: true,
+            });
+        }
+
+        // Fail-closed ACID fallback for ineligible tables.
+        self.bulk_insert_rows_fallback(
+            database_id,
+            resolved_table.get_name(),
+            col_slice,
+            expected_width,
+            has_rowid,
+            rows,
+            opts.fk_check_mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bulk_insert_rows_fallback<R: AsRef<[Value]>>(
+        self: &Arc<Connection>,
+        database_id: usize,
+        table_name: &str,
+        columns: &[&str],
+        expected_width: usize,
+        has_rowid: bool,
+        rows: &[R],
+        fk_check_mode: crate::FkCheckMode,
+    ) -> Result<crate::BulkInsertOutcome> {
+        use crate::storage::bulk_insert::{BulkInsertOutcome, FkCheckMode};
+        use std::fmt::Write as _;
+
+        fn quote_ident(name: &str) -> String {
+            let mut out = String::new();
+            out.push('"');
+            for ch in name.chars() {
+                if ch == '"' {
+                    out.push('"');
+                }
+                out.push(ch);
+            }
+            out.push('"');
+            out
+        }
+
+        let db_prefix = if database_id == crate::TEMP_DB_ID {
+            "\"temp\"."
+        } else {
+            "\"main\"."
+        };
+        let mut header = String::new();
+        header.push_str("INSERT INTO ");
+        header.push_str(db_prefix);
+        header.push_str(&quote_ident(table_name));
+        if !columns.is_empty() {
+            header.push('(');
+            for (i, col) in columns.iter().enumerate() {
+                if i > 0 {
+                    header.push_str(", ");
+                }
+                header.push_str(&quote_ident(col));
+            }
+            header.push(')');
+        }
+        header.push_str(" VALUES ");
+
+        match fk_check_mode {
+            FkCheckMode::PostBatch => {
+                // Single multi-row parameterized statement preserves statement-end immediate FK
+                // verification (e.g. self-referencing FKs) and statement-journal atomicity.
+                let mut sql = header;
+                let mut param_num: usize = 1;
+                for (row_idx, _) in rows.iter().enumerate() {
+                    if row_idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push('(');
+                    for col_idx in 0..expected_width {
+                        if col_idx > 0 {
+                            sql.push_str(", ");
+                        }
+                        let _ = write!(sql, "?{param_num}");
+                        param_num = param_num.checked_add(1).ok_or(LimboError::OutOfMemory)?;
+                    }
+                    sql.push(')');
+                }
+                let mut stmt = self.prepare(&sql)?;
+                let mut bind_idx: usize = 1;
+                for row in rows {
+                    for val in row.as_ref() {
+                        let nz = std::num::NonZero::new(bind_idx).ok_or_else(|| {
+                            LimboError::InternalError("zero parameter index".into())
+                        })?;
+                        stmt.bind_at(nz, val.clone())?;
+                        bind_idx = bind_idx.checked_add(1).ok_or(LimboError::OutOfMemory)?;
+                    }
+                }
+                stmt.run_ignore_rows()?;
+                let inserted = u64::try_from(self.changes().max(0)).unwrap_or(0);
+                let last_rowid = if has_rowid && inserted > 0 {
+                    Some(self.last_insert_rowid())
+                } else {
+                    None
+                };
+                Ok(BulkInsertOutcome {
+                    rows_inserted: inserted,
+                    last_insert_rowid: last_rowid,
+                    used_fast_path: false,
+                })
+            }
+            FkCheckMode::PerRow => {
+                // Per-row boundary execution inside an atomic transaction or savepoint.
+                let mut sql = header;
+                sql.push('(');
+                for col_idx in 0..expected_width {
+                    if col_idx > 0 {
+                        sql.push_str(", ");
+                    }
+                    let param = col_idx.checked_add(1).ok_or(LimboError::OutOfMemory)?;
+                    let _ = write!(sql, "?{param}");
+                }
+                sql.push(')');
+
+                let started_tx = self.get_auto_commit();
+                if started_tx {
+                    self.execute("BEGIN")?;
+                } else {
+                    self.execute("SAVEPOINT __amphora_bulk_insert_sp")?;
+                }
+
+                let run_res: Result<i64> = (|| {
+                    let mut stmt = self.prepare(&sql)?;
+                    let mut total_inserted: i64 = 0;
+                    for row in rows {
+                        stmt.reset()?;
+                        for (col_idx, val) in row.as_ref().iter().enumerate() {
+                            let param = col_idx
+                                .checked_add(1)
+                                .and_then(std::num::NonZero::new)
+                                .ok_or(LimboError::OutOfMemory)?;
+                            stmt.bind_at(param, val.clone())?;
+                        }
+                        stmt.run_ignore_rows()?;
+                        total_inserted = total_inserted
+                            .checked_add(self.changes().max(0))
+                            .ok_or_else(|| {
+                                LimboError::InternalError(
+                                    "bulk insert change count overflow".into(),
+                                )
+                            })?;
+                    }
+                    Ok(total_inserted)
+                })();
+
+                match run_res {
+                    Ok(total_inserted) => {
+                        if started_tx {
+                            self.execute("COMMIT")?;
+                        } else {
+                            self.execute("RELEASE SAVEPOINT __amphora_bulk_insert_sp")?;
+                        }
+                        self.set_changes(total_inserted);
+                        let inserted_u64 = u64::try_from(total_inserted.max(0)).unwrap_or(0);
+                        let last_rowid = if has_rowid && inserted_u64 > 0 {
+                            Some(self.last_insert_rowid())
+                        } else {
+                            None
+                        };
+                        Ok(BulkInsertOutcome {
+                            rows_inserted: inserted_u64,
+                            last_insert_rowid: last_rowid,
+                            used_fast_path: false,
+                        })
+                    }
+                    Err(err) => {
+                        if started_tx {
+                            if !self.get_auto_commit() {
+                                let _ = self.execute("ROLLBACK");
+                            }
+                        } else {
+                            let _ = self.execute("ROLLBACK TO SAVEPOINT __amphora_bulk_insert_sp");
+                            let _ = self.execute("RELEASE SAVEPOINT __amphora_bulk_insert_sp");
+                        }
+                        self.set_changes(0);
+                        Err(err)
+                    }
+                }
+            }
+        }
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]

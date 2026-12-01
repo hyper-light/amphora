@@ -649,6 +649,7 @@ enum ActiveOpState {
     HashBuild(Option<OpHashBuildState>),
     HashProbe(Option<OpHashProbeState>),
     InitCdcVersion(OpInitCdcVersionState),
+    BulkInsert(Option<Box<crate::storage::bulk_insert::OpBulkInsertState>>),
 }
 
 impl std::fmt::Debug for ActiveOpState {
@@ -674,6 +675,7 @@ impl std::fmt::Debug for ActiveOpState {
             ActiveOpState::HashBuild(_) => "HashBuild",
             ActiveOpState::HashProbe(_) => "HashProbe",
             ActiveOpState::InitCdcVersion(_) => "InitCdcVersion",
+            ActiveOpState::BulkInsert(_) => "BulkInsert",
         };
         f.write_str(name)
     }
@@ -724,6 +726,12 @@ impl ActiveOpStateSlot {
         match &mut self.state {
             ActiveOpState::JournalMode(state) => state.cleanup_checkpoint(),
             _ => Ok(()),
+        }
+    }
+
+    fn cleanup_bulk_insert_lock(&mut self, cursors: &mut [Option<Cursor>]) {
+        if let ActiveOpState::BulkInsert(Some(bulk_state)) = &mut self.state {
+            bulk_state.release_mvcc_rowid_lock_from_cursors(cursors);
         }
     }
 
@@ -814,6 +822,12 @@ impl ActiveOpStateSlot {
         init_cdc_version,
         InitCdcVersion,
         OpInitCdcVersionState,
+        None
+    );
+    active_state_accessor!(
+        bulk_insert,
+        BulkInsert,
+        Option<Box<crate::storage::bulk_insert::OpBulkInsertState>>,
         None
     );
 
@@ -3680,6 +3694,9 @@ impl Program {
                 "Failed to clean up journal-mode checkpoint during abort",
             );
         }
+        state
+            .active_op_state
+            .cleanup_bulk_insert_lock(&mut state.cursors);
         // MVCC auto-checkpoint is owned by commit_state, not by normal_step().
         // If its yielded I/O fails, normal_step sees the error before
         // CommitStateMachine::Checkpoint gets another step, so the checkpoint

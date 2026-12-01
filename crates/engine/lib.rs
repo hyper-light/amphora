@@ -197,6 +197,7 @@ pub use plan_cache::PlanCacheMode;
 pub use statement::{ColumnTypeInfo, ColumnTypeKind, Statement, StatementStatusCounter};
 pub use storage::{
     buffer_pool::BufferPool,
+    bulk_insert::{BulkInsertOpts, BulkInsertOutcome, FkCheckMode},
     database::{DatabaseStorage, IOContext},
     encryption::{CipherMode, EncryptionContext, EncryptionKey},
     packed::LogFormat,

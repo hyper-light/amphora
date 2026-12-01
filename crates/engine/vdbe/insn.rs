@@ -2714,6 +2714,12 @@ pub enum Insn {
         build: crate::skipping::BuildMode,
         lists: crate::skipping::ListProbe,
     },
+
+    /// Sorted-batch bulk insert for eligible plain multi-row `INSERT ... VALUES` and
+    /// `Connection::bulk_insert_rows` (boxed payload keeps `size_of::<Insn>()` unchanged).
+    BulkInsert {
+        data: Box<crate::storage::bulk_insert::BulkInsertData>,
+    },
 }
 
 const fn get_insn_virtual_table() -> [InsnFunction; InsnVariants::COUNT] {
@@ -2975,6 +2981,7 @@ impl InsnVariants {
             InsnVariants::SubqueryCounted => execute::op_subquery_counted,
             InsnVariants::StarProbes => execute::op_star_probes,
             InsnVariants::SetSkipping => execute::op_set_skipping,
+            InsnVariants::BulkInsert => execute::op_bulk_insert,
         }
     }
 }
@@ -3041,6 +3048,7 @@ impl Insn {
             | Self::AlterColumn { .. }
             | Self::JournalMode { .. }
             | Self::SetSkipping { .. }
+            | Self::BulkInsert { .. }
             | Self::Vacuum { .. } => false,
             Self::MaxPgcnt { new_max, .. } => *new_max == 0,
             // A recursive foreign-key action is treated as writable while it's still being

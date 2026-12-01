@@ -15759,10 +15759,9 @@ fn coerce_register_to_integer(state: &mut ProgramState, reg: usize) -> bool {
     convert_register_to_integer(state, reg)
 }
 
-#[inline(never)]
-fn convert_register_to_integer(state: &mut ProgramState, reg: usize) -> bool {
-    let converted = match state.registers[reg].get_value() {
-        Value::Numeric(Numeric::Integer(_)) => return true,
+pub(crate) fn coerce_value_to_integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Numeric(Numeric::Integer(i)) => Some(*i),
         Value::Numeric(Numeric::Float(f)) => cast_real_to_integer(f64::from(*f)).ok(),
         Value::Text(text) => match checked_cast_text_to_numeric(text.as_str(), true) {
             Ok(Value::Numeric(Numeric::Integer(i))) => Some(i),
@@ -15770,12 +15769,19 @@ fn convert_register_to_integer(state: &mut ProgramState, reg: usize) -> bool {
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[inline(never)]
+fn convert_register_to_integer(state: &mut ProgramState, reg: usize) -> bool {
+    let Some(register) = state.registers.get_mut(reg) else {
+        return false;
     };
-    let Some(i) = converted else {
+    let Some(i) = coerce_value_to_integer(register.get_value()) else {
         return false;
     };
 
-    state.registers[reg].set_int(i);
+    register.set_int(i);
     true
 }
 
@@ -19038,6 +19044,39 @@ pub fn op_set_skipping(
     Ok(InsnFunctionStepResult::Step)
 }
 
+/// Executes a sorted-batch bulk insert into an eligible rowid table and its secondary indexes.
+pub fn op_bulk_insert(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    let Insn::BulkInsert { data } = insn else {
+        return Err(LimboError::InternalError("expected BulkInsert instruction".into()).into());
+    };
+    let mut op_state = match state.active_op_state.bulk_insert().take() {
+        Some(existing) => existing,
+        None => Box::new(crate::storage::bulk_insert::OpBulkInsertState::new(
+            data.table_cursor_id,
+        )),
+    };
+    match op_state.step(program, state, data) {
+        Ok(IOResult::Done(())) => {
+            state.active_op_state.clear();
+            state.pc = state.pc.checked_add(1).or_overflow()?;
+            Ok(InsnFunctionStepResult::Step)
+        }
+        Ok(IOResult::IO(io)) => {
+            *state.active_op_state.bulk_insert() = Some(op_state);
+            Ok(state.suspend_on_io(io))
+        }
+        Err(err) => {
+            state.active_op_state.clear();
+            Err(err.into())
+        }
+    }
+}
+
 /// Amphora (PL.7, T-PL.7.1): [Insn::TreePages], the walk [Insn::Count] makes, its pages kept.
 pub fn op_tree_pages(
     program: &Program,
@@ -21703,183 +21742,185 @@ pub fn op_hash_grace_advance_partition(
 }
 
 #[inline(always)]
+pub(crate) fn apply_affinity_value(
+    value: &mut Value,
+    affinity: Affinity,
+    digits: crate::numeric::fp::FpDigits,
+) -> bool {
+    let settled = match affinity {
+        Affinity::Blob | Affinity::None => true,
+        Affinity::Text => matches!(value, Value::Text(_) | Value::Null | Value::Blob(_)),
+        Affinity::Integer | Affinity::Numeric => matches!(
+            value,
+            Value::Numeric(Numeric::Integer(_)) | Value::Null | Value::Blob(_)
+        ),
+        Affinity::Real => match value {
+            Value::Numeric(Numeric::Float(f)) => *f != 0.0,
+            Value::Null | Value::Blob(_) => true,
+            _ => false,
+        },
+    };
+    if settled {
+        return true;
+    }
+    apply_affinity_value_slow(value, affinity, digits)
+}
+
+#[inline(always)]
 fn apply_affinity_char(
     target: &mut Register,
     affinity: Affinity,
     digits: crate::numeric::fp::FpDigits,
 ) -> bool {
-    // handle the common cases that don't require a conversion inline
     if let Register::Value(value) = target {
-        let settled = match affinity {
-            Affinity::Blob | Affinity::None => true,
-            Affinity::Text => matches!(value, Value::Text(_) | Value::Null | Value::Blob(_)),
-            Affinity::Integer | Affinity::Numeric => matches!(
-                value,
-                Value::Numeric(Numeric::Integer(_)) | Value::Null | Value::Blob(_)
-            ),
-            Affinity::Real => match value {
-                Value::Numeric(Numeric::Float(f)) => *f != 0.0,
-                Value::Null | Value::Blob(_) => true,
-                _ => false,
-            },
-        };
-        if settled {
-            return true;
-        }
+        return apply_affinity_value(value, affinity, digits);
     }
-    apply_affinity_char_slow(target, affinity, digits)
+    true
 }
 
 #[inline(never)]
-fn apply_affinity_char_slow(
-    target: &mut Register,
+fn apply_affinity_value_slow(
+    value: &mut Value,
     affinity: Affinity,
     digits: crate::numeric::fp::FpDigits,
 ) -> bool {
-    if let Register::Value(value) = target {
-        if matches!(value, Value::Blob(_)) {
-            return true;
+    if matches!(value, Value::Blob(_)) {
+        return true;
+    }
+
+    match affinity {
+        Affinity::Blob | Affinity::None => true,
+
+        Affinity::Text => {
+            if matches!(value, Value::Text(_) | Value::Null) {
+                return true;
+            }
+            let text = value.to_text_at(digits);
+            *value = Value::Text(text.into());
+            true
         }
 
-        match affinity {
-            Affinity::Blob | Affinity::None => return true,
-
-            Affinity::Text => {
-                if matches!(value, Value::Text(_) | Value::Null) {
-                    return true;
-                }
-                let text = value.to_text_at(digits);
-                *value = Value::Text(text.into());
+        Affinity::Integer | Affinity::Numeric => {
+            if matches!(value, Value::Numeric(Numeric::Integer(_))) {
+                return true;
+            }
+            if !matches!(value, Value::Text(_) | Value::Numeric(Numeric::Float(_))) {
                 return true;
             }
 
-            Affinity::Integer | Affinity::Numeric => {
-                if matches!(value, Value::Numeric(Numeric::Integer(_))) {
-                    return true;
-                }
-                if !matches!(value, Value::Text(_) | Value::Numeric(Numeric::Float(_))) {
-                    return true;
-                }
-
-                if let Value::Numeric(Numeric::Float(fl)) = *value {
-                    // For floats, try to convert to integer if it's exact
-                    // This is similar to sqlite3VdbeIntegerAffinity
-                    return try_float_to_integer_affinity(value, f64::from(fl));
-                }
-
-                if let Value::Text(t) = value {
-                    // The number before a NUL is the text's, as SQLite 3.54's applyNumericAffinity
-                    // reads it (apply_numeric_affinity says how).
-                    if t.as_str().contains('\0') {
-                        let Some(Ok(converted)) =
-                            apply_numeric_affinity(value.as_value_ref(), true)
-                                .map(|v| v.to_owned())
-                        else {
-                            return false;
-                        };
-                        *value = converted;
-                        return true;
-                    }
-                    let text = trim_ascii_whitespace(t.as_str());
-
-                    // Handle hex numbers - they shouldn't be converted
-                    if text.starts_with("0x") {
-                        return false;
-                    }
-
-                    let (parse_result, parsed_value) = try_for_float(text.as_bytes());
-                    let num = match parse_result {
-                        NumericParseResult::NotNumeric | NumericParseResult::ValidPrefixOnly => {
-                            return false;
-                        }
-                        NumericParseResult::PureInteger | NumericParseResult::HasDecimalOrExp => {
-                            match parsed_value {
-                                ParsedNumber::Integer(i) => Value::from_i64(i),
-                                ParsedNumber::Float(f) => Value::from_f64(f),
-                                ParsedNumber::None => return false,
-                            }
-                        }
-                    };
-
-                    match num {
-                        Value::Numeric(Numeric::Integer(i)) => {
-                            *value = Value::from_i64(i);
-                            return true;
-                        }
-                        Value::Numeric(Numeric::Float(fl)) => {
-                            // For both Numeric and Integer affinity, try to convert
-                            // float to int if exact. SQLite treats INTEGER identically
-                            // to NUMERIC here: both enter applyNumericAffinity() with
-                            // bTryForInt=1 (sqlite/src/vdbe.c:403-408).
-                            return try_float_to_integer_affinity(value, f64::from(fl));
-                        }
-                        other => {
-                            *value = other;
-                            return true;
-                        }
-                    }
-                }
-
-                return false;
+            if let Value::Numeric(Numeric::Float(fl)) = *value {
+                // For floats, try to convert to integer if it's exact
+                // This is similar to sqlite3VdbeIntegerAffinity
+                return try_float_to_integer_affinity(value, f64::from(fl));
             }
 
-            Affinity::Real => match value {
-                Value::Numeric(Numeric::Integer(i)) => {
-                    *value = Value::from_f64(*i as f64);
+            if let Value::Text(t) = value {
+                // The number before a NUL is the text's, as SQLite 3.54's applyNumericAffinity
+                // reads it (apply_numeric_affinity says how).
+                if t.as_str().contains('\0') {
+                    let Some(Ok(converted)) =
+                        apply_numeric_affinity(value.as_value_ref(), true).map(|v| v.to_owned())
+                    else {
+                        return false;
+                    };
+                    *value = converted;
                     return true;
                 }
-                Value::Numeric(Numeric::Float(f)) => {
-                    // SQLite stores a whole-number real as an integer, so -0.0 is read back as 0.0
-                    if *f == 0.0 {
-                        *value = Value::from_f64(0.0);
-                    }
-                    return true;
+                let text = trim_ascii_whitespace(t.as_str());
+
+                // Handle hex numbers - they shouldn't be converted
+                if text.starts_with("0x") {
+                    return false;
                 }
-                Value::Null => {
-                    return true;
-                }
-                Value::Text(t) => {
-                    // The number before a NUL, whole, is the text's REAL (SQLite 3.54's
-                    // applyNumericAffinity, then REAL affinity).
-                    if let Some((head, _)) = t.as_str().split_once('\0') {
-                        let Some(
-                            crate::numeric::StrToF64::Decimal(real)
-                            | crate::numeric::StrToF64::Fractional(real),
-                        ) = crate::numeric::str_to_f64(head)
-                        else {
-                            return false;
-                        };
-                        *value = Value::from_f64(f64::from(real));
-                        return true;
-                    }
-                    let text = trim_ascii_whitespace(t.as_str());
-                    if text.starts_with("0x") {
+
+                let (parse_result, parsed_value) = try_for_float(text.as_bytes());
+                let num = match parse_result {
+                    NumericParseResult::NotNumeric | NumericParseResult::ValidPrefixOnly => {
                         return false;
                     }
+                    NumericParseResult::PureInteger | NumericParseResult::HasDecimalOrExp => {
+                        match parsed_value {
+                            ParsedNumber::Integer(i) => Value::from_i64(i),
+                            ParsedNumber::Float(f) => Value::from_f64(f),
+                            ParsedNumber::None => return false,
+                        }
+                    }
+                };
 
-                    let (parse_result, parsed_value) = try_for_float(text.as_bytes());
-                    let coerced = match parse_result {
-                        NumericParseResult::NotNumeric | NumericParseResult::ValidPrefixOnly => {
-                            return false;
-                        }
-                        NumericParseResult::PureInteger | NumericParseResult::HasDecimalOrExp => {
-                            match parsed_value {
-                                ParsedNumber::Integer(i) => Value::from_f64(i as f64),
-                                ParsedNumber::Float(f) => Value::from_f64(f),
-                                ParsedNumber::None => return false,
-                            }
-                        }
+                match num {
+                    Value::Numeric(Numeric::Integer(i)) => {
+                        *value = Value::from_i64(i);
+                        return true;
+                    }
+                    Value::Numeric(Numeric::Float(fl)) => {
+                        // For both Numeric and Integer affinity, try to convert
+                        // float to int if exact. SQLite treats INTEGER identically
+                        // to NUMERIC here: both enter applyNumericAffinity() with
+                        // bTryForInt=1 (sqlite/src/vdbe.c:403-408).
+                        return try_float_to_integer_affinity(value, f64::from(fl));
+                    }
+                    other => {
+                        *value = other;
+                        return true;
+                    }
+                }
+            }
+
+            false
+        }
+
+        Affinity::Real => match value {
+            Value::Numeric(Numeric::Integer(i)) => {
+                *value = Value::from_f64(*i as f64);
+                true
+            }
+            Value::Numeric(Numeric::Float(f)) => {
+                // SQLite stores a whole-number real as an integer, so -0.0 is read back as 0.0
+                if *f == 0.0 {
+                    *value = Value::from_f64(0.0);
+                }
+                true
+            }
+            Value::Null => true,
+            Value::Text(t) => {
+                // The number before a NUL, whole, is the text's REAL (SQLite 3.54's
+                // applyNumericAffinity, then REAL affinity).
+                if let Some((head, _)) = t.as_str().split_once('\0') {
+                    let Some(
+                        crate::numeric::StrToF64::Decimal(real)
+                        | crate::numeric::StrToF64::Fractional(real),
+                    ) = crate::numeric::str_to_f64(head)
+                    else {
+                        return false;
                     };
-
-                    *value = coerced;
+                    *value = Value::from_f64(f64::from(real));
                     return true;
                 }
-                _ => return true,
-            },
-        }
-    }
+                let text = trim_ascii_whitespace(t.as_str());
+                if text.starts_with("0x") {
+                    return false;
+                }
 
-    true
+                let (parse_result, parsed_value) = try_for_float(text.as_bytes());
+                let coerced = match parse_result {
+                    NumericParseResult::NotNumeric | NumericParseResult::ValidPrefixOnly => {
+                        return false;
+                    }
+                    NumericParseResult::PureInteger | NumericParseResult::HasDecimalOrExp => {
+                        match parsed_value {
+                            ParsedNumber::Integer(i) => Value::from_f64(i as f64),
+                            ParsedNumber::Float(f) => Value::from_f64(f),
+                            ParsedNumber::None => return false,
+                        }
+                    }
+                };
+
+                *value = coerced;
+                true
+            }
+            _ => true,
+        },
+    }
 }
 
 fn try_float_to_integer_affinity(value: &mut Value, fl: f64) -> bool {
