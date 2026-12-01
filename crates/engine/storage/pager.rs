@@ -5162,8 +5162,9 @@ impl Pager {
         // Amphora: what a writer reads isn't kept: it reads the pages it is about to change, whose
         // committed images its commit supersedes (a 10M-row load kept 8 GiB of them, every one
         // dead once its log restarted; decision 27). Nor is a WAL frame already superseded by a
-        // newer committed frame published back into `SharedPages`. Nor, where keeping it would evict
-        // another, a page missed once (W3E-2, `SharedPages::admit`).
+        // newer committed frame published back into `SharedPages`. A page missed once is kept on
+        // trial for as many first misses as this connection's own cache keeps, and not where
+        // keeping it would evict another (W3E-2, `SharedPages::admit`).
         if own_after.is_none() {
             let current = match (frame, version) {
                 (Some(frame_ref), Version::Frame { generation, frame }) => {
@@ -5180,7 +5181,11 @@ impl Pager {
                 .get_page_size()
                 .and_then(|size| usize::try_from(size.get()).ok())
                 .unwrap_or(0);
-            if current && shared.pages().admit(&key, page_bytes) {
+            if current
+                && shared
+                    .pages()
+                    .admit(&key, page_bytes, self.page_cache.read().capacity())
+            {
                 page.set_publish(shared.pages().clone(), key);
             }
         }
