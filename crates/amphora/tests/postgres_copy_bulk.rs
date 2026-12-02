@@ -5,6 +5,7 @@
 #![cfg_attr(
     test,
     allow(
+        unsafe_code,
         clippy::unwrap_used,
         clippy::expect_used,
         clippy::panic,
@@ -3325,4 +3326,312 @@ fn copy_freeze_executes_bulk_insert_fast_path_and_persists_across_reopen() {
             vec![Some("5".into()), Some("bin_frz".into())],
         ]
     );
+}
+
+mod counting_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    pub struct Counting;
+
+    static CUR: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    fn grow(n: usize) {
+        let cur = CUR.fetch_add(n, Relaxed) + n;
+        PEAK.fetch_max(cur, Relaxed);
+    }
+
+    // SAFETY: delegates every allocation call directly to `System` with the caller's layout and
+    // updates only lock-free atomic counters, never allocating or panicking.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: caller upholds `GlobalAlloc::alloc`'s layout preconditions.
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                grow(layout.size());
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: `ptr` was allocated by `System` with `layout`.
+            unsafe { System.dealloc(ptr, layout) };
+            CUR.fetch_sub(layout.size(), Relaxed);
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: `ptr` was allocated by `System` with `layout`, and `new_size` is valid.
+            let next = unsafe { System.realloc(ptr, layout, new_size) };
+            if !next.is_null() {
+                if new_size >= layout.size() {
+                    grow(new_size - layout.size());
+                } else {
+                    CUR.fetch_sub(layout.size() - new_size, Relaxed);
+                }
+            }
+            next
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: Counting = Counting;
+
+    pub fn reset_peak() -> usize {
+        let cur = CUR.load(Relaxed);
+        PEAK.store(cur, Relaxed);
+        cur
+    }
+
+    pub fn peak() -> usize {
+        PEAK.load(Relaxed)
+    }
+
+    pub fn cur() -> usize {
+        CUR.load(Relaxed)
+    }
+}
+
+fn build_copy_stream(sql: &str, payload: &[u8], chunk_size: usize) -> Vec<u8> {
+    let mut stream = query_msg(sql);
+    for chunk in payload.chunks(chunk_size.max(1)) {
+        stream.extend(copy_data_msg(chunk));
+    }
+    stream.extend(copy_done_msg());
+    stream
+}
+
+#[test]
+fn copy_bulk_wide_table_and_indexed_defaults_stay_within_memory_budget() {
+    let _guard = db_slot();
+
+    // 1. Wide 40-column table, COPY supplies only 2 columns (60,000 rows, 4 MiB session budget),
+    //    matching `repro_budget_overshoot.sh` (`m5`). Both the end-to-end wire helper measurement
+    //    and a pure server-side measurement (pre-built wire stream) must keep peak transient heap
+    //    strictly within the session Memory::Budget while still executing the bulk fast path.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let limit: u64 = 4 * 1024 * 1024;
+        let budget = Budget::new(Box::new(FixedLimit(limit)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join("wide_budget.db"),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        let cols: Vec<String> = (0..40).map(|i| format!("c{i} int")).collect();
+        conn.execute(format!("CREATE TABLE w ({})", cols.join(", ")))
+            .unwrap();
+
+        let n = 60_000usize;
+        let mut payload = Vec::new();
+        for i in 0..n {
+            payload.extend_from_slice(format!("{i}\t{}\n", i * 7).as_bytes());
+        }
+
+        let before_runs = conn.bulk_insert_fast_path_runs();
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        let base = counting_alloc::reset_peak();
+        let msgs = run_copy_chunked(&mut session, "COPY w (c0, c1) FROM STDIN", &payload, 65_536);
+        let peak_growth = counting_alloc::peak().saturating_sub(base);
+        let retained_after = counting_alloc::cur().saturating_sub(base);
+        let transient = peak_growth.saturating_sub(retained_after);
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("COMMIT"))),
+            vec!["COMMIT"]
+        );
+
+        let fast_runs = conn.bulk_insert_fast_path_runs() - before_runs;
+        assert_eq!(command_tags(&msgs), vec![format!("COPY {n}")]);
+        assert!(
+            fast_runs > 0,
+            "wide-table COPY under 4 MiB budget must still use bulk_insert_rows fast path"
+        );
+        assert!(
+            u64::try_from(transient).unwrap() <= limit,
+            "wide-table COPY transient heap ({transient} B) exceeded session budget ({limit} B), fast_runs={fast_runs}"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(
+            data_rows(&drive(&mut session, &query_msg("SELECT count(*) FROM w"))),
+            vec![vec![Some("60000".into())]]
+        );
+        let bounds = conn
+            .prepare("SELECT count(*), min(c0), max(c0), max(c1) FROM w")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            bounds,
+            vec![vec![
+                amphora_engine::Value::from_i64(60_000),
+                amphora_engine::Value::from_i64(0),
+                amphora_engine::Value::from_i64(59_999),
+                amphora_engine::Value::from_i64(419_993),
+            ]]
+        );
+    }
+
+    // 2. Indexed table with explicit rowid-alias PK (`raw_rowids`) + 2 secondary indexes +
+    //    omitted constant `DEFAULT` text payloads (2 * 512 B per row) under a tight 512 KiB
+    //    budget, pre-building the wire stream before measuring so pure server transient heap is
+    //    asserted strictly <= budget.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let limit: u64 = 512 * 1024;
+        let budget = Budget::new(Box::new(FixedLimit(limit)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join("idx_def_budget.db"),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        let def_a = "a".repeat(512);
+        let def_b = "b".repeat(512);
+        let mut cols = vec![
+            "id int PRIMARY KEY".to_owned(),
+            "k1 int".to_owned(),
+            "k2 int".to_owned(),
+            format!("pad1 text DEFAULT '{def_a}'"),
+            format!("pad2 text DEFAULT '{def_b}'"),
+        ];
+        for i in 5..16 {
+            cols.push(format!("c{i} int"));
+        }
+        conn.execute(format!("CREATE TABLE idx_def ({})", cols.join(", ")))
+            .unwrap();
+        conn.execute("CREATE INDEX idx_def_k1 ON idx_def (k1)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_def_k2 ON idx_def (k2)")
+            .unwrap();
+
+        let n = 3_000usize;
+        let mut payload = Vec::new();
+        for i in 1..=n {
+            payload.extend_from_slice(format!("{i}\t{}\t{}\n", i * 3, i * 11).as_bytes());
+        }
+        let wire_stream =
+            build_copy_stream("COPY idx_def (id, k1, k2) FROM STDIN", &payload, 16_384);
+
+        let before_runs = conn.bulk_insert_fast_path_runs();
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        let base = counting_alloc::reset_peak();
+        let msgs = drive(&mut session, &wire_stream);
+        let peak_growth = counting_alloc::peak().saturating_sub(base);
+        let retained_after = counting_alloc::cur().saturating_sub(base);
+        let transient = peak_growth.saturating_sub(retained_after);
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("COMMIT"))),
+            vec!["COMMIT"]
+        );
+
+        let fast_runs = conn.bulk_insert_fast_path_runs() - before_runs;
+        assert_eq!(command_tags(&msgs), vec![format!("COPY {n}")]);
+        assert!(
+            fast_runs >= 5,
+            "indexed + omitted-default COPY under 512 KiB budget must stream multiple fast-path waves (got {fast_runs})"
+        );
+        assert!(
+            u64::try_from(transient).unwrap() <= limit,
+            "indexed + omitted-default COPY transient heap ({transient} B) exceeded session budget ({limit} B), fast_runs={fast_runs}"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT count(*) FROM idx_def"),
+            )),
+            vec![vec![Some("3000".into())]]
+        );
+        let def_check = conn
+            .prepare("SELECT count(*), min(length(pad1)), max(length(pad2)) FROM idx_def")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            def_check,
+            vec![vec![
+                amphora_engine::Value::from_i64(3_000),
+                amphora_engine::Value::from_i64(512),
+                amphora_engine::Value::from_i64(512),
+            ]]
+        );
+    }
+
+    // 3. Omitted volatile default (`DEFAULT (random())`) fails closed directly to prepared
+    //    `copy_insert` without entering `bulk_insert_rows` and evaluates per row.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(Box::new(FixedLimit(64 * 1024)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join("vol_def.db"),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        conn.execute("CREATE TABLE vol_def (k int, r float8 DEFAULT (random()))")
+            .unwrap();
+        let before_runs = conn.bulk_insert_fast_path_runs();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY vol_def (k) FROM STDIN",
+            b"1\n2\n3\n4\n5\n6\n7\n8\n",
+            4096,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 8"]);
+        assert_eq!(conn.bulk_insert_fast_path_runs(), before_runs);
+        assert_eq!(budget.held(Use::Sessions), 0);
+        let distinct_rows = conn
+            .prepare("SELECT count(DISTINCT r), count(*) FROM vol_def")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            distinct_rows,
+            vec![vec![
+                amphora_engine::Value::from_i64(8),
+                amphora_engine::Value::from_i64(8),
+            ]]
+        );
+    }
+
+    // 4. Single row on a wide table under a tight budget where the buffered row fits but the full
+    //    bulk staging footprint exceeds the budget falls back cleanly to single-row `copy_insert`
+    //    without 53200 and releases all charges.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(Box::new(FixedLimit(2048)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join("single_fallback.db"),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        let cols: Vec<String> = (0..40).map(|i| format!("c{i} int")).collect();
+        conn.execute(format!("CREATE TABLE narrow_budget ({})", cols.join(", ")))
+            .unwrap();
+        let before_runs = conn.bulk_insert_fast_path_runs();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY narrow_budget (c0, c1) FROM STDIN",
+            b"1\t10\n2\t20\n",
+            64,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+        assert_eq!(
+            conn.bulk_insert_fast_path_runs(),
+            before_runs,
+            "2 KiB budget cannot fit 40-col bulk staging; must fall back to single-row copy_insert"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT count(*) FROM narrow_budget"),
+            )),
+            vec![vec![Some("2".into())]]
+        );
+    }
 }

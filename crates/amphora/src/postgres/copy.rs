@@ -2,15 +2,19 @@
 //! rows arrive in CopyData messages across text, CSV, or binary formats, buffer into Memory::Budget-bounded
 //! streaming waves, flush through a single wave seam, and finish on CopyDone or CopyFail.
 
+use std::borrow::Cow;
 use std::num::NonZero;
 use std::sync::Arc;
 
 use amphora_engine::dialect::postgres::to_engine;
 use amphora_engine::schema::{IndexState, allow_user_dml};
+use amphora_engine::storage::sqlite3_ondisk::varint_len;
+use amphora_engine::storage::versioned::page::PAGE_SIZE;
+use amphora_engine::types::{AsValueRef, Record, SerialType};
 use amphora_engine::{
     BulkInsertOpts, Connection, FkCheckMode, LimboError, Statement, Value as EngineValue,
 };
-use amphora_engine_parser::ast::ResolveType;
+use amphora_engine_parser::ast::{self, Expr, Literal, ResolveType, UnaryOperator};
 use amphora_pg_analysis::Value;
 use amphora_pg_analysis::copy::{CopyIn as Spec, Event, Reader, Refused, copy_in};
 use amphora_pg_parser::tree::{NodeId, Tree};
@@ -32,17 +36,148 @@ impl AsRef<[EngineValue]> for BufferedRow {
     }
 }
 
+/// Schema-derived transient heap layout for one wave of [`Connection::bulk_insert_rows`].
+///
+/// Mirrors the staging allocations in `crates/engine/connection.rs` (`DirectRows::values`) and
+/// `crates/engine/storage/bulk_insert.rs` (`OpBulkInsertState::{values, raw_rowids, rowids,
+/// table_order, index_orders, record_reg, probe_reg, scratch_vals}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BulkStagingLayout {
+    table_cols: usize,
+    table_col_name_bytes: usize,
+    input_cols: usize,
+    index_count: usize,
+    cursor_count: usize,
+    tracks_raw_rowids: bool,
+    rowid_alias_input_idx: Option<usize>,
+    omitted_default_payload_bytes: usize,
+    omitted_record_header_bytes: usize,
+    omitted_record_body_bytes: usize,
+    uses_probe_reg: bool,
+    max_scratch_cols: usize,
+}
+
+impl BulkStagingLayout {
+    /// One-time per-wave transient staging allocations independent of wave row count:
+    /// - `col_names` slice (`copy.rs:flush_wave_bulk`),
+    /// - `BulkInsertData::columns` (`bulk_insert.rs:1217-1233`),
+    /// - `OpBulkInsertState::index_orders` outer `Vec` (`bulk_insert.rs:2521-2523`),
+    /// - `OpBulkInsertState::scratch_vals` backing array (`bulk_insert.rs:1609`),
+    /// - active `PAGE_SIZE` B-tree leaf buffer per open cursor (`connection.rs:3109-3112`).
+    fn fixed_wave_bytes(&self) -> Option<usize> {
+        let col_names = self.input_cols.checked_mul(std::mem::size_of::<&str>())?;
+        let col_spec_slot =
+            std::mem::size_of::<String>().checked_add(std::mem::size_of::<EngineValue>())?;
+        let col_specs = self
+            .table_cols
+            .checked_mul(col_spec_slot)?
+            .checked_add(self.table_col_name_bytes)?;
+        let index_order_vecs = self
+            .index_count
+            .checked_mul(std::mem::size_of::<Vec<usize>>())?;
+        let scratch_slots = if self.max_scratch_cols > 0 {
+            self.max_scratch_cols
+                .checked_next_power_of_two()?
+                .checked_mul(std::mem::size_of::<EngineValue>())?
+        } else {
+            0
+        };
+        let cursor_pages = self.cursor_count.checked_mul(PAGE_SIZE)?;
+        col_names
+            .checked_add(col_specs)?
+            .checked_add(index_order_vecs)?
+            .checked_add(scratch_slots)?
+            .checked_add(cursor_pages)
+    }
+
+    /// Per-row transient staging bytes inside `Connection::bulk_insert_rows`:
+    /// - `DirectRows::values` slots (`connection.rs:3102-3107`) + cloned payloads (`connection.rs:3106`,
+    ///   moved without a second clone at `bulk_insert.rs:2044, 2060, 2076`),
+    /// - `OpBulkInsertState::values` full table-width slots (`bulk_insert.rs:1952-1958`) + cloned
+    ///   omitted constant `DEFAULT` payloads (`bulk_insert.rs:2046, 2078`),
+    /// - `OpBulkInsertState::raw_rowids` slot when rowids are tracked (`bulk_insert.rs:1960-1966`),
+    /// - `OpBulkInsertState::rowids` (`bulk_insert.rs:2094-2097`),
+    /// - `OpBulkInsertState::table_order` + `index_orders` (`bulk_insert.rs:2475-2478, 2525-2530`).
+    fn per_row_bulk_bytes(&self, cloned_payload: usize) -> Option<usize> {
+        let direct_slots = self
+            .input_cols
+            .checked_mul(std::mem::size_of::<EngineValue>())?;
+        let table_slots = self
+            .table_cols
+            .checked_mul(std::mem::size_of::<EngineValue>())?;
+        let raw_rowid_slot = if self.tracks_raw_rowids {
+            std::mem::size_of::<EngineValue>()
+        } else {
+            0
+        };
+        let rowid_slot = std::mem::size_of::<i64>();
+        let order_slots = self
+            .index_count
+            .checked_add(1)?
+            .checked_mul(std::mem::size_of::<usize>())?;
+
+        direct_slots
+            .checked_add(cloned_payload)?
+            .checked_add(table_slots)?
+            .checked_add(self.omitted_default_payload_bytes)?
+            .checked_add(raw_rowid_slot)?
+            .checked_add(rowid_slot)?
+            .checked_add(order_slots)
+    }
+
+    /// Reusable per-wave record/probe/scratch payload bytes needed if this row is the wave's
+    /// largest (`bulk_insert.rs:1603-1609, 1789-1835, 2930, 3086`).
+    fn row_scratch_bytes(&self, fp: &RowFootprint) -> Option<usize> {
+        let probe_reg = if self.uses_probe_reg {
+            fp.record_bytes
+        } else {
+            0
+        };
+        let scratch_payload = if self.max_scratch_cols > 0 {
+            fp.cloned_payload
+                .checked_add(self.omitted_default_payload_bytes)?
+        } else {
+            0
+        };
+        fp.record_bytes
+            .checked_add(probe_reg)?
+            .checked_add(scratch_payload)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowFootprint {
+    buffered_cells: usize,
+    cloned_payload: usize,
+    record_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DefaultFootprint {
+    payload_bytes: usize,
+    record_header_bytes: usize,
+    record_body_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaveMode {
+    Normal,
+    SingleRowFallback,
+}
+
 /// A COPY under way.
 pub(super) struct CopyIn {
     spec: Spec,
     reader: Reader,
     insert: Statement,
     rows: Vec<BufferedRow>,
-    /// Whether this COPY target is eligible to flush waves through `Connection::bulk_insert_rows`.
-    bulk_eligible: bool,
-    /// Whether the current wave's charges include `bulk_insert_rows`'s transient flat-row copy.
-    wave_bulk_charged: bool,
-    wave_bytes: usize,
+    /// Schema-derived transient staging layout for `Connection::bulk_insert_rows`, or `None` when
+    /// this COPY flushes via the prepared row-by-row `copy.insert` path.
+    bulk_layout: Option<BulkStagingLayout>,
+    wave_mode: WaveMode,
+    wave_fixed_bytes: usize,
+    wave_var_bytes: usize,
+    wave_peak_scratch: usize,
     wave_charged: usize,
     wave_held: Vec<Charge>,
     input_charged: usize,
@@ -59,27 +194,247 @@ pub(super) enum Then {
     Execute,
 }
 
-/// Heap bytes owned by one [`EngineValue`] beyond its enum slot.
-fn engine_value_bytes(value: &EngineValue) -> usize {
+/// Heap bytes currently owned by one [`EngineValue`] beyond its enum slot.
+fn owned_value_heap_bytes(value: &EngineValue) -> usize {
     match value {
-        EngineValue::Text(text) => text.as_str().len(),
+        EngineValue::Text(text) => match &text.value {
+            Cow::Owned(s) => s.capacity(),
+            Cow::Borrowed(_) => 0,
+        },
+        EngineValue::Blob(blob) => blob.capacity(),
+        EngineValue::Null | EngineValue::Numeric(_) => 0,
+    }
+}
+
+/// Heap bytes newly allocated when `Connection::bulk_insert_rows` clones one [`EngineValue`] into
+/// `DirectRows::values` (`crates/engine/connection.rs:3106`).
+fn cloned_value_heap_bytes(value: &EngineValue) -> usize {
+    match value {
+        EngineValue::Text(text) => match &text.value {
+            Cow::Owned(s) => s.len(),
+            Cow::Borrowed(_) => 0,
+        },
         EngineValue::Blob(blob) => blob.len(),
         EngineValue::Null | EngineValue::Numeric(_) => 0,
     }
 }
 
-/// Bytes held by one row's cell vector (both in [`BufferedRow::values`] and in
-/// `Connection::bulk_insert_rows`'s transient flat `DirectRows` buffer).
-fn row_cells_bytes(values: &[EngineValue]) -> usize {
-    values
-        .iter()
-        .map(|val| std::mem::size_of::<EngineValue>().saturating_add(engine_value_bytes(val)))
-        .fold(0, usize::saturating_add)
+fn serial_type_text_checked(len: usize) -> Option<SerialType> {
+    let n = u64::try_from(len).ok()?;
+    // SQLite 3 record format (`https://www.sqlite.org/fileformat.html#record_format`):
+    // TEXT serial type is `2 * len + 13`.
+    let _ = n.checked_mul(2)?.checked_add(13)?;
+    Some(SerialType::text(n))
 }
 
-/// Bytes held by one [`BufferedRow`] entry in [`CopyIn::rows`].
-fn buffered_row_bytes(cells_bytes: usize) -> usize {
-    std::mem::size_of::<BufferedRow>().saturating_add(cells_bytes)
+fn serial_type_blob_checked(len: usize) -> Option<SerialType> {
+    let n = u64::try_from(len).ok()?;
+    // SQLite 3 record format (`https://www.sqlite.org/fileformat.html#record_format`):
+    // BLOB serial type is `2 * len + 12`.
+    let _ = n.checked_mul(2)?.checked_add(12)?;
+    Some(SerialType::blob(n))
+}
+
+/// SQLite Datatypes §3.1 type-affinity rule 1/2 check for `TEXT` affinity.
+fn column_has_text_affinity(ty_str: &str) -> bool {
+    let lower = ty_str.to_ascii_lowercase();
+    if lower.contains("int") {
+        return false;
+    }
+    lower.contains("char") || lower.contains("clob") || lower.contains("text")
+}
+
+/// Exact byte length of `crates/engine/translate/expr/utils.rs:sanitize_string(raw)` without
+/// allocating.
+fn sanitized_string_literal_len(raw: &str) -> Option<usize> {
+    let inner = raw
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')))?;
+    let mut bytes = inner.as_bytes();
+    let mut doubled_quotes: usize = 0;
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first == b'\''
+            && let Some((&second, after)) = rest.split_first()
+            && second == b'\''
+        {
+            doubled_quotes = doubled_quotes.checked_add(1)?;
+            bytes = after;
+        } else {
+            bytes = rest;
+        }
+    }
+    inner.len().checked_sub(doubled_quotes)
+}
+
+fn formatted_numeric_text_len(raw: &str) -> usize {
+    if let Ok(i) = raw.parse::<i64>() {
+        i.to_string().len()
+    } else if let Ok(f) = raw.parse::<f64>() {
+        EngineValue::from_f64(f).to_string().len()
+    } else {
+        raw.len()
+    }
+}
+
+fn numeric_default_footprint(
+    raw: &str,
+    negative: bool,
+    text_affinity: bool,
+) -> Option<DefaultFootprint> {
+    if text_affinity {
+        let formatted_len = if negative {
+            let mut prefixed = String::new();
+            prefixed.try_reserve_exact(raw.len().checked_add(1)?).ok()?;
+            prefixed.push('-');
+            prefixed.push_str(raw);
+            formatted_numeric_text_len(&prefixed)
+        } else {
+            formatted_numeric_text_len(raw)
+        };
+        let st = serial_type_text_checked(formatted_len)?;
+        return Some(DefaultFootprint {
+            payload_bytes: formatted_len,
+            record_header_bytes: varint_len(st.into()),
+            record_body_bytes: formatted_len,
+        });
+    }
+    let st = SerialType::i64();
+    Some(DefaultFootprint {
+        payload_bytes: 0,
+        record_header_bytes: varint_len(st.into()),
+        record_body_bytes: st.size(),
+    })
+}
+
+/// Evaluates the per-row heap/record footprint of an omitted column's `DEFAULT` expression,
+/// matching `crates/engine/storage/bulk_insert.rs:eval_pure_constant_expr` (non-recursive).
+/// Returns `None` for volatile or compound defaults so callers fail closed to `copy_insert`.
+fn constant_default_footprint(expr: &Expr, text_affinity: bool) -> Option<DefaultFootprint> {
+    let mut cur = expr;
+    while let Expr::Parenthesized(items) = cur {
+        if items.len() != 1 {
+            return None;
+        }
+        cur = items.first()?;
+    }
+
+    match cur {
+        Expr::Literal(Literal::Null) => {
+            let st = SerialType::null();
+            Some(DefaultFootprint {
+                payload_bytes: 0,
+                record_header_bytes: varint_len(st.into()),
+                record_body_bytes: 0,
+            })
+        }
+        Expr::Literal(Literal::True | Literal::False) => {
+            if text_affinity {
+                let st = serial_type_text_checked(1)?;
+                Some(DefaultFootprint {
+                    payload_bytes: 1,
+                    record_header_bytes: varint_len(st.into()),
+                    record_body_bytes: 1,
+                })
+            } else {
+                let st = SerialType::const_int1();
+                Some(DefaultFootprint {
+                    payload_bytes: 0,
+                    record_header_bytes: varint_len(st.into()),
+                    record_body_bytes: 0,
+                })
+            }
+        }
+        Expr::Literal(Literal::Numeric(raw)) => {
+            numeric_default_footprint(raw, false, text_affinity)
+        }
+        Expr::Literal(Literal::String(raw)) => {
+            let len = sanitized_string_literal_len(raw)?;
+            let st = serial_type_text_checked(len)?;
+            Some(DefaultFootprint {
+                payload_bytes: len,
+                record_header_bytes: varint_len(st.into()),
+                record_body_bytes: len,
+            })
+        }
+        Expr::Literal(Literal::Blob(raw)) => {
+            let len = ast::blob_literal_bytes(raw).count();
+            let st = serial_type_blob_checked(len)?;
+            Some(DefaultFootprint {
+                payload_bytes: len,
+                record_header_bytes: varint_len(st.into()),
+                record_body_bytes: len,
+            })
+        }
+        Expr::Unary(UnaryOperator::Positive, inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Numeric(raw)) => {
+                numeric_default_footprint(raw, false, text_affinity)
+            }
+            Expr::Literal(Literal::Null) => {
+                let st = SerialType::null();
+                Some(DefaultFootprint {
+                    payload_bytes: 0,
+                    record_header_bytes: varint_len(st.into()),
+                    record_body_bytes: 0,
+                })
+            }
+            _ => None,
+        },
+        Expr::Unary(UnaryOperator::Negative, inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Numeric(raw)) => {
+                numeric_default_footprint(raw, true, text_affinity)
+            }
+            Expr::Literal(Literal::Null) => {
+                let st = SerialType::null();
+                Some(DefaultFootprint {
+                    payload_bytes: 0,
+                    record_header_bytes: varint_len(st.into()),
+                    record_body_bytes: 0,
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn row_footprint(row: &BufferedRow, layout: Option<&BulkStagingLayout>) -> Option<RowFootprint> {
+    let mut buffered_cells = row
+        .values
+        .capacity()
+        .checked_mul(std::mem::size_of::<EngineValue>())?;
+    let mut cloned_payload: usize = 0;
+    let mut record_header_bytes = layout.map_or(0, |l| l.omitted_record_header_bytes);
+    let mut record_body_bytes = layout.map_or(0, |l| l.omitted_record_body_bytes);
+
+    for (idx, val) in row.values.iter().enumerate() {
+        buffered_cells = buffered_cells.checked_add(owned_value_heap_bytes(val))?;
+        cloned_payload = cloned_payload.checked_add(cloned_value_heap_bytes(val))?;
+        if let Some(layout) = layout
+            && layout.rowid_alias_input_idx != Some(idx)
+        {
+            let st = SerialType::from(val.as_value_ref());
+            record_header_bytes = record_header_bytes.checked_add(varint_len(st.into()))?;
+            record_body_bytes = record_body_bytes.checked_add(st.size())?;
+        }
+    }
+
+    let record_bytes = if let Some(layout) = layout {
+        if layout.index_count > 0 {
+            let rid_st = SerialType::i64();
+            record_header_bytes = record_header_bytes.checked_add(varint_len(rid_st.into()))?;
+            record_body_bytes = record_body_bytes.checked_add(rid_st.size())?;
+        }
+        Record::calc_header_size(record_header_bytes).checked_add(record_body_bytes)?
+    } else {
+        0
+    };
+
+    Some(RowFootprint {
+        buffered_cells,
+        cloned_payload,
+        record_bytes,
+    })
 }
 
 fn conflict_is_default_abort(conflict: Option<ResolveType>) -> bool {
@@ -134,33 +489,28 @@ fn convert_row(spec: &Spec, row: &[Option<Value>]) -> Result<Vec<EngineValue>, P
     Ok(converted)
 }
 
-/// Returns `true` only when `spec` resolves unambiguously to an eligible `public`-schema B-tree
-/// table for `Connection::bulk_insert_rows`'s fast path; otherwise fails closed to `copy_insert`.
-fn is_bulk_eligible(
+/// Returns `Some(BulkStagingLayout)` only when `spec` resolves unambiguously to an eligible
+/// `public`-schema B-tree table for `Connection::bulk_insert_rows`'s fast path; otherwise fails
+/// closed to `copy_insert`.
+fn bulk_plan_layout(
     conn: &Arc<Connection>,
     spec: &Spec,
     session: &amphora_pg_analysis::Session<'_>,
-) -> bool {
+) -> Option<BulkStagingLayout> {
     if spec.fields.is_empty() || !allow_user_dml(&spec.relname) {
-        return false;
+        return None;
     }
-    let Some(public_ns) = session.relations.namespace("public") else {
-        return false;
-    };
-    let Some((rel_ns, rel_name)) = session.relations.name(spec.relation) else {
-        return false;
-    };
+    let public_ns = session.relations.namespace("public")?;
+    let (rel_ns, rel_name) = session.relations.name(spec.relation)?;
     if rel_ns != public_ns || rel_name != spec.relname {
-        return false;
+        return None;
     }
 
     let schema = conn.current_schema();
     if schema.is_materialized_view(&spec.relname) {
-        return false;
+        return None;
     }
-    let Some(table) = schema.get_table(&spec.relname).and_then(|t| t.btree()) else {
-        return false;
-    };
+    let table = schema.get_table(&spec.relname).and_then(|t| t.btree())?;
     if !table.has_rowid
         || table.has_autoincrement
         || table.is_strict
@@ -175,10 +525,12 @@ fn is_bulk_eligible(
             .is_empty()
         || schema.get_triggers_for_table(&table.name).next().is_some()
     {
-        return false;
+        return None;
     }
 
-    for col in table.columns() {
+    let table_cols = table.columns();
+    let mut table_col_name_bytes: usize = 0;
+    for col in table_cols {
         if col.is_generated()
             || col.dropped()
             || col.hidden()
@@ -191,27 +543,86 @@ fn is_bulk_eligible(
                 .flatten()
                 .is_some()
         {
-            return false;
+            return None;
         }
+        let col_name = col.name.as_deref()?;
+        table_col_name_bytes = table_col_name_bytes.checked_add(col_name.len())?;
     }
 
+    let mut supplied = vec![false; table_cols.len()];
+    let mut rowid_assigned = false;
+    let mut rowid_alias_input_idx = None;
     let mut supplies_non_null_rowid_alias = false;
-    for &col_idx in &spec.fields {
-        let Some(spec_col) = spec.columns.get(col_idx) else {
-            return false;
-        };
-        let Some((_, table_col)) = table.get_column(&spec_col.name) else {
-            return false;
-        };
-        if table_col.is_rowid_alias()
-            && table.pk_layout.forbids_null_rowid_alias()
-            && table_col.notnull()
-        {
-            supplies_non_null_rowid_alias = true;
+    for (input_idx, &col_idx) in spec.fields.iter().enumerate() {
+        let spec_col = spec.columns.get(col_idx)?;
+        let (table_col_idx, table_col) = table.get_column(&spec_col.name)?;
+        if table_col.is_rowid_alias() {
+            if rowid_assigned {
+                return None;
+            }
+            rowid_assigned = true;
+            rowid_alias_input_idx = Some(input_idx);
+            if table.pk_layout.forbids_null_rowid_alias() && table_col.notnull() {
+                supplies_non_null_rowid_alias = true;
+            }
+        } else {
+            let slot = supplied.get_mut(table_col_idx)?;
+            if *slot {
+                return None;
+            }
+            *slot = true;
         }
     }
 
+    let mut tracks_raw_rowids = rowid_assigned;
+    let mut omitted_default_payload_bytes: usize = 0;
+    let mut omitted_record_header_bytes: usize = 0;
+    let mut omitted_record_body_bytes: usize = 0;
+    let null_header_bytes = varint_len(SerialType::null().into());
+
+    if !rowid_assigned
+        && table.pk_layout.forbids_null_rowid_alias()
+        && let Some(alias_col) = table_cols
+            .iter()
+            .find(|c| c.is_rowid_alias() && c.notnull())
+    {
+        tracks_raw_rowids = true;
+        if let Some(default_expr) = alias_col.default.as_deref() {
+            let fp = constant_default_footprint(default_expr, false)?;
+            omitted_default_payload_bytes =
+                omitted_default_payload_bytes.checked_add(fp.payload_bytes)?;
+        }
+    }
+
+    for (table_col_idx, col) in table_cols.iter().enumerate() {
+        if col.is_rowid_alias() {
+            // Rowid-alias column slots store `Value::Null` in table records (`bulk_insert.rs:2036`).
+            omitted_record_header_bytes =
+                omitted_record_header_bytes.checked_add(null_header_bytes)?;
+            continue;
+        }
+        if supplied.get(table_col_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some(default_expr) = col.default.as_deref() {
+            let fp =
+                constant_default_footprint(default_expr, column_has_text_affinity(&col.ty_str))?;
+            omitted_default_payload_bytes =
+                omitted_default_payload_bytes.checked_add(fp.payload_bytes)?;
+            omitted_record_header_bytes =
+                omitted_record_header_bytes.checked_add(fp.record_header_bytes)?;
+            omitted_record_body_bytes =
+                omitted_record_body_bytes.checked_add(fp.record_body_bytes)?;
+        } else {
+            omitted_record_header_bytes =
+                omitted_record_header_bytes.checked_add(null_header_bytes)?;
+        }
+    }
+
+    let mut index_count: usize = 0;
     let mut has_unique_index = false;
+    let mut uses_probe_reg = false;
+    let mut max_scratch_cols: usize = 0;
     for idx in schema.get_indices(&table.name) {
         if idx.where_clause.is_some()
             || idx.index_method.is_some()
@@ -221,33 +632,67 @@ fn is_bulk_eligible(
             || idx.columns.is_empty()
             || idx.columns.iter().any(|ic| ic.expr.is_some())
         {
-            return false;
+            return None;
         }
+        index_count = index_count.checked_add(1)?;
+        // `build_index_record` pushes each key column plus the trailing rowid (`bulk_insert.rs:1815-1825`).
+        let scratch_cols = idx.columns.len().checked_add(1)?;
+        max_scratch_cols = max_scratch_cols.max(scratch_cols);
         if idx.unique {
             has_unique_index = true;
+            uses_probe_reg = true;
         }
     }
 
+    let mut child_fk_count: usize = 0;
     if conn.foreign_keys_enabled() {
         if schema.any_resolved_fks_referencing(&table.name) {
-            return false;
+            return None;
         }
         if table
             .foreign_keys
             .iter()
             .any(|fk| fk.parent_table.eq_ignore_ascii_case(&table.name))
         {
-            return false;
+            return None;
+        }
+        let Ok(child_fks) = schema.resolved_fks_for_child(&table.name) else {
+            return None;
+        };
+        for fk in child_fks {
+            child_fk_count = child_fk_count.checked_add(1)?;
+            max_scratch_cols = max_scratch_cols.max(fk.child_pos.len());
+            if !fk.parent_uses_rowid {
+                uses_probe_reg = true;
+            }
         }
     }
 
     // Automatic rowids on PostgreSQL versioned storage with a secondary UNIQUE index fail closed
     // inside `bulk_insert_rows` to multi-row SQL fallback; stay on the prepared `copy.insert`.
     if !supplies_non_null_rowid_alias && has_unique_index {
-        return false;
+        return None;
     }
 
-    true
+    // `connection.rs:3109-3112`: 1 table cursor + 1 per secondary index + 1 per child FK parent.
+    let cursor_count = 1usize
+        .checked_add(index_count)?
+        .checked_add(child_fk_count)?;
+
+    Some(BulkStagingLayout {
+        table_cols: table_cols.len(),
+        table_col_name_bytes,
+        input_cols: spec.fields.len(),
+        index_count,
+        cursor_count,
+        tracks_raw_rowids,
+        rowid_alias_input_idx,
+        omitted_default_payload_bytes,
+        omitted_record_header_bytes,
+        omitted_record_body_bytes,
+        uses_probe_reg,
+        max_scratch_cols,
+    })
 }
 
 impl Executor {
@@ -364,10 +809,10 @@ impl Executor {
             )
         };
         let insert = self.prepare(&text)?;
-        let bulk_eligible = {
+        let bulk_layout = {
             let conn = Arc::clone(&insert.get_program().connection);
             let session = self.analysis(None);
-            is_bulk_eligible(&conn, spec, &session)
+            bulk_plan_layout(&conn, spec, &session)
         };
         // ReceiveCopyBegin: overall format byte and per-column format codes (0 = text/csv, 1 = binary).
         let overall = spec.format.wire_format();
@@ -401,9 +846,11 @@ impl Executor {
             reader,
             insert,
             rows: Vec::new(),
-            bulk_eligible,
-            wave_bulk_charged: true,
-            wave_bytes: 0,
+            bulk_layout,
+            wave_mode: WaveMode::Normal,
+            wave_fixed_bytes: 0,
+            wave_var_bytes: 0,
+            wave_peak_scratch: 0,
             wave_charged: 0,
             wave_held: Vec::new(),
             input_charged: 0,
@@ -461,29 +908,61 @@ impl Executor {
         }
     }
 
+    fn oom_overflow() -> PgError {
+        PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
+    }
+
+    fn reserve_rows_slots(rows: &mut Vec<BufferedRow>, growth_slots: usize) -> Result<(), PgError> {
+        if growth_slots > 0 {
+            rows.try_reserve_exact(growth_slots)
+                .map_err(|_| Self::oom_overflow())?;
+        }
+        Ok(())
+    }
+
     /// Charges incoming bytes against `Memory::Budget`, flushing any buffered wave first if tight.
     fn reserve_input(&mut self, copy: &mut CopyIn, data_len: usize) -> Result<(), PgError> {
-        let wanted = copy.reader.buffered_bytes().saturating_add(data_len);
+        let wanted = copy
+            .reader
+            .buffered_bytes()
+            .checked_add(data_len)
+            .ok_or_else(Self::oom_overflow)?;
         if wanted <= copy.input_charged {
             return Ok(());
         }
-        let deficit = wanted.saturating_sub(copy.input_charged);
+        let deficit = wanted
+            .checked_sub(copy.input_charged)
+            .ok_or_else(Self::oom_overflow)?;
         let grant = deficit.max(copy.input_charged);
-        if let Ok(charge) = self.charge(grant) {
-            if let Some(charge) = charge {
-                copy.input_held.push(charge);
+        match self.charge(grant) {
+            Ok(charge) => {
+                if let Some(charge) = charge {
+                    copy.input_held.push(charge);
+                }
+                copy.input_charged = copy
+                    .input_charged
+                    .checked_add(grant)
+                    .ok_or_else(Self::oom_overflow)?;
+                return Ok(());
             }
-            copy.input_charged = copy.input_charged.saturating_add(grant);
-            return Ok(());
+            Err(err) if err.code == SqlState::OUT_OF_MEMORY => {}
+            Err(err) => return Err(err),
         }
-        if grant > deficit
-            && let Ok(charge) = self.charge(deficit)
-        {
-            if let Some(charge) = charge {
-                copy.input_held.push(charge);
+        if grant > deficit {
+            match self.charge(deficit) {
+                Ok(charge) => {
+                    if let Some(charge) = charge {
+                        copy.input_held.push(charge);
+                    }
+                    copy.input_charged = copy
+                        .input_charged
+                        .checked_add(deficit)
+                        .ok_or_else(Self::oom_overflow)?;
+                    return Ok(());
+                }
+                Err(err) if err.code == SqlState::OUT_OF_MEMORY => {}
+                Err(err) => return Err(err),
             }
-            copy.input_charged = copy.input_charged.saturating_add(deficit);
-            return Ok(());
         }
         if !copy.rows.is_empty() {
             self.flush_wave(copy)?;
@@ -491,7 +970,10 @@ impl Executor {
         if let Some(charge) = self.charge(deficit)? {
             copy.input_held.push(charge);
         }
-        copy.input_charged = copy.input_charged.saturating_add(deficit);
+        copy.input_charged = copy
+            .input_charged
+            .checked_add(deficit)
+            .ok_or_else(Self::oom_overflow)?;
         Ok(())
     }
 
@@ -504,68 +986,151 @@ impl Executor {
         }
     }
 
-    /// Reserves `Memory::Budget` room for the next row in the current wave (including the
-    /// transient flat-row copy `Connection::bulk_insert_rows` allocates when `bulk_eligible`);
-    /// if full, flushes the wave and drops its charges before retrying once.
-    fn reserve_wave(
-        &mut self,
-        copy: &mut CopyIn,
-        buffered_bytes: usize,
-        cells_bytes: usize,
-    ) -> Result<(), PgError> {
-        if !copy.wave_bulk_charged && !copy.rows.is_empty() {
+    /// Reserves `Memory::Budget` room for `row` (including the full transient staging footprint of
+    /// `Connection::bulk_insert_rows` when `bulk_layout` is `Some` and exact `copy.rows` capacity
+    /// growth); if full, flushes the wave and drops its charges before starting a fresh wave.
+    fn reserve_wave(&mut self, copy: &mut CopyIn, row: BufferedRow) -> Result<(), PgError> {
+        if copy.wave_mode == WaveMode::SingleRowFallback && !copy.rows.is_empty() {
             self.flush_wave(copy)?;
         }
-        let bulk_overhead = if copy.bulk_eligible { cells_bytes } else { 0 };
-        let row_total = buffered_bytes.saturating_add(bulk_overhead);
-        let needed = copy.wave_bytes.saturating_add(row_total);
-        if needed <= copy.wave_charged {
-            copy.wave_bytes = needed;
-            return Ok(());
-        }
-        let deficit = needed.saturating_sub(copy.wave_charged);
-        let grant = deficit.max(copy.wave_charged);
-        if let Ok(charge) = self.charge(grant) {
-            if let Some(charge) = charge {
-                copy.wave_held.push(charge);
-            }
-            copy.wave_charged = copy.wave_charged.saturating_add(grant);
-            copy.wave_bytes = needed;
-            return Ok(());
-        }
-        if grant > deficit
-            && let Ok(charge) = self.charge(deficit)
-        {
-            if let Some(charge) = charge {
-                copy.wave_held.push(charge);
-            }
-            copy.wave_charged = copy.wave_charged.saturating_add(deficit);
-            copy.wave_bytes = needed;
-            return Ok(());
-        }
+        let fp = row_footprint(&row, copy.bulk_layout.as_ref()).ok_or_else(Self::oom_overflow)?;
+
         if !copy.rows.is_empty() {
-            self.flush_wave(copy)?;
+            let growth_slots = if copy.rows.len() < copy.rows.capacity() {
+                0
+            } else {
+                copy.rows.capacity()
+            };
+            let growth_bytes = growth_slots
+                .checked_mul(std::mem::size_of::<BufferedRow>())
+                .ok_or_else(Self::oom_overflow)?;
+            let buffered_delta = growth_bytes
+                .checked_add(fp.buffered_cells)
+                .ok_or_else(Self::oom_overflow)?;
+            let (scratch_delta, per_row_bulk, next_peak_scratch) =
+                if let Some(layout) = copy.bulk_layout {
+                    let row_scratch = layout
+                        .row_scratch_bytes(&fp)
+                        .ok_or_else(Self::oom_overflow)?;
+                    let next_peak = copy.wave_peak_scratch.max(row_scratch);
+                    let delta_scratch = next_peak
+                        .checked_sub(copy.wave_peak_scratch)
+                        .ok_or_else(Self::oom_overflow)?;
+                    let per_row = layout
+                        .per_row_bulk_bytes(fp.cloned_payload)
+                        .ok_or_else(Self::oom_overflow)?;
+                    (delta_scratch, per_row, next_peak)
+                } else {
+                    (0, 0, 0)
+                };
+            let next_fixed = copy
+                .wave_fixed_bytes
+                .checked_add(scratch_delta)
+                .ok_or_else(Self::oom_overflow)?;
+            let var_delta = buffered_delta
+                .checked_add(per_row_bulk)
+                .ok_or_else(Self::oom_overflow)?;
+            let next_var = copy
+                .wave_var_bytes
+                .checked_add(var_delta)
+                .ok_or_else(Self::oom_overflow)?;
+            let needed = next_fixed
+                .checked_add(next_var)
+                .ok_or_else(Self::oom_overflow)?;
+            if needed <= copy.wave_charged {
+                Self::reserve_rows_slots(&mut copy.rows, growth_slots)?;
+                copy.wave_fixed_bytes = next_fixed;
+                copy.wave_var_bytes = next_var;
+                copy.wave_peak_scratch = next_peak_scratch;
+                copy.rows.push(row);
+                return Ok(());
+            }
+            let deficit = needed
+                .checked_sub(copy.wave_charged)
+                .ok_or_else(Self::oom_overflow)?;
+            // Double only the per-row variable budget so O(1) per-wave fixed overhead is never
+            // amplified geometrically and `wave_held` stays O(log(budget)).
+            let var_charged = copy
+                .wave_charged
+                .checked_sub(copy.wave_fixed_bytes)
+                .ok_or_else(Self::oom_overflow)?;
+            let grant = deficit.max(var_charged);
+            match self.charge(grant) {
+                Ok(charge) => {
+                    Self::reserve_rows_slots(&mut copy.rows, growth_slots)?;
+                    if let Some(charge) = charge {
+                        copy.wave_held.push(charge);
+                    }
+                    copy.wave_charged = copy
+                        .wave_charged
+                        .checked_add(grant)
+                        .ok_or_else(Self::oom_overflow)?;
+                    copy.wave_fixed_bytes = next_fixed;
+                    copy.wave_var_bytes = next_var;
+                    copy.wave_peak_scratch = next_peak_scratch;
+                    copy.rows.push(row);
+                    return Ok(());
+                }
+                Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
+                    self.flush_wave(copy)?;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        // Re-read `bulk_eligible` after flushing in case the flushed wave fell back permanently.
-        let bulk_overhead = if copy.bulk_eligible { cells_bytes } else { 0 };
-        let row_total = buffered_bytes.saturating_add(bulk_overhead);
-        match self.charge(row_total) {
+
+        // Start a fresh wave (`copy.rows` is empty); re-read `bulk_layout` after any flush above.
+        let fresh_buffered = std::mem::size_of::<BufferedRow>()
+            .checked_add(fp.buffered_cells)
+            .ok_or_else(Self::oom_overflow)?;
+        let (fresh_fixed, fresh_per_row_bulk, fresh_peak_scratch) =
+            if let Some(layout) = copy.bulk_layout {
+                let fixed = layout.fixed_wave_bytes().ok_or_else(Self::oom_overflow)?;
+                let row_scratch = layout
+                    .row_scratch_bytes(&fp)
+                    .ok_or_else(Self::oom_overflow)?;
+                let per_row = layout
+                    .per_row_bulk_bytes(fp.cloned_payload)
+                    .ok_or_else(Self::oom_overflow)?;
+                let one_time = fixed
+                    .checked_add(row_scratch)
+                    .ok_or_else(Self::oom_overflow)?;
+                (one_time, per_row, row_scratch)
+            } else {
+                (0, 0, 0)
+            };
+        let fresh_var = fresh_buffered
+            .checked_add(fresh_per_row_bulk)
+            .ok_or_else(Self::oom_overflow)?;
+        let fresh_total = fresh_fixed
+            .checked_add(fresh_var)
+            .ok_or_else(Self::oom_overflow)?;
+        let has_bulk_overhead = fresh_fixed > 0 || fresh_per_row_bulk > 0;
+        match self.charge(fresh_total) {
             Ok(charge) => {
+                Self::reserve_rows_slots(&mut copy.rows, 1)?;
                 if let Some(charge) = charge {
                     copy.wave_held.push(charge);
                 }
-                copy.wave_charged = row_total;
-                copy.wave_bytes = row_total;
-                copy.wave_bulk_charged = true;
+                copy.wave_charged = fresh_total;
+                copy.wave_fixed_bytes = fresh_fixed;
+                copy.wave_var_bytes = fresh_var;
+                copy.wave_peak_scratch = fresh_peak_scratch;
+                copy.wave_mode = WaveMode::Normal;
+                copy.rows.push(row);
                 Ok(())
             }
-            Err(_) if bulk_overhead > 0 => {
-                if let Some(charge) = self.charge(buffered_bytes)? {
+            Err(err) if err.code == SqlState::OUT_OF_MEMORY && has_bulk_overhead => {
+                let charge = self.charge(fresh_buffered)?;
+                Self::reserve_rows_slots(&mut copy.rows, 1)?;
+                if let Some(charge) = charge {
                     copy.wave_held.push(charge);
                 }
-                copy.wave_charged = buffered_bytes;
-                copy.wave_bytes = buffered_bytes;
-                copy.wave_bulk_charged = false;
+                copy.wave_charged = fresh_buffered;
+                copy.wave_fixed_bytes = 0;
+                copy.wave_var_bytes = fresh_buffered;
+                copy.wave_peak_scratch = 0;
+                copy.wave_mode = WaveMode::SingleRowFallback;
+                copy.rows.push(row);
                 Ok(())
             }
             Err(error) => Err(error),
@@ -609,13 +1174,13 @@ impl Executor {
                         }
                     };
                     drop(values);
-                    let cells = row_cells_bytes(&converted);
-                    let buffered = buffered_row_bytes(cells);
-                    self.reserve_wave(copy, buffered, cells)?;
-                    copy.rows.push(BufferedRow {
-                        number,
-                        values: converted,
-                    });
+                    self.reserve_wave(
+                        copy,
+                        BufferedRow {
+                            number,
+                            values: converted,
+                        },
+                    )?;
                 }
                 Err(Refused { error, context }) => {
                     if !copy.rows.is_empty() {
@@ -633,23 +1198,27 @@ impl Executor {
     /// charges strictly after dropping the row buffers (`free-before-refund`).
     fn flush_wave(&mut self, copy: &mut CopyIn) -> Result<(), PgError> {
         if copy.rows.is_empty() {
-            copy.wave_bytes = 0;
+            copy.wave_fixed_bytes = 0;
+            copy.wave_var_bytes = 0;
+            copy.wave_peak_scratch = 0;
             copy.wave_charged = 0;
-            copy.wave_bulk_charged = true;
+            copy.wave_mode = WaveMode::Normal;
             copy.wave_held.clear();
             return Ok(());
         }
         let rows = std::mem::take(&mut copy.rows);
-        let use_bulk = copy.bulk_eligible && copy.wave_bulk_charged;
+        let use_bulk = copy.bulk_layout.is_some() && copy.wave_mode == WaveMode::Normal;
         let result = if use_bulk {
             self.flush_wave_bulk(copy, &rows)
         } else {
             self.flush_wave_rows(copy, &rows)
         };
         drop(rows);
-        copy.wave_bytes = 0;
+        copy.wave_fixed_bytes = 0;
+        copy.wave_var_bytes = 0;
+        copy.wave_peak_scratch = 0;
         copy.wave_charged = 0;
-        copy.wave_bulk_charged = true;
+        copy.wave_mode = WaveMode::Normal;
         copy.wave_held.clear();
         result
     }
@@ -705,7 +1274,7 @@ impl Executor {
                         .with_context(copy.spec.at_line(first_number)));
                     }
                 } else {
-                    copy.bulk_eligible = false;
+                    copy.bulk_layout = None;
                 }
                 copy.copied = copy
                     .copied
@@ -761,7 +1330,12 @@ impl Executor {
             copy.insert.bind_at(index, value.clone()).map_err(engine)?;
         }
         match self.step(&mut copy.insert) {
-            Ok(Ran::Done(changed)) => Ok(u64::try_from(changed.max(0)).unwrap_or(0)),
+            Ok(Ran::Done(changed)) => u64::try_from(changed).map_err(|_| {
+                PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "negative row count from COPY insert",
+                )
+            }),
             // COPY doesn't wait for another session's transaction here.
             Ok(Ran::Waits(_)) => Err(engine(LimboError::SerializationFailure)),
             Err(error) => Err(copy_engine_error(&copy.spec.relname, error)),
@@ -900,7 +1474,23 @@ mod tests {
             time_zone: &tz,
             now: None,
         };
-        assert!(is_bulk_eligible(&conn, &base_spec, &sess_pub));
+        assert_eq!(
+            bulk_plan_layout(&conn, &base_spec, &sess_pub),
+            Some(BulkStagingLayout {
+                table_cols: 1,
+                table_col_name_bytes: 2,
+                input_cols: 1,
+                index_count: 0,
+                cursor_count: 1,
+                tracks_raw_rowids: false,
+                rowid_alias_input_idx: None,
+                omitted_default_payload_bytes: 0,
+                omitted_record_header_bytes: 0,
+                omitted_record_body_bytes: 0,
+                uses_probe_reg: false,
+                max_scratch_cols: 0,
+            })
+        );
 
         // Non-public schema fails closed to `copy_insert`.
         let custom_rel = CustomSchemaRelations {
@@ -914,11 +1504,126 @@ mod tests {
             time_zone: &tz,
             now: None,
         };
-        assert!(!is_bulk_eligible(&conn, &base_spec, &sess_custom));
+        assert_eq!(bulk_plan_layout(&conn, &base_spec, &sess_custom), None);
 
         // Empty column list (`DEFAULT VALUES`) fails closed to `copy_insert`.
         let mut empty_fields = base_spec;
         empty_fields.fields.clear();
-        assert!(!is_bulk_eligible(&conn, &empty_fields, &sess_pub));
+        assert_eq!(bulk_plan_layout(&conn, &empty_fields, &sess_pub), None);
+    }
+
+    #[test]
+    fn bulk_plan_layout_accounts_for_table_width_indexes_raw_rowids_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy_layout.db");
+        let db = Database::open_file(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            Arc::new(PostgresDialect::new()),
+        )
+        .unwrap();
+        let conn = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(amphora_engine::storage::versioned::memory::machine()),
+            )
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE wide_idx (id int PRIMARY KEY, k int, note text DEFAULT 'it''s ok', raw bytea DEFAULT X'deadbeef', extra int)",
+        )
+        .unwrap();
+        conn.execute("CREATE INDEX wide_idx_k ON wide_idx (k, extra)")
+            .unwrap();
+        conn.execute("CREATE TABLE vol_t (k int, r float8 DEFAULT (random()))")
+            .unwrap();
+
+        let tz = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let rel = CustomSchemaRelations {
+            public_oid: 2200,
+            rel_ns: 2200,
+            rel_name: "wide_idx".to_owned(),
+        };
+        let path_pub = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+        let sess = amphora_pg_analysis::Session {
+            path: &path_pub,
+            relations: &rel,
+            time_zone: &tz,
+            now: None,
+        };
+        let spec = Spec {
+            relation: 16384,
+            relname: "wide_idx".to_owned(),
+            columns: vec![
+                Column {
+                    name: "id".to_owned(),
+                    type_oid: type_oid::INT4,
+                    typmod: -1,
+                    not_null: true,
+                },
+                Column {
+                    name: "k".to_owned(),
+                    type_oid: type_oid::INT4,
+                    typmod: -1,
+                    not_null: false,
+                },
+            ],
+            fields: vec![0, 1],
+            format: CopyFormat::Text {
+                delimiter: b'\t',
+                null: "\\N".to_owned(),
+                header: HeaderMode::None,
+            },
+            freeze: false,
+        };
+
+        let layout = bulk_plan_layout(&conn, &spec, &sess).unwrap();
+        assert_eq!(layout.table_cols, 5);
+        assert_eq!(layout.input_cols, 2);
+        assert_eq!(layout.index_count, 1);
+        assert!(layout.tracks_raw_rowids);
+        assert_eq!(layout.rowid_alias_input_idx, Some(0));
+        // "it's ok" (7 B) + X'deadbeef' (4 B) = 11 B cloned default payload per row.
+        assert_eq!(layout.omitted_default_payload_bytes, 11);
+        assert_eq!(layout.max_scratch_cols, 3);
+        assert!(!layout.uses_probe_reg);
+
+        let expected_per_row = 2 * std::mem::size_of::<EngineValue>()
+            + 5 * std::mem::size_of::<EngineValue>()
+            + std::mem::size_of::<EngineValue>()
+            + 11
+            + std::mem::size_of::<i64>()
+            + 2 * std::mem::size_of::<usize>();
+        assert_eq!(layout.per_row_bulk_bytes(0), Some(expected_per_row));
+
+        let vol_rel = CustomSchemaRelations {
+            public_oid: 2200,
+            rel_ns: 2200,
+            rel_name: "vol_t".to_owned(),
+        };
+        let vol_sess = amphora_pg_analysis::Session {
+            path: &path_pub,
+            relations: &vol_rel,
+            time_zone: &tz,
+            now: None,
+        };
+        let vol_spec = Spec {
+            relation: 16384,
+            relname: "vol_t".to_owned(),
+            columns: vec![Column {
+                name: "k".to_owned(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: false,
+            }],
+            fields: vec![0],
+            format: CopyFormat::Text {
+                delimiter: b'\t',
+                null: "\\N".to_owned(),
+                header: HeaderMode::None,
+            },
+            freeze: false,
+        };
+        assert_eq!(bulk_plan_layout(&conn, &vol_spec, &vol_sess), None);
     }
 }
