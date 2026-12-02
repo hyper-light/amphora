@@ -1114,6 +1114,244 @@ pub struct ProgramState {
     /// Per-program analysis of which cursors are eligible for the guarded sequential
     /// `op_new_rowid` rightmost-leaf fast path.
     pub(crate) new_rowid_fast_path: NewRowidFastPath,
+    /// Boxed intra-statement affected-row tracker for multi-row PostgreSQL
+    /// `INSERT ... ON CONFLICT DO UPDATE` (`TM_SelfModified` -> SQLSTATE `21000`).
+    pub(crate) pg_upsert_seen: Option<Box<PgUpsertSeen>>,
+    /// Reusable `Insn::BulkInsert` scratch state retained across executions of the same prepared
+    /// template statement and dropped on reprepare or statement drop.
+    pub(crate) bulk_insert_scratch: Option<Box<crate::storage::bulk_insert::OpBulkInsertState>>,
+}
+
+/// Intra-statement affected-row set for multi-row PostgreSQL `INSERT ... ON CONFLICT DO UPDATE`.
+#[derive(Debug)]
+pub(crate) enum PgUpsertSeen {
+    Rowid(rustc_hash::FxHashSet<i64>),
+    WithoutRowid(PgUpsertWithoutRowidTracker),
+}
+
+impl PgUpsertSeen {
+    #[inline(never)]
+    pub(crate) fn clear(&mut self) {
+        match self {
+            PgUpsertSeen::Rowid(set) => set.clear(),
+            PgUpsertSeen::WithoutRowid(tracker) => tracker.clear(),
+        }
+    }
+}
+
+/// Affected primary-key set for a PostgreSQL `WITHOUT ROWID` `INSERT ... ON CONFLICT DO UPDATE`
+/// statement (`ExecOnConflictUpdate` `TM_SelfModified` -> SQLSTATE `21000`).
+/// Owns `collations` once (`Box<[_]>`, zero `Arc` refcounting) and indexes a flat key arena.
+#[derive(Debug)]
+pub(crate) struct PgUpsertWithoutRowidTracker {
+    pub(crate) cursor_id: usize,
+    collations: Box<[crate::translate::collate::CollationSeq]>,
+    /// Flat arena of affected primary-key tuples (`keys.len() == count * collations.len()`).
+    keys: Vec<Value>,
+    /// Maps collation-normalized 64-bit key hash to tuple indices in `keys`.
+    buckets: rustc_hash::FxHashMap<u64, smallvec::SmallVec<[usize; 1]>>,
+    /// Reusable extraction scratch avoiding per-probe heap allocations.
+    probe_scratch: Vec<Value>,
+}
+
+impl PgUpsertWithoutRowidTracker {
+    pub(crate) fn new(
+        cursor_id: usize,
+        collations: Vec<crate::translate::collate::CollationSeq>,
+    ) -> Self {
+        Self {
+            cursor_id,
+            collations: collations.into_boxed_slice(),
+            keys: Vec::new(),
+            buckets: rustc_hash::FxHashMap::default(),
+            probe_scratch: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.keys.clear();
+        self.buckets.clear();
+        self.probe_scratch.clear();
+    }
+
+    /// Extracts an exact `i64` from an IEEE-754 `f64` iff SQLite's `sqlite_int_float_cmp`
+    /// orders it equal to that integer.
+    fn exact_f64_to_i64(v: f64) -> Option<i64> {
+        const MANT_MASK: u64 = (1u64 << 52) - 1;
+        const IMPLICIT_BIT: u64 = 1u64 << 52;
+        let bits = v.to_bits();
+        let sign = bits.wrapping_shr(63);
+        let exp = bits.wrapping_shr(52) & 0x7ff;
+        let mant = bits & MANT_MASK;
+        if exp == 0 && mant == 0 {
+            return Some(0);
+        }
+        if exp == 1086 && mant == 0 && sign == 1 {
+            return Some(i64::MIN);
+        }
+        if !(1023..=1085).contains(&exp) {
+            return None;
+        }
+        let unbiased = exp.checked_sub(1023)?;
+        let sig = IMPLICIT_BIT | mant;
+        let mag = if unbiased >= 52 {
+            let shift = u32::try_from(unbiased.checked_sub(52)?).ok()?;
+            sig.checked_shl(shift)?
+        } else {
+            let shift = u32::try_from(52u64.checked_sub(unbiased)?).ok()?;
+            let frac_mask = (1u64.checked_shl(shift)?).checked_sub(1)?;
+            if sig & frac_mask != 0 {
+                return None;
+            }
+            sig.checked_shr(shift)?
+        };
+        let signed = i64::try_from(mag).ok()?;
+        if sign == 1 {
+            signed.checked_neg()
+        } else {
+            Some(signed)
+        }
+    }
+
+    fn hash_values(
+        values: &[Value],
+        collations: &[crate::translate::collate::CollationSeq],
+    ) -> u64 {
+        use crate::translate::collate::CollationSeq;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = rustc_hash::FxHasher::default();
+        for (val, &col) in values.iter().zip(collations.iter()) {
+            match val {
+                Value::Null => 0u8.hash(&mut hasher),
+                Value::Numeric(crate::numeric::Numeric::Integer(i)) => {
+                    1u8.hash(&mut hasher);
+                    i.hash(&mut hasher);
+                }
+                Value::Numeric(crate::numeric::Numeric::Float(f)) => {
+                    let v = f64::from(*f);
+                    if let Some(i) = Self::exact_f64_to_i64(v) {
+                        1u8.hash(&mut hasher);
+                        i.hash(&mut hasher);
+                    } else {
+                        2u8.hash(&mut hasher);
+                        v.to_bits().hash(&mut hasher);
+                    }
+                }
+                Value::Text(t) => {
+                    3u8.hash(&mut hasher);
+                    let s = t.as_str();
+                    match col {
+                        CollationSeq::Unset | CollationSeq::Binary => {
+                            s.as_bytes().hash(&mut hasher)
+                        }
+                        CollationSeq::NoCase => {
+                            let prefix = s.split('\0').next().unwrap_or(s);
+                            for b in prefix.bytes() {
+                                b.to_ascii_lowercase().hash(&mut hasher);
+                            }
+                            s.len().hash(&mut hasher);
+                        }
+                        CollationSeq::Rtrim => {
+                            s.trim_end_matches(' ').as_bytes().hash(&mut hasher);
+                        }
+                        CollationSeq::Locale(_) | CollationSeq::Custom(_) => {}
+                    }
+                }
+                Value::Blob(b) => {
+                    4u8.hash(&mut hasher);
+                    b.as_slice().hash(&mut hasher);
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    fn tuples_equal(
+        a: &[Value],
+        b: &[Value],
+        collations: &[crate::translate::collate::CollationSeq],
+    ) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for ((va, vb), &col) in a.iter().zip(b.iter()).zip(collations.iter()) {
+            if crate::types::compare_immutable_single(va, vb, col) != std::cmp::Ordering::Equal {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn extract_into_scratch(&mut self, record: &ImmutableRecord) -> Result<()> {
+        let pk_len = self.collations.len();
+        self.probe_scratch.clear();
+        if self.probe_scratch.capacity() < pk_len {
+            let add = pk_len.saturating_sub(self.probe_scratch.capacity());
+            self.probe_scratch
+                .try_reserve(add)
+                .map_err(|_| LimboError::OutOfMemory)?;
+        }
+        for val_res in record.iter()?.take(pk_len) {
+            self.probe_scratch.push(val_res?.to_owned()?);
+        }
+        if self.probe_scratch.len() != pk_len {
+            return Err(LimboError::Corrupt(
+                "WITHOUT ROWID record shorter than primary key".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn bucket_contains_scratch(&self, hash: u64) -> bool {
+        let pk_len = self.collations.len();
+        let Some(indices) = self.buckets.get(&hash) else {
+            return false;
+        };
+        for &idx in indices {
+            let Some(start) = idx.checked_mul(pk_len) else {
+                continue;
+            };
+            let Some(end) = start.checked_add(pk_len) else {
+                continue;
+            };
+            if let Some(existing) = self.keys.get(start..end) {
+                if Self::tuples_equal(existing, &self.probe_scratch, &self.collations) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn record_key(&mut self, record: &ImmutableRecord) -> Result<()> {
+        self.extract_into_scratch(record)?;
+        let hash = Self::hash_values(&self.probe_scratch, &self.collations);
+        if self.bucket_contains_scratch(hash) {
+            return Ok(());
+        }
+        let pk_len = self.collations.len();
+        let tuple_idx = if pk_len == 0 {
+            0
+        } else {
+            self.keys.len().checked_div(pk_len).unwrap_or(0)
+        };
+        self.keys
+            .try_reserve(pk_len)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        self.buckets
+            .try_reserve(1)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        self.keys.append(&mut self.probe_scratch);
+        self.buckets.entry(hash).or_default().push(tuple_idx);
+        Ok(())
+    }
+
+    pub(crate) fn contains_key(&mut self, record: &ImmutableRecord) -> Result<bool> {
+        self.extract_into_scratch(record)?;
+        let hash = Self::hash_values(&self.probe_scratch, &self.collations);
+        Ok(self.bucket_contains_scratch(hash))
+    }
 }
 
 /// Cached dependent materialized-view check on [`ProgramState`].
@@ -1295,6 +1533,8 @@ impl ProgramState {
             mv_store_cache: None,
             dependent_views_cache: DependentViewsCache::Empty,
             new_rowid_fast_path: NewRowidFastPath::Unknown,
+            pg_upsert_seen: None,
+            bulk_insert_scratch: None,
         }
     }
 
@@ -1511,6 +1751,12 @@ impl ProgramState {
         self.halt_in_progress = false;
         self.pending_cdc_info = None;
         self.subprogram_stmt_cache.clear();
+        if max_cursors.is_some() {
+            self.pg_upsert_seen = None;
+            self.bulk_insert_scratch = None;
+        } else if let Some(seen) = self.pg_upsert_seen.as_mut() {
+            seen.clear();
+        }
     }
 
     /// What `err` does to the statement where that is the error's to say: RAISE names its action, and
@@ -4126,37 +4372,42 @@ impl Program {
                         "RaiseIgnore should be caught by op_program, not reach abort"
                     );
                 }
-                _ => match state.auto_txn_cleanup {
-                    TxnCleanup::RollbackTxn => {
-                        if must_rollback_tx_if_needed {
-                            self.rollback_current_txn(pager);
+                _ => {
+                    match state.auto_txn_cleanup {
+                        TxnCleanup::RollbackTxn => {
+                            if must_rollback_tx_if_needed {
+                                self.rollback_current_txn(pager);
+                            }
                         }
-                    }
-                    TxnCleanup::RollbackSavepoint => {
-                        if can_autocommit_now {
-                            self.rollback_current_txn(pager);
-                        } else if err.is_none() && !pager.is_checkpointing() {
-                            if let Err(end_stmt_err) = state.end_statement(
-                                &self.connection,
-                                pager,
-                                EndStatement::RollbackSavepoint,
-                            ) {
-                                capture_abort_error(
-                                    &mut abort_error,
-                                    end_stmt_err,
-                                    "Failed to rollback statement savepoint during abort",
-                                );
+                        TxnCleanup::RollbackSavepoint => {
+                            if can_autocommit_now {
+                                self.rollback_current_txn(pager);
+                            } else if err.is_none() && !pager.is_checkpointing() {
+                                if let Err(end_stmt_err) = state.end_statement(
+                                    &self.connection,
+                                    pager,
+                                    EndStatement::RollbackSavepoint,
+                                ) {
+                                    capture_abort_error(
+                                        &mut abort_error,
+                                        end_stmt_err,
+                                        "Failed to rollback statement savepoint during abort",
+                                    );
+                                }
+                            }
+                        }
+                        TxnCleanup::None => {
+                            if can_autocommit_now
+                                || (!self.connection.get_auto_commit() && err.is_some())
+                            {
+                                self.rollback_current_txn(pager);
                             }
                         }
                     }
-                    TxnCleanup::None => {
-                        if can_autocommit_now
-                            || (!self.connection.get_auto_commit() && err.is_some())
-                        {
-                            self.rollback_current_txn(pager);
-                        }
+                    if matches!(err, Some(LimboError::Postgres { .. })) && self.change_cnt_on {
+                        self.connection.set_changes(0);
                     }
-                },
+                }
             }
             if (must_rollback_tx_if_needed || inside_explicit_transaction)
                 && !keeps_prior_changes

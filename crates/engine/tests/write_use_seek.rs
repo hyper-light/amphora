@@ -757,11 +757,15 @@ fn verify_multi_unique_upsert(conn: &Arc<Connection>, pk_type: &str, label: &str
         "{label}: expected 2 index seeks on non-conflict upsert"
     );
 
-    // Multi-row interleaved: conflict on u1, non-conflict, NULL u1 + non-NULL u2,
-    // conflict with WHERE false (skipped), then fresh non-conflict.
+    // Seed row 2 before the multi-row upsert so `(5, 'b', 50, 'should_skip')` collides with a
+    // pre-existing row and is skipped by `WHERE m.u2 < 20` on both SQLite and PostgreSQL 19.
+    conn.execute("INSERT INTO m VALUES (2, 'b', 20, 'v2')")
+        .unwrap();
+
+    // Multi-row interleaved: conflict on u1, NULL u1 + non-NULL u2,
+    // conflict on pre-existing row with WHERE false (skipped), then fresh non-conflict.
     conn.execute(
         "INSERT INTO m VALUES \
-         (2, 'b', 20, 'v2'), \
          (3, 'a', 30, 'v1_upd'), \
          (4, NULL, 40, 'v4'), \
          (5, 'b', 50, 'should_skip'), \
@@ -820,6 +824,45 @@ fn verify_multi_unique_upsert(conn: &Arc<Connection>, pk_type: &str, label: &str
         rows_pipe(conn, "SELECT u2, id FROM m ORDER BY u2"),
         vec!["10|1", "20|2", "40|4", "60|6", "90|9", "120|12"]
     );
+    assert_integrity_ok(conn, label);
+
+    // Inserting and re-hitting a key in the SAME `ON CONFLICT(u1) DO UPDATE ... WHERE <false>`
+    // statement skips cleanly on SQLite, while PostgreSQL 19 checks `TM_SelfModified` before
+    // `WHERE`, raising SQLSTATE `21000` and rolling back atomically.
+    let same_stmt_sql = "INSERT INTO m VALUES \
+                         (20, 'dup', 200, 'first'), \
+                         (21, 'dup', 210, 'second') \
+                         ON CONFLICT(u1) DO UPDATE SET payload = excluded.payload WHERE m.u2 < 200";
+    if conn.dialect().name() == "postgres" {
+        let err = conn.execute(same_stmt_sql).unwrap_err();
+        match err {
+            LimboError::Postgres { sqlstate, message } => {
+                assert_eq!(
+                    sqlstate, "21000",
+                    "{label}: expected SQLSTATE 21000, got {sqlstate} ({message})"
+                );
+                assert!(
+                    message.contains("cannot affect row a second time"),
+                    "{label}: unexpected 21000 message: {message}"
+                );
+            }
+            other => panic!("{label}: expected LimboError::Postgres(21000), got {other:?}"),
+        }
+        assert_eq!(
+            rows_pipe(conn, "SELECT id, u1, u2, payload FROM m ORDER BY id"),
+            expected,
+            "{label}: PG 21000 must roll back atomically"
+        );
+    } else {
+        conn.execute(same_stmt_sql).unwrap();
+        let mut expected_sq = expected;
+        expected_sq.push("20|dup|200|first");
+        assert_eq!(
+            rows_pipe(conn, "SELECT id, u1, u2, payload FROM m ORDER BY id"),
+            expected_sq,
+            "{label}: SQLite skips intra-statement WHERE-false conflict"
+        );
+    }
     assert_integrity_ok(conn, label);
 }
 

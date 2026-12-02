@@ -3082,7 +3082,8 @@ impl Connection {
     ) -> Result<crate::BulkInsertOutcome> {
         use crate::storage::bulk_insert::{
             analyze_eligibility, emit_bulk_insert_program_body, BatchRowidKinds, BulkBatchSource,
-            BulkEligibility, BulkEligibilityContext, BulkInsertOutcome, DirectRows,
+            BulkConflictIntent, BulkEligibility, BulkEligibilityContext, BulkInsertOutcome,
+            DirectRows,
         };
         use crate::translate::planner::ROWID_STRS;
         use crate::util::normalize_ident;
@@ -3186,7 +3187,7 @@ impl Connection {
                 temp_schema: other_temp,
                 database_id,
                 connection: self,
-                on_conflict: None,
+                conflict: BulkConflictIntent::Abort,
                 columns: col_slice,
                 cdc_active,
                 is_subprogram: false,
@@ -3253,7 +3254,7 @@ impl Connection {
             program.begin_write_on_database(database_id, target_schema.schema_version)?;
             emit_bulk_insert_program_body(
                 &mut program,
-                plan,
+                *plan,
                 BulkBatchSource::Direct(Arc::new(crate::sync::Mutex::new(Some(DirectRows {
                     row_width,
                     values: flat,

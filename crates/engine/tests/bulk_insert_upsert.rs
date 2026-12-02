@@ -1,0 +1,3145 @@
+//! Conformance, ACID, fast-path, and differential oracle suite for sorted-batch bulk upsert
+//! (`INSERT OR IGNORE`, `ON CONFLICT DO NOTHING`, `ON CONFLICT(<target>) DO NOTHING`,
+//! `ON CONFLICT(<target>) DO UPDATE`, `INSERT OR REPLACE`) and PostgreSQL 19 SQLSTATE `21000`
+//! (`cardinality_violation`) enforcement across both `Insn::BulkInsert` and standard VDBE
+//! (`W4-B3`, `T-T1.7.1`, `AC-T1.8.6`, `T-PG.9.3`).
+
+use amphora_engine::{
+    ConnectOpts, Connection, Database, DatabaseOpts, Dialect, LimboError, Numeric, OpenOptions,
+    PlatformIO, PostgresDialect, SqliteDialect, Value, IO,
+};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialectKind {
+    Sqlite,
+    Postgres,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageMode {
+    Wal,
+    PagerMvcc,
+    Versioned,
+}
+
+const DIALECTS: [DialectKind; 2] = [DialectKind::Sqlite, DialectKind::Postgres];
+const STORAGE_MODES: [StorageMode; 3] = [
+    StorageMode::Wal,
+    StorageMode::PagerMvcc,
+    StorageMode::Versioned,
+];
+
+struct TestDb {
+    _dir: TempDir,
+    db_path: String,
+    dialect: DialectKind,
+    mode: StorageMode,
+    _db: Arc<Database>,
+    conn: Arc<Connection>,
+}
+
+fn default_db_opts() -> DatabaseOpts {
+    DatabaseOpts::new()
+        .with_without_rowid(true)
+        .with_generated_columns(true)
+}
+
+fn open_existing(
+    db_path: &str,
+    dialect: DialectKind,
+    mode: StorageMode,
+    init_journal: bool,
+) -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let d: Arc<dyn Dialect> = match dialect {
+        DialectKind::Sqlite => Arc::new(SqliteDialect),
+        DialectKind::Postgres => Arc::new(PostgresDialect::new()),
+    };
+    let open_opts = OpenOptions::new(d).db_opts(default_db_opts());
+    let db = Database::open(io, db_path, open_opts).unwrap();
+    let connect_opts = match mode {
+        StorageMode::Wal | StorageMode::PagerMvcc => ConnectOpts::new(),
+        StorageMode::Versioned => ConnectOpts::new().with_versioned_storage(),
+    };
+    let conn = db.connect(connect_opts).unwrap();
+    if init_journal && matches!(mode, StorageMode::PagerMvcc) {
+        conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+    }
+    (db, conn)
+}
+
+fn open_db(dialect: DialectKind, mode: StorageMode) -> TestDb {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir
+        .path()
+        .join("bulk_upsert.db")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (db, conn) = open_existing(&db_path, dialect, mode, true);
+    TestDb {
+        _dir: dir,
+        db_path,
+        dialect,
+        mode,
+        _db: db,
+        conn,
+    }
+}
+
+impl TestDb {
+    fn reopen(self) -> Self {
+        let TestDb {
+            _dir,
+            db_path,
+            dialect,
+            mode,
+            _db,
+            conn,
+        } = self;
+        drop(conn);
+        drop(_db);
+        let (db, conn) = open_existing(&db_path, dialect, mode, false);
+        TestDb {
+            _dir,
+            db_path,
+            dialect,
+            mode,
+            _db: db,
+            conn,
+        }
+    }
+}
+
+fn query(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
+    conn.prepare(sql).unwrap().run_collect_rows().unwrap()
+}
+
+fn scalar_i64(conn: &Arc<Connection>, sql: &str) -> i64 {
+    let rows = query(conn, sql);
+    assert_eq!(rows.len(), 1, "expected 1 row for `{sql}`, got {rows:?}");
+    match &rows[0][0] {
+        Value::Numeric(Numeric::Integer(v)) => *v,
+        other => panic!("expected integer for `{sql}`, got {other:?}"),
+    }
+}
+
+fn int(v: i64) -> Value {
+    Value::from_i64(v)
+}
+
+fn float(v: f64) -> Value {
+    Value::from_f64(v)
+}
+
+fn text(s: impl Into<String>) -> Value {
+    Value::from_text(s.into())
+}
+
+fn assert_value_typed_eq(actual: &Value, expected: &Value, ctx: &str) {
+    match (actual, expected) {
+        (Value::Null, Value::Null) => {}
+        (Value::Numeric(Numeric::Integer(a)), Value::Numeric(Numeric::Integer(b))) => {
+            assert_eq!(a, b, "{ctx}: integer mismatch");
+        }
+        (Value::Numeric(Numeric::Float(a)), Value::Numeric(Numeric::Float(b))) => {
+            assert_eq!(
+                f64::from(*a).to_bits(),
+                f64::from(*b).to_bits(),
+                "{ctx}: float mismatch"
+            );
+        }
+        (Value::Text(a), Value::Text(b)) => {
+            assert_eq!(a.as_str(), b.as_str(), "{ctx}: text mismatch");
+        }
+        (Value::Blob(a), Value::Blob(b)) => {
+            assert_eq!(a.as_slice(), b.as_slice(), "{ctx}: blob mismatch");
+        }
+        _ => panic!("{ctx}: storage class mismatch: actual={actual:?} vs expected={expected:?}"),
+    }
+}
+
+fn assert_rows_typed(actual: &[Vec<Value>], expected: &[Vec<Value>], ctx: &str) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{ctx}: row count mismatch (actual={actual:?}, expected={expected:?})"
+    );
+    for (r, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "{ctx} row {r}: column count mismatch"
+        );
+        for (c, (gv, wv)) in got.iter().zip(want.iter()).enumerate() {
+            assert_value_typed_eq(gv, wv, &format!("{ctx} row {r} col {c}"));
+        }
+    }
+}
+
+fn assert_integrity_ok(conn: &Arc<Connection>, ctx: &str) {
+    assert_rows_typed(
+        &query(conn, "PRAGMA integrity_check"),
+        &[vec![text("ok")]],
+        &format!("{ctx}: PRAGMA integrity_check"),
+    );
+}
+
+fn explain_has_bulk_insert(conn: &Arc<Connection>, sql: &str) -> bool {
+    query(conn, &format!("EXPLAIN {sql}"))
+        .into_iter()
+        .any(|row| matches!(row.get(1), Some(Value::Text(op)) if op.as_str() == "BulkInsert"))
+}
+
+fn assert_pg_21000(err: LimboError, ctx: &str) {
+    match err {
+        LimboError::Postgres { sqlstate, message } => {
+            assert_eq!(
+                sqlstate, "21000",
+                "{ctx}: expected SQLSTATE 21000, got {sqlstate} ({message})"
+            );
+            assert!(
+                message.contains("cannot affect row a second time"),
+                "{ctx}: unexpected 21000 message: {message}"
+            );
+        }
+        other => panic!("{ctx}: expected LimboError::Postgres(21000), got {other:?}"),
+    }
+}
+
+fn assert_unique_err(err: LimboError, expected_target: &str, ctx: &str) {
+    assert_eq!(err.sqlite_result_code(), 19, "{ctx}: {err:?}");
+    match err {
+        LimboError::Constraint(msg) => {
+            assert_eq!(
+                msg,
+                format!("UNIQUE constraint failed: {expected_target}"),
+                "{ctx}: unexpected UNIQUE message"
+            );
+        }
+        other => panic!("{ctx}: expected Constraint(UNIQUE), got {other:?}"),
+    }
+}
+
+fn assert_not_null_err(err: LimboError, expected_target: &str, ctx: &str) {
+    assert_eq!(err.sqlite_result_code(), 19, "{ctx}: {err:?}");
+    match err {
+        LimboError::Constraint(msg) => {
+            assert_eq!(
+                msg,
+                format!("NOT NULL constraint failed: {expected_target}"),
+                "{ctx}: unexpected NOT NULL message"
+            );
+        }
+        other => panic!("{ctx}: expected Constraint(NOT NULL), got {other:?}"),
+    }
+}
+
+fn assert_check_err(err: LimboError, expected_substr: &str, ctx: &str) {
+    assert_eq!(err.sqlite_result_code(), 19, "{ctx}: {err:?}");
+    match err {
+        LimboError::Constraint(msg) => {
+            assert!(
+                msg.starts_with("CHECK constraint failed:") && msg.contains(expected_substr),
+                "{ctx}: expected CHECK error containing `{expected_substr}`, got `{msg}`"
+            );
+        }
+        other => panic!("{ctx}: expected Constraint(CHECK), got {other:?}"),
+    }
+}
+
+fn assert_datatype_mismatch(err: LimboError, ctx: &str) {
+    match err {
+        LimboError::Constraint(msg) => {
+            assert_eq!(msg, "datatype mismatch", "{ctx}: unexpected message");
+        }
+        other => panic!("{ctx}: expected datatype mismatch, got {other:?}"),
+    }
+}
+
+/// Executes `sql` on an eligible table (`fast_conn`) and an identically seeded table forced onto
+/// standard VDBE via a no-op `AFTER INSERT` trigger (`ref_conn`), asserting fast-path non-vacuity
+/// and exact parity of rows, `changes()`, `total_changes()`, `last_insert_rowid()`, and integrity.
+fn assert_differential_ok(
+    fast_conn: &Arc<Connection>,
+    ref_conn: &Arc<Connection>,
+    sql: &str,
+    verify_sql: &str,
+    expect_fast_path: bool,
+    ctx: &str,
+) {
+    let fast_runs_before = fast_conn.bulk_insert_fast_path_runs();
+    let ref_runs_before = ref_conn.bulk_insert_fast_path_runs();
+    assert_eq!(
+        explain_has_bulk_insert(fast_conn, sql),
+        expect_fast_path,
+        "{ctx}: EXPLAIN BulkInsert mismatch for `{sql}`"
+    );
+    assert!(
+        !explain_has_bulk_insert(ref_conn, sql),
+        "{ctx}: reference triggered table must stay on standard VDBE for `{sql}`"
+    );
+
+    fast_conn.execute(sql).unwrap();
+    ref_conn.execute(sql).unwrap();
+
+    let expected_fast_runs = if expect_fast_path {
+        fast_runs_before + 1
+    } else {
+        fast_runs_before
+    };
+    assert_eq!(
+        fast_conn.bulk_insert_fast_path_runs(),
+        expected_fast_runs,
+        "{ctx}: fast-path counter mismatch for `{sql}`"
+    );
+    assert_eq!(
+        ref_conn.bulk_insert_fast_path_runs(),
+        ref_runs_before,
+        "{ctx}: reference counter must not increment for `{sql}`"
+    );
+
+    assert_eq!(
+        fast_conn.changes(),
+        ref_conn.changes(),
+        "{ctx}: changes() mismatch for `{sql}`"
+    );
+    assert_eq!(
+        scalar_i64(fast_conn, "SELECT changes()"),
+        scalar_i64(ref_conn, "SELECT changes()"),
+        "{ctx}: SQL changes() mismatch for `{sql}`"
+    );
+    assert_eq!(
+        fast_conn.total_changes(),
+        ref_conn.total_changes(),
+        "{ctx}: total_changes() mismatch for `{sql}`"
+    );
+    assert_eq!(
+        fast_conn.last_insert_rowid(),
+        ref_conn.last_insert_rowid(),
+        "{ctx}: last_insert_rowid() mismatch for `{sql}`"
+    );
+
+    let fast_rows = query(fast_conn, verify_sql);
+    let ref_rows = query(ref_conn, verify_sql);
+    assert_rows_typed(&fast_rows, &ref_rows, &format!("{ctx}: rows after `{sql}`"));
+    assert_integrity_ok(fast_conn, ctx);
+    assert_integrity_ok(ref_conn, ctx);
+}
+
+/// Do: execute eligible `INSERT OR IGNORE`, `ON CONFLICT DO NOTHING`,
+/// `ON CONFLICT(<target>) DO NOTHING`, `ON CONFLICT(<target>) DO UPDATE`, and `INSERT OR REPLACE`
+/// batches across SQLite 3.54.1 and PostgreSQL 19 on WAL, Pager MVCC, and Versioned storage, then
+/// reopen each database from disk.
+/// Expect: every eligible batch emits `BulkInsert`, increments `bulk_insert_fast_path_runs()`,
+/// produces exact final rows and counters, passes `PRAGMA integrity_check`, and survives reopen.
+#[test]
+fn fast_path_executes_for_all_eligible_conflict_modes_and_survives_reopen() {
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("{dialect:?}/{mode:?}");
+            let db = open_db(dialect, mode);
+            let conn = &db.conn;
+
+            conn.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v TEXT, score INTEGER)",
+            )
+            .unwrap();
+            conn.execute("CREATE INDEX idx_t_score ON t(score)")
+                .unwrap();
+
+            let mut expected_runs = 0u64;
+
+            // 1. Plain seed via BulkInsert.
+            conn.execute("INSERT INTO t VALUES (10, 100, 'init10', 1), (20, 200, 'init20', 2)")
+                .unwrap();
+            expected_runs += 1;
+            assert_eq!(conn.bulk_insert_fast_path_runs(), expected_runs, "{ctx}");
+
+            // 2. Untargeted ON CONFLICT DO NOTHING.
+            let sql_dn = "INSERT INTO t VALUES (30, 100, 'skip_u', 9), (10, 300, 'skip_pk', 9), (25, 250, 'ok25', 5) ON CONFLICT DO NOTHING";
+            assert!(explain_has_bulk_insert(conn, sql_dn), "{ctx}: DO NOTHING");
+            conn.execute(sql_dn).unwrap();
+            expected_runs += 1;
+            assert_eq!(conn.bulk_insert_fast_path_runs(), expected_runs, "{ctx}");
+            assert_eq!(conn.changes(), 1, "{ctx}: DO NOTHING changes");
+            assert_eq!(conn.last_insert_rowid(), 25, "{ctx}: DO NOTHING last_rowid");
+
+            // 3. Targeted ON CONFLICT(u) DO NOTHING.
+            let sql_tdn = "INSERT INTO t VALUES (40, 250, 'skip_u250', 9), (15, 150, 'ok15', 3) ON CONFLICT(u) DO NOTHING";
+            assert!(
+                explain_has_bulk_insert(conn, sql_tdn),
+                "{ctx}: targeted DO NOTHING"
+            );
+            conn.execute(sql_tdn).unwrap();
+            expected_runs += 1;
+            assert_eq!(conn.bulk_insert_fast_path_runs(), expected_runs, "{ctx}");
+            assert_eq!(conn.changes(), 1, "{ctx}: targeted DO NOTHING changes");
+            assert_eq!(conn.last_insert_rowid(), 15, "{ctx}");
+
+            // 4. Targeted ON CONFLICT(id) DO UPDATE updating both indexed (`score`) & non-indexed (`v`).
+            let sql_du_pk = "INSERT INTO t VALUES (20, 999, 'upd20', 50), (5, 50, 'new5', 7), (10, 888, 'upd10', 40) ON CONFLICT(id) DO UPDATE SET v = t.v || ':' || excluded.v, score = t.score + excluded.score";
+            assert!(
+                explain_has_bulk_insert(conn, sql_du_pk),
+                "{ctx}: PK DO UPDATE"
+            );
+            conn.execute(sql_du_pk).unwrap();
+            expected_runs += 1;
+            assert_eq!(conn.bulk_insert_fast_path_runs(), expected_runs, "{ctx}");
+            assert_eq!(conn.changes(), 3, "{ctx}: PK DO UPDATE changes");
+            // Row (5, 50, ...) was the last INSERTed row; (10, ...) was an UPDATE.
+            assert_eq!(
+                conn.last_insert_rowid(),
+                5,
+                "{ctx}: PK DO UPDATE last_rowid"
+            );
+
+            // 5. Targeted ON CONFLICT(u) DO UPDATE (secondary unique index target).
+            let sql_du_u = "INSERT INTO t VALUES (99, 150, 'u_upd15', 10), (35, 350, 'new35', 8) ON CONFLICT(u) DO UPDATE SET v = excluded.v, score = t.score + excluded.score";
+            assert!(
+                explain_has_bulk_insert(conn, sql_du_u),
+                "{ctx}: secondary UNIQUE DO UPDATE"
+            );
+            conn.execute(sql_du_u).unwrap();
+            expected_runs += 1;
+            assert_eq!(conn.bulk_insert_fast_path_runs(), expected_runs, "{ctx}");
+            assert_eq!(conn.changes(), 2, "{ctx}");
+            assert_eq!(conn.last_insert_rowid(), 35, "{ctx}");
+
+            // 6. SQLite-only OR IGNORE and OR REPLACE (PK-only + non-unique index).
+            if matches!(dialect, DialectKind::Sqlite) {
+                let sql_ign =
+                    "INSERT OR IGNORE INTO t VALUES (10, 999, 'skip', 1), (45, 450, 'ok45', 4)";
+                assert!(explain_has_bulk_insert(conn, sql_ign), "{ctx}: OR IGNORE");
+                conn.execute(sql_ign).unwrap();
+                expected_runs += 1;
+                assert_eq!(conn.bulk_insert_fast_path_runs(), expected_runs, "{ctx}");
+                assert_eq!(conn.changes(), 1, "{ctx}");
+
+                conn.execute("CREATE TABLE rep(id INTEGER PRIMARY KEY, tag TEXT, score INTEGER)")
+                    .unwrap();
+                conn.execute("CREATE INDEX idx_rep_score ON rep(score)")
+                    .unwrap();
+                conn.execute("INSERT INTO rep VALUES (1, 'old1', 10), (2, 'old2', 20)")
+                    .unwrap();
+                expected_runs += 1;
+
+                let sql_rep = "INSERT OR REPLACE INTO rep VALUES (2, 'new2', 200), (3, 'new3', 30), (1, 'new1', 100)";
+                assert!(explain_has_bulk_insert(conn, sql_rep), "{ctx}: OR REPLACE");
+                conn.execute(sql_rep).unwrap();
+                expected_runs += 1;
+                assert_eq!(conn.bulk_insert_fast_path_runs(), expected_runs, "{ctx}");
+                assert_eq!(conn.changes(), 3, "{ctx}: OR REPLACE changes");
+                assert_eq!(conn.last_insert_rowid(), 1, "{ctx}: OR REPLACE last_rowid");
+            }
+
+            let expected_t = if matches!(dialect, DialectKind::Sqlite) {
+                vec![
+                    vec![int(5), int(50), text("new5"), int(7)],
+                    vec![int(10), int(100), text("init10:upd10"), int(41)],
+                    vec![int(15), int(150), text("u_upd15"), int(13)],
+                    vec![int(20), int(200), text("init20:upd20"), int(52)],
+                    vec![int(25), int(250), text("ok25"), int(5)],
+                    vec![int(35), int(350), text("new35"), int(8)],
+                    vec![int(45), int(450), text("ok45"), int(4)],
+                ]
+            } else {
+                vec![
+                    vec![int(5), int(50), text("new5"), int(7)],
+                    vec![int(10), int(100), text("init10:upd10"), int(41)],
+                    vec![int(15), int(150), text("u_upd15"), int(13)],
+                    vec![int(20), int(200), text("init20:upd20"), int(52)],
+                    vec![int(25), int(250), text("ok25"), int(5)],
+                    vec![int(35), int(350), text("new35"), int(8)],
+                ]
+            };
+
+            assert_rows_typed(
+                &query(conn, "SELECT id, u, v, score FROM t ORDER BY id"),
+                &expected_t,
+                &format!("{ctx}: pre-reopen t"),
+            );
+            // Verify non-unique index on `score` reflects updated entries cleanly.
+            assert_rows_typed(
+                &query(
+                    conn,
+                    "SELECT id, score FROM t WHERE score >= 40 ORDER BY score, id",
+                ),
+                &[vec![int(10), int(41)], vec![int(20), int(52)]],
+                &format!("{ctx}: updated index lookup"),
+            );
+            assert_integrity_ok(conn, &format!("{ctx} pre-reopen"));
+
+            // Reopen durability check.
+            let reopened = db.reopen();
+            assert_rows_typed(
+                &query(&reopened.conn, "SELECT id, u, v, score FROM t ORDER BY id"),
+                &expected_t,
+                &format!("{ctx}: post-reopen t"),
+            );
+            if matches!(dialect, DialectKind::Sqlite) {
+                assert_rows_typed(
+                    &query(
+                        &reopened.conn,
+                        "SELECT id, tag, score FROM rep ORDER BY score",
+                    ),
+                    &[
+                        vec![int(3), text("new3"), int(30)],
+                        vec![int(1), text("new1"), int(100)],
+                        vec![int(2), text("new2"), int(200)],
+                    ],
+                    &format!("{ctx}: post-reopen rep index order"),
+                );
+            }
+            assert_integrity_ok(&reopened.conn, &format!("{ctx} post-reopen"));
+        }
+    }
+}
+
+/// Do: run differential comparisons of unsorted multi-unique `ON CONFLICT DO NOTHING` and
+/// `INSERT OR IGNORE` batches (chains, collations, NULL distinctness, numeric equivalence,
+/// all-suppressed batches, and auto-rowid preservation) between `BulkInsert` and standard VDBE.
+/// Expect: identical rows, `changes()`, `total_changes()`, `last_insert_rowid()`, and integrity.
+#[test]
+fn differential_unsorted_multi_unique_do_nothing_and_or_ignore_vs_standard_vdbe() {
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("{dialect:?}/{mode:?}");
+            let fast = open_db(dialect, mode);
+            let refdb = open_db(dialect, mode);
+
+            let ddl = [
+                "CREATE TABLE u(id INTEGER PRIMARY KEY, u1 TEXT COLLATE NOCASE UNIQUE, u2 INTEGER UNIQUE, u3 REAL UNIQUE)",
+                "CREATE INDEX idx_u_u2 ON u(u2)",
+            ];
+            for sql in ddl {
+                fast.conn.execute(sql).unwrap();
+                refdb.conn.execute(sql).unwrap();
+            }
+            refdb
+                .conn
+                .execute("CREATE TRIGGER ref_noop AFTER INSERT ON u BEGIN SELECT 1; END")
+                .unwrap();
+
+            let verify = "SELECT id, u1, u2, u3 FROM u ORDER BY id";
+
+            // Unsorted PK + NOCASE collision + chained suppression:
+            // Row 0 (30, 'Alpha', 1, 1.0) survives.
+            // Row 1 (10, 'ALPHA', 2, 2.0) suppressed on NOCASE u1 -> must NOT claim u2=2 or u3=2.0!
+            // Row 2 (20, 'beta', 2, 2.0) survives because row 1 was suppressed!
+            // Row 3 (25, 'gamma', 3, 2) suppressed because 2 == 2.0 in u3!
+            // Row 4 (40, NULL, NULL, NULL) survives (NULLs distinct).
+            // Row 5 (5, NULL, NULL, NULL) survives (NULLs distinct).
+            assert_differential_ok(
+                &fast.conn,
+                &refdb.conn,
+                "INSERT INTO u VALUES \
+                 (30, 'Alpha', 1, 1.0), \
+                 (10, 'ALPHA', 2, 2.0), \
+                 (20, 'beta', 2, 2.0), \
+                 (25, 'gamma', 3, 2), \
+                 (40, NULL, NULL, NULL), \
+                 (5, NULL, NULL, NULL) \
+                 ON CONFLICT DO NOTHING",
+                verify,
+                true,
+                &format!("{ctx} unsorted multi-unique"),
+            );
+
+            // All-suppressed batch: changes() == 0, last_insert_rowid() unchanged.
+            assert_differential_ok(
+                &fast.conn,
+                &refdb.conn,
+                "INSERT INTO u VALUES (30, 'z1', 91, 91.0), (99, 'alpha', 92, 92.0) ON CONFLICT DO NOTHING",
+                verify,
+                true,
+                &format!("{ctx} all-suppressed"),
+            );
+            assert_eq!(fast.conn.changes(), 0, "{ctx}");
+            assert_eq!(fast.conn.last_insert_rowid(), 5, "{ctx}");
+
+            // Alternating 4-row chain colliding with disk & intra-batch keys.
+            assert_differential_ok(
+                &fast.conn,
+                &refdb.conn,
+                "INSERT INTO u VALUES \
+                 (50, 'c1', 50, 50.0), \
+                 (50, 'c2', 60, 60.0), \
+                 (60, 'c2', 50, 70.0), \
+                 (60, 'c2', 60, 60.0) \
+                 ON CONFLICT DO NOTHING",
+                verify,
+                true,
+                &format!("{ctx} 4-row chain"),
+            );
+
+            // Targeted ON CONFLICT(u1) DO NOTHING where a row collides on BOTH u1 (target) and u2 (untargeted):
+            // targeted u1 is checked first so the row is suppressed, NOT aborted!
+            assert_differential_ok(
+                &fast.conn,
+                &refdb.conn,
+                "INSERT INTO u VALUES (70, 'ALPHA', 1, 1.0), (71, 'delta', 71, 71.0) ON CONFLICT(u1) DO NOTHING",
+                verify,
+                true,
+                &format!("{ctx} targeted suppresses even when untargeted also collides"),
+            );
+
+            // SQLite OR IGNORE differential with NOT NULL, CHECK, and mixed explicit/NULL rowids.
+            if matches!(dialect, DialectKind::Sqlite) {
+                let fast_a = open_db(dialect, mode);
+                let ref_a = open_db(dialect, mode);
+                let ddl_a = "CREATE TABLE ign(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, x INTEGER NOT NULL, y INTEGER CHECK(y > 0))";
+                fast_a.conn.execute(ddl_a).unwrap();
+                ref_a.conn.execute(ddl_a).unwrap();
+                ref_a
+                    .conn
+                    .execute("CREATE TRIGGER ref_ign AFTER INSERT ON ign BEGIN SELECT 1; END")
+                    .unwrap();
+                fast_a
+                    .conn
+                    .execute("INSERT INTO ign VALUES (10, 100, 1, 1)")
+                    .unwrap();
+                ref_a
+                    .conn
+                    .execute("INSERT INTO ign VALUES (10, 100, 1, 1)")
+                    .unwrap();
+
+                let expect_auto_fast = !matches!(mode, StorageMode::PagerMvcc);
+                assert_differential_ok(
+                    &fast_a.conn,
+                    &ref_a.conn,
+                    "INSERT OR IGNORE INTO ign(id, u, x, y) VALUES \
+                     (NULL, 101, NULL, 1), \
+                     (NULL, 102, 1, -5), \
+                     (15, 100, 1, 1), \
+                     (NULL, 103, 1, 2), \
+                     (NULL, 103, 1, 3), \
+                     (NULL, 104, 1, 4)",
+                    "SELECT id, u, x, y FROM ign ORDER BY id",
+                    expect_auto_fast,
+                    &format!("{ctx} OR IGNORE auto-rowid + NOT NULL + CHECK + UNIQUE"),
+                );
+            }
+        }
+    }
+}
+
+/// Do: verify targeted `ON CONFLICT(target) DO NOTHING` aborts atomically on untargeted UNIQUE
+/// collisions, `NOT NULL`, `CHECK`, and `datatype mismatch`, whereas `INSERT OR IGNORE` suppresses
+/// `NOT NULL` and `CHECK` while still aborting on `datatype mismatch` and `FOREIGN KEY`.
+/// Expect: exact error classification, lowest-arrival-index error, and atomic rollback in both
+/// autocommit and explicit `BEGIN ... COMMIT` transactions.
+#[test]
+fn targeted_do_nothing_and_or_ignore_error_precedence_and_atomicity() {
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("{dialect:?}/{mode:?}");
+            let db = open_db(dialect, mode);
+            let conn = &db.conn;
+            conn.execute("PRAGMA foreign_keys = ON").unwrap();
+            conn.execute("CREATE TABLE parent(pid INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute("INSERT INTO parent VALUES (1)").unwrap();
+            conn.execute(
+                "CREATE TABLE t(\
+                    id INTEGER PRIMARY KEY, \
+                    u1 INTEGER UNIQUE, \
+                    u2 INTEGER UNIQUE, \
+                    nn INTEGER NOT NULL, \
+                    ck INTEGER CHECK(ck > 0), \
+                    pid INTEGER REFERENCES parent(pid)\
+                )",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 10, 100, 1, 1, 1)")
+                .unwrap();
+
+            // Untargeted u2 collision under ON CONFLICT(u1) DO NOTHING aborts atomically.
+            let sql_untargeted = "INSERT INTO t VALUES (2, 10, 200, 1, 1, 1), (3, 30, 300, 1, 1, 1), (4, 40, 100, 1, 1, 1) ON CONFLICT(u1) DO NOTHING";
+            assert!(explain_has_bulk_insert(conn, sql_untargeted), "{ctx}");
+            let err = conn.execute(sql_untargeted).unwrap_err();
+            assert_unique_err(err, "t.u2", &format!("{ctx} untargeted u2"));
+            assert_eq!(scalar_i64(conn, "SELECT count(*) FROM t"), 1, "{ctx}");
+
+            // Untargeted PK collision under ON CONFLICT(u1) DO NOTHING aborts atomically.
+            let err = conn
+                .execute(
+                    "INSERT INTO t VALUES (5, 50, 500, 1, 1, 1), (1, 60, 600, 1, 1, 1) ON CONFLICT(u1) DO NOTHING",
+                )
+                .unwrap_err();
+            assert_unique_err(err, "t.id", &format!("{ctx} untargeted PK"));
+            assert_eq!(scalar_i64(conn, "SELECT count(*) FROM t"), 1, "{ctx}");
+
+            // ON CONFLICT DO NOTHING does NOT suppress NOT NULL or CHECK.
+            let err = conn
+                .execute(
+                    "INSERT INTO t VALUES (5, 50, 500, 1, 1, 1), (6, 60, 600, NULL, 1, 1) ON CONFLICT DO NOTHING",
+                )
+                .unwrap_err();
+            assert_not_null_err(err, "t.nn", &format!("{ctx} DO NOTHING NOT NULL"));
+            assert_eq!(scalar_i64(conn, "SELECT count(*) FROM t"), 1, "{ctx}");
+
+            let err = conn
+                .execute(
+                    "INSERT INTO t VALUES (5, 50, 500, 1, 1, 1), (6, 60, 600, 1, -1, 1) ON CONFLICT DO NOTHING",
+                )
+                .unwrap_err();
+            assert_check_err(err, "ck > 0", &format!("{ctx} DO NOTHING CHECK"));
+            assert_eq!(scalar_i64(conn, "SELECT count(*) FROM t"), 1, "{ctx}");
+
+            // Explicit transaction savepoint rollback preserves earlier rows in the same tx.
+            conn.execute("BEGIN").unwrap();
+            conn.execute("INSERT INTO t VALUES (2, 20, 200, 1, 1, 1)")
+                .unwrap();
+            let err = conn
+                .execute(
+                    "INSERT INTO t VALUES (3, 30, 300, 1, 1, 1), (4, 40, 200, 1, 1, 1) ON CONFLICT(u1) DO NOTHING",
+                )
+                .unwrap_err();
+            assert_unique_err(err, "t.u2", &format!("{ctx} tx savepoint"));
+            conn.execute("COMMIT").unwrap();
+            assert_rows_typed(
+                &query(conn, "SELECT id, u1, u2 FROM t ORDER BY id"),
+                &[
+                    vec![int(1), int(10), int(100)],
+                    vec![int(2), int(20), int(200)],
+                ],
+                &format!("{ctx}: tx savepoint keeps row 2, rolls back row 3"),
+            );
+
+            if matches!(dialect, DialectKind::Sqlite) {
+                // OR IGNORE still aborts on datatype mismatch and FK failure!
+                let sql_dt = "INSERT OR IGNORE INTO t VALUES (3, 30, 300, 1, 1, 1), ('bad_int', 40, 400, 1, 1, 1)";
+                assert!(explain_has_bulk_insert(conn, sql_dt), "{ctx}");
+                let err = conn.execute(sql_dt).unwrap_err();
+                assert_datatype_mismatch(err, &format!("{ctx} OR IGNORE datatype mismatch"));
+                assert_eq!(scalar_i64(conn, "SELECT count(*) FROM t"), 2, "{ctx}");
+
+                let sql_fk =
+                    "INSERT OR IGNORE INTO t VALUES (3, 30, 300, 1, 1, 1), (4, 40, 400, 1, 1, 999)";
+                assert!(explain_has_bulk_insert(conn, sql_fk), "{ctx}");
+                let err = conn.execute(sql_fk).unwrap_err();
+                assert!(
+                    matches!(err, LimboError::ForeignKeyConstraint(_)),
+                    "{ctx}: OR IGNORE must still fail FK, got {err:?}"
+                );
+                assert_eq!(scalar_i64(conn, "SELECT count(*) FROM t"), 2, "{ctx}");
+            }
+            assert_integrity_ok(conn, &ctx);
+        }
+    }
+}
+
+/// Do: test `ON CONFLICT(<target>) DO UPDATE` updating indexed and non-indexed columns, key swaps,
+/// storage-class changes (`1` -> `1.0`), bound parameters in both `VALUES` and `SET` across
+/// `Statement::reset()`, table aliases, post-update `NOT NULL` / `CHECK` / `FK` failures, and
+/// `ALTER TABLE ADD COLUMN ... DEFAULT` short disk rows.
+/// Expect: fast path runs and produces exact differential parity with standard VDBE.
+#[test]
+fn do_update_indexed_columns_params_alias_checks_fks_and_short_records() {
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("{dialect:?}/{mode:?}");
+            let fast = open_db(dialect, mode);
+            let refdb = open_db(dialect, mode);
+
+            for conn in [&fast.conn, &refdb.conn] {
+                conn.execute("PRAGMA foreign_keys = ON").unwrap();
+                conn.execute("CREATE TABLE p(pid INTEGER PRIMARY KEY)")
+                    .unwrap();
+                conn.execute("INSERT INTO p VALUES (1), (2)").unwrap();
+                if dialect == DialectKind::Sqlite {
+                    conn.execute(
+                        "CREATE TABLE items(\
+                            id INTEGER PRIMARY KEY, \
+                            tag TEXT NOT NULL, \
+                            grp INTEGER, \
+                            qty INTEGER NOT NULL CHECK(qty >= 0), \
+                            pid INTEGER REFERENCES p(pid)\
+                        )",
+                    )
+                    .unwrap();
+                    conn.execute("CREATE INDEX idx_items_grp ON items(grp)")
+                        .unwrap();
+                    conn.execute("CREATE INDEX idx_items_tag ON items(tag)")
+                        .unwrap();
+                    conn.execute(
+                        "INSERT INTO items VALUES (1, 'a', 10, 5, 1), (2, 'b', 20, 10, 1)",
+                    )
+                    .unwrap();
+                    // Add column with constant default so rows 1 & 2 have short on-disk records.
+                    conn.execute("ALTER TABLE items ADD COLUMN note TEXT DEFAULT 'def'")
+                        .unwrap();
+                } else {
+                    conn.execute(
+                        "CREATE TABLE items(\
+                            id INTEGER PRIMARY KEY, \
+                            tag TEXT NOT NULL, \
+                            grp INTEGER, \
+                            qty INTEGER NOT NULL CHECK(qty >= 0), \
+                            pid INTEGER REFERENCES p(pid), \
+                            note TEXT DEFAULT 'def'\
+                        )",
+                    )
+                    .unwrap();
+                    conn.execute("CREATE INDEX idx_items_grp ON items(grp)")
+                        .unwrap();
+                    conn.execute("CREATE INDEX idx_items_tag ON items(tag)")
+                        .unwrap();
+                    conn.execute(
+                        "INSERT INTO items(id, tag, grp, qty, pid) VALUES (1, 'a', 10, 5, 1), (2, 'b', 20, 10, 1)",
+                    )
+                    .unwrap();
+                }
+            }
+            refdb
+                .conn
+                .execute("CREATE TRIGGER ref_it AFTER INSERT ON items BEGIN SELECT 1; END")
+                .unwrap();
+
+            let verify = "SELECT id, tag, grp, qty, pid, note FROM items ORDER BY id";
+
+            // Swap `grp` values (10 <-> 20), update `tag`, read short-record `note` via alias,
+            // and insert fresh row 3 in one unsorted batch.
+            assert_differential_ok(
+                &fast.conn,
+                &refdb.conn,
+                "INSERT INTO items AS it(id, tag, grp, qty, pid, note) VALUES \
+                 (2, 'b2', 10, 3, 2, 'n2'), \
+                 (3, 'c', 30, 7, 2, 'n3'), \
+                 (1, 'a2', 20, 4, 2, 'n1') \
+                 ON CONFLICT(id) DO UPDATE SET \
+                 tag = excluded.tag, \
+                 grp = excluded.grp, \
+                 qty = it.qty + excluded.qty, \
+                 pid = excluded.pid, \
+                 note = it.note || '+' || excluded.note",
+                verify,
+                true,
+                &format!("{ctx} swap indexed cols + alias + short record"),
+            );
+
+            // Verify both non-unique secondary indexes return exact rows!
+            assert_rows_typed(
+                &query(
+                    &fast.conn,
+                    "SELECT id FROM items WHERE grp = 10 ORDER BY id",
+                ),
+                &[vec![int(2)]],
+                &format!("{ctx}: idx_items_grp=10"),
+            );
+            assert_rows_typed(
+                &query(
+                    &fast.conn,
+                    "SELECT id FROM items WHERE grp = 20 ORDER BY id",
+                ),
+                &[vec![int(1)]],
+                &format!("{ctx}: idx_items_grp=20"),
+            );
+            assert_rows_typed(
+                &query(&fast.conn, "SELECT id FROM items WHERE tag = 'a'"),
+                &[],
+                &format!("{ctx}: stale index key 'a' removed"),
+            );
+
+            // Parameterized DO UPDATE with bound variables in both VALUES and SET across reset().
+            // Explicit non-null PKs take BulkInsert across all dialects and storage modes.
+            let param_fixed_pk_sql = "INSERT INTO items(id, tag, grp, qty, pid, note) VALUES (1, ?1, ?2, ?3, ?4, ?5), (4, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(id) DO UPDATE SET qty = items.qty + ?11, note = ?12";
+            assert!(
+                explain_has_bulk_insert(&fast.conn, param_fixed_pk_sql),
+                "{ctx}: parameterized DO UPDATE (explicit PK) must take BulkInsert"
+            );
+            let mut fast_fixed = fast.conn.prepare(param_fixed_pk_sql).unwrap();
+            let mut ref_fixed = refdb.conn.prepare(param_fixed_pk_sql).unwrap();
+            for (bonus, label) in [(100i64, "r1"), (50i64, "r2")] {
+                let runs_before = fast.conn.bulk_insert_fast_path_runs();
+                let params = [
+                    text("x"),
+                    int(20),
+                    int(1),
+                    int(1),
+                    text("x"),
+                    text(label),
+                    int(40),
+                    int(2),
+                    int(1),
+                    text(label),
+                    int(bonus),
+                    text(label),
+                ];
+                for stmt in [&mut fast_fixed, &mut ref_fixed] {
+                    stmt.reset().unwrap();
+                    for (i, v) in params.iter().enumerate() {
+                        stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v.clone())
+                            .unwrap();
+                    }
+                    stmt.run_ignore_rows().unwrap();
+                }
+                assert_eq!(
+                    fast.conn.bulk_insert_fast_path_runs(),
+                    runs_before + 1,
+                    "{ctx}: parameterized DO UPDATE run {label}"
+                );
+                assert_rows_typed(
+                    &query(&fast.conn, verify),
+                    &query(&refdb.conn, verify),
+                    &format!("{ctx}: parameterized DO UPDATE {label}"),
+                );
+            }
+
+            // Parameterized PK in DO UPDATE: takes BulkInsert on WAL, SQLite Versioned, and
+            // Postgres (where INTEGER PRIMARY KEY forbids NULL), and fails closed on SQLite
+            // PagerMvcc where a bound NULL could trigger non-transactional MVCC rowid allocation.
+            let param_pk_sql = "INSERT INTO items(id, tag, grp, qty, pid, note) VALUES (?1, ?2, ?3, ?4, ?5, ?6), (?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT(id) DO UPDATE SET qty = items.qty + ?13, note = ?14";
+            let expect_fast_param_pk =
+                dialect == DialectKind::Postgres || mode != StorageMode::PagerMvcc;
+            assert_eq!(
+                explain_has_bulk_insert(&fast.conn, param_pk_sql),
+                expect_fast_param_pk,
+                "{ctx}: parameterized-PK DO UPDATE BulkInsert eligibility mismatch"
+            );
+            let mut fast_stmt = fast.conn.prepare(param_pk_sql).unwrap();
+            let mut ref_stmt = refdb.conn.prepare(param_pk_sql).unwrap();
+            let runs_before = fast.conn.bulk_insert_fast_path_runs();
+            let params = [
+                int(1),
+                text("x"),
+                int(20),
+                int(1),
+                int(1),
+                text("x"),
+                int(5),
+                text("r3"),
+                int(40),
+                int(2),
+                int(1),
+                text("r3"),
+                int(25),
+                text("r3"),
+            ];
+            for stmt in [&mut fast_stmt, &mut ref_stmt] {
+                stmt.reset().unwrap();
+                for (i, v) in params.iter().enumerate() {
+                    stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v.clone())
+                        .unwrap();
+                }
+                stmt.run_ignore_rows().unwrap();
+            }
+            assert_eq!(
+                fast.conn.bulk_insert_fast_path_runs(),
+                runs_before + u64::from(expect_fast_param_pk),
+                "{ctx}: parameterized-PK DO UPDATE fast-path counter"
+            );
+            assert_rows_typed(
+                &query(&fast.conn, verify),
+                &query(&refdb.conn, verify),
+                &format!("{ctx}: parameterized-PK DO UPDATE"),
+            );
+
+            // Post-update CHECK failure rolls back atomically.
+            let before_rows = query(&fast.conn, verify);
+            let err = fast
+                .conn
+                .execute(
+                    "INSERT INTO items(id, tag, grp, qty, pid, note) VALUES \
+                     (6, 'ok6', 60, 1, 1, 'ok'), \
+                     (2, 'bad', 10, 999, 1, 'bad') \
+                     ON CONFLICT(id) DO UPDATE SET qty = items.qty - excluded.qty",
+                )
+                .unwrap_err();
+            assert_check_err(err, "qty >= 0", &format!("{ctx} post-update CHECK"));
+            assert_rows_typed(
+                &query(&fast.conn, verify),
+                &before_rows,
+                &format!("{ctx}: post-update CHECK rollback"),
+            );
+
+            // Post-update NOT NULL failure rolls back atomically.
+            let err = fast
+                .conn
+                .execute(
+                    "INSERT INTO items(id, tag, grp, qty, pid, note) VALUES \
+                     (6, 'ok6', 60, 1, 1, 'ok'), \
+                     (2, 'ok', 10, 1, 1, 'ok') \
+                     ON CONFLICT(id) DO UPDATE SET tag = NULL",
+                )
+                .unwrap_err();
+            assert_not_null_err(err, "items.tag", &format!("{ctx} post-update NOT NULL"));
+            assert_rows_typed(
+                &query(&fast.conn, verify),
+                &before_rows,
+                &format!("{ctx}: post-update NOT NULL rollback"),
+            );
+
+            // Post-update immediate FK failure rolls back atomically.
+            let err = fast
+                .conn
+                .execute(
+                    "INSERT INTO items(id, tag, grp, qty, pid, note) VALUES \
+                     (6, 'ok6', 60, 1, 1, 'ok'), \
+                     (2, 'ok', 10, 1, 2, 'ok') \
+                     ON CONFLICT(id) DO UPDATE SET pid = 999",
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, LimboError::ForeignKeyConstraint(_)),
+                "{ctx}: expected post-update FK failure, got {err:?}"
+            );
+            assert_rows_typed(
+                &query(&fast.conn, verify),
+                &before_rows,
+                &format!("{ctx}: post-update FK rollback"),
+            );
+
+            assert_integrity_ok(&fast.conn, &ctx);
+        }
+    }
+}
+
+/// Do: exhaustively verify PostgreSQL 19 SQLSTATE `21000` (`cardinality_violation`) on intra-batch
+/// double `ON CONFLICT ... DO UPDATE` across BOTH the `BulkInsert` fast path AND every standard
+/// VDBE fallback (`INSERT ... SELECT`, triggers, `RETURNING`, `DO UPDATE WHERE`, composite PK,
+/// secondary `UNIQUE`, rowid-changing `SET`, no-op `DO UPDATE`, and prepared statement reuse)
+/// across WAL, Pager MVCC, and Versioned storage.
+/// Expect: exact `LimboError::Postgres { sqlstate: "21000", .. }` + atomic rollback on every
+/// double-affect case, and exact PG 19 `WHERE` semantics when the first row is skipped by `WHERE`.
+#[test]
+fn pg_21000_cardinality_violation_fast_path_and_standard_vdbe_all_modes() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("PG-21000/{mode:?}");
+        let db = open_db(DialectKind::Postgres, mode);
+        let conn = &db.conn;
+
+        // --- A. Fast path: rowid-alias PK + secondary UNIQUE ---
+        conn.execute("CREATE TABLE fp(id INTEGER PRIMARY KEY, u TEXT UNIQUE, n INTEGER NOT NULL)")
+            .unwrap();
+
+        // A1. Fresh duplicate on PK (fast path).
+        let sql_pk_dup =
+            "INSERT INTO fp VALUES (1, 'a', 1), (1, 'b', 2) ON CONFLICT(id) DO UPDATE SET n = excluded.n";
+        assert!(explain_has_bulk_insert(conn, sql_pk_dup), "{ctx}: A1");
+        let err = conn.execute(sql_pk_dup).unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} A1 fresh PK dup"));
+        assert_eq!(conn.changes(), 0, "{ctx} A1 changes");
+        assert_rows_typed(&query(conn, "SELECT * FROM fp"), &[], &format!("{ctx} A1"));
+
+        // A2. Fresh duplicate on secondary UNIQUE (fast path).
+        let sql_u_dup =
+            "INSERT INTO fp VALUES (1, 'dup', 1), (2, 'dup', 2) ON CONFLICT(u) DO UPDATE SET n = excluded.n";
+        assert!(explain_has_bulk_insert(conn, sql_u_dup), "{ctx}: A2");
+        let err = conn.execute(sql_u_dup).unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} A2 fresh secondary UNIQUE dup"));
+        assert_rows_typed(&query(conn, "SELECT * FROM fp"), &[], &format!("{ctx} A2"));
+
+        // A3. NULL distinctness on secondary UNIQUE target does NOT trigger 21000!
+        let runs_before = conn.bulk_insert_fast_path_runs();
+        conn.execute(
+            "INSERT INTO fp VALUES (1, NULL, 10), (2, NULL, 20) ON CONFLICT(u) DO UPDATE SET n = excluded.n",
+        )
+        .unwrap();
+        assert_eq!(
+            conn.bulk_insert_fast_path_runs(),
+            runs_before + 1,
+            "{ctx} A3"
+        );
+        assert_eq!(conn.changes(), 2, "{ctx} A3");
+
+        // Seed (10, 'k10', 40) and test existing-row duplicate + explicit tx savepoint rollback.
+        conn.execute("INSERT INTO fp VALUES (10, 'k10', 40)")
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO fp VALUES (11, 'k11', 50)")
+            .unwrap();
+        let err = conn
+            .execute(
+                "INSERT INTO fp VALUES (12, 'k12', 60), (10, 'x', 1), (10, 'y', 2) \
+                 ON CONFLICT(id) DO UPDATE SET n = excluded.n",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} A4 tx savepoint"));
+        conn.execute("COMMIT").unwrap();
+        assert_rows_typed(
+            &query(conn, "SELECT id, u, n FROM fp WHERE id >= 10 ORDER BY id"),
+            &[
+                vec![int(10), text("k10"), int(40)],
+                vec![int(11), text("k11"), int(50)],
+            ],
+            &format!("{ctx}: A4 savepoint preserves row 11, rolls back row 12 and keeps (10, 40)"),
+        );
+
+        // A5. Stage 1 NOT NULL precedence vs 21000:
+        // Row 1 fails NOT NULL before ON CONFLICT runs -> NOT NULL wins!
+        let err = conn
+            .execute(
+                "INSERT INTO fp VALUES (10, 'x', 1), (10, 'y', NULL) ON CONFLICT(id) DO UPDATE SET n = excluded.n",
+            )
+            .unwrap_err();
+        assert_not_null_err(err, "fp.n", &format!("{ctx} A5 row1 NOT NULL beats 21000"));
+        // Row 1 hits 21000 before Row 2 fails NOT NULL -> 21000 wins!
+        let err = conn
+            .execute(
+                "INSERT INTO fp VALUES (10, 'x', 1), (10, 'y', 2), (20, 'z', NULL) ON CONFLICT(id) DO UPDATE SET n = excluded.n",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} A5 row1 21000 beats row2 NOT NULL"));
+
+        // --- B. Standard VDBE fallbacks ---
+        // B1. INSERT ... SELECT ... ON CONFLICT DO UPDATE (never BulkInsert).
+        conn.execute("CREATE TABLE src(k INTEGER, v INTEGER)")
+            .unwrap();
+        conn.execute("INSERT INTO src VALUES (10, 1), (10, 2)")
+            .unwrap();
+        let sql_sel = "INSERT INTO fp(id, u, n) SELECT k, 's', v FROM src ON CONFLICT(id) DO UPDATE SET n = excluded.n";
+        assert!(!explain_has_bulk_insert(conn, sql_sel), "{ctx}: B1");
+        let err = conn.execute(sql_sel).unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} B1 INSERT SELECT"));
+        assert_eq!(
+            scalar_i64(conn, "SELECT n FROM fp WHERE id = 10"),
+            40,
+            "{ctx} B1"
+        );
+
+        // B2. RETURNING fallback with duplicate.
+        let sql_ret = "INSERT INTO fp VALUES (30, 'r1', 1), (30, 'r2', 2) ON CONFLICT(id) DO UPDATE SET n = excluded.n RETURNING id";
+        assert!(!explain_has_bulk_insert(conn, sql_ret), "{ctx}: B2");
+        let err = conn
+            .prepare(sql_ret)
+            .unwrap()
+            .run_collect_rows()
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} B2 RETURNING"));
+        assert_eq!(
+            scalar_i64(conn, "SELECT count(*) FROM fp WHERE id = 30"),
+            0,
+            "{ctx} B2"
+        );
+
+        // B3. Triggered table fallback.
+        conn.execute("CREATE TABLE trig_pg(k INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        conn.execute("CREATE TABLE trig_pg_log(k INTEGER)").unwrap();
+        conn.execute(
+            "CREATE TRIGGER tr_pg_ai AFTER INSERT ON trig_pg BEGIN INSERT INTO trig_pg_log VALUES (NEW.k); END",
+        )
+        .unwrap();
+        let err = conn
+            .execute(
+                "INSERT INTO trig_pg VALUES (1, 1), (1, 2) ON CONFLICT(k) DO UPDATE SET n = excluded.n",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} B3 triggered table"));
+        assert_eq!(
+            scalar_i64(conn, "SELECT count(*) FROM trig_pg"),
+            0,
+            "{ctx} B3"
+        );
+        assert_eq!(
+            scalar_i64(conn, "SELECT count(*) FROM trig_pg_log"),
+            0,
+            "{ctx} B3 log rollback"
+        );
+
+        // B4. Composite PRIMARY KEY(a, b).
+        conn.execute("CREATE TABLE comp(a INTEGER, b INTEGER, n INTEGER, PRIMARY KEY(a, b))")
+            .unwrap();
+        let err = conn
+            .execute(
+                "INSERT INTO comp VALUES (1, 2, 10), (1, 2, 20) ON CONFLICT(a, b) DO UPDATE SET n = excluded.n",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} B4 composite PK fresh"));
+        assert_eq!(scalar_i64(conn, "SELECT count(*) FROM comp"), 0, "{ctx} B4");
+        conn.execute("INSERT INTO comp VALUES (1, 2, 10)").unwrap();
+        let err = conn
+            .execute(
+                "INSERT INTO comp VALUES (1, 2, 20), (1, 2, 30) ON CONFLICT(a, b) DO UPDATE SET n = excluded.n",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} B4 composite PK existing"));
+        assert_eq!(
+            scalar_i64(conn, "SELECT n FROM comp WHERE a = 1 AND b = 2"),
+            10,
+            "{ctx} B4"
+        );
+
+        // B5. DO UPDATE WHERE: all 4 PG 19 ExecOnConflictUpdate subcases!
+        conn.execute("CREATE TABLE wh(k INTEGER PRIMARY KEY, n INTEGER)")
+            .unwrap();
+        // Subcase 1: empty table + WHERE false -> row 0 inserted, row 1 checks TM_SelfModified BEFORE WHERE -> 21000!
+        let err = conn
+            .execute(
+                "INSERT INTO wh VALUES (1, 1), (1, 2) ON CONFLICT(k) DO UPDATE SET n = excluded.n WHERE false",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} B5-1 empty + WHERE false"));
+        assert_rows_typed(
+            &query(conn, "SELECT * FROM wh"),
+            &[],
+            &format!("{ctx} B5-1"),
+        );
+
+        conn.execute("INSERT INTO wh VALUES (1, 40)").unwrap();
+        // Subcase 2: existing row + both skipped by WHERE false -> OK, 0 changes!
+        conn.execute(
+            "INSERT INTO wh VALUES (1, 1), (1, 2) ON CONFLICT(k) DO UPDATE SET n = excluded.n WHERE false",
+        )
+        .unwrap();
+        assert_eq!(conn.changes(), 0, "{ctx} B5-2");
+        assert_rows_typed(
+            &query(conn, "SELECT k, n FROM wh"),
+            &[vec![int(1), int(40)]],
+            &format!("{ctx} B5-2"),
+        );
+
+        // Subcase 3: existing row + row 0 updates (WHERE true), row 1 WHERE false -> 21000!
+        let err = conn
+            .execute(
+                "INSERT INTO wh VALUES (1, 1), (1, 2) ON CONFLICT(k) DO UPDATE SET n = excluded.n WHERE excluded.n = 1",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} B5-3 row0 updates, row1 WHERE false"));
+        assert_rows_typed(
+            &query(conn, "SELECT k, n FROM wh"),
+            &[vec![int(1), int(40)]],
+            &format!("{ctx} B5-3 rollback"),
+        );
+
+        // Subcase 4: existing row + row 0 skipped (WHERE false), row 1 updates (WHERE true) -> OK!
+        conn.execute(
+            "INSERT INTO wh VALUES (1, 2), (1, 1) ON CONFLICT(k) DO UPDATE SET n = excluded.n WHERE excluded.n = 1",
+        )
+        .unwrap();
+        assert_eq!(conn.changes(), 1, "{ctx} B5-4");
+        assert_rows_typed(
+            &query(conn, "SELECT k, n FROM wh"),
+            &[vec![int(1), int(1)]],
+            &format!("{ctx} B5-4"),
+        );
+
+        // B6. No-op DO UPDATE (setting same value) still marks row affected -> second hit raises 21000!
+        let err = conn
+            .execute(
+                "INSERT INTO wh VALUES (1, 1), (1, 9) ON CONFLICT(k) DO UPDATE SET n = excluded.n",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} B6 no-op DO UPDATE"));
+
+        // B7. SET moving rowid-alias PK from 1 -> 2 followed by (2, 30) in same command -> 21000!
+        let err = conn
+            .execute(
+                "INSERT INTO wh VALUES (1, 20), (2, 30) ON CONFLICT(k) DO UPDATE SET k = 2, n = excluded.n",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} B7 PK-moving DO UPDATE"));
+        assert_rows_typed(
+            &query(conn, "SELECT k, n FROM wh"),
+            &[vec![int(1), int(1)]],
+            &format!("{ctx} B7 rollback"),
+        );
+
+        // B8. Prepared statement reuse after 21000 clears per-execution tracking state!
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO wh VALUES (?1, ?2), (?3, ?4) ON CONFLICT(k) DO UPDATE SET n = excluded.n WHERE true",
+            )
+            .unwrap();
+        for (i, v) in [int(1), int(10), int(1), int(20)].iter().enumerate() {
+            stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v.clone())
+                .unwrap();
+        }
+        let err = stmt.run_ignore_rows().unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} B8 first run 21000"));
+        stmt.reset().unwrap();
+        for (i, v) in [int(1), int(10), int(2), int(20)].iter().enumerate() {
+            stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v.clone())
+                .unwrap();
+        }
+        stmt.run_ignore_rows().unwrap();
+        assert_rows_typed(
+            &query(conn, "SELECT k, n FROM wh ORDER BY k"),
+            &[vec![int(1), int(10)], vec![int(2), int(20)]],
+            &format!("{ctx} B8 second run after reset succeeds"),
+        );
+
+        assert_integrity_ok(conn, &ctx);
+    }
+}
+
+/// Do: verify SQLite 3.54.1 intra-batch multi-hit `DO UPDATE` accumulation on the fast path,
+/// mid-accumulation post-update `CHECK` rollback, `INSERT OR REPLACE` differential parity
+/// (including `NOT NULL DEFAULT` substitution and storage-class index updates), and fail-closed
+/// guards on ineligible upsert shapes.
+/// Expect: exact SQLite 3.54.1 parity and integrity across WAL, Pager MVCC, and Versioned.
+#[test]
+fn sqlite_do_update_accumulation_or_replace_and_fail_closed_guards() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("Sqlite/{mode:?}");
+        let fast = open_db(DialectKind::Sqlite, mode);
+        let refdb = open_db(DialectKind::Sqlite, mode);
+
+        for conn in [&fast.conn, &refdb.conn] {
+            conn.execute(
+                "CREATE TABLE acc(id INTEGER PRIMARY KEY, n INTEGER CHECK(n < 500), tag TEXT)",
+            )
+            .unwrap();
+            conn.execute("CREATE INDEX idx_acc_n ON acc(n)").unwrap();
+        }
+        refdb
+            .conn
+            .execute("CREATE TRIGGER ref_acc AFTER INSERT ON acc BEGIN SELECT 1; END")
+            .unwrap();
+
+        let verify_acc = "SELECT id, n, tag FROM acc ORDER BY id";
+
+        // Triple hit on fresh key + double hit on existing key in one unsorted batch.
+        assert_differential_ok(
+            &fast.conn,
+            &refdb.conn,
+            "INSERT INTO acc VALUES (10, 1, 'a'), (5, 2, 'x'), (10, 2, 'b'), (10, 3, 'c'), (5, 4, 'y') \
+             ON CONFLICT(id) DO UPDATE SET n = n * 10 + excluded.n, tag = tag || excluded.tag",
+            verify_acc,
+            true,
+            &format!("{ctx} multi-hit accumulation"),
+        );
+        assert_rows_typed(
+            &query(&fast.conn, verify_acc),
+            &[
+                vec![int(5), int(24), text("xy")],
+                vec![int(10), int(123), text("abc")],
+            ],
+            &format!("{ctx}: exact non-commutative accumulation"),
+        );
+
+        // Mid-accumulation CHECK failure: hit 1 raises n to 600 (>= 500) even though hit 2 would
+        // subtract 400 -> must abort at hit 1!
+        let before = query(&fast.conn, verify_acc);
+        let err = fast
+            .conn
+            .execute(
+                "INSERT INTO acc VALUES (10, 500, 'u1'), (10, -400, 'u2') \
+                 ON CONFLICT(id) DO UPDATE SET n = n + excluded.n",
+            )
+            .unwrap_err();
+        assert_check_err(err, "n < 500", &format!("{ctx} mid-accumulation CHECK"));
+        assert_rows_typed(
+            &query(&fast.conn, verify_acc),
+            &before,
+            &format!("{ctx}: mid-accumulation rollback"),
+        );
+
+        // INSERT OR REPLACE differential (including NOT NULL DEFAULT substitution & float/int change).
+        for conn in [&fast.conn, &refdb.conn] {
+            conn.execute(
+                "CREATE TABLE rep(id INTEGER PRIMARY KEY, x INTEGER NOT NULL DEFAULT 7, val REAL)",
+            )
+            .unwrap();
+            conn.execute("CREATE INDEX idx_rep_val ON rep(val)")
+                .unwrap();
+            conn.execute("INSERT INTO rep VALUES (1, 10, 1), (2, 20, 2.5)")
+                .unwrap();
+        }
+        refdb
+            .conn
+            .execute("CREATE TRIGGER ref_rep AFTER INSERT ON rep BEGIN SELECT 1; END")
+            .unwrap();
+
+        assert_differential_ok(
+            &fast.conn,
+            &refdb.conn,
+            "INSERT OR REPLACE INTO rep VALUES (1, NULL, 1.0), (3, 30, 3.0), (1, 99, 9.5)",
+            "SELECT id, x, val FROM rep ORDER BY id",
+            true,
+            &format!("{ctx} OR REPLACE differential"),
+        );
+        assert_rows_typed(
+            &query(&fast.conn, "SELECT id, val FROM rep ORDER BY val"),
+            &[
+                vec![int(2), float(2.5)],
+                vec![int(3), float(3.0)],
+                vec![int(1), float(9.5)],
+            ],
+            &format!("{ctx}: OR REPLACE secondary index clean"),
+        );
+
+        // Fail-closed guards for ineligible upsert shapes.
+        let conn = &fast.conn;
+        conn.execute("CREATE TABLE mu(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)")
+            .unwrap();
+        assert!(
+            !explain_has_bulk_insert(
+                conn,
+                "INSERT INTO mu VALUES (1, 10, 1), (2, 20, 2) ON CONFLICT(id) DO UPDATE SET u = excluded.u"
+            ),
+            "{ctx}: DO UPDATE modifying UNIQUE column must fail closed"
+        );
+        assert!(
+            !explain_has_bulk_insert(
+                conn,
+                "INSERT INTO mu VALUES (1, 10, 1), (2, 20, 2) ON CONFLICT(u) DO UPDATE SET id = excluded.id"
+            ),
+            "{ctx}: DO UPDATE modifying rowid-alias PK must fail closed"
+        );
+        assert!(
+            !explain_has_bulk_insert(
+                conn,
+                "INSERT OR IGNORE INTO mu VALUES (1, 10, 1), (2, 20, 2) ON CONFLICT(u) DO UPDATE SET v = excluded.v"
+            ),
+            "{ctx}: mixed OR IGNORE + DO UPDATE must fail closed"
+        );
+        assert!(
+            !explain_has_bulk_insert(
+                conn,
+                "INSERT INTO mu VALUES (1, 10, 1), (2, 20, 2) ON CONFLICT(id) DO NOTHING ON CONFLICT(u) DO UPDATE SET v = excluded.v"
+            ),
+            "{ctx}: chained multi-clause upsert must fail closed"
+        );
+        assert!(
+            !explain_has_bulk_insert(
+                conn,
+                "INSERT INTO mu VALUES (1, 10, 1), (2, 20, 2) ON CONFLICT(id) DO UPDATE SET v = abs(excluded.v)"
+            ),
+            "{ctx}: DO UPDATE with SQL function call must fail closed"
+        );
+
+        assert_integrity_ok(conn, &ctx);
+    }
+}
+
+fn lcg_next(seed: &mut u64) -> u64 {
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *seed >> 33
+}
+
+/// Executes `sql` on `fast_conn` and `ref_conn`, asserting identical `Ok`/`Err` outcome,
+/// `changes()`, `total_changes()`, `last_insert_rowid()`, final rows, and `PRAGMA integrity_check`.
+fn assert_differential_outcome(
+    fast_conn: &Arc<Connection>,
+    ref_conn: &Arc<Connection>,
+    sql: &str,
+    verify_sql: &str,
+    expect_fast_path: bool,
+    ctx: &str,
+) {
+    assert_eq!(
+        explain_has_bulk_insert(fast_conn, sql),
+        expect_fast_path,
+        "{ctx}: EXPLAIN BulkInsert mismatch"
+    );
+    assert!(
+        !explain_has_bulk_insert(ref_conn, sql),
+        "{ctx}: reference triggered table must stay on standard VDBE"
+    );
+
+    let fast_res = fast_conn.execute(sql);
+    let ref_res = ref_conn.execute(sql);
+    match (&fast_res, &ref_res) {
+        (Ok(()), Ok(())) => {}
+        (Err(fe), Err(re)) => {
+            assert_eq!(
+                format!("{fe:?}"),
+                format!("{re:?}"),
+                "{ctx}: error mismatch between fast path and standard VDBE"
+            );
+        }
+        _ => panic!("{ctx}: outcome mismatch: fast={fast_res:?} vs ref={ref_res:?}"),
+    }
+
+    assert_eq!(
+        fast_conn.changes(),
+        ref_conn.changes(),
+        "{ctx}: changes() mismatch"
+    );
+    assert_eq!(
+        fast_conn.total_changes(),
+        ref_conn.total_changes(),
+        "{ctx}: total_changes() mismatch"
+    );
+    assert_eq!(
+        fast_conn.last_insert_rowid(),
+        ref_conn.last_insert_rowid(),
+        "{ctx}: last_insert_rowid() mismatch"
+    );
+
+    let fast_rows = query(fast_conn, verify_sql);
+    let ref_rows = query(ref_conn, verify_sql);
+    assert_rows_typed(&fast_rows, &ref_rows, &format!("{ctx}: final rows"));
+    assert_integrity_ok(fast_conn, &format!("{ctx} fast"));
+    assert_integrity_ok(ref_conn, &format!("{ctx} ref"));
+}
+
+/// Do: seed 2,000 rows into a multi-page B-tree table with a `UNIQUE` text index and a composite
+/// `DESC` secondary index, then execute four 3,000-row `OR IGNORE` / `ON CONFLICT DO NOTHING`
+/// batches across SQLite and PostgreSQL dialects on WAL, Pager MVCC, and Versioned storage.
+/// Expect: fast path matches triggered standard VDBE bit-for-bit on outcomes, counters, rows, and
+/// `PRAGMA integrity_check == ok` with zero duplicate `UNIQUE` entries (P0 `BIG1`, `AC-T1.8.6`).
+#[test]
+fn big1_multi_page_or_ignore_and_do_nothing_parity_and_integrity() {
+    let mut seed = 0x5eed_04b3u64;
+    let seed_rows: Vec<String> = (1..=2000u64)
+        .map(|i| format!("({}, 'k{}', {}, {})", i * 2, i * 3, i % 17, i))
+        .collect();
+    let setup_insert = format!("INSERT INTO t VALUES {}", seed_rows.join(", "));
+
+    let mut mk_batch = |n: usize, with_null_k: bool| -> String {
+        let mut rows = Vec::with_capacity(n);
+        for _ in 0..n {
+            let id = lcg_next(&mut seed) % 6000 + 1;
+            let k = lcg_next(&mut seed) % 7000;
+            let kv = if with_null_k && k.is_multiple_of(13) {
+                "NULL".to_string()
+            } else {
+                format!("'k{k}'")
+            };
+            rows.push(format!(
+                "({id}, {kv}, {}, {})",
+                lcg_next(&mut seed) % 50,
+                lcg_next(&mut seed) % 1000
+            ));
+        }
+        rows.join(", ")
+    };
+
+    let b1 = mk_batch(3000, true);
+    let b2 = mk_batch(3000, true);
+    let b3 = mk_batch(3000, false);
+    let b4 = mk_batch(3000, true);
+    let stmts = [
+        format!("INSERT OR IGNORE INTO t VALUES {b1}"),
+        format!("INSERT INTO t VALUES {b2} ON CONFLICT DO NOTHING"),
+        format!("INSERT INTO t VALUES {b3} ON CONFLICT(k) DO NOTHING"),
+        format!("INSERT INTO t VALUES {b4} ON CONFLICT(id) DO NOTHING"),
+    ];
+    let verify = "SELECT count(*), sum(id), sum(v), sum(g), group_concat(k) \
+                  FROM (SELECT * FROM t ORDER BY id)";
+
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("BIG1/{dialect:?}/{mode:?}");
+            let fast = open_db(dialect, mode);
+            let refdb = open_db(dialect, mode);
+
+            for conn in [&fast.conn, &refdb.conn] {
+                conn.execute(
+                    "CREATE TABLE t(id BIGINT PRIMARY KEY, k TEXT UNIQUE, g BIGINT, v BIGINT)",
+                )
+                .unwrap();
+                conn.execute("CREATE INDEX tg ON t(g, v DESC)").unwrap();
+                conn.execute(&setup_insert).unwrap();
+            }
+            refdb
+                .conn
+                .execute("CREATE TRIGGER ref_noop AFTER INSERT ON t BEGIN SELECT 1; END")
+                .unwrap();
+
+            // On SQLite, `BIGINT PRIMARY KEY` is a non-rowid PK (hidden auto-rowid), so PagerMvcc
+            // fails closed for conflict policies whose rowid allocator is non-transactional.
+            let expect_fast = !(dialect == DialectKind::Sqlite && mode == StorageMode::PagerMvcc);
+            for (i, sql) in stmts.iter().enumerate() {
+                assert_differential_outcome(
+                    &fast.conn,
+                    &refdb.conn,
+                    sql,
+                    verify,
+                    expect_fast,
+                    &format!("{ctx} batch {i}"),
+                );
+            }
+        }
+    }
+}
+
+/// Do: seed 2,500 rows into a multi-page table with a secondary index `tg(g)`, then execute a
+/// 4,000-row `ON CONFLICT(id) DO UPDATE` batch (with intra-batch duplicates and indexed-column
+/// updates) followed by a 4,000-row `INSERT OR REPLACE` batch across SQLite and PostgreSQL
+/// dialects on WAL, Pager MVCC, and Versioned storage.
+/// Expect: fast path matches triggered standard VDBE on outcomes (`Ok` on SQLite, `21000` on PG
+/// for `DO UPDATE`), counters, rows, index ordering, and `PRAGMA integrity_check == ok`
+/// (P1 `BIG2`, `AC-T1.8.6`).
+#[test]
+fn big2_multi_page_do_update_and_or_replace_parity_and_integrity() {
+    let mut seed = 0x5eed_04b3u64;
+    // Advance seed identically to diff_big.rs after BIG1's 4 x 3000 x 4 LCG draws.
+    for _ in 0..(4 * 3000 * 4) {
+        lcg_next(&mut seed);
+    }
+    let mut rows = Vec::with_capacity(4000);
+    for _ in 0..4000 {
+        let id = lcg_next(&mut seed) % 5000 + 1;
+        rows.push(format!(
+            "({id}, {}, {})",
+            lcg_next(&mut seed) % 50,
+            lcg_next(&mut seed) % 1000
+        ));
+    }
+    let acc = rows.join(", ");
+    let seed2: Vec<String> = (1..=2500u64)
+        .map(|i| format!("({}, {}, {})", i * 2, i % 7, i))
+        .collect();
+    let setup_insert = format!("INSERT INTO t VALUES {}", seed2.join(", "));
+    let stmts = [
+        format!(
+            "INSERT INTO t VALUES {acc} \
+             ON CONFLICT(id) DO UPDATE SET v = v * 3 + excluded.v, g = excluded.g"
+        ),
+        format!("INSERT OR REPLACE INTO t VALUES {acc}"),
+    ];
+    let verify = "SELECT count(*), sum(id), sum(v), sum(g), \
+                  group_concat(id || ':' || v || ':' || g) \
+                  FROM (SELECT * FROM t ORDER BY id)";
+
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("BIG2/{dialect:?}/{mode:?}");
+            let fast = open_db(dialect, mode);
+            let refdb = open_db(dialect, mode);
+
+            for conn in [&fast.conn, &refdb.conn] {
+                conn.execute("CREATE TABLE t(id BIGINT PRIMARY KEY, g BIGINT, v BIGINT)")
+                    .unwrap();
+                conn.execute("CREATE INDEX tg ON t(g)").unwrap();
+                conn.execute(&setup_insert).unwrap();
+            }
+            refdb
+                .conn
+                .execute("CREATE TRIGGER ref_noop AFTER INSERT ON t BEGIN SELECT 1; END")
+                .unwrap();
+
+            for (i, sql) in stmts.iter().enumerate() {
+                // Batch 0 (DO UPDATE): fast path on all modes except SQLite+PagerMvcc (auto-rowid
+                // conflict fallback). Batch 1 (OR REPLACE on `BIGINT PRIMARY KEY`): fails closed
+                // on SQLite (unique autoindex) and PG (`forbids_null_rowid_alias`); SQLite
+                // `INTEGER PRIMARY KEY` OR REPLACE fast path is covered by `BIG2-IPK` below.
+                let expect_fast = !matches!(
+                    (dialect, mode, i),
+                    (DialectKind::Sqlite, StorageMode::PagerMvcc, 0) | (_, _, 1)
+                );
+                assert_differential_outcome(
+                    &fast.conn,
+                    &refdb.conn,
+                    sql,
+                    verify,
+                    expect_fast,
+                    &format!("{ctx} batch {i}"),
+                );
+            }
+            assert_rows_typed(
+                &query(&fast.conn, "SELECT id, g FROM t ORDER BY g, id"),
+                &query(&refdb.conn, "SELECT id, g FROM t ORDER BY g, id"),
+                &format!("{ctx}: secondary index scan parity"),
+            );
+        }
+    }
+
+    // Also cover SQLite `INTEGER PRIMARY KEY` (rowid alias) so SQLite `OR REPLACE` exercises the
+    // multi-page WAL fast path with secondary index deletes (`tg(g)` interior cells).
+    let fast = open_db(DialectKind::Sqlite, StorageMode::Wal);
+    let refdb = open_db(DialectKind::Sqlite, StorageMode::Wal);
+    for conn in [&fast.conn, &refdb.conn] {
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, g BIGINT, v BIGINT)")
+            .unwrap();
+        conn.execute("CREATE INDEX tg ON t(g)").unwrap();
+        conn.execute(&setup_insert).unwrap();
+    }
+    refdb
+        .conn
+        .execute("CREATE TRIGGER ref_noop AFTER INSERT ON t BEGIN SELECT 1; END")
+        .unwrap();
+    for (i, sql) in stmts.iter().enumerate() {
+        assert_differential_outcome(
+            &fast.conn,
+            &refdb.conn,
+            sql,
+            verify,
+            true,
+            &format!("BIG2-IPK/Sqlite/Wal batch {i}"),
+        );
+    }
+    assert_rows_typed(
+        &query(&fast.conn, "SELECT id, g FROM t ORDER BY g, id"),
+        &query(&refdb.conn, "SELECT id, g FROM t ORDER BY g, id"),
+        "BIG2-IPK/Sqlite/Wal: secondary index scan parity",
+    );
+}
+
+/// Do: on a multi-page WAL database where `0x02` index interior pages hold real keys, run:
+/// (1) plain multi-row `INSERT` colliding with interior-page `UNIQUE` keys,
+/// (2) `ON CONFLICT(k) DO UPDATE` hitting every seeded `UNIQUE` key including interior-page keys,
+/// (3) bulk `INSERT` and `INSERT OR IGNORE` referencing every parent `UNIQUE` key via `FOREIGN KEY`.
+/// Expect: every `SeekResult::TryAdvance` on an interior index cell is resolved cleanly: plain
+/// `INSERT` rejects duplicates, `DO UPDATE` updates existing rows with zero duplicates, and child
+/// `FOREIGN KEY` checks accept every existing parent key (`AC-T1.8.6`, `T-T1.7.1`).
+#[test]
+fn multi_page_wal_interior_index_keys_plain_insert_do_update_and_fk() {
+    let seed_rows: Vec<String> = (1..=1200i64)
+        .map(|i| format!("({i}, 'key_{i:06}_padding_to_force_multi_page_btree_splits', {i})"))
+        .collect();
+    let setup_insert = format!("INSERT INTO parent VALUES {}", seed_rows.join(", "));
+
+    for dialect in DIALECTS {
+        let ctx = format!("interior-keys/{dialect:?}/Wal");
+        let fast = open_db(dialect, StorageMode::Wal);
+        let refdb = open_db(dialect, StorageMode::Wal);
+
+        for conn in [&fast.conn, &refdb.conn] {
+            conn.execute("PRAGMA foreign_keys = ON").unwrap();
+            conn.execute(
+                "CREATE TABLE parent(id BIGINT PRIMARY KEY, k TEXT UNIQUE NOT NULL, v BIGINT)",
+            )
+            .unwrap();
+            conn.execute(&setup_insert).unwrap();
+        }
+        refdb
+            .conn
+            .execute("CREATE TRIGGER ref_p AFTER INSERT ON parent BEGIN SELECT 1; END")
+            .unwrap();
+
+        // 1. Plain multi-row INSERT colliding with every 5th key (guaranteed to hit 0x02 interior cells).
+        let dup_batch: Vec<String> = (1..=1200i64)
+            .step_by(5)
+            .map(|i| {
+                format!(
+                    "({}, 'key_{i:06}_padding_to_force_multi_page_btree_splits', 999)",
+                    10_000 + i
+                )
+            })
+            .collect();
+        let plain_dup_sql = format!("INSERT INTO parent VALUES {}", dup_batch.join(", "));
+        assert_differential_outcome(
+            &fast.conn,
+            &refdb.conn,
+            &plain_dup_sql,
+            "SELECT count(*), sum(v) FROM parent",
+            true,
+            &format!("{ctx} plain duplicate"),
+        );
+        // Probe single-key collisions across every 17th key on both fast and ref so a single
+        // interior-page key cannot hide behind an earlier leaf-page collision in the same batch.
+        for i in (1..=1200i64).step_by(17) {
+            let probe_sql = format!(
+                "INSERT INTO parent VALUES \
+                 (20001, 'fresh_unique_a_{i}', 1), \
+                 (20002, 'key_{i:06}_padding_to_force_multi_page_btree_splits', 2)"
+            );
+            assert!(
+                explain_has_bulk_insert(&fast.conn, &probe_sql),
+                "{ctx} plain probe {i} must use BulkInsert"
+            );
+            let err = fast.conn.execute(&probe_sql).unwrap_err();
+            assert_unique_err(err, "parent.k", &format!("{ctx} plain interior key {i}"));
+            let ref_err = refdb.conn.execute(&probe_sql).unwrap_err();
+            assert_unique_err(ref_err, "parent.k", &format!("{ctx} ref interior key {i}"));
+        }
+        assert_integrity_ok(&fast.conn, &format!("{ctx} after plain probes"));
+
+        // 2. DO UPDATE targeting unique index `k` across all 1,200 seeded keys (unique keys only,
+        //    so valid on both SQLite and PG without 21000).
+        let upsert_batch: Vec<String> = (1..=1200i64)
+            .map(|i| {
+                format!(
+                    "({}, 'key_{i:06}_padding_to_force_multi_page_btree_splits', 10)",
+                    30_000 + i
+                )
+            })
+            .collect();
+        let upsert_sql = format!(
+            "INSERT INTO parent VALUES {} ON CONFLICT(k) DO UPDATE SET v = v + excluded.v",
+            upsert_batch.join(", ")
+        );
+        assert_differential_outcome(
+            &fast.conn,
+            &refdb.conn,
+            &upsert_sql,
+            "SELECT count(*), sum(id), sum(v) FROM parent",
+            true,
+            &format!("{ctx} DO UPDATE unique target"),
+        );
+
+        // 3. Bulk INSERT and OR IGNORE referencing EVERY parent unique key via FOREIGN KEY
+        //    (guaranteed to probe every 0x02 interior cell of parent's unique index).
+        for conn in [&fast.conn, &refdb.conn] {
+            conn.execute(
+                "CREATE TABLE child(id BIGINT PRIMARY KEY, pk TEXT REFERENCES parent(k), n BIGINT)",
+            )
+            .unwrap();
+        }
+        refdb
+            .conn
+            .execute("CREATE TRIGGER ref_c AFTER INSERT ON child BEGIN SELECT 1; END")
+            .unwrap();
+        let fk_batch: Vec<String> = (1..=1200i64)
+            .map(|i| format!("({i}, 'key_{i:06}_padding_to_force_multi_page_btree_splits', {i})"))
+            .collect();
+        let fk_plain_sql = format!("INSERT INTO child VALUES {}", fk_batch.join(", "));
+        assert_differential_outcome(
+            &fast.conn,
+            &refdb.conn,
+            &fk_plain_sql,
+            "SELECT count(*), sum(id), sum(n) FROM child",
+            true,
+            &format!("{ctx} plain FK"),
+        );
+        let fk_ignore_batch: Vec<String> = (1..=1200i64)
+            .map(|i| {
+                format!(
+                    "({}, 'key_{i:06}_padding_to_force_multi_page_btree_splits', {i})",
+                    5000 + i
+                )
+            })
+            .collect();
+        let fk_ignore_sql = format!(
+            "INSERT OR IGNORE INTO child VALUES {}",
+            fk_ignore_batch.join(", ")
+        );
+        assert_differential_outcome(
+            &fast.conn,
+            &refdb.conn,
+            &fk_ignore_sql,
+            "SELECT count(*), sum(id), sum(n) FROM child",
+            true,
+            &format!("{ctx} OR IGNORE FK"),
+        );
+    }
+}
+
+/// Do: under `PostgresDialect` across WAL and Versioned storage (`WITHOUT ROWID` is unsupported on
+/// Pager MVCC), execute `INSERT ... ON CONFLICT DO UPDATE` statements on `WITHOUT ROWID` tables covering intra-batch
+/// fresh-row duplicates, disk-row double updates, `WHERE false` -> `WHERE true`, fresh row then
+/// `WHERE false`, `COLLATE NOCASE` composite PK collisions, PK-moving `DO UPDATE`, and prepared
+/// statement reuse.
+/// Expect: every intra-statement second modification raises exact SQLSTATE `21000` with
+/// `changes() == 0` and atomic rollback; `WHERE false` on a disk row does not poison a later
+/// `WHERE true` update; prepared statement reuse after `reset()` succeeds (`T-PG.9.3`, P4).
+#[test]
+fn pg_without_rowid_do_update_raises_21000_and_rolls_back() {
+    for mode in [StorageMode::Wal, StorageMode::Versioned] {
+        let ctx = format!("pg-without-rowid-21000/{mode:?}");
+        let db = open_db(DialectKind::Postgres, mode);
+        let conn = &db.conn;
+
+        // 1. Text PK: fresh-row duplicate in one statement -> 21000 + atomic rollback.
+        conn.execute("CREATE TABLE t(k TEXT PRIMARY KEY, v BIGINT) WITHOUT ROWID")
+            .unwrap();
+        let err = conn
+            .execute(
+                "INSERT INTO t VALUES ('a', 1), ('a', 2) \
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} fresh-row duplicate"));
+        assert_eq!(conn.changes(), 0, "{ctx}: changes() after fresh-row 21000");
+        assert_rows_typed(
+            &query(conn, "SELECT k, v FROM t ORDER BY k"),
+            &[],
+            &format!("{ctx}: fresh-row rollback"),
+        );
+
+        // 2. Disk row: WHERE false then WHERE true succeeds (1 change).
+        conn.execute("INSERT INTO t VALUES ('a', 10)").unwrap();
+        conn.execute(
+            "INSERT INTO t VALUES ('a', 1), ('a', 2) \
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE excluded.v = 2",
+        )
+        .unwrap();
+        assert_eq!(conn.changes(), 1, "{ctx}: WHERE false then WHERE true");
+        assert_rows_typed(
+            &query(conn, "SELECT k, v FROM t ORDER BY k"),
+            &[vec![text("a"), int(2)]],
+            &format!("{ctx}: WHERE false then WHERE true rows"),
+        );
+
+        // 3. Disk row updated twice -> 21000 + rollback to pre-statement state ('a', 2).
+        let err = conn
+            .execute(
+                "INSERT INTO t VALUES ('b', 5), ('a', 20), ('a', 30) \
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} disk row hit twice"));
+        assert_eq!(conn.changes(), 0, "{ctx}: changes() after disk-row 21000");
+        assert_rows_typed(
+            &query(conn, "SELECT k, v FROM t ORDER BY k"),
+            &[vec![text("a"), int(2)]],
+            &format!("{ctx}: disk-row rollback"),
+        );
+
+        // 4. Fresh row then WHERE false -> 21000 (TM_SelfModified checked before WHERE).
+        let err = conn
+            .execute(
+                "INSERT INTO t VALUES ('c', 1), ('c', 2) \
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE false",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} fresh row then WHERE false"));
+        assert_eq!(
+            conn.changes(),
+            0,
+            "{ctx}: changes() after WHERE false 21000"
+        );
+        assert_rows_typed(
+            &query(conn, "SELECT k, v FROM t ORDER BY k"),
+            &[vec![text("a"), int(2)]],
+            &format!("{ctx}: fresh row WHERE false rollback"),
+        );
+
+        // 5. PK-moving DO UPDATE then hitting moved row -> 21000 + rollback.
+        let err = conn
+            .execute(
+                "INSERT INTO t VALUES ('a', 1), ('a_moved', 2) \
+                 ON CONFLICT(k) DO UPDATE SET k = t.k || '_moved'",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} PK-moving DO UPDATE"));
+        assert_eq!(conn.changes(), 0, "{ctx}: changes() after PK-moving 21000");
+        assert_rows_typed(
+            &query(conn, "SELECT k, v FROM t ORDER BY k"),
+            &[vec![text("a"), int(2)]],
+            &format!("{ctx}: PK-moving rollback"),
+        );
+
+        // 6. Composite PK with COLLATE NOCASE ('a' and 'A' are the same PK) -> 21000 + rollback.
+        conn.execute(
+            "CREATE TABLE nc(k TEXT COLLATE NOCASE, n BIGINT, v BIGINT, PRIMARY KEY(k, n)) \
+             WITHOUT ROWID",
+        )
+        .unwrap();
+        let err = conn
+            .execute(
+                "INSERT INTO nc VALUES ('abc', 1, 10), ('ABC', 1, 20) \
+                 ON CONFLICT(k, n) DO UPDATE SET v = excluded.v",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} composite NOCASE PK"));
+        assert_rows_typed(
+            &query(conn, "SELECT k, n, v FROM nc ORDER BY k, n"),
+            &[],
+            &format!("{ctx}: composite NOCASE rollback"),
+        );
+
+        // 6b. Secondary UNIQUE target on a WITHOUT ROWID table: two rows with distinct PKs colliding
+        //     on secondary UNIQUE column `u` must raise 21000 and roll back atomically.
+        conn.execute(
+            "CREATE TABLE su(k TEXT PRIMARY KEY, u TEXT COLLATE RTRIM UNIQUE, v BIGINT) \
+             WITHOUT ROWID",
+        )
+        .unwrap();
+        let err = conn
+            .execute(
+                "INSERT INTO su VALUES ('k1', 'tag', 1), ('k2', 'tag  ', 2) \
+                 ON CONFLICT(u) DO UPDATE SET v = excluded.v",
+            )
+            .unwrap_err();
+        assert_pg_21000(err, &format!("{ctx} secondary UNIQUE target"));
+        assert_eq!(
+            conn.changes(),
+            0,
+            "{ctx}: changes() after secondary UNIQUE 21000"
+        );
+        assert_rows_typed(
+            &query(conn, "SELECT k, u, v FROM su ORDER BY k"),
+            &[],
+            &format!("{ctx}: secondary UNIQUE rollback"),
+        );
+
+        // 7. Re-running a prepared WITHOUT ROWID DO UPDATE statement across executions must not
+        //    leak affected keys from the prior execution.
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO t VALUES ('a', 50), ('z', 60) \
+                 ON CONFLICT(k) DO UPDATE SET v = t.v + excluded.v",
+            )
+            .unwrap();
+        stmt.run_collect_rows().unwrap();
+        stmt.reset().unwrap();
+        stmt.run_collect_rows().unwrap();
+        assert_rows_typed(
+            &query(conn, "SELECT k, v FROM t ORDER BY k"),
+            &[vec![text("a"), int(102)], vec![text("z"), int(120)]],
+            &format!("{ctx}: prepared statement reuse"),
+        );
+
+        assert_integrity_ok(conn, &ctx);
+    }
+}
+
+fn explain_has_pg_upsert_rowid(conn: &Arc<Connection>, sql: &str) -> bool {
+    query(conn, &format!("EXPLAIN {sql}"))
+        .into_iter()
+        .any(|row| matches!(row.get(1), Some(Value::Text(op)) if op.as_str() == "PgUpsertRowid"))
+}
+
+fn run_stmt_seeks(conn: &Arc<Connection>, sql: &str) -> (u64, u64) {
+    let mut stmt = conn.prepare(sql).unwrap();
+    stmt.run_ignore_rows().unwrap();
+    let m = stmt.metrics();
+    (m.btree_table_seeks, m.btree_index_seeks)
+}
+
+/// Do: execute K0-style composite-PK (`PRIMARY KEY(k1, k2)`) and explicit-PK + secondary `UNIQUE`
+/// `ON CONFLICT DO UPDATE`, `ON CONFLICT DO NOTHING`, and `INSERT OR IGNORE` batches (plus plain
+/// `Abort` with a non-unique secondary index) across SQLite 3.54.1 and PostgreSQL 19 on WAL,
+/// Pager MVCC, and Versioned storage, recording `stmt.metrics()`.
+/// Expect: 0%-conflict batches stay within exact single-pass seek bounds (`btree_index_seeks <= N`,
+/// `btree_table_seeks <= N` with zero double-seeks), 100%-PK-conflict batches perform zero wasted
+/// secondary `UNIQUE` probes (`btree_index_seeks == 0`), mixed 50%-conflict K0 batches produce
+/// exact final rows, and `PRAGMA integrity_check == ok` (`W4-B3`, `AC-T1.8.6`, `T-T1.7.1`).
+#[test]
+fn k0_composite_pk_and_unique_upsert_single_pass_seek_bounds_and_parity() {
+    const K0_N: usize = 64;
+    const UQ_N: usize = 40;
+
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("seek-bounds/{dialect:?}/{mode:?}");
+            let db = open_db(dialect, mode);
+            let conn = &db.conn;
+
+            // --- Part A: K0 composite-PK (auto-rowid + single UNIQUE autoindex) ---
+            conn.execute(
+                "CREATE TABLE kv(\
+                    k1 TEXT NOT NULL, \
+                    k2 TEXT NOT NULL, \
+                    v INTEGER NOT NULL, \
+                    PRIMARY KEY(k1, k2)\
+                )",
+            )
+            .unwrap();
+
+            // Auto-rowid conflict fast path runs on WAL (SQLite & PG) and SQLite Versioned;
+            // non-transactional rowid backends (PagerMvcc, PG Versioned) fail closed by design.
+            let expect_k0_fast = !(mode == StorageMode::PagerMvcc
+                || (dialect == DialectKind::Postgres && mode == StorageMode::Versioned));
+
+            let mut expected_kv: std::collections::BTreeMap<(String, String), i64> =
+                std::collections::BTreeMap::new();
+
+            // A1. 0%-conflict unsorted K0 ON CONFLICT(k1, k2) DO UPDATE.
+            let k0_du_rows: Vec<String> = (0..K0_N)
+                .map(|i| {
+                    let j = (i * 29 + 7) % K0_N;
+                    let k1 = format!("s{:03}", j / 4);
+                    let k2 = format!("m{:03}", j);
+                    let val = (j as i64) * 10 + 1;
+                    expected_kv.insert((k1.clone(), k2.clone()), val);
+                    format!("('{k1}', '{k2}', {val})")
+                })
+                .collect();
+            let sql_k0_du = format!(
+                "INSERT INTO kv(k1, k2, v) VALUES {} \
+                 ON CONFLICT(k1, k2) DO UPDATE SET v = excluded.v",
+                k0_du_rows.join(", ")
+            );
+            assert_eq!(
+                explain_has_bulk_insert(conn, &sql_k0_du),
+                expect_k0_fast,
+                "{ctx}: K0 DO UPDATE fast-path eligibility"
+            );
+            let runs_before = conn.bulk_insert_fast_path_runs();
+            let (du_table_seeks, du_index_seeks) = run_stmt_seeks(conn, &sql_k0_du);
+            assert_eq!(
+                conn.bulk_insert_fast_path_runs(),
+                runs_before + u64::from(expect_k0_fast),
+                "{ctx}: K0 DO UPDATE fast-path counter"
+            );
+            if expect_k0_fast {
+                assert!(
+                    du_index_seeks <= K0_N as u64,
+                    "{ctx}: K0 DO UPDATE 0%-conflict double-seeked index: {du_index_seeks} > {K0_N}"
+                );
+                assert!(
+                    du_table_seeks <= K0_N as u64,
+                    "{ctx}: K0 DO UPDATE 0%-conflict double-seeked table: {du_table_seeks} > {K0_N}"
+                );
+                assert_eq!(
+                    du_index_seeks, K0_N as u64,
+                    "{ctx}: K0 DO UPDATE index seeks"
+                );
+                assert_eq!(
+                    du_table_seeks, K0_N as u64,
+                    "{ctx}: K0 DO UPDATE table seeks"
+                );
+            }
+
+            // A2. 0%-conflict unsorted K0 ON CONFLICT(k1, k2) DO NOTHING.
+            let k0_dn_rows: Vec<String> = (0..K0_N)
+                .map(|i| {
+                    let j = (i * 37 + 13) % K0_N;
+                    let k1 = format!("dn{:03}", j / 4);
+                    let k2 = format!("m{:03}", j);
+                    let val = (j as i64) * 10 + 2;
+                    expected_kv.insert((k1.clone(), k2.clone()), val);
+                    format!("('{k1}', '{k2}', {val})")
+                })
+                .collect();
+            let sql_k0_dn = format!(
+                "INSERT INTO kv(k1, k2, v) VALUES {} ON CONFLICT(k1, k2) DO NOTHING",
+                k0_dn_rows.join(", ")
+            );
+            assert_eq!(
+                explain_has_bulk_insert(conn, &sql_k0_dn),
+                expect_k0_fast,
+                "{ctx}: K0 DO NOTHING fast-path eligibility"
+            );
+            let (dn_table_seeks, dn_index_seeks) = run_stmt_seeks(conn, &sql_k0_dn);
+            if expect_k0_fast {
+                assert_eq!(
+                    dn_index_seeks, K0_N as u64,
+                    "{ctx}: K0 DO NOTHING index seeks"
+                );
+                assert_eq!(
+                    dn_table_seeks, K0_N as u64,
+                    "{ctx}: K0 DO NOTHING table seeks"
+                );
+            }
+
+            // A3. SQLite 0%-conflict unsorted K0 INSERT OR IGNORE.
+            if dialect == DialectKind::Sqlite {
+                let k0_ign_rows: Vec<String> = (0..K0_N)
+                    .map(|i| {
+                        let j = (i * 41 + 5) % K0_N;
+                        let k1 = format!("ig{:03}", j / 4);
+                        let k2 = format!("m{:03}", j);
+                        let val = (j as i64) * 10 + 3;
+                        expected_kv.insert((k1.clone(), k2.clone()), val);
+                        format!("('{k1}', '{k2}', {val})")
+                    })
+                    .collect();
+                let sql_k0_ign = format!(
+                    "INSERT OR IGNORE INTO kv(k1, k2, v) VALUES {}",
+                    k0_ign_rows.join(", ")
+                );
+                assert_eq!(
+                    explain_has_bulk_insert(conn, &sql_k0_ign),
+                    expect_k0_fast,
+                    "{ctx}: K0 OR IGNORE fast-path eligibility"
+                );
+                let (ign_table_seeks, ign_index_seeks) = run_stmt_seeks(conn, &sql_k0_ign);
+                if expect_k0_fast {
+                    assert_eq!(
+                        ign_index_seeks, K0_N as u64,
+                        "{ctx}: K0 OR IGNORE index seeks"
+                    );
+                    assert_eq!(
+                        ign_table_seeks, K0_N as u64,
+                        "{ctx}: K0 OR IGNORE table seeks"
+                    );
+                }
+            }
+
+            // A4. Mixed 50%-conflict unsorted K0 DO UPDATE exercising K0 fixups & merged table pass.
+            let mut k0_mix_rows = Vec::with_capacity(K0_N);
+            for i in 0..K0_N {
+                if i % 2 == 0 {
+                    // Collides with A1 key j = i.
+                    let k1 = format!("s{:03}", i / 4);
+                    let k2 = format!("m{:03}", i);
+                    let delta = 100 + i as i64;
+                    let entry = expected_kv.entry((k1.clone(), k2.clone())).or_insert(0);
+                    *entry += delta;
+                    k0_mix_rows.push(format!("('{k1}', '{k2}', {delta})"));
+                } else {
+                    let k1 = format!("mix{:03}", i / 4);
+                    let k2 = format!("m{:03}", i);
+                    let val = 500 + i as i64;
+                    expected_kv.insert((k1.clone(), k2.clone()), val);
+                    k0_mix_rows.push(format!("('{k1}', '{k2}', {val})"));
+                }
+            }
+            // Reverse arrival order so fresh keys appear before and after disk hits in key order.
+            k0_mix_rows.reverse();
+            let sql_k0_mix = format!(
+                "INSERT INTO kv(k1, k2, v) VALUES {} \
+                 ON CONFLICT(k1, k2) DO UPDATE SET v = kv.v + excluded.v",
+                k0_mix_rows.join(", ")
+            );
+            conn.execute(&sql_k0_mix).unwrap();
+            assert_eq!(
+                conn.changes(),
+                K0_N as i64,
+                "{ctx}: K0 50%-conflict changes"
+            );
+
+            let expected_kv_rows: Vec<Vec<Value>> = expected_kv
+                .into_iter()
+                .map(|((k1, k2), v)| vec![text(k1), text(k2), int(v)])
+                .collect();
+            assert_rows_typed(
+                &query(conn, "SELECT k1, k2, v FROM kv ORDER BY k1, k2"),
+                &expected_kv_rows,
+                &format!("{ctx}: K0 final rows"),
+            );
+
+            // --- Part B: Explicit PK + secondary UNIQUE (BulkInsert on ALL 6 dialect x mode combos) ---
+            conn.execute(
+                "CREATE TABLE uq(\
+                    id INTEGER PRIMARY KEY, \
+                    u TEXT UNIQUE NOT NULL, \
+                    v INTEGER NOT NULL\
+                )",
+            )
+            .unwrap();
+            let mut expected_uq: std::collections::BTreeMap<i64, (String, i64)> =
+                std::collections::BTreeMap::new();
+
+            // B1. Path 2b: 0%-conflict ON CONFLICT(u) DO UPDATE (single seek per row on u and table).
+            let b1_rows: Vec<String> = (0..UQ_N)
+                .map(|i| {
+                    let j = (i * 17 + 3) % UQ_N;
+                    let id = (j as i64) + 1;
+                    let u = format!("u_{j:03}");
+                    let v = id * 10;
+                    expected_uq.insert(id, (u.clone(), v));
+                    format!("({id}, '{u}', {v})")
+                })
+                .collect();
+            let sql_b1 = format!(
+                "INSERT INTO uq(id, u, v) VALUES {} ON CONFLICT(u) DO UPDATE SET v = excluded.v",
+                b1_rows.join(", ")
+            );
+            assert!(
+                explain_has_bulk_insert(conn, &sql_b1),
+                "{ctx}: B1 BulkInsert"
+            );
+            let (b1_table_seeks, b1_index_seeks) = run_stmt_seeks(conn, &sql_b1);
+            assert_eq!(b1_index_seeks, UQ_N as u64, "{ctx}: B1 index seeks");
+            assert_eq!(b1_table_seeks, UQ_N as u64, "{ctx}: B1 table seeks");
+
+            // B2. Path 1: 0%-conflict ON CONFLICT(id) DO UPDATE.
+            let b2_rows: Vec<String> = (0..UQ_N)
+                .map(|i| {
+                    let j = (i * 19 + 5) % UQ_N;
+                    let id = (UQ_N as i64) + (j as i64) + 1;
+                    let u = format!("u_{id:03}");
+                    let v = id * 10;
+                    expected_uq.insert(id, (u.clone(), v));
+                    format!("({id}, '{u}', {v})")
+                })
+                .collect();
+            let sql_b2 = format!(
+                "INSERT INTO uq(id, u, v) VALUES {} \
+                 ON CONFLICT(id) DO UPDATE SET v = uq.v + excluded.v",
+                b2_rows.join(", ")
+            );
+            assert!(
+                explain_has_bulk_insert(conn, &sql_b2),
+                "{ctx}: B2 BulkInsert"
+            );
+            let (b2_table_seeks, b2_index_seeks) = run_stmt_seeks(conn, &sql_b2);
+            assert_eq!(b2_table_seeks, UQ_N as u64, "{ctx}: B2 table seeks");
+            assert_eq!(b2_index_seeks, UQ_N as u64, "{ctx}: B2 index seeks");
+
+            // B3. Path 1: 100%-PK-conflict ON CONFLICT(id) DO UPDATE -> ZERO wasted secondary UNIQUE probes!
+            let b3_rows: Vec<String> = (0..UQ_N)
+                .map(|i| {
+                    let j = (i * 23 + 1) % UQ_N;
+                    let id = (j as i64) + 1;
+                    if let Some(entry) = expected_uq.get_mut(&id) {
+                        entry.1 += 5;
+                    }
+                    format!("({id}, 'unused_{id:03}', 5)")
+                })
+                .collect();
+            let sql_b3 = format!(
+                "INSERT INTO uq(id, u, v) VALUES {} \
+                 ON CONFLICT(id) DO UPDATE SET v = uq.v + excluded.v",
+                b3_rows.join(", ")
+            );
+            assert!(
+                explain_has_bulk_insert(conn, &sql_b3),
+                "{ctx}: B3 BulkInsert"
+            );
+            let (b3_table_seeks, b3_index_seeks) = run_stmt_seeks(conn, &sql_b3);
+            assert_eq!(b3_table_seeks, UQ_N as u64, "{ctx}: B3 table seeks");
+            assert_eq!(
+                b3_index_seeks, 0,
+                "{ctx}: B3 100%-PK-conflict must perform zero secondary UNIQUE probes"
+            );
+
+            // B4. Path 3: 0%-conflict untargeted ON CONFLICT DO NOTHING (zero double-seeks).
+            let b4_rows: Vec<String> = (0..UQ_N)
+                .map(|i| {
+                    let j = (i * 13 + 7) % UQ_N;
+                    let id = (2 * UQ_N as i64) + (j as i64) + 1;
+                    let u = format!("u_{id:03}");
+                    let v = id * 10;
+                    expected_uq.insert(id, (u.clone(), v));
+                    format!("({id}, '{u}', {v})")
+                })
+                .collect();
+            let sql_b4 = format!(
+                "INSERT INTO uq(id, u, v) VALUES {} ON CONFLICT DO NOTHING",
+                b4_rows.join(", ")
+            );
+            assert!(
+                explain_has_bulk_insert(conn, &sql_b4),
+                "{ctx}: B4 BulkInsert"
+            );
+            let (b4_table_seeks, b4_index_seeks) = run_stmt_seeks(conn, &sql_b4);
+            assert_eq!(b4_table_seeks, UQ_N as u64, "{ctx}: B4 table seeks");
+            assert_eq!(b4_index_seeks, UQ_N as u64, "{ctx}: B4 index seeks");
+
+            // B5. Path 3: 100%-PK-conflict ON CONFLICT DO NOTHING -> ZERO secondary UNIQUE probes!
+            let b5_rows: Vec<String> = (1..=(UQ_N as i64))
+                .map(|id| format!("({id}, 'skip_u_{id:03}', 999)"))
+                .collect();
+            let sql_b5 = format!(
+                "INSERT INTO uq(id, u, v) VALUES {} ON CONFLICT DO NOTHING",
+                b5_rows.join(", ")
+            );
+            assert!(
+                explain_has_bulk_insert(conn, &sql_b5),
+                "{ctx}: B5 BulkInsert"
+            );
+            let (b5_table_seeks, b5_index_seeks) = run_stmt_seeks(conn, &sql_b5);
+            assert_eq!(b5_table_seeks, UQ_N as u64, "{ctx}: B5 table seeks");
+            assert_eq!(
+                b5_index_seeks, 0,
+                "{ctx}: B5 100%-PK-conflict DO NOTHING must perform zero secondary UNIQUE probes"
+            );
+
+            // B6. SQLite Path 3: 0%-conflict INSERT OR IGNORE (zero double-seeks).
+            if dialect == DialectKind::Sqlite {
+                let b6_rows: Vec<String> = (0..UQ_N)
+                    .map(|i| {
+                        let id = (3 * UQ_N as i64) + (i as i64) + 1;
+                        let u = format!("u_{id:03}");
+                        let v = id * 10;
+                        expected_uq.insert(id, (u.clone(), v));
+                        format!("({id}, '{u}', {v})")
+                    })
+                    .collect();
+                let sql_b6 = format!(
+                    "INSERT OR IGNORE INTO uq(id, u, v) VALUES {}",
+                    b6_rows.join(", ")
+                );
+                assert!(
+                    explain_has_bulk_insert(conn, &sql_b6),
+                    "{ctx}: B6 BulkInsert"
+                );
+                let (b6_table_seeks, b6_index_seeks) = run_stmt_seeks(conn, &sql_b6);
+                assert_eq!(b6_table_seeks, UQ_N as u64, "{ctx}: B6 table seeks");
+                assert_eq!(b6_index_seeks, UQ_N as u64, "{ctx}: B6 index seeks");
+            }
+
+            let expected_uq_rows: Vec<Vec<Value>> = expected_uq
+                .into_iter()
+                .map(|(id, (u, v))| vec![int(id), text(u), int(v)])
+                .collect();
+            assert_rows_typed(
+                &query(conn, "SELECT id, u, v FROM uq ORDER BY id"),
+                &expected_uq_rows,
+                &format!("{ctx}: uq final rows"),
+            );
+
+            // --- Part C: Plain Abort with non-unique secondary index ---
+            conn.execute("CREATE TABLE nu(id INTEGER PRIMARY KEY, g INTEGER NOT NULL)")
+                .unwrap();
+            conn.execute("CREATE INDEX idx_nu_g ON nu(g)").unwrap();
+            let nu_rows: Vec<String> = (0..UQ_N)
+                .map(|i| format!("({}, {})", (i * 11 % UQ_N) + 1, i % 7))
+                .collect();
+            let sql_nu = format!("INSERT INTO nu(id, g) VALUES {}", nu_rows.join(", "));
+            assert!(
+                explain_has_bulk_insert(conn, &sql_nu),
+                "{ctx}: plain Abort BulkInsert"
+            );
+            let (nu_table_seeks, nu_index_seeks) = run_stmt_seeks(conn, &sql_nu);
+            assert_eq!(
+                nu_table_seeks, UQ_N as u64,
+                "{ctx}: plain Abort table seeks"
+            );
+            assert_eq!(
+                nu_index_seeks, UQ_N as u64,
+                "{ctx}: plain Abort index seeks"
+            );
+
+            assert_integrity_ok(conn, &ctx);
+        }
+    }
+}
+
+/// Do: repeatedly execute prepared `BulkInsert` upsert statements via `Statement::reset()` +
+/// re-binding across 0%-conflict, 50%-conflict, 100%-conflict, post-update `CHECK` error,
+/// untargeted `UNIQUE` error, PG `21000` / SQLite intra-batch accumulation, explicit `BEGIN ...
+/// ROLLBACK`, varying batch sizes (`2`, `4`, `12` rows), and K0 composite-PK fixup/clean cycles
+/// across SQLite 3.54.1 and PostgreSQL 19 on WAL, Pager MVCC, and Versioned storage.
+/// Expect: scratch buffers reuse cleanly with zero stale state, error, counter, or index leakage
+/// across executions (`W4-B3`, `AC-T1.8.6`, `T-T1.7.1`, `T-PG.9.3`).
+#[test]
+fn prepared_bulk_upsert_scratch_reuse_across_resets_batch_sizes_and_rollbacks() {
+    let bind_all = |stmt: &mut amphora_engine::Statement, vals: &[Value]| {
+        stmt.reset().unwrap();
+        for (i, v) in vals.iter().enumerate() {
+            stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v.clone())
+                .unwrap();
+        }
+    };
+
+    for dialect in DIALECTS {
+        for mode in STORAGE_MODES {
+            let ctx = format!("scratch-reuse/{dialect:?}/{mode:?}");
+            let db = open_db(dialect, mode);
+            let conn = &db.conn;
+
+            conn.execute(
+                "CREATE TABLE s(\
+                    id INTEGER PRIMARY KEY, \
+                    u TEXT UNIQUE NOT NULL, \
+                    grp INTEGER NOT NULL, \
+                    qty INTEGER NOT NULL CHECK(qty >= 0)\
+                )",
+            )
+            .unwrap();
+            conn.execute("CREATE INDEX idx_s_grp ON s(grp)").unwrap();
+
+            // 1. 4-row parameterized DO UPDATE statement (BulkInsert on WAL, Versioned, PG MVCC).
+            let sql_4 = "INSERT INTO s(id, u, grp, qty) VALUES \
+                         (?1, ?2, ?3, ?4), (?5, ?6, ?7, ?8), (?9, ?10, ?11, ?12), (?13, ?14, ?15, ?16) \
+                         ON CONFLICT(id) DO UPDATE SET grp = excluded.grp, qty = s.qty + excluded.qty";
+            let expect_fast_param_pk =
+                dialect == DialectKind::Postgres || mode != StorageMode::PagerMvcc;
+            assert_eq!(
+                explain_has_bulk_insert(conn, sql_4),
+                expect_fast_param_pk,
+                "{ctx}: 4-row param PK BulkInsert eligibility"
+            );
+            let mut stmt4 = conn.prepare(sql_4).unwrap();
+
+            // Run 1: 0%-conflict fresh batch (4 rows).
+            bind_all(
+                &mut stmt4,
+                &[
+                    int(10),
+                    text("u10"),
+                    int(1),
+                    int(10),
+                    int(40),
+                    text("u40"),
+                    int(4),
+                    int(40),
+                    int(20),
+                    text("u20"),
+                    int(2),
+                    int(20),
+                    int(30),
+                    text("u30"),
+                    int(3),
+                    int(30),
+                ],
+            );
+            stmt4.run_ignore_rows().unwrap();
+            assert_eq!(conn.changes(), 4, "{ctx}: run 1 changes");
+            assert_eq!(conn.last_insert_rowid(), 30, "{ctx}: run 1 last_rowid");
+
+            // Run 2: 50%-conflict batch (2 updates changing indexed `grp` + 2 fresh rows, unsorted).
+            bind_all(
+                &mut stmt4,
+                &[
+                    int(20),
+                    text("unused20"),
+                    int(200),
+                    int(5),
+                    int(60),
+                    text("u60"),
+                    int(6),
+                    int(60),
+                    int(10),
+                    text("unused10"),
+                    int(100),
+                    int(7),
+                    int(50),
+                    text("u50"),
+                    int(5),
+                    int(50),
+                ],
+            );
+            stmt4.run_ignore_rows().unwrap();
+            assert_eq!(conn.changes(), 4, "{ctx}: run 2 changes");
+            assert_eq!(conn.last_insert_rowid(), 50, "{ctx}: run 2 last_rowid");
+
+            // Run 3: 100%-conflict batch (4 disk updates -> last_insert_rowid must NOT change!).
+            bind_all(
+                &mut stmt4,
+                &[
+                    int(40),
+                    text("x40"),
+                    int(400),
+                    int(1),
+                    int(30),
+                    text("x30"),
+                    int(300),
+                    int(2),
+                    int(20),
+                    text("x20"),
+                    int(201),
+                    int(3),
+                    int(10),
+                    text("x10"),
+                    int(101),
+                    int(4),
+                ],
+            );
+            stmt4.run_ignore_rows().unwrap();
+            assert_eq!(conn.changes(), 4, "{ctx}: run 3 changes");
+            assert_eq!(
+                conn.last_insert_rowid(),
+                50,
+                "{ctx}: run 3 100%-update must not leak stale fresh rowid"
+            );
+
+            let snapshot_after_run3 = query(conn, "SELECT id, u, grp, qty FROM s ORDER BY id");
+
+            // Run 4: post-update CHECK failure on row 2 after fresh row 0 and updated row 1 -> rollback!
+            bind_all(
+                &mut stmt4,
+                &[
+                    int(70),
+                    text("u70"),
+                    int(7),
+                    int(70),
+                    int(10),
+                    text("x10b"),
+                    int(102),
+                    int(1),
+                    int(20),
+                    text("x20b"),
+                    int(202),
+                    int(-1000),
+                    int(80),
+                    text("u80"),
+                    int(8),
+                    int(80),
+                ],
+            );
+            let err = stmt4.run_ignore_rows().unwrap_err();
+            assert_check_err(err, "qty >= 0", &format!("{ctx}: run 4 post-update CHECK"));
+            assert_rows_typed(
+                &query(conn, "SELECT id, u, grp, qty FROM s ORDER BY id"),
+                &snapshot_after_run3,
+                &format!("{ctx}: run 4 rollback"),
+            );
+
+            // Run 5: untargeted UNIQUE(u) collision on fresh row 3 -> rollback!
+            bind_all(
+                &mut stmt4,
+                &[
+                    int(70),
+                    text("u70"),
+                    int(7),
+                    int(70),
+                    int(10),
+                    text("x10c"),
+                    int(103),
+                    int(1),
+                    int(71),
+                    text("u71"),
+                    int(7),
+                    int(71),
+                    int(72),
+                    text("u60"),
+                    int(7),
+                    int(72),
+                ],
+            );
+            let err = stmt4.run_ignore_rows().unwrap_err();
+            assert_unique_err(err, "s.u", &format!("{ctx}: run 5 untargeted UNIQUE"));
+            assert_rows_typed(
+                &query(conn, "SELECT id, u, grp, qty FROM s ORDER BY id"),
+                &snapshot_after_run3,
+                &format!("{ctx}: run 5 rollback"),
+            );
+
+            // Run 6: intra-batch duplicate PK (PG 21000 rollback vs SQLite accumulation).
+            bind_all(
+                &mut stmt4,
+                &[
+                    int(75),
+                    text("u75"),
+                    int(75),
+                    int(1),
+                    int(10),
+                    text("x10d"),
+                    int(104),
+                    int(2),
+                    int(10),
+                    text("x10e"),
+                    int(105),
+                    int(3),
+                    int(76),
+                    text("u76"),
+                    int(76),
+                    int(4),
+                ],
+            );
+            if dialect == DialectKind::Postgres {
+                let err = stmt4.run_ignore_rows().unwrap_err();
+                assert_pg_21000(err, &format!("{ctx}: run 6 PG 21000"));
+                assert_eq!(conn.changes(), 0, "{ctx}: run 6 PG changes");
+                assert_rows_typed(
+                    &query(conn, "SELECT id, u, grp, qty FROM s ORDER BY id"),
+                    &snapshot_after_run3,
+                    &format!("{ctx}: run 6 PG rollback"),
+                );
+            } else {
+                stmt4.run_ignore_rows().unwrap();
+                assert_eq!(conn.changes(), 4, "{ctx}: run 6 SQLite changes");
+            }
+
+            // Run 7: explicit BEGIN + execute + ROLLBACK must not poison next autocommit run.
+            let snapshot_before_tx = query(conn, "SELECT id, u, grp, qty FROM s ORDER BY id");
+            conn.execute("BEGIN").unwrap();
+            bind_all(
+                &mut stmt4,
+                &[
+                    int(81),
+                    text("u81"),
+                    int(81),
+                    int(1),
+                    int(82),
+                    text("u82"),
+                    int(82),
+                    int(2),
+                    int(83),
+                    text("u83"),
+                    int(83),
+                    int(3),
+                    int(84),
+                    text("u84"),
+                    int(84),
+                    int(4),
+                ],
+            );
+            stmt4.run_ignore_rows().unwrap();
+            conn.execute("ROLLBACK").unwrap();
+            assert_rows_typed(
+                &query(conn, "SELECT id, u, grp, qty FROM s ORDER BY id"),
+                &snapshot_before_tx,
+                &format!("{ctx}: run 7 explicit ROLLBACK"),
+            );
+
+            // Run 8: re-run exact same fresh bindings after all prior errors & ROLLBACK!
+            bind_all(
+                &mut stmt4,
+                &[
+                    int(81),
+                    text("u81"),
+                    int(81),
+                    int(1),
+                    int(82),
+                    text("u82"),
+                    int(82),
+                    int(2),
+                    int(83),
+                    text("u83"),
+                    int(83),
+                    int(3),
+                    int(84),
+                    text("u84"),
+                    int(84),
+                    int(4),
+                ],
+            );
+            stmt4.run_ignore_rows().unwrap();
+            assert_eq!(
+                conn.changes(),
+                4,
+                "{ctx}: run 8 post-rollback fresh changes"
+            );
+            assert_eq!(conn.last_insert_rowid(), 84, "{ctx}: run 8 last_rowid");
+
+            // 2. Fixed-PK parameterized statement (guaranteed BulkInsert on ALL 6 dialect x mode combos)
+            //    with varying batch sizes (2-row DO NOTHING and 12-row DO UPDATE).
+            let sql_2_dn = "INSERT INTO s(id, u, grp, qty) VALUES \
+                            (901, ?1, ?2, ?3), (902, ?4, ?5, ?6) ON CONFLICT DO NOTHING";
+            assert!(
+                explain_has_bulk_insert(conn, sql_2_dn),
+                "{ctx}: 2-row DO NOTHING BulkInsert"
+            );
+            let mut stmt2 = conn.prepare(sql_2_dn).unwrap();
+            // 2a: 1 suppressed on u + 1 fresh.
+            bind_all(
+                &mut stmt2,
+                &[text("u10"), int(9), int(1), text("u902"), int(9), int(2)],
+            );
+            stmt2.run_ignore_rows().unwrap();
+            assert_eq!(conn.changes(), 1, "{ctx}: 2-row partial suppress");
+            assert_eq!(
+                conn.last_insert_rowid(),
+                902,
+                "{ctx}: 2-row partial last_rowid"
+            );
+            // 2b: both suppressed (PK 902 + u10) -> changes == 0, last_rowid unchanged.
+            bind_all(
+                &mut stmt2,
+                &[text("u10"), int(9), int(1), text("u902b"), int(9), int(2)],
+            );
+            stmt2.run_ignore_rows().unwrap();
+            assert_eq!(conn.changes(), 0, "{ctx}: 2-row all suppressed");
+            assert_eq!(
+                conn.last_insert_rowid(),
+                902,
+                "{ctx}: 2-row all suppressed last_rowid"
+            );
+            // 2c: row 901 now fresh with distinct u901, row 902 still suppressed on PK.
+            bind_all(
+                &mut stmt2,
+                &[text("u901"), int(9), int(1), text("u902c"), int(9), int(2)],
+            );
+            stmt2.run_ignore_rows().unwrap();
+            assert_eq!(conn.changes(), 1, "{ctx}: 2-row reuse fresh 901");
+            assert_eq!(
+                conn.last_insert_rowid(),
+                901,
+                "{ctx}: 2-row reuse last_rowid 901"
+            );
+
+            // 12-row fixed-PK DO UPDATE reused twice (first all fresh, second all update).
+            let tuples_12: Vec<String> = (0..12)
+                .map(|i| {
+                    format!(
+                        "({}, ?{}, ?{}, ?{})",
+                        1000 + i,
+                        i * 3 + 1,
+                        i * 3 + 2,
+                        i * 3 + 3
+                    )
+                })
+                .collect();
+            let sql_12 = format!(
+                "INSERT INTO s(id, u, grp, qty) VALUES {} \
+                 ON CONFLICT(id) DO UPDATE SET grp = excluded.grp, qty = s.qty + excluded.qty",
+                tuples_12.join(", ")
+            );
+            assert!(
+                explain_has_bulk_insert(conn, &sql_12),
+                "{ctx}: 12-row DO UPDATE BulkInsert"
+            );
+            let mut stmt12 = conn.prepare(&sql_12).unwrap();
+            let p12_a: Vec<Value> = (0..12i64)
+                .flat_map(|i| [text(format!("u1000_{i}")), int(500 + i), int(10 + i)])
+                .collect();
+            bind_all(&mut stmt12, &p12_a);
+            stmt12.run_ignore_rows().unwrap();
+            assert_eq!(conn.changes(), 12, "{ctx}: 12-row run 1");
+            let p12_b: Vec<Value> = (0..12i64)
+                .flat_map(|i| [text(format!("unused_{i}")), int(600 + i), int(5)])
+                .collect();
+            bind_all(&mut stmt12, &p12_b);
+            stmt12.run_ignore_rows().unwrap();
+            assert_eq!(conn.changes(), 12, "{ctx}: 12-row run 2");
+            assert_eq!(
+                scalar_i64(
+                    conn,
+                    "SELECT sum(qty) FROM s WHERE id >= 1000 AND id < 1012"
+                ),
+                (0..12i64).map(|i| 15 + i).sum::<i64>(),
+                "{ctx}: 12-row sum after reuse"
+            );
+
+            // 3. K0 composite-PK prepared statement reuse across 0% -> 50% fixup -> CHECK error -> 0%.
+            conn.execute(
+                "CREATE TABLE k0s(\
+                    k1 TEXT NOT NULL, \
+                    k2 TEXT NOT NULL, \
+                    v INTEGER NOT NULL CHECK(v >= 0), \
+                    PRIMARY KEY(k1, k2)\
+                )",
+            )
+            .unwrap();
+            let expect_k0_fast = !(mode == StorageMode::PagerMvcc
+                || (dialect == DialectKind::Postgres && mode == StorageMode::Versioned));
+            let sql_k0 = "INSERT INTO k0s(k1, k2, v) VALUES \
+                          (?1, ?2, ?3), (?4, ?5, ?6), (?7, ?8, ?9), (?10, ?11, ?12) \
+                          ON CONFLICT(k1, k2) DO UPDATE SET v = k0s.v + excluded.v";
+            assert_eq!(
+                explain_has_bulk_insert(conn, sql_k0),
+                expect_k0_fast,
+                "{ctx}: K0 prepared eligibility"
+            );
+            let mut stmt_k0 = conn.prepare(sql_k0).unwrap();
+            // K0 Run 1: 0% conflict.
+            bind_all(
+                &mut stmt_k0,
+                &[
+                    text("b"),
+                    text("2"),
+                    int(20),
+                    text("a"),
+                    text("1"),
+                    int(10),
+                    text("d"),
+                    text("4"),
+                    int(40),
+                    text("c"),
+                    text("3"),
+                    int(30),
+                ],
+            );
+            stmt_k0.run_ignore_rows().unwrap();
+            if expect_k0_fast {
+                assert_eq!(
+                    stmt_k0.metrics().btree_index_seeks,
+                    4,
+                    "{ctx}: K0 reuse run 1 seeks"
+                );
+            }
+            // K0 Run 2: 50% conflict (triggers K0 fixup deletes/inserts + merged table pass).
+            bind_all(
+                &mut stmt_k0,
+                &[
+                    text("e"),
+                    text("5"),
+                    int(50),
+                    text("b"),
+                    text("2"),
+                    int(2),
+                    text("a"),
+                    text("0"),
+                    int(5),
+                    text("d"),
+                    text("4"),
+                    int(4),
+                ],
+            );
+            stmt_k0.run_ignore_rows().unwrap();
+            // K0 Run 3: CHECK error rollback.
+            bind_all(
+                &mut stmt_k0,
+                &[
+                    text("z"),
+                    text("9"),
+                    int(90),
+                    text("b"),
+                    text("2"),
+                    int(-999),
+                    text("y"),
+                    text("8"),
+                    int(80),
+                    text("x"),
+                    text("7"),
+                    int(70),
+                ],
+            );
+            let err = stmt_k0.run_ignore_rows().unwrap_err();
+            assert_check_err(err, "v >= 0", &format!("{ctx}: K0 reuse CHECK error"));
+            // K0 Run 4: 0% conflict again -> must NOT leak k0_hit_count/k0_fixup state from Run 2/3!
+            let k0_before_run4 = stmt_k0.metrics();
+            bind_all(
+                &mut stmt_k0,
+                &[
+                    text("m"),
+                    text("1"),
+                    int(100),
+                    text("n"),
+                    text("2"),
+                    int(200),
+                    text("o"),
+                    text("3"),
+                    int(300),
+                    text("p"),
+                    text("4"),
+                    int(400),
+                ],
+            );
+            stmt_k0.run_ignore_rows().unwrap();
+            if expect_k0_fast {
+                let k0_after_run4 = stmt_k0.metrics();
+                assert_eq!(
+                    k0_after_run4.btree_index_seeks - k0_before_run4.btree_index_seeks,
+                    4,
+                    "{ctx}: K0 reuse run 4 must return to single-pass 0%-conflict seeks"
+                );
+                assert_eq!(
+                    k0_after_run4.btree_table_seeks - k0_before_run4.btree_table_seeks,
+                    4,
+                    "{ctx}: K0 reuse run 4 table seeks"
+                );
+            }
+            assert_rows_typed(
+                &query(conn, "SELECT k1, k2, v FROM k0s ORDER BY k1, k2"),
+                &[
+                    vec![text("a"), text("0"), int(5)],
+                    vec![text("a"), text("1"), int(10)],
+                    vec![text("b"), text("2"), int(22)],
+                    vec![text("c"), text("3"), int(30)],
+                    vec![text("d"), text("4"), int(44)],
+                    vec![text("e"), text("5"), int(50)],
+                    vec![text("m"), text("1"), int(100)],
+                    vec![text("n"), text("2"), int(200)],
+                    vec![text("o"), text("3"), int(300)],
+                    vec![text("p"), text("4"), int(400)],
+                ],
+                &format!("{ctx}: K0 reuse final rows"),
+            );
+
+            // Verify secondary index `idx_s_grp` agrees with table rows after all updates & rollbacks.
+            assert_rows_typed(
+                &query(
+                    conn,
+                    "SELECT id, grp FROM s WHERE grp >= 100 ORDER BY grp, id",
+                ),
+                &query(
+                    conn,
+                    "SELECT id, grp FROM s WHERE +grp >= 100 ORDER BY +grp, id",
+                ),
+                &format!("{ctx}: idx_s_grp parity"),
+            );
+            assert_integrity_ok(conn, &ctx);
+        }
+    }
+}
+
+/// Do: under `PostgresDialect` across WAL, Pager MVCC, and Versioned storage, inspect `EXPLAIN`
+/// and execute single-row vs multi-row `INSERT ... ON CONFLICT DO UPDATE` statements on both rowid
+/// tables and `WITHOUT ROWID` tables (including `BINARY`, `NOCASE`, `RTRIM`, and ICU locale
+/// collations, plus prepared-statement reuse after `21000`).
+/// Expect: single-row PG `INSERT ... VALUES (...) ON CONFLICT DO UPDATE` emits zero
+/// `PgUpsertRowid` opcodes while executing accurately, whereas multi-row PG `21000` remains 100%
+/// strictly enforced with atomic rollback on both rowid and `WITHOUT ROWID` tables (`W4-B3`,
+/// `T-PG.9.3`).
+#[test]
+fn pg_single_row_do_update_omits_pg_upsert_rowid_while_multi_row_21000_enforced() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("pg-1row-guard/{mode:?}");
+        let db = open_db(DialectKind::Postgres, mode);
+        let conn = &db.conn;
+
+        // --- A. Rowid tables ---
+        conn.execute(
+            "CREATE TABLE r(\
+                id INTEGER PRIMARY KEY DEFAULT 1, \
+                u TEXT UNIQUE, \
+                v BIGINT NOT NULL DEFAULT 0\
+            )",
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE rc(\
+                a BIGINT NOT NULL, \
+                b BIGINT NOT NULL, \
+                v BIGINT NOT NULL, \
+                PRIMARY KEY(a, b)\
+            )",
+        )
+        .unwrap();
+
+        let single_rowid_sqls = [
+            "INSERT INTO r(id, u, v) VALUES (1, 'a', 10) ON CONFLICT(id) DO UPDATE SET v = r.v + excluded.v",
+            "INSERT INTO r(id, u, v) VALUES (1, 'a', 10) ON CONFLICT(id) DO UPDATE SET v = r.v + excluded.v WHERE r.v < 100",
+            "INSERT INTO r(id, u, v) VALUES (2, 'a', 10) ON CONFLICT(u) DO UPDATE SET v = r.v + excluded.v",
+            "INSERT INTO r(u) VALUES ('a') ON CONFLICT(id) DO UPDATE SET v = r.v + 5",
+            "INSERT INTO rc(a, b, v) VALUES (1, 2, 10) ON CONFLICT(a, b) DO UPDATE SET v = rc.v + excluded.v",
+        ];
+        for sql in single_rowid_sqls {
+            assert!(
+                !explain_has_pg_upsert_rowid(conn, sql),
+                "{ctx}: single-row PG DO UPDATE must emit zero PgUpsertRowid: `{sql}`"
+            );
+            assert!(
+                !explain_has_bulk_insert(conn, sql),
+                "{ctx}: single-row PG DO UPDATE must not emit BulkInsert: `{sql}`"
+            );
+        }
+
+        // Execute single-row insert then single-row conflict update on both rowid tables.
+        conn.execute(single_rowid_sqls[0]).unwrap();
+        assert_eq!(conn.changes(), 1, "{ctx}: 1-row insert changes");
+        conn.execute(single_rowid_sqls[0]).unwrap();
+        assert_eq!(conn.changes(), 1, "{ctx}: 1-row update changes");
+        conn.execute(single_rowid_sqls[3]).unwrap();
+        assert_rows_typed(
+            &query(conn, "SELECT id, u, v FROM r ORDER BY id"),
+            &[vec![int(1), text("a"), int(25)]],
+            &format!("{ctx}: single-row r final"),
+        );
+
+        conn.execute(single_rowid_sqls[4]).unwrap();
+        conn.execute(single_rowid_sqls[4]).unwrap();
+        assert_rows_typed(
+            &query(conn, "SELECT a, b, v FROM rc ORDER BY a, b"),
+            &[vec![int(1), int(2), int(20)]],
+            &format!("{ctx}: single-row rc final"),
+        );
+
+        // Multi-row standard VDBE fallback (DO UPDATE WHERE) MUST emit PgUpsertRowid & raise 21000!
+        let multi_where_sql = "INSERT INTO r(id, u, v) VALUES (10, 'x', 1), (10, 'y', 2) \
+                               ON CONFLICT(id) DO UPDATE SET v = excluded.v WHERE true";
+        assert!(
+            explain_has_pg_upsert_rowid(conn, multi_where_sql),
+            "{ctx}: multi-row VDBE DO UPDATE must emit PgUpsertRowid"
+        );
+        let err = conn.execute(multi_where_sql).unwrap_err();
+        assert_pg_21000(err, &format!("{ctx}: multi-row VDBE 21000"));
+        assert_eq!(
+            scalar_i64(conn, "SELECT count(*) FROM r WHERE id = 10"),
+            0,
+            "{ctx}"
+        );
+
+        // Multi-row BulkInsert fast path MUST also raise 21000 and roll back atomically!
+        let multi_bulk_sql = "INSERT INTO r(id, u, v) VALUES (10, 'x', 1), (10, 'y', 2) \
+                              ON CONFLICT(id) DO UPDATE SET v = excluded.v";
+        assert!(
+            explain_has_bulk_insert(conn, multi_bulk_sql),
+            "{ctx}: multi-row BulkInsert DO UPDATE"
+        );
+        let err = conn.execute(multi_bulk_sql).unwrap_err();
+        assert_pg_21000(err, &format!("{ctx}: multi-row BulkInsert 21000"));
+        assert_eq!(
+            scalar_i64(conn, "SELECT count(*) FROM r WHERE id = 10"),
+            0,
+            "{ctx}"
+        );
+
+        // --- B. WITHOUT ROWID tables (WAL & Versioned; PagerMvcc does not support WITHOUT ROWID) ---
+        if mode != StorageMode::PagerMvcc {
+            conn.execute(
+                "CREATE TABLE wr_nc(\
+                    k TEXT COLLATE NOCASE, \
+                    n BIGINT, \
+                    v BIGINT, \
+                    PRIMARY KEY(k, n)\
+                ) WITHOUT ROWID",
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE wr_rt(\
+                    k TEXT COLLATE RTRIM PRIMARY KEY, \
+                    v BIGINT\
+                ) WITHOUT ROWID",
+            )
+            .unwrap();
+            conn.execute(
+                "CREATE TABLE wr_loc(\
+                    k TEXT COLLATE \"en-US\" PRIMARY KEY, \
+                    v BIGINT\
+                ) WITHOUT ROWID",
+            )
+            .unwrap();
+
+            // Single-row WITHOUT ROWID DO UPDATE emits ZERO PgUpsertRowid!
+            let wr_1row_nc = "INSERT INTO wr_nc(k, n, v) VALUES ('Alpha', 1, 10) \
+                              ON CONFLICT(k, n) DO UPDATE SET v = wr_nc.v + excluded.v";
+            let wr_1row_loc = "INSERT INTO wr_loc(k, v) VALUES ('Cafe', 10) \
+                               ON CONFLICT(k) DO UPDATE SET v = wr_loc.v + excluded.v";
+            assert!(
+                !explain_has_pg_upsert_rowid(conn, wr_1row_nc),
+                "{ctx}: single-row WITHOUT ROWID NOCASE must omit PgUpsertRowid"
+            );
+            assert!(
+                !explain_has_pg_upsert_rowid(conn, wr_1row_loc),
+                "{ctx}: single-row WITHOUT ROWID locale collation must omit PgUpsertRowid"
+            );
+            conn.execute(wr_1row_nc).unwrap();
+            conn.execute(
+                "INSERT INTO wr_nc(k, n, v) VALUES ('ALPHA', 1, 5) \
+                 ON CONFLICT(k, n) DO UPDATE SET v = wr_nc.v + excluded.v",
+            )
+            .unwrap();
+            assert_rows_typed(
+                &query(conn, "SELECT k, n, v FROM wr_nc"),
+                &[vec![text("Alpha"), int(1), int(15)]],
+                &format!("{ctx}: single-row WITHOUT ROWID NOCASE update"),
+            );
+
+            // Multi-row WITHOUT ROWID DO UPDATE MUST emit PgUpsertRowid and enforce 21000 across
+            // NOCASE, RTRIM, and ICU locale collations (NFC vs NFD canonical equivalence)!
+            let wr_multi_nc = "INSERT INTO wr_nc(k, n, v) VALUES ('Beta', 2, 1), ('BETA', 2, 2) \
+                               ON CONFLICT(k, n) DO UPDATE SET v = excluded.v";
+            assert!(
+                explain_has_pg_upsert_rowid(conn, wr_multi_nc),
+                "{ctx}: multi-row WITHOUT ROWID NOCASE must emit PgUpsertRowid"
+            );
+            let err = conn.execute(wr_multi_nc).unwrap_err();
+            assert_pg_21000(err, &format!("{ctx}: WITHOUT ROWID NOCASE 21000"));
+            assert_eq!(
+                scalar_i64(conn, "SELECT count(*) FROM wr_nc"),
+                1,
+                "{ctx}: NOCASE rollback"
+            );
+
+            let wr_multi_rt = "INSERT INTO wr_rt(k, v) VALUES ('pad', 1), ('pad   ', 2) \
+                               ON CONFLICT(k) DO UPDATE SET v = excluded.v";
+            assert!(
+                explain_has_pg_upsert_rowid(conn, wr_multi_rt),
+                "{ctx}: multi-row WITHOUT ROWID RTRIM must emit PgUpsertRowid"
+            );
+            let err = conn.execute(wr_multi_rt).unwrap_err();
+            assert_pg_21000(err, &format!("{ctx}: WITHOUT ROWID RTRIM 21000"));
+            assert_eq!(
+                scalar_i64(conn, "SELECT count(*) FROM wr_rt"),
+                0,
+                "{ctx}: RTRIM rollback"
+            );
+
+            // Byte-distinct NFC (`caf\u{00e9}`) and NFD (`cafe\u{0301}`) compare equal under ICU
+            // locale collation `"en-US"`, exercising `CollationSeq::Locale` in `PgUpsertWithoutRowidTracker`.
+            let wr_multi_loc =
+                "INSERT INTO wr_loc(k, v) VALUES ('caf\u{00e9}', 1), ('cafe\u{0301}', 2) \
+                                ON CONFLICT(k) DO UPDATE SET v = excluded.v";
+            assert!(
+                explain_has_pg_upsert_rowid(conn, wr_multi_loc),
+                "{ctx}: multi-row WITHOUT ROWID locale collation must emit PgUpsertRowid"
+            );
+            let err = conn.execute(wr_multi_loc).unwrap_err();
+            assert_pg_21000(err, &format!("{ctx}: WITHOUT ROWID locale collation 21000"));
+            assert_eq!(
+                scalar_i64(conn, "SELECT count(*) FROM wr_loc"),
+                0,
+                "{ctx}: locale collation rollback"
+            );
+
+            // Prepared WITHOUT ROWID multi-row reuse after 21000 clears flat key arena cleanly!
+            let mut wr_stmt = conn
+                .prepare(
+                    "INSERT INTO wr_loc(k, v) VALUES (?1, ?2), (?3, ?4) \
+                     ON CONFLICT(k) DO UPDATE SET v = wr_loc.v + excluded.v",
+                )
+                .unwrap();
+            for (i, v) in [
+                text("r\u{00e9}sum\u{00e9}"),
+                int(10),
+                text("re\u{0301}sume\u{0301}"),
+                int(20),
+            ]
+            .iter()
+            .enumerate()
+            {
+                wr_stmt
+                    .bind_at(std::num::NonZero::new(i + 1).unwrap(), v.clone())
+                    .unwrap();
+            }
+            let err = wr_stmt.run_ignore_rows().unwrap_err();
+            assert_pg_21000(err, &format!("{ctx}: prepared WITHOUT ROWID locale 21000"));
+
+            wr_stmt.reset().unwrap();
+            for (i, v) in [
+                text("r\u{00e9}sum\u{00e9}"),
+                int(10),
+                text("world"),
+                int(20),
+            ]
+            .iter()
+            .enumerate()
+            {
+                wr_stmt
+                    .bind_at(std::num::NonZero::new(i + 1).unwrap(), v.clone())
+                    .unwrap();
+            }
+            wr_stmt.run_ignore_rows().unwrap();
+            assert_rows_typed(
+                &query(conn, "SELECT k, v FROM wr_loc ORDER BY k"),
+                &[
+                    vec![text("r\u{00e9}sum\u{00e9}"), int(10)],
+                    vec![text("world"), int(20)],
+                ],
+                &format!("{ctx}: prepared WITHOUT ROWID locale reuse after 21000"),
+            );
+        }
+
+        assert_integrity_ok(conn, &ctx);
+    }
+}

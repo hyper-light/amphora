@@ -646,23 +646,37 @@ fn sql_bulk_insert_fail_closed_guard_verification() {
             !explain_has_bulk_insert(conn, "INSERT INTO ok_t VALUES (1, 10, 1)"),
             "{ctx}: single-row INSERT must stay on regular path"
         );
-        // Non-ABORT conflict overrides fail closed.
+        // Eligible conflict policies take BulkInsert; ineligible overrides fail closed.
         if matches!(dialect, DialectKind::Sqlite) {
-            for kw in ["IGNORE", "REPLACE", "FAIL", "ROLLBACK"] {
+            assert!(
+                explain_has_bulk_insert(
+                    conn,
+                    "INSERT OR IGNORE INTO ok_t VALUES (2, 20, 1), (1, 10, 2)"
+                ),
+                "{ctx}: OR IGNORE must take BulkInsert"
+            );
+            for kw in ["REPLACE", "FAIL", "ROLLBACK"] {
                 let sql = format!("INSERT OR {kw} INTO ok_t VALUES (2, 20, 1), (1, 10, 2)");
                 assert!(
                     !explain_has_bulk_insert(conn, &sql),
-                    "{ctx}: OR {kw} must fail closed"
+                    "{ctx}: OR {kw} on multi-unique ok_t must fail closed"
                 );
             }
         }
-        // UPSERT and RETURNING fail closed.
+        // Eligible ON CONFLICT DO NOTHING takes BulkInsert; DO UPDATE WHERE and RETURNING fail closed.
         assert!(
-            !explain_has_bulk_insert(
+            explain_has_bulk_insert(
                 conn,
                 "INSERT INTO ok_t VALUES (2, 20, 1), (1, 10, 2) ON CONFLICT DO NOTHING"
             ),
-            "{ctx}: UPSERT must fail closed"
+            "{ctx}: ON CONFLICT DO NOTHING must take BulkInsert"
+        );
+        assert!(
+            !explain_has_bulk_insert(
+                conn,
+                "INSERT INTO ok_t VALUES (2, 20, 1), (1, 10, 2) ON CONFLICT(id) DO UPDATE SET c = excluded.c WHERE ok_t.c < excluded.c"
+            ),
+            "{ctx}: DO UPDATE WHERE must fail closed"
         );
         assert!(
             !explain_has_bulk_insert(

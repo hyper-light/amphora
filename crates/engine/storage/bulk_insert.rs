@@ -23,7 +23,7 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::LazyLock;
 
 use amphora_engine_parser::ast::{self, Expr, Literal, Operator, ResolveType, UnaryOperator};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::alloc::TursoIteratorExt;
 use crate::error::LimboError;
@@ -36,6 +36,7 @@ use crate::sync::{Arc, Mutex};
 use crate::translate::collate::CollationSeq;
 use crate::translate::expr::{comparison_affinity, sanitize_string};
 use crate::translate::planner::ROWID_STRS;
+use crate::translate::upsert::ResolvedUpsertTarget;
 use crate::types::{
     cmp_in_column, compare_immutable_single, AsValueRef, IOResult, ImmutableRecord, IndexInfo,
     SeekKey, SeekOp, SeekResult, Value,
@@ -135,6 +136,78 @@ pub(crate) struct BulkColumnSpec {
     pub is_rowid_alias: bool,
     pub input_idx: Option<usize>,
     pub default_value: Value,
+    pub has_explicit_default: bool,
+}
+
+/// Which unique constraint a targeted `ON CONFLICT (<target>)` clause matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BulkConflictTarget {
+    /// Rowid-alias `INTEGER PRIMARY KEY`.
+    PrimaryKey,
+    /// Secondary `UNIQUE` index (or non-rowid-alias `PRIMARY KEY` index) at `idx_pos` in `indices`.
+    UniqueIndex(usize),
+}
+
+/// Statement-level conflict/upsert shape parsed at the boundary before eligibility analysis.
+pub(crate) enum BulkConflictIntent<'a> {
+    Abort,
+    OrIgnore,
+    OrReplace,
+    DoNothing {
+        target: Option<&'a ResolvedUpsertTarget>,
+    },
+    DoUpdate {
+        target: &'a ResolvedUpsertTarget,
+        sets: &'a [ast::Set],
+        table_alias: Option<&'a str>,
+    },
+}
+
+/// One compiled `DO UPDATE SET col_idx = expr` assignment.
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledUpsertSet {
+    pub col_idx: usize,
+    ops: Vec<UpsertExprOp>,
+}
+
+/// Conflict-handling policy executed by `Insn::BulkInsert`.
+#[derive(Debug, Clone)]
+pub(crate) enum BulkConflictPolicy {
+    Abort,
+    OrIgnore,
+    OrReplacePk,
+    DoNothing {
+        target: Option<BulkConflictTarget>,
+    },
+    DoUpdate {
+        target: BulkConflictTarget,
+        sets: Vec<CompiledUpsertSet>,
+        affected_notnull_cols: Vec<usize>,
+        affected_non_unique_indices: Vec<usize>,
+        affected_checks: Vec<usize>,
+        affected_immediate_fks: Vec<usize>,
+    },
+}
+
+/// Pre-validated `DO UPDATE` metadata carried in [`BulkInsertPlan`] before bound variables are
+/// registered into [`ProgramBuilder`] during Pass 2.
+pub(crate) enum PlannedConflictPolicy<'a> {
+    Abort,
+    OrIgnore,
+    OrReplacePk,
+    DoNothing {
+        target: Option<BulkConflictTarget>,
+    },
+    DoUpdate {
+        target: BulkConflictTarget,
+        set_pairs: Vec<(usize, &'a Expr)>,
+        table_alias: Option<String>,
+        affected_notnull_cols: Vec<usize>,
+        affected_non_unique_indices: Vec<usize>,
+        affected_checks: Vec<usize>,
+        affected_immediate_fks: Vec<usize>,
+        sets_read_excluded_rowid: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -235,14 +308,16 @@ pub struct BulkInsertData {
     pub(crate) columns: Vec<BulkColumnSpec>,
     pub(crate) rowid_input: BulkRowidInput,
     pub(crate) indices: Vec<BulkIndexSpec>,
+    pub(crate) unique_indices: Vec<usize>,
     pub(crate) child_fks: Vec<BulkChildFkSpec>,
     pub(crate) checks: Vec<CompiledCheck>,
     pub(crate) fk_check_mode: FkCheckMode,
+    pub(crate) policy: BulkConflictPolicy,
     pub(crate) source: BulkBatchSource,
 }
 
 /// Prepared table/schema metadata before VDBE cursors are allocated.
-pub(crate) struct BulkInsertPlan {
+pub(crate) struct BulkInsertPlan<'a> {
     pub table: Arc<BTreeTable>,
     pub database_id: usize,
     pub columns: Vec<BulkColumnSpec>,
@@ -251,9 +326,10 @@ pub(crate) struct BulkInsertPlan {
     pub child_fks: Vec<PlannedChildFk>,
     pub checks: Vec<CompiledCheck>,
     pub input_width: usize,
+    pub policy: PlannedConflictPolicy<'a>,
 }
 
-impl BulkInsertPlan {
+impl<'a> BulkInsertPlan<'a> {
     /// Returns `true` when the target database allocates auto-rowids outside the table
     /// transaction's rollback boundary (Pager MVCC atomic allocator or Versioned storage with a
     /// dialect-managed rowid counter such as PostgreSQL).
@@ -263,25 +339,57 @@ impl BulkInsertPlan {
                 && connection.dialect().name() != "sqlite")
     }
 
-    /// Returns `true` when a batch on a non-transactional rowid backend must fail closed to
-    /// row-by-row execution:
-    /// - mixed explicit and auto/nullable rowids in one batch (Stage 1 runs before earlier
-    ///   explicit rowids are visible to the allocator or `largest_rowid()`), or
-    /// - any auto/nullable rowid with a Stage 2 conflict source (a secondary `UNIQUE` index, or an
-    ///   immediate child FK under [`FkCheckMode::PerRow`]).
+    /// Returns `true` when this batch must fail closed to standard VDBE due to auto/nullable
+    /// rowid allocation interactions:
+    /// - Under `Abort`: non-transactional rowid backend with mixed explicit+auto rowids or Stage 2
+    ///   conflict sources.
+    /// - Under conflict policies (`OrIgnore`, `OrReplacePk`, `DoNothing`, `DoUpdate`):
+    ///   - any auto/nullable rowid on a non-transactional rowid backend (suppressed/updated rows
+    ///     would burn rowids differently from row-by-row `OP_NewRowid`),
+    ///   - any auto/nullable rowid when a `CHECK` constraint or secondary index references the
+    ///     rowid/rowid-alias column (values would depend on tentative rowid before suppression), or
+    ///   - `DoUpdate` whose `SET` expressions read `excluded.rowid` / `excluded.<rowid_alias>`
+    ///     while auto-generating rowids.
     pub(crate) fn non_transactional_rowid_requires_fallback(
         &self,
         connection: &Connection,
         fk_check_mode: FkCheckMode,
         rowids: BatchRowidKinds,
     ) -> bool {
-        if !rowids.saw_auto_or_nullable || !self.has_non_transactional_rowid(connection) {
+        if !rowids.saw_auto_or_nullable {
             return false;
         }
-        let has_stage2_conflict = self.indices.iter().any(|idx| idx.unique)
-            || (matches!(fk_check_mode, FkCheckMode::PerRow)
-                && self.child_fks.iter().any(|fk| !fk.deferred));
-        rowids.saw_explicit || has_stage2_conflict
+        if matches!(self.policy, PlannedConflictPolicy::Abort) {
+            if !self.has_non_transactional_rowid(connection) {
+                return false;
+            }
+            let has_stage2_conflict = self.indices.iter().any(|idx| idx.unique)
+                || (matches!(fk_check_mode, FkCheckMode::PerRow)
+                    && self.child_fks.iter().any(|fk| !fk.deferred));
+            return rowids.saw_explicit || has_stage2_conflict;
+        }
+        if self.has_non_transactional_rowid(connection) {
+            return true;
+        }
+        let check_uses_rowid = self
+            .checks
+            .iter()
+            .any(|c| c.ops.iter().any(|op| matches!(op, CheckOp::PushRowId)));
+        let index_uses_rowid_alias = self.indices.iter().any(|idx| {
+            idx.columns.iter().any(|ic| {
+                self.columns
+                    .get(ic.pos_in_table)
+                    .is_some_and(|c| c.is_rowid_alias)
+            })
+        });
+        let sets_read_excluded_rowid = matches!(
+            self.policy,
+            PlannedConflictPolicy::DoUpdate {
+                sets_read_excluded_rowid: true,
+                ..
+            }
+        );
+        check_uses_rowid || index_uses_rowid_alias || sets_read_excluded_rowid
     }
 }
 
@@ -295,9 +403,9 @@ pub(crate) struct PlannedChildFk {
     pub deferred: bool,
 }
 
-pub(crate) enum BulkEligibility {
+pub(crate) enum BulkEligibility<'a> {
     Ineligible,
-    Eligible(BulkInsertPlan),
+    Eligible(Box<BulkInsertPlan<'a>>),
 }
 
 // --- Pure constant expression evaluation (non-recursive) ---
@@ -989,6 +1097,523 @@ fn eval_compiled_check(
     Ok(final_val.exec_if(false, false))
 }
 
+// --- Iterative DO UPDATE SET expression compiler & evaluator (no runtime recursion) ---
+
+#[derive(Debug, Clone)]
+enum UpsertExprOp {
+    PushConst(Value),
+    PushParam(NonZero<usize>),
+    PushCurrentCol(usize),
+    PushCurrentRowId,
+    PushExcludedCol(usize),
+    PushExcludedRowId,
+    UnaryNeg,
+    UnaryNot,
+    BitNot,
+    IsNull,
+    NotNull,
+    IsTrue {
+        null_value: bool,
+        invert: bool,
+    },
+    Cmp {
+        op: CheckCmpOp,
+        affinity: Affinity,
+        collation: CollationSeq,
+    },
+    And,
+    Or,
+    Arith(CheckArithOp),
+    Concat,
+}
+
+enum UpsertCompileTask<'a> {
+    Visit(&'a Expr),
+    Emit(UpsertExprOp),
+}
+
+fn upsert_is_target_namespace(ns: &str, table: &BTreeTable, table_alias: Option<&str>) -> bool {
+    match table_alias {
+        Some(alias) => ns.eq_ignore_ascii_case(alias),
+        None => ns.eq_ignore_ascii_case(&table.name),
+    }
+}
+
+/// Resolves column affinity for `DO UPDATE` comparisons. Per SQLite (`translate/upsert.rs`),
+/// target-table column references carry column affinity whereas `excluded.*` carries `None`.
+fn upsert_expr_affinity(expr: &Expr, table: &BTreeTable, table_alias: Option<&str>) -> Affinity {
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Parenthesized(items) if items.len() == 1 => match items.first() {
+                Some(inner) => cur = inner,
+                None => return Affinity::None,
+            },
+            Expr::Id(name) => {
+                let norm = normalize_ident(name.as_str());
+                if let Some((_, col)) = table.get_column(&norm) {
+                    return if col.is_rowid_alias() {
+                        Affinity::Integer
+                    } else {
+                        col.affinity()
+                    };
+                }
+                if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                    return Affinity::Integer;
+                }
+                return Affinity::None;
+            }
+            Expr::Qualified(ns, col_name) | Expr::DoublyQualified(_, ns, col_name) => {
+                let ns_norm = normalize_ident(ns.as_str());
+                if !upsert_is_target_namespace(&ns_norm, table, table_alias) {
+                    return Affinity::None;
+                }
+                let norm = normalize_ident(col_name.as_str());
+                if let Some((_, col)) = table.get_column(&norm) {
+                    return if col.is_rowid_alias() {
+                        Affinity::Integer
+                    } else {
+                        col.affinity()
+                    };
+                }
+                if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+                    return Affinity::Integer;
+                }
+                return Affinity::None;
+            }
+            _ => return Affinity::None,
+        }
+    }
+}
+
+/// Resolves implicit collation for `DO UPDATE` comparisons (`CURRENT` refs only; `excluded.*`
+/// carries no implicit collation per `translate/upsert.rs`).
+fn upsert_expr_collation(
+    expr: &Expr,
+    table: &BTreeTable,
+    table_alias: Option<&str>,
+) -> Option<CollationSeq> {
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Parenthesized(items) if items.len() == 1 => {
+                cur = items.first()?;
+            }
+            Expr::Unary(UnaryOperator::Positive, inner) => {
+                cur = inner.as_ref();
+            }
+            Expr::Id(name) => {
+                let norm = normalize_ident(name.as_str());
+                if let Some((_, col)) = table.get_column(&norm) {
+                    return if col.is_rowid_alias() {
+                        None
+                    } else {
+                        Some(col.collation())
+                    };
+                }
+                return None;
+            }
+            Expr::Qualified(ns, col_name) | Expr::DoublyQualified(_, ns, col_name) => {
+                let ns_norm = normalize_ident(ns.as_str());
+                if !upsert_is_target_namespace(&ns_norm, table, table_alias) {
+                    return None;
+                }
+                let norm = normalize_ident(col_name.as_str());
+                if let Some((_, col)) = table.get_column(&norm) {
+                    return if col.is_rowid_alias() {
+                        None
+                    } else {
+                        Some(col.collation())
+                    };
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn resolve_upsert_current_ref(name: &str, table: &BTreeTable) -> Option<UpsertExprOp> {
+    let norm = normalize_ident(name);
+    if let Some((idx, col)) = table.get_column(&norm) {
+        if col.is_rowid_alias() {
+            return Some(UpsertExprOp::PushCurrentRowId);
+        }
+        return Some(UpsertExprOp::PushCurrentCol(idx));
+    }
+    if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+        return Some(UpsertExprOp::PushCurrentRowId);
+    }
+    None
+}
+
+fn resolve_upsert_excluded_ref(name: &str, table: &BTreeTable) -> Option<UpsertExprOp> {
+    let norm = normalize_ident(name);
+    if let Some((idx, col)) = table.get_column(&norm) {
+        if col.is_rowid_alias() {
+            return Some(UpsertExprOp::PushExcludedRowId);
+        }
+        return Some(UpsertExprOp::PushExcludedCol(idx));
+    }
+    if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&norm)) {
+        return Some(UpsertExprOp::PushExcludedRowId);
+    }
+    None
+}
+
+type VarRegistrar<'a> = &'a mut dyn FnMut(&ast::Variable) -> NonZero<usize>;
+
+/// Iteratively compiles (or validates when `register_var` is `None`) a `DO UPDATE SET` expression.
+/// Returns `Some((ops, reads_excluded_rowid))` on success, or `None` to fail closed.
+fn compile_upsert_set_expr(
+    expr: &Expr,
+    table: &BTreeTable,
+    table_alias: Option<&str>,
+    mut register_var: Option<VarRegistrar<'_>>,
+) -> Option<(Vec<UpsertExprOp>, bool)> {
+    let mut ops = Vec::new();
+    let mut reads_excluded_rowid = false;
+    let mut stack = vec![UpsertCompileTask::Visit(expr)];
+
+    while let Some(task) = stack.pop() {
+        match task {
+            UpsertCompileTask::Emit(op) => ops.push(op),
+            UpsertCompileTask::Visit(cur) => {
+                if let Some(val) = eval_pure_constant_expr(cur) {
+                    ops.push(UpsertExprOp::PushConst(val));
+                    continue;
+                }
+                match cur {
+                    Expr::Parenthesized(items) => {
+                        if items.len() != 1 {
+                            return None;
+                        }
+                        stack.push(UpsertCompileTask::Visit(items.first()?));
+                    }
+                    Expr::Variable(var) => {
+                        if var.trigger_column.is_some() {
+                            return None;
+                        }
+                        if let Some(reg_fn) = register_var.as_deref_mut() {
+                            ops.push(UpsertExprOp::PushParam(reg_fn(var)));
+                        } else {
+                            ops.push(UpsertExprOp::PushConst(Value::Null));
+                        }
+                    }
+                    Expr::Id(name) => {
+                        ops.push(resolve_upsert_current_ref(name.as_str(), table)?);
+                    }
+                    Expr::Qualified(ns, col_name) | Expr::DoublyQualified(_, ns, col_name) => {
+                        let ns_norm = normalize_ident(ns.as_str());
+                        if ns_norm.eq_ignore_ascii_case("excluded") {
+                            let op = resolve_upsert_excluded_ref(col_name.as_str(), table)?;
+                            if matches!(op, UpsertExprOp::PushExcludedRowId) {
+                                reads_excluded_rowid = true;
+                            }
+                            ops.push(op);
+                        } else if upsert_is_target_namespace(&ns_norm, table, table_alias) {
+                            ops.push(resolve_upsert_current_ref(col_name.as_str(), table)?);
+                        } else {
+                            return None;
+                        }
+                    }
+                    Expr::IsNull(inner) => {
+                        stack.push(UpsertCompileTask::Emit(UpsertExprOp::IsNull));
+                        stack.push(UpsertCompileTask::Visit(inner.as_ref()));
+                    }
+                    Expr::NotNull(inner) => {
+                        stack.push(UpsertCompileTask::Emit(UpsertExprOp::NotNull));
+                        stack.push(UpsertCompileTask::Visit(inner.as_ref()));
+                    }
+                    Expr::Unary(op, inner) => {
+                        if matches!(op, UnaryOperator::Negative)
+                            && matches!(inner.as_ref(), Expr::Literal(Literal::Numeric(_)))
+                        {
+                            return None;
+                        }
+                        let emit_op = match op {
+                            UnaryOperator::Positive => None,
+                            UnaryOperator::Negative => Some(UpsertExprOp::UnaryNeg),
+                            UnaryOperator::Not => Some(UpsertExprOp::UnaryNot),
+                            UnaryOperator::BitwiseNot => Some(UpsertExprOp::BitNot),
+                        };
+                        if let Some(op) = emit_op {
+                            stack.push(UpsertCompileTask::Emit(op));
+                        }
+                        stack.push(UpsertCompileTask::Visit(inner.as_ref()));
+                    }
+                    Expr::Binary(lhs, op, rhs) => {
+                        if matches!(op, Operator::Is | Operator::IsNot) {
+                            if let Some(is_true_literal) = check_truth_test_rhs(rhs.as_ref()) {
+                                let is_not = matches!(op, Operator::IsNot);
+                                stack.push(UpsertCompileTask::Emit(UpsertExprOp::IsTrue {
+                                    null_value: is_not,
+                                    invert: is_not == is_true_literal,
+                                }));
+                                stack.push(UpsertCompileTask::Visit(lhs.as_ref()));
+                                continue;
+                            }
+                        }
+                        let emit_op = match op {
+                            Operator::And => UpsertExprOp::And,
+                            Operator::Or => UpsertExprOp::Or,
+                            Operator::Concat => UpsertExprOp::Concat,
+                            Operator::Add => UpsertExprOp::Arith(CheckArithOp::Add),
+                            Operator::Subtract => UpsertExprOp::Arith(CheckArithOp::Sub),
+                            Operator::Multiply => UpsertExprOp::Arith(CheckArithOp::Mul),
+                            Operator::Divide => UpsertExprOp::Arith(CheckArithOp::Div),
+                            Operator::Modulus => UpsertExprOp::Arith(CheckArithOp::Rem),
+                            Operator::BitwiseAnd => UpsertExprOp::Arith(CheckArithOp::BitAnd),
+                            Operator::BitwiseOr => UpsertExprOp::Arith(CheckArithOp::BitOr),
+                            Operator::LeftShift => UpsertExprOp::Arith(CheckArithOp::Shl),
+                            Operator::RightShift => UpsertExprOp::Arith(CheckArithOp::Shr),
+                            Operator::Equals
+                            | Operator::NotEquals
+                            | Operator::Less
+                            | Operator::LessEquals
+                            | Operator::Greater
+                            | Operator::GreaterEquals
+                            | Operator::Is
+                            | Operator::IsNot => {
+                                let cmp_op = match op {
+                                    Operator::Equals => CheckCmpOp::Eq,
+                                    Operator::NotEquals => CheckCmpOp::Ne,
+                                    Operator::Less => CheckCmpOp::Lt,
+                                    Operator::LessEquals => CheckCmpOp::Le,
+                                    Operator::Greater => CheckCmpOp::Gt,
+                                    Operator::GreaterEquals => CheckCmpOp::Ge,
+                                    Operator::Is => CheckCmpOp::Is,
+                                    Operator::IsNot => CheckCmpOp::IsNot,
+                                    _ => return None,
+                                };
+                                let lhs_aff =
+                                    upsert_expr_affinity(lhs.as_ref(), table, table_alias);
+                                let rhs_aff =
+                                    upsert_expr_affinity(rhs.as_ref(), table, table_alias);
+                                let affinity = comparison_affinity(lhs_aff, rhs_aff, None, None);
+                                let collation =
+                                    upsert_expr_collation(lhs.as_ref(), table, table_alias)
+                                        .or_else(|| {
+                                            upsert_expr_collation(rhs.as_ref(), table, table_alias)
+                                        })
+                                        .unwrap_or(CollationSeq::Binary);
+                                if matches!(collation, CollationSeq::Custom(_)) {
+                                    return None;
+                                }
+                                UpsertExprOp::Cmp {
+                                    op: cmp_op,
+                                    affinity,
+                                    collation,
+                                }
+                            }
+                            _ => return None,
+                        };
+                        stack.push(UpsertCompileTask::Emit(emit_op));
+                        stack.push(UpsertCompileTask::Visit(rhs.as_ref()));
+                        stack.push(UpsertCompileTask::Visit(lhs.as_ref()));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+
+    Some((ops, reads_excluded_rowid))
+}
+
+struct UpsertEvalCtx<'a> {
+    current_rowid: i64,
+    current_vals: &'a [Value],
+    excluded_rowid: i64,
+    excluded_vals: &'a [Value],
+    state: &'a ProgramState,
+    digits: FpDigits,
+}
+
+fn eval_compiled_upsert_set(
+    set: &CompiledUpsertSet,
+    ctx: &UpsertEvalCtx<'_>,
+    eval_stack: &mut Vec<Value>,
+) -> Result<Value> {
+    eval_stack.clear();
+    let underflow =
+        || LimboError::InternalError("bulk upsert SET evaluator stack underflow".into());
+
+    for op in &set.ops {
+        match op {
+            UpsertExprOp::PushConst(v) => eval_stack.push(v.clone()),
+            UpsertExprOp::PushParam(p) => eval_stack.push(ctx.state.get_parameter(*p)),
+            UpsertExprOp::PushCurrentCol(idx) => {
+                let val = ctx.current_vals.get(*idx).ok_or_else(|| {
+                    LimboError::InternalError("bulk upsert current column out of bounds".into())
+                })?;
+                eval_stack.push(val.clone());
+            }
+            UpsertExprOp::PushCurrentRowId => eval_stack.push(Value::from_i64(ctx.current_rowid)),
+            UpsertExprOp::PushExcludedCol(idx) => {
+                let val = ctx.excluded_vals.get(*idx).ok_or_else(|| {
+                    LimboError::InternalError("bulk upsert excluded column out of bounds".into())
+                })?;
+                eval_stack.push(val.clone());
+            }
+            UpsertExprOp::PushExcludedRowId => eval_stack.push(Value::from_i64(ctx.excluded_rowid)),
+            UpsertExprOp::UnaryNeg => {
+                let v = eval_stack.pop().ok_or_else(underflow)?;
+                eval_stack.push(Value::from_i64(0).exec_subtract(&v));
+            }
+            UpsertExprOp::UnaryNot => {
+                let v = eval_stack.pop().ok_or_else(underflow)?;
+                eval_stack.push(v.exec_boolean_not());
+            }
+            UpsertExprOp::BitNot => {
+                let v = eval_stack.pop().ok_or_else(underflow)?;
+                eval_stack.push(v.exec_bit_not());
+            }
+            UpsertExprOp::IsNull => {
+                let v = eval_stack.pop().ok_or_else(underflow)?;
+                eval_stack.push(Value::from_i64(if matches!(v, Value::Null) {
+                    1
+                } else {
+                    0
+                }));
+            }
+            UpsertExprOp::NotNull => {
+                let v = eval_stack.pop().ok_or_else(underflow)?;
+                eval_stack.push(Value::from_i64(if matches!(v, Value::Null) {
+                    0
+                } else {
+                    1
+                }));
+            }
+            UpsertExprOp::IsTrue { null_value, invert } => {
+                let v = eval_stack.pop().ok_or_else(underflow)?;
+                let res = match crate::numeric::Numeric::from_value(&v).map(|n| n.to_bool()) {
+                    None => i64::from(*null_value),
+                    Some(is_truthy) => i64::from(if *invert { !is_truthy } else { is_truthy }),
+                };
+                eval_stack.push(Value::from_i64(res));
+            }
+            UpsertExprOp::Cmp {
+                op,
+                affinity,
+                collation,
+            } => {
+                let rhs = eval_stack.pop().ok_or_else(underflow)?;
+                let lhs = eval_stack.pop().ok_or_else(underflow)?;
+                eval_stack.push(eval_check_cmp(
+                    &lhs, &rhs, *op, *affinity, *collation, ctx.digits,
+                ));
+            }
+            UpsertExprOp::And => {
+                let rhs = eval_stack.pop().ok_or_else(underflow)?;
+                let lhs = eval_stack.pop().ok_or_else(underflow)?;
+                eval_stack.push(lhs.exec_and(&rhs));
+            }
+            UpsertExprOp::Or => {
+                let rhs = eval_stack.pop().ok_or_else(underflow)?;
+                let lhs = eval_stack.pop().ok_or_else(underflow)?;
+                eval_stack.push(lhs.exec_or(&rhs));
+            }
+            UpsertExprOp::Arith(arith) => {
+                let rhs = eval_stack.pop().ok_or_else(underflow)?;
+                let lhs = eval_stack.pop().ok_or_else(underflow)?;
+                let res = match arith {
+                    CheckArithOp::Add => lhs.exec_add(&rhs),
+                    CheckArithOp::Sub => lhs.exec_subtract(&rhs),
+                    CheckArithOp::Mul => lhs.exec_multiply(&rhs),
+                    CheckArithOp::Div => lhs.exec_divide(&rhs),
+                    CheckArithOp::Rem => lhs.exec_remainder(&rhs),
+                    CheckArithOp::BitAnd => lhs.exec_bit_and(&rhs),
+                    CheckArithOp::BitOr => lhs.exec_bit_or(&rhs),
+                    CheckArithOp::Shl => lhs.exec_shift_left(&rhs),
+                    CheckArithOp::Shr => lhs.exec_shift_right(&rhs),
+                };
+                eval_stack.push(res);
+            }
+            UpsertExprOp::Concat => {
+                let rhs = eval_stack.pop().ok_or_else(underflow)?;
+                let lhs = eval_stack.pop().ok_or_else(underflow)?;
+                eval_stack.push(lhs.exec_concat(&rhs, ctx.digits)?);
+            }
+        }
+    }
+
+    eval_stack.pop().ok_or_else(underflow)
+}
+
+fn values_bit_identical(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (
+            Value::Numeric(crate::numeric::Numeric::Integer(x)),
+            Value::Numeric(crate::numeric::Numeric::Integer(y)),
+        ) => x == y,
+        (
+            Value::Numeric(crate::numeric::Numeric::Float(x)),
+            Value::Numeric(crate::numeric::Numeric::Float(y)),
+        ) => f64::from(*x).to_bits() == f64::from(*y).to_bits(),
+        (Value::Text(x), Value::Text(y)) => x.as_str() == y.as_str(),
+        (Value::Blob(x), Value::Blob(y)) => x.as_slice() == y.as_slice(),
+        _ => false,
+    }
+}
+
+fn resolve_bulk_conflict_target(
+    target: &ResolvedUpsertTarget,
+    table: &BTreeTable,
+    indices: &[Arc<Index>],
+) -> Option<BulkConflictTarget> {
+    match target {
+        ResolvedUpsertTarget::PrimaryKey => {
+            table.get_rowid_alias_column()?;
+            Some(BulkConflictTarget::PrimaryKey)
+        }
+        ResolvedUpsertTarget::Index(idx) => {
+            let pos = indices
+                .iter()
+                .position(|cand| cand.unique && Arc::ptr_eq(cand, idx))?;
+            Some(BulkConflictTarget::UniqueIndex(pos))
+        }
+        ResolvedUpsertTarget::CatchAll => None,
+    }
+}
+
+/// Normalizes `DO UPDATE SET` items into `(col_idx, &Expr)` pairs with last-assignment-wins
+/// semantics without mutating the AST; returns `None` on arity mismatch or invalid column.
+fn collect_bulk_set_pairs<'a>(
+    table: &BTreeTable,
+    set_items: &'a [ast::Set],
+) -> Option<Vec<(usize, &'a Expr)>> {
+    let mut out: Vec<(usize, &'a Expr)> = Vec::new();
+    for set in set_items {
+        let rhs_exprs: Vec<&'a Expr> = match set.expr.as_ref() {
+            Expr::Parenthesized(items) if set.col_names.len() > 1 => {
+                items.iter().map(Box::as_ref).collect()
+            }
+            other => vec![other],
+        };
+        if set.col_names.len() != rhs_exprs.len() {
+            return None;
+        }
+        for (col_name, expr) in set.col_names.iter().zip(rhs_exprs) {
+            let norm = normalize_ident(col_name.as_str());
+            let (idx, col) = table.get_column(&norm)?;
+            if col.is_generated() {
+                return None;
+            }
+            if let Some(existing) = out.iter_mut().find(|(c, _)| *c == idx) {
+                existing.1 = expr;
+            } else {
+                out.push((idx, expr));
+            }
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
 // --- Fail-closed eligibility analysis ---
 
 fn conflict_is_default_abort(conflict: Option<ResolveType>) -> bool {
@@ -1012,13 +1637,13 @@ fn fk_key_places(fk: &ResolvedFkRef) -> Option<Vec<usize>> {
 }
 
 /// Inputs for fail-closed bulk-insert eligibility analysis.
-pub(crate) struct BulkEligibilityContext<'a> {
+pub(crate) struct BulkEligibilityContext<'a, 'u> {
     pub table: &'a Arc<BTreeTable>,
     pub schema: &'a Schema,
     pub temp_schema: Option<&'a Schema>,
     pub database_id: usize,
     pub connection: &'a Connection,
-    pub on_conflict: Option<ResolveType>,
+    pub conflict: BulkConflictIntent<'u>,
     pub columns: &'a [&'a str],
     pub cdc_active: bool,
     pub is_subprogram: bool,
@@ -1030,18 +1655,19 @@ pub(crate) struct BulkEligibilityContext<'a> {
 /// `ctx.columns`: empty slice means omitted column list (map all storable columns in declaration
 /// order); non-empty slice names target columns (already validated for existence by the caller
 /// or validated here).
-pub(crate) fn analyze_eligibility(ctx: &BulkEligibilityContext<'_>) -> Result<BulkEligibility> {
+pub(crate) fn analyze_eligibility<'u>(
+    ctx: &BulkEligibilityContext<'_, 'u>,
+) -> Result<BulkEligibility<'u>> {
     let table = ctx.table;
     let schema = ctx.schema;
     let temp_schema = ctx.temp_schema;
     let database_id = ctx.database_id;
     let connection = ctx.connection;
-    let on_conflict = ctx.on_conflict;
     let columns = ctx.columns;
     let cdc_active = ctx.cdc_active;
     let is_subprogram = ctx.is_subprogram;
 
-    if is_subprogram || cdc_active || !conflict_is_default_abort(on_conflict) {
+    if is_subprogram || cdc_active {
         return Ok(BulkEligibility::Ineligible);
     }
     if !table.has_rowid || table.has_autoincrement || table.is_strict || table.has_virtual_columns {
@@ -1229,6 +1855,7 @@ pub(crate) fn analyze_eligibility(ctx: &BulkEligibilityContext<'_>) -> Result<Bu
             is_rowid_alias: col.is_rowid_alias(),
             input_idx: None,
             default_value: Value::Null,
+            has_explicit_default: col.default.is_some(),
         });
     }
 
@@ -1329,9 +1956,138 @@ pub(crate) fn analyze_eligibility(ctx: &BulkEligibilityContext<'_>) -> Result<Bu
         }
     }
 
-    // Evaluate constant defaults for omitted regular columns; fail closed on volatile defaults.
+    let planned_policy = match &ctx.conflict {
+        BulkConflictIntent::Abort => PlannedConflictPolicy::Abort,
+        BulkConflictIntent::OrIgnore => PlannedConflictPolicy::OrIgnore,
+        BulkConflictIntent::OrReplace => {
+            if forbids_null_rowid_alias
+                || table.get_rowid_alias_column().is_none()
+                || indices.iter().any(|idx| idx.unique)
+                || !planned_fks.is_empty()
+            {
+                return Ok(BulkEligibility::Ineligible);
+            }
+            PlannedConflictPolicy::OrReplacePk
+        }
+        BulkConflictIntent::DoNothing { target } => {
+            let resolved = match target {
+                None => None,
+                Some(t) => match resolve_bulk_conflict_target(t, table, &indices) {
+                    Some(bt) => Some(bt),
+                    None => return Ok(BulkEligibility::Ineligible),
+                },
+            };
+            PlannedConflictPolicy::DoNothing { target: resolved }
+        }
+        BulkConflictIntent::DoUpdate {
+            target,
+            sets,
+            table_alias,
+        } => {
+            if table_alias.is_some_and(|a| normalize_ident(a).eq_ignore_ascii_case("excluded")) {
+                return Ok(BulkEligibility::Ineligible);
+            }
+            let Some(resolved_target) = resolve_bulk_conflict_target(target, table, &indices)
+            else {
+                return Ok(BulkEligibility::Ineligible);
+            };
+            let Some(set_pairs) = collect_bulk_set_pairs(table, sets) else {
+                return Ok(BulkEligibility::Ineligible);
+            };
+            let mut updated_cols = FxHashSet::default();
+            let mut sets_read_excluded_rowid = false;
+            for &(col_idx, expr) in &set_pairs {
+                let Some(spec) = col_specs.get(col_idx) else {
+                    return Ok(BulkEligibility::Ineligible);
+                };
+                if spec.is_rowid_alias {
+                    return Ok(BulkEligibility::Ineligible);
+                }
+                if indices.iter().any(|idx| {
+                    idx.unique && idx.columns.iter().any(|ic| ic.pos_in_table == col_idx)
+                }) {
+                    return Ok(BulkEligibility::Ineligible);
+                }
+                if planned_fks
+                    .iter()
+                    .any(|fk| fk.deferred && fk.child_col_positions.contains(&col_idx))
+                {
+                    return Ok(BulkEligibility::Ineligible);
+                }
+                let Some((_, reads_excl_rid)) =
+                    compile_upsert_set_expr(expr, table, *table_alias, None)
+                else {
+                    return Ok(BulkEligibility::Ineligible);
+                };
+                if reads_excl_rid {
+                    sets_read_excluded_rowid = true;
+                }
+                updated_cols.insert(col_idx);
+            }
+            let affected_notnull_cols: Vec<usize> = col_specs
+                .iter()
+                .enumerate()
+                .filter(|(col_idx, spec)| {
+                    spec.notnull && !spec.is_rowid_alias && updated_cols.contains(col_idx)
+                })
+                .map(|(col_idx, _)| col_idx)
+                .collect();
+            let affected_non_unique_indices: Vec<usize> = indices
+                .iter()
+                .enumerate()
+                .filter(|(_, idx)| {
+                    !idx.unique
+                        && idx
+                            .columns
+                            .iter()
+                            .any(|ic| updated_cols.contains(&ic.pos_in_table))
+                })
+                .map(|(pos, _)| pos)
+                .collect();
+            let affected_checks: Vec<usize> = checks
+                .iter()
+                .enumerate()
+                .filter(|(_, chk)| {
+                    chk.ops.iter().any(|op| match op {
+                        CheckOp::PushCol(c) => updated_cols.contains(c),
+                        _ => false,
+                    })
+                })
+                .map(|(pos, _)| pos)
+                .collect();
+            let affected_immediate_fks: Vec<usize> = planned_fks
+                .iter()
+                .enumerate()
+                .filter(|(_, fk)| {
+                    !fk.deferred
+                        && fk
+                            .child_col_positions
+                            .iter()
+                            .any(|c| updated_cols.contains(c))
+                })
+                .map(|(pos, _)| pos)
+                .collect();
+            PlannedConflictPolicy::DoUpdate {
+                target: resolved_target,
+                set_pairs,
+                table_alias: table_alias.map(ToOwned::to_owned),
+                affected_notnull_cols,
+                affected_non_unique_indices,
+                affected_checks,
+                affected_immediate_fks,
+                sets_read_excluded_rowid,
+            }
+        }
+    };
+
+    let needs_all_defaults = matches!(
+        planned_policy,
+        PlannedConflictPolicy::OrReplacePk | PlannedConflictPolicy::DoUpdate { .. }
+    );
+    // Evaluate constant defaults for omitted regular columns (and all regular columns when
+    // OR REPLACE or DO UPDATE may read defaults for NOT NULL substitution or short disk rows).
     for (col, spec) in table_cols.iter().zip(col_specs.iter_mut()) {
-        if spec.input_idx.is_some() || spec.is_rowid_alias {
+        if spec.is_rowid_alias || (!needs_all_defaults && spec.input_idx.is_some()) {
             continue;
         }
         if let Some(default_expr) = col.default.as_deref() {
@@ -1342,7 +2098,7 @@ pub(crate) fn analyze_eligibility(ctx: &BulkEligibilityContext<'_>) -> Result<Bu
         }
     }
 
-    Ok(BulkEligibility::Eligible(BulkInsertPlan {
+    Ok(BulkEligibility::Eligible(Box::new(BulkInsertPlan {
         table: Arc::clone(table),
         database_id,
         columns: col_specs,
@@ -1351,17 +2107,62 @@ pub(crate) fn analyze_eligibility(ctx: &BulkEligibilityContext<'_>) -> Result<Bu
         child_fks: planned_fks,
         checks,
         input_width,
-    }))
+        policy: planned_policy,
+    })))
 }
 
 /// Emits cursor opens (`OpenWrite` for table + secondary indexes, `OpenRead` for child FK
 /// parents), `Insn::BulkInsert`, and cursor closes into `program`.
 pub(crate) fn emit_bulk_insert_program_body(
     program: &mut ProgramBuilder,
-    plan: BulkInsertPlan,
+    plan: BulkInsertPlan<'_>,
     source: BulkBatchSource,
     fk_check_mode: FkCheckMode,
 ) -> Result<()> {
+    let policy = match plan.policy {
+        PlannedConflictPolicy::Abort => BulkConflictPolicy::Abort,
+        PlannedConflictPolicy::OrIgnore => BulkConflictPolicy::OrIgnore,
+        PlannedConflictPolicy::OrReplacePk => BulkConflictPolicy::OrReplacePk,
+        PlannedConflictPolicy::DoNothing { target } => BulkConflictPolicy::DoNothing { target },
+        PlannedConflictPolicy::DoUpdate {
+            target,
+            set_pairs,
+            table_alias,
+            affected_notnull_cols,
+            affected_non_unique_indices,
+            affected_checks,
+            affected_immediate_fks,
+            ..
+        } => {
+            let mut compiled_sets = Vec::new();
+            compiled_sets
+                .try_reserve_exact(set_pairs.len())
+                .map_err(|_| LimboError::OutOfMemory)?;
+            let mut reg_var = |var: &ast::Variable| program.register_variable(var);
+            for (col_idx, expr) in set_pairs {
+                let Some((ops, _)) = compile_upsert_set_expr(
+                    expr,
+                    &plan.table,
+                    table_alias.as_deref(),
+                    Some(&mut reg_var),
+                ) else {
+                    return Err(LimboError::InternalError(
+                        "pre-validated DO UPDATE SET expression failed compilation".into(),
+                    ));
+                };
+                compiled_sets.push(CompiledUpsertSet { col_idx, ops });
+            }
+            BulkConflictPolicy::DoUpdate {
+                target,
+                sets: compiled_sets,
+                affected_notnull_cols,
+                affected_non_unique_indices,
+                affected_checks,
+                affected_immediate_fks,
+            }
+        }
+    };
+
     let database_id = plan.database_id;
     let table_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(Arc::clone(&plan.table)));
     program.emit_insn(Insn::OpenWrite {
@@ -1444,6 +2245,12 @@ pub(crate) fn emit_bulk_insert_program_body(
         .chain(child_fk_specs.iter().map(|f| f.parent_cursor_id))
         .collect();
 
+    let unique_indices: Vec<usize> = index_specs
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, spec)| if spec.unique { Some(pos) } else { None })
+        .collect();
+
     program.emit_insn(Insn::BulkInsert {
         data: Box::new(BulkInsertData {
             database_id,
@@ -1452,9 +2259,11 @@ pub(crate) fn emit_bulk_insert_program_body(
             columns: plan.columns,
             rowid_input: plan.rowid_input,
             indices: index_specs,
+            unique_indices,
             child_fks: child_fk_specs,
             checks: plan.checks,
             fk_check_mode,
+            policy,
             source,
         }),
     });
@@ -1525,6 +2334,12 @@ enum WriteStep {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum DeleteStep {
+    Seek,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy)]
 enum ConflictProbeStage {
     Table { pos: usize },
     Index { idx_pos: usize, entry_pos: usize },
@@ -1557,7 +2372,389 @@ enum BulkExecPhase {
         deferred_delta: isize,
     },
     ProbeConflict(ConflictProbeStage),
+    /// Dispatches all non-`Abort` policies into `#[inline(never)] step_conflict_inner` with state
+    /// stored inside `Box<ConflictBatchState>` so plain `Abort` `step_inner` stays lean.
+    Conflict,
     Finalize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PkRunStep {
+    Seek,
+    ReadExisting,
+    Insert,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UniqueTargetStep {
+    Seek,
+    ReadRowid,
+    Insert,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TableMergeStep {
+    Seek,
+    ReadExisting,
+    Insert,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TableMergeOp {
+    DiskUpdateRun {
+        rowid: i64,
+        run_start: usize,
+        run_end: usize,
+        first_row_idx: usize,
+    },
+    Fresh {
+        rowid: i64,
+        row_idx: usize,
+    },
+}
+
+impl TableMergeOp {
+    fn sort_key(&self) -> (i64, u8, usize) {
+        match *self {
+            TableMergeOp::DiskUpdateRun {
+                rowid,
+                first_row_idx,
+                ..
+            } => (rowid, 0, first_row_idx),
+            TableMergeOp::Fresh { rowid, row_idx } => (rowid, 1, row_idx),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RowByRowStep {
+    Start,
+    ProbeTargetUnique { target_idx: usize },
+    ReadTargetRowid { target_idx: usize },
+    ProbeTable,
+    ProbeUnique { u_pos: usize },
+    SeekExistingTable,
+    ReadExistingTable,
+    WriteExistingTable,
+    SeekAutoTable,
+    InsertTable,
+    InsertUnique { u_pos: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SortedUniqueTargetPhase {
+    target_idx: usize,
+    run_start: usize,
+    run_end: usize,
+    step: UniqueTargetStep,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SortedMergedTablePhase {
+    op_pos: usize,
+    step: TableMergeStep,
+    skip_pk_conflict_check: bool,
+    skip_target_idx: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UntargetedUniquePhase {
+    u_pos: usize,
+    entry_pos: usize,
+    prepared: bool,
+    step: WriteStep,
+    skip_target_idx: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConflictFkPhase {
+    fk_pos: usize,
+    item_pos: usize,
+    checking_updated: bool,
+    deferred_delta: isize,
+}
+
+struct DoUpdateSpecRef<'a> {
+    sets: &'a [CompiledUpsertSet],
+    affected_notnull_cols: &'a [usize],
+    affected_checks: &'a [usize],
+    ignore_checks: bool,
+}
+
+struct DoUpdateFoldEnv<'a> {
+    values: &'a [Value],
+    num_cols: usize,
+    explicit_rowids: &'a [Option<i64>],
+    current_rowid: i64,
+    is_fresh_base: bool,
+    is_postgres: bool,
+    digits: FpDigits,
+    spec: DoUpdateSpecRef<'a>,
+    state: &'a ProgramState,
+    data: &'a BulkInsertData,
+}
+
+struct IndexRowRefCmpCtx<'a> {
+    values: &'a [Value],
+    rowids: &'a [i64],
+    num_cols: usize,
+    updated: &'a [UpdatedDiskRow],
+    spec: &'a BulkIndexSpec,
+    data: &'a BulkInsertData,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConflictExecPhase {
+    PrepareStage1,
+    /// Path 1: Explicit-PK sorted single-pass over contiguous same-rowid runs in `table_order`.
+    SortedPkTable {
+        run_start: usize,
+        run_end: usize,
+        step: PkRunStep,
+    },
+    /// Path 2a (K0 fast path): auto-rowid + single unique index optimistic single-pass.
+    K0FetchMaxRowid {
+        target_idx: usize,
+        seek_done: bool,
+    },
+    K0ProbeOrInsertTarget {
+        target_idx: usize,
+        pos: usize,
+        step: UniqueTargetStep,
+    },
+    K0FixupTargetDelete {
+        target_idx: usize,
+        pos: usize,
+        step: DeleteStep,
+    },
+    K0FixupTargetInsert {
+        target_idx: usize,
+        pos: usize,
+        step: WriteStep,
+    },
+    K0ApplyTableZeroConflict {
+        row_idx: usize,
+        step: WriteStep,
+    },
+    /// Path 2b: Explicit-PK + targeted `UniqueIndex(target_idx)` sorted single-pass.
+    SortedUniqueTargetIndex(SortedUniqueTargetPhase),
+    /// Merged sorted Table pass shared by Path 2a (when conflicts occurred) and Path 2b.
+    SortedMergedTable(SortedMergedTablePhase),
+    /// Untargeted secondary `UNIQUE` index single-pass (fresh rows only), shared by Paths 1 & 2b.
+    ApplyUntargetedUnique(UntargetedUniquePhase),
+    /// Path 3: Fused single-pass row-by-row probe+insert (PK-sorted when safe, arrival otherwise).
+    RowByRowFetchMaxRowid {
+        seek_done: bool,
+    },
+    RowByRow {
+        order_pos: usize,
+        step: RowByRowStep,
+    },
+    AssignRandomRowid {
+        order_pos: usize,
+        attempts: u32,
+        candidate: Option<i64>,
+    },
+    /// Shared tail: check earliest error, apply deferred NULL unique & non-unique indexes, FKs.
+    PrepareSecondaryTail,
+    ApplySecondaryDelete {
+        idx_pos: usize,
+        entry_pos: usize,
+        step: DeleteStep,
+    },
+    ApplySecondaryInsert {
+        idx_pos: usize,
+        entry_pos: usize,
+        step: WriteStep,
+    },
+    CheckFks(ConflictFkPhase),
+}
+
+/// Pre-existing disk row updated by `DO UPDATE` or `OR REPLACE` when post-table maintenance
+/// (non-unique secondary indexes or immediate child FKs) needs its old/new column values.
+#[derive(Debug)]
+struct UpdatedDiskRow {
+    rowid: i64,
+    old_values: Vec<Value>,
+    live_values: Vec<Value>,
+}
+
+/// Handle to a row contributing an entry to a secondary index insert pass without cloning values.
+#[derive(Debug, Clone, Copy)]
+enum IndexRowRef {
+    Fresh(usize),
+    UpdatedDisk(usize),
+}
+
+#[derive(Debug)]
+struct ConflictBatchState {
+    phase: ConflictExecPhase,
+    explicit_rowids: Vec<Option<i64>>,
+    stage1_suppressed: Vec<bool>,
+    any_auto_rowid: bool,
+    /// Sorted indices for Path 1 (`(rowid, row_idx)`) or Path 3 (`row_order`).
+    table_order: Vec<usize>,
+    /// Sorted non-NULL row indices on the targeted `UNIQUE` index (Paths 2a & 2b).
+    target_order: Vec<usize>,
+    /// Reusable per-unique-index sort scratch for Path 1/2b untargeted checks & Path 3 dup checks.
+    unique_work_order: Vec<usize>,
+    /// Freshly inserted arrival row indices (values live in `OpBulkInsertState::values`).
+    fresh_rows: Vec<usize>,
+    /// Updated pre-existing disk rows requiring non-unique index or immediate FK maintenance.
+    updated_disk_rows: Vec<UpdatedDiskRow>,
+    /// Path 2a (K0) optimistic single-pass tracking.
+    k0_base_max: i64,
+    k0_hit_count: usize,
+    k0_optimistic_prefix: usize,
+    k0_row_disk_hit: Vec<Option<i64>>,
+    k0_fixup_deletes: Vec<(usize, i64)>,
+    k0_fixup_inserts: Vec<usize>,
+    /// Path 2a/2b merged sorted table operations.
+    table_ops: Vec<TableMergeOp>,
+    prev_fresh_table_rowid: Option<i64>,
+    /// Path 3 (`RowByRow`) current-row registers and intra-batch tracking (`DoUpdate`/`OrReplacePk`).
+    rbr_explicit_rid: Option<i64>,
+    rbr_final_rid: i64,
+    rbr_hit_rid: Option<i64>,
+    rbr_target_idx_positioned: Option<usize>,
+    rbr_is_disk_replace: bool,
+    affected_rowids: FxHashSet<i64>,
+    fresh_rowid_to_row_idx: FxHashMap<i64, usize>,
+    disk_updated_map: FxHashMap<i64, usize>,
+    /// Reusable per-row scratch buffers for `DO UPDATE` / disk row materialization.
+    scratch_old_vals: Vec<Value>,
+    scratch_new_vals: Vec<Value>,
+    scratch_orig_old_vals: Vec<Value>,
+    /// Deferred NULL-key entries per secondary `UNIQUE` index (sought & inserted in secondary tail).
+    deferred_unique_null_inserts: Vec<Vec<usize>>,
+    /// Sorted secondary index deletes (`updated_disk_rows` index) and inserts per index.
+    write_index_deletes: Vec<Vec<usize>>,
+    write_index_inserts: Vec<Vec<IndexRowRef>>,
+    /// Running `changes()` count and highest-arrival-index fresh insert `(row_idx, rowid)`.
+    total_changes: i64,
+    last_fresh_arrival: Option<(usize, i64)>,
+}
+
+impl Default for ConflictBatchState {
+    fn default() -> Self {
+        Self {
+            phase: ConflictExecPhase::PrepareStage1,
+            explicit_rowids: Vec::new(),
+            stage1_suppressed: Vec::new(),
+            any_auto_rowid: false,
+            table_order: Vec::new(),
+            target_order: Vec::new(),
+            unique_work_order: Vec::new(),
+            fresh_rows: Vec::new(),
+            updated_disk_rows: Vec::new(),
+            k0_base_max: 0,
+            k0_hit_count: 0,
+            k0_optimistic_prefix: 0,
+            k0_row_disk_hit: Vec::new(),
+            k0_fixup_deletes: Vec::new(),
+            k0_fixup_inserts: Vec::new(),
+            table_ops: Vec::new(),
+            prev_fresh_table_rowid: None,
+            rbr_explicit_rid: None,
+            rbr_final_rid: 0,
+            rbr_hit_rid: None,
+            rbr_target_idx_positioned: None,
+            rbr_is_disk_replace: false,
+            affected_rowids: FxHashSet::default(),
+            fresh_rowid_to_row_idx: FxHashMap::default(),
+            disk_updated_map: FxHashMap::default(),
+            scratch_old_vals: Vec::new(),
+            scratch_new_vals: Vec::new(),
+            scratch_orig_old_vals: Vec::new(),
+            deferred_unique_null_inserts: Vec::new(),
+            write_index_deletes: Vec::new(),
+            write_index_inserts: Vec::new(),
+            total_changes: 0,
+            last_fresh_arrival: None,
+        }
+    }
+}
+
+impl ConflictBatchState {
+    #[inline(never)]
+    fn clear_for_reuse(&mut self) {
+        self.phase = ConflictExecPhase::PrepareStage1;
+        self.explicit_rowids.clear();
+        self.stage1_suppressed.clear();
+        self.any_auto_rowid = false;
+        self.table_order.clear();
+        self.target_order.clear();
+        self.unique_work_order.clear();
+        self.fresh_rows.clear();
+        self.updated_disk_rows.clear();
+        self.k0_base_max = 0;
+        self.k0_hit_count = 0;
+        self.k0_optimistic_prefix = 0;
+        self.k0_row_disk_hit.clear();
+        self.k0_fixup_deletes.clear();
+        self.k0_fixup_inserts.clear();
+        self.table_ops.clear();
+        self.prev_fresh_table_rowid = None;
+        self.rbr_explicit_rid = None;
+        self.rbr_final_rid = 0;
+        self.rbr_hit_rid = None;
+        self.rbr_target_idx_positioned = None;
+        self.rbr_is_disk_replace = false;
+        self.affected_rowids.clear();
+        self.fresh_rowid_to_row_idx.clear();
+        self.disk_updated_map.clear();
+        self.scratch_old_vals.clear();
+        self.scratch_new_vals.clear();
+        self.scratch_orig_old_vals.clear();
+        for v in &mut self.deferred_unique_null_inserts {
+            v.clear();
+        }
+        for v in &mut self.write_index_deletes {
+            v.clear();
+        }
+        for v in &mut self.write_index_inserts {
+            v.clear();
+        }
+        self.total_changes = 0;
+        self.last_fresh_arrival = None;
+    }
+
+    #[inline]
+    fn record_fresh_arrival(&mut self, row_idx: usize, rowid: i64) {
+        let replace = match self.last_fresh_arrival {
+            None => true,
+            Some((prev_idx, _)) => row_idx >= prev_idx,
+        };
+        if replace {
+            self.last_fresh_arrival = Some((row_idx, rowid));
+        }
+    }
+
+    fn ensure_index_vecs(&mut self, num_indices: usize) -> Result<()> {
+        if self.deferred_unique_null_inserts.len() != num_indices {
+            self.deferred_unique_null_inserts.clear();
+            self.deferred_unique_null_inserts
+                .try_reserve_exact(num_indices)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            self.deferred_unique_null_inserts
+                .resize_with(num_indices, Vec::new);
+        }
+        if self.write_index_deletes.len() != num_indices {
+            self.write_index_deletes.clear();
+            self.write_index_deletes
+                .try_reserve_exact(num_indices)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            self.write_index_deletes.resize_with(num_indices, Vec::new);
+        }
+        if self.write_index_inserts.len() != num_indices {
+            self.write_index_inserts.clear();
+            self.write_index_inserts
+                .try_reserve_exact(num_indices)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            self.write_index_inserts.resize_with(num_indices, Vec::new);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1573,10 +2770,17 @@ enum AutoRowidOutcome {
     Paused,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexSeekStep {
+    Seek,
+    Advance,
+}
+
 #[derive(Debug)]
 pub(crate) struct OpBulkInsertState {
     table_cursor_id: CursorID,
     phase: BulkExecPhase,
+    index_seek_step: IndexSeekStep,
     skip_installs: u64,
     num_rows: usize,
     num_cols: usize,
@@ -1611,6 +2815,8 @@ pub(crate) struct OpBulkInsertState {
     stage1_resume_row: usize,
     /// Tracks whether `MvCursor::start_new_rowid()` currently holds the allocator lock.
     holding_mvcc_rowid_lock: bool,
+    /// Boxed state allocated only for conflict-handling policies (`!= Abort`).
+    conflict: Option<Box<ConflictBatchState>>,
 }
 
 impl OpBulkInsertState {
@@ -1618,6 +2824,7 @@ impl OpBulkInsertState {
         Self {
             table_cursor_id,
             phase: BulkExecPhase::Init,
+            index_seek_step: IndexSeekStep::Seek,
             skip_installs: 0,
             num_rows: 0,
             num_cols: 0,
@@ -1636,7 +2843,66 @@ impl OpBulkInsertState {
             scratch_vals: Vec::new(),
             stage1_resume_row: 0,
             holding_mvcc_rowid_lock: false,
+            conflict: None,
         }
+    }
+
+    /// Re-arms a previously cached `OpBulkInsertState` for a fresh execution of the same statement.
+    pub(crate) fn reset_for_run(&mut self, table_cursor_id: CursorID) {
+        self.table_cursor_id = table_cursor_id;
+        self.phase = BulkExecPhase::Init;
+        self.index_seek_step = IndexSeekStep::Seek;
+        self.skip_installs = 0;
+        self.num_rows = 0;
+        self.num_cols = 0;
+        self.running_max = None;
+        self.auto_rowid_source = AutoRowidSource::Unprobed;
+        self.active_len = 0;
+        self.earliest = None;
+        self.stage1_resume_row = 0;
+        self.holding_mvcc_rowid_lock = false;
+    }
+
+    /// Drops all per-run row values, serialized record buffers, and error states while keeping
+    /// the fixed-arity spine allocations warm for the next execution of this prepared template.
+    #[inline(never)]
+    pub(crate) fn clear_for_reuse(&mut self) {
+        self.phase = BulkExecPhase::Init;
+        self.index_seek_step = IndexSeekStep::Seek;
+        self.num_rows = 0;
+        self.num_cols = 0;
+        self.values.clear();
+        self.raw_rowids.clear();
+        self.rowids.clear();
+        self.running_max = None;
+        self.auto_rowid_source = AutoRowidSource::Unprobed;
+        self.active_len = 0;
+        self.table_order.clear();
+        for v in &mut self.index_orders {
+            v.clear();
+        }
+        self.earliest = None;
+        self.record_reg.set_null();
+        self.probe_reg.set_null();
+        self.check_stack.clear();
+        self.scratch_vals.clear();
+        self.stage1_resume_row = 0;
+        self.holding_mvcc_rowid_lock = false;
+        if let Some(c) = self.conflict.as_deref_mut() {
+            c.clear_for_reuse();
+        }
+    }
+
+    #[inline]
+    fn record_table_seek(state: &mut ProgramState) {
+        state.metrics.btree_seeks = state.metrics.btree_seeks.wrapping_add(1);
+        state.metrics.btree_table_seeks = state.metrics.btree_table_seeks.wrapping_add(1);
+    }
+
+    #[inline]
+    fn record_index_seek(state: &mut ProgramState) {
+        state.metrics.btree_seeks = state.metrics.btree_seeks.wrapping_add(1);
+        state.metrics.btree_index_seeks = state.metrics.btree_index_seeks.wrapping_add(1);
     }
 
     pub(crate) fn step(
@@ -1646,10 +2912,77 @@ impl OpBulkInsertState {
         data: &BulkInsertData,
     ) -> Result<IOResult<()>> {
         let res = self.step_inner(program, state, data);
-        if res.is_err() && self.holding_mvcc_rowid_lock {
-            self.release_mvcc_rowid_lock(state, data.table_cursor_id);
+        if res.is_err() {
+            self.index_seek_step = IndexSeekStep::Seek;
+            if self.holding_mvcc_rowid_lock {
+                self.release_mvcc_rowid_lock(state, data.table_cursor_id);
+            }
         }
         res
+    }
+
+    /// Seeks `cursor_id` with `SeekOp::GE { eq_only: true }` against `self.probe_reg` or
+    /// `self.record_reg`, following `SeekResult::TryAdvance` with `cursor.next()` so keys stored
+    /// in SQLite `0x02` index interior pages resolve identically to leaf cells across I/O yields.
+    fn seek_index_eq_record(
+        &mut self,
+        state: &mut ProgramState,
+        cursor_id: CursorID,
+        use_probe_reg: bool,
+    ) -> Result<IOResult<bool>> {
+        loop {
+            match self.index_seek_step {
+                IndexSeekStep::Seek => {
+                    let seek_res = {
+                        let cursor_slot = state.cursors.get_mut(cursor_id).and_then(|c| c.as_mut());
+                        let Some(cursor) = cursor_slot else {
+                            return Err(LimboError::InternalError(
+                                "bulk insert index cursor missing".into(),
+                            ));
+                        };
+                        let reg = if use_probe_reg {
+                            &self.probe_reg
+                        } else {
+                            &self.record_reg
+                        };
+                        let Register::Record(ref seek_record) = *reg else {
+                            return Err(LimboError::InternalError(
+                                "bulk insert expected serialized index seek record".into(),
+                            ));
+                        };
+                        match cursor.as_btree_mut().seek(
+                            SeekKey::IndexKey(seek_record.as_record_ref()),
+                            SeekOp::GE { eq_only: true },
+                        )? {
+                            IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                            IOResult::Done(res) => res,
+                        }
+                    };
+                    Self::record_index_seek(state);
+                    match seek_res {
+                        SeekResult::Found => return Ok(IOResult::Done(true)),
+                        SeekResult::NotFound => return Ok(IOResult::Done(false)),
+                        SeekResult::TryAdvance => {
+                            self.index_seek_step = IndexSeekStep::Advance;
+                        }
+                    }
+                }
+                IndexSeekStep::Advance => {
+                    let cursor_slot = state.cursors.get_mut(cursor_id).and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert index cursor missing".into(),
+                        ));
+                    };
+                    let btree = cursor.as_btree_mut();
+                    if let IOResult::IO(io) = btree.next()? {
+                        return Ok(IOResult::IO(io));
+                    }
+                    self.index_seek_step = IndexSeekStep::Seek;
+                    return Ok(IOResult::Done(btree.has_record()));
+                }
+            }
+        }
     }
 
     pub(crate) fn release_mvcc_rowid_lock_from_cursors(
@@ -1811,25 +3144,49 @@ impl OpBulkInsertState {
         include_rowid: bool,
         into_probe_reg: bool,
     ) -> Result<()> {
-        self.scratch_vals.clear();
-        for &col_pos in &spec.col_positions {
-            self.scratch_vals
-                .push(self.index_col_value(row_idx, col_pos, data));
-        }
-        if include_rowid {
-            let rowid = *self
-                .rowids
-                .get(row_idx)
-                .ok_or_else(|| LimboError::InternalError("bulk insert rowid missing".into()))?;
-            self.scratch_vals.push(Value::from_i64(rowid));
-        }
+        let rowid = if include_rowid {
+            Some(
+                *self
+                    .rowids
+                    .get(row_idx)
+                    .ok_or_else(|| LimboError::InternalError("bulk insert rowid missing".into()))?,
+            )
+        } else {
+            self.rowids.get(row_idx).copied()
+        };
+        let row_base = row_idx
+            .checked_mul(self.num_cols)
+            .ok_or_else(|| LimboError::InternalError("bulk insert row offset overflow".into()))?;
         let target_reg = if into_probe_reg {
             &mut self.probe_reg
         } else {
             &mut self.record_reg
         };
         let buf = target_reg.take_buf();
-        let rec = ImmutableRecord::build(self.scratch_vals.iter(), buf)?;
+        let values = &self.values;
+        let col_refs = spec.col_positions.iter().map(|&col_pos| {
+            if data.columns.get(col_pos).is_some_and(|c| c.is_rowid_alias) {
+                rowid
+                    .map(|r| crate::types::ValueRef::Numeric(crate::numeric::Numeric::Integer(r)))
+                    .unwrap_or(crate::types::ValueRef::Null)
+            } else {
+                row_base
+                    .checked_add(col_pos)
+                    .and_then(|idx| values.get(idx))
+                    .map(Value::as_value_ref)
+                    .unwrap_or(crate::types::ValueRef::Null)
+            }
+        });
+        let rec = if let (true, Some(rid)) = (include_rowid, rowid) {
+            ImmutableRecord::build(
+                col_refs.chain(std::iter::once(crate::types::ValueRef::Numeric(
+                    crate::numeric::Numeric::Integer(rid),
+                ))),
+                buf,
+            )?
+        } else {
+            ImmutableRecord::build(col_refs, buf)?
+        };
         target_reg.put_record_into_null_register(rec);
         Ok(())
     }
@@ -1902,6 +3259,11 @@ impl OpBulkInsertState {
                         return Ok(IOResult::IO(io));
                     }
                 }
+                BulkExecPhase::Conflict => {
+                    if let IOResult::IO(io) = self.step_conflict_inner(program, state, data)? {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
                 BulkExecPhase::Finalize => {
                     self.run_finalize(program, state, data)?;
                     return Ok(IOResult::Done(()));
@@ -1910,6 +3272,7 @@ impl OpBulkInsertState {
         }
     }
 
+    #[inline(never)]
     fn run_init(
         &mut self,
         program: &Program,
@@ -2092,15 +3455,26 @@ impl OpBulkInsertState {
         }
 
         self.rowids.clear();
-        self.rowids
-            .try_reserve_exact(num_rows)
-            .map_err(|_| LimboError::OutOfMemory)?;
         self.auto_rowid_source = AutoRowidSource::Unprobed;
         self.stage1_resume_row = 0;
-        self.phase = BulkExecPhase::PrepareAndSort;
+        if matches!(data.policy, BulkConflictPolicy::Abort) {
+            if self.rowids.capacity() < num_rows {
+                self.rowids
+                    .try_reserve_exact(num_rows)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+            }
+            self.phase = BulkExecPhase::PrepareAndSort;
+        } else {
+            let c = self
+                .conflict
+                .get_or_insert_with(|| Box::new(ConflictBatchState::default()));
+            c.clear_for_reuse();
+            self.phase = BulkExecPhase::Conflict;
+        }
         Ok(())
     }
 
+    #[inline(never)]
     fn run_fetch_initial_max_rowid(
         &mut self,
         program: &Program,
@@ -2294,6 +3668,7 @@ impl OpBulkInsertState {
         }
     }
 
+    #[inline(never)]
     fn run_prepare_and_sort(
         &mut self,
         program: &Program,
@@ -2516,55 +3891,78 @@ impl OpBulkInsertState {
             }
         }
 
-        // Sort every secondary index and check intra-batch UNIQUE duplicates in memory.
-        self.index_orders.clear();
-        self.index_orders
-            .try_reserve_exact(data.indices.len())
-            .map_err(|_| LimboError::OutOfMemory)?;
-
-        for spec in &data.indices {
-            Self::check_interrupted(program)?;
-            let mut order = Vec::new();
-            order
-                .try_reserve_exact(active_len)
+        // Sort every secondary index and check intra-batch UNIQUE duplicates in memory,
+        // reusing `self.index_orders` inner Vec capacities across repeated executions.
+        if self.index_orders.len() != data.indices.len() {
+            self.index_orders.clear();
+            self.index_orders
+                .try_reserve_exact(data.indices.len())
                 .map_err(|_| LimboError::OutOfMemory)?;
-            for row_idx in 0..active_len {
-                order.push(row_idx);
-            }
-            if spec.unique {
-                // Sort by (index_key, row_idx) first so equal non-NULL keys preserve arrival
-                // order and the second arriving row `b` is reported as the duplicate.
-                order.sort_unstable_by(|&a, &b| {
-                    self.compare_index_keys(a, b, spec, data)
-                        .then_with(|| a.cmp(&b))
-                });
-                let mut saw_null = false;
-                for &r in &order {
-                    if self.index_key_has_null(r, spec, data) {
-                        saw_null = true;
-                        break;
-                    }
+            self.index_orders.resize_with(data.indices.len(), Vec::new);
+        }
+
+        let mut index_orders = std::mem::take(&mut self.index_orders);
+        let sort_res: Result<()> = (|| {
+            for (idx_pos, spec) in data.indices.iter().enumerate() {
+                Self::check_interrupted(program)?;
+                let Some(order) = index_orders.get_mut(idx_pos) else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert index_orders slot missing".into(),
+                    ));
+                };
+                order.clear();
+                if order.capacity() < active_len {
+                    order
+                        .try_reserve_exact(active_len)
+                        .map_err(|_| LimboError::OutOfMemory)?;
                 }
-                for pair in order.windows(2) {
-                    if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
-                        if !self.index_key_has_null(a, spec, data)
-                            && !self.index_key_has_null(b, spec, data)
-                            && self.compare_index_keys(a, b, spec, data) == Ordering::Equal
-                        {
-                            EarliestViolation::record(
-                                &mut self.earliest,
-                                b,
-                                ViolationPhase::Unique(spec.constraint_rank),
-                                LimboError::Constraint(format!(
-                                    "UNIQUE constraint failed: {}",
-                                    spec.unique_err_desc
-                                )),
-                            );
+                for row_idx in 0..active_len {
+                    order.push(row_idx);
+                }
+                if spec.unique {
+                    // Sort by (index_key, row_idx) first so equal non-NULL keys preserve arrival
+                    // order and the second arriving row `b` is reported as the duplicate.
+                    order.sort_unstable_by(|&a, &b| {
+                        self.compare_index_keys(a, b, spec, data)
+                            .then_with(|| a.cmp(&b))
+                    });
+                    let mut saw_null = false;
+                    for &r in order.iter() {
+                        if self.index_key_has_null(r, spec, data) {
+                            saw_null = true;
+                            break;
                         }
                     }
-                }
-                // Re-order NULL ties by (key, rowid) so B-tree insertions stay strictly monotonic.
-                if saw_null && self.earliest.is_none() {
+                    for pair in order.windows(2) {
+                        if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                            if !self.index_key_has_null(a, spec, data)
+                                && !self.index_key_has_null(b, spec, data)
+                                && self.compare_index_keys(a, b, spec, data) == Ordering::Equal
+                            {
+                                EarliestViolation::record(
+                                    &mut self.earliest,
+                                    b,
+                                    ViolationPhase::Unique(spec.constraint_rank),
+                                    LimboError::Constraint(format!(
+                                        "UNIQUE constraint failed: {}",
+                                        spec.unique_err_desc
+                                    )),
+                                );
+                            }
+                        }
+                    }
+                    // Re-order NULL ties by (key, rowid) so B-tree insertions stay strictly monotonic.
+                    if saw_null && self.earliest.is_none() {
+                        order.sort_unstable_by(|&a, &b| {
+                            self.compare_index_keys(a, b, spec, data).then_with(|| {
+                                let ra = self.rowids.get(a).copied().unwrap_or(0);
+                                let rb = self.rowids.get(b).copied().unwrap_or(0);
+                                ra.cmp(&rb)
+                            })
+                        });
+                    }
+                } else {
+                    // Non-unique index: sort directly in B-tree storage order (key, rowid ASC).
                     order.sort_unstable_by(|&a, &b| {
                         self.compare_index_keys(a, b, spec, data).then_with(|| {
                             let ra = self.rowids.get(a).copied().unwrap_or(0);
@@ -2573,18 +3971,11 @@ impl OpBulkInsertState {
                         })
                     });
                 }
-            } else {
-                // Non-unique index: sort directly in B-tree storage order (key, rowid ASC).
-                order.sort_unstable_by(|&a, &b| {
-                    self.compare_index_keys(a, b, spec, data).then_with(|| {
-                        let ra = self.rowids.get(a).copied().unwrap_or(0);
-                        let rb = self.rowids.get(b).copied().unwrap_or(0);
-                        ra.cmp(&rb)
-                    })
-                });
             }
-            self.index_orders.push(order);
-        }
+            Ok(())
+        })();
+        self.index_orders = index_orders;
+        sort_res?;
 
         if self.earliest.is_some() {
             // Read-only conflict discovery over existing trees without mutating any page.
@@ -2698,6 +4089,7 @@ impl OpBulkInsertState {
         }
     }
 
+    #[inline(never)]
     fn run_assign_random_rowid(
         &mut self,
         program: &Program,
@@ -2735,22 +4127,25 @@ impl OpBulkInsertState {
                 Ok(IOResult::Done(()))
             }
             Some(cand) => {
-                let cursor_slot = state
-                    .cursors
-                    .get_mut(data.table_cursor_id)
-                    .and_then(|c| c.as_mut());
-                let Some(cursor) = cursor_slot else {
-                    return Err(LimboError::InternalError(
-                        "bulk insert table cursor missing".into(),
-                    ));
+                let seek_res = {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    match cursor
+                        .as_btree_mut()
+                        .seek(SeekKey::TableRowId(cand), SeekOp::GE { eq_only: true })?
+                    {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(res) => res,
+                    }
                 };
-                let seek_res = match cursor
-                    .as_btree_mut()
-                    .seek(SeekKey::TableRowId(cand), SeekOp::GE { eq_only: true })?
-                {
-                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
-                    IOResult::Done(res) => res,
-                };
+                Self::record_table_seek(state);
                 if matches!(seek_res, SeekResult::Found) {
                     let next_attempt = attempts.checked_add(1).ok_or(LimboError::DatabaseFull)?;
                     self.phase = BulkExecPhase::AssignRandomRowid {
@@ -2804,22 +4199,25 @@ impl OpBulkInsertState {
 
         match step {
             WriteStep::Seek => {
-                let cursor_slot = state
-                    .cursors
-                    .get_mut(data.table_cursor_id)
-                    .and_then(|c| c.as_mut());
-                let Some(cursor) = cursor_slot else {
-                    return Err(LimboError::InternalError(
-                        "bulk insert table cursor missing".into(),
-                    ));
+                let seek_res = {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    match cursor
+                        .as_btree_mut()
+                        .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true })?
+                    {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(res) => res,
+                    }
                 };
-                let seek_res = match cursor
-                    .as_btree_mut()
-                    .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true })?
-                {
-                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
-                    IOResult::Done(res) => res,
-                };
+                Self::record_table_seek(state);
                 if matches!(seek_res, SeekResult::Found) {
                     EarliestViolation::record(
                         &mut self.earliest,
@@ -2922,70 +4320,63 @@ impl OpBulkInsertState {
 
         match step {
             WriteStep::Seek => {
-                // Build the seek key: for UNIQUE non-NULL entries seek the prefix [key_cols...] so
-                // any existing matching key regardless of rowid reports `Found` AND `NotFound`
-                // leaves the cursor positioned at the exact insertion slot for [key_cols..., rowid].
-                // For non-unique indexes or NULL unique keys, seek the full [key_cols..., rowid].
-                if check_unique {
-                    self.build_index_record(row_idx, spec, data, false, true)?;
-                } else {
+                if !check_unique {
+                    // Non-unique index or NULL unique key on a brand-new rowid: `[key_cols..., rowid]`
+                    // cannot match any existing interior cell, so seek directly without `TryAdvance`.
                     self.build_index_record(row_idx, spec, data, true, false)?;
-                }
-                let seek_record = if check_unique {
-                    match &self.probe_reg {
-                        Register::Record(r) => r,
-                        _ => {
+                    let Register::Record(ref record) = self.record_reg else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert expected serialized index record".into(),
+                        ));
+                    };
+                    {
+                        let cursor_slot = state
+                            .cursors
+                            .get_mut(spec.cursor_id)
+                            .and_then(|c| c.as_mut());
+                        let Some(cursor) = cursor_slot else {
                             return Err(LimboError::InternalError(
-                                "bulk insert expected serialized index probe record".into(),
+                                "bulk insert index cursor missing".into(),
                             ));
+                        };
+                        if let IOResult::IO(io) = cursor.as_btree_mut().seek(
+                            SeekKey::IndexKey(record.as_record_ref()),
+                            SeekOp::GE { eq_only: true },
+                        )? {
+                            return Ok(IOResult::IO(io));
                         }
                     }
+                    Self::record_index_seek(state);
                 } else {
-                    match &self.record_reg {
-                        Register::Record(r) => r,
-                        _ => {
-                            return Err(LimboError::InternalError(
-                                "bulk insert expected serialized index record".into(),
-                            ));
-                        }
+                    // UNIQUE non-NULL entry: seek prefix `[key_cols...]` via `seek_index_eq_record`
+                    // so `0x02` interior keys resolve identically to leaf cells and `NotFound` leaves
+                    // the cursor positioned at the exact insertion slot for `[key_cols..., rowid]`.
+                    if self.index_seek_step == IndexSeekStep::Seek {
+                        self.build_index_record(row_idx, spec, data, false, true)?;
                     }
-                };
-                let cursor_slot = state
-                    .cursors
-                    .get_mut(spec.cursor_id)
-                    .and_then(|c| c.as_mut());
-                let Some(cursor) = cursor_slot else {
-                    return Err(LimboError::InternalError(
-                        "bulk insert index cursor missing".into(),
-                    ));
-                };
-                let seek_res = match cursor.as_btree_mut().seek(
-                    SeekKey::IndexKey(seek_record.as_record_ref()),
-                    SeekOp::GE { eq_only: true },
-                )? {
-                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
-                    IOResult::Done(res) => res,
-                };
-                if check_unique && matches!(seek_res, SeekResult::Found) {
-                    EarliestViolation::record(
-                        &mut self.earliest,
-                        row_idx,
-                        ViolationPhase::Unique(spec.constraint_rank),
-                        LimboError::Constraint(format!(
-                            "UNIQUE constraint failed: {}",
-                            spec.unique_err_desc
-                        )),
-                    );
-                    let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
-                        LimboError::InternalError("bulk insert entry pos overflow".into())
-                    })?;
-                    self.phase = BulkExecPhase::ProbeConflict(ConflictProbeStage::Index {
-                        idx_pos,
-                        entry_pos: next_entry,
-                    });
-                    return Ok(IOResult::Done(()));
-                }
-                if check_unique {
+                    let found = match self.seek_index_eq_record(state, spec.cursor_id, true)? {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(found) => found,
+                    };
+                    if found {
+                        EarliestViolation::record(
+                            &mut self.earliest,
+                            row_idx,
+                            ViolationPhase::Unique(spec.constraint_rank),
+                            LimboError::Constraint(format!(
+                                "UNIQUE constraint failed: {}",
+                                spec.unique_err_desc
+                            )),
+                        );
+                        let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
+                            LimboError::InternalError("bulk insert entry pos overflow".into())
+                        })?;
+                        self.phase = BulkExecPhase::ProbeConflict(ConflictProbeStage::Index {
+                            idx_pos,
+                            entry_pos: next_entry,
+                        });
+                        return Ok(IOResult::Done(()));
+                    }
                     self.build_index_record(row_idx, spec, data, true, false)?;
                 }
                 self.phase = BulkExecPhase::ApplyIndex {
@@ -3038,6 +4429,9 @@ impl OpBulkInsertState {
         fk: &BulkChildFkSpec,
         row_idx: usize,
     ) -> Result<IOResult<bool>> {
+        if self.index_seek_step == IndexSeekStep::Advance {
+            return self.seek_index_eq_record(state, fk.parent_cursor_id, true);
+        }
         // SQL MATCH SIMPLE: if any child key column is NULL, FK holds vacuously.
         self.scratch_vals.clear();
         for &place in &fk.key_places {
@@ -3060,18 +4454,26 @@ impl OpBulkInsertState {
             let Some(parent_rowid) = coerce_value_to_integer(val) else {
                 return Ok(IOResult::Done(false));
             };
-            let cursor_slot = state
-                .cursors
-                .get_mut(fk.parent_cursor_id)
-                .and_then(|c| c.as_mut());
-            let Some(cursor) = cursor_slot else {
-                return Err(LimboError::InternalError(
-                    "bulk insert FK parent cursor missing".into(),
-                ));
+            let exists = {
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(fk.parent_cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert FK parent cursor missing".into(),
+                    ));
+                };
+                match cursor
+                    .as_btree_mut()
+                    .exists(&Value::from_i64(parent_rowid))?
+                {
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                    IOResult::Done(found) => found,
+                }
             };
-            return Ok(cursor
-                .as_btree_mut()
-                .exists(&Value::from_i64(parent_rowid))?);
+            Self::record_table_seek(state);
+            return Ok(IOResult::Done(exists));
         }
 
         let digits = program.connection.fp_digits();
@@ -3085,29 +4487,10 @@ impl OpBulkInsertState {
         let buf = self.probe_reg.take_buf();
         let rec = ImmutableRecord::build(self.scratch_vals.iter(), buf)?;
         self.probe_reg.put_record_into_null_register(rec);
-        let Register::Record(ref probe_record) = self.probe_reg else {
-            return Err(LimboError::InternalError(
-                "bulk insert expected FK probe record".into(),
-            ));
-        };
-        let cursor_slot = state
-            .cursors
-            .get_mut(fk.parent_cursor_id)
-            .and_then(|c| c.as_mut());
-        let Some(cursor) = cursor_slot else {
-            return Err(LimboError::InternalError(
-                "bulk insert FK parent index cursor missing".into(),
-            ));
-        };
-        match cursor.as_btree_mut().seek(
-            SeekKey::IndexKey(probe_record.as_record_ref()),
-            SeekOp::GE { eq_only: true },
-        )? {
-            IOResult::IO(io) => Ok(IOResult::IO(io)),
-            IOResult::Done(res) => Ok(IOResult::Done(matches!(res, SeekResult::Found))),
-        }
+        self.seek_index_eq_record(state, fk.parent_cursor_id, true)
     }
 
+    #[inline(never)]
     fn run_check_fks(
         &mut self,
         program: &Program,
@@ -3184,6 +4567,7 @@ impl OpBulkInsertState {
         Ok(IOResult::Done(()))
     }
 
+    #[inline(never)]
     fn run_probe_conflict(
         &mut self,
         program: &Program,
@@ -3225,19 +4609,22 @@ impl OpBulkInsertState {
                 let rowid = *self.rowids.get(row_idx).ok_or_else(|| {
                     LimboError::InternalError("bulk insert rowid out of bounds".into())
                 })?;
-                let cursor_slot = state
-                    .cursors
-                    .get_mut(data.table_cursor_id)
-                    .and_then(|c| c.as_mut());
-                let Some(cursor) = cursor_slot else {
-                    return Err(LimboError::InternalError(
-                        "bulk insert table cursor missing".into(),
-                    ));
+                let exists = {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    match cursor.as_btree_mut().exists(&Value::from_i64(rowid))? {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(found) => found,
+                    }
                 };
-                let exists = match cursor.as_btree_mut().exists(&Value::from_i64(rowid))? {
-                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
-                    IOResult::Done(found) => found,
-                };
+                Self::record_table_seek(state);
                 if exists {
                     EarliestViolation::record(
                         &mut self.earliest,
@@ -3328,29 +4715,14 @@ impl OpBulkInsertState {
                             "bulk insert probe index_order out of bounds".into(),
                         )
                     })?;
-                self.build_index_record(row_idx, spec, data, false, true)?;
-                let Register::Record(ref probe_record) = self.probe_reg else {
-                    return Err(LimboError::InternalError(
-                        "bulk insert expected serialized probe record".into(),
-                    ));
-                };
-                let cursor_slot = state
-                    .cursors
-                    .get_mut(spec.cursor_id)
-                    .and_then(|c| c.as_mut());
-                let Some(cursor) = cursor_slot else {
-                    return Err(LimboError::InternalError(
-                        "bulk insert probe index cursor missing".into(),
-                    ));
-                };
-                let seek_res = match cursor.as_btree_mut().seek(
-                    SeekKey::IndexKey(probe_record.as_record_ref()),
-                    SeekOp::GE { eq_only: true },
-                )? {
+                if self.index_seek_step == IndexSeekStep::Seek {
+                    self.build_index_record(row_idx, spec, data, false, true)?;
+                }
+                let found = match self.seek_index_eq_record(state, spec.cursor_id, true)? {
                     IOResult::IO(io) => return Ok(IOResult::IO(io)),
-                    IOResult::Done(res) => res,
+                    IOResult::Done(found) => found,
                 };
-                if matches!(seek_res, SeekResult::Found) {
+                if found {
                     EarliestViolation::record(
                         &mut self.earliest,
                         row_idx,
@@ -3436,6 +4808,4980 @@ impl OpBulkInsertState {
         }
     }
 
+    #[inline]
+    fn pg_21000_err() -> LimboError {
+        LimboError::Postgres {
+            sqlstate: "21000",
+            message: "ON CONFLICT DO UPDATE command cannot affect row a second time".to_string(),
+        }
+    }
+
+    #[inline]
+    fn pk_unique_err(data: &BulkInsertData) -> LimboError {
+        LimboError::Constraint(format!(
+            "UNIQUE constraint failed: {}.{}",
+            data.table_name,
+            data.rowid_input.pk_error_col()
+        ))
+    }
+
+    fn materialize_disk_row_into(
+        record: &ImmutableRecord,
+        data: &BulkInsertData,
+        digits: FpDigits,
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        out.clear();
+        let col_count = data.columns.len();
+        if out.capacity() < col_count {
+            let add = col_count.saturating_sub(out.capacity());
+            out.try_reserve(add).map_err(|_| LimboError::OutOfMemory)?;
+        }
+        for val_res in record.iter()? {
+            out.push(val_res?.to_owned()?);
+        }
+        if out.len() < col_count {
+            for col in data.columns.iter().skip(out.len()) {
+                if col.is_rowid_alias {
+                    out.push(Value::Null);
+                } else {
+                    let mut def = col.default_value.clone();
+                    apply_affinity_value(&mut def, col.affinity, digits);
+                    out.push(def);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compare_conflict_index_keys(
+        values: &[Value],
+        num_cols: usize,
+        explicit_rowids: &[Option<i64>],
+        row_a: usize,
+        row_b: usize,
+        spec: &BulkIndexSpec,
+        data: &BulkInsertData,
+    ) -> Ordering {
+        for (k_idx, &col_pos) in spec.col_positions.iter().enumerate() {
+            let Some(key_info) = spec.index_info.key_info.get(k_idx) else {
+                break;
+            };
+            let is_rowid_alias = data.columns.get(col_pos).is_some_and(|c| c.is_rowid_alias);
+            let ord = if is_rowid_alias {
+                let ra = explicit_rowids.get(row_a).and_then(|o| *o).unwrap_or(0);
+                let rb = explicit_rowids.get(row_b).and_then(|o| *o).unwrap_or(0);
+                let va = Value::from_i64(ra);
+                let vb = Value::from_i64(rb);
+                cmp_in_column(&va.as_value_ref(), &vb.as_value_ref(), key_info)
+            } else {
+                let off_a = row_a
+                    .checked_mul(num_cols)
+                    .and_then(|b| b.checked_add(col_pos));
+                let off_b = row_b
+                    .checked_mul(num_cols)
+                    .and_then(|b| b.checked_add(col_pos));
+                let va = off_a
+                    .and_then(|o| values.get(o))
+                    .map(Value::as_value_ref)
+                    .unwrap_or(crate::types::ValueRef::Null);
+                let vb = off_b
+                    .and_then(|o| values.get(o))
+                    .map(Value::as_value_ref)
+                    .unwrap_or(crate::types::ValueRef::Null);
+                cmp_in_column(&va, &vb, key_info)
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    }
+
+    fn compare_updated_disk_old_keys(
+        a: &UpdatedDiskRow,
+        b: &UpdatedDiskRow,
+        spec: &BulkIndexSpec,
+        data: &BulkInsertData,
+    ) -> Ordering {
+        for (k_idx, &col_pos) in spec.col_positions.iter().enumerate() {
+            let Some(key_info) = spec.index_info.key_info.get(k_idx) else {
+                break;
+            };
+            let is_rowid_alias = data.columns.get(col_pos).is_some_and(|c| c.is_rowid_alias);
+            let ord = if is_rowid_alias {
+                let va = Value::from_i64(a.rowid);
+                let vb = Value::from_i64(b.rowid);
+                cmp_in_column(&va.as_value_ref(), &vb.as_value_ref(), key_info)
+            } else {
+                let va = a
+                    .old_values
+                    .get(col_pos)
+                    .map(Value::as_value_ref)
+                    .unwrap_or(crate::types::ValueRef::Null);
+                let vb = b
+                    .old_values
+                    .get(col_pos)
+                    .map(Value::as_value_ref)
+                    .unwrap_or(crate::types::ValueRef::Null);
+                cmp_in_column(&va, &vb, key_info)
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.rowid.cmp(&b.rowid)
+    }
+
+    fn compare_index_row_refs(
+        ctx: &IndexRowRefCmpCtx<'_>,
+        a: IndexRowRef,
+        b: IndexRowRef,
+    ) -> Ordering {
+        let rowid_of = |r: IndexRowRef| match r {
+            IndexRowRef::Fresh(idx) => ctx.rowids.get(idx).copied().unwrap_or(0),
+            IndexRowRef::UpdatedDisk(ti) => ctx.updated.get(ti).map(|u| u.rowid).unwrap_or(0),
+        };
+        let col_ref_of = |r: IndexRowRef, col_pos: usize| -> crate::types::ValueRef<'_> {
+            match r {
+                IndexRowRef::Fresh(idx) => idx
+                    .checked_mul(ctx.num_cols)
+                    .and_then(|base| base.checked_add(col_pos))
+                    .and_then(|o| ctx.values.get(o))
+                    .map(Value::as_value_ref)
+                    .unwrap_or(crate::types::ValueRef::Null),
+                IndexRowRef::UpdatedDisk(ti) => ctx
+                    .updated
+                    .get(ti)
+                    .and_then(|u| u.live_values.get(col_pos))
+                    .map(Value::as_value_ref)
+                    .unwrap_or(crate::types::ValueRef::Null),
+            }
+        };
+        let ra = rowid_of(a);
+        let rb = rowid_of(b);
+        for (k_idx, &col_pos) in ctx.spec.col_positions.iter().enumerate() {
+            let Some(key_info) = ctx.spec.index_info.key_info.get(k_idx) else {
+                break;
+            };
+            let is_rowid_alias = ctx
+                .data
+                .columns
+                .get(col_pos)
+                .is_some_and(|c| c.is_rowid_alias);
+            let ord = if is_rowid_alias {
+                let va = Value::from_i64(ra);
+                let vb = Value::from_i64(rb);
+                cmp_in_column(&va.as_value_ref(), &vb.as_value_ref(), key_info)
+            } else {
+                let va = col_ref_of(a, col_pos);
+                let vb = col_ref_of(b, col_pos);
+                cmp_in_column(&va, &vb, key_info)
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        ra.cmp(&rb)
+    }
+
+    fn updated_disk_index_key_changed(
+        row: &UpdatedDiskRow,
+        spec: &BulkIndexSpec,
+        data: &BulkInsertData,
+    ) -> bool {
+        for &col_pos in &spec.col_positions {
+            if data.columns.get(col_pos).is_some_and(|c| c.is_rowid_alias) {
+                continue;
+            }
+            let old_v = row.old_values.get(col_pos).unwrap_or(&Value::Null);
+            let new_v = row.live_values.get(col_pos).unwrap_or(&Value::Null);
+            if !values_bit_identical(old_v, new_v) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn build_slice_table_record(&mut self, vals: &[Value]) -> Result<()> {
+        let buf = self.record_reg.take_buf();
+        let rec = ImmutableRecord::build(vals.iter(), buf)?;
+        self.record_reg.put_record_into_null_register(rec);
+        Ok(())
+    }
+
+    fn build_conflict_probe_record(
+        &mut self,
+        row_idx: usize,
+        explicit_rowid: Option<i64>,
+        spec: &BulkIndexSpec,
+        data: &BulkInsertData,
+    ) -> Result<()> {
+        let row_base = row_idx
+            .checked_mul(self.num_cols)
+            .ok_or_else(|| LimboError::InternalError("bulk insert row offset overflow".into()))?;
+        let buf = self.probe_reg.take_buf();
+        let values = &self.values;
+        let col_refs = spec.col_positions.iter().map(|&col_pos| {
+            if data.columns.get(col_pos).is_some_and(|c| c.is_rowid_alias) {
+                explicit_rowid
+                    .map(|r| crate::types::ValueRef::Numeric(crate::numeric::Numeric::Integer(r)))
+                    .unwrap_or(crate::types::ValueRef::Null)
+            } else {
+                row_base
+                    .checked_add(col_pos)
+                    .and_then(|idx| values.get(idx))
+                    .map(Value::as_value_ref)
+                    .unwrap_or(crate::types::ValueRef::Null)
+            }
+        });
+        let rec = ImmutableRecord::build(col_refs, buf)?;
+        self.probe_reg.put_record_into_null_register(rec);
+        Ok(())
+    }
+
+    fn build_index_record_with_rowid(
+        &mut self,
+        row_idx: usize,
+        rowid: i64,
+        spec: &BulkIndexSpec,
+        data: &BulkInsertData,
+    ) -> Result<()> {
+        let row_base = row_idx
+            .checked_mul(self.num_cols)
+            .ok_or_else(|| LimboError::InternalError("bulk insert row offset overflow".into()))?;
+        let buf = self.record_reg.take_buf();
+        let values = &self.values;
+        let rid_ref = crate::types::ValueRef::Numeric(crate::numeric::Numeric::Integer(rowid));
+        let col_refs = spec.col_positions.iter().map(|&col_pos| {
+            if data.columns.get(col_pos).is_some_and(|c| c.is_rowid_alias) {
+                rid_ref
+            } else {
+                row_base
+                    .checked_add(col_pos)
+                    .and_then(|idx| values.get(idx))
+                    .map(Value::as_value_ref)
+                    .unwrap_or(crate::types::ValueRef::Null)
+            }
+        });
+        let rec = ImmutableRecord::build(col_refs.chain(std::iter::once(rid_ref)), buf)?;
+        self.record_reg.put_record_into_null_register(rec);
+        Ok(())
+    }
+
+    fn build_updated_disk_index_record(
+        &mut self,
+        updated_idx: usize,
+        use_old: bool,
+        spec: &BulkIndexSpec,
+        data: &BulkInsertData,
+    ) -> Result<()> {
+        let buf = self.record_reg.take_buf();
+        let rec = {
+            let Some(c) = self.conflict.as_ref() else {
+                return Err(LimboError::InternalError(
+                    "conflict batch state missing".into(),
+                ));
+            };
+            let row = c.updated_disk_rows.get(updated_idx).ok_or_else(|| {
+                LimboError::InternalError("conflict updated disk row out of bounds".into())
+            })?;
+            let src_vals = if use_old {
+                &row.old_values
+            } else {
+                &row.live_values
+            };
+            let rid_ref =
+                crate::types::ValueRef::Numeric(crate::numeric::Numeric::Integer(row.rowid));
+            let col_refs = spec.col_positions.iter().map(|&col_pos| {
+                if data.columns.get(col_pos).is_some_and(|c| c.is_rowid_alias) {
+                    rid_ref
+                } else {
+                    src_vals
+                        .get(col_pos)
+                        .map(Value::as_value_ref)
+                        .unwrap_or(crate::types::ValueRef::Null)
+                }
+            });
+            ImmutableRecord::build(col_refs.chain(std::iter::once(rid_ref)), buf)?
+        };
+        self.record_reg.put_record_into_null_register(rec);
+        Ok(())
+    }
+
+    fn apply_do_update_into(
+        spec: &DoUpdateSpecRef<'_>,
+        eval_ctx: &UpsertEvalCtx<'_>,
+        data: &BulkInsertData,
+        eval_stack: &mut Vec<Value>,
+        out: &mut Vec<Value>,
+    ) -> Result<std::result::Result<(), (ViolationPhase, LimboError)>> {
+        out.clear();
+        if out.capacity() < eval_ctx.current_vals.len() {
+            let add = eval_ctx.current_vals.len().saturating_sub(out.capacity());
+            out.try_reserve(add).map_err(|_| LimboError::OutOfMemory)?;
+        }
+        out.extend_from_slice(eval_ctx.current_vals);
+        for set in spec.sets {
+            let mut val = eval_compiled_upsert_set(set, eval_ctx, eval_stack)?;
+            let col = data.columns.get(set.col_idx).ok_or_else(|| {
+                LimboError::InternalError("bulk upsert SET column out of bounds".into())
+            })?;
+            apply_affinity_value(&mut val, col.affinity, eval_ctx.digits);
+            if let Some(slot) = out.get_mut(set.col_idx) {
+                *slot = val;
+            }
+        }
+        // Post-update NOT NULL checks in table declaration order (precomputed at compile time).
+        for &col_idx in spec.affected_notnull_cols {
+            if matches!(out.get(col_idx), Some(Value::Null) | None) {
+                if let Some(col) = data.columns.get(col_idx) {
+                    return Ok(Err((
+                        ViolationPhase::NotNullOrDatatype,
+                        LimboError::Constraint(format!(
+                            "NOT NULL constraint failed: {}.{}",
+                            data.table_name, col.name
+                        )),
+                    )));
+                }
+            }
+        }
+        // Post-update CHECK constraints on affected columns in declaration order.
+        if !spec.ignore_checks {
+            for &chk_idx in spec.affected_checks {
+                if let Some(check) = data.checks.get(chk_idx) {
+                    if !eval_compiled_check(
+                        check,
+                        eval_ctx.current_rowid,
+                        out,
+                        eval_ctx.digits,
+                        eval_stack,
+                    )? {
+                        return Ok(Err((
+                            ViolationPhase::Check,
+                            LimboError::Constraint(format!(
+                                "CHECK constraint failed: {}",
+                                check.error_desc
+                            )),
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Folds `DO UPDATE SET` across `run_rows` starting from `cur_vals` into `next_vals`,
+    /// checking PostgreSQL `21000` on second modification of the same row.
+    /// Returns `Ok(true)` if all updates succeeded with zero errors, `Ok(false)` if an error was
+    /// recorded into `earliest`.
+    fn fold_do_update_run(
+        env: &DoUpdateFoldEnv<'_>,
+        run_rows: &[usize],
+        eval_stack: &mut Vec<Value>,
+        cur_vals: &mut Vec<Value>,
+        next_vals: &mut Vec<Value>,
+        earliest: &mut Option<EarliestViolation>,
+    ) -> Result<bool> {
+        for (offset, &r) in run_rows.iter().enumerate() {
+            if env.is_postgres && (env.is_fresh_base || offset > 0) {
+                EarliestViolation::record(
+                    earliest,
+                    r,
+                    ViolationPhase::Unique(0),
+                    Self::pg_21000_err(),
+                );
+                return Ok(false);
+            }
+            let row_start = r.checked_mul(env.num_cols).ok_or_else(|| {
+                LimboError::InternalError("bulk upsert row offset overflow".into())
+            })?;
+            let row_end = row_start
+                .checked_add(env.num_cols)
+                .ok_or_else(|| LimboError::InternalError("bulk upsert row end overflow".into()))?;
+            let excluded_vals = env.values.get(row_start..row_end).ok_or_else(|| {
+                LimboError::InternalError("bulk upsert row slice out of bounds".into())
+            })?;
+            let excluded_rid = env.explicit_rowids.get(r).and_then(|o| *o).unwrap_or(0);
+            let eval_ctx = UpsertEvalCtx {
+                current_rowid: env.current_rowid,
+                current_vals: cur_vals,
+                excluded_rowid: excluded_rid,
+                excluded_vals,
+                state: env.state,
+                digits: env.digits,
+            };
+            match Self::apply_do_update_into(&env.spec, &eval_ctx, env.data, eval_stack, next_vals)?
+            {
+                Ok(()) => std::mem::swap(cur_vals, next_vals),
+                Err((phase, err)) => {
+                    EarliestViolation::record(earliest, r, phase, err);
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn probe_child_fk_scratch_loaded(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        fk: &BulkChildFkSpec,
+    ) -> Result<IOResult<bool>> {
+        if fk.parent_uses_rowid {
+            let Some(val) = self.scratch_vals.first() else {
+                return Ok(IOResult::Done(true));
+            };
+            let Some(parent_rowid) = coerce_value_to_integer(val) else {
+                return Ok(IOResult::Done(false));
+            };
+            let exists = {
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(fk.parent_cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert FK parent cursor missing".into(),
+                    ));
+                };
+                match cursor
+                    .as_btree_mut()
+                    .exists(&Value::from_i64(parent_rowid))?
+                {
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                    IOResult::Done(found) => found,
+                }
+            };
+            Self::record_table_seek(state);
+            return Ok(IOResult::Done(exists));
+        }
+
+        let digits = program.connection.fp_digits();
+        for (val, &aff) in self
+            .scratch_vals
+            .iter_mut()
+            .zip(fk.parent_affinities.iter())
+        {
+            apply_affinity_value(val, aff, digits);
+        }
+        let buf = self.probe_reg.take_buf();
+        let rec = ImmutableRecord::build(self.scratch_vals.iter(), buf)?;
+        self.probe_reg.put_record_into_null_register(rec);
+        self.seek_index_eq_record(state, fk.parent_cursor_id, true)
+    }
+
+    #[inline(never)]
+    fn step_conflict_inner(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+    ) -> Result<IOResult<()>> {
+        loop {
+            let phase = self
+                .conflict
+                .as_ref()
+                .ok_or_else(|| LimboError::InternalError("conflict batch state missing".into()))?
+                .phase;
+            match phase {
+                ConflictExecPhase::PrepareStage1 => {
+                    self.run_conflict_prepare_stage1(program, data)?;
+                    if matches!(self.phase, BulkExecPhase::Finalize) {
+                        return Ok(IOResult::Done(()));
+                    }
+                }
+                ConflictExecPhase::SortedPkTable {
+                    run_start,
+                    run_end,
+                    step,
+                } => {
+                    if let IOResult::IO(io) =
+                        self.run_sorted_pk_table(program, state, data, run_start, run_end, step)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::K0FetchMaxRowid {
+                    target_idx,
+                    seek_done,
+                } => {
+                    if let IOResult::IO(io) =
+                        self.run_k0_fetch_max_rowid(state, data, target_idx, seek_done)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::K0ProbeOrInsertTarget {
+                    target_idx,
+                    pos,
+                    step,
+                } => {
+                    if let IOResult::IO(io) = self.run_k0_probe_or_insert_target(
+                        program, state, data, target_idx, pos, step,
+                    )? {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::K0FixupTargetDelete {
+                    target_idx,
+                    pos,
+                    step,
+                } => {
+                    if let IOResult::IO(io) = self
+                        .run_k0_fixup_target_delete(program, state, data, target_idx, pos, step)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::K0FixupTargetInsert {
+                    target_idx,
+                    pos,
+                    step,
+                } => {
+                    if let IOResult::IO(io) = self
+                        .run_k0_fixup_target_insert(program, state, data, target_idx, pos, step)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::K0ApplyTableZeroConflict { row_idx, step } => {
+                    if let IOResult::IO(io) =
+                        self.run_k0_apply_table_zero_conflict(program, state, data, row_idx, step)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::SortedUniqueTargetIndex(p) => {
+                    if let IOResult::IO(io) =
+                        self.run_sorted_unique_target_index(program, state, data, p)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::SortedMergedTable(p) => {
+                    if let IOResult::IO(io) =
+                        self.run_sorted_merged_table(program, state, data, p)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::ApplyUntargetedUnique(p) => {
+                    if let IOResult::IO(io) =
+                        self.run_apply_untargeted_unique(program, state, data, p)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::RowByRowFetchMaxRowid { seek_done } => {
+                    if let IOResult::IO(io) =
+                        self.run_rbr_fetch_max_rowid(state, data, seek_done)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::RowByRow { order_pos, step } => {
+                    if let IOResult::IO(io) =
+                        self.run_row_by_row(program, state, data, order_pos, step)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::AssignRandomRowid {
+                    order_pos,
+                    attempts,
+                    candidate,
+                } => {
+                    if let IOResult::IO(io) = self.run_conflict_assign_random_rowid(
+                        program, state, data, order_pos, attempts, candidate,
+                    )? {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::PrepareSecondaryTail => {
+                    self.run_prepare_secondary_tail(program, data)?;
+                    if matches!(self.phase, BulkExecPhase::Finalize) {
+                        return Ok(IOResult::Done(()));
+                    }
+                }
+                ConflictExecPhase::ApplySecondaryDelete {
+                    idx_pos,
+                    entry_pos,
+                    step,
+                } => {
+                    if let IOResult::IO(io) = self.run_apply_secondary_delete(
+                        program, state, data, idx_pos, entry_pos, step,
+                    )? {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::ApplySecondaryInsert {
+                    idx_pos,
+                    entry_pos,
+                    step,
+                } => {
+                    if let IOResult::IO(io) = self.run_apply_secondary_insert(
+                        program, state, data, idx_pos, entry_pos, step,
+                    )? {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                ConflictExecPhase::CheckFks(p) => {
+                    if let IOResult::IO(io) =
+                        self.run_check_conflict_fks(program, state, data, p)?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                    if matches!(self.phase, BulkExecPhase::Finalize) {
+                        return Ok(IOResult::Done(()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_conflict_prepare_stage1(
+        &mut self,
+        program: &Program,
+        data: &BulkInsertData,
+    ) -> Result<()> {
+        let digits = program.connection.fp_digits();
+        let ignore_checks = program.connection.check_constraints_ignored();
+        let is_or_ignore = matches!(data.policy, BulkConflictPolicy::OrIgnore);
+        let is_or_replace = matches!(data.policy, BulkConflictPolicy::OrReplacePk);
+
+        let mut c = self
+            .conflict
+            .take()
+            .ok_or_else(|| LimboError::InternalError("conflict batch state missing".into()))?;
+        let res: Result<()> = (|| {
+            c.ensure_index_vecs(data.indices.len())?;
+            if c.explicit_rowids.capacity() < self.num_rows {
+                c.explicit_rowids
+                    .try_reserve_exact(self.num_rows)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+            }
+            if c.stage1_suppressed.capacity() < self.num_rows {
+                c.stage1_suppressed
+                    .try_reserve_exact(self.num_rows)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+            }
+            let mut any_auto_rowid = false;
+            let mut any_stage1_suppressed = false;
+
+            for row_idx in 0..self.num_rows {
+                Self::check_interrupted(program)?;
+
+                // 1. Apply column affinities to stored (non-rowid-alias) columns.
+                {
+                    let row_vals = self.row_slice_mut(row_idx)?;
+                    for (val, col) in row_vals.iter_mut().zip(data.columns.iter()) {
+                        if !col.is_rowid_alias {
+                            apply_affinity_value(val, col.affinity, digits);
+                        }
+                    }
+                }
+
+                // 2. Validate explicit rowid (datatype mismatch ALWAYS aborts; forbids_null
+                // suppresses under OR IGNORE and aborts otherwise; NULL defers auto-rowid).
+                let mut row_explicit_rid: Option<i64> = None;
+                let mut suppressed_now = false;
+                match &data.rowid_input {
+                    BulkRowidInput::Auto => {
+                        any_auto_rowid = true;
+                    }
+                    BulkRowidInput::ExplicitRowid { .. } => {
+                        let raw = self.raw_rowids.get(row_idx).cloned().unwrap_or(Value::Null);
+                        if matches!(raw, Value::Null) {
+                            any_auto_rowid = true;
+                        } else if let Some(int_rid) = coerce_value_to_integer(&raw) {
+                            row_explicit_rid = Some(int_rid);
+                        } else {
+                            EarliestViolation::record(
+                                &mut self.earliest,
+                                row_idx,
+                                ViolationPhase::NotNullOrDatatype,
+                                LimboError::Constraint("datatype mismatch".to_string()),
+                            );
+                            self.active_len = row_idx;
+                            break;
+                        }
+                    }
+                    BulkRowidInput::RowidAlias {
+                        col_name,
+                        forbids_null,
+                        ..
+                    } => {
+                        let raw = self.raw_rowids.get(row_idx).cloned().unwrap_or(Value::Null);
+                        if matches!(raw, Value::Null) {
+                            if *forbids_null {
+                                if is_or_ignore {
+                                    suppressed_now = true;
+                                } else {
+                                    EarliestViolation::record(
+                                        &mut self.earliest,
+                                        row_idx,
+                                        ViolationPhase::NotNullOrDatatype,
+                                        LimboError::Constraint(format!(
+                                            "NOT NULL constraint failed: {}.{}",
+                                            data.table_name, col_name
+                                        )),
+                                    );
+                                    self.active_len = row_idx;
+                                    break;
+                                }
+                            } else {
+                                any_auto_rowid = true;
+                            }
+                        } else if let Some(int_rid) = coerce_value_to_integer(&raw) {
+                            row_explicit_rid = Some(int_rid);
+                        } else {
+                            EarliestViolation::record(
+                                &mut self.earliest,
+                                row_idx,
+                                ViolationPhase::NotNullOrDatatype,
+                                LimboError::Constraint("datatype mismatch".to_string()),
+                            );
+                            self.active_len = row_idx;
+                            break;
+                        }
+                    }
+                }
+
+                if suppressed_now {
+                    any_stage1_suppressed = true;
+                    c.explicit_rowids.push(None);
+                    c.stage1_suppressed.push(true);
+                    continue;
+                }
+
+                // 3. Validate column NOT NULL constraints (with OR REPLACE default substitution).
+                let mut notnull_abort = false;
+                {
+                    let row_vals = self.row_slice_mut(row_idx)?;
+                    for (val, col) in row_vals.iter_mut().zip(data.columns.iter()) {
+                        if col.is_rowid_alias || !col.notnull || !matches!(val, Value::Null) {
+                            continue;
+                        }
+                        if is_or_replace && col.has_explicit_default {
+                            *val = col.default_value.clone();
+                            apply_affinity_value(val, col.affinity, digits);
+                            if !matches!(val, Value::Null) {
+                                continue;
+                            }
+                        }
+                        if is_or_ignore {
+                            suppressed_now = true;
+                            break;
+                        }
+                        EarliestViolation::record(
+                            &mut self.earliest,
+                            row_idx,
+                            ViolationPhase::NotNullOrDatatype,
+                            LimboError::Constraint(format!(
+                                "NOT NULL constraint failed: {}.{}",
+                                data.table_name, col.name
+                            )),
+                        );
+                        self.active_len = row_idx;
+                        notnull_abort = true;
+                        break;
+                    }
+                }
+                if notnull_abort {
+                    break;
+                }
+                if suppressed_now {
+                    any_stage1_suppressed = true;
+                    c.explicit_rowids.push(None);
+                    c.stage1_suppressed.push(true);
+                    continue;
+                }
+
+                // 4. Validate CHECK constraints in declaration order.
+                if !ignore_checks && !data.checks.is_empty() {
+                    let check_rid = row_explicit_rid.unwrap_or(0);
+                    let start = row_idx.checked_mul(self.num_cols).ok_or_else(|| {
+                        LimboError::InternalError("bulk insert row offset overflow".into())
+                    })?;
+                    let end = start.checked_add(self.num_cols).ok_or_else(|| {
+                        LimboError::InternalError("bulk insert row end overflow".into())
+                    })?;
+                    let mut check_stack = std::mem::take(&mut self.check_stack);
+                    let mut failed_desc = None;
+                    if let Some(row_vals) = self.values.get(start..end) {
+                        for check in &data.checks {
+                            if !eval_compiled_check(
+                                check,
+                                check_rid,
+                                row_vals,
+                                digits,
+                                &mut check_stack,
+                            )? {
+                                failed_desc = Some(check.error_desc.clone());
+                                break;
+                            }
+                        }
+                    }
+                    self.check_stack = check_stack;
+                    if let Some(desc) = failed_desc {
+                        if is_or_ignore {
+                            any_stage1_suppressed = true;
+                            c.explicit_rowids.push(None);
+                            c.stage1_suppressed.push(true);
+                            continue;
+                        }
+                        EarliestViolation::record(
+                            &mut self.earliest,
+                            row_idx,
+                            ViolationPhase::Check,
+                            LimboError::Constraint(format!("CHECK constraint failed: {desc}")),
+                        );
+                        self.active_len = row_idx;
+                        break;
+                    }
+                }
+
+                c.explicit_rowids.push(row_explicit_rid);
+                c.stage1_suppressed.push(false);
+            }
+
+            if let Some(ref earliest) = self.earliest {
+                if earliest.row_idx == 0 {
+                    let err =
+                        self.earliest.take().map(|v| v.error).unwrap_or_else(|| {
+                            LimboError::InternalError("missing violation".into())
+                        });
+                    return Err(err);
+                }
+            }
+
+            let active_len = self.active_len;
+            c.any_auto_rowid = any_auto_rowid;
+            self.rowids.clear();
+            if self.rowids.capacity() < active_len {
+                self.rowids
+                    .try_reserve_exact(active_len)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+            }
+            self.rowids.resize(active_len, 0);
+
+            if c.table_order.capacity() < active_len {
+                c.table_order
+                    .try_reserve_exact(active_len)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+            }
+            for row_idx in 0..active_len {
+                if !c.stage1_suppressed.get(row_idx).copied().unwrap_or(false) {
+                    c.table_order.push(row_idx);
+                }
+            }
+
+            if c.table_order.is_empty() {
+                if let Some(violation) = self.earliest.take() {
+                    return Err(violation.error);
+                }
+                self.phase = BulkExecPhase::Finalize;
+                return Ok(());
+            }
+
+            // Path 1: Explicit PK (`!any_auto_rowid`) targeting PK (or PK-only suppress/replace).
+            let use_sorted_pk = !any_auto_rowid
+                && match &data.policy {
+                    BulkConflictPolicy::OrReplacePk
+                    | BulkConflictPolicy::DoNothing {
+                        target: Some(BulkConflictTarget::PrimaryKey),
+                    }
+                    | BulkConflictPolicy::DoUpdate {
+                        target: BulkConflictTarget::PrimaryKey,
+                        ..
+                    } => true,
+                    BulkConflictPolicy::OrIgnore
+                    | BulkConflictPolicy::DoNothing { target: None } => {
+                        data.unique_indices.is_empty()
+                    }
+                    _ => false,
+                };
+            if use_sorted_pk {
+                let explicit = &c.explicit_rowids;
+                c.table_order.sort_unstable_by(|&a, &b| {
+                    let ra = explicit.get(a).and_then(|o| *o).unwrap_or(0);
+                    let rb = explicit.get(b).and_then(|o| *o).unwrap_or(0);
+                    ra.cmp(&rb).then_with(|| a.cmp(&b))
+                });
+                let run_end = Self::pk_run_end(&c.table_order, &c.explicit_rowids, 0);
+                c.phase = ConflictExecPhase::SortedPkTable {
+                    run_start: 0,
+                    run_end,
+                    step: PkRunStep::Seek,
+                };
+                return Ok(());
+            }
+
+            // Path 2a (K0 fast path): Auto rowid + single secondary UNIQUE index matching policy,
+            // zero Stage-1 errors/suppressions, zero NULL target keys, zero intra-batch duplicates.
+            let k0_target_idx = if matches!(data.rowid_input, BulkRowidInput::Auto)
+                && data.unique_indices.len() == 1
+                && self.earliest.is_none()
+                && !any_stage1_suppressed
+            {
+                let only_u = data.unique_indices.first().copied();
+                match (&data.policy, only_u) {
+                    (BulkConflictPolicy::OrIgnore, Some(u))
+                    | (BulkConflictPolicy::DoNothing { target: None }, Some(u)) => Some(u),
+                    (
+                        BulkConflictPolicy::DoNothing {
+                            target: Some(BulkConflictTarget::UniqueIndex(t)),
+                        },
+                        Some(u),
+                    )
+                    | (
+                        BulkConflictPolicy::DoUpdate {
+                            target: BulkConflictTarget::UniqueIndex(t),
+                            ..
+                        },
+                        Some(u),
+                    ) if *t == u => Some(u),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some(target_idx) = k0_target_idx {
+                if let Some(spec) = data.indices.get(target_idx) {
+                    let mut any_null = false;
+                    if c.target_order.capacity() < active_len {
+                        c.target_order
+                            .try_reserve_exact(active_len)
+                            .map_err(|_| LimboError::OutOfMemory)?;
+                    }
+                    for r in 0..active_len {
+                        if self.index_key_has_null(r, spec, data) {
+                            any_null = true;
+                            break;
+                        }
+                        c.target_order.push(r);
+                    }
+                    if !any_null {
+                        let values = &self.values;
+                        let num_cols = self.num_cols;
+                        let explicit = &c.explicit_rowids;
+                        c.target_order.sort_unstable_by(|&a, &b| {
+                            Self::compare_conflict_index_keys(
+                                values, num_cols, explicit, a, b, spec, data,
+                            )
+                            .then_with(|| a.cmp(&b))
+                        });
+                        let mut has_dup = false;
+                        for pair in c.target_order.windows(2) {
+                            if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                                if Self::compare_conflict_index_keys(
+                                    values, num_cols, explicit, a, b, spec, data,
+                                ) == Ordering::Equal
+                                {
+                                    has_dup = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !has_dup {
+                            c.phase = ConflictExecPhase::K0FetchMaxRowid {
+                                target_idx,
+                                seek_done: false,
+                            };
+                            return Ok(());
+                        }
+                    }
+                    c.target_order.clear();
+                }
+            }
+
+            // Path 2b: Explicit PK (`!any_auto_rowid`) targeting a secondary `UniqueIndex(target_idx)`.
+            let sorted_unique_target = if !any_auto_rowid {
+                match &data.policy {
+                    BulkConflictPolicy::DoNothing {
+                        target: Some(BulkConflictTarget::UniqueIndex(t)),
+                    }
+                    | BulkConflictPolicy::DoUpdate {
+                        target: BulkConflictTarget::UniqueIndex(t),
+                        ..
+                    } => Some(*t),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some(target_idx) = sorted_unique_target {
+                let spec = data.indices.get(target_idx).ok_or_else(|| {
+                    LimboError::InternalError("conflict target index out of bounds".into())
+                })?;
+                if c.target_order.capacity() < c.table_order.len() {
+                    c.target_order
+                        .try_reserve_exact(c.table_order.len())
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                }
+                for i in 0..c.table_order.len() {
+                    let Some(&r) = c.table_order.get(i) else {
+                        continue;
+                    };
+                    if self.index_key_has_null(r, spec, data) {
+                        let rid = c.explicit_rowids.get(r).and_then(|o| *o).unwrap_or(0);
+                        if let Some(slot) = self.rowids.get_mut(r) {
+                            *slot = rid;
+                        }
+                        c.fresh_rows.push(r);
+                        c.record_fresh_arrival(r, rid);
+                        c.total_changes = c.total_changes.checked_add(1).ok_or_else(|| {
+                            LimboError::InternalError("bulk upsert changes overflow".into())
+                        })?;
+                        c.table_ops.push(TableMergeOp::Fresh {
+                            rowid: rid,
+                            row_idx: r,
+                        });
+                        if let Some(null_vec) = c.deferred_unique_null_inserts.get_mut(target_idx) {
+                            null_vec.push(r);
+                        }
+                    } else {
+                        c.target_order.push(r);
+                    }
+                }
+                let values = &self.values;
+                let num_cols = self.num_cols;
+                let explicit = &c.explicit_rowids;
+                c.target_order.sort_unstable_by(|&a, &b| {
+                    Self::compare_conflict_index_keys(values, num_cols, explicit, a, b, spec, data)
+                        .then_with(|| a.cmp(&b))
+                });
+                let run_end =
+                    Self::index_run_end(&c.target_order, values, num_cols, explicit, 0, spec, data);
+                c.phase = ConflictExecPhase::SortedUniqueTargetIndex(SortedUniqueTargetPhase {
+                    target_idx,
+                    run_start: 0,
+                    run_end,
+                    step: UniqueTargetStep::Seek,
+                });
+                return Ok(());
+            }
+
+            // Path 3: Fused single-pass row-by-row (`OrIgnore` / catch-all `DoNothing` with
+            // secondary UNIQUE indexes, or any auto-rowid conflict batch).
+            // When `!any_auto_rowid` and catch-all suppress has zero intra-batch collisions across
+            // PK and all UNIQUE indexes, rows are mutually independent so sort by PK ASC for
+            // sequential table B-tree locality while still eliminating double-seeks.
+            if !any_auto_rowid
+                && matches!(
+                    data.policy,
+                    BulkConflictPolicy::OrIgnore | BulkConflictPolicy::DoNothing { target: None }
+                )
+            {
+                let explicit = &c.explicit_rowids;
+                c.table_order.sort_unstable_by(|&a, &b| {
+                    let ra = explicit.get(a).and_then(|o| *o).unwrap_or(0);
+                    let rb = explicit.get(b).and_then(|o| *o).unwrap_or(0);
+                    ra.cmp(&rb).then_with(|| a.cmp(&b))
+                });
+                let mut has_any_dup = false;
+                for pair in c.table_order.windows(2) {
+                    if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                        if explicit.get(a) == explicit.get(b) {
+                            has_any_dup = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_any_dup {
+                    let values = &self.values;
+                    let num_cols = self.num_cols;
+                    for &u_idx in &data.unique_indices {
+                        let Some(spec) = data.indices.get(u_idx) else {
+                            continue;
+                        };
+                        c.unique_work_order.clear();
+                        for &r in &c.table_order {
+                            if !self.index_key_has_null(r, spec, data) {
+                                c.unique_work_order.push(r);
+                            }
+                        }
+                        c.unique_work_order.sort_unstable_by(|&a, &b| {
+                            Self::compare_conflict_index_keys(
+                                values, num_cols, explicit, a, b, spec, data,
+                            )
+                            .then_with(|| a.cmp(&b))
+                        });
+                        for pair in c.unique_work_order.windows(2) {
+                            if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                                if Self::compare_conflict_index_keys(
+                                    values, num_cols, explicit, a, b, spec, data,
+                                ) == Ordering::Equal
+                                {
+                                    has_any_dup = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if has_any_dup {
+                            break;
+                        }
+                    }
+                }
+                if has_any_dup {
+                    // Restore arrival order when cross-constraint intra-batch collisions exist.
+                    c.table_order.sort_unstable();
+                }
+            }
+
+            c.phase = if any_auto_rowid {
+                ConflictExecPhase::RowByRowFetchMaxRowid { seek_done: false }
+            } else {
+                ConflictExecPhase::RowByRow {
+                    order_pos: 0,
+                    step: RowByRowStep::Start,
+                }
+            };
+            Ok(())
+        })();
+        self.conflict = Some(c);
+        res
+    }
+
+    fn pk_run_end(order: &[usize], explicit_rowids: &[Option<i64>], start: usize) -> usize {
+        if start >= order.len() {
+            return order.len();
+        }
+        let target_rid = order
+            .get(start)
+            .and_then(|&r| explicit_rowids.get(r))
+            .and_then(|o| *o);
+        let mut end = start.saturating_add(1);
+        while let Some(&r) = order.get(end) {
+            if explicit_rowids.get(r).and_then(|o| *o) != target_rid {
+                break;
+            }
+            end = end.saturating_add(1);
+        }
+        end
+    }
+
+    fn index_run_end(
+        order: &[usize],
+        values: &[Value],
+        num_cols: usize,
+        explicit_rowids: &[Option<i64>],
+        start: usize,
+        spec: &BulkIndexSpec,
+        data: &BulkInsertData,
+    ) -> usize {
+        let Some(&first) = order.get(start) else {
+            return order.len();
+        };
+        let mut end = start.saturating_add(1);
+        while let Some(&r) = order.get(end) {
+            if Self::compare_conflict_index_keys(
+                values,
+                num_cols,
+                explicit_rowids,
+                first,
+                r,
+                spec,
+                data,
+            ) != Ordering::Equal
+            {
+                break;
+            }
+            end = end.saturating_add(1);
+        }
+        end
+    }
+
+    #[inline(never)]
+    fn run_sorted_pk_table(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        run_start: usize,
+        run_end: usize,
+        step: PkRunStep,
+    ) -> Result<IOResult<()>> {
+        let order_len = self
+            .conflict
+            .as_ref()
+            .map(|c| c.table_order.len())
+            .unwrap_or(0);
+        if run_start >= order_len {
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = if !data.unique_indices.is_empty() {
+                    ConflictExecPhase::ApplyUntargetedUnique(UntargetedUniquePhase {
+                        u_pos: 0,
+                        entry_pos: 0,
+                        prepared: false,
+                        step: WriteStep::Seek,
+                        skip_target_idx: None,
+                    })
+                } else {
+                    ConflictExecPhase::PrepareSecondaryTail
+                };
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let (first_row, last_row, rowid, run_len) = {
+            let Some(c) = self.conflict.as_ref() else {
+                return Err(LimboError::InternalError(
+                    "conflict batch state missing".into(),
+                ));
+            };
+            let first = c.table_order.get(run_start).copied().ok_or_else(|| {
+                LimboError::InternalError("conflict table_order start out of bounds".into())
+            })?;
+            let last_idx = run_end.checked_sub(1).ok_or_else(|| {
+                LimboError::InternalError("conflict empty run_end underflow".into())
+            })?;
+            let last = c.table_order.get(last_idx).copied().ok_or_else(|| {
+                LimboError::InternalError("conflict table_order end out of bounds".into())
+            })?;
+            let rid = c
+                .explicit_rowids
+                .get(first)
+                .and_then(|o| *o)
+                .ok_or_else(|| {
+                    LimboError::InternalError("sorted PK path missing explicit rowid".into())
+                })?;
+            let len = run_end.saturating_sub(run_start);
+            (first, last, rid, len)
+        };
+
+        let advance_run = |this: &mut Self| {
+            if let Some(c) = this.conflict.as_mut() {
+                let next_end = Self::pk_run_end(&c.table_order, &c.explicit_rowids, run_end);
+                c.phase = ConflictExecPhase::SortedPkTable {
+                    run_start: run_end,
+                    run_end: next_end,
+                    step: PkRunStep::Seek,
+                };
+            }
+        };
+
+        // If an earlier error is already known and every row in this run arrives at or after it,
+        // skip the entire run without touching the B-tree.
+        if let Some(ref e) = self.earliest {
+            if first_row >= e.row_idx {
+                advance_run(self);
+                return Ok(IOResult::Done(()));
+            }
+        }
+
+        match step {
+            PkRunStep::Seek => {
+                let seek_res = {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    match cursor
+                        .as_btree_mut()
+                        .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true })?
+                    {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(res) => res,
+                    }
+                };
+                Self::record_table_seek(state);
+
+                if matches!(seek_res, SeekResult::Found) {
+                    match &data.policy {
+                        BulkConflictPolicy::OrIgnore | BulkConflictPolicy::DoNothing { .. } => {
+                            advance_run(self);
+                        }
+                        BulkConflictPolicy::OrReplacePk => {
+                            if self.earliest.is_some() {
+                                advance_run(self);
+                            } else if !data.indices.is_empty() {
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.phase = ConflictExecPhase::SortedPkTable {
+                                        run_start,
+                                        run_end,
+                                        step: PkRunStep::ReadExisting,
+                                    };
+                                }
+                            } else {
+                                self.build_table_record(last_row)?;
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.record_fresh_arrival(last_row, rowid);
+                                    let delta = i64::try_from(run_len).map_err(|_| {
+                                        LimboError::InternalError(
+                                            "bulk replace changes overflow".into(),
+                                        )
+                                    })?;
+                                    c.total_changes =
+                                        c.total_changes.checked_add(delta).ok_or_else(|| {
+                                            LimboError::InternalError(
+                                                "bulk replace changes overflow".into(),
+                                            )
+                                        })?;
+                                    c.phase = ConflictExecPhase::SortedPkTable {
+                                        run_start,
+                                        run_end,
+                                        step: PkRunStep::Insert,
+                                    };
+                                }
+                            }
+                        }
+                        BulkConflictPolicy::DoUpdate { .. } => {
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.phase = ConflictExecPhase::SortedPkTable {
+                                    run_start,
+                                    run_end,
+                                    step: PkRunStep::ReadExisting,
+                                };
+                            }
+                        }
+                        BulkConflictPolicy::Abort => {
+                            return Err(LimboError::InternalError(
+                                "Abort policy entered sorted PK conflict path".into(),
+                            ));
+                        }
+                    }
+                    return Ok(IOResult::Done(()));
+                }
+
+                // NotFound: fresh rowid!
+                match &data.policy {
+                    BulkConflictPolicy::OrIgnore | BulkConflictPolicy::DoNothing { .. } => {
+                        if let Some(slot) = self.rowids.get_mut(first_row) {
+                            *slot = rowid;
+                        }
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.fresh_rows.push(first_row);
+                            c.record_fresh_arrival(first_row, rowid);
+                            c.total_changes = c.total_changes.checked_add(1).ok_or_else(|| {
+                                LimboError::InternalError("bulk insert changes overflow".into())
+                            })?;
+                        }
+                        if self.earliest.is_none() {
+                            self.build_table_record(first_row)?;
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.phase = ConflictExecPhase::SortedPkTable {
+                                    run_start,
+                                    run_end,
+                                    step: PkRunStep::Insert,
+                                };
+                            }
+                        } else {
+                            advance_run(self);
+                        }
+                    }
+                    BulkConflictPolicy::OrReplacePk => {
+                        if let Some(slot) = self.rowids.get_mut(last_row) {
+                            *slot = rowid;
+                        }
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.fresh_rows.push(last_row);
+                            c.record_fresh_arrival(last_row, rowid);
+                            let delta = i64::try_from(run_len).map_err(|_| {
+                                LimboError::InternalError("bulk replace changes overflow".into())
+                            })?;
+                            c.total_changes =
+                                c.total_changes.checked_add(delta).ok_or_else(|| {
+                                    LimboError::InternalError(
+                                        "bulk replace changes overflow".into(),
+                                    )
+                                })?;
+                        }
+                        if self.earliest.is_none() {
+                            self.build_table_record(last_row)?;
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.phase = ConflictExecPhase::SortedPkTable {
+                                    run_start,
+                                    run_end,
+                                    step: PkRunStep::Insert,
+                                };
+                            }
+                        } else {
+                            advance_run(self);
+                        }
+                    }
+                    BulkConflictPolicy::DoUpdate {
+                        sets,
+                        affected_notnull_cols,
+                        affected_checks,
+                        ..
+                    } => {
+                        if let Some(slot) = self.rowids.get_mut(first_row) {
+                            *slot = rowid;
+                        }
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.fresh_rows.push(first_row);
+                            c.record_fresh_arrival(first_row, rowid);
+                        }
+                        if run_len == 1 {
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.total_changes =
+                                    c.total_changes.checked_add(1).ok_or_else(|| {
+                                        LimboError::InternalError(
+                                            "bulk upsert changes overflow".into(),
+                                        )
+                                    })?;
+                            }
+                            if self.earliest.is_none() {
+                                self.build_table_record(first_row)?;
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.phase = ConflictExecPhase::SortedPkTable {
+                                        run_start,
+                                        run_end,
+                                        step: PkRunStep::Insert,
+                                    };
+                                }
+                            } else {
+                                advance_run(self);
+                            }
+                        } else {
+                            let is_postgres = program.connection.dialect().name() == "postgres";
+                            let ignore_checks = program.connection.check_constraints_ignored();
+                            let digits = program.connection.fp_digits();
+                            let mut c = self.conflict.take().ok_or_else(|| {
+                                LimboError::InternalError("conflict batch state missing".into())
+                            })?;
+                            let mut eval_stack = std::mem::take(&mut self.check_stack);
+                            let fold_res = (|| -> Result<bool> {
+                                let base_slice = self.row_slice(first_row)?;
+                                c.scratch_old_vals.clear();
+                                c.scratch_old_vals.extend_from_slice(base_slice);
+                                let follow_start = run_start.checked_add(1).ok_or_else(|| {
+                                    LimboError::InternalError("conflict run_start overflow".into())
+                                })?;
+                                let follow_rows =
+                                    c.table_order.get(follow_start..run_end).ok_or_else(|| {
+                                        LimboError::InternalError(
+                                            "conflict follow_rows out of bounds".into(),
+                                        )
+                                    })?;
+                                let env = DoUpdateFoldEnv {
+                                    values: &self.values,
+                                    num_cols: self.num_cols,
+                                    explicit_rowids: &c.explicit_rowids,
+                                    current_rowid: rowid,
+                                    is_fresh_base: true,
+                                    is_postgres,
+                                    digits,
+                                    spec: DoUpdateSpecRef {
+                                        sets,
+                                        affected_notnull_cols,
+                                        affected_checks,
+                                        ignore_checks,
+                                    },
+                                    state,
+                                    data,
+                                };
+                                Self::fold_do_update_run(
+                                    &env,
+                                    follow_rows,
+                                    &mut eval_stack,
+                                    &mut c.scratch_old_vals,
+                                    &mut c.scratch_new_vals,
+                                    &mut self.earliest,
+                                )
+                            })();
+                            self.check_stack = eval_stack;
+                            self.conflict = Some(c);
+                            let ok = fold_res?;
+                            if ok && self.earliest.is_none() {
+                                // Write folded values back into `self.values[first_row]` in place
+                                // so secondary indexes & FKs read directly without cloning.
+                                let row_start =
+                                    first_row.checked_mul(self.num_cols).ok_or_else(|| {
+                                        LimboError::InternalError(
+                                            "bulk upsert row offset overflow".into(),
+                                        )
+                                    })?;
+                                let row_end =
+                                    row_start.checked_add(self.num_cols).ok_or_else(|| {
+                                        LimboError::InternalError(
+                                            "bulk upsert row end overflow".into(),
+                                        )
+                                    })?;
+                                if let (Some(dst), Some(c)) = (
+                                    self.values.get_mut(row_start..row_end),
+                                    self.conflict.as_mut(),
+                                ) {
+                                    for (d, s) in dst.iter_mut().zip(c.scratch_old_vals.drain(..)) {
+                                        *d = s;
+                                    }
+                                    let delta = i64::try_from(run_len).map_err(|_| {
+                                        LimboError::InternalError(
+                                            "bulk upsert changes overflow".into(),
+                                        )
+                                    })?;
+                                    c.total_changes =
+                                        c.total_changes.checked_add(delta).ok_or_else(|| {
+                                            LimboError::InternalError(
+                                                "bulk upsert changes overflow".into(),
+                                            )
+                                        })?;
+                                    c.phase = ConflictExecPhase::SortedPkTable {
+                                        run_start,
+                                        run_end,
+                                        step: PkRunStep::Insert,
+                                    };
+                                }
+                                self.build_table_record(first_row)?;
+                            } else {
+                                advance_run(self);
+                            }
+                        }
+                    }
+                    BulkConflictPolicy::Abort => {
+                        return Err(LimboError::InternalError(
+                            "Abort policy entered sorted PK conflict path".into(),
+                        ));
+                    }
+                }
+                Ok(IOResult::Done(()))
+            }
+            PkRunStep::ReadExisting => {
+                let digits = program.connection.fp_digits();
+                let mut c = self.conflict.take().ok_or_else(|| {
+                    LimboError::InternalError("conflict batch state missing".into())
+                })?;
+                let read_res: Result<IOResult<()>> = (|| {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|cur| cur.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    let maybe_rec = match cursor.as_btree_mut().record()? {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(r) => r,
+                    };
+                    let Some(rec) = maybe_rec else {
+                        return Err(LimboError::Corrupt(
+                            "bulk upsert found table rowid without payload record".into(),
+                        ));
+                    };
+                    Self::materialize_disk_row_into(rec, data, digits, &mut c.scratch_old_vals)?;
+                    Ok(IOResult::Done(()))
+                })();
+                match read_res {
+                    Ok(IOResult::IO(io)) => {
+                        self.conflict = Some(c);
+                        return Ok(IOResult::IO(io));
+                    }
+                    Err(e) => {
+                        self.conflict = Some(c);
+                        return Err(e);
+                    }
+                    Ok(IOResult::Done(())) => {}
+                }
+
+                match &data.policy {
+                    BulkConflictPolicy::OrReplacePk => {
+                        let live_vals = self.row_slice(last_row)?.to_vec();
+                        let old_vals = std::mem::take(&mut c.scratch_old_vals);
+                        c.updated_disk_rows.push(UpdatedDiskRow {
+                            rowid,
+                            old_values: old_vals,
+                            live_values: live_vals,
+                        });
+                        c.record_fresh_arrival(last_row, rowid);
+                        let delta = i64::try_from(run_len).map_err(|_| {
+                            LimboError::InternalError("bulk replace changes overflow".into())
+                        })?;
+                        c.total_changes = c.total_changes.checked_add(delta).ok_or_else(|| {
+                            LimboError::InternalError("bulk replace changes overflow".into())
+                        })?;
+                        c.phase = ConflictExecPhase::SortedPkTable {
+                            run_start,
+                            run_end,
+                            step: PkRunStep::Insert,
+                        };
+                        self.conflict = Some(c);
+                        self.build_table_record(last_row)?;
+                    }
+                    BulkConflictPolicy::DoUpdate {
+                        sets,
+                        affected_notnull_cols,
+                        affected_non_unique_indices,
+                        affected_checks,
+                        affected_immediate_fks,
+                        ..
+                    } => {
+                        let is_postgres = program.connection.dialect().name() == "postgres";
+                        let ignore_checks = program.connection.check_constraints_ignored();
+                        let needs_tracking = !affected_non_unique_indices.is_empty()
+                            || (program.connection.foreign_keys_enabled()
+                                && !affected_immediate_fks.is_empty());
+                        if needs_tracking {
+                            c.scratch_orig_old_vals.clear();
+                            c.scratch_orig_old_vals
+                                .extend_from_slice(&c.scratch_old_vals);
+                        }
+                        let mut eval_stack = std::mem::take(&mut self.check_stack);
+                        let fold_res = (|| -> Result<bool> {
+                            let run_rows =
+                                c.table_order.get(run_start..run_end).ok_or_else(|| {
+                                    LimboError::InternalError(
+                                        "conflict run_rows out of bounds".into(),
+                                    )
+                                })?;
+                            let env = DoUpdateFoldEnv {
+                                values: &self.values,
+                                num_cols: self.num_cols,
+                                explicit_rowids: &c.explicit_rowids,
+                                current_rowid: rowid,
+                                is_fresh_base: false,
+                                is_postgres,
+                                digits,
+                                spec: DoUpdateSpecRef {
+                                    sets,
+                                    affected_notnull_cols,
+                                    affected_checks,
+                                    ignore_checks,
+                                },
+                                state,
+                                data,
+                            };
+                            Self::fold_do_update_run(
+                                &env,
+                                run_rows,
+                                &mut eval_stack,
+                                &mut c.scratch_old_vals,
+                                &mut c.scratch_new_vals,
+                                &mut self.earliest,
+                            )
+                        })();
+                        self.check_stack = eval_stack;
+                        let ok = match fold_res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.conflict = Some(c);
+                                return Err(e);
+                            }
+                        };
+                        if ok && self.earliest.is_none() {
+                            self.build_slice_table_record(&c.scratch_old_vals)?;
+                            if needs_tracking {
+                                let old_vals = std::mem::take(&mut c.scratch_orig_old_vals);
+                                let live_vals = std::mem::take(&mut c.scratch_old_vals);
+                                c.updated_disk_rows.push(UpdatedDiskRow {
+                                    rowid,
+                                    old_values: old_vals,
+                                    live_values: live_vals,
+                                });
+                            }
+                            let delta = i64::try_from(run_len).map_err(|_| {
+                                LimboError::InternalError("bulk upsert changes overflow".into())
+                            })?;
+                            c.total_changes =
+                                c.total_changes.checked_add(delta).ok_or_else(|| {
+                                    LimboError::InternalError("bulk upsert changes overflow".into())
+                                })?;
+                            c.phase = ConflictExecPhase::SortedPkTable {
+                                run_start,
+                                run_end,
+                                step: PkRunStep::Insert,
+                            };
+                            self.conflict = Some(c);
+                        } else {
+                            self.conflict = Some(c);
+                            advance_run(self);
+                        }
+                    }
+                    _ => {
+                        self.conflict = Some(c);
+                        advance_run(self);
+                    }
+                }
+                Ok(IOResult::Done(()))
+            }
+            PkRunStep::Insert => {
+                let Register::Record(ref record) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "bulk upsert expected serialized table record".into(),
+                    ));
+                };
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(data.table_cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert table cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor
+                    .as_btree_mut()
+                    .insert(&BTreeKey::new_table_rowid(rowid, Some(record)))?
+                {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+                advance_run(self);
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_k0_fetch_max_rowid(
+        &mut self,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        target_idx: usize,
+        seek_done: bool,
+    ) -> Result<IOResult<()>> {
+        let cursor_slot = state
+            .cursors
+            .get_mut(data.table_cursor_id)
+            .and_then(|c| c.as_mut());
+        let Some(cursor) = cursor_slot else {
+            return Err(LimboError::InternalError(
+                "bulk insert table cursor missing".into(),
+            ));
+        };
+        if !seek_done {
+            if let IOResult::IO(io) = cursor.as_btree_mut().seek_to_last()? {
+                return Ok(IOResult::IO(io));
+            }
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::K0FetchMaxRowid {
+                    target_idx,
+                    seek_done: true,
+                };
+            }
+            return Ok(IOResult::Done(()));
+        }
+        let current_max = match cursor.as_btree_mut().rowid()? {
+            IOResult::IO(io) => return Ok(IOResult::IO(io)),
+            IOResult::Done(m) => m,
+        };
+        self.running_max = current_max;
+        let base_max = current_max.unwrap_or(0);
+        let active_i64 = i64::try_from(self.active_len).ok();
+        let fits_sequential = active_i64.and_then(|n| base_max.checked_add(n)).is_some();
+        if let Some(c) = self.conflict.as_mut() {
+            if fits_sequential {
+                c.k0_base_max = base_max;
+                c.k0_hit_count = 0;
+                c.k0_optimistic_prefix = 0;
+                c.phase = ConflictExecPhase::K0ProbeOrInsertTarget {
+                    target_idx,
+                    pos: 0,
+                    step: UniqueTargetStep::Seek,
+                };
+            } else {
+                // `i64::MAX` boundary: fall back to arrival-order random rowid allocation.
+                c.phase = ConflictExecPhase::RowByRow {
+                    order_pos: 0,
+                    step: RowByRowStep::Start,
+                };
+            }
+        }
+        Ok(IOResult::Done(()))
+    }
+
+    #[inline(never)]
+    fn run_k0_probe_or_insert_target(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        target_idx: usize,
+        pos: usize,
+        step: UniqueTargetStep,
+    ) -> Result<IOResult<()>> {
+        let Some(spec) = data.indices.get(target_idx) else {
+            return Err(LimboError::InternalError(
+                "K0 target index out of bounds".into(),
+            ));
+        };
+        let target_len = self
+            .conflict
+            .as_ref()
+            .map(|c| c.target_order.len())
+            .unwrap_or(0);
+        if pos >= target_len {
+            let active_len = self.active_len;
+            let Some(c) = self.conflict.as_mut() else {
+                return Err(LimboError::InternalError(
+                    "conflict batch state missing".into(),
+                ));
+            };
+            if c.k0_hit_count == 0 {
+                // 0%-conflict steady state: every row is already inserted into `target_idx` with
+                // exact arrival-order rowid `base_max + 1 + row_idx`!
+                for r in 0..active_len {
+                    let delta = i64::try_from(r)
+                        .ok()
+                        .and_then(|d| d.checked_add(1))
+                        .and_then(|d| c.k0_base_max.checked_add(d))
+                        .ok_or_else(|| LimboError::InternalError("K0 rowid overflow".into()))?;
+                    if let Some(slot) = self.rowids.get_mut(r) {
+                        *slot = delta;
+                    }
+                    c.fresh_rows.push(r);
+                }
+                if let Some(last_idx) = active_len.checked_sub(1) {
+                    if let Some(&last_rid) = self.rowids.get(last_idx) {
+                        c.record_fresh_arrival(last_idx, last_rid);
+                        self.running_max = Some(last_rid);
+                    }
+                }
+                c.total_changes = i64::try_from(active_len).map_err(|_| {
+                    LimboError::InternalError("bulk upsert changes overflow".into())
+                })?;
+                c.phase = ConflictExecPhase::K0ApplyTableZeroConflict {
+                    row_idx: 0,
+                    step: WriteStep::Seek,
+                };
+                return Ok(IOResult::Done(()));
+            }
+
+            // At least one disk conflict occurred: compute exact arrival-order rowids for fresh
+            // rows, schedule minimal fixups for shifted optimistic prefix entries, and build the
+            // merged sorted table plan.
+            let is_do_update = matches!(data.policy, BulkConflictPolicy::DoUpdate { .. });
+            let mut running = c.k0_base_max;
+            for r in 0..active_len {
+                if c.k0_row_disk_hit.get(r).and_then(|o| *o).is_none() {
+                    running = running.checked_add(1).ok_or_else(|| {
+                        LimboError::InternalError("K0 final rowid overflow".into())
+                    })?;
+                    if let Some(slot) = self.rowids.get_mut(r) {
+                        *slot = running;
+                    }
+                    c.fresh_rows.push(r);
+                    c.record_fresh_arrival(r, running);
+                    c.total_changes = c.total_changes.checked_add(1).ok_or_else(|| {
+                        LimboError::InternalError("bulk upsert changes overflow".into())
+                    })?;
+                    c.table_ops.push(TableMergeOp::Fresh {
+                        rowid: running,
+                        row_idx: r,
+                    });
+                }
+            }
+            self.running_max = Some(running);
+
+            if is_do_update {
+                for (t_pos, &r) in c.target_order.iter().enumerate() {
+                    if let Some(existing_rid) = c.k0_row_disk_hit.get(r).and_then(|o| *o) {
+                        let next_t = t_pos.checked_add(1).ok_or_else(|| {
+                            LimboError::InternalError("K0 target pos overflow".into())
+                        })?;
+                        c.table_ops.push(TableMergeOp::DiskUpdateRun {
+                            rowid: existing_rid,
+                            run_start: t_pos,
+                            run_end: next_t,
+                            first_row_idx: r,
+                        });
+                    }
+                }
+            }
+            c.table_ops.sort_unstable_by_key(TableMergeOp::sort_key);
+
+            let prefix = c.k0_optimistic_prefix;
+            for &r in c.target_order.iter().take(prefix) {
+                let tentative = i64::try_from(r)
+                    .ok()
+                    .and_then(|d| d.checked_add(1))
+                    .and_then(|d| c.k0_base_max.checked_add(d))
+                    .ok_or_else(|| {
+                        LimboError::InternalError("K0 tentative rowid overflow".into())
+                    })?;
+                let final_rid = self.rowids.get(r).copied().unwrap_or(0);
+                if final_rid != tentative {
+                    c.k0_fixup_deletes.push((r, tentative));
+                    c.k0_fixup_inserts.push(r);
+                }
+            }
+            for &r in c.target_order.iter().skip(prefix) {
+                if c.k0_row_disk_hit.get(r).and_then(|o| *o).is_none() {
+                    c.k0_fixup_inserts.push(r);
+                }
+            }
+
+            c.phase = if !c.k0_fixup_deletes.is_empty() {
+                ConflictExecPhase::K0FixupTargetDelete {
+                    target_idx,
+                    pos: 0,
+                    step: DeleteStep::Seek,
+                }
+            } else if !c.k0_fixup_inserts.is_empty() {
+                ConflictExecPhase::K0FixupTargetInsert {
+                    target_idx,
+                    pos: 0,
+                    step: WriteStep::Seek,
+                }
+            } else {
+                ConflictExecPhase::SortedMergedTable(SortedMergedTablePhase {
+                    op_pos: 0,
+                    step: TableMergeStep::Seek,
+                    skip_pk_conflict_check: true,
+                    skip_target_idx: Some(target_idx),
+                })
+            };
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let (row_idx, hit_count, base_max) = {
+            let Some(c) = self.conflict.as_ref() else {
+                return Err(LimboError::InternalError(
+                    "conflict batch state missing".into(),
+                ));
+            };
+            let r =
+                c.target_order.get(pos).copied().ok_or_else(|| {
+                    LimboError::InternalError("K0 target_order out of bounds".into())
+                })?;
+            (r, c.k0_hit_count, c.k0_base_max)
+        };
+
+        match step {
+            UniqueTargetStep::Seek => {
+                if self.index_seek_step == IndexSeekStep::Seek {
+                    self.build_conflict_probe_record(row_idx, None, spec, data)?;
+                }
+                let found = match self.seek_index_eq_record(state, spec.cursor_id, true)? {
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                    IOResult::Done(found) => found,
+                };
+                if found {
+                    if let Some(c) = self.conflict.as_mut() {
+                        if c.k0_hit_count == 0 {
+                            c.k0_optimistic_prefix = pos;
+                            c.k0_row_disk_hit.clear();
+                            c.k0_row_disk_hit
+                                .try_reserve(self.active_len)
+                                .map_err(|_| LimboError::OutOfMemory)?;
+                            c.k0_row_disk_hit.resize(self.active_len, None);
+                        }
+                        c.k0_hit_count = c.k0_hit_count.saturating_add(1);
+                        if matches!(data.policy, BulkConflictPolicy::DoUpdate { .. }) {
+                            c.phase = ConflictExecPhase::K0ProbeOrInsertTarget {
+                                target_idx,
+                                pos,
+                                step: UniqueTargetStep::ReadRowid,
+                            };
+                            return Ok(IOResult::Done(()));
+                        }
+                        if let Some(slot) = c.k0_row_disk_hit.get_mut(row_idx) {
+                            *slot = Some(0);
+                        }
+                        let next_pos = pos
+                            .checked_add(1)
+                            .ok_or_else(|| LimboError::InternalError("K0 pos overflow".into()))?;
+                        c.phase = ConflictExecPhase::K0ProbeOrInsertTarget {
+                            target_idx,
+                            pos: next_pos,
+                            step: UniqueTargetStep::Seek,
+                        };
+                    }
+                    return Ok(IOResult::Done(()));
+                }
+
+                // NotFound: if zero conflicts so far, insert directly at the positioned cursor!
+                if hit_count == 0 {
+                    let tentative_rid = i64::try_from(row_idx)
+                        .ok()
+                        .and_then(|d| d.checked_add(1))
+                        .and_then(|d| base_max.checked_add(d))
+                        .ok_or_else(|| LimboError::InternalError("K0 rowid overflow".into()))?;
+                    self.build_index_record_with_rowid(row_idx, tentative_rid, spec, data)?;
+                    if let Some(c) = self.conflict.as_mut() {
+                        c.phase = ConflictExecPhase::K0ProbeOrInsertTarget {
+                            target_idx,
+                            pos,
+                            step: UniqueTargetStep::Insert,
+                        };
+                    }
+                } else if let Some(c) = self.conflict.as_mut() {
+                    let next_pos = pos
+                        .checked_add(1)
+                        .ok_or_else(|| LimboError::InternalError("K0 pos overflow".into()))?;
+                    c.phase = ConflictExecPhase::K0ProbeOrInsertTarget {
+                        target_idx,
+                        pos: next_pos,
+                        step: UniqueTargetStep::Seek,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            UniqueTargetStep::ReadRowid => {
+                let existing_rid = {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(spec.cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert index cursor missing".into(),
+                        ));
+                    };
+                    let maybe_rid = match cursor.as_btree_mut().rowid()? {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(r) => r,
+                    };
+                    maybe_rid.ok_or_else(|| {
+                        LimboError::Corrupt("bulk upsert matched index entry without rowid".into())
+                    })?
+                };
+                if let Some(c) = self.conflict.as_mut() {
+                    if let Some(slot) = c.k0_row_disk_hit.get_mut(row_idx) {
+                        *slot = Some(existing_rid);
+                    }
+                    let next_pos = pos
+                        .checked_add(1)
+                        .ok_or_else(|| LimboError::InternalError("K0 pos overflow".into()))?;
+                    c.phase = ConflictExecPhase::K0ProbeOrInsertTarget {
+                        target_idx,
+                        pos: next_pos,
+                        step: UniqueTargetStep::Seek,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            UniqueTargetStep::Insert => {
+                let Register::Record(ref rec) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "K0 expected serialized index record".into(),
+                    ));
+                };
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(spec.cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert index cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor
+                    .as_btree_mut()
+                    .insert(&BTreeKey::new_index_key(rec.as_record_ref()))?
+                {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+                let next_pos = pos
+                    .checked_add(1)
+                    .ok_or_else(|| LimboError::InternalError("K0 pos overflow".into()))?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::K0ProbeOrInsertTarget {
+                        target_idx,
+                        pos: next_pos,
+                        step: UniqueTargetStep::Seek,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_k0_fixup_target_delete(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        target_idx: usize,
+        pos: usize,
+        step: DeleteStep,
+    ) -> Result<IOResult<()>> {
+        let Some(spec) = data.indices.get(target_idx) else {
+            return Err(LimboError::InternalError(
+                "K0 fixup index out of bounds".into(),
+            ));
+        };
+        let del_len = self
+            .conflict
+            .as_ref()
+            .map(|c| c.k0_fixup_deletes.len())
+            .unwrap_or(0);
+        if pos >= del_len {
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = if !c.k0_fixup_inserts.is_empty() {
+                    ConflictExecPhase::K0FixupTargetInsert {
+                        target_idx,
+                        pos: 0,
+                        step: WriteStep::Seek,
+                    }
+                } else {
+                    ConflictExecPhase::SortedMergedTable(SortedMergedTablePhase {
+                        op_pos: 0,
+                        step: TableMergeStep::Seek,
+                        skip_pk_conflict_check: true,
+                        skip_target_idx: Some(target_idx),
+                    })
+                };
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let (row_idx, old_rid) = self
+            .conflict
+            .as_ref()
+            .and_then(|c| c.k0_fixup_deletes.get(pos).copied())
+            .ok_or_else(|| LimboError::InternalError("K0 fixup_deletes out of bounds".into()))?;
+
+        match step {
+            DeleteStep::Seek => {
+                if self.index_seek_step == IndexSeekStep::Seek {
+                    self.build_index_record_with_rowid(row_idx, old_rid, spec, data)?;
+                }
+                let found = match self.seek_index_eq_record(state, spec.cursor_id, false)? {
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                    IOResult::Done(found) => found,
+                };
+                if !found {
+                    return Err(LimboError::Corrupt(
+                        "K0 fixup delete: optimistic index entry missing".into(),
+                    ));
+                }
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::K0FixupTargetDelete {
+                        target_idx,
+                        pos,
+                        step: DeleteStep::Delete,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            DeleteStep::Delete => {
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(spec.cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert index cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor.as_btree_mut().delete()? {
+                    return Ok(IOResult::IO(io));
+                }
+                let next_pos = pos
+                    .checked_add(1)
+                    .ok_or_else(|| LimboError::InternalError("K0 fixup pos overflow".into()))?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::K0FixupTargetDelete {
+                        target_idx,
+                        pos: next_pos,
+                        step: DeleteStep::Seek,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_k0_fixup_target_insert(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        target_idx: usize,
+        pos: usize,
+        step: WriteStep,
+    ) -> Result<IOResult<()>> {
+        let Some(spec) = data.indices.get(target_idx) else {
+            return Err(LimboError::InternalError(
+                "K0 fixup index out of bounds".into(),
+            ));
+        };
+        let ins_len = self
+            .conflict
+            .as_ref()
+            .map(|c| c.k0_fixup_inserts.len())
+            .unwrap_or(0);
+        if pos >= ins_len {
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::SortedMergedTable(SortedMergedTablePhase {
+                    op_pos: 0,
+                    step: TableMergeStep::Seek,
+                    skip_pk_conflict_check: true,
+                    skip_target_idx: Some(target_idx),
+                });
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let row_idx = self
+            .conflict
+            .as_ref()
+            .and_then(|c| c.k0_fixup_inserts.get(pos).copied())
+            .ok_or_else(|| LimboError::InternalError("K0 fixup_inserts out of bounds".into()))?;
+        let rowid = self
+            .rowids
+            .get(row_idx)
+            .copied()
+            .ok_or_else(|| LimboError::InternalError("K0 rowid missing".into()))?;
+
+        match step {
+            WriteStep::Seek => {
+                self.build_index_record_with_rowid(row_idx, rowid, spec, data)?;
+                let Register::Record(ref rec) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "K0 expected index record for fixup insert".into(),
+                    ));
+                };
+                {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(spec.cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert index cursor missing".into(),
+                        ));
+                    };
+                    if let IOResult::IO(io) = cursor.as_btree_mut().seek(
+                        SeekKey::IndexKey(rec.as_record_ref()),
+                        SeekOp::GE { eq_only: true },
+                    )? {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                Self::record_index_seek(state);
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::K0FixupTargetInsert {
+                        target_idx,
+                        pos,
+                        step: WriteStep::Insert,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            WriteStep::Insert => {
+                let Register::Record(ref rec) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "K0 expected index record for fixup insert".into(),
+                    ));
+                };
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(spec.cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert index cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor
+                    .as_btree_mut()
+                    .insert(&BTreeKey::new_index_key(rec.as_record_ref()))?
+                {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+                let next_pos = pos
+                    .checked_add(1)
+                    .ok_or_else(|| LimboError::InternalError("K0 fixup pos overflow".into()))?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::K0FixupTargetInsert {
+                        target_idx,
+                        pos: next_pos,
+                        step: WriteStep::Seek,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_k0_apply_table_zero_conflict(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        row_idx: usize,
+        step: WriteStep,
+    ) -> Result<IOResult<()>> {
+        if row_idx >= self.active_len {
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::PrepareSecondaryTail;
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let rowid = self
+            .rowids
+            .get(row_idx)
+            .copied()
+            .ok_or_else(|| LimboError::InternalError("K0 table rowid missing".into()))?;
+
+        match step {
+            WriteStep::Seek => {
+                {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    if let IOResult::IO(io) = cursor
+                        .as_btree_mut()
+                        .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true })?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                Self::record_table_seek(state);
+                self.build_table_record(row_idx)?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::K0ApplyTableZeroConflict {
+                        row_idx,
+                        step: WriteStep::Insert,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            WriteStep::Insert => {
+                let Register::Record(ref record) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "K0 expected serialized table record".into(),
+                    ));
+                };
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(data.table_cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert table cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor
+                    .as_btree_mut()
+                    .insert(&BTreeKey::new_table_rowid(rowid, Some(record)))?
+                {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+                let next_row = row_idx
+                    .checked_add(1)
+                    .ok_or_else(|| LimboError::InternalError("K0 row_idx overflow".into()))?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::K0ApplyTableZeroConflict {
+                        row_idx: next_row,
+                        step: WriteStep::Seek,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_sorted_unique_target_index(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        p: SortedUniqueTargetPhase,
+    ) -> Result<IOResult<()>> {
+        let SortedUniqueTargetPhase {
+            target_idx,
+            run_start,
+            run_end,
+            step,
+        } = p;
+        let Some(spec) = data.indices.get(target_idx) else {
+            return Err(LimboError::InternalError(
+                "conflict target index out of bounds".into(),
+            ));
+        };
+        let target_len = self
+            .conflict
+            .as_ref()
+            .map(|c| c.target_order.len())
+            .unwrap_or(0);
+        if run_start >= target_len {
+            if let Some(c) = self.conflict.as_mut() {
+                c.table_ops.sort_unstable_by_key(TableMergeOp::sort_key);
+                c.prev_fresh_table_rowid = None;
+                c.phase = ConflictExecPhase::SortedMergedTable(SortedMergedTablePhase {
+                    op_pos: 0,
+                    step: TableMergeStep::Seek,
+                    skip_pk_conflict_check: false,
+                    skip_target_idx: Some(target_idx),
+                });
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let (first_row, first_rid, run_len) = {
+            let Some(c) = self.conflict.as_ref() else {
+                return Err(LimboError::InternalError(
+                    "conflict batch state missing".into(),
+                ));
+            };
+            let first = c.target_order.get(run_start).copied().ok_or_else(|| {
+                LimboError::InternalError("conflict target_order start out of bounds".into())
+            })?;
+            let rid = c
+                .explicit_rowids
+                .get(first)
+                .and_then(|o| *o)
+                .ok_or_else(|| {
+                    LimboError::InternalError("sorted unique target missing explicit rowid".into())
+                })?;
+            let len = run_end.saturating_sub(run_start);
+            (first, rid, len)
+        };
+
+        let advance_run = |this: &mut Self| {
+            let values = &this.values;
+            let num_cols = this.num_cols;
+            if let Some(c) = this.conflict.as_mut() {
+                let next_end = Self::index_run_end(
+                    &c.target_order,
+                    values,
+                    num_cols,
+                    &c.explicit_rowids,
+                    run_end,
+                    spec,
+                    data,
+                );
+                c.phase = ConflictExecPhase::SortedUniqueTargetIndex(SortedUniqueTargetPhase {
+                    target_idx,
+                    run_start: run_end,
+                    run_end: next_end,
+                    step: UniqueTargetStep::Seek,
+                });
+            }
+        };
+
+        if let Some(ref e) = self.earliest {
+            if first_row >= e.row_idx {
+                advance_run(self);
+                return Ok(IOResult::Done(()));
+            }
+        }
+
+        match step {
+            UniqueTargetStep::Seek => {
+                if self.index_seek_step == IndexSeekStep::Seek {
+                    self.build_conflict_probe_record(first_row, Some(first_rid), spec, data)?;
+                }
+                let found = match self.seek_index_eq_record(state, spec.cursor_id, true)? {
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                    IOResult::Done(found) => found,
+                };
+                if found {
+                    if matches!(data.policy, BulkConflictPolicy::DoUpdate { .. }) {
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.phase = ConflictExecPhase::SortedUniqueTargetIndex(
+                                SortedUniqueTargetPhase {
+                                    target_idx,
+                                    run_start,
+                                    run_end,
+                                    step: UniqueTargetStep::ReadRowid,
+                                },
+                            );
+                        }
+                    } else {
+                        advance_run(self);
+                    }
+                    return Ok(IOResult::Done(()));
+                }
+
+                // NotFound: `first_row` is fresh on `target_idx`.
+                if let Some(slot) = self.rowids.get_mut(first_row) {
+                    *slot = first_rid;
+                }
+                if let Some(c) = self.conflict.as_mut() {
+                    c.fresh_rows.push(first_row);
+                    c.record_fresh_arrival(first_row, first_rid);
+                    c.table_ops.push(TableMergeOp::Fresh {
+                        rowid: first_rid,
+                        row_idx: first_row,
+                    });
+                }
+
+                match &data.policy {
+                    BulkConflictPolicy::DoNothing { .. } => {
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.total_changes = c.total_changes.checked_add(1).ok_or_else(|| {
+                                LimboError::InternalError("bulk insert changes overflow".into())
+                            })?;
+                        }
+                        if self.earliest.is_none() {
+                            self.build_index_record_with_rowid(first_row, first_rid, spec, data)?;
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.phase = ConflictExecPhase::SortedUniqueTargetIndex(
+                                    SortedUniqueTargetPhase {
+                                        target_idx,
+                                        run_start,
+                                        run_end,
+                                        step: UniqueTargetStep::Insert,
+                                    },
+                                );
+                            }
+                        } else {
+                            advance_run(self);
+                        }
+                    }
+                    BulkConflictPolicy::DoUpdate {
+                        sets,
+                        affected_notnull_cols,
+                        affected_checks,
+                        ..
+                    } => {
+                        if run_len == 1 {
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.total_changes =
+                                    c.total_changes.checked_add(1).ok_or_else(|| {
+                                        LimboError::InternalError(
+                                            "bulk upsert changes overflow".into(),
+                                        )
+                                    })?;
+                            }
+                            if self.earliest.is_none() {
+                                self.build_index_record_with_rowid(
+                                    first_row, first_rid, spec, data,
+                                )?;
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.phase = ConflictExecPhase::SortedUniqueTargetIndex(
+                                        SortedUniqueTargetPhase {
+                                            target_idx,
+                                            run_start,
+                                            run_end,
+                                            step: UniqueTargetStep::Insert,
+                                        },
+                                    );
+                                }
+                            } else {
+                                advance_run(self);
+                            }
+                        } else {
+                            let is_postgres = program.connection.dialect().name() == "postgres";
+                            let ignore_checks = program.connection.check_constraints_ignored();
+                            let digits = program.connection.fp_digits();
+                            let mut c = self.conflict.take().ok_or_else(|| {
+                                LimboError::InternalError("conflict batch state missing".into())
+                            })?;
+                            let mut eval_stack = std::mem::take(&mut self.check_stack);
+                            let fold_res = (|| -> Result<bool> {
+                                let base_slice = self.row_slice(first_row)?;
+                                c.scratch_old_vals.clear();
+                                c.scratch_old_vals.extend_from_slice(base_slice);
+                                let follow_start = run_start.checked_add(1).ok_or_else(|| {
+                                    LimboError::InternalError("conflict run_start overflow".into())
+                                })?;
+                                let follow_rows =
+                                    c.target_order.get(follow_start..run_end).ok_or_else(|| {
+                                        LimboError::InternalError(
+                                            "conflict target follow_rows out of bounds".into(),
+                                        )
+                                    })?;
+                                let env = DoUpdateFoldEnv {
+                                    values: &self.values,
+                                    num_cols: self.num_cols,
+                                    explicit_rowids: &c.explicit_rowids,
+                                    current_rowid: first_rid,
+                                    is_fresh_base: true,
+                                    is_postgres,
+                                    digits,
+                                    spec: DoUpdateSpecRef {
+                                        sets,
+                                        affected_notnull_cols,
+                                        affected_checks,
+                                        ignore_checks,
+                                    },
+                                    state,
+                                    data,
+                                };
+                                Self::fold_do_update_run(
+                                    &env,
+                                    follow_rows,
+                                    &mut eval_stack,
+                                    &mut c.scratch_old_vals,
+                                    &mut c.scratch_new_vals,
+                                    &mut self.earliest,
+                                )
+                            })();
+                            self.check_stack = eval_stack;
+                            self.conflict = Some(c);
+                            let ok = fold_res?;
+                            if ok && self.earliest.is_none() {
+                                let row_start =
+                                    first_row.checked_mul(self.num_cols).ok_or_else(|| {
+                                        LimboError::InternalError(
+                                            "bulk upsert row offset overflow".into(),
+                                        )
+                                    })?;
+                                let row_end =
+                                    row_start.checked_add(self.num_cols).ok_or_else(|| {
+                                        LimboError::InternalError(
+                                            "bulk upsert row end overflow".into(),
+                                        )
+                                    })?;
+                                if let (Some(dst), Some(c)) = (
+                                    self.values.get_mut(row_start..row_end),
+                                    self.conflict.as_mut(),
+                                ) {
+                                    for (d, s) in dst.iter_mut().zip(c.scratch_old_vals.drain(..)) {
+                                        *d = s;
+                                    }
+                                    let delta = i64::try_from(run_len).map_err(|_| {
+                                        LimboError::InternalError(
+                                            "bulk upsert changes overflow".into(),
+                                        )
+                                    })?;
+                                    c.total_changes =
+                                        c.total_changes.checked_add(delta).ok_or_else(|| {
+                                            LimboError::InternalError(
+                                                "bulk upsert changes overflow".into(),
+                                            )
+                                        })?;
+                                    c.phase = ConflictExecPhase::SortedUniqueTargetIndex(
+                                        SortedUniqueTargetPhase {
+                                            target_idx,
+                                            run_start,
+                                            run_end,
+                                            step: UniqueTargetStep::Insert,
+                                        },
+                                    );
+                                }
+                                self.build_index_record_with_rowid(
+                                    first_row, first_rid, spec, data,
+                                )?;
+                            } else {
+                                advance_run(self);
+                            }
+                        }
+                    }
+                    _ => advance_run(self),
+                }
+                Ok(IOResult::Done(()))
+            }
+            UniqueTargetStep::ReadRowid => {
+                let existing_rid = {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(spec.cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert index cursor missing".into(),
+                        ));
+                    };
+                    let maybe_rid = match cursor.as_btree_mut().rowid()? {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(r) => r,
+                    };
+                    maybe_rid.ok_or_else(|| {
+                        LimboError::Corrupt("bulk upsert matched index entry without rowid".into())
+                    })?
+                };
+                if let Some(c) = self.conflict.as_mut() {
+                    c.table_ops.push(TableMergeOp::DiskUpdateRun {
+                        rowid: existing_rid,
+                        run_start,
+                        run_end,
+                        first_row_idx: first_row,
+                    });
+                }
+                advance_run(self);
+                Ok(IOResult::Done(()))
+            }
+            UniqueTargetStep::Insert => {
+                let Register::Record(ref rec) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "bulk upsert expected index record for target insert".into(),
+                    ));
+                };
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(spec.cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert index cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor
+                    .as_btree_mut()
+                    .insert(&BTreeKey::new_index_key(rec.as_record_ref()))?
+                {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+                advance_run(self);
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_sorted_merged_table(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        p: SortedMergedTablePhase,
+    ) -> Result<IOResult<()>> {
+        let SortedMergedTablePhase {
+            op_pos,
+            step,
+            skip_pk_conflict_check,
+            skip_target_idx,
+        } = p;
+        let ops_len = self
+            .conflict
+            .as_ref()
+            .map(|c| c.table_ops.len())
+            .unwrap_or(0);
+        if op_pos >= ops_len {
+            let has_other_unique = data
+                .unique_indices
+                .iter()
+                .any(|&u| Some(u) != skip_target_idx);
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = if has_other_unique {
+                    ConflictExecPhase::ApplyUntargetedUnique(UntargetedUniquePhase {
+                        u_pos: 0,
+                        entry_pos: 0,
+                        prepared: false,
+                        step: WriteStep::Seek,
+                        skip_target_idx,
+                    })
+                } else {
+                    ConflictExecPhase::PrepareSecondaryTail
+                };
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let op = self
+            .conflict
+            .as_ref()
+            .and_then(|c| c.table_ops.get(op_pos).copied())
+            .ok_or_else(|| LimboError::InternalError("conflict table_ops out of bounds".into()))?;
+        let next_pos = op_pos
+            .checked_add(1)
+            .ok_or_else(|| LimboError::InternalError("conflict table_ops pos overflow".into()))?;
+        let advance_op = |this: &mut Self| {
+            if let Some(c) = this.conflict.as_mut() {
+                c.phase = ConflictExecPhase::SortedMergedTable(SortedMergedTablePhase {
+                    op_pos: next_pos,
+                    step: TableMergeStep::Seek,
+                    skip_pk_conflict_check,
+                    skip_target_idx,
+                });
+            }
+        };
+
+        match op {
+            TableMergeOp::Fresh { rowid, row_idx } => match step {
+                TableMergeStep::Seek => {
+                    if !skip_pk_conflict_check {
+                        let dup_in_batch = self
+                            .conflict
+                            .as_ref()
+                            .is_some_and(|c| c.prev_fresh_table_rowid == Some(rowid));
+                        if dup_in_batch {
+                            EarliestViolation::record(
+                                &mut self.earliest,
+                                row_idx,
+                                ViolationPhase::Unique(0),
+                                Self::pk_unique_err(data),
+                            );
+                            advance_op(self);
+                            return Ok(IOResult::Done(()));
+                        }
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.prev_fresh_table_rowid = Some(rowid);
+                        }
+                        if let Some(ref e) = self.earliest {
+                            if (row_idx, ViolationPhase::Unique(0)) >= e.key() {
+                                advance_op(self);
+                                return Ok(IOResult::Done(()));
+                            }
+                        }
+                    } else if self.earliest.is_some() {
+                        advance_op(self);
+                        return Ok(IOResult::Done(()));
+                    }
+
+                    let seek_res = {
+                        let cursor_slot = state
+                            .cursors
+                            .get_mut(data.table_cursor_id)
+                            .and_then(|c| c.as_mut());
+                        let Some(cursor) = cursor_slot else {
+                            return Err(LimboError::InternalError(
+                                "bulk insert table cursor missing".into(),
+                            ));
+                        };
+                        match cursor
+                            .as_btree_mut()
+                            .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true })?
+                        {
+                            IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                            IOResult::Done(res) => res,
+                        }
+                    };
+                    Self::record_table_seek(state);
+
+                    if !skip_pk_conflict_check && matches!(seek_res, SeekResult::Found) {
+                        EarliestViolation::record(
+                            &mut self.earliest,
+                            row_idx,
+                            ViolationPhase::Unique(0),
+                            Self::pk_unique_err(data),
+                        );
+                        advance_op(self);
+                        return Ok(IOResult::Done(()));
+                    }
+                    if self.earliest.is_none() {
+                        self.build_table_record(row_idx)?;
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.phase =
+                                ConflictExecPhase::SortedMergedTable(SortedMergedTablePhase {
+                                    op_pos,
+                                    step: TableMergeStep::Insert,
+                                    skip_pk_conflict_check,
+                                    skip_target_idx,
+                                });
+                        }
+                    } else {
+                        advance_op(self);
+                    }
+                    Ok(IOResult::Done(()))
+                }
+                TableMergeStep::ReadExisting => {
+                    advance_op(self);
+                    Ok(IOResult::Done(()))
+                }
+                TableMergeStep::Insert => {
+                    let Register::Record(ref record) = self.record_reg else {
+                        return Err(LimboError::InternalError(
+                            "bulk upsert expected serialized fresh table record".into(),
+                        ));
+                    };
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    if let IOResult::IO(io) = cursor
+                        .as_btree_mut()
+                        .insert(&BTreeKey::new_table_rowid(rowid, Some(record)))?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                    state.record_rows_written(1);
+                    advance_op(self);
+                    Ok(IOResult::Done(()))
+                }
+            },
+            TableMergeOp::DiskUpdateRun {
+                rowid,
+                run_start,
+                run_end,
+                first_row_idx,
+            } => {
+                if let Some(ref e) = self.earliest {
+                    if first_row_idx >= e.row_idx {
+                        advance_op(self);
+                        return Ok(IOResult::Done(()));
+                    }
+                }
+                match step {
+                    TableMergeStep::Seek => {
+                        let seek_res = {
+                            let cursor_slot = state
+                                .cursors
+                                .get_mut(data.table_cursor_id)
+                                .and_then(|c| c.as_mut());
+                            let Some(cursor) = cursor_slot else {
+                                return Err(LimboError::InternalError(
+                                    "bulk insert table cursor missing".into(),
+                                ));
+                            };
+                            match cursor
+                                .as_btree_mut()
+                                .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true })?
+                            {
+                                IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                                IOResult::Done(res) => res,
+                            }
+                        };
+                        Self::record_table_seek(state);
+                        if !matches!(seek_res, SeekResult::Found) {
+                            return Err(LimboError::Corrupt(
+                                "bulk upsert index rowid missing from table B-tree".into(),
+                            ));
+                        }
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.phase =
+                                ConflictExecPhase::SortedMergedTable(SortedMergedTablePhase {
+                                    op_pos,
+                                    step: TableMergeStep::ReadExisting,
+                                    skip_pk_conflict_check,
+                                    skip_target_idx,
+                                });
+                        }
+                        Ok(IOResult::Done(()))
+                    }
+                    TableMergeStep::ReadExisting => {
+                        let BulkConflictPolicy::DoUpdate {
+                            sets,
+                            affected_notnull_cols,
+                            affected_non_unique_indices,
+                            affected_checks,
+                            affected_immediate_fks,
+                            ..
+                        } = &data.policy
+                        else {
+                            advance_op(self);
+                            return Ok(IOResult::Done(()));
+                        };
+                        let digits = program.connection.fp_digits();
+                        let mut c = self.conflict.take().ok_or_else(|| {
+                            LimboError::InternalError("conflict batch state missing".into())
+                        })?;
+                        let read_res: Result<IOResult<()>> = (|| {
+                            let cursor_slot = state
+                                .cursors
+                                .get_mut(data.table_cursor_id)
+                                .and_then(|cur| cur.as_mut());
+                            let Some(cursor) = cursor_slot else {
+                                return Err(LimboError::InternalError(
+                                    "bulk insert table cursor missing".into(),
+                                ));
+                            };
+                            let maybe_rec = match cursor.as_btree_mut().record()? {
+                                IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                                IOResult::Done(r) => r,
+                            };
+                            let Some(rec) = maybe_rec else {
+                                return Err(LimboError::Corrupt(
+                                    "bulk upsert missing table record for disk update".into(),
+                                ));
+                            };
+                            Self::materialize_disk_row_into(
+                                rec,
+                                data,
+                                digits,
+                                &mut c.scratch_old_vals,
+                            )?;
+                            Ok(IOResult::Done(()))
+                        })();
+                        match read_res {
+                            Ok(IOResult::IO(io)) => {
+                                self.conflict = Some(c);
+                                return Ok(IOResult::IO(io));
+                            }
+                            Err(e) => {
+                                self.conflict = Some(c);
+                                return Err(e);
+                            }
+                            Ok(IOResult::Done(())) => {}
+                        }
+
+                        let is_postgres = program.connection.dialect().name() == "postgres";
+                        let ignore_checks = program.connection.check_constraints_ignored();
+                        let needs_tracking = !affected_non_unique_indices.is_empty()
+                            || (program.connection.foreign_keys_enabled()
+                                && !affected_immediate_fks.is_empty());
+                        if needs_tracking {
+                            c.scratch_orig_old_vals.clear();
+                            c.scratch_orig_old_vals
+                                .extend_from_slice(&c.scratch_old_vals);
+                        }
+                        let mut eval_stack = std::mem::take(&mut self.check_stack);
+                        let fold_res = (|| -> Result<bool> {
+                            let run_rows =
+                                c.target_order.get(run_start..run_end).ok_or_else(|| {
+                                    LimboError::InternalError(
+                                        "conflict target run_rows out of bounds".into(),
+                                    )
+                                })?;
+                            let env = DoUpdateFoldEnv {
+                                values: &self.values,
+                                num_cols: self.num_cols,
+                                explicit_rowids: &c.explicit_rowids,
+                                current_rowid: rowid,
+                                is_fresh_base: false,
+                                is_postgres,
+                                digits,
+                                spec: DoUpdateSpecRef {
+                                    sets,
+                                    affected_notnull_cols,
+                                    affected_checks,
+                                    ignore_checks,
+                                },
+                                state,
+                                data,
+                            };
+                            Self::fold_do_update_run(
+                                &env,
+                                run_rows,
+                                &mut eval_stack,
+                                &mut c.scratch_old_vals,
+                                &mut c.scratch_new_vals,
+                                &mut self.earliest,
+                            )
+                        })();
+                        self.check_stack = eval_stack;
+                        let ok = match fold_res {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.conflict = Some(c);
+                                return Err(e);
+                            }
+                        };
+                        if ok && self.earliest.is_none() {
+                            self.build_slice_table_record(&c.scratch_old_vals)?;
+                            if needs_tracking {
+                                let old_vals = std::mem::take(&mut c.scratch_orig_old_vals);
+                                let live_vals = std::mem::take(&mut c.scratch_old_vals);
+                                c.updated_disk_rows.push(UpdatedDiskRow {
+                                    rowid,
+                                    old_values: old_vals,
+                                    live_values: live_vals,
+                                });
+                            }
+                            let run_len = run_end.saturating_sub(run_start);
+                            let delta = i64::try_from(run_len).map_err(|_| {
+                                LimboError::InternalError("bulk upsert changes overflow".into())
+                            })?;
+                            c.total_changes =
+                                c.total_changes.checked_add(delta).ok_or_else(|| {
+                                    LimboError::InternalError("bulk upsert changes overflow".into())
+                                })?;
+                            c.phase =
+                                ConflictExecPhase::SortedMergedTable(SortedMergedTablePhase {
+                                    op_pos,
+                                    step: TableMergeStep::Insert,
+                                    skip_pk_conflict_check,
+                                    skip_target_idx,
+                                });
+                            self.conflict = Some(c);
+                        } else {
+                            self.conflict = Some(c);
+                            advance_op(self);
+                        }
+                        Ok(IOResult::Done(()))
+                    }
+                    TableMergeStep::Insert => {
+                        let Register::Record(ref record) = self.record_reg else {
+                            return Err(LimboError::InternalError(
+                                "bulk upsert expected serialized updated table record".into(),
+                            ));
+                        };
+                        let cursor_slot = state
+                            .cursors
+                            .get_mut(data.table_cursor_id)
+                            .and_then(|c| c.as_mut());
+                        let Some(cursor) = cursor_slot else {
+                            return Err(LimboError::InternalError(
+                                "bulk insert table cursor missing".into(),
+                            ));
+                        };
+                        if let IOResult::IO(io) = cursor
+                            .as_btree_mut()
+                            .insert(&BTreeKey::new_table_rowid(rowid, Some(record)))?
+                        {
+                            return Ok(IOResult::IO(io));
+                        }
+                        state.record_rows_written(1);
+                        advance_op(self);
+                        Ok(IOResult::Done(()))
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_apply_untargeted_unique(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        p: UntargetedUniquePhase,
+    ) -> Result<IOResult<()>> {
+        let UntargetedUniquePhase {
+            u_pos,
+            entry_pos,
+            prepared,
+            step,
+            skip_target_idx,
+        } = p;
+        let Some(&idx_pos) = data.unique_indices.get(u_pos) else {
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::PrepareSecondaryTail;
+            }
+            return Ok(IOResult::Done(()));
+        };
+        if Some(idx_pos) == skip_target_idx {
+            let next_u = u_pos
+                .checked_add(1)
+                .ok_or_else(|| LimboError::InternalError("unique index pos overflow".into()))?;
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::ApplyUntargetedUnique(UntargetedUniquePhase {
+                    u_pos: next_u,
+                    entry_pos: 0,
+                    prepared: false,
+                    step: WriteStep::Seek,
+                    skip_target_idx,
+                });
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        let Some(spec) = data.indices.get(idx_pos) else {
+            return Err(LimboError::InternalError(
+                "untargeted unique index out of bounds".into(),
+            ));
+        };
+
+        if !prepared {
+            let mut c = self
+                .conflict
+                .take()
+                .ok_or_else(|| LimboError::InternalError("conflict batch state missing".into()))?;
+            c.unique_work_order.clear();
+            for &r in &c.fresh_rows {
+                if self.index_key_has_null(r, spec, data) {
+                    if let Some(null_vec) = c.deferred_unique_null_inserts.get_mut(idx_pos) {
+                        null_vec.push(r);
+                    }
+                } else {
+                    c.unique_work_order.push(r);
+                }
+            }
+            let values = &self.values;
+            let num_cols = self.num_cols;
+            let explicit = &c.explicit_rowids;
+            c.unique_work_order.sort_unstable_by(|&a, &b| {
+                Self::compare_conflict_index_keys(values, num_cols, explicit, a, b, spec, data)
+                    .then_with(|| a.cmp(&b))
+            });
+            for pair in c.unique_work_order.windows(2) {
+                if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                    if Self::compare_conflict_index_keys(
+                        values, num_cols, explicit, a, b, spec, data,
+                    ) == Ordering::Equal
+                    {
+                        EarliestViolation::record(
+                            &mut self.earliest,
+                            b,
+                            ViolationPhase::Unique(spec.constraint_rank),
+                            LimboError::Constraint(format!(
+                                "UNIQUE constraint failed: {}",
+                                spec.unique_err_desc
+                            )),
+                        );
+                    }
+                }
+            }
+            c.phase = ConflictExecPhase::ApplyUntargetedUnique(UntargetedUniquePhase {
+                u_pos,
+                entry_pos: 0,
+                prepared: true,
+                step: WriteStep::Seek,
+                skip_target_idx,
+            });
+            self.conflict = Some(c);
+            return Ok(IOResult::Done(()));
+        }
+
+        let work_len = self
+            .conflict
+            .as_ref()
+            .map(|c| c.unique_work_order.len())
+            .unwrap_or(0);
+        if entry_pos >= work_len {
+            let next_u = u_pos
+                .checked_add(1)
+                .ok_or_else(|| LimboError::InternalError("unique index pos overflow".into()))?;
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::ApplyUntargetedUnique(UntargetedUniquePhase {
+                    u_pos: next_u,
+                    entry_pos: 0,
+                    prepared: false,
+                    step: WriteStep::Seek,
+                    skip_target_idx,
+                });
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let row_idx = self
+            .conflict
+            .as_ref()
+            .and_then(|c| c.unique_work_order.get(entry_pos).copied())
+            .ok_or_else(|| {
+                LimboError::InternalError("untargeted unique_work_order out of bounds".into())
+            })?;
+        let rowid =
+            self.rowids.get(row_idx).copied().ok_or_else(|| {
+                LimboError::InternalError("untargeted unique rowid missing".into())
+            })?;
+        let next_entry = entry_pos
+            .checked_add(1)
+            .ok_or_else(|| LimboError::InternalError("unique entry pos overflow".into()))?;
+
+        if let Some(ref e) = self.earliest {
+            if (row_idx, ViolationPhase::Unique(spec.constraint_rank)) >= e.key() {
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::ApplyUntargetedUnique(UntargetedUniquePhase {
+                        u_pos,
+                        entry_pos: next_entry,
+                        prepared: true,
+                        step: WriteStep::Seek,
+                        skip_target_idx,
+                    });
+                }
+                return Ok(IOResult::Done(()));
+            }
+        }
+
+        match step {
+            WriteStep::Seek => {
+                if self.index_seek_step == IndexSeekStep::Seek {
+                    self.build_conflict_probe_record(row_idx, Some(rowid), spec, data)?;
+                }
+                let found = match self.seek_index_eq_record(state, spec.cursor_id, true)? {
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                    IOResult::Done(found) => found,
+                };
+                if found {
+                    EarliestViolation::record(
+                        &mut self.earliest,
+                        row_idx,
+                        ViolationPhase::Unique(spec.constraint_rank),
+                        LimboError::Constraint(format!(
+                            "UNIQUE constraint failed: {}",
+                            spec.unique_err_desc
+                        )),
+                    );
+                    if let Some(c) = self.conflict.as_mut() {
+                        c.phase = ConflictExecPhase::ApplyUntargetedUnique(UntargetedUniquePhase {
+                            u_pos,
+                            entry_pos: next_entry,
+                            prepared: true,
+                            step: WriteStep::Seek,
+                            skip_target_idx,
+                        });
+                    }
+                    return Ok(IOResult::Done(()));
+                }
+                if self.earliest.is_none() {
+                    self.build_index_record_with_rowid(row_idx, rowid, spec, data)?;
+                    if let Some(c) = self.conflict.as_mut() {
+                        c.phase = ConflictExecPhase::ApplyUntargetedUnique(UntargetedUniquePhase {
+                            u_pos,
+                            entry_pos,
+                            prepared: true,
+                            step: WriteStep::Insert,
+                            skip_target_idx,
+                        });
+                    }
+                } else if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::ApplyUntargetedUnique(UntargetedUniquePhase {
+                        u_pos,
+                        entry_pos: next_entry,
+                        prepared: true,
+                        step: WriteStep::Seek,
+                        skip_target_idx,
+                    });
+                }
+                Ok(IOResult::Done(()))
+            }
+            WriteStep::Insert => {
+                let Register::Record(ref rec) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "untargeted unique expected serialized index record".into(),
+                    ));
+                };
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(spec.cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert index cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor
+                    .as_btree_mut()
+                    .insert(&BTreeKey::new_index_key(rec.as_record_ref()))?
+                {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::ApplyUntargetedUnique(UntargetedUniquePhase {
+                        u_pos,
+                        entry_pos: next_entry,
+                        prepared: true,
+                        step: WriteStep::Seek,
+                        skip_target_idx,
+                    });
+                }
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_rbr_fetch_max_rowid(
+        &mut self,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        seek_done: bool,
+    ) -> Result<IOResult<()>> {
+        let cursor_slot = state
+            .cursors
+            .get_mut(data.table_cursor_id)
+            .and_then(|c| c.as_mut());
+        let Some(cursor) = cursor_slot else {
+            return Err(LimboError::InternalError(
+                "bulk insert table cursor missing".into(),
+            ));
+        };
+        if !seek_done {
+            if let IOResult::IO(io) = cursor.as_btree_mut().seek_to_last()? {
+                return Ok(IOResult::IO(io));
+            }
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::RowByRowFetchMaxRowid { seek_done: true };
+            }
+            return Ok(IOResult::Done(()));
+        }
+        let current_max = match cursor.as_btree_mut().rowid()? {
+            IOResult::IO(io) => return Ok(IOResult::IO(io)),
+            IOResult::Done(m) => m,
+        };
+        self.running_max = current_max;
+        if let Some(c) = self.conflict.as_mut() {
+            c.phase = ConflictExecPhase::RowByRow {
+                order_pos: 0,
+                step: RowByRowStep::Start,
+            };
+        }
+        Ok(IOResult::Done(()))
+    }
+
+    #[inline(never)]
+    fn run_row_by_row(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        order_pos: usize,
+        step: RowByRowStep,
+    ) -> Result<IOResult<()>> {
+        let order_len = self
+            .conflict
+            .as_ref()
+            .map(|c| c.table_order.len())
+            .unwrap_or(0);
+        if order_pos >= order_len {
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::PrepareSecondaryTail;
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let row_idx = self
+            .conflict
+            .as_ref()
+            .and_then(|c| c.table_order.get(order_pos).copied())
+            .ok_or_else(|| {
+                LimboError::InternalError("row-by-row table_order out of bounds".into())
+            })?;
+        let next_pos = order_pos
+            .checked_add(1)
+            .ok_or_else(|| LimboError::InternalError("row-by-row order_pos overflow".into()))?;
+        let advance_row = |this: &mut Self| {
+            if let Some(c) = this.conflict.as_mut() {
+                c.phase = ConflictExecPhase::RowByRow {
+                    order_pos: next_pos,
+                    step: RowByRowStep::Start,
+                };
+            }
+        };
+        let abort_row_err = |this: &mut Self, err: LimboError| -> Result<IOResult<()>> {
+            if let Some((_, last_rid)) = this.conflict.as_ref().and_then(|c| c.last_fresh_arrival) {
+                program.connection.update_last_rowid(last_rid);
+            }
+            Err(err)
+        };
+
+        match step {
+            RowByRowStep::Start => {
+                let explicit_opt = self
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| c.explicit_rowids.get(row_idx).and_then(|o| *o));
+                if let Some(c) = self.conflict.as_mut() {
+                    c.rbr_explicit_rid = explicit_opt;
+                    c.rbr_hit_rid = None;
+                    c.rbr_target_idx_positioned = None;
+                    c.rbr_is_disk_replace = false;
+                }
+                match &data.policy {
+                    BulkConflictPolicy::OrIgnore
+                    | BulkConflictPolicy::DoNothing { target: None }
+                    | BulkConflictPolicy::DoNothing {
+                        target: Some(BulkConflictTarget::PrimaryKey),
+                    }
+                    | BulkConflictPolicy::DoUpdate {
+                        target: BulkConflictTarget::PrimaryKey,
+                        ..
+                    } => {
+                        let next_step = if explicit_opt.is_some() {
+                            RowByRowStep::ProbeTable
+                        } else {
+                            RowByRowStep::ProbeUnique { u_pos: 0 }
+                        };
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.phase = ConflictExecPhase::RowByRow {
+                                order_pos,
+                                step: next_step,
+                            };
+                        }
+                    }
+                    BulkConflictPolicy::OrReplacePk => match explicit_opt {
+                        Some(rid) => {
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.rbr_final_rid = rid;
+                                c.phase = ConflictExecPhase::RowByRow {
+                                    order_pos,
+                                    step: RowByRowStep::ProbeTable,
+                                };
+                            }
+                        }
+                        None => match self.running_max {
+                            None => {
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.rbr_final_rid = 1;
+                                    c.phase = ConflictExecPhase::RowByRow {
+                                        order_pos,
+                                        step: RowByRowStep::SeekAutoTable,
+                                    };
+                                }
+                            }
+                            Some(m) => match m.checked_add(1) {
+                                Some(next_rid) => {
+                                    if let Some(c) = self.conflict.as_mut() {
+                                        c.rbr_final_rid = next_rid;
+                                        c.phase = ConflictExecPhase::RowByRow {
+                                            order_pos,
+                                            step: RowByRowStep::SeekAutoTable,
+                                        };
+                                    }
+                                }
+                                None => {
+                                    if let Some(c) = self.conflict.as_mut() {
+                                        c.phase = ConflictExecPhase::AssignRandomRowid {
+                                            order_pos,
+                                            attempts: 0,
+                                            candidate: None,
+                                        };
+                                    }
+                                }
+                            },
+                        },
+                    },
+                    BulkConflictPolicy::DoNothing {
+                        target: Some(BulkConflictTarget::UniqueIndex(t_idx)),
+                    }
+                    | BulkConflictPolicy::DoUpdate {
+                        target: BulkConflictTarget::UniqueIndex(t_idx),
+                        ..
+                    } => {
+                        let target_idx = *t_idx;
+                        let target_has_null = data
+                            .indices
+                            .get(target_idx)
+                            .is_some_and(|spec| self.index_key_has_null(row_idx, spec, data));
+                        let next_step = if !target_has_null {
+                            RowByRowStep::ProbeTargetUnique { target_idx }
+                        } else if explicit_opt.is_some() {
+                            RowByRowStep::ProbeTable
+                        } else {
+                            RowByRowStep::ProbeUnique { u_pos: 0 }
+                        };
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.phase = ConflictExecPhase::RowByRow {
+                                order_pos,
+                                step: next_step,
+                            };
+                        }
+                    }
+                    BulkConflictPolicy::Abort => {
+                        return Err(LimboError::InternalError(
+                            "Abort policy entered row-by-row conflict path".into(),
+                        ));
+                    }
+                }
+                Ok(IOResult::Done(()))
+            }
+            RowByRowStep::ProbeTargetUnique { target_idx } => {
+                let Some(spec) = data.indices.get(target_idx) else {
+                    return Err(LimboError::InternalError(
+                        "row-by-row target index out of bounds".into(),
+                    ));
+                };
+                if self.index_seek_step == IndexSeekStep::Seek {
+                    let explicit_opt = self.conflict.as_ref().and_then(|c| c.rbr_explicit_rid);
+                    self.build_conflict_probe_record(row_idx, explicit_opt, spec, data)?;
+                }
+                let found = match self.seek_index_eq_record(state, spec.cursor_id, true)? {
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                    IOResult::Done(found) => found,
+                };
+                if found {
+                    if matches!(data.policy, BulkConflictPolicy::DoUpdate { .. }) {
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.phase = ConflictExecPhase::RowByRow {
+                                order_pos,
+                                step: RowByRowStep::ReadTargetRowid { target_idx },
+                            };
+                        }
+                    } else {
+                        advance_row(self);
+                    }
+                    return Ok(IOResult::Done(()));
+                }
+                if let Some(c) = self.conflict.as_mut() {
+                    c.rbr_target_idx_positioned = Some(target_idx);
+                    let next_step = if c.rbr_explicit_rid.is_some() {
+                        RowByRowStep::ProbeTable
+                    } else {
+                        RowByRowStep::ProbeUnique { u_pos: 0 }
+                    };
+                    c.phase = ConflictExecPhase::RowByRow {
+                        order_pos,
+                        step: next_step,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            RowByRowStep::ReadTargetRowid { target_idx } => {
+                let Some(spec) = data.indices.get(target_idx) else {
+                    return Err(LimboError::InternalError(
+                        "row-by-row target index out of bounds".into(),
+                    ));
+                };
+                let existing_rid = {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(spec.cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert index cursor missing".into(),
+                        ));
+                    };
+                    let maybe_rid = match cursor.as_btree_mut().rowid()? {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(r) => r,
+                    };
+                    maybe_rid.ok_or_else(|| {
+                        LimboError::Corrupt("bulk upsert matched index entry without rowid".into())
+                    })?
+                };
+                let is_postgres = program.connection.dialect().name() == "postgres";
+                if is_postgres
+                    && self
+                        .conflict
+                        .as_ref()
+                        .is_some_and(|c| c.affected_rowids.contains(&existing_rid))
+                {
+                    return abort_row_err(self, Self::pg_21000_err());
+                }
+                if let Some(c) = self.conflict.as_mut() {
+                    c.rbr_hit_rid = Some(existing_rid);
+                    c.phase = ConflictExecPhase::RowByRow {
+                        order_pos,
+                        step: RowByRowStep::SeekExistingTable,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            RowByRowStep::ProbeTable => {
+                let rid = self
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| {
+                        if matches!(data.policy, BulkConflictPolicy::OrReplacePk) {
+                            Some(c.rbr_final_rid)
+                        } else {
+                            c.rbr_explicit_rid
+                        }
+                    })
+                    .ok_or_else(|| {
+                        LimboError::InternalError("row-by-row ProbeTable missing rowid".into())
+                    })?;
+                let seek_res = {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    match cursor
+                        .as_btree_mut()
+                        .seek(SeekKey::TableRowId(rid), SeekOp::GE { eq_only: true })?
+                    {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(res) => res,
+                    }
+                };
+                Self::record_table_seek(state);
+
+                if matches!(seek_res, SeekResult::Found) {
+                    match &data.policy {
+                        BulkConflictPolicy::OrIgnore
+                        | BulkConflictPolicy::DoNothing {
+                            target: None | Some(BulkConflictTarget::PrimaryKey),
+                        } => {
+                            advance_row(self);
+                        }
+                        BulkConflictPolicy::DoNothing {
+                            target: Some(BulkConflictTarget::UniqueIndex(_)),
+                        }
+                        | BulkConflictPolicy::DoUpdate {
+                            target: BulkConflictTarget::UniqueIndex(_),
+                            ..
+                        } => {
+                            return abort_row_err(self, Self::pk_unique_err(data));
+                        }
+                        BulkConflictPolicy::OrReplacePk => {
+                            let need_old_disk = !data.indices.is_empty()
+                                && self.conflict.as_ref().is_some_and(|c| {
+                                    !c.fresh_rowid_to_row_idx.contains_key(&rid)
+                                        && !c.disk_updated_map.contains_key(&rid)
+                                });
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.rbr_hit_rid = Some(rid);
+                                c.rbr_is_disk_replace = need_old_disk;
+                            }
+                            if need_old_disk {
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.phase = ConflictExecPhase::RowByRow {
+                                        order_pos,
+                                        step: RowByRowStep::ReadExistingTable,
+                                    };
+                                }
+                            } else {
+                                self.build_table_record(row_idx)?;
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.phase = ConflictExecPhase::RowByRow {
+                                        order_pos,
+                                        step: RowByRowStep::WriteExistingTable,
+                                    };
+                                }
+                            }
+                        }
+                        BulkConflictPolicy::DoUpdate {
+                            target: BulkConflictTarget::PrimaryKey,
+                            ..
+                        } => {
+                            let is_postgres = program.connection.dialect().name() == "postgres";
+                            if is_postgres
+                                && self
+                                    .conflict
+                                    .as_ref()
+                                    .is_some_and(|c| c.affected_rowids.contains(&rid))
+                            {
+                                return abort_row_err(self, Self::pg_21000_err());
+                            }
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.rbr_hit_rid = Some(rid);
+                                c.phase = ConflictExecPhase::RowByRow {
+                                    order_pos,
+                                    step: RowByRowStep::ReadExistingTable,
+                                };
+                            }
+                        }
+                        BulkConflictPolicy::Abort => {
+                            return Err(LimboError::InternalError(
+                                "Abort policy entered row-by-row ProbeTable".into(),
+                            ));
+                        }
+                    }
+                    return Ok(IOResult::Done(()));
+                }
+
+                // NotFound: table cursor stays positioned at exact insertion leaf slot!
+                if matches!(data.policy, BulkConflictPolicy::OrReplacePk) {
+                    self.build_table_record(row_idx)?;
+                    if let Some(c) = self.conflict.as_mut() {
+                        c.phase = ConflictExecPhase::RowByRow {
+                            order_pos,
+                            step: RowByRowStep::InsertTable,
+                        };
+                    }
+                } else if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::RowByRow {
+                        order_pos,
+                        step: RowByRowStep::ProbeUnique { u_pos: 0 },
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            RowByRowStep::ProbeUnique { mut u_pos } => {
+                let positioned_target = self
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| c.rbr_target_idx_positioned);
+                while let Some(&idx_pos) = data.unique_indices.get(u_pos) {
+                    if Some(idx_pos) == positioned_target {
+                        u_pos = u_pos.saturating_add(1);
+                        continue;
+                    }
+                    if data
+                        .indices
+                        .get(idx_pos)
+                        .is_some_and(|spec| self.index_key_has_null(row_idx, spec, data))
+                    {
+                        u_pos = u_pos.saturating_add(1);
+                        continue;
+                    }
+                    break;
+                }
+
+                let Some(&idx_pos) = data.unique_indices.get(u_pos) else {
+                    // All unique constraints passed!
+                    let explicit_opt = self.conflict.as_ref().and_then(|c| c.rbr_explicit_rid);
+                    match explicit_opt {
+                        Some(rid) => {
+                            self.build_table_record(row_idx)?;
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.rbr_final_rid = rid;
+                                c.phase = ConflictExecPhase::RowByRow {
+                                    order_pos,
+                                    step: RowByRowStep::InsertTable,
+                                };
+                            }
+                        }
+                        None => match self.running_max {
+                            None => {
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.rbr_final_rid = 1;
+                                    c.phase = ConflictExecPhase::RowByRow {
+                                        order_pos,
+                                        step: RowByRowStep::SeekAutoTable,
+                                    };
+                                }
+                            }
+                            Some(m) => match m.checked_add(1) {
+                                Some(next_rid) => {
+                                    if let Some(c) = self.conflict.as_mut() {
+                                        c.rbr_final_rid = next_rid;
+                                        c.phase = ConflictExecPhase::RowByRow {
+                                            order_pos,
+                                            step: RowByRowStep::SeekAutoTable,
+                                        };
+                                    }
+                                }
+                                None => {
+                                    if let Some(c) = self.conflict.as_mut() {
+                                        c.phase = ConflictExecPhase::AssignRandomRowid {
+                                            order_pos,
+                                            attempts: 0,
+                                            candidate: None,
+                                        };
+                                    }
+                                }
+                            },
+                        },
+                    }
+                    return Ok(IOResult::Done(()));
+                };
+
+                let Some(spec) = data.indices.get(idx_pos) else {
+                    return Err(LimboError::InternalError(
+                        "row-by-row unique index out of bounds".into(),
+                    ));
+                };
+                if self.index_seek_step == IndexSeekStep::Seek {
+                    let explicit_opt = self.conflict.as_ref().and_then(|c| c.rbr_explicit_rid);
+                    self.build_conflict_probe_record(row_idx, explicit_opt, spec, data)?;
+                }
+                let found = match self.seek_index_eq_record(state, spec.cursor_id, true)? {
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                    IOResult::Done(found) => found,
+                };
+                if found {
+                    if matches!(
+                        data.policy,
+                        BulkConflictPolicy::OrIgnore
+                            | BulkConflictPolicy::DoNothing { target: None }
+                    ) {
+                        advance_row(self);
+                        return Ok(IOResult::Done(()));
+                    }
+                    return abort_row_err(
+                        self,
+                        LimboError::Constraint(format!(
+                            "UNIQUE constraint failed: {}",
+                            spec.unique_err_desc
+                        )),
+                    );
+                }
+                let next_u = u_pos
+                    .checked_add(1)
+                    .ok_or_else(|| LimboError::InternalError("unique u_pos overflow".into()))?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::RowByRow {
+                        order_pos,
+                        step: RowByRowStep::ProbeUnique { u_pos: next_u },
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            RowByRowStep::SeekAutoTable => {
+                let rid = self.conflict.as_ref().map(|c| c.rbr_final_rid).unwrap_or(0);
+                {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    if let IOResult::IO(io) = cursor
+                        .as_btree_mut()
+                        .seek(SeekKey::TableRowId(rid), SeekOp::GE { eq_only: true })?
+                    {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                Self::record_table_seek(state);
+                self.build_table_record(row_idx)?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::RowByRow {
+                        order_pos,
+                        step: RowByRowStep::InsertTable,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            RowByRowStep::InsertTable => {
+                let rid = self.conflict.as_ref().map(|c| c.rbr_final_rid).unwrap_or(0);
+                let Register::Record(ref record) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "row-by-row expected serialized table record".into(),
+                    ));
+                };
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(data.table_cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert table cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor
+                    .as_btree_mut()
+                    .insert(&BTreeKey::new_table_rowid(rid, Some(record)))?
+                {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+                if let Some(slot) = self.rowids.get_mut(row_idx) {
+                    *slot = rid;
+                }
+                self.running_max = Some(self.running_max.map_or(rid, |m| m.max(rid)));
+                let track_intra_batch = matches!(
+                    data.policy,
+                    BulkConflictPolicy::DoUpdate { .. } | BulkConflictPolicy::OrReplacePk
+                );
+                if let Some(c) = self.conflict.as_mut() {
+                    c.fresh_rows.push(row_idx);
+                    c.record_fresh_arrival(row_idx, rid);
+                    c.total_changes = c.total_changes.checked_add(1).ok_or_else(|| {
+                        LimboError::InternalError("bulk insert changes overflow".into())
+                    })?;
+                    if track_intra_batch {
+                        c.affected_rowids
+                            .try_reserve(1)
+                            .map_err(|_| LimboError::OutOfMemory)?;
+                        c.affected_rowids.insert(rid);
+                        c.fresh_rowid_to_row_idx
+                            .try_reserve(1)
+                            .map_err(|_| LimboError::OutOfMemory)?;
+                        c.fresh_rowid_to_row_idx.insert(rid, row_idx);
+                    }
+                    if data.unique_indices.is_empty() {
+                        c.phase = ConflictExecPhase::RowByRow {
+                            order_pos: next_pos,
+                            step: RowByRowStep::Start,
+                        };
+                    } else {
+                        c.phase = ConflictExecPhase::RowByRow {
+                            order_pos,
+                            step: RowByRowStep::InsertUnique { u_pos: 0 },
+                        };
+                    }
+                }
+                Ok(IOResult::Done(()))
+            }
+            RowByRowStep::InsertUnique { mut u_pos } => {
+                while let Some(&idx_pos) = data.unique_indices.get(u_pos) {
+                    let Some(spec) = data.indices.get(idx_pos) else {
+                        return Err(LimboError::InternalError(
+                            "row-by-row insert unique out of bounds".into(),
+                        ));
+                    };
+                    if self.index_key_has_null(row_idx, spec, data) {
+                        if let Some(null_vec) = self
+                            .conflict
+                            .as_mut()
+                            .and_then(|c| c.deferred_unique_null_inserts.get_mut(idx_pos))
+                        {
+                            null_vec.push(row_idx);
+                        }
+                        u_pos = u_pos.saturating_add(1);
+                        continue;
+                    }
+                    break;
+                }
+
+                let Some(&idx_pos) = data.unique_indices.get(u_pos) else {
+                    advance_row(self);
+                    return Ok(IOResult::Done(()));
+                };
+                let Some(spec) = data.indices.get(idx_pos) else {
+                    return Err(LimboError::InternalError(
+                        "row-by-row insert unique out of bounds".into(),
+                    ));
+                };
+                let rid = self.conflict.as_ref().map(|c| c.rbr_final_rid).unwrap_or(0);
+                // Build full record only if not resuming mid-insert I/O (safe to rebuild: cheap).
+                self.build_index_record_with_rowid(row_idx, rid, spec, data)?;
+                let Register::Record(ref rec) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "row-by-row expected index record for unique insert".into(),
+                    ));
+                };
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(spec.cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert index cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor
+                    .as_btree_mut()
+                    .insert(&BTreeKey::new_index_key(rec.as_record_ref()))?
+                {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+                let next_u = u_pos
+                    .checked_add(1)
+                    .ok_or_else(|| LimboError::InternalError("unique u_pos overflow".into()))?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::RowByRow {
+                        order_pos,
+                        step: RowByRowStep::InsertUnique { u_pos: next_u },
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            RowByRowStep::SeekExistingTable => {
+                let target_rid = self
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| c.rbr_hit_rid)
+                    .ok_or_else(|| {
+                        LimboError::InternalError("row-by-row missing rbr_hit_rid".into())
+                    })?;
+                let seek_res = {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    match cursor.as_btree_mut().seek(
+                        SeekKey::TableRowId(target_rid),
+                        SeekOp::GE { eq_only: true },
+                    )? {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(res) => res,
+                    }
+                };
+                Self::record_table_seek(state);
+                if !matches!(seek_res, SeekResult::Found) {
+                    return Err(LimboError::Corrupt(
+                        "bulk upsert matched rowid missing from table B-tree".into(),
+                    ));
+                }
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::RowByRow {
+                        order_pos,
+                        step: RowByRowStep::ReadExistingTable,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            RowByRowStep::ReadExistingTable => {
+                let digits = program.connection.fp_digits();
+                let mut c = self.conflict.take().ok_or_else(|| {
+                    LimboError::InternalError("conflict batch state missing".into())
+                })?;
+                let read_res: Result<IOResult<()>> = (|| {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|cur| cur.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    let maybe_rec = match cursor.as_btree_mut().record()? {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(r) => r,
+                    };
+                    let Some(rec) = maybe_rec else {
+                        return Err(LimboError::Corrupt(
+                            "bulk upsert found row without payload record".into(),
+                        ));
+                    };
+                    Self::materialize_disk_row_into(rec, data, digits, &mut c.scratch_old_vals)?;
+                    Ok(IOResult::Done(()))
+                })();
+                match read_res {
+                    Ok(IOResult::IO(io)) => {
+                        self.conflict = Some(c);
+                        return Ok(IOResult::IO(io));
+                    }
+                    Err(e) => {
+                        self.conflict = Some(c);
+                        return Err(e);
+                    }
+                    Ok(IOResult::Done(())) => {}
+                }
+
+                match &data.policy {
+                    BulkConflictPolicy::OrReplacePk => {
+                        c.phase = ConflictExecPhase::RowByRow {
+                            order_pos,
+                            step: RowByRowStep::WriteExistingTable,
+                        };
+                        self.conflict = Some(c);
+                        self.build_table_record(row_idx)?;
+                    }
+                    BulkConflictPolicy::DoUpdate {
+                        sets,
+                        affected_notnull_cols,
+                        affected_checks,
+                        ..
+                    } => {
+                        let target_rid = c.rbr_hit_rid.ok_or_else(|| {
+                            LimboError::InternalError("row-by-row missing rbr_hit_rid".into())
+                        })?;
+                        let excluded_rid = c.rbr_explicit_rid.unwrap_or_else(|| {
+                            self.running_max.and_then(|m| m.checked_add(1)).unwrap_or(1)
+                        });
+                        let ignore_checks = program.connection.check_constraints_ignored();
+                        let mut eval_stack = std::mem::take(&mut self.check_stack);
+                        let eval_res = (|| -> Result<std::result::Result<(), (ViolationPhase, LimboError)>> {
+                            let excluded_vals = self.row_slice(row_idx)?;
+                            let eval_ctx = UpsertEvalCtx {
+                                current_rowid: target_rid,
+                                current_vals: &c.scratch_old_vals,
+                                excluded_rowid: excluded_rid,
+                                excluded_vals,
+                                state,
+                                digits,
+                            };
+                            let spec_ref = DoUpdateSpecRef {
+                                sets,
+                                affected_notnull_cols,
+                                affected_checks,
+                                ignore_checks,
+                            };
+                            Self::apply_do_update_into(
+                                &spec_ref,
+                                &eval_ctx,
+                                data,
+                                &mut eval_stack,
+                                &mut c.scratch_new_vals,
+                            )
+                        })();
+                        self.check_stack = eval_stack;
+                        match eval_res {
+                            Ok(Ok(())) => {
+                                self.build_slice_table_record(&c.scratch_new_vals)?;
+                                c.phase = ConflictExecPhase::RowByRow {
+                                    order_pos,
+                                    step: RowByRowStep::WriteExistingTable,
+                                };
+                                self.conflict = Some(c);
+                            }
+                            Ok(Err((_, err))) => {
+                                self.conflict = Some(c);
+                                return abort_row_err(self, err);
+                            }
+                            Err(e) => {
+                                self.conflict = Some(c);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.conflict = Some(c);
+                        advance_row(self);
+                    }
+                }
+                Ok(IOResult::Done(()))
+            }
+            RowByRowStep::WriteExistingTable => {
+                let target_rid = self
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| c.rbr_hit_rid)
+                    .ok_or_else(|| {
+                        LimboError::InternalError("row-by-row missing rbr_hit_rid".into())
+                    })?;
+                let Register::Record(ref record) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "row-by-row expected serialized updated record".into(),
+                    ));
+                };
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(data.table_cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert table cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor
+                    .as_btree_mut()
+                    .insert(&BTreeKey::new_table_rowid(target_rid, Some(record)))?
+                {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+
+                match &data.policy {
+                    BulkConflictPolicy::OrReplacePk => {
+                        let mut c = self.conflict.take().ok_or_else(|| {
+                            LimboError::InternalError("conflict batch state missing".into())
+                        })?;
+                        let res: Result<()> = (|| {
+                            if let Some(&orig_idx) = c.fresh_rowid_to_row_idx.get(&target_rid) {
+                                // Replacing a fresh row from earlier in this batch: copy new values
+                                // into `self.values[orig_idx]`.
+                                let new_copy = self.row_slice(row_idx)?.to_vec();
+                                let dst = self.row_slice_mut(orig_idx)?;
+                                for (d, s) in dst.iter_mut().zip(new_copy) {
+                                    *d = s;
+                                }
+                            } else if !data.indices.is_empty() {
+                                let new_copy = self.row_slice(row_idx)?.to_vec();
+                                if let Some(&ti) = c.disk_updated_map.get(&target_rid) {
+                                    if let Some(u) = c.updated_disk_rows.get_mut(ti) {
+                                        u.live_values = new_copy;
+                                    }
+                                } else if c.rbr_is_disk_replace {
+                                    let ti = c.updated_disk_rows.len();
+                                    let old_vals = std::mem::take(&mut c.scratch_old_vals);
+                                    c.disk_updated_map
+                                        .try_reserve(1)
+                                        .map_err(|_| LimboError::OutOfMemory)?;
+                                    c.updated_disk_rows.push(UpdatedDiskRow {
+                                        rowid: target_rid,
+                                        old_values: old_vals,
+                                        live_values: new_copy,
+                                    });
+                                    c.disk_updated_map.insert(target_rid, ti);
+                                }
+                            }
+                            self.running_max =
+                                Some(self.running_max.map_or(target_rid, |m| m.max(target_rid)));
+                            c.record_fresh_arrival(row_idx, target_rid);
+                            c.total_changes = c.total_changes.checked_add(1).ok_or_else(|| {
+                                LimboError::InternalError("bulk replace changes overflow".into())
+                            })?;
+                            c.phase = ConflictExecPhase::RowByRow {
+                                order_pos: next_pos,
+                                step: RowByRowStep::Start,
+                            };
+                            Ok(())
+                        })();
+                        self.conflict = Some(c);
+                        res?;
+                    }
+                    BulkConflictPolicy::DoUpdate {
+                        affected_non_unique_indices,
+                        affected_immediate_fks,
+                        ..
+                    } => {
+                        let needs_tracking = !affected_non_unique_indices.is_empty()
+                            || (program.connection.foreign_keys_enabled()
+                                && !affected_immediate_fks.is_empty());
+                        let mut c = self.conflict.take().ok_or_else(|| {
+                            LimboError::InternalError("conflict batch state missing".into())
+                        })?;
+                        let res: Result<()> = (|| {
+                            c.affected_rowids
+                                .try_reserve(1)
+                                .map_err(|_| LimboError::OutOfMemory)?;
+                            c.affected_rowids.insert(target_rid);
+                            if let Some(&orig_idx) = c.fresh_rowid_to_row_idx.get(&target_rid) {
+                                let dst = self.row_slice_mut(orig_idx)?;
+                                for (d, s) in dst.iter_mut().zip(c.scratch_new_vals.drain(..)) {
+                                    *d = s;
+                                }
+                            } else if needs_tracking {
+                                if let Some(&ti) = c.disk_updated_map.get(&target_rid) {
+                                    if let Some(u) = c.updated_disk_rows.get_mut(ti) {
+                                        u.live_values.clear();
+                                        u.live_values.append(&mut c.scratch_new_vals);
+                                    }
+                                } else {
+                                    let ti = c.updated_disk_rows.len();
+                                    let old_vals = std::mem::take(&mut c.scratch_old_vals);
+                                    let live_vals = std::mem::take(&mut c.scratch_new_vals);
+                                    c.disk_updated_map
+                                        .try_reserve(1)
+                                        .map_err(|_| LimboError::OutOfMemory)?;
+                                    c.updated_disk_rows.push(UpdatedDiskRow {
+                                        rowid: target_rid,
+                                        old_values: old_vals,
+                                        live_values: live_vals,
+                                    });
+                                    c.disk_updated_map.insert(target_rid, ti);
+                                }
+                            }
+                            c.total_changes = c.total_changes.checked_add(1).ok_or_else(|| {
+                                LimboError::InternalError("bulk upsert changes overflow".into())
+                            })?;
+                            c.phase = ConflictExecPhase::RowByRow {
+                                order_pos: next_pos,
+                                step: RowByRowStep::Start,
+                            };
+                            Ok(())
+                        })();
+                        self.conflict = Some(c);
+                        res?;
+                    }
+                    _ => advance_row(self),
+                }
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_conflict_assign_random_rowid(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        order_pos: usize,
+        attempts: u32,
+        candidate: Option<i64>,
+    ) -> Result<IOResult<()>> {
+        match candidate {
+            None => {
+                if attempts >= SQLITE_NEW_ROWID_MAX_ATTEMPTS {
+                    return Err(LimboError::DatabaseFull);
+                }
+                let pager = program
+                    .connection
+                    .get_pager_from_database_index(&data.database_id)?;
+                let mut cand = pager.io.generate_random_number();
+                cand &= i64::MAX >> 1;
+                let cand = cand.checked_add(1).ok_or(LimboError::DatabaseFull)?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::AssignRandomRowid {
+                        order_pos,
+                        attempts,
+                        candidate: Some(cand),
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            Some(cand) => {
+                let seek_res = {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(data.table_cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert table cursor missing".into(),
+                        ));
+                    };
+                    match cursor
+                        .as_btree_mut()
+                        .seek(SeekKey::TableRowId(cand), SeekOp::GE { eq_only: true })?
+                    {
+                        IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                        IOResult::Done(res) => res,
+                    }
+                };
+                Self::record_table_seek(state);
+                if matches!(seek_res, SeekResult::Found) {
+                    let next_attempt = attempts.checked_add(1).ok_or(LimboError::DatabaseFull)?;
+                    if let Some(c) = self.conflict.as_mut() {
+                        c.phase = ConflictExecPhase::AssignRandomRowid {
+                            order_pos,
+                            attempts: next_attempt,
+                            candidate: None,
+                        };
+                    }
+                } else {
+                    let row_idx = self
+                        .conflict
+                        .as_ref()
+                        .and_then(|c| c.table_order.get(order_pos).copied())
+                        .ok_or_else(|| {
+                            LimboError::InternalError("random rowid order_pos out of bounds".into())
+                        })?;
+                    self.build_table_record(row_idx)?;
+                    if let Some(c) = self.conflict.as_mut() {
+                        c.rbr_final_rid = cand;
+                        // Table cursor is already positioned at `cand` from the `NotFound` seek!
+                        c.phase = ConflictExecPhase::RowByRow {
+                            order_pos,
+                            step: RowByRowStep::InsertTable,
+                        };
+                    }
+                }
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_prepare_secondary_tail(
+        &mut self,
+        program: &Program,
+        data: &BulkInsertData,
+    ) -> Result<()> {
+        if let Some(violation) = self.earliest.take() {
+            let mut last_ok: Option<(usize, i64)> = None;
+            if let Some(c) = self.conflict.as_ref() {
+                for &r in &c.fresh_rows {
+                    if r < violation.row_idx {
+                        if let Some(&rid) = self.rowids.get(r) {
+                            let replace = match last_ok {
+                                None => true,
+                                Some((prev_r, _)) => r > prev_r,
+                            };
+                            if replace {
+                                last_ok = Some((r, rid));
+                            }
+                        }
+                    }
+                }
+                if last_ok.is_none() {
+                    if let Some((r, rid)) = c.last_fresh_arrival {
+                        if r < violation.row_idx {
+                            last_ok = Some((r, rid));
+                        }
+                    }
+                }
+            }
+            if let Some((_, last_rid)) = last_ok {
+                program.connection.update_last_rowid(last_rid);
+            }
+            return Err(violation.error);
+        }
+
+        let Some(c) = self.conflict.as_mut() else {
+            return Err(LimboError::InternalError(
+                "conflict batch state missing".into(),
+            ));
+        };
+
+        if c.fresh_rows.is_empty() && c.updated_disk_rows.is_empty() {
+            self.phase = BulkExecPhase::Finalize;
+            return Ok(());
+        }
+
+        if data.indices.is_empty() {
+            c.phase = ConflictExecPhase::CheckFks(ConflictFkPhase {
+                fk_pos: 0,
+                item_pos: 0,
+                checking_updated: false,
+                deferred_delta: 0,
+            });
+            return Ok(());
+        }
+
+        let values = &self.values;
+        let rowids = &self.rowids;
+        let num_cols = self.num_cols;
+        let mut any_secondary_work = false;
+
+        for (idx_pos, spec) in data.indices.iter().enumerate() {
+            let (Some(deletes), Some(inserts)) = (
+                c.write_index_deletes.get_mut(idx_pos),
+                c.write_index_inserts.get_mut(idx_pos),
+            ) else {
+                return Err(LimboError::InternalError(
+                    "conflict secondary index vecs missing".into(),
+                ));
+            };
+            deletes.clear();
+            inserts.clear();
+
+            if spec.unique {
+                // Non-NULL entries for every UNIQUE index were already inserted in place.
+                // Only NULL-key entries (which skipped prefix conflict probes) remain.
+                if let Some(null_rows) = c.deferred_unique_null_inserts.get(idx_pos) {
+                    for &r in null_rows {
+                        inserts.push(IndexRowRef::Fresh(r));
+                    }
+                }
+            } else {
+                let index_may_update_existing = match &data.policy {
+                    BulkConflictPolicy::OrReplacePk => true,
+                    BulkConflictPolicy::DoUpdate {
+                        affected_non_unique_indices,
+                        ..
+                    } => affected_non_unique_indices.contains(&idx_pos),
+                    _ => false,
+                };
+                for &r in &c.fresh_rows {
+                    inserts.push(IndexRowRef::Fresh(r));
+                }
+                if index_may_update_existing {
+                    for (ti, udr) in c.updated_disk_rows.iter().enumerate() {
+                        if Self::updated_disk_index_key_changed(udr, spec, data) {
+                            deletes.push(ti);
+                            inserts.push(IndexRowRef::UpdatedDisk(ti));
+                        }
+                    }
+                }
+            }
+
+            let updated = &c.updated_disk_rows;
+            if deletes.len() > 1 {
+                deletes.sort_unstable_by(|&a, &b| match (updated.get(a), updated.get(b)) {
+                    (Some(ua), Some(ub)) => Self::compare_updated_disk_old_keys(ua, ub, spec, data),
+                    _ => Ordering::Equal,
+                });
+            }
+            if inserts.len() > 1 {
+                let cmp_ctx = IndexRowRefCmpCtx {
+                    values,
+                    rowids,
+                    num_cols,
+                    updated,
+                    spec,
+                    data,
+                };
+                inserts.sort_unstable_by(|&a, &b| Self::compare_index_row_refs(&cmp_ctx, a, b));
+            }
+            if !deletes.is_empty() || !inserts.is_empty() {
+                any_secondary_work = true;
+            }
+        }
+
+        c.phase = if any_secondary_work {
+            ConflictExecPhase::ApplySecondaryDelete {
+                idx_pos: 0,
+                entry_pos: 0,
+                step: DeleteStep::Seek,
+            }
+        } else {
+            ConflictExecPhase::CheckFks(ConflictFkPhase {
+                fk_pos: 0,
+                item_pos: 0,
+                checking_updated: false,
+                deferred_delta: 0,
+            })
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn run_apply_secondary_delete(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        idx_pos: usize,
+        entry_pos: usize,
+        step: DeleteStep,
+    ) -> Result<IOResult<()>> {
+        let Some(spec) = data.indices.get(idx_pos) else {
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::CheckFks(ConflictFkPhase {
+                    fk_pos: 0,
+                    item_pos: 0,
+                    checking_updated: false,
+                    deferred_delta: 0,
+                });
+            }
+            return Ok(IOResult::Done(()));
+        };
+        let del_len = self
+            .conflict
+            .as_ref()
+            .and_then(|c| c.write_index_deletes.get(idx_pos))
+            .map(Vec::len)
+            .unwrap_or(0);
+        if entry_pos >= del_len {
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::ApplySecondaryInsert {
+                    idx_pos,
+                    entry_pos: 0,
+                    step: WriteStep::Seek,
+                };
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let updated_idx = self
+            .conflict
+            .as_ref()
+            .and_then(|c| c.write_index_deletes.get(idx_pos))
+            .and_then(|v| v.get(entry_pos).copied())
+            .ok_or_else(|| {
+                LimboError::InternalError("conflict write_index_deletes out of bounds".into())
+            })?;
+
+        match step {
+            DeleteStep::Seek => {
+                if self.index_seek_step == IndexSeekStep::Seek {
+                    self.build_updated_disk_index_record(updated_idx, true, spec, data)?;
+                }
+                let found = match self.seek_index_eq_record(state, spec.cursor_id, false)? {
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                    IOResult::Done(found) => found,
+                };
+                if !found {
+                    if program.connection.mvcc_tx_should_abort() {
+                        return Err(LimboError::CommitDependencyAborted);
+                    }
+                    return Err(LimboError::Corrupt(
+                        "bulk upsert IdxDelete: matching old index entry not found".into(),
+                    ));
+                }
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::ApplySecondaryDelete {
+                        idx_pos,
+                        entry_pos,
+                        step: DeleteStep::Delete,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            DeleteStep::Delete => {
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(spec.cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert index cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor.as_btree_mut().delete()? {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+                let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
+                    LimboError::InternalError("conflict index delete pos overflow".into())
+                })?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::ApplySecondaryDelete {
+                        idx_pos,
+                        entry_pos: next_entry,
+                        step: DeleteStep::Seek,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_apply_secondary_insert(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        idx_pos: usize,
+        entry_pos: usize,
+        step: WriteStep,
+    ) -> Result<IOResult<()>> {
+        let Some(spec) = data.indices.get(idx_pos) else {
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::CheckFks(ConflictFkPhase {
+                    fk_pos: 0,
+                    item_pos: 0,
+                    checking_updated: false,
+                    deferred_delta: 0,
+                });
+            }
+            return Ok(IOResult::Done(()));
+        };
+        let ins_len = self
+            .conflict
+            .as_ref()
+            .and_then(|c| c.write_index_inserts.get(idx_pos))
+            .map(Vec::len)
+            .unwrap_or(0);
+        if entry_pos >= ins_len {
+            let next_idx = idx_pos.checked_add(1).ok_or_else(|| {
+                LimboError::InternalError("conflict index insert idx overflow".into())
+            })?;
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::ApplySecondaryDelete {
+                    idx_pos: next_idx,
+                    entry_pos: 0,
+                    step: DeleteStep::Seek,
+                };
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let row_ref = self
+            .conflict
+            .as_ref()
+            .and_then(|c| c.write_index_inserts.get(idx_pos))
+            .and_then(|v| v.get(entry_pos).copied())
+            .ok_or_else(|| {
+                LimboError::InternalError("conflict write_index_inserts out of bounds".into())
+            })?;
+
+        match step {
+            WriteStep::Seek => {
+                match row_ref {
+                    IndexRowRef::Fresh(row_idx) => {
+                        let rowid = self.rowids.get(row_idx).copied().ok_or_else(|| {
+                            LimboError::InternalError("conflict fresh index rowid missing".into())
+                        })?;
+                        self.build_index_record_with_rowid(row_idx, rowid, spec, data)?;
+                    }
+                    IndexRowRef::UpdatedDisk(updated_idx) => {
+                        self.build_updated_disk_index_record(updated_idx, false, spec, data)?;
+                    }
+                }
+                let Register::Record(ref rec) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "conflict secondary insert expected serialized record".into(),
+                    ));
+                };
+                {
+                    let cursor_slot = state
+                        .cursors
+                        .get_mut(spec.cursor_id)
+                        .and_then(|c| c.as_mut());
+                    let Some(cursor) = cursor_slot else {
+                        return Err(LimboError::InternalError(
+                            "bulk insert index cursor missing".into(),
+                        ));
+                    };
+                    // Full `[key_cols..., rowid]` for a fresh rowid or already-deleted updated key
+                    // cannot match any existing interior cell: seek directly without `TryAdvance`.
+                    if let IOResult::IO(io) = cursor.as_btree_mut().seek(
+                        SeekKey::IndexKey(rec.as_record_ref()),
+                        SeekOp::GE { eq_only: true },
+                    )? {
+                        return Ok(IOResult::IO(io));
+                    }
+                }
+                Self::record_index_seek(state);
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::ApplySecondaryInsert {
+                        idx_pos,
+                        entry_pos,
+                        step: WriteStep::Insert,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+            WriteStep::Insert => {
+                let Register::Record(ref rec) = self.record_reg else {
+                    return Err(LimboError::InternalError(
+                        "bulk upsert expected index record for insert".into(),
+                    ));
+                };
+                let cursor_slot = state
+                    .cursors
+                    .get_mut(spec.cursor_id)
+                    .and_then(|c| c.as_mut());
+                let Some(cursor) = cursor_slot else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert index cursor missing".into(),
+                    ));
+                };
+                if let IOResult::IO(io) = cursor
+                    .as_btree_mut()
+                    .insert(&BTreeKey::new_index_key(rec.as_record_ref()))?
+                {
+                    return Ok(IOResult::IO(io));
+                }
+                state.record_rows_written(1);
+                let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
+                    LimboError::InternalError("conflict index insert pos overflow".into())
+                })?;
+                if let Some(c) = self.conflict.as_mut() {
+                    c.phase = ConflictExecPhase::ApplySecondaryInsert {
+                        idx_pos,
+                        entry_pos: next_entry,
+                        step: WriteStep::Seek,
+                    };
+                }
+                Ok(IOResult::Done(()))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_check_conflict_fks(
+        &mut self,
+        program: &Program,
+        state: &mut ProgramState,
+        data: &BulkInsertData,
+        p: ConflictFkPhase,
+    ) -> Result<IOResult<()>> {
+        let ConflictFkPhase {
+            fk_pos,
+            item_pos,
+            checking_updated,
+            deferred_delta,
+        } = p;
+        if !program.connection.foreign_keys_enabled() || data.child_fks.is_empty() {
+            self.phase = BulkExecPhase::Finalize;
+            return Ok(IOResult::Done(()));
+        }
+
+        let list_len = self
+            .conflict
+            .as_ref()
+            .map(|c| {
+                if checking_updated {
+                    c.updated_disk_rows.len()
+                } else {
+                    c.fresh_rows.len()
+                }
+            })
+            .unwrap_or(0);
+
+        if item_pos >= list_len {
+            if !checking_updated {
+                let has_updated_fks = matches!(
+                    &data.policy,
+                    BulkConflictPolicy::DoUpdate {
+                        affected_immediate_fks,
+                        ..
+                    } if !affected_immediate_fks.is_empty()
+                ) && self
+                    .conflict
+                    .as_ref()
+                    .is_some_and(|c| !c.updated_disk_rows.is_empty());
+                if has_updated_fks {
+                    if let Some(c) = self.conflict.as_mut() {
+                        c.phase = ConflictExecPhase::CheckFks(ConflictFkPhase {
+                            fk_pos: 0,
+                            item_pos: 0,
+                            checking_updated: true,
+                            deferred_delta,
+                        });
+                    }
+                    return Ok(IOResult::Done(()));
+                }
+            }
+            if deferred_delta > 0 {
+                program
+                    .connection
+                    .fk_deferred_violations
+                    .fetch_add(deferred_delta, AtomicOrdering::AcqRel);
+            }
+            self.phase = BulkExecPhase::Finalize;
+            return Ok(IOResult::Done(()));
+        }
+
+        let Some(fk) = data.child_fks.get(fk_pos) else {
+            let next_item = item_pos
+                .checked_add(1)
+                .ok_or_else(|| LimboError::InternalError("conflict FK item overflow".into()))?;
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::CheckFks(ConflictFkPhase {
+                    fk_pos: 0,
+                    item_pos: next_item,
+                    checking_updated,
+                    deferred_delta,
+                });
+            }
+            return Ok(IOResult::Done(()));
+        };
+
+        let should_check = if !checking_updated {
+            true
+        } else {
+            match &data.policy {
+                BulkConflictPolicy::DoUpdate {
+                    affected_immediate_fks,
+                    ..
+                } => !fk.deferred && affected_immediate_fks.contains(&fk_pos),
+                _ => false,
+            }
+        };
+        if !should_check {
+            let next_fk = fk_pos
+                .checked_add(1)
+                .ok_or_else(|| LimboError::InternalError("conflict FK pos overflow".into()))?;
+            if let Some(c) = self.conflict.as_mut() {
+                c.phase = ConflictExecPhase::CheckFks(ConflictFkPhase {
+                    fk_pos: next_fk,
+                    item_pos,
+                    checking_updated,
+                    deferred_delta,
+                });
+            }
+            return Ok(IOResult::Done(()));
+        }
+
+        Self::check_interrupted(program)?;
+        let parent_exists = if self.index_seek_step == IndexSeekStep::Advance {
+            match self.seek_index_eq_record(state, fk.parent_cursor_id, true)? {
+                IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                IOResult::Done(found) => found,
+            }
+        } else {
+            // Copy only the FK key columns into `self.scratch_vals` (zero full-row clone).
+            self.scratch_vals.clear();
+            let mut any_null = false;
+            for &place in &fk.key_places {
+                let Some(&col_pos) = fk.child_col_positions.get(place) else {
+                    return Err(LimboError::InternalError(
+                        "bulk insert FK child column position out of bounds".into(),
+                    ));
+                };
+                let val = if checking_updated {
+                    let Some(c) = self.conflict.as_ref() else {
+                        return Err(LimboError::InternalError(
+                            "conflict batch state missing".into(),
+                        ));
+                    };
+                    let udr = c.updated_disk_rows.get(item_pos).ok_or_else(|| {
+                        LimboError::InternalError("conflict FK updated row out of bounds".into())
+                    })?;
+                    if data.columns.get(col_pos).is_some_and(|c| c.is_rowid_alias) {
+                        Value::from_i64(udr.rowid)
+                    } else {
+                        udr.live_values.get(col_pos).cloned().unwrap_or(Value::Null)
+                    }
+                } else {
+                    let row_idx = self
+                        .conflict
+                        .as_ref()
+                        .and_then(|c| c.fresh_rows.get(item_pos).copied())
+                        .ok_or_else(|| {
+                            LimboError::InternalError("conflict FK fresh row out of bounds".into())
+                        })?;
+                    self.index_col_value(row_idx, col_pos, data)
+                };
+                if matches!(val, Value::Null) {
+                    any_null = true;
+                    break;
+                }
+                self.scratch_vals.push(val);
+            }
+            if any_null {
+                true
+            } else {
+                match self.probe_child_fk_scratch_loaded(program, state, fk)? {
+                    IOResult::IO(io) => return Ok(IOResult::IO(io)),
+                    IOResult::Done(found) => found,
+                }
+            }
+        };
+
+        let next_deferred = if !parent_exists {
+            if fk.deferred {
+                deferred_delta.checked_add(1).ok_or_else(|| {
+                    LimboError::InternalError("deferred FK violation counter overflow".into())
+                })?
+            } else {
+                if let Some((_, last_rid)) =
+                    self.conflict.as_ref().and_then(|c| c.last_fresh_arrival)
+                {
+                    program.connection.update_last_rowid(last_rid);
+                }
+                return Err(LimboError::ForeignKeyConstraint(
+                    "FOREIGN KEY constraint failed".to_string(),
+                ));
+            }
+        } else {
+            deferred_delta
+        };
+
+        let next_fk = fk_pos
+            .checked_add(1)
+            .ok_or_else(|| LimboError::InternalError("conflict FK pos overflow".into()))?;
+        if let Some(c) = self.conflict.as_mut() {
+            c.phase = ConflictExecPhase::CheckFks(ConflictFkPhase {
+                fk_pos: next_fk,
+                item_pos,
+                checking_updated,
+                deferred_delta: next_deferred,
+            });
+        }
+        Ok(IOResult::Done(()))
+    }
+
+    #[inline(never)]
     fn run_finalize(
         &mut self,
         program: &Program,
@@ -3459,13 +9805,25 @@ impl OpBulkInsertState {
             }
         }
 
-        if let Some(&last_rowid) = self.rowids.last() {
-            program.connection.update_last_rowid(last_rowid);
-        }
-        let n_rows = i64::try_from(self.num_rows)
-            .map_err(|_| LimboError::InternalError("bulk insert row count exceeds i64".into()))?;
-        if n_rows > 0 {
-            state.record_statement_changes(n_rows);
+        if !matches!(data.policy, BulkConflictPolicy::Abort) {
+            if let Some(c) = self.conflict.as_ref() {
+                if let Some((_, last_rowid)) = c.last_fresh_arrival {
+                    program.connection.update_last_rowid(last_rowid);
+                }
+                if c.total_changes > 0 {
+                    state.record_statement_changes(c.total_changes);
+                }
+            }
+        } else {
+            if let Some(&last_rowid) = self.rowids.last() {
+                program.connection.update_last_rowid(last_rowid);
+            }
+            let n_rows = i64::try_from(self.num_rows).map_err(|_| {
+                LimboError::InternalError("bulk insert row count exceeds i64".into())
+            })?;
+            if n_rows > 0 {
+                state.record_statement_changes(n_rows);
+            }
         }
         program.connection.record_bulk_insert_fast_path_run();
         Ok(())

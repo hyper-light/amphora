@@ -2842,6 +2842,33 @@ pub fn insn_to_row(
                 data.child_fks.len()
             ),
         ),
+        Insn::PgUpsertRowid { rowid_reg, op } => (
+            "PgUpsertRowid",
+            i64::try_from(*rowid_reg).unwrap_or(i64::MAX),
+            match op {
+                crate::vdbe::insn::PgUpsertRowidOp::Record => 0,
+                crate::vdbe::insn::PgUpsertRowidOp::CheckUnmodified => 1,
+                crate::vdbe::insn::PgUpsertRowidOp::ArmWithoutRowid => 2,
+                crate::vdbe::insn::PgUpsertRowidOp::CheckWithoutRowidCursor => 3,
+            },
+            0,
+            Value::build_text(""),
+            0,
+            match op {
+                crate::vdbe::insn::PgUpsertRowidOp::Record => {
+                    format!("pg_upsert_affected.insert(r[{rowid_reg}])")
+                }
+                crate::vdbe::insn::PgUpsertRowidOp::CheckUnmodified => {
+                    format!("pg_upsert_affected.check_unmodified(r[{rowid_reg}])")
+                }
+                crate::vdbe::insn::PgUpsertRowidOp::ArmWithoutRowid => {
+                    format!("pg_upsert_without_rowid.arm(cursor={rowid_reg})")
+                }
+                crate::vdbe::insn::PgUpsertRowidOp::CheckWithoutRowidCursor => {
+                    format!("pg_upsert_without_rowid.check_unmodified(cursor={rowid_reg})")
+                }
+            },
+        ),
         Insn::TreePages {
             cursor_id,
             target_reg,

@@ -755,6 +755,12 @@ pub fn emit_upsert(
     subqueries: &mut DoUpdateSubqueries,
 ) -> crate::Result<()> {
     if !ctx.table.has_rowid {
+        if ctx.pg_upsert_tracking == super::insert::PgUpsertTracking::WithoutRowid {
+            program.emit_insn(Insn::PgUpsertRowid {
+                rowid_reg: ctx.cursor_id,
+                op: crate::vdbe::insn::PgUpsertRowidOp::CheckWithoutRowidCursor,
+            });
+        }
         return super::without_rowid::emit_upsert(
             program,
             table,
@@ -776,6 +782,13 @@ pub fn emit_upsert(
         src_reg: ctx.conflict_rowid_reg,
         target_pc: ctx.loop_labels.row_done,
     });
+    // PostgreSQL 19 ExecOnConflictUpdate checks TM_SelfModified before evaluating DO UPDATE WHERE.
+    if ctx.pg_upsert_tracking == super::insert::PgUpsertTracking::Rowid {
+        program.emit_insn(Insn::PgUpsertRowid {
+            rowid_reg: ctx.conflict_rowid_reg,
+            op: crate::vdbe::insn::PgUpsertRowidOp::CheckUnmodified,
+        });
+    }
     let num_cols = ctx.table.columns().len();
     let layout = ctx.table.column_layout()?;
 
@@ -1666,6 +1679,12 @@ pub fn emit_upsert(
             record_reg,
             flag: InsertFlags::new().skip_last_rowid(),
             table_name: table.get_name().to_string(),
+        });
+    }
+    if ctx.pg_upsert_tracking == super::insert::PgUpsertTracking::Rowid {
+        program.emit_insn(Insn::PgUpsertRowid {
+            rowid_reg: new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
+            op: crate::vdbe::insn::PgUpsertRowidOp::Record,
         });
     }
 

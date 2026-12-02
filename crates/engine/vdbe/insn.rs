@@ -2720,6 +2720,27 @@ pub enum Insn {
     BulkInsert {
         data: Box<crate::storage::bulk_insert::BulkInsertData>,
     },
+
+    /// Tracks or checks rowids affected by a PostgreSQL `INSERT ... ON CONFLICT DO UPDATE`
+    /// statement to enforce SQLSTATE `21000` (`cardinality_violation`) on second modification.
+    PgUpsertRowid {
+        rowid_reg: usize,
+        op: PgUpsertRowidOp,
+    },
+}
+
+/// Operation performed by [`Insn::PgUpsertRowid`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgUpsertRowidOp {
+    /// Record that the current statement inserted or updated `rowid_reg`.
+    Record,
+    /// Fail with SQLSTATE `21000` if the current statement already affected `rowid_reg`.
+    CheckUnmodified,
+    /// Arm primary-key tracking for `WITHOUT ROWID` table cursor `rowid_reg` in this statement.
+    ArmWithoutRowid,
+    /// Fail with SQLSTATE `21000` if the `WITHOUT ROWID` row currently positioned on cursor
+    /// `rowid_reg` was already inserted or updated by this statement.
+    CheckWithoutRowidCursor,
 }
 
 const fn get_insn_virtual_table() -> [InsnFunction; InsnVariants::COUNT] {
@@ -2982,6 +3003,7 @@ impl InsnVariants {
             InsnVariants::StarProbes => execute::op_star_probes,
             InsnVariants::SetSkipping => execute::op_set_skipping,
             InsnVariants::BulkInsert => execute::op_bulk_insert,
+            InsnVariants::PgUpsertRowid => execute::op_pg_upsert_rowid,
         }
     }
 }
@@ -3049,6 +3071,7 @@ impl Insn {
             | Self::JournalMode { .. }
             | Self::SetSkipping { .. }
             | Self::BulkInsert { .. }
+            | Self::PgUpsertRowid { .. }
             | Self::Vacuum { .. } => false,
             Self::MaxPgcnt { new_max, .. } => *new_max == 0,
             // A recursive foreign-key action is treated as writable while it's still being

@@ -14941,6 +14941,13 @@ pub fn op_insert(
                             state,
                             cursor.insert(&BTreeKey::new_index_key(record.as_record_ref()))
                         );
+                        if let Some(super::PgUpsertSeen::WithoutRowid(tracker)) =
+                            state.pg_upsert_seen.as_deref_mut()
+                        {
+                            if tracker.cursor_id == *cursor_id {
+                                tracker.record_key(record.as_ref())?;
+                            }
+                        }
                     }
                     if state.active_op_state.insert().skip_on {
                         skipping_on_insert(program, state, *cursor_id, *key_reg, *record_reg);
@@ -19223,13 +19230,27 @@ pub fn op_bulk_insert(
     };
     let mut op_state = match state.active_op_state.bulk_insert().take() {
         Some(existing) => existing,
-        None => Box::new(crate::storage::bulk_insert::OpBulkInsertState::new(
-            data.table_cursor_id,
-        )),
+        None => match state.bulk_insert_scratch.take() {
+            Some(mut reused) => {
+                reused.reset_for_run(data.table_cursor_id);
+                reused
+            }
+            None => Box::new(crate::storage::bulk_insert::OpBulkInsertState::new(
+                data.table_cursor_id,
+            )),
+        },
     };
+    let reusable = matches!(
+        data.source,
+        crate::storage::bulk_insert::BulkBatchSource::Template { .. }
+    );
     match op_state.step(program, state, data) {
         Ok(IOResult::Done(())) => {
             state.active_op_state.clear();
+            if reusable {
+                op_state.clear_for_reuse();
+                state.bulk_insert_scratch = Some(op_state);
+            }
             state.pc = state.pc.checked_add(1).or_overflow()?;
             Ok(InsnFunctionStepResult::Step)
         }
@@ -19239,9 +19260,140 @@ pub fn op_bulk_insert(
         }
         Err(err) => {
             state.active_op_state.clear();
+            if reusable {
+                op_state.clear_for_reuse();
+                state.bulk_insert_scratch = Some(op_state);
+            }
             Err(err.into())
         }
     }
+}
+
+/// Tracks or verifies rows affected by a PostgreSQL `INSERT ... ON CONFLICT DO UPDATE`
+/// statement (`ExecOnConflictUpdate` `TM_SelfModified` -> SQLSTATE `21000`).
+pub fn op_pg_upsert_rowid(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    let Insn::PgUpsertRowid { rowid_reg, op } = insn else {
+        return Err(LimboError::InternalError("expected PgUpsertRowid instruction".into()).into());
+    };
+    match op {
+        crate::vdbe::insn::PgUpsertRowidOp::Record
+        | crate::vdbe::insn::PgUpsertRowidOp::CheckUnmodified => {
+            let Some(reg) = state.registers.get(*rowid_reg) else {
+                return Err(LimboError::InternalError(
+                    "PgUpsertRowid register out of bounds".into(),
+                )
+                .into());
+            };
+            let Value::Numeric(Numeric::Integer(rowid)) = reg.get_value() else {
+                return Err(LimboError::InternalError(
+                    "PgUpsertRowid expected integer rowid".into(),
+                )
+                .into());
+            };
+            match op {
+                crate::vdbe::insn::PgUpsertRowidOp::Record => {
+                    let seen = state.pg_upsert_seen.get_or_insert_with(|| {
+                        Box::new(super::PgUpsertSeen::Rowid(rustc_hash::FxHashSet::default()))
+                    });
+                    let super::PgUpsertSeen::Rowid(set) = seen.as_mut() else {
+                        return Err(LimboError::InternalError(
+                            "PgUpsertRowid expected Rowid tracking state".into(),
+                        )
+                        .into());
+                    };
+                    set.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
+                    set.insert(*rowid);
+                }
+                crate::vdbe::insn::PgUpsertRowidOp::CheckUnmodified => {
+                    if let Some(super::PgUpsertSeen::Rowid(set)) = state.pg_upsert_seen.as_deref() {
+                        if set.contains(rowid) {
+                            return Err(LimboError::Postgres {
+                                sqlstate: "21000",
+                                message:
+                                    "ON CONFLICT DO UPDATE command cannot affect row a second time"
+                                        .to_string(),
+                            }
+                            .into());
+                        }
+                    }
+                }
+                crate::vdbe::insn::PgUpsertRowidOp::ArmWithoutRowid
+                | crate::vdbe::insn::PgUpsertRowidOp::CheckWithoutRowidCursor => {}
+            }
+        }
+        crate::vdbe::insn::PgUpsertRowidOp::ArmWithoutRowid => {
+            let already_armed = matches!(
+                state.pg_upsert_seen.as_deref(),
+                Some(super::PgUpsertSeen::WithoutRowid(t)) if t.cursor_id == *rowid_reg
+            );
+            if !already_armed {
+                let Some((_, super::builder::CursorType::BTreeTable(table))) =
+                    program.cursor_ref.get(*rowid_reg)
+                else {
+                    return Err(LimboError::InternalError(
+                        "PgUpsertRowid ArmWithoutRowid expected BTreeTable cursor".into(),
+                    )
+                    .into());
+                };
+                let mut collations = Vec::new();
+                collations
+                    .try_reserve_exact(table.primary_key_columns.len())
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                for (col_name, _) in &table.primary_key_columns {
+                    let Some((_, column)) = table.get_column(col_name) else {
+                        return Err(LimboError::Corrupt(
+                            "WITHOUT ROWID primary key column missing from table schema".into(),
+                        )
+                        .into());
+                    };
+                    collations.push(
+                        table
+                            .primary_key_constraint_collation(col_name)
+                            .or_else(|| column.collation_opt())
+                            .unwrap_or_default(),
+                    );
+                }
+                state.pg_upsert_seen = Some(Box::new(super::PgUpsertSeen::WithoutRowid(
+                    super::PgUpsertWithoutRowidTracker::new(*rowid_reg, collations),
+                )));
+            }
+        }
+        crate::vdbe::insn::PgUpsertRowidOp::CheckWithoutRowidCursor => {
+            let cursor_slot = state.cursors.get_mut(*rowid_reg).and_then(|c| c.as_mut());
+            let Some(cursor) = cursor_slot else {
+                return Err(LimboError::InternalError(
+                    "PgUpsertRowid CheckWithoutRowidCursor cursor missing".into(),
+                )
+                .into());
+            };
+            let maybe_rec = match cursor.as_btree_mut().record()? {
+                IOResult::Done(rec) => rec,
+                IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
+            };
+            if let Some(record) = maybe_rec {
+                if let Some(super::PgUpsertSeen::WithoutRowid(tracker)) =
+                    state.pg_upsert_seen.as_deref_mut()
+                {
+                    if tracker.contains_key(record)? {
+                        return Err(LimboError::Postgres {
+                            sqlstate: "21000",
+                            message:
+                                "ON CONFLICT DO UPDATE command cannot affect row a second time"
+                                    .to_string(),
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+    state.pc = state.pc.checked_add(1).or_overflow()?;
+    Ok(InsnFunctionStepResult::Step)
 }
 
 /// Amphora (PL.7, T-PL.7.1): [Insn::TreePages], the walk [Insn::Count] makes, its pages kept.

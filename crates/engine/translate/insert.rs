@@ -124,6 +124,14 @@ pub struct InsertKeyLabels {
     pub key_generation: BranchOffset,
 }
 
+/// PostgreSQL 19 `ON CONFLICT DO UPDATE` intra-statement affected-row tracking mode (`21000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgUpsertTracking {
+    None,
+    Rowid,
+    WithoutRowid,
+}
+
 #[allow(dead_code)]
 pub struct InsertEmitCtx<'a> {
     /// Parent table being inserted into
@@ -166,6 +174,9 @@ pub struct InsertEmitCtx<'a> {
     /// When present, RETURNING rows are buffered into an ephemeral table during the DML loop,
     /// then scanned back and yielded to the caller after all DML is complete.
     pub returning_buffer: Option<ReturningBufferCtx>,
+    /// Active under `PostgresDialect` when an `ON CONFLICT ... DO UPDATE` clause is present,
+    /// enforcing SQLSTATE `21000` on intra-statement double modification.
+    pub pg_upsert_tracking: PgUpsertTracking,
 }
 
 impl<'a> InsertEmitCtx<'a> {
@@ -219,6 +230,7 @@ impl<'a> InsertEmitCtx<'a> {
             autoincrement_meta: None,
             database_id,
             returning_buffer: None,
+            pg_upsert_tracking: PgUpsertTracking::None,
         })
     }
 }
@@ -330,7 +342,6 @@ pub fn translate_insert(
     program.begin_write_on_database(database_id, schema_cookie)?;
 
     if inserting_multiple_rows
-        && upsert_actions.is_empty()
         && returning.is_empty()
         && cdc_table.is_none()
         && with_around_select.is_none()
@@ -339,9 +350,11 @@ pub fn translate_insert(
             &BulkInsertEmitContext {
                 resolver,
                 table: &btree_table,
+                table_alias: tbl_name.alias.as_ref().map(ast::Name::as_str),
                 columns: &columns,
                 body: &body,
                 on_conflict,
+                upsert_actions: &upsert_actions,
                 database_id,
                 connection,
             },
@@ -496,6 +509,22 @@ pub fn translate_insert(
         database_id,
     )?;
     let has_upsert = !upsert_actions.is_empty();
+    let has_pg_do_update = inserting_multiple_rows
+        && connection.dialect().name() == "postgres"
+        && upsert_actions
+            .iter()
+            .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }));
+    ctx.pg_upsert_tracking = if !has_pg_do_update {
+        PgUpsertTracking::None
+    } else if ctx.table.has_rowid {
+        PgUpsertTracking::Rowid
+    } else {
+        program.emit_insn(Insn::PgUpsertRowid {
+            rowid_reg: ctx.cursor_id,
+            op: crate::vdbe::insn::PgUpsertRowidOp::ArmWithoutRowid,
+        });
+        PgUpsertTracking::WithoutRowid
+    };
 
     // Set up the program to return result columns if RETURNING is specified
     if !result_columns.is_empty() {
@@ -1102,6 +1131,12 @@ pub fn translate_insert(
             flag: insert_flags,
             table_name: table_name.to_string(),
         });
+        if ctx.pg_upsert_tracking == PgUpsertTracking::Rowid {
+            program.emit_insn(Insn::PgUpsertRowid {
+                rowid_reg: insertion.key_register(),
+                op: crate::vdbe::insn::PgUpsertRowidOp::Record,
+            });
+        }
     } else {
         super::without_rowid::write_row(
             program,
@@ -4532,14 +4567,83 @@ fn without_rowid_preflight(
 struct BulkInsertEmitContext<'a> {
     resolver: &'a Resolver<'a>,
     table: &'a Arc<BTreeTable>,
+    table_alias: Option<&'a str>,
     columns: &'a [ast::Name],
     body: &'a InsertBody,
     on_conflict: Option<ResolveType>,
+    upsert_actions: &'a [(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
     database_id: usize,
     connection: &'a Arc<Connection>,
 }
 
-/// Fail-closed translator for plain multi-row `INSERT INTO t (...) VALUES (...), (...)`.
+fn classify_bulk_conflict_intent<'a>(
+    on_conflict: Option<ResolveType>,
+    upsert_actions: &'a [(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
+    table_alias: Option<&'a str>,
+) -> Option<crate::storage::bulk_insert::BulkConflictIntent<'a>> {
+    use crate::storage::bulk_insert::BulkConflictIntent;
+
+    match on_conflict {
+        None | Some(ResolveType::Abort) => {
+            if upsert_actions.is_empty() {
+                return Some(BulkConflictIntent::Abort);
+            }
+            let [(target, _, upsert)] = upsert_actions else {
+                return None;
+            };
+            if upsert
+                .index
+                .as_ref()
+                .is_some_and(|idx| idx.where_clause.is_some())
+            {
+                return None;
+            }
+            match &upsert.do_clause {
+                UpsertDo::Nothing => {
+                    let target = match target {
+                        ResolvedUpsertTarget::CatchAll => None,
+                        ResolvedUpsertTarget::PrimaryKey | ResolvedUpsertTarget::Index(_) => {
+                            Some(target)
+                        }
+                    };
+                    Some(BulkConflictIntent::DoNothing { target })
+                }
+                UpsertDo::Set { sets, where_clause } => {
+                    if where_clause.is_some() || matches!(target, ResolvedUpsertTarget::CatchAll) {
+                        return None;
+                    }
+                    Some(BulkConflictIntent::DoUpdate {
+                        target,
+                        sets,
+                        table_alias,
+                    })
+                }
+            }
+        }
+        Some(ResolveType::Ignore) => {
+            // `bind_insert` appends one synthetic catch-all `DO NOTHING` for plain `OR IGNORE`.
+            let [(ResolvedUpsertTarget::CatchAll, _, upsert)] = upsert_actions else {
+                return None;
+            };
+            if matches!(upsert.do_clause, UpsertDo::Nothing) && upsert.index.is_none() {
+                Some(BulkConflictIntent::OrIgnore)
+            } else {
+                None
+            }
+        }
+        Some(ResolveType::Replace) => {
+            if upsert_actions.is_empty() {
+                Some(BulkConflictIntent::OrReplace)
+            } else {
+                None
+            }
+        }
+        Some(ResolveType::Fail | ResolveType::Rollback) => None,
+    }
+}
+
+/// Fail-closed translator for eligible multi-row `INSERT ... VALUES` (plain, `OR IGNORE`,
+/// `OR REPLACE`, `ON CONFLICT DO NOTHING`, and `ON CONFLICT(...) DO UPDATE`).
 /// Returns `Ok(true)` if the sorted-batch bulk-insert opcode was emitted, or `Ok(false)` without
 /// mutating `program` when the statement must fall back to the standard VDBE loop.
 fn try_emit_bulk_insert(
@@ -4549,7 +4653,7 @@ fn try_emit_bulk_insert(
     use crate::storage::bulk_insert::{
         analyze_eligibility, emit_bulk_insert_program_body, eval_pure_constant_expr,
         is_pure_bulk_value_expr, BatchRowidKinds, BulkBatchSource, BulkEligibility,
-        BulkEligibilityContext, BulkValueSource, FkCheckMode,
+        BulkEligibilityContext, BulkValueSource, FkCheckMode, PlannedConflictPolicy,
     };
 
     let InsertBody::Select(select, None) = ctx.body else {
@@ -4569,6 +4673,12 @@ fn try_emit_bulk_insert(
         return Ok(false);
     }
 
+    let Some(conflict) =
+        classify_bulk_conflict_intent(ctx.on_conflict, ctx.upsert_actions, ctx.table_alias)
+    else {
+        return Ok(false);
+    };
+
     let col_names: Vec<&str> = ctx.columns.iter().map(ast::Name::as_str).collect();
     let is_subprogram = program.flags.is_subprogram() || program.trigger.is_some();
     let has_other_temp = ctx.database_id != crate::TEMP_DB_ID && ctx.resolver.has_temp_database();
@@ -4581,7 +4691,7 @@ fn try_emit_bulk_insert(
                     temp_schema: Some(temp_schema),
                     database_id: ctx.database_id,
                     connection: ctx.connection,
-                    on_conflict: ctx.on_conflict,
+                    conflict,
                     columns: &col_names,
                     cdc_active: false,
                     is_subprogram,
@@ -4594,7 +4704,7 @@ fn try_emit_bulk_insert(
                 temp_schema: None,
                 database_id: ctx.database_id,
                 connection: ctx.connection,
-                on_conflict: ctx.on_conflict,
+                conflict,
                 columns: &col_names,
                 cdc_active: false,
                 is_subprogram,
@@ -4606,7 +4716,8 @@ fn try_emit_bulk_insert(
     };
 
     // Pass 1 (read-only): validate arities and pureness of every cell before mutating `program`.
-    let has_non_transactional_rowid = plan.has_non_transactional_rowid(ctx.connection);
+    let scan_rowid_kinds = plan.has_non_transactional_rowid(ctx.connection)
+        || !matches!(plan.policy, PlannedConflictPolicy::Abort);
     let nullable_rowid_idx = plan.rowid_input.nullable_input_idx();
     let mut rowid_kinds = BatchRowidKinds::initial_for(&plan.rowid_input);
 
@@ -4619,7 +4730,7 @@ fn try_emit_bulk_insert(
                 return Ok(false);
             }
         }
-        if has_non_transactional_rowid {
+        if scan_rowid_kinds {
             if let Some(idx) = nullable_rowid_idx {
                 if let Some(expr) = row.get(idx) {
                     match expr.as_ref() {
@@ -4668,7 +4779,7 @@ fn try_emit_bulk_insert(
     let row_width = plan.input_width;
     emit_bulk_insert_program_body(
         program,
-        plan,
+        *plan,
         BulkBatchSource::Template { row_width, cells },
         FkCheckMode::PostBatch,
     )?;

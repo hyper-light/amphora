@@ -630,7 +630,6 @@ fn oracle_04_pg_on_conflict_do_nothing_self_conflict_and_single_hit_do_update() 
 /// Expect: exact PostgreSQL 19 SQLSTATE `21000` (`cardinality_violation`) on every case and
 /// atomic rollback preserving pre-statement table contents (`[]` and `[(1, 40)]`).
 #[test]
-#[ignore = "W4-B3 acceptance target: PG 21000 intra-batch double ON CONFLICT DO UPDATE"]
 fn oracle_04_pg_intra_batch_double_do_update_cardinality_21000() {
     for backend in BACKENDS {
         let ctx = format!("Postgres-21000/{backend:?}");
