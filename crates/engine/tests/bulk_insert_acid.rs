@@ -3344,3 +3344,368 @@ fn r4_mvcc_bound_and_postbatch_mixed_explicit_and_null_rowids_match_vdbe() {
         }
     }
 }
+
+/// Do: insert `[(100, 1), (NULL, 2)]` into `t(rowid, v)` on `DialectKind::Postgres` +
+/// `StorageMode::Versioned` via SQL literal multi-row `INSERT`, bound SQL (`?` and `$1..$4`), and
+/// `Connection::bulk_insert_rows` in both `FkCheckMode::PostBatch` and `FkCheckMode::PerRow`, then
+/// follow with 99 plain `INSERT INTO t(v)` rows and compare against standard row-by-row SQL.
+/// Expect: every path assigns `[(100, 1), (101, 2)]` with `last_insert_rowid() == 101`, API paths
+/// fail closed (`used_fast_path == false`), subsequent plain inserts start at `102` without
+/// overwriting `(100, 1)` (`count(*) == 101`), and pure-explicit / pure-auto positive controls
+/// retain the fast path (`T-T1.7.1`, `AC-T1.8.6`, `T-PG.9.3`).
+#[test]
+fn r5_pg_versioned_mixed_explicit_and_null_rowid_sql_and_api() {
+    let run_case = |kind: &str| -> (Vec<Vec<Value>>, i64, i64, Vec<Vec<Value>>) {
+        let db = open_db(DialectKind::Postgres, StorageMode::Versioned);
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE t(v INTEGER)").unwrap();
+
+        match kind {
+            "oracle_row_by_row" => {
+                conn.execute("INSERT INTO t(rowid, v) VALUES (100, 1)")
+                    .unwrap();
+                conn.execute("INSERT INTO t(rowid, v) VALUES (NULL, 2)")
+                    .unwrap();
+            }
+            "sql_literal" => {
+                let sql = "INSERT INTO t(rowid, v) VALUES (100, 1), (NULL, 2)";
+                assert!(
+                    !explain_has_bulk_insert(conn, sql),
+                    "pg/versioned sql_literal mixed explicit+NULL must fail closed"
+                );
+                conn.execute(sql).unwrap();
+                assert_eq!(conn.changes(), 2, "pg/versioned sql_literal changes");
+            }
+            "sql_bound_qmark" => {
+                let sql = "INSERT INTO t(rowid, v) VALUES (?, ?), (?, ?)";
+                assert!(
+                    !explain_has_bulk_insert(conn, sql),
+                    "pg/versioned sql_bound_qmark nullable rowid must fail closed"
+                );
+                let mut stmt = conn.prepare(sql).unwrap();
+                for (i, v) in [int(100), int(1), Value::Null, int(2)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                        .unwrap();
+                }
+                stmt.run_ignore_rows().unwrap();
+                assert_eq!(conn.changes(), 2, "pg/versioned sql_bound_qmark changes");
+            }
+            "sql_bound_dollar" => {
+                let sql = "INSERT INTO t(rowid, v) VALUES ($1, $2), ($3, $4)";
+                assert!(
+                    !explain_has_bulk_insert(conn, sql),
+                    "pg/versioned sql_bound_dollar nullable rowid must fail closed"
+                );
+                let mut stmt = conn.prepare(sql).unwrap();
+                for (i, v) in [int(100), int(1), Value::Null, int(2)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                        .unwrap();
+                }
+                stmt.run_ignore_rows().unwrap();
+                assert_eq!(conn.changes(), 2, "pg/versioned sql_bound_dollar changes");
+            }
+            "api_post_batch" | "api_per_row" => {
+                let fk_check_mode = if kind == "api_post_batch" {
+                    FkCheckMode::PostBatch
+                } else {
+                    FkCheckMode::PerRow
+                };
+                let out = conn
+                    .bulk_insert_rows(
+                        "t",
+                        Some(&["rowid", "v"]),
+                        &[[int(100), int(1)], [Value::Null, int(2)]],
+                        BulkInsertOpts { fk_check_mode },
+                    )
+                    .unwrap();
+                assert_eq!(out.rows_inserted, 2, "pg/versioned {kind}: rows_inserted");
+                assert_eq!(
+                    out.last_insert_rowid,
+                    Some(101),
+                    "pg/versioned {kind}: outcome last_insert_rowid"
+                );
+                assert!(
+                    !out.used_fast_path,
+                    "pg/versioned {kind}: mixed explicit+NULL must fail closed"
+                );
+                assert_eq!(conn.changes(), 2, "pg/versioned {kind}: changes");
+            }
+            _ => unreachable!(),
+        }
+
+        let last_rowid = conn.last_insert_rowid();
+        let initial_rows = query(conn, "SELECT rowid, v FROM t ORDER BY v");
+
+        // Follow with 99 plain inserts: if NULL had wrongly gotten rowid 1, rowid 100 would be
+        // silently overwritten during these inserts and count(*) would drop from 101 to 100.
+        conn.execute("BEGIN").unwrap();
+        for n in 1_i64..=99 {
+            conn.execute(format!("INSERT INTO t(v) VALUES ({})", 1000 + n))
+                .unwrap();
+        }
+        conn.execute("COMMIT").unwrap();
+
+        let total_count = scalar_i64(conn, "SELECT count(*) FROM t");
+        let after_bounds = query(conn, "SELECT min(rowid), max(rowid) FROM t WHERE v >= 1001");
+        assert_rows_typed(
+            &query(conn, "SELECT rowid, v FROM t WHERE rowid = 100"),
+            &[vec![int(100), int(1)]],
+            &format!("pg/versioned {kind}: explicit rowid 100 must survive 99 plain inserts"),
+        );
+        assert_integrity_ok(conn, &format!("pg/versioned {kind}"));
+        (initial_rows, last_rowid, total_count, after_bounds)
+    };
+
+    let expected_rows = vec![vec![int(100), int(1)], vec![int(101), int(2)]];
+    let expected_bounds = vec![vec![int(102), int(200)]];
+    let oracle = run_case("oracle_row_by_row");
+    assert_rows_typed(
+        &oracle.0,
+        &expected_rows,
+        "pg/versioned oracle initial rows",
+    );
+    assert_eq!(oracle.1, 101, "pg/versioned oracle last_insert_rowid");
+    assert_eq!(oracle.2, 101, "pg/versioned oracle total count");
+    assert_rows_typed(&oracle.3, &expected_bounds, "pg/versioned oracle bounds");
+
+    for kind in [
+        "sql_literal",
+        "sql_bound_qmark",
+        "sql_bound_dollar",
+        "api_post_batch",
+        "api_per_row",
+    ] {
+        let got = run_case(kind);
+        assert_rows_typed(
+            &got.0,
+            &oracle.0,
+            &format!("pg/versioned {kind}: initial rows parity with oracle"),
+        );
+        assert_eq!(
+            got.1, oracle.1,
+            "pg/versioned {kind}: last_insert_rowid parity with oracle"
+        );
+        assert_eq!(
+            got.2, oracle.2,
+            "pg/versioned {kind}: post-99-inserts count parity with oracle"
+        );
+        assert_rows_typed(
+            &got.3,
+            &oracle.3,
+            &format!("pg/versioned {kind}: follow-up rowid bounds parity with oracle"),
+        );
+    }
+
+    // Positive controls on PG + Versioned: pure-explicit and pure-auto batches without UNIQUE
+    // indexes stay on the bulk fast path in both FK modes.
+    for fk_check_mode in [FkCheckMode::PostBatch, FkCheckMode::PerRow] {
+        let db = open_db(DialectKind::Postgres, StorageMode::Versioned);
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE pos_exp(v INTEGER)").unwrap();
+        let out_exp = conn
+            .bulk_insert_rows(
+                "pos_exp",
+                Some(&["rowid", "v"]),
+                &[[int(20), int(1)], [int(10), int(2)]],
+                BulkInsertOpts { fk_check_mode },
+            )
+            .unwrap();
+        assert!(
+            out_exp.used_fast_path,
+            "pg/versioned {fk_check_mode:?}: pure explicit rowid batch keeps fast path"
+        );
+        assert_eq!(out_exp.last_insert_rowid, Some(10));
+
+        conn.execute("CREATE TABLE pos_auto(v INTEGER)").unwrap();
+        let out_auto = conn
+            .bulk_insert_rows(
+                "pos_auto",
+                Some(&["rowid", "v"]),
+                &[[Value::Null, int(1)], [Value::Null, int(2)]],
+                BulkInsertOpts { fk_check_mode },
+            )
+            .unwrap();
+        assert!(
+            out_auto.used_fast_path,
+            "pg/versioned {fk_check_mode:?}: pure NULL rowid batch without UNIQUE keeps fast path"
+        );
+        assert_eq!(out_auto.last_insert_rowid, Some(2));
+        assert_rows_typed(
+            &query(conn, "SELECT rowid, v FROM pos_auto ORDER BY rowid"),
+            &[vec![int(1), int(1)], vec![int(2), int(2)]],
+            &format!("pg/versioned {fk_check_mode:?}: pos_auto rows"),
+        );
+        assert_integrity_ok(conn, &format!("pg/versioned {fk_check_mode:?}: pos"));
+    }
+}
+
+/// Do: on `DialectKind::Postgres` + `StorageMode::Versioned`, seed `t(v INTEGER)` with 3 rows
+/// (rowids `1..=3`), close and reopen the database so the in-memory PG rowid counter is empty, then
+/// insert `[(100, 10), (NULL, 20)]` via row-by-row SQL, multi-row SQL literal, bound SQL, and API
+/// `bulk_insert_rows` (`PostBatch` and `PerRow`), followed by 96 plain inserts.
+/// Expect: every path assigns rowid `101` (never `4`) with `last_insert_rowid() == 101`, preserves
+/// `(100, 10)` across all 96 follow-up inserts (`count(*) == 101`), and matches the standard
+/// row-by-row SQL oracle (`T-T1.7.1`, `AC-T1.8.6`, `T-PG.9.3`).
+#[test]
+fn r5_pg_versioned_reopen_mixed_explicit_and_null_rowid() {
+    let run_reopen_case = |kind: &str| -> (Vec<Vec<Value>>, i64, i64, Vec<Vec<Value>>) {
+        let db = open_db(DialectKind::Postgres, StorageMode::Versioned);
+        {
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE t(v INTEGER)").unwrap();
+            conn.execute("INSERT INTO t(v) VALUES (1001), (1002), (1003)")
+                .unwrap();
+            assert_rows_typed(
+                &query(conn, "SELECT rowid, v FROM t ORDER BY rowid"),
+                &[
+                    vec![int(1), int(1001)],
+                    vec![int(2), int(1002)],
+                    vec![int(3), int(1003)],
+                ],
+                &format!("pg/versioned reopen {kind}: seeded rows"),
+            );
+        }
+
+        let path = db.db_path.clone();
+        let _keep_dir = db.dir;
+        drop(db.conn);
+        drop(db._db);
+
+        let (_db2, conn2) =
+            open_existing(&path, DialectKind::Postgres, StorageMode::Versioned, false);
+
+        match kind {
+            "oracle_row_by_row" => {
+                conn2
+                    .execute("INSERT INTO t(rowid, v) VALUES (100, 10)")
+                    .unwrap();
+                conn2
+                    .execute("INSERT INTO t(rowid, v) VALUES (NULL, 20)")
+                    .unwrap();
+            }
+            "sql_literal" => {
+                conn2
+                    .execute("INSERT INTO t(rowid, v) VALUES (100, 10), (NULL, 20)")
+                    .unwrap();
+            }
+            "sql_bound" => {
+                let mut stmt = conn2
+                    .prepare("INSERT INTO t(rowid, v) VALUES (?, ?), (?, ?)")
+                    .unwrap();
+                for (i, v) in [int(100), int(10), Value::Null, int(20)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                        .unwrap();
+                }
+                stmt.run_ignore_rows().unwrap();
+            }
+            "api_post_batch" | "api_per_row" => {
+                let fk_check_mode = if kind == "api_post_batch" {
+                    FkCheckMode::PostBatch
+                } else {
+                    FkCheckMode::PerRow
+                };
+                let out = conn2
+                    .bulk_insert_rows(
+                        "t",
+                        Some(&["rowid", "v"]),
+                        &[[int(100), int(10)], [Value::Null, int(20)]],
+                        BulkInsertOpts { fk_check_mode },
+                    )
+                    .unwrap();
+                assert_eq!(out.rows_inserted, 2, "pg/versioned reopen {kind}: rows");
+                assert_eq!(
+                    out.last_insert_rowid,
+                    Some(101),
+                    "pg/versioned reopen {kind}: outcome last_insert_rowid"
+                );
+                assert!(
+                    !out.used_fast_path,
+                    "pg/versioned reopen {kind}: mixed explicit+NULL must fail closed"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let last_rowid = conn2.last_insert_rowid();
+        let after_batch = query(&conn2, "SELECT rowid, v FROM t ORDER BY rowid");
+
+        conn2.execute("BEGIN").unwrap();
+        for n in 1_i64..=96 {
+            conn2
+                .execute(format!("INSERT INTO t(v) VALUES ({})", 2000 + n))
+                .unwrap();
+        }
+        conn2.execute("COMMIT").unwrap();
+
+        let total_count = scalar_i64(&conn2, "SELECT count(*) FROM t");
+        let follow_bounds = query(
+            &conn2,
+            "SELECT min(rowid), max(rowid) FROM t WHERE v >= 2001",
+        );
+        assert_rows_typed(
+            &query(&conn2, "SELECT rowid, v FROM t WHERE rowid = 100"),
+            &[vec![int(100), int(10)]],
+            &format!(
+                "pg/versioned reopen {kind}: explicit rowid 100 must survive 96 plain inserts"
+            ),
+        );
+        assert_integrity_ok(&conn2, &format!("pg/versioned reopen {kind}"));
+        (after_batch, last_rowid, total_count, follow_bounds)
+    };
+
+    let expected_after_batch = vec![
+        vec![int(1), int(1001)],
+        vec![int(2), int(1002)],
+        vec![int(3), int(1003)],
+        vec![int(100), int(10)],
+        vec![int(101), int(20)],
+    ];
+    let expected_bounds = vec![vec![int(102), int(197)]];
+    let oracle = run_reopen_case("oracle_row_by_row");
+    assert_rows_typed(
+        &oracle.0,
+        &expected_after_batch,
+        "pg/versioned reopen oracle rows",
+    );
+    assert_eq!(
+        oracle.1, 101,
+        "pg/versioned reopen oracle last_insert_rowid"
+    );
+    assert_eq!(oracle.2, 101, "pg/versioned reopen oracle count");
+    assert_rows_typed(
+        &oracle.3,
+        &expected_bounds,
+        "pg/versioned reopen oracle bounds",
+    );
+
+    for kind in ["sql_literal", "sql_bound", "api_post_batch", "api_per_row"] {
+        let got = run_reopen_case(kind);
+        assert_rows_typed(
+            &got.0,
+            &oracle.0,
+            &format!("pg/versioned reopen {kind}: rows parity with oracle"),
+        );
+        assert_eq!(
+            got.1, oracle.1,
+            "pg/versioned reopen {kind}: last_insert_rowid parity with oracle"
+        );
+        assert_eq!(
+            got.2, oracle.2,
+            "pg/versioned reopen {kind}: count parity with oracle"
+        );
+        assert_rows_typed(
+            &got.3,
+            &oracle.3,
+            &format!("pg/versioned reopen {kind}: bounds parity with oracle"),
+        );
+    }
+}

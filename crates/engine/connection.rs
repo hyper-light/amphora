@@ -2954,8 +2954,8 @@ impl Connection {
         opts: crate::BulkInsertOpts,
     ) -> Result<crate::BulkInsertOutcome> {
         use crate::storage::bulk_insert::{
-            analyze_eligibility, emit_bulk_insert_program_body, BulkBatchSource, BulkEligibility,
-            BulkEligibilityContext, BulkInsertOutcome, BulkRowidInput, DirectRows,
+            analyze_eligibility, emit_bulk_insert_program_body, BatchRowidKinds, BulkBatchSource,
+            BulkEligibility, BulkEligibilityContext, BulkInsertOutcome, DirectRows,
         };
         use crate::translate::planner::ROWID_STRS;
         use crate::util::normalize_ident;
@@ -3045,7 +3045,6 @@ impl Connection {
         }
 
         let cdc_active = self.get_capture_data_changes_info().is_some();
-        let is_mvcc = self.mv_store_for_db(database_id).is_some();
         let has_rowid = resolved_table.btree().is_some_and(|bt| bt.has_rowid);
 
         let eligibility = if let Some(btree_table) = resolved_table.btree() {
@@ -3069,55 +3068,23 @@ impl Connection {
             BulkEligibility::Ineligible
         };
 
-        let has_non_transactional_rowid = is_mvcc
-            || (self.versioned_for(database_id).is_some() && self.db.dialect().name() != "sqlite");
         let plan_opt = match eligibility {
             BulkEligibility::Eligible(plan) => {
-                let (saw_explicit_rowid, saw_auto_rowid) = match &plan.rowid_input {
-                    BulkRowidInput::Auto => (false, true),
-                    BulkRowidInput::ExplicitRowid { input_idx } => {
-                        let mut saw_explicit = false;
-                        let mut saw_null = false;
+                let mut rowid_kinds = BatchRowidKinds::initial_for(&plan.rowid_input);
+                if plan.has_non_transactional_rowid(self) {
+                    if let Some(idx) = plan.rowid_input.nullable_input_idx() {
                         for row in rows {
-                            match row.as_ref().get(*input_idx) {
-                                Some(Value::Null) => saw_null = true,
-                                Some(_) => saw_explicit = true,
-                                None => {}
+                            if let Some(val) = row.as_ref().get(idx) {
+                                rowid_kinds.record_value(val);
                             }
                         }
-                        (saw_explicit, saw_null)
                     }
-                    BulkRowidInput::RowidAlias {
-                        input_idx: Some(idx),
-                        forbids_null,
-                        ..
-                    } => {
-                        if *forbids_null {
-                            (true, false)
-                        } else {
-                            let mut saw_explicit = false;
-                            let mut saw_null = false;
-                            for row in rows {
-                                match row.as_ref().get(*idx) {
-                                    Some(Value::Null) => saw_null = true,
-                                    Some(_) => saw_explicit = true,
-                                    None => {}
-                                }
-                            }
-                            (saw_explicit, saw_null)
-                        }
-                    }
-                    BulkRowidInput::RowidAlias {
-                        input_idx: None, ..
-                    } => (true, false),
-                };
-                let mixed_mvcc = is_mvcc && saw_explicit_rowid && saw_auto_rowid;
-                let has_stage2_conflict = plan.indices.iter().any(|idx| idx.unique)
-                    || (matches!(opts.fk_check_mode, crate::FkCheckMode::PerRow)
-                        && plan.child_fks.iter().any(|fk| !fk.deferred));
-                if mixed_mvcc
-                    || (has_non_transactional_rowid && saw_auto_rowid && has_stage2_conflict)
-                {
+                }
+                if plan.non_transactional_rowid_requires_fallback(
+                    self,
+                    opts.fk_check_mode,
+                    rowid_kinds,
+                ) {
                     None
                 } else {
                     Some(plan)

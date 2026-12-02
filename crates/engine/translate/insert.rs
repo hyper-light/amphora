@@ -344,7 +344,6 @@ pub fn translate_insert(
                 on_conflict,
                 database_id,
                 connection,
-                is_mvcc,
             },
         )?
     {
@@ -4538,7 +4537,6 @@ struct BulkInsertEmitContext<'a> {
     on_conflict: Option<ResolveType>,
     database_id: usize,
     connection: &'a Arc<Connection>,
-    is_mvcc: bool,
 }
 
 /// Fail-closed translator for plain multi-row `INSERT INTO t (...) VALUES (...), (...)`.
@@ -4550,8 +4548,8 @@ fn try_emit_bulk_insert(
 ) -> Result<bool> {
     use crate::storage::bulk_insert::{
         analyze_eligibility, emit_bulk_insert_program_body, eval_pure_constant_expr,
-        is_pure_bulk_value_expr, BulkBatchSource, BulkEligibility, BulkEligibilityContext,
-        BulkRowidInput, BulkValueSource, FkCheckMode,
+        is_pure_bulk_value_expr, BatchRowidKinds, BulkBatchSource, BulkEligibility,
+        BulkEligibilityContext, BulkValueSource, FkCheckMode,
     };
 
     let InsertBody::Select(select, None) = ctx.body else {
@@ -4608,29 +4606,9 @@ fn try_emit_bulk_insert(
     };
 
     // Pass 1 (read-only): validate arities and pureness of every cell before mutating `program`.
-    let rowid_in_idx = match &plan.rowid_input {
-        BulkRowidInput::ExplicitRowid { input_idx } => Some((*input_idx, false)),
-        BulkRowidInput::RowidAlias {
-            input_idx: Some(idx),
-            forbids_null,
-            ..
-        } => Some((*idx, *forbids_null)),
-        _ => None,
-    };
-    let has_non_transactional_rowid = ctx.is_mvcc
-        || (ctx.connection.versioned_for(ctx.database_id).is_some()
-            && ctx.connection.dialect().name() != "sqlite");
-    let mut saw_explicit_rowid = false;
-    let mut saw_nullable_rowid = false;
-    let mut may_allocate_auto_rowid = matches!(
-        plan.rowid_input,
-        BulkRowidInput::Auto
-            | BulkRowidInput::RowidAlias {
-                input_idx: None,
-                forbids_null: false,
-                ..
-            }
-    );
+    let has_non_transactional_rowid = plan.has_non_transactional_rowid(ctx.connection);
+    let nullable_rowid_idx = plan.rowid_input.nullable_input_idx();
+    let mut rowid_kinds = BatchRowidKinds::initial_for(&plan.rowid_input);
 
     for row in rows {
         if row.len() != plan.input_width {
@@ -4642,36 +4620,24 @@ fn try_emit_bulk_insert(
             }
         }
         if has_non_transactional_rowid {
-            if let Some((idx, forbids_null)) = rowid_in_idx {
-                if !forbids_null {
-                    if let Some(expr) = row.get(idx) {
-                        match expr.as_ref() {
-                            Expr::Variable(_) => {
-                                saw_nullable_rowid = true;
-                                saw_explicit_rowid = true;
-                                may_allocate_auto_rowid = true;
-                            }
-                            other => match eval_pure_constant_expr(other) {
-                                Some(crate::Value::Null) => {
-                                    saw_nullable_rowid = true;
-                                    may_allocate_auto_rowid = true;
-                                }
-                                Some(_) => saw_explicit_rowid = true,
-                                None => return Ok(false),
-                            },
-                        }
+            if let Some(idx) = nullable_rowid_idx {
+                if let Some(expr) = row.get(idx) {
+                    match expr.as_ref() {
+                        Expr::Variable(_) => rowid_kinds.record_unknown_param(),
+                        other => match eval_pure_constant_expr(other) {
+                            Some(val) => rowid_kinds.record_value(&val),
+                            None => return Ok(false),
+                        },
                     }
                 }
             }
         }
     }
-    if has_non_transactional_rowid && saw_explicit_rowid && saw_nullable_rowid {
-        return Ok(false);
-    }
-    if has_non_transactional_rowid
-        && may_allocate_auto_rowid
-        && plan.indices.iter().any(|idx| idx.unique)
-    {
+    if plan.non_transactional_rowid_requires_fallback(
+        ctx.connection,
+        FkCheckMode::PostBatch,
+        rowid_kinds,
+    ) {
         return Ok(false);
     }
 

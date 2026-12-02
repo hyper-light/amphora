@@ -158,6 +158,53 @@ impl BulkRowidInput {
             BulkRowidInput::Auto | BulkRowidInput::ExplicitRowid { .. } => "rowid",
         }
     }
+
+    /// Input column index whose `NULL` values trigger automatic rowid allocation, if any.
+    pub(crate) fn nullable_input_idx(&self) -> Option<usize> {
+        match self {
+            BulkRowidInput::ExplicitRowid { input_idx } => Some(*input_idx),
+            BulkRowidInput::RowidAlias {
+                input_idx: Some(idx),
+                forbids_null: false,
+                ..
+            } => Some(*idx),
+            BulkRowidInput::Auto | BulkRowidInput::RowidAlias { .. } => None,
+        }
+    }
+}
+
+/// Rowid-input kinds observed across one candidate bulk-insert batch.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BatchRowidKinds {
+    pub saw_explicit: bool,
+    pub saw_auto_or_nullable: bool,
+}
+
+impl BatchRowidKinds {
+    pub(crate) fn initial_for(rowid_input: &BulkRowidInput) -> Self {
+        match rowid_input {
+            BulkRowidInput::Auto => Self {
+                saw_explicit: false,
+                saw_auto_or_nullable: true,
+            },
+            BulkRowidInput::ExplicitRowid { .. } | BulkRowidInput::RowidAlias { .. } => {
+                Self::default()
+            }
+        }
+    }
+
+    pub(crate) fn record_value(&mut self, value: &Value) {
+        if matches!(value, Value::Null) {
+            self.saw_auto_or_nullable = true;
+        } else {
+            self.saw_explicit = true;
+        }
+    }
+
+    pub(crate) fn record_unknown_param(&mut self) {
+        self.saw_explicit = true;
+        self.saw_auto_or_nullable = true;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +251,38 @@ pub(crate) struct BulkInsertPlan {
     pub child_fks: Vec<PlannedChildFk>,
     pub checks: Vec<CompiledCheck>,
     pub input_width: usize,
+}
+
+impl BulkInsertPlan {
+    /// Returns `true` when the target database allocates auto-rowids outside the table
+    /// transaction's rollback boundary (Pager MVCC atomic allocator or Versioned storage with a
+    /// dialect-managed rowid counter such as PostgreSQL).
+    pub(crate) fn has_non_transactional_rowid(&self, connection: &Connection) -> bool {
+        connection.mv_store_for_db(self.database_id).is_some()
+            || (connection.versioned_for(self.database_id).is_some()
+                && connection.dialect().name() != "sqlite")
+    }
+
+    /// Returns `true` when a batch on a non-transactional rowid backend must fail closed to
+    /// row-by-row execution:
+    /// - mixed explicit and auto/nullable rowids in one batch (Stage 1 runs before earlier
+    ///   explicit rowids are visible to the allocator or `largest_rowid()`), or
+    /// - any auto/nullable rowid with a Stage 2 conflict source (a secondary `UNIQUE` index, or an
+    ///   immediate child FK under [`FkCheckMode::PerRow`]).
+    pub(crate) fn non_transactional_rowid_requires_fallback(
+        &self,
+        connection: &Connection,
+        fk_check_mode: FkCheckMode,
+        rowids: BatchRowidKinds,
+    ) -> bool {
+        if !rowids.saw_auto_or_nullable || !self.has_non_transactional_rowid(connection) {
+            return false;
+        }
+        let has_stage2_conflict = self.indices.iter().any(|idx| idx.unique)
+            || (matches!(fk_check_mode, FkCheckMode::PerRow)
+                && self.child_fks.iter().any(|fk| !fk.deferred));
+        rowids.saw_explicit || has_stage2_conflict
+    }
 }
 
 pub(crate) struct PlannedChildFk {
