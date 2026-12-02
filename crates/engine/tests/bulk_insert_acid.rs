@@ -431,11 +431,24 @@ fn sql_bulk_insert_unsorted_multi_index_all_modes_and_dialects() {
             }
 
             // Prepared bound-parameter multi-row INSERT executed twice with different bindings.
+            // Under SQLite + PagerMvcc, `items` has a nullable INTEGER PRIMARY KEY plus secondary
+            // UNIQUE indexes (`u1`, `u2`), so a bound parameter in the rowid slot must fail closed
+            // to standard VDBE (preventing trailing MVCC rowid leaks or mixed explicit/NULL skew).
+            // WAL, Versioned, and PostgreSQL (NOT NULL PK) keep the BulkInsert fast path.
             let param_sql = "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?)";
-            assert!(
-                explain_has_bulk_insert(conn, param_sql),
-                "{ctx}: parameterized multi-row VALUES must use BulkInsert"
-            );
+            let expect_items_param_bulk =
+                !(matches!(dialect, DialectKind::Sqlite) && matches!(mode, StorageMode::PagerMvcc));
+            if expect_items_param_bulk {
+                assert!(
+                    explain_has_bulk_insert(conn, param_sql),
+                    "{ctx}: parameterized multi-row VALUES must use BulkInsert"
+                );
+            } else {
+                assert!(
+                    !explain_has_bulk_insert(conn, param_sql),
+                    "{ctx}: MVCC nullable-PK + UNIQUE parameterized VALUES must fall back cleanly"
+                );
+            }
             let mut stmt = conn.prepare(param_sql).unwrap();
             let before_param_runs = conn.bulk_insert_fast_path_runs();
             for wave in 0_i64..2 {
@@ -468,11 +481,132 @@ fn sql_bulk_insert_unsorted_multi_index_all_modes_and_dialects() {
                     "{ctx} wave {wave}: last arrival row"
                 );
             }
+            let expected_param_runs = if expect_items_param_bulk {
+                before_param_runs + 2
+            } else {
+                before_param_runs
+            };
             assert_eq!(
                 conn.bulk_insert_fast_path_runs(),
-                before_param_runs + 2,
-                "{ctx}: prepared BulkInsert must reuse cleanly across resets"
+                expected_param_runs,
+                "{ctx}: prepared parameterized INSERT fast-path count"
             );
+            assert_rows_typed(
+                &query(
+                    conn,
+                    "SELECT id, u1, u2, grp, score, payload FROM items WHERE id >= 500000 AND id < 999999 ORDER BY id",
+                ),
+                &[
+                    vec![int(500_001), int(500_100), text("param-0-a"), int(5), int(300), text("pa")],
+                    vec![int(500_002), int(500_200), text("param-0-b"), int(5), int(700), text("pb")],
+                    vec![int(500_011), int(500_110), text("param-1-a"), int(5), int(300), text("pa")],
+                    vec![int(500_012), int(500_210), text("param-1-b"), int(5), int(700), text("pb")],
+                ],
+                &format!("{ctx}: parameterized items rows"),
+            );
+
+            // Positive parameterized BulkInsert verification across all modes (including PagerMvcc)
+            // on a table without secondary UNIQUE indexes (and omitted nullable PK on SQLite).
+            conn.execute("CREATE TABLE param_auto(grp INTEGER, payload TEXT)")
+                .unwrap();
+            conn.execute("CREATE INDEX idx_param_auto_grp ON param_auto(grp)")
+                .unwrap();
+            let auto_param_sql = "INSERT INTO param_auto VALUES (?, ?), (?, ?)";
+            assert!(
+                explain_has_bulk_insert(conn, auto_param_sql),
+                "{ctx}: parameterized auto-rowid table without UNIQUE must use BulkInsert"
+            );
+            let mut auto_stmt = conn.prepare(auto_param_sql).unwrap();
+            let before_auto_runs = conn.bulk_insert_fast_path_runs();
+            for wave in 0_i64..2 {
+                auto_stmt.reset().unwrap();
+                let vals = [
+                    int(wave * 10 + 1),
+                    text(format!("a-{wave}-0")),
+                    int(wave * 10 + 2),
+                    text(format!("a-{wave}-1")),
+                ];
+                for (i, v) in vals.into_iter().enumerate() {
+                    auto_stmt
+                        .bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                        .unwrap();
+                }
+                auto_stmt.run_ignore_rows().unwrap();
+                assert_eq!(conn.changes(), 2, "{ctx} param_auto wave {wave}");
+                assert_eq!(
+                    conn.last_insert_rowid(),
+                    wave * 2 + 2,
+                    "{ctx} param_auto wave {wave}: last_insert_rowid"
+                );
+            }
+            assert_eq!(
+                conn.bulk_insert_fast_path_runs(),
+                before_auto_runs + 2,
+                "{ctx}: param_auto prepared BulkInsert must run twice across resets"
+            );
+            assert_rows_typed(
+                &query(
+                    conn,
+                    "SELECT rowid, grp, payload FROM param_auto ORDER BY rowid",
+                ),
+                &[
+                    vec![int(1), int(1), text("a-0-0")],
+                    vec![int(2), int(2), text("a-0-1")],
+                    vec![int(3), int(11), text("a-1-0")],
+                    vec![int(4), int(12), text("a-1-1")],
+                ],
+                &format!("{ctx}: param_auto rows"),
+            );
+
+            if matches!(dialect, DialectKind::Sqlite) {
+                conn.execute(
+                    "CREATE TABLE param_omitted_pk(id INTEGER PRIMARY KEY, grp INTEGER, payload TEXT)",
+                )
+                .unwrap();
+                let omitted_sql =
+                    "INSERT INTO param_omitted_pk(grp, payload) VALUES (?, ?), (?, ?)";
+                assert!(
+                    explain_has_bulk_insert(conn, omitted_sql),
+                    "{ctx}: omitted-PK parameterized INSERT without UNIQUE must use BulkInsert"
+                );
+                let mut omitted_stmt = conn.prepare(omitted_sql).unwrap();
+                let before_omitted_runs = conn.bulk_insert_fast_path_runs();
+                for wave in 0_i64..2 {
+                    omitted_stmt.reset().unwrap();
+                    let vals = [
+                        int(wave * 10 + 1),
+                        text(format!("o-{wave}-0")),
+                        int(wave * 10 + 2),
+                        text(format!("o-{wave}-1")),
+                    ];
+                    for (i, v) in vals.into_iter().enumerate() {
+                        omitted_stmt
+                            .bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                            .unwrap();
+                    }
+                    omitted_stmt.run_ignore_rows().unwrap();
+                    assert_eq!(conn.changes(), 2, "{ctx} param_omitted_pk wave {wave}");
+                }
+                assert_eq!(
+                    conn.bulk_insert_fast_path_runs(),
+                    before_omitted_runs + 2,
+                    "{ctx}: param_omitted_pk BulkInsert must run twice across resets"
+                );
+                assert_rows_typed(
+                    &query(
+                        conn,
+                        "SELECT id, grp, payload FROM param_omitted_pk ORDER BY id",
+                    ),
+                    &[
+                        vec![int(1), int(1), text("o-0-0")],
+                        vec![int(2), int(2), text("o-0-1")],
+                        vec![int(3), int(11), text("o-1-0")],
+                        vec![int(4), int(12), text("o-1-1")],
+                    ],
+                    &format!("{ctx}: param_omitted_pk rows"),
+                );
+            }
+
             assert_integrity_ok(conn, &ctx);
         }
     }
@@ -2757,5 +2891,456 @@ fn r3_nested_unary_signed_and_hex_boundary_literals_match_standard_vdbe() {
             &format!("{ctx}: positive control literals"),
         );
         assert_integrity_ok(conn, &ctx);
+    }
+}
+
+/// Do: execute parameterized multi-row SQL `INSERT INTO t VALUES (?, ?), (?, ?), (?, ?)` and
+/// `INSERT INTO t_exp(rowid, v) VALUES (?, ?), (?, ?), (?, ?)` with bound `NULL` rowids hitting a
+/// secondary `UNIQUE` conflict at row 0 and at row 1 across WAL, PagerMvcc, and Versioned storage.
+/// Expect: subsequent auto-rowid insertion receives the exact same rowid as the single-row /
+/// 2-row-prefix VDBE oracle (`3` on row-0 conflict and `4` on row-1 conflict under PagerMvcc; `2`
+/// under WAL and Versioned), with zero trailing unvisited MVCC rowids consumed (`T-T1.7.1`,
+/// `AC-T1.8.6`).
+#[test]
+fn r4_bound_null_rowid_unique_conflict_does_not_burn_mvcc_rowids() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("Sqlite/{mode:?}");
+
+        let run_pk_alias = |kind: &str| -> i64 {
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER UNIQUE)")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 100)").unwrap();
+            match kind {
+                "oracle_r0" => {
+                    let err = conn
+                        .execute("INSERT INTO t VALUES (NULL, 100)")
+                        .unwrap_err();
+                    assert_unique_err(err, "t.v", &format!("{ctx}/{kind}"));
+                }
+                "oracle_r1" => {
+                    conn.execute("BEGIN").unwrap();
+                    conn.execute("INSERT INTO t VALUES (NULL, 5)").unwrap();
+                    let err = conn
+                        .execute("INSERT INTO t VALUES (NULL, 100)")
+                        .unwrap_err();
+                    assert_unique_err(err, "t.v", &format!("{ctx}/{kind}"));
+                    conn.execute("ROLLBACK").unwrap();
+                }
+                "bind_r0" | "bind_r1" => {
+                    let sql = "INSERT INTO t VALUES (?, ?), (?, ?), (?, ?)";
+                    let mut stmt = conn.prepare(sql).unwrap();
+                    let vals = if kind == "bind_r0" {
+                        [
+                            Value::Null,
+                            int(100),
+                            Value::Null,
+                            int(5),
+                            Value::Null,
+                            int(6),
+                        ]
+                    } else {
+                        [
+                            Value::Null,
+                            int(5),
+                            Value::Null,
+                            int(100),
+                            Value::Null,
+                            int(6),
+                        ]
+                    };
+                    for (i, v) in vals.into_iter().enumerate() {
+                        stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                            .unwrap();
+                    }
+                    let err = stmt.run_ignore_rows().unwrap_err();
+                    assert_unique_err(err, "t.v", &format!("{ctx}/{kind}"));
+                }
+                _ => unreachable!(),
+            }
+            conn.execute("INSERT INTO t(v) VALUES (7)").unwrap();
+            let next_id = scalar_i64(conn, "SELECT id FROM t WHERE v = 7");
+            assert_rows_typed(
+                &query(conn, "SELECT id, v FROM t ORDER BY id"),
+                &[vec![int(1), int(100)], vec![int(next_id), int(7)]],
+                &format!("{ctx}/{kind}: surviving rows"),
+            );
+            assert_integrity_ok(conn, &format!("{ctx}/{kind}"));
+            next_id
+        };
+
+        let oracle_r0 = run_pk_alias("oracle_r0");
+        let bind_r0 = run_pk_alias("bind_r0");
+        assert_eq!(
+            bind_r0, oracle_r0,
+            "{ctx}: bound-NULL row-0 UNIQUE conflict must match VDBE oracle"
+        );
+
+        let oracle_r1 = run_pk_alias("oracle_r1");
+        let bind_r1 = run_pk_alias("bind_r1");
+        assert_eq!(
+            bind_r1, oracle_r1,
+            "{ctx}: bound-NULL row-1 UNIQUE conflict must match VDBE oracle"
+        );
+
+        match mode {
+            StorageMode::PagerMvcc => {
+                assert_eq!(bind_r0, 3, "{ctx}: MVCC row-0 conflict next rowid");
+                assert_eq!(bind_r1, 4, "{ctx}: MVCC row-1 conflict next rowid");
+            }
+            StorageMode::Wal | StorageMode::Versioned => {
+                assert_eq!(bind_r0, 2, "{ctx}: WAL/Versioned row-0 conflict next rowid");
+                assert_eq!(bind_r1, 2, "{ctx}: WAL/Versioned row-1 conflict next rowid");
+            }
+        }
+
+        // Also cover explicit `rowid` column on a table without an INTEGER PRIMARY KEY alias.
+        let run_explicit_rowid_col = |kind: &str| -> i64 {
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE t_exp(v INTEGER UNIQUE)")
+                .unwrap();
+            conn.execute("INSERT INTO t_exp(rowid, v) VALUES (1, 100)")
+                .unwrap();
+            let sql = "INSERT INTO t_exp(rowid, v) VALUES (?, ?), (?, ?), (?, ?)";
+            let mut stmt = conn.prepare(sql).unwrap();
+            let vals = if kind == "bind_r0" {
+                [
+                    Value::Null,
+                    int(100),
+                    Value::Null,
+                    int(5),
+                    Value::Null,
+                    int(6),
+                ]
+            } else {
+                [
+                    Value::Null,
+                    int(5),
+                    Value::Null,
+                    int(100),
+                    Value::Null,
+                    int(6),
+                ]
+            };
+            for (i, v) in vals.into_iter().enumerate() {
+                stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                    .unwrap();
+            }
+            let err = stmt.run_ignore_rows().unwrap_err();
+            assert_unique_err(err, "t_exp.v", &format!("{ctx}/explicit_rowid/{kind}"));
+            conn.execute("INSERT INTO t_exp(v) VALUES (7)").unwrap();
+            let next_id = scalar_i64(conn, "SELECT rowid FROM t_exp WHERE v = 7");
+            assert_integrity_ok(conn, &format!("{ctx}/explicit_rowid/{kind}"));
+            next_id
+        };
+
+        assert_eq!(
+            run_explicit_rowid_col("bind_r0"),
+            oracle_r0,
+            "{ctx}: explicit rowid col bound-NULL row-0 conflict"
+        );
+        assert_eq!(
+            run_explicit_rowid_col("bind_r1"),
+            oracle_r1,
+            "{ctx}: explicit rowid col bound-NULL row-1 conflict"
+        );
+    }
+}
+
+/// Do: call `Connection::bulk_insert_rows` with default `FkCheckMode::PostBatch` and explicit
+/// `Value::Null` rowids hitting a secondary `UNIQUE` conflict at row 0 and at row 1 across WAL,
+/// PagerMvcc, and Versioned storage (both rowid-alias PK tables and explicit `rowid` column).
+/// Expect: PostBatch fallback never re-enters a leaking bulk path; subsequent auto-rowid insert
+/// matches the VDBE oracle (`3` on row-0 conflict and `4` on row-1 conflict under PagerMvcc; `2`
+/// under WAL and Versioned) (`T-T1.7.1`, `AC-T1.8.6`).
+#[test]
+fn r4_api_bulk_insert_postbatch_explicit_null_rowid_unique_conflict() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("Sqlite/{mode:?}");
+        let expected_r0 = match mode {
+            StorageMode::PagerMvcc => 3,
+            StorageMode::Wal | StorageMode::Versioned => 2,
+        };
+        let expected_r1 = match mode {
+            StorageMode::PagerMvcc => 4,
+            StorageMode::Wal | StorageMode::Versioned => 2,
+        };
+
+        for (label, rows, want) in [
+            (
+                "row0",
+                [
+                    [Value::Null, int(100)],
+                    [Value::Null, int(5)],
+                    [Value::Null, int(6)],
+                ],
+                expected_r0,
+            ),
+            (
+                "row1",
+                [
+                    [Value::Null, int(5)],
+                    [Value::Null, int(100)],
+                    [Value::Null, int(6)],
+                ],
+                expected_r1,
+            ),
+        ] {
+            // 1. INTEGER PRIMARY KEY rowid alias with explicit Value::Null rowids.
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER UNIQUE)")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 100)").unwrap();
+            let err = conn
+                .bulk_insert_rows("t", None, &rows, BulkInsertOpts::default())
+                .unwrap_err();
+            assert_unique_err(err, "t.v", &format!("{ctx}/pk/{label}"));
+            conn.execute("INSERT INTO t(v) VALUES (7)").unwrap();
+            let got = scalar_i64(conn, "SELECT id FROM t WHERE v = 7");
+            assert_eq!(
+                got, want,
+                "{ctx}/pk/{label}: PostBatch explicit-NULL next auto rowid"
+            );
+            assert_integrity_ok(conn, &format!("{ctx}/pk/{label}"));
+
+            // 2. Explicit `rowid` column on non-PK table with Value::Null rowids.
+            let db_exp = open_db(DialectKind::Sqlite, mode);
+            let conn_exp = &db_exp.conn;
+            conn_exp
+                .execute("CREATE TABLE t_exp(v INTEGER UNIQUE)")
+                .unwrap();
+            conn_exp
+                .execute("INSERT INTO t_exp(rowid, v) VALUES (1, 100)")
+                .unwrap();
+            let err = conn_exp
+                .bulk_insert_rows(
+                    "t_exp",
+                    Some(&["rowid", "v"]),
+                    &rows,
+                    BulkInsertOpts::default(),
+                )
+                .unwrap_err();
+            assert_unique_err(err, "t_exp.v", &format!("{ctx}/rowid/{label}"));
+            conn_exp.execute("INSERT INTO t_exp(v) VALUES (7)").unwrap();
+            let got_exp = scalar_i64(conn_exp, "SELECT rowid FROM t_exp WHERE v = 7");
+            assert_eq!(
+                got_exp, want,
+                "{ctx}/rowid/{label}: PostBatch explicit-rowid NULL next auto rowid"
+            );
+            assert_integrity_ok(conn_exp, &format!("{ctx}/rowid/{label}"));
+        }
+    }
+}
+
+/// Do: insert into a table with an omitted `INTEGER PRIMARY KEY` column (`INSERT INTO t(u) VALUES
+/// ...`, both literal and bound parameters, plus `Connection::bulk_insert_rows` `PostBatch`) where
+/// `u` is `UNIQUE`, hitting conflicts at row 0 and row 1 across WAL, PagerMvcc, and Versioned.
+/// Expect: subsequent auto-rowid insert matches the VDBE oracle (`3` on row-0 conflict and `4` on
+/// row-1 conflict under PagerMvcc; `2` under WAL and Versioned) (`T-T1.7.1`, `AC-T1.8.6`).
+#[test]
+fn r4_omitted_integer_pk_unique_conflict_does_not_burn_mvcc_rowids() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("Sqlite/{mode:?}");
+        let expected_r0 = match mode {
+            StorageMode::PagerMvcc => 3,
+            StorageMode::Wal | StorageMode::Versioned => 2,
+        };
+        let expected_r1 = match mode {
+            StorageMode::PagerMvcc => 4,
+            StorageMode::Wal | StorageMode::Versioned => 2,
+        };
+
+        let run = |kind: &str| -> i64 {
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE)")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 100)").unwrap();
+            match kind {
+                "sql_lit_r0" => {
+                    let err = conn
+                        .execute("INSERT INTO t(u) VALUES (100), (5), (6)")
+                        .unwrap_err();
+                    assert_unique_err(err, "t.u", &format!("{ctx}/{kind}"));
+                }
+                "sql_lit_r1" => {
+                    let err = conn
+                        .execute("INSERT INTO t(u) VALUES (5), (100), (6)")
+                        .unwrap_err();
+                    assert_unique_err(err, "t.u", &format!("{ctx}/{kind}"));
+                }
+                "sql_bind_r0" | "sql_bind_r1" => {
+                    let mut stmt = conn
+                        .prepare("INSERT INTO t(u) VALUES (?), (?), (?)")
+                        .unwrap();
+                    let vals = if kind == "sql_bind_r0" {
+                        [int(100), int(5), int(6)]
+                    } else {
+                        [int(5), int(100), int(6)]
+                    };
+                    for (i, v) in vals.into_iter().enumerate() {
+                        stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                            .unwrap();
+                    }
+                    let err = stmt.run_ignore_rows().unwrap_err();
+                    assert_unique_err(err, "t.u", &format!("{ctx}/{kind}"));
+                }
+                "api_post_r0" => {
+                    let err = conn
+                        .bulk_insert_rows(
+                            "t",
+                            Some(&["u"]),
+                            &[[int(100)], [int(5)], [int(6)]],
+                            BulkInsertOpts::default(),
+                        )
+                        .unwrap_err();
+                    assert_unique_err(err, "t.u", &format!("{ctx}/{kind}"));
+                }
+                "api_post_r1" => {
+                    let err = conn
+                        .bulk_insert_rows(
+                            "t",
+                            Some(&["u"]),
+                            &[[int(5)], [int(100)], [int(6)]],
+                            BulkInsertOpts::default(),
+                        )
+                        .unwrap_err();
+                    assert_unique_err(err, "t.u", &format!("{ctx}/{kind}"));
+                }
+                _ => unreachable!(),
+            }
+            conn.execute("INSERT INTO t(u) VALUES (7)").unwrap();
+            let next_id = scalar_i64(conn, "SELECT id FROM t WHERE u = 7");
+            assert_integrity_ok(conn, &format!("{ctx}/{kind}"));
+            next_id
+        };
+
+        assert_eq!(run("sql_lit_r0"), expected_r0, "{ctx}: omitted PK lit r0");
+        assert_eq!(run("sql_lit_r1"), expected_r1, "{ctx}: omitted PK lit r1");
+        assert_eq!(run("sql_bind_r0"), expected_r0, "{ctx}: omitted PK bind r0");
+        assert_eq!(run("sql_bind_r1"), expected_r1, "{ctx}: omitted PK bind r1");
+        assert_eq!(run("api_post_r0"), expected_r0, "{ctx}: omitted PK api r0");
+        assert_eq!(run("api_post_r1"), expected_r1, "{ctx}: omitted PK api r1");
+    }
+}
+
+/// Do: execute parameterized multi-row SQL `INSERT INTO t VALUES (?, ?), (?, ?)` and
+/// `Connection::bulk_insert_rows` `PostBatch` mixing explicit and `NULL` rowids on a table WITHOUT
+/// secondary `UNIQUE` indexes across WAL, PagerMvcc, and Versioned storage.
+/// Expect: `(1, 10), (NULL, 20)` succeeds as `[(1, 10), (2, 20)]`, `(100, 10), (NULL, 20)` assigns
+/// `[(100, 10), (101, 20)]`, and a row-0 PK conflict followed by bound `NULL` rowids never burns
+/// trailing MVCC auto rowids (`T-T1.7.1`, `AC-T1.8.6`).
+#[test]
+fn r4_mvcc_bound_and_postbatch_mixed_explicit_and_null_rowids_match_vdbe() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("Sqlite/{mode:?}");
+
+        // 1. SQL bound (1, 10), (NULL, 20) on empty table must not fail with spurious UNIQUE.
+        {
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            let mut stmt = conn.prepare("INSERT INTO t VALUES (?, ?), (?, ?)").unwrap();
+            for (i, v) in [int(1), int(10), Value::Null, int(20)]
+                .into_iter()
+                .enumerate()
+            {
+                stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                    .unwrap();
+            }
+            stmt.run_ignore_rows().unwrap();
+            assert_rows_typed(
+                &query(conn, "SELECT id, v FROM t ORDER BY id"),
+                &[vec![int(1), int(10)], vec![int(2), int(20)]],
+                &format!("{ctx}: bound (1,10),(NULL,20)"),
+            );
+            assert_integrity_ok(conn, &format!("{ctx}: bound (1,10),(NULL,20)"));
+        }
+
+        // 2. SQL bound (100, 10), (NULL, 20) on empty table must assign 101 (not 1).
+        {
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            let mut stmt = conn.prepare("INSERT INTO t VALUES (?, ?), (?, ?)").unwrap();
+            for (i, v) in [int(100), int(10), Value::Null, int(20)]
+                .into_iter()
+                .enumerate()
+            {
+                stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                    .unwrap();
+            }
+            stmt.run_ignore_rows().unwrap();
+            assert_rows_typed(
+                &query(conn, "SELECT id, v FROM t ORDER BY id"),
+                &[vec![int(100), int(10)], vec![int(101), int(20)]],
+                &format!("{ctx}: bound (100,10),(NULL,20)"),
+            );
+            assert_integrity_ok(conn, &format!("{ctx}: bound (100,10),(NULL,20)"));
+        }
+
+        // 3. API PostBatch fallback with mixed explicit + NULL rowids must not re-enter BulkInsert.
+        for (explicit_id, want_auto_id) in [(1_i64, 2_i64), (100_i64, 101_i64)] {
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            let out = conn
+                .bulk_insert_rows(
+                    "t",
+                    None,
+                    &[[int(explicit_id), int(10)], [Value::Null, int(20)]],
+                    BulkInsertOpts::default(),
+                )
+                .unwrap();
+            assert_eq!(out.rows_inserted, 2, "{ctx}: api mixed {explicit_id}");
+            assert_eq!(
+                out.last_insert_rowid,
+                Some(want_auto_id),
+                "{ctx}: api mixed {explicit_id} last_insert_rowid"
+            );
+            assert_rows_typed(
+                &query(conn, "SELECT id, v FROM t ORDER BY id"),
+                &[
+                    vec![int(explicit_id), int(10)],
+                    vec![int(want_auto_id), int(20)],
+                ],
+                &format!("{ctx}: api mixed ({explicit_id},10),(NULL,20)"),
+            );
+            assert_integrity_ok(conn, &format!("{ctx}: api mixed {explicit_id}"));
+        }
+
+        // 4. SQL bound PK conflict at row 0 followed by bound NULL rowids must not burn MVCC rowids.
+        {
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (10, 1)").unwrap();
+            let mut stmt = conn
+                .prepare("INSERT INTO t VALUES (?, ?), (?, ?), (?, ?)")
+                .unwrap();
+            for (i, v) in [int(10), int(2), Value::Null, int(3), Value::Null, int(4)]
+                .into_iter()
+                .enumerate()
+            {
+                stmt.bind_at(std::num::NonZero::new(i + 1).unwrap(), v)
+                    .unwrap();
+            }
+            let err = stmt.run_ignore_rows().unwrap_err();
+            assert_unique_err(err, "t.id", &format!("{ctx}: bound PK conflict + NULL"));
+            conn.execute("INSERT INTO t(v) VALUES (9)").unwrap();
+            let next_id = scalar_i64(conn, "SELECT id FROM t WHERE v = 9");
+            assert_eq!(
+                next_id, 11,
+                "{ctx}: row-0 PK conflict + trailing bound NULL must not burn rowids"
+            );
+            assert_integrity_ok(conn, &format!("{ctx}: bound PK conflict + NULL"));
+        }
     }
 }
