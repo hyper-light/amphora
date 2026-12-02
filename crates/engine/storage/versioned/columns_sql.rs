@@ -4614,6 +4614,7 @@ mod tests {
     /// thrash with repeated full-table scans.
     #[test]
     fn w3c2d_rebuy_room_resumes_on_compressed_need_and_matches_fresh_build() {
+        let _global = super::memory::test_global_memory_lock();
         let query = "SELECT SUM(id) FROM t";
         let want = vec![vec![Value::from_i64(2000 * 2001 / 2)]];
         let setup = || {
@@ -4631,6 +4632,7 @@ mod tests {
             (db, conn, room)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            super::memory::reclaim_idle_credits();
             let now = budget.room().unwrap();
             if now > free {
                 budget.take("other use", now - free).unwrap();
@@ -4711,7 +4713,9 @@ mod tests {
     /// insufficient room.
     #[test]
     fn w3c2d_r11_pressure_compacted_sql_retry_resumes_when_fresh_build_fits() {
+        let _global = super::memory::test_global_memory_lock();
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            super::memory::reclaim_idle_credits();
             let now = budget.room().unwrap();
             if now > free {
                 budget.take("other use", now - free).unwrap();
