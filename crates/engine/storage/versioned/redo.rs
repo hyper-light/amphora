@@ -20,13 +20,14 @@
 //! refused after its switch cuts nothing; the next one keeps appends where they go and cuts the
 //! turn that one switched from ([`Redo::switch`]).
 //!
-//! A record: `magic` (`u32`), the body's length (`u32`), the body's XXH3 (`u64`), then the body:
-//! the commit timestamp (`u64`), the change count (`u32`), and each change: the tree (`u64`), its
-//! kind (`u8`: 1 a put, 2 a removal), the key's length (`u32`) and key, and a put's value's length
-//! (`u32`) and value; or a tree made (3) or dropped (4), with an empty key (`AC-NS.2.5`); or a
-//! tree's order (5), its encoding in the key's place (`AC-NS.2.1`). Recovery
-//! reads records until the first that is torn or doesn't check out:
-//! a flush that never ended may leave a prefix of what it wrote.
+//! A record (`MAGIC_V2`, `HEAD_V2 = 41` bytes LE, `docs/design/engine.md §16.1`):
+//! `magic` (`u32` = `0x3244_5241` `b"ARD2"`), `flags` (`u8`: `0` raw, `1` LZ4; bits `1..=7`
+//! reserved `0`), `op_count` (`u32`), `raw_len` (`u32`), `body_len` (`u32`), `ts` (`u64`),
+//! `body_hash` (`u64` XXH3 over `payload`), `header_hash` (`u64` XXH3 over bytes `0..33`), then
+//! `payload` (`body_len` bytes). Uncompressed `ops_stream` (`raw_len` bytes) starts at byte `0`
+//! with `op_count` concatenated operations: `tree` (`u64`), `kind` (`u8`: `1` put, `2` remove,
+//! `3` made, `4` dropped, `5` ordered), `key_len` (`u32`) + `key`, and for `kind == 1` only
+//! `val_len` (`u32`) + `value`.
 
 use super::disk::{Disk, File};
 use crate::error::LimboError;
@@ -34,8 +35,27 @@ use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::Mutex;
 use crate::Result;
 
-const MAGIC: u32 = 0x4f44_5241;
-const HEAD: usize = 16;
+/// Native `MAGIC_V2` redo record magic (`b"ARD2"` LE; `docs/design/engine.md §16.1`).
+pub const MAGIC_V2: u32 = 0x3244_5241;
+const MAGIC_V2_BYTES: [u8; 4] = MAGIC_V2.to_le_bytes();
+/// Retired pre-release v1 magic (`b"ARDO"` LE): rejected fail-closed (`LimboError::Corrupt`).
+const RETIRED_MAGIC_V1: u32 = 0x4f44_5241;
+/// Exact byte width of a `MAGIC_V2` header (`0..41`).
+pub const HEAD_V2: usize = 41;
+/// Byte prefix covered by `header_hash` (`0..33`).
+const HEADER_HASHED_LEN: usize = 33;
+/// Uncompressed `ops_stream` payload flag.
+pub const FLAG_RAW: u8 = 0x00;
+/// `lz4_flex::block`-compressed `ops_stream` payload flag (uncompressed length in `raw_len`).
+pub const FLAG_LZ4: u8 = 0x01;
+/// Minimum encoded `Op` width (`tree: u64` + `kind: u8` + `key_len: u32` = 13 bytes).
+const MIN_OP_BYTES: usize = 13;
+
+const KIND_PUT: u8 = 1;
+const KIND_REMOVE: u8 = 2;
+const KIND_MADE: u8 = 3;
+const KIND_DROPPED: u8 = 4;
+const KIND_ORDERED: u8 = 5;
 
 /// A row change, as a commit's record carries it and recovery replays it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -66,6 +86,52 @@ pub enum Op {
     },
 }
 
+/// Zero-allocation borrowed view of one encoded [`Op`] inside a pure `ops_stream`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpRef<'a> {
+    Put {
+        tree: u64,
+        key: &'a [u8],
+        value: &'a [u8],
+    },
+    Remove {
+        tree: u64,
+        key: &'a [u8],
+    },
+    Made {
+        tree: u64,
+    },
+    Dropped {
+        tree: u64,
+    },
+    Ordered {
+        tree: u64,
+        order: &'a [u8],
+    },
+}
+
+impl OpRef<'_> {
+    pub fn to_owned(self) -> Op {
+        match self {
+            Self::Put { tree, key, value } => Op::Put {
+                tree,
+                key: key.to_vec(),
+                value: value.to_vec(),
+            },
+            Self::Remove { tree, key } => Op::Remove {
+                tree,
+                key: key.to_vec(),
+            },
+            Self::Made { tree } => Op::Made { tree },
+            Self::Dropped { tree } => Op::Dropped { tree },
+            Self::Ordered { tree, order } => Op::Ordered {
+                tree,
+                order: order.to_vec(),
+            },
+        }
+    }
+}
+
 /// A commit as the log holds it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Record {
@@ -73,54 +139,147 @@ pub struct Record {
     pub ops: Vec<Op>,
 }
 
-fn push_u32(out: &mut Vec<u8>, v: usize) -> Result<()> {
-    out.extend_from_slice(
-        &u32::try_from(v)
-            .map_err(|_| LimboError::TooBig)?
-            .to_le_bytes(),
-    );
+fn corrupt(msg: &str) -> LimboError {
+    LimboError::Corrupt(format!("versioned storage: {msg}"))
+}
+
+fn write_fixed<const N: usize>(dst: &mut [u8], at: &mut usize, src: &[u8; N]) {
+    if let Some(end) = at.checked_add(N) {
+        if let Some(slot) = dst.get_mut(*at..end) {
+            slot.copy_from_slice(src);
+            *at = end;
+        }
+    }
+}
+
+/// Exact encoded byte length of a `Put` op inside `ops_stream`.
+pub fn put_encoded_len(key_len: usize, value_len: usize) -> Result<usize> {
+    let _ = u32::try_from(key_len).map_err(|_| LimboError::TooBig)?;
+    let _ = u32::try_from(value_len).map_err(|_| LimboError::TooBig)?;
+    MIN_OP_BYTES
+        .checked_add(key_len)
+        .and_then(|n| n.checked_add(size_of::<u32>()))
+        .and_then(|n| n.checked_add(value_len))
+        .ok_or(LimboError::TooBig)
+}
+
+/// Exact encoded byte length of a `Remove` op inside `ops_stream`.
+pub fn remove_encoded_len(key_len: usize) -> Result<usize> {
+    let _ = u32::try_from(key_len).map_err(|_| LimboError::TooBig)?;
+    MIN_OP_BYTES.checked_add(key_len).ok_or(LimboError::TooBig)
+}
+
+/// Exact encoded byte length of `op` inside `ops_stream`.
+pub fn op_encoded_len(op: &Op) -> Result<usize> {
+    match op {
+        Op::Put { key, value, .. } => put_encoded_len(key.len(), value.len()),
+        Op::Remove { key, .. } => remove_encoded_len(key.len()),
+        Op::Made { .. } | Op::Dropped { .. } => Ok(MIN_OP_BYTES),
+        Op::Ordered { order, .. } => remove_encoded_len(order.len()),
+    }
+}
+
+/// Appends one encoded `Put` op directly to `out` (validates lengths before mutating `out`).
+pub fn encode_put_into(out: &mut Vec<u8>, tree: u64, key: &[u8], value: &[u8]) -> Result<()> {
+    let klen = u32::try_from(key.len()).map_err(|_| LimboError::TooBig)?;
+    let vlen = u32::try_from(value.len()).map_err(|_| LimboError::TooBig)?;
+    out.extend_from_slice(&tree.to_le_bytes());
+    out.push(KIND_PUT);
+    out.extend_from_slice(&klen.to_le_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(&vlen.to_le_bytes());
+    out.extend_from_slice(value);
     Ok(())
 }
 
-/// The record's bytes.
-pub fn encode(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&ts.to_le_bytes());
-    push_u32(&mut body, ops.len())?;
-    for op in ops {
-        match op {
-            Op::Put { tree, key, value } => {
-                body.extend_from_slice(&tree.to_le_bytes());
-                body.push(1);
-                push_u32(&mut body, key.len())?;
-                body.extend_from_slice(key);
-                push_u32(&mut body, value.len())?;
-                body.extend_from_slice(value);
-            }
-            Op::Remove { tree, key } => {
-                body.extend_from_slice(&tree.to_le_bytes());
-                body.push(2);
-                push_u32(&mut body, key.len())?;
-                body.extend_from_slice(key);
-            }
-            Op::Made { tree } | Op::Dropped { tree } => {
-                body.extend_from_slice(&tree.to_le_bytes());
-                body.push(if matches!(op, Op::Made { .. }) { 3 } else { 4 });
-                push_u32(&mut body, 0)?;
-            }
-            Op::Ordered { tree, order } => {
-                body.extend_from_slice(&tree.to_le_bytes());
-                body.push(5);
-                push_u32(&mut body, order.len())?;
-                body.extend_from_slice(order);
-            }
+/// Appends one encoded `Remove` op directly to `out` (validates length before mutating `out`).
+pub fn encode_remove_into(out: &mut Vec<u8>, tree: u64, key: &[u8]) -> Result<()> {
+    let klen = u32::try_from(key.len()).map_err(|_| LimboError::TooBig)?;
+    out.extend_from_slice(&tree.to_le_bytes());
+    out.push(KIND_REMOVE);
+    out.extend_from_slice(&klen.to_le_bytes());
+    out.extend_from_slice(key);
+    Ok(())
+}
+
+/// Appends one encoded [`Op`] directly to `out` (validates lengths before mutating `out`).
+pub fn encode_op_into(out: &mut Vec<u8>, op: &Op) -> Result<()> {
+    match op {
+        Op::Put { tree, key, value } => encode_put_into(out, *tree, key, value),
+        Op::Remove { tree, key } => encode_remove_into(out, *tree, key),
+        Op::Made { tree } => {
+            out.extend_from_slice(&tree.to_le_bytes());
+            out.push(KIND_MADE);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            Ok(())
+        }
+        Op::Dropped { tree } => {
+            out.extend_from_slice(&tree.to_le_bytes());
+            out.push(KIND_DROPPED);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            Ok(())
+        }
+        Op::Ordered { tree, order } => {
+            let olen = u32::try_from(order.len()).map_err(|_| LimboError::TooBig)?;
+            out.extend_from_slice(&tree.to_le_bytes());
+            out.push(KIND_ORDERED);
+            out.extend_from_slice(&olen.to_le_bytes());
+            out.extend_from_slice(order);
+            Ok(())
         }
     }
-    let mut out = Vec::with_capacity(body.len().saturating_add(HEAD));
-    out.extend_from_slice(&MAGIC.to_le_bytes());
-    push_u32(&mut out, body.len())?;
-    out.extend_from_slice(&twox_hash::XxHash3_64::oneshot(&body).to_le_bytes());
-    out.extend_from_slice(&body);
+}
+
+/// Builds the 41-byte `MAGIC_V2` header (`0..41`), hashing bytes `0..33` into `33..41`.
+pub fn build_header(
+    flags: u8,
+    op_count: u32,
+    raw_len: u32,
+    body_len: u32,
+    ts: u64,
+    body_hash: u64,
+) -> [u8; HEAD_V2] {
+    let mut header = [0u8; HEAD_V2];
+    let mut at = 0usize;
+    write_fixed(&mut header, &mut at, &MAGIC_V2_BYTES);
+    write_fixed(&mut header, &mut at, &[flags]);
+    write_fixed(&mut header, &mut at, &op_count.to_le_bytes());
+    write_fixed(&mut header, &mut at, &raw_len.to_le_bytes());
+    write_fixed(&mut header, &mut at, &body_len.to_le_bytes());
+    write_fixed(&mut header, &mut at, &ts.to_le_bytes());
+    write_fixed(&mut header, &mut at, &body_hash.to_le_bytes());
+    let header_hash = header
+        .get(..HEADER_HASHED_LEN)
+        .map_or(0, twox_hash::XxHash3_64::oneshot);
+    write_fixed(&mut header, &mut at, &header_hash.to_le_bytes());
+    header
+}
+
+/// Encodes one `MAGIC_V2` record with `FLAG_RAW` (`0x00`) payload.
+pub fn encode(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
+    let op_count = u32::try_from(ops.len()).map_err(|_| LimboError::TooBig)?;
+    let mut raw_len = 0usize;
+    for op in ops {
+        let add = op_encoded_len(op)?;
+        raw_len = raw_len.checked_add(add).ok_or(LimboError::TooBig)?;
+    }
+    let raw_len_u32 = u32::try_from(raw_len).map_err(|_| LimboError::TooBig)?;
+    let total = HEAD_V2.checked_add(raw_len).ok_or(LimboError::TooBig)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    out.resize(HEAD_V2, 0);
+    for op in ops {
+        encode_op_into(&mut out, op)?;
+    }
+    let payload = out
+        .get(HEAD_V2..)
+        .ok_or_else(|| corrupt("encoded redo payload slice out of range"))?;
+    let body_hash = twox_hash::XxHash3_64::oneshot(payload);
+    let header = build_header(FLAG_RAW, op_count, raw_len_u32, raw_len_u32, ts, body_hash);
+    if let Some(slot) = out.get_mut(..HEAD_V2) {
+        slot.copy_from_slice(&header);
+    }
     Ok(out)
 }
 
@@ -143,9 +302,13 @@ impl<'a> Reader<'a> {
         self.take(1).and_then(|b| b.first().copied())
     }
 
-    fn u32(&mut self) -> Option<usize> {
+    fn u32_raw(&mut self) -> Option<u32> {
         let b: [u8; 4] = self.take(4)?.try_into().ok()?;
-        usize::try_from(u32::from_le_bytes(b)).ok()
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn u32_usize(&mut self) -> Option<usize> {
+        usize::try_from(self.u32_raw()?).ok()
     }
 
     fn u64(&mut self) -> Option<u64> {
@@ -154,70 +317,355 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn decode_body(body: &[u8]) -> Option<Record> {
-    let mut r = Reader { rest: body };
-    let ts = r.u64()?;
-    let n = r.u32()?;
-    // Each change is at least 13 bytes: a count past what the body could hold is damage.
-    if n > body.len() / 13 {
-        return None;
+fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
+    let bad = || corrupt("malformed redo operation stream");
+    let tree = r.u64().ok_or_else(bad)?;
+    let kind = r.u8().ok_or_else(bad)?;
+    let klen = r.u32_usize().ok_or_else(bad)?;
+    let key = r.take(klen).ok_or_else(bad)?;
+    match kind {
+        KIND_PUT => {
+            let vlen = r.u32_usize().ok_or_else(bad)?;
+            let value = r.take(vlen).ok_or_else(bad)?;
+            Ok(OpRef::Put { tree, key, value })
+        }
+        KIND_REMOVE => Ok(OpRef::Remove { tree, key }),
+        KIND_MADE if key.is_empty() => Ok(OpRef::Made { tree }),
+        KIND_DROPPED if key.is_empty() => Ok(OpRef::Dropped { tree }),
+        KIND_ORDERED => Ok(OpRef::Ordered { tree, order: key }),
+        _ => Err(bad()),
     }
-    let mut ops = Vec::with_capacity(n);
-    for _ in 0..n {
-        let tree = r.u64()?;
-        let kind = r.u8()?;
-        let klen = r.u32()?;
-        let key = r.take(klen)?.to_vec();
-        ops.push(match kind {
-            1 => {
-                let vlen = r.u32()?;
-                Op::Put {
-                    tree,
-                    key,
-                    value: r.take(vlen)?.to_vec(),
-                }
-            }
-            2 => Op::Remove { tree, key },
-            3 if key.is_empty() => Op::Made { tree },
-            4 if key.is_empty() => Op::Dropped { tree },
-            5 => Op::Ordered { tree, order: key },
-            _ => return None,
-        });
+}
+
+/// Zero-allocation streaming iterator over pure `ops_stream` bytes starting at offset `0`.
+pub struct OpIter<'a> {
+    reader: Reader<'a>,
+}
+
+impl<'a> OpIter<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            reader: Reader { rest: bytes },
+        }
+    }
+}
+
+impl<'a> Iterator for OpIter<'a> {
+    type Item = Result<OpRef<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.reader.rest.is_empty() {
+            return None;
+        }
+        Some(decode_one_op(&mut self.reader))
+    }
+}
+
+struct HeaderV2 {
+    flags: u8,
+    op_count: usize,
+    raw_len: usize,
+    body_len: usize,
+    ts: u64,
+    body_hash: u64,
+}
+
+/// Parses and structurally validates a `MAGIC_V2` header whose `header_hash` has ALREADY passed.
+fn parse_authenticated_header(hashed: &[u8]) -> Result<HeaderV2> {
+    let mut r = Reader { rest: hashed };
+    let magic = r
+        .u32_raw()
+        .ok_or_else(|| corrupt("truncated redo header magic"))?;
+    if magic != MAGIC_V2 {
+        return Err(corrupt("unexpected redo header magic"));
+    }
+    let flags = r
+        .u8()
+        .ok_or_else(|| corrupt("truncated redo header flags"))?;
+    let op_count = r
+        .u32_usize()
+        .ok_or_else(|| corrupt("redo header op_count overflow"))?;
+    let raw_len = r
+        .u32_usize()
+        .ok_or_else(|| corrupt("redo header raw_len overflow"))?;
+    let body_len = r
+        .u32_usize()
+        .ok_or_else(|| corrupt("redo header body_len overflow"))?;
+    let ts = r.u64().ok_or_else(|| corrupt("truncated redo header ts"))?;
+    let body_hash = r
+        .u64()
+        .ok_or_else(|| corrupt("truncated redo header body_hash"))?;
+
+    if flags & !FLAG_LZ4 != 0 {
+        return Err(corrupt("redo header has nonzero reserved flags"));
+    }
+    let max_ops = raw_len.checked_div(MIN_OP_BYTES).unwrap_or(0);
+    if op_count > max_ops {
+        return Err(corrupt("redo header op_count exceeds payload capacity"));
+    }
+    if op_count == 0 && (raw_len != 0 || body_len != 0 || flags != FLAG_RAW) {
+        return Err(corrupt("empty redo record has nonzero payload or flags"));
+    }
+    if flags == FLAG_RAW && raw_len != body_len {
+        return Err(corrupt("raw redo record raw_len does not match body_len"));
+    }
+    if flags == FLAG_LZ4 && body_len >= raw_len {
+        return Err(corrupt(
+            "compressed redo record body_len is not smaller than raw_len",
+        ));
+    }
+    let _ = HEAD_V2
+        .checked_add(body_len)
+        .ok_or_else(|| corrupt("redo record length overflow"))?;
+
+    Ok(HeaderV2 {
+        flags,
+        op_count,
+        raw_len,
+        body_len,
+        ts,
+        body_hash,
+    })
+}
+
+fn decode_ops_stream(ops_stream: &[u8], op_count: usize) -> Result<Vec<Op>> {
+    let mut r = Reader { rest: ops_stream };
+    let mut ops = Vec::new();
+    ops.try_reserve_exact(op_count)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    for _ in 0..op_count {
+        ops.push(decode_one_op(&mut r)?.to_owned());
     }
     if !r.rest.is_empty() {
-        return None;
+        return Err(corrupt("trailing bytes in redo operation stream"));
     }
-    Some(Record { ts, ops })
+    Ok(ops)
 }
 
-/// The records of `bytes`, in order, up to the first torn or damaged one, each with the offset
-/// its bytes end at.
-fn decode_spans(bytes: &[u8]) -> Vec<(Record, usize)> {
+/// Decodes a payload whose `header_hash`, structural invariants, and `body_hash` have ALL passed.
+fn decode_verified_payload(hdr: &HeaderV2, payload: &[u8]) -> Result<Record> {
+    let ops = match hdr.flags {
+        FLAG_RAW => decode_ops_stream(payload, hdr.op_count)?,
+        FLAG_LZ4 => {
+            let mut raw = Vec::new();
+            raw.try_reserve_exact(hdr.raw_len)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            raw.resize(hdr.raw_len, 0);
+            let written = lz4_flex::block::decompress_into(payload, &mut raw)
+                .map_err(|_| corrupt("redo record LZ4 decompression failed"))?;
+            if written != hdr.raw_len {
+                return Err(corrupt("redo record LZ4 decompressed length mismatch"));
+            }
+            decode_ops_stream(&raw, hdr.op_count)?
+        }
+        _ => return Err(corrupt("redo header has nonzero reserved flags")),
+    };
+    Ok(Record { ts: hdr.ts, ops })
+}
+
+fn read_header_hash(slice: &[u8]) -> Option<u64> {
+    let bytes: [u8; 8] = slice.get(HEADER_HASHED_LEN..HEAD_V2)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn is_zero_padded_magic_v2_prefix(prefix: [u8; 4], rest_after_4: &[u8]) -> bool {
+    let strict_prefix = prefix == *b"A\0\0\0" || prefix == *b"AR\0\0" || prefix == *b"ARD\0";
+    strict_prefix && rest_after_4.iter().all(|&b| b == 0)
+}
+
+/// Decodes a single `MAGIC_V2` record inside a seal-verified container (`Journal::read` and
+/// `block_hash`-verified ring payloads): zero torn-tail tolerance; any corruption or trailing byte
+/// fails closed with `Err(LimboError::Corrupt)`.
+pub fn decode_sealed(bytes: &[u8]) -> Result<Record> {
+    if bytes.len() < HEAD_V2 {
+        return Err(corrupt("sealed redo record truncated"));
+    }
+    let hashed = bytes
+        .get(..HEADER_HASHED_LEN)
+        .ok_or_else(|| corrupt("sealed redo header truncated"))?;
+    let stored_hdr_hash =
+        read_header_hash(bytes).ok_or_else(|| corrupt("sealed redo header checksum truncated"))?;
+    let magic_bytes: [u8; 4] = hashed
+        .get(..4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| corrupt("sealed redo magic truncated"))?;
+    let magic = u32::from_le_bytes(magic_bytes);
+    if magic == RETIRED_MAGIC_V1 {
+        return Err(corrupt("sealed redo record uses retired format v1"));
+    }
+    if magic != MAGIC_V2 {
+        return Err(corrupt("sealed redo record has invalid magic"));
+    }
+    if twox_hash::XxHash3_64::oneshot(hashed) != stored_hdr_hash {
+        return Err(corrupt("sealed redo record header checksum mismatch"));
+    }
+    let hdr = parse_authenticated_header(hashed)?;
+    let end = HEAD_V2
+        .checked_add(hdr.body_len)
+        .ok_or_else(|| corrupt("sealed redo record length overflow"))?;
+    if bytes.len() != end {
+        return Err(corrupt(
+            "sealed redo record length mismatch or trailing bytes",
+        ));
+    }
+    let payload = bytes
+        .get(HEAD_V2..end)
+        .ok_or_else(|| corrupt("sealed redo record payload truncated"))?;
+    if twox_hash::XxHash3_64::oneshot(payload) != hdr.body_hash {
+        return Err(corrupt("sealed redo record body checksum mismatch"));
+    }
+    decode_verified_payload(&hdr, payload)
+}
+
+/// The `MAGIC_V2` records of an unframed redo turn file, in order, up to the first torn tail,
+/// each with the byte offset it ends at (`docs/design/engine.md §16.1`).
+///
+/// Fails closed (`Err(LimboError::Corrupt)`) on retired v1 `MAGIC` (`b"ARDO"`) at any offset,
+/// unrecognized/non-prefix magic at offset `0`, authenticated header structural corruption, or
+/// payload decode errors after both checksums pass.
+pub fn decode_spans(bytes: &[u8]) -> Result<Vec<(Record, usize)>> {
     let mut out = Vec::new();
-    let mut r = Reader { rest: bytes };
-    while let (Some(magic), Some(len), Some(hash)) = (r.u32(), r.u32(), r.u64()) {
-        if u32::try_from(magic).ok() != Some(MAGIC) {
+    let mut offset = 0usize;
+
+    while let Some(rest) = bytes.get(offset..) {
+        if rest.is_empty() {
             break;
         }
-        let Some(body) = r.take(len) else {
+        if offset == 0 {
+            if rest.len() < 4 {
+                if rest.iter().all(|&b| b == 0) || MAGIC_V2_BYTES.get(..rest.len()) == Some(rest) {
+                    break;
+                }
+                return Err(corrupt("unexpected bytes at start of redo file"));
+            }
+            let prefix: [u8; 4] = rest
+                .get(..4)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| corrupt("redo prefix slice failed"))?;
+            let after_4 = rest.get(4..).unwrap_or_default();
+            if prefix == [0, 0, 0, 0] || is_zero_padded_magic_v2_prefix(prefix, after_4) {
+                break;
+            }
+            let magic = u32::from_le_bytes(prefix);
+            if magic == RETIRED_MAGIC_V1 {
+                return Err(corrupt("redo file uses retired format v1"));
+            }
+            if magic != MAGIC_V2 {
+                return Err(corrupt("unexpected magic at start of redo file"));
+            }
+        } else {
+            let Some(prefix_slice) = rest.get(..4) else {
+                break;
+            };
+            let prefix: [u8; 4] = prefix_slice
+                .try_into()
+                .map_err(|_| corrupt("redo prefix slice failed"))?;
+            let magic = u32::from_le_bytes(prefix);
+            if magic == RETIRED_MAGIC_V1 {
+                return Err(corrupt("redo file contains retired format v1 record"));
+            }
+            if magic != MAGIC_V2 {
+                break;
+            }
+        }
+
+        if rest.len() < HEAD_V2 {
+            break;
+        }
+        let hashed = rest
+            .get(..HEADER_HASHED_LEN)
+            .ok_or_else(|| corrupt("redo header prefix out of range"))?;
+        let Some(stored_hdr_hash) = read_header_hash(rest) else {
             break;
         };
-        if twox_hash::XxHash3_64::oneshot(body) != hash {
+        if twox_hash::XxHash3_64::oneshot(hashed) != stored_hdr_hash {
             break;
         }
-        match decode_body(body) {
-            Some(record) => out.push((record, bytes.len().saturating_sub(r.rest.len()))),
-            None => break,
+        let hdr = parse_authenticated_header(hashed)?;
+        let rec_len = HEAD_V2
+            .checked_add(hdr.body_len)
+            .ok_or_else(|| corrupt("redo record length overflow"))?;
+        let end = offset
+            .checked_add(rec_len)
+            .ok_or_else(|| corrupt("redo record offset overflow"))?;
+        let Some(payload) = rest.get(HEAD_V2..rec_len) else {
+            break;
+        };
+        if twox_hash::XxHash3_64::oneshot(payload) != hdr.body_hash {
+            break;
         }
+        let record = decode_verified_payload(&hdr, payload)?;
+        out.push((record, end));
+        offset = end;
     }
-    out
+
+    Ok(out)
 }
 
-/// The records of `bytes`, in order, up to the first torn or damaged one, and the bytes they span.
-pub fn decode_all(bytes: &[u8]) -> (Vec<Record>, usize) {
-    let spans = decode_spans(bytes);
+/// The `MAGIC_V2` records of `bytes`, in order, up to the first torn tail, and the valid byte
+/// span (`docs/design/engine.md §16.1`).
+pub fn decode_all(bytes: &[u8]) -> Result<(Vec<Record>, usize)> {
+    let spans = decode_spans(bytes)?;
     let valid = spans.last().map_or(0, |(_, end)| *end);
-    (spans.into_iter().map(|(r, _)| r).collect(), valid)
+    Ok((spans.into_iter().map(|(r, _)| r).collect(), valid))
+}
+
+/// Immutable payload metadata computed off-lock before acquiring `Clock::publish`
+/// (`docs/design/engine.md §16.1`).
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedFrame {
+    flags: u8,
+    op_count: u32,
+    raw_len: u32,
+    body_len: u32,
+    body_hash: u64,
+}
+
+impl PreparedFrame {
+    /// Validates `ops_stream` lengths and computes `body_hash` off-lock for a raw (`FLAG_RAW`)
+    /// `MAGIC_V2` record.
+    pub fn prepare_raw(ops_stream: &[u8], op_count: u32) -> Result<Self> {
+        let raw_len = u32::try_from(ops_stream.len()).map_err(|_| LimboError::TooBig)?;
+        if op_count == 0 && raw_len != 0 {
+            return Err(LimboError::InternalError(
+                "versioned storage: non-empty redo stream with zero ops".into(),
+            ));
+        }
+        let max_ops = ops_stream.len().checked_div(MIN_OP_BYTES).unwrap_or(0);
+        if usize::try_from(op_count).ok().is_none_or(|c| c > max_ops) {
+            return Err(LimboError::InternalError(
+                "versioned storage: redo op_count exceeds stream bytes".into(),
+            ));
+        }
+        let total = HEAD_V2
+            .checked_add(ops_stream.len())
+            .ok_or(LimboError::TooBig)?;
+        let _ = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
+        let body_hash = twox_hash::XxHash3_64::oneshot(ops_stream);
+        Ok(Self {
+            flags: FLAG_RAW,
+            op_count,
+            raw_len,
+            body_len: raw_len,
+            body_hash,
+        })
+    }
+
+    /// Stamps `ts` and computes the O(1) 33-byte `header_hash` under `Clock::publish`.
+    pub fn stamp(&self, ts: u64) -> [u8; HEAD_V2] {
+        build_header(
+            self.flags,
+            self.op_count,
+            self.raw_len,
+            self.body_len,
+            ts,
+            self.body_hash,
+        )
+    }
+
+    pub fn op_count(&self) -> u32 {
+        self.op_count
+    }
 }
 
 /// A lane's records appended and not yet flushed, and how many, by turn.
@@ -243,11 +691,13 @@ struct Lane {
     durable: AtomicU64,
 }
 
-/// A commit's redo record, made and checked, to append ([`Redo::ready`], [`Redo::push`]).
-pub struct Ready {
+/// Verified stack-framed `MAGIC_V2` append capability ([`Redo::ready_framed`],
+/// [`Redo::push_framed`]): zero intermediate payload copy.
+pub struct ReadyFrame<'a> {
     lane: LaneId,
     ts: u64,
-    record: Vec<u8>,
+    header: [u8; HEAD_V2],
+    payload: &'a [u8],
 }
 
 /// A writer's lane, as [`Redo::lane`] hands them out.
@@ -336,38 +786,80 @@ impl Redo {
     /// Appends the record of commit `ts` to `lane` (call in timestamp order, every timestamp: under
     /// the clock's publish lock).
     pub fn append(&self, lane: LaneId, ts: u64, ops: &[Op]) -> Result<()> {
-        let record = self.ready(lane, ts, ops)?;
-        self.push(record)
+        let op_count = u32::try_from(ops.len()).map_err(|_| LimboError::TooBig)?;
+        let mut payload = Vec::new();
+        let mut raw_len = 0usize;
+        for op in ops {
+            let add = op_encoded_len(op)?;
+            raw_len = raw_len.checked_add(add).ok_or(LimboError::TooBig)?;
+        }
+        payload
+            .try_reserve_exact(raw_len)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for op in ops {
+            encode_op_into(&mut payload, op)?;
+        }
+        let frame = PreparedFrame::prepare_raw(&payload, op_count)?;
+        let ready = self.ready_framed(lane, ts, &frame, &payload)?;
+        self.push_framed(ready)
     }
 
-    /// Commit `ts`'s record for `lane`, made but not yet appended: everything that can refuse an
-    /// append (a poisoned log, a record too large, no such lane) refuses here, so a commit that
-    /// must not fail once something outside the storage committed with it (the pager's header,
-    /// lane g7s2-18, `AC-NS.2.1`) asks here first and [`Redo::push`]es after.
-    pub fn ready(&self, lane: LaneId, ts: u64, ops: &[Op]) -> Result<Ready> {
+    /// Validates `lane` and log health, stamps `ts` into a 41-byte stack header, and computes the
+    /// O(1) 33-byte `header_hash` under `Clock::publish` without copying `payload`. Everything
+    /// that can refuse an append fails here BEFORE pager header commit (`with()?`).
+    pub fn ready_framed<'a>(
+        &self,
+        lane: LaneId,
+        ts: u64,
+        frame: &PreparedFrame,
+        payload: &'a [u8],
+    ) -> Result<ReadyFrame<'a>> {
         self.usable()?;
         self.get(lane.0)?;
-        Ok(Ready {
+        let expected_body =
+            usize::try_from(frame.body_len).map_err(|_| LimboError::IntegerOverflow)?;
+        if payload.len() != expected_body {
+            return Err(LimboError::InternalError(
+                "versioned storage: redo payload length mismatch".into(),
+            ));
+        }
+        let total = HEAD_V2
+            .checked_add(payload.len())
+            .ok_or(LimboError::TooBig)?;
+        let _ = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
+        let turn = self.turn.load(Ordering::Acquire);
+        let _ = self.logged.get(turn).ok_or_else(missing)?;
+        Ok(ReadyFrame {
             lane,
             ts,
-            record: encode(ts, ops)?,
+            header: frame.stamp(ts),
+            payload,
         })
     }
 
-    /// Appends a record [`Redo::ready`] made (under the same publish lock).
-    pub fn push(&self, ready: Ready) -> Result<()> {
-        let Ready { lane, ts, record } = ready;
-        let n = u64::try_from(record.len()).map_err(|_| LimboError::IntegerOverflow)?;
+    /// Appends a framed `MAGIC_V2` record directly into `lane.pending.bytes[turn]` (under the
+    /// same publish lock), avoiding any intermediate record `Vec<u8>`.
+    pub fn push_framed(&self, ready: ReadyFrame<'_>) -> Result<()> {
+        let ReadyFrame {
+            lane,
+            ts,
+            header,
+            payload,
+        } = ready;
+        let total = HEAD_V2
+            .checked_add(payload.len())
+            .ok_or(LimboError::IntegerOverflow)?;
+        let n = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
         let turn = self.turn.load(Ordering::Acquire);
         let logged = self.logged.get(turn).ok_or_else(missing)?;
         {
             let mut p = self.get(lane.0)?.pending.lock();
-            p.bytes
-                .get_mut(turn)
-                .ok_or_else(missing)?
-                .extend_from_slice(&record);
-            if let Some(n) = p.records.get_mut(turn) {
-                *n = n.saturating_add(1);
+            let dst = p.bytes.get_mut(turn).ok_or_else(missing)?;
+            dst.reserve(total);
+            dst.extend_from_slice(&header);
+            dst.extend_from_slice(payload);
+            if let Some(count) = p.records.get_mut(turn) {
+                *count = count.saturating_add(1);
             }
         }
         logged.fetch_add(n, Ordering::AcqRel);
@@ -556,7 +1048,7 @@ pub fn read(disk: &dyn Disk) -> Result<Vec<Found>> {
         let n = disk.read_at(file, 0, &mut bytes)?;
         bytes.truncate(n);
         let mut records = Vec::new();
-        for (record, end) in decode_spans(&bytes) {
+        for (record, end) in decode_spans(&bytes)? {
             records.push((
                 record,
                 u64::try_from(end).map_err(|_| LimboError::IntegerOverflow)?,
@@ -713,7 +1205,7 @@ mod tests {
             .map(|n| encode(u64::from(n), &ops(n)).unwrap())
             .collect();
         let stream: Vec<u8> = records.concat();
-        let (all, _) = decode_all(&stream);
+        let (all, _) = decode_all(&stream).unwrap();
         assert_eq!(all.len(), 5);
         assert_eq!(all[2], Record { ts: 3, ops: ops(3) });
         let mut whole = 0;
@@ -723,12 +1215,16 @@ mod tests {
                 at += records[whole].len();
                 whole += 1;
             }
-            assert_eq!(decode_all(&stream[..cut]).0.len(), whole, "cut at {cut}");
+            assert_eq!(
+                decode_all(&stream[..cut]).unwrap().0.len(),
+                whole,
+                "cut at {cut}"
+            );
         }
         let mut damaged = stream;
         let third = records[0].len() + records[1].len() + 20;
         damaged[third] ^= 0xff;
-        assert_eq!(decode_all(&damaged).0.len(), 2);
+        assert_eq!(decode_all(&damaged).unwrap().0.len(), 2);
     }
 
     /// A disk that counts its flushes.

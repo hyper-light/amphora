@@ -9404,6 +9404,7 @@ mod tests {
     /// alternating variable-arity streams size tightly and rebuild `Ok` at their advertised cap.
     #[test]
     fn w3c2d_r5_cross_row_repeats_resume_and_size_alternating_arities() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use crate::io::MemoryIO;
         use crate::storage::versioned::{
             columns_sql::Rebuy,
@@ -9452,6 +9453,7 @@ mod tests {
             (db, c, budget)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            crate::storage::versioned::memory::reclaim_idle_credits();
             let now = budget.room().unwrap();
             if now > free {
                 budget.take("other use", now - free).unwrap();
@@ -9565,6 +9567,7 @@ mod tests {
     /// available room is 1 byte below the finished copy's resident size.
     #[test]
     fn w3c2d_r5_sized_never_underestimates_resident_or_wakes_early() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use crate::io::MemoryIO;
         use crate::storage::versioned::{
             columns_sql::Rebuy,
@@ -9743,6 +9746,7 @@ mod tests {
             (db, c, budget)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            crate::storage::versioned::memory::reclaim_idle_credits();
             let now = budget.room().unwrap();
             if now > free {
                 budget.take("other use", now - free).unwrap();
@@ -9797,6 +9801,7 @@ mod tests {
     /// leaked bytes on drop.
     #[test]
     fn w3c2d_r6_shipping_services_and_sensor_metadata_exact_sized() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use crate::io::MemoryIO;
         use crate::storage::versioned::{
             columns_sql::Rebuy,
@@ -9818,6 +9823,7 @@ mod tests {
             assert_eq!(rows, 1);
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            crate::storage::versioned::memory::reclaim_idle_credits();
             let now = budget.room().unwrap();
             if now > free {
                 budget.take("other use", now - free).unwrap();
@@ -10184,6 +10190,7 @@ mod tests {
     /// where a fresh control copy succeeds.
     #[test]
     fn w3c2d_r7_staggered_wide_sql_resumes_at_128kib() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use crate::io::MemoryIO;
         use crate::storage::versioned::{
             columns_sql::Rebuy,
@@ -10243,6 +10250,7 @@ mod tests {
             (db, c, budget)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            crate::storage::versioned::memory::reclaim_idle_credits();
             let now = budget.room().unwrap();
             if now > free {
                 budget.take("other use", now - free).unwrap();
@@ -10400,6 +10408,7 @@ mod tests {
     /// while a simultaneous `8 x zeroblob(64000)` burst never underestimates its whole-row peak.
     #[test]
     fn w3c2d_r8_aligned_wide_sql_resumes_at_128kib() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use crate::io::MemoryIO;
         use crate::storage::versioned::{
             columns_sql::Rebuy,
@@ -10471,6 +10480,7 @@ mod tests {
             (db, c, budget)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            crate::storage::versioned::memory::reclaim_idle_credits();
             let now = budget.room().unwrap();
             if now > free {
                 budget.take("other use", now - free).unwrap();
@@ -10690,6 +10700,7 @@ mod tests {
     /// 128 KiB free.
     #[test]
     fn w3c2d_r9_staggered_sparse_sql_resumes_at_128kib() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use crate::io::MemoryIO;
         use crate::storage::versioned::{
             columns_sql::Rebuy,
@@ -10751,6 +10762,7 @@ mod tests {
             (db, c, budget)
         };
         let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+            crate::storage::versioned::memory::reclaim_idle_credits();
             let now = budget.room().unwrap();
             if now > free {
                 budget.take("other use", now - free).unwrap();
@@ -11244,6 +11256,7 @@ mod tests {
     /// at 131,072 B free while keeping row-end retained heap `<= PAGE_SIZE` and zero underestimates.
     #[test]
     fn w3c2d_r10_multi_burst_sql_and_storage_separated_peaks_resume_at_128kib() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
         use crate::io::MemoryIO;
         use crate::storage::versioned::columns_sql::Rebuy;
         use crate::storage::versioned::memory::{Capped, Source};
@@ -11310,6 +11323,7 @@ mod tests {
             };
 
             let limit_room = |budget: &Capped, outstanding: &mut u64, free: u64| {
+                crate::storage::versioned::memory::reclaim_idle_credits();
                 let now = budget.room().unwrap();
                 if now > free {
                     budget.take("other use", now - free).unwrap();

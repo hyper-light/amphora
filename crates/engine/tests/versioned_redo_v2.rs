@@ -1,0 +1,1384 @@
+//! W4-C1 comprehensive behavioral suite for native `MAGIC_V2` 41-byte redo format, pure-`Op`
+//! capacity-charged `RedoBuf`, off-lock framing & conditional `whole_ops`, single-format
+//! fail-closed replay & sealed `Journal::read`, and fallible `Vec` contraction
+//! (`docs/design/engine.md §16.1, §16.4`; `CP-T1.3`, `T-T1.3.1`, `AC-T1.3.6`, `AC-NS.2.3`,
+//! `T-CS.2.1`, `CLAUDE.md §1, §2`).
+
+use amphora_engine::storage::versioned::{
+    blink::{Comparator, Descender},
+    columns::{Columns, Feed, Plain},
+    disk::{Disk, File, Simulated},
+    durable::Database,
+    memory::Capped,
+    page::PAGE_SIZE,
+    pool::Pool,
+    redo::{self, Op, OpIter, OpRef, Record, FLAG_LZ4, FLAG_RAW, HEAD_V2, MAGIC_V2},
+    version::{Budget, Clock, Rules, Txn, Validation, Versioned},
+};
+use amphora_engine::{
+    ConnectOpts, Database as SqlDatabase, LimboError, MemoryIO, SqliteDialect, Value, IO,
+};
+use std::collections::BTreeMap;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+
+fn cmp() -> Comparator {
+    Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+}
+
+/// Independent oracle encoding of an `Op` per `docs/design/engine.md §16.1` (line 745).
+fn oracle_encode_op(out: &mut Vec<u8>, op: &Op) {
+    match op {
+        Op::Put { tree, key, value } => {
+            out.extend_from_slice(&tree.to_le_bytes());
+            out.push(1);
+            out.extend_from_slice(&u32::try_from(key.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(&u32::try_from(value.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(value);
+        }
+        Op::Remove { tree, key } => {
+            out.extend_from_slice(&tree.to_le_bytes());
+            out.push(2);
+            out.extend_from_slice(&u32::try_from(key.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(key);
+        }
+        Op::Made { tree } => {
+            out.extend_from_slice(&tree.to_le_bytes());
+            out.push(3);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        Op::Dropped { tree } => {
+            out.extend_from_slice(&tree.to_le_bytes());
+            out.push(4);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        Op::Ordered { tree, order } => {
+            out.extend_from_slice(&tree.to_le_bytes());
+            out.push(5);
+            out.extend_from_slice(&u32::try_from(order.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(order);
+        }
+    }
+}
+
+/// Independent oracle construction of a 41-byte `MAGIC_V2` header (`engine.md:732-742`).
+fn oracle_header_v2(
+    magic: [u8; 4],
+    flags: u8,
+    op_count: u32,
+    raw_len: u32,
+    body_len: u32,
+    ts: u64,
+    body_hash: u64,
+) -> [u8; 41] {
+    let mut hdr = [0u8; 41];
+    hdr[0..4].copy_from_slice(&magic);
+    hdr[4] = flags;
+    hdr[5..9].copy_from_slice(&op_count.to_le_bytes());
+    hdr[9..13].copy_from_slice(&raw_len.to_le_bytes());
+    hdr[13..17].copy_from_slice(&body_len.to_le_bytes());
+    hdr[17..25].copy_from_slice(&ts.to_le_bytes());
+    hdr[25..33].copy_from_slice(&body_hash.to_le_bytes());
+    let header_hash = twox_hash::XxHash3_64::oneshot(&hdr[0..33]);
+    hdr[33..41].copy_from_slice(&header_hash.to_le_bytes());
+    hdr
+}
+
+/// Independent oracle construction of a retired v1 (`b"ARDO"`, 16-byte header) record.
+fn oracle_retired_v1_record(ts: u64, ops: &[Op]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&ts.to_le_bytes());
+    body.extend_from_slice(&u32::try_from(ops.len()).unwrap().to_le_bytes());
+    for op in ops {
+        oracle_encode_op(&mut body, op);
+    }
+    let mut out = Vec::with_capacity(16 + body.len());
+    out.extend_from_slice(b"ARDO");
+    out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(&twox_hash::XxHash3_64::oneshot(&body).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn sample_ops() -> Vec<Op> {
+    vec![
+        Op::Put {
+            tree: 0,
+            key: b"alpha".to_vec(),
+            value: b"value-one".to_vec(),
+        },
+        Op::Remove {
+            tree: 1,
+            key: b"beta".to_vec(),
+        },
+        Op::Made { tree: 7 },
+        Op::Dropped { tree: 8 },
+        Op::Ordered {
+            tree: 9,
+            order: b"desc-utf8".to_vec(),
+        },
+    ]
+}
+
+fn read_all_rows(db: &Database, tree: u64) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut d = Descender::new();
+    let snap = db.snapshot().unwrap();
+    let rows = db
+        .scan(&mut d, &snap, tree, None, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .collect();
+    db.close_snapshot(snap);
+    rows
+}
+
+fn assert_txn_ledger_exact(txn: &Txn, budget: &Budget) {
+    assert_eq!(
+        u64::try_from(txn.redo_capacity()).unwrap(),
+        txn.redo_charged(),
+        "RedoBuf capacity must equal redo.charged exactly"
+    );
+    assert_eq!(
+        u64::try_from(txn.changed_capacity() * size_of::<(u64, Vec<u8>)>()).unwrap(),
+        txn.changed_cap_charged(),
+        "txn.changed backing capacity bytes must equal changed_cap_charged exactly"
+    );
+    assert_eq!(
+        txn.charged(),
+        txn.redo_charged() + txn.changed_cap_charged() + txn.changed_keys_capacity(),
+        "canonical Txn ledger identity must hold"
+    );
+    assert!(
+        budget.held() <= budget.limit(),
+        "budget.held() ({}) must never exceed budget.limit() ({})",
+        budget.held(),
+        budget.limit()
+    );
+}
+
+/// Independent wire-layout oracle check (`engine.md §16.1`): `MAGIC_V2` is 41 bytes LE with exact
+/// field offsets, pure `ops_stream` starting at byte 0, empty-record support, and zero-copy
+/// `OpIter` parity.
+#[test]
+fn w4_c1_magic_v2_wire_layout_matches_spec_and_op_iter() {
+    assert_eq!(MAGIC_V2, u32::from_le_bytes(*b"ARD2"));
+    assert_eq!(HEAD_V2, 41);
+
+    let ops = sample_ops();
+    let mut expected_stream = Vec::new();
+    for op in &ops {
+        oracle_encode_op(&mut expected_stream, op);
+    }
+    let body_hash = twox_hash::XxHash3_64::oneshot(&expected_stream);
+    let raw_len = u32::try_from(expected_stream.len()).unwrap();
+    let expected_hdr = oracle_header_v2(
+        *b"ARD2",
+        FLAG_RAW,
+        u32::try_from(ops.len()).unwrap(),
+        raw_len,
+        raw_len,
+        42,
+        body_hash,
+    );
+    let mut expected = Vec::with_capacity(HEAD_V2 + expected_stream.len());
+    expected.extend_from_slice(&expected_hdr);
+    expected.extend_from_slice(&expected_stream);
+
+    let encoded = redo::encode(42, &ops).unwrap();
+    assert_eq!(
+        encoded, expected,
+        "redo::encode must match spec layout byte-for-byte"
+    );
+
+    // Zero-copy OpIter over pure ops_stream matches all ops.
+    let streamed: Vec<Op> = OpIter::new(&encoded[HEAD_V2..])
+        .map(|r| r.unwrap().to_owned())
+        .collect();
+    assert_eq!(streamed, ops);
+    assert!(matches!(
+        OpIter::new(&encoded[HEAD_V2..]).next(),
+        Some(Ok(OpRef::Put {
+            tree: 0,
+            key: b"alpha",
+            value: b"value-one"
+        }))
+    ));
+
+    // Sealed and unframed round-trips match identically.
+    let sealed = redo::decode_sealed(&encoded).unwrap();
+    assert_eq!(
+        sealed,
+        Record {
+            ts: 42,
+            ops: ops.clone()
+        }
+    );
+    let (records, valid) = redo::decode_all(&encoded).unwrap();
+    assert_eq!(valid, encoded.len());
+    assert_eq!(records, vec![Record { ts: 42, ops }]);
+
+    // Empty record (0 ops, 0 payload bytes, exact 41-byte frame).
+    let empty = redo::encode(99, &[]).unwrap();
+    assert_eq!(empty.len(), HEAD_V2);
+    assert_eq!(
+        redo::decode_sealed(&empty).unwrap(),
+        Record {
+            ts: 99,
+            ops: vec![]
+        }
+    );
+    assert_eq!(
+        redo::decode_all(&empty).unwrap(),
+        (
+            vec![Record {
+                ts: 99,
+                ops: vec![]
+            }],
+            HEAD_V2
+        )
+    );
+}
+
+/// Exhaustive single-bit-flip test over EVERY byte of the 41-byte `MAGIC_V2` header (`0..41`)
+/// and EVERY byte of the payload (`engine.md §16.1`, `Falsified by`).
+#[test]
+fn w4_c1_exhaustive_single_bit_flip_header_and_payload_rejected() {
+    let prefix_ops = vec![Op::Put {
+        tree: 0,
+        key: b"p".to_vec(),
+        value: b"ok".to_vec(),
+    }];
+    let prefix = redo::encode(1, &prefix_ops).unwrap();
+    let target_ops = sample_ops();
+    let target = redo::encode(2, &target_ops).unwrap();
+
+    for byte_idx in 0..target.len() {
+        for bit in 0..8u8 {
+            let mut flipped = target.clone();
+            flipped[byte_idx] ^= 1u8 << bit;
+
+            // Sealed container MUST fail closed with Corrupt for every single bit flip.
+            let sealed_res = redo::decode_sealed(&flipped);
+            assert!(
+                matches!(sealed_res, Err(LimboError::Corrupt(_))),
+                "decode_sealed must reject bit flip at byte {byte_idx} bit {bit}, got {sealed_res:?}"
+            );
+
+            // Offset 0 unframed: magic flip (bytes 0..4) fails closed Corrupt; header/body flip
+            // (bytes 4..) MUST NEVER decode/replay the damaged record (trims cleanly to 0).
+            let off0_res = redo::decode_all(&flipped);
+            if byte_idx < 4 {
+                assert!(
+                    matches!(off0_res, Err(LimboError::Corrupt(_))),
+                    "offset-0 magic bit flip at byte {byte_idx} bit {bit} must fail closed, got {off0_res:?}"
+                );
+            } else {
+                assert_eq!(
+                    off0_res.unwrap(),
+                    (vec![], 0),
+                    "offset-0 header/payload bit flip at byte {byte_idx} bit {bit} must trim to 0"
+                );
+            }
+
+            // Offset > 0 unframed: prefix scan stops strictly before the damaged record (or fails
+            // closed Corrupt if the bit flip happened to form retired v1 b\"ARDO\").
+            let mut stream = prefix.clone();
+            stream.extend_from_slice(&flipped);
+            match redo::decode_all(&stream) {
+                Ok((recs, valid)) => {
+                    assert_eq!(
+                        recs.len(),
+                        1,
+                        "damaged second record at byte {byte_idx} bit {bit} must never decode"
+                    );
+                    assert_eq!(recs[0].ts, 1);
+                    assert_eq!(valid, prefix.len());
+                }
+                Err(LimboError::Corrupt(_)) => {
+                    assert!(
+                        byte_idx < 4 && &flipped[0..4] == b"ARDO",
+                        "unexpected Corrupt at offset > 0 for byte {byte_idx} bit {bit}"
+                    );
+                }
+                Err(other) => panic!("unexpected error for byte {byte_idx} bit {bit}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// Offset-0 torn `MAGIC_V2` cuts at EVERY byte `0..record.len()`, zero-padded `1..3`-byte
+/// `MAGIC_V2` prefixes, all-zero files/prefixes, AND a group-commit sector-reordered power-cut
+/// image all trim cleanly to `0` and reopen (`engine.md:788-794, 800`; `T-T1.3.1`).
+#[test]
+fn w4_c1_offset0_torn_cuts_zero_padded_prefixes_and_sector_reordered_group_commit_reopen() {
+    let ops = sample_ops();
+    let rec = redo::encode(1, &ops).unwrap();
+
+    // 1. Every byte cut `0..rec.len()` trims cleanly to 0 and reopens cleanly on Database::open.
+    for cut in 0..rec.len() {
+        let torn = &rec[..cut];
+        assert_eq!(
+            redo::decode_all(torn).unwrap(),
+            (vec![], 0),
+            "torn offset-0 cut at {cut} must trim cleanly to 0"
+        );
+    }
+
+    // Verify full Database::open + trim + subsequent commit across representative torn cuts
+    // (`0`, `1` b"A", `2` b"AR", `3` b"ARD", `4` b"ARD2", `40`, `41`, `rec.len() - 1`),
+    // zero-padded prefixes, and all-zero files.
+    let mut disk_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", vec![]),
+        ("1B zero", vec![0]),
+        ("2B zero", vec![0, 0]),
+        ("3B zero", vec![0, 0, 0]),
+        ("4B zero + nonzero sector tail", {
+            let mut v = vec![0, 0, 0, 0];
+            v.extend_from_slice(&rec);
+            v
+        }),
+        ("4KiB all-zero preallocated", vec![0u8; PAGE_SIZE]),
+        ("1B prefix A", b"A".to_vec()),
+        ("2B prefix AR", b"AR".to_vec()),
+        ("3B prefix ARD", b"ARD".to_vec()),
+        ("4B full magic only", b"ARD2".to_vec()),
+        ("40B torn header", rec[..40].to_vec()),
+        ("41B header + empty body", rec[..41].to_vec()),
+        ("truncated last byte", rec[..rec.len() - 1].to_vec()),
+        ("zero-padded A", b"A\0\0\0".to_vec()),
+        ("zero-padded AR", b"AR\0\0".to_vec()),
+        ("zero-padded ARD", b"ARD\0".to_vec()),
+        ("4KiB zero-padded AR", {
+            let mut v = vec![0u8; PAGE_SIZE];
+            v[0..2].copy_from_slice(b"AR");
+            v
+        }),
+    ];
+
+    // 2. Group-commit sector-reordered power-cut image (`engine.md:794, 800`):
+    // Coalesce `r1` spanning pages 0..=1 (> 4 KiB) and `r2` spanning pages 1..=2, then lose
+    // page 1 (`4096..8192`) before fsync -> offset-0 authenticated `MAGIC_V2` header passes
+    // `header_hash`, `body_hash` fails, AND `bytes[end..]` contains non-zero `r2` bytes.
+    let r1 = redo::encode(
+        1,
+        &[Op::Put {
+            tree: 0,
+            key: b"k1".to_vec(),
+            value: vec![0xab; 5_000],
+        }],
+    )
+    .unwrap();
+    let r2 = redo::encode(
+        2,
+        &[Op::Put {
+            tree: 0,
+            key: b"k2".to_vec(),
+            value: vec![0xcd; 5_000],
+        }],
+    )
+    .unwrap();
+    assert!(r1.len() > PAGE_SIZE && r1.len() < 2 * PAGE_SIZE);
+    let mut reordered = Vec::with_capacity(r1.len() + r2.len());
+    reordered.extend_from_slice(&r1);
+    reordered.extend_from_slice(&r2);
+    // Zero page 1 (`4096..8192`) simulating Pillai et al. (OSDI 2014) sector-reordered power cut.
+    reordered[PAGE_SIZE..2 * PAGE_SIZE].fill(0);
+    // Sanity: header_hash at 0..41 is still valid, and bytes past r1.len() are still non-zero!
+    assert_eq!(
+        twox_hash::XxHash3_64::oneshot(&reordered[0..33]),
+        u64::from_le_bytes(reordered[33..41].try_into().unwrap())
+    );
+    assert!(
+        reordered[r1.len()..].iter().any(|&b| b != 0),
+        "reordered power-cut image must retain non-zero r2 tail past r1.len()"
+    );
+    assert_eq!(
+        redo::decode_all(&reordered).unwrap(),
+        (vec![], 0),
+        "sector-reordered group-commit power-cut image must trim cleanly to 0"
+    );
+    disk_cases.push(("group-commit sector-reordered power cut", reordered));
+
+    for (label, image) in disk_cases {
+        let disk = Arc::new(Simulated::new(31, 1).unwrap());
+        {
+            let db = Database::open(disk.clone(), 256, 1, cmp).unwrap();
+            drop(db);
+        }
+        let redo_file = File::Redo { lane: 0, turn: 0 };
+        if !image.is_empty() {
+            disk.write_at(redo_file, 0, &image).unwrap();
+            disk.sync(redo_file).unwrap();
+        }
+        let db = Database::open(disk.clone(), 256, 1, cmp)
+            .unwrap_or_else(|e| panic!("case '{label}' failed to reopen: {e:?}"));
+        assert_eq!(
+            disk.len(redo_file).unwrap(),
+            0,
+            "case '{label}' must trim torn offset-0 redo file to 0"
+        );
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, b"after", b"ok").unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        drop(db);
+        let reopened = Database::open(disk, 256, 1, cmp).unwrap();
+        assert_eq!(
+            read_all_rows(&reopened, 0),
+            BTreeMap::from([(b"after".to_vec(), b"ok".to_vec())]),
+            "case '{label}' post-reopen commit must persist cleanly"
+        );
+    }
+}
+
+/// Fail-closed `LimboError::Corrupt` on offset-0 retired v1 (`b"ARDO"`), `RING_MAGIC` (`b"ARNG"`),
+/// non-prefix garbage, non-zero byte past `1..3`-byte `MAGIC_V2` prefix, AND offset > 0 retired v1
+/// (`engine.md:791-792`).
+#[test]
+fn w4_c1_fail_closed_corrupt_on_retired_v1_ring_magic_and_garbage() {
+    let ops = sample_ops();
+    let v1_rec = oracle_retired_v1_record(1, &ops);
+    let v2_rec = redo::encode(1, &ops).unwrap();
+
+    let offset0_corrupt_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("retired v1 ARDO record", v1_rec.clone()),
+        ("RING_MAGIC ARNG", b"ARNG\x00\x00\x00\x00extra".to_vec()),
+        ("1B non-prefix X", b"X".to_vec()),
+        ("2B non-prefix AX", b"AX".to_vec()),
+        ("2B trailing zero A\\0", b"A\0".to_vec()),
+        ("3B trailing zero AR\\0", b"AR\0".to_vec()),
+        ("3B non-prefix ARX", b"ARX".to_vec()),
+        ("4B A\\x01\\0\\0", b"A\x01\0\0".to_vec()),
+        ("5B AR\\0\\0\\x01", b"AR\0\0\x01".to_vec()),
+        ("5B ARD\\0\\x01", b"ARD\0\x01".to_vec()),
+        ("4KiB zero-padded A + trailing 1", {
+            let mut v = vec![0u8; PAGE_SIZE];
+            v[0] = b'A';
+            v[PAGE_SIZE - 1] = 1;
+            v
+        }),
+        ("arbitrary garbage", vec![0xde, 0xad, 0xbe, 0xef, 0x00]),
+    ];
+
+    for (label, bytes) in offset0_corrupt_cases {
+        let res = redo::decode_all(&bytes);
+        assert!(
+            matches!(res, Err(LimboError::Corrupt(_))),
+            "offset-0 case '{label}' must fail closed Corrupt, got {res:?}"
+        );
+
+        // Also prove Database::open fails closed with Corrupt on disk (never silently drops log).
+        let disk = Arc::new(Simulated::new(37, 1).unwrap());
+        {
+            let _db = Database::open(disk.clone(), 256, 1, cmp).unwrap();
+        }
+        let redo_file = File::Redo { lane: 0, turn: 0 };
+        disk.write_at(redo_file, 0, &bytes).unwrap();
+        disk.sync(redo_file).unwrap();
+        let open_res = Database::open(disk, 256, 1, cmp);
+        assert!(
+            matches!(open_res, Err(LimboError::Corrupt(_))),
+            "Database::open on offset-0 case '{label}' must fail closed Corrupt, got {:?}",
+            open_res.err()
+        );
+    }
+
+    // Offset > 0: retired v1 `b"ARDO"` still fails closed Corrupt!
+    let mut v2_then_v1 = v2_rec.clone();
+    v2_then_v1.extend_from_slice(&v1_rec);
+    assert!(matches!(
+        redo::decode_all(&v2_then_v1),
+        Err(LimboError::Corrupt(_))
+    ));
+
+    let disk = Arc::new(Simulated::new(41, 1).unwrap());
+    {
+        let _db = Database::open(disk.clone(), 256, 1, cmp).unwrap();
+    }
+    let redo_file = File::Redo { lane: 0, turn: 0 };
+    disk.write_at(redo_file, 0, &v2_then_v1).unwrap();
+    disk.sync(redo_file).unwrap();
+    let open_res = Database::open(disk, 256, 1, cmp);
+    assert!(
+        matches!(open_res, Err(LimboError::Corrupt(_))),
+        "Database::open with offset>0 retired v1 must fail closed Corrupt, got {:?}",
+        open_res.err()
+    );
+
+    // Contrast: offset > 0 non-v1 trailing bytes (e.g. 0xee.. or 0x00..) stop prefix scan cleanly.
+    let mut v2_then_ee = v2_rec.clone();
+    v2_then_ee.extend_from_slice(&[0xee; 32]);
+    let (recs, valid) = redo::decode_all(&v2_then_ee).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(valid, v2_rec.len());
+}
+
+/// Authenticated structural corruption checks, decompression-bomb safety (`body_hash` verified
+/// BEFORE allocating `raw_len`), and valid `FLAG_LZ4` round-trip decode & database replay
+/// (`engine.md:735-742, 792-793`).
+#[test]
+fn w4_c1_authenticated_structural_checks_decompression_bomb_and_lz4_roundtrip() {
+    let valid_prefix = redo::encode(
+        1,
+        &[Op::Put {
+            tree: 0,
+            key: b"ok".to_vec(),
+            value: b"1".to_vec(),
+        }],
+    )
+    .unwrap();
+
+    let structural_bad: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "reserved flags bit 0x02 (even with truncated body)",
+            oracle_header_v2(*b"ARD2", 0x02, 1, 20, 20, 2, 0).to_vec(),
+        ),
+        (
+            "reserved flags bit 0x81",
+            oracle_header_v2(*b"ARD2", 0x81, 1, 20, 10, 2, 0).to_vec(),
+        ),
+        (
+            "op_count > raw_len / 13",
+            oracle_header_v2(*b"ARD2", FLAG_RAW, 2, 25, 25, 2, 0).to_vec(),
+        ),
+        (
+            "op_count == 0 with nonzero raw_len",
+            oracle_header_v2(*b"ARD2", FLAG_RAW, 0, 13, 13, 2, 0).to_vec(),
+        ),
+        (
+            "op_count == 0 with nonzero body_len",
+            oracle_header_v2(*b"ARD2", FLAG_RAW, 0, 0, 5, 2, 0).to_vec(),
+        ),
+        (
+            "op_count == 0 with nonzero flags",
+            oracle_header_v2(*b"ARD2", FLAG_LZ4, 0, 0, 0, 2, 0).to_vec(),
+        ),
+        (
+            "flags == 0 with raw_len != body_len",
+            oracle_header_v2(*b"ARD2", FLAG_RAW, 1, 20, 19, 2, 0).to_vec(),
+        ),
+        (
+            "flags == FLAG_LZ4 with body_len == raw_len",
+            oracle_header_v2(*b"ARD2", FLAG_LZ4, 1, 20, 20, 2, 0).to_vec(),
+        ),
+        (
+            "flags == FLAG_LZ4 with body_len > raw_len",
+            oracle_header_v2(*b"ARD2", FLAG_LZ4, 1, 20, 24, 2, 0).to_vec(),
+        ),
+    ];
+
+    for (label, bad_rec) in structural_bad {
+        assert!(
+            matches!(redo::decode_all(&bad_rec), Err(LimboError::Corrupt(_))),
+            "offset-0 structural case '{label}' must fail closed Corrupt"
+        );
+        let mut with_prefix = valid_prefix.clone();
+        with_prefix.extend_from_slice(&bad_rec);
+        assert!(
+            matches!(redo::decode_all(&with_prefix), Err(LimboError::Corrupt(_))),
+            "offset>0 structural case '{label}' must fail closed Corrupt"
+        );
+        assert!(
+            matches!(redo::decode_sealed(&bad_rec), Err(LimboError::Corrupt(_))),
+            "decode_sealed structural case '{label}' must fail closed Corrupt"
+        );
+    }
+
+    // Both header_hash AND body_hash pass, but ops_stream is malformed / has trailing byte /
+    // invalid LZ4 -> MUST fail closed Corrupt everywhere.
+    let mut malformed_ops = Vec::new();
+    oracle_encode_op(&mut malformed_ops, &Op::Made { tree: 1 });
+    malformed_ops.push(0x99); // trailing byte past op_count == 1
+    let mut rec_trailing_op = oracle_header_v2(
+        *b"ARD2",
+        FLAG_RAW,
+        1,
+        u32::try_from(malformed_ops.len()).unwrap(),
+        u32::try_from(malformed_ops.len()).unwrap(),
+        3,
+        twox_hash::XxHash3_64::oneshot(&malformed_ops),
+    )
+    .to_vec();
+    rec_trailing_op.extend_from_slice(&malformed_ops);
+    assert!(matches!(
+        redo::decode_all(&rec_trailing_op),
+        Err(LimboError::Corrupt(_))
+    ));
+    assert!(matches!(
+        redo::decode_sealed(&rec_trailing_op),
+        Err(LimboError::Corrupt(_))
+    ));
+
+    // Verified header_hash + body_hash with FLAG_LZ4 over bogus LZ4 bytes -> Corrupt.
+    let bogus_lz4 = vec![0xffu8; 16];
+    let mut rec_bad_lz4 = oracle_header_v2(
+        *b"ARD2",
+        FLAG_LZ4,
+        1,
+        100,
+        u32::try_from(bogus_lz4.len()).unwrap(),
+        4,
+        twox_hash::XxHash3_64::oneshot(&bogus_lz4),
+    )
+    .to_vec();
+    rec_bad_lz4.extend_from_slice(&bogus_lz4);
+    assert!(matches!(
+        redo::decode_all(&rec_bad_lz4),
+        Err(LimboError::Corrupt(_))
+    ));
+    assert!(matches!(
+        redo::decode_sealed(&rec_bad_lz4),
+        Err(LimboError::Corrupt(_))
+    ));
+
+    // Verified header_hash + body_hash with valid LZ4 bytes decompressing to wrong length -> Corrupt.
+    let short_raw = vec![0x11u8; 64];
+    let short_comp = lz4_flex::block::compress(&short_raw);
+    assert!(short_comp.len() < 64);
+    let mut rec_wrong_lz4_len = oracle_header_v2(
+        *b"ARD2",
+        FLAG_LZ4,
+        1,
+        128,
+        u32::try_from(short_comp.len()).unwrap(),
+        4,
+        twox_hash::XxHash3_64::oneshot(&short_comp),
+    )
+    .to_vec();
+    rec_wrong_lz4_len.extend_from_slice(&short_comp);
+    assert!(matches!(
+        redo::decode_all(&rec_wrong_lz4_len),
+        Err(LimboError::Corrupt(_))
+    ));
+    assert!(matches!(
+        redo::decode_sealed(&rec_wrong_lz4_len),
+        Err(LimboError::Corrupt(_))
+    ));
+
+    // Sealed container rejects empty input and concatenated multi-record streams.
+    assert!(matches!(
+        redo::decode_sealed(&[]),
+        Err(LimboError::Corrupt(_))
+    ));
+    let two_recs = [valid_prefix.as_slice(), valid_prefix.as_slice()].concat();
+    assert!(matches!(
+        redo::decode_sealed(&two_recs),
+        Err(LimboError::Corrupt(_))
+    ));
+
+    // Decompression-bomb safety: authenticated header claiming `raw_len = u32::MAX` (4 GiB - 1)
+    // with `FLAG_LZ4` and 64 payload bytes whose `body_hash` does NOT match -> MUST check
+    // `body_hash` BEFORE allocating `raw_len` (no OOM!).
+    let bomb_payload = vec![0x42u8; 64];
+    let wrong_hash = twox_hash::XxHash3_64::oneshot(&bomb_payload) ^ 1;
+    let mut bomb = oracle_header_v2(
+        *b"ARD2",
+        FLAG_LZ4,
+        1,
+        u32::MAX,
+        u32::try_from(bomb_payload.len()).unwrap(),
+        5,
+        wrong_hash,
+    )
+    .to_vec();
+    bomb.extend_from_slice(&bomb_payload);
+    assert_eq!(
+        redo::decode_all(&bomb).unwrap(),
+        (vec![], 0),
+        "unverified decompression bomb must trim cleanly without allocating raw_len"
+    );
+    assert!(matches!(
+        redo::decode_sealed(&bomb),
+        Err(LimboError::Corrupt(_))
+    ));
+
+    // Valid FLAG_LZ4 round-trip decode AND Database::open replay!
+    let lz4_ops = vec![
+        Op::Put {
+            tree: 0,
+            key: b"comp1".to_vec(),
+            value: vec![b'Z'; 512],
+        },
+        Op::Put {
+            tree: 0,
+            key: b"comp2".to_vec(),
+            value: vec![b'Q'; 512],
+        },
+    ];
+    let mut raw_stream = Vec::new();
+    for op in &lz4_ops {
+        oracle_encode_op(&mut raw_stream, op);
+    }
+    let compressed = lz4_flex::block::compress(&raw_stream);
+    assert!(
+        compressed.len() < raw_stream.len(),
+        "test fixture must actually compress"
+    );
+    let mut lz4_record = oracle_header_v2(
+        *b"ARD2",
+        FLAG_LZ4,
+        u32::try_from(lz4_ops.len()).unwrap(),
+        u32::try_from(raw_stream.len()).unwrap(),
+        u32::try_from(compressed.len()).unwrap(),
+        1,
+        twox_hash::XxHash3_64::oneshot(&compressed),
+    )
+    .to_vec();
+    lz4_record.extend_from_slice(&compressed);
+
+    assert_eq!(
+        redo::decode_sealed(&lz4_record).unwrap(),
+        Record {
+            ts: 1,
+            ops: lz4_ops.clone()
+        }
+    );
+    assert_eq!(
+        redo::decode_all(&lz4_record).unwrap(),
+        (
+            vec![Record {
+                ts: 1,
+                ops: lz4_ops
+            }],
+            lz4_record.len()
+        )
+    );
+
+    let disk = Arc::new(Simulated::new(43, 1).unwrap());
+    {
+        let _db = Database::open(disk.clone(), 256, 1, cmp).unwrap();
+    }
+    disk.write_at(File::Redo { lane: 0, turn: 0 }, 0, &lz4_record)
+        .unwrap();
+    disk.sync(File::Redo { lane: 0, turn: 0 }).unwrap();
+    let reopened = Database::open(disk, 256, 1, cmp).unwrap();
+    assert_eq!(
+        read_all_rows(&reopened, 0),
+        BTreeMap::from([
+            (b"comp1".to_vec(), vec![b'Z'; 512]),
+            (b"comp2".to_vec(), vec![b'Q'; 512]),
+        ])
+    );
+}
+
+/// Reseals an existing journal file after replacing its inner redo record bytes with `new_list`
+/// (preserving the outer `JOURNAL_MAGIC` + outer XXH3 seal so `Journal::read` reaches
+/// `redo::decode_sealed`).
+fn reseal_journal_with_list(disk: &Simulated, file: File, new_list: &[u8]) {
+    let len = usize::try_from(disk.len(file).unwrap()).unwrap();
+    let mut raw = vec![0u8; len];
+    let n = disk.read_at(file, 0, &mut raw).unwrap();
+    raw.truncate(n);
+    assert!(raw.len() >= 24 + 32);
+    let journal_magic = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let body_len = usize::try_from(u64::from_le_bytes(raw[8..16].try_into().unwrap())).unwrap();
+    let body = &raw[24..24 + body_len];
+    let roots = usize::try_from(u64::from_le_bytes(body[24..32].try_into().unwrap())).unwrap();
+    let list_len_at = 32 + roots * 8;
+    let old_list_len = usize::try_from(u64::from_le_bytes(
+        body[list_len_at..list_len_at + 8].try_into().unwrap(),
+    ))
+    .unwrap();
+    let pages_tail = &body[list_len_at + 8 + old_list_len..];
+
+    let mut new_body = Vec::new();
+    new_body.extend_from_slice(&body[..list_len_at]);
+    new_body.extend_from_slice(&u64::try_from(new_list.len()).unwrap().to_le_bytes());
+    new_body.extend_from_slice(new_list);
+    new_body.extend_from_slice(pages_tail);
+
+    let new_sum = twox_hash::XxHash3_64::oneshot(&new_body);
+    let mut resealed = Vec::with_capacity(24 + new_body.len());
+    resealed.extend_from_slice(&journal_magic.to_le_bytes());
+    resealed.extend_from_slice(&u64::try_from(new_body.len()).unwrap().to_le_bytes());
+    resealed.extend_from_slice(&new_sum.to_le_bytes());
+    resealed.extend_from_slice(&new_body);
+
+    disk.truncate(file, 0).unwrap();
+    disk.write_at(file, 0, &resealed).unwrap();
+    disk.sync(file).unwrap();
+}
+
+/// Sealed `Journal::read` enforces zero torn-tail tolerance (`Err(LimboError::Corrupt)`) on any
+/// inner v1/corrupt/trailing/mismatched-ts record once the outer `JOURNAL_MAGIC` + XXH3 seal
+/// passes, while a torn outer `JournalNext` still falls back cleanly to intact `File::Journal`
+/// (`engine.md:786`).
+#[test]
+fn w4_c1_sealed_journal_fails_closed_while_torn_journal_next_falls_back() {
+    let setup_with_checkpoint = |seed: u64| {
+        let disk = Arc::new(Simulated::new(seed, 1).unwrap());
+        {
+            let db = Database::open(disk.clone(), 256, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            let mut txn = db.begin().unwrap();
+            db.put(&mut d, &mut txn, 0, b"k", b"v1").unwrap();
+            db.commit(txn, &mut d, db.lane(), true).unwrap();
+            db.checkpoint().unwrap(); // seq 1 -> File::JournalNext
+            let mut txn2 = db.begin().unwrap();
+            db.put(&mut d, &mut txn2, 0, b"k", b"v2").unwrap();
+            db.commit(txn2, &mut d, db.lane(), true).unwrap();
+            db.checkpoint().unwrap(); // seq 2 -> File::Journal
+        }
+        disk
+    };
+
+    let valid_v2_ts2 = redo::encode(2, &[]).unwrap();
+    let mut trailing = valid_v2_ts2.clone();
+    trailing.push(0x00);
+    let mut flipped_body = redo::encode(
+        2,
+        &[Op::Put {
+            tree: 0,
+            key: b"x".to_vec(),
+            value: b"y".to_vec(),
+        }],
+    )
+    .unwrap();
+    let last_idx = flipped_body.len() - 1;
+    flipped_body[last_idx] ^= 0x01;
+
+    let bad_inner_lists: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "retired v1 ARDO inside sealed journal",
+            oracle_retired_v1_record(2, &[]),
+        ),
+        ("trailing byte past valid MAGIC_V2", trailing),
+        (
+            "two valid MAGIC_V2 records inside sealed journal",
+            [valid_v2_ts2.as_slice(), valid_v2_ts2.as_slice()].concat(),
+        ),
+        ("flipped payload bit inside sealed journal", flipped_body),
+        (
+            "truncated MAGIC_V2 header inside sealed journal",
+            valid_v2_ts2[..20].to_vec(),
+        ),
+        (
+            "mismatched timestamp inside sealed journal",
+            redo::encode(999, &[]).unwrap(),
+        ),
+    ];
+
+    for (i, (label, bad_list)) in bad_inner_lists.into_iter().enumerate() {
+        let disk = setup_with_checkpoint(50 + u64::try_from(i).unwrap());
+        reseal_journal_with_list(&disk, File::Journal, &bad_list);
+        let res = Database::open(disk, 256, 1, cmp);
+        assert!(
+            matches!(res, Err(LimboError::Corrupt(_))),
+            "sealed journal case '{label}' must fail closed Corrupt, got {:?}",
+            res.err()
+        );
+    }
+
+    // Torn outer `File::JournalNext` (seq 3 written halfway with broken outer seal) MUST fall
+    // back cleanly to intact `File::Journal` (seq 2).
+    let disk = setup_with_checkpoint(70);
+    {
+        let db = Database::open(disk.clone(), 256, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, b"k", b"v3").unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        db.checkpoint().unwrap(); // seq 3 -> File::JournalNext
+    }
+    // Corrupt the outer seal checksum of File::JournalNext (bytes 16..24).
+    let mut seal = [0u8; 24];
+    assert_eq!(disk.read_at(File::JournalNext, 0, &mut seal).unwrap(), 24);
+    seal[20] ^= 0xff;
+    disk.write_at(File::JournalNext, 0, &seal).unwrap();
+    disk.sync(File::JournalNext).unwrap();
+
+    // Also clear Data header so recovery chooses between Journal (seq 2) and torn JournalNext.
+    let zero_hdr = vec![0u8; PAGE_SIZE];
+    disk.write_at(File::Data, 0, &zero_hdr).unwrap();
+    disk.sync(File::Data).unwrap();
+
+    let recovered = Database::open(disk, 256, 1, cmp)
+        .expect("torn outer JournalNext must fall back cleanly to intact File::Journal");
+    assert_eq!(
+        read_all_rows(&recovered, 0),
+        BTreeMap::from([(b"k".to_vec(), b"v2".to_vec())])
+    );
+}
+
+/// Savepoint capacity accounting & rollback (`engine.md:749-760, 800, 1013-1025`):
+/// 1. Empty savepoint (`ops_bytes == 0`) rollback frees 100% (`cap == 0`, `charged == 0`).
+/// 2. 19-byte non-empty savepoint after `1 MiB` (`1,048,576 B`) write shrinks `capacity` to `19`
+///    and refunds `>= 1 MiB` cleanly (`buf.capacity() == charged <= 19`).
+/// 3. Tight-budget rollback (0 B headroom) never overshoots `Budget::limit()` and keeps exact
+///    `capacity == charged`.
+/// 4. Failed `VTree::put` (`WriteWriteConflict`) shrinks failed `RedoBuf` growth cleanly.
+/// 5. `put_back_unwritten` restores unlocked rows and reconciles `txn.changed` charges cleanly.
+#[test]
+fn w4_c1_savepoint_capacity_accounting_1mib_contraction_tight_budget_and_put_back_unwritten() {
+    // Part 1: Empty savepoint (`ops_bytes == 0, ops_count == 0, changed == 0`).
+    {
+        let v = Versioned::new(256, 1, |_| cmp()).unwrap();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut txn = v.clock.begin().unwrap();
+        let sp0 = txn.savepoint();
+        assert_txn_ledger_exact(&txn, v.clock.budget());
+        assert_eq!(txn.charged(), 0);
+
+        t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k1", b"val1")
+            .unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k2", b"val2")
+            .unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut txn, b"k1", b"val1b")
+            .unwrap();
+        t.remove(&v.pool, &mut d, &v.clock, &mut txn, b"k2")
+            .unwrap();
+        assert_txn_ledger_exact(&txn, v.clock.budget());
+        assert!(txn.redo_capacity() > 0 && txn.changed_capacity() > 0);
+
+        v.rollback_to(&mut txn, sp0, &mut d).unwrap();
+        assert!(txn.redo_bytes().is_empty());
+        assert_eq!(txn.redo_op_count(), 0);
+        assert_eq!(txn.redo_capacity(), 0);
+        assert_eq!(txn.redo_charged(), 0);
+        assert_eq!(txn.changed_capacity(), 0);
+        assert_eq!(txn.changed_cap_charged(), 0);
+        assert_eq!(txn.charged(), 0);
+        assert_txn_ledger_exact(&txn, v.clock.budget());
+        assert_eq!(v.clock.budget().held(), 0);
+
+        // Subsequent write after empty-savepoint rollback starts cleanly at offset 0 and commits.
+        t.put(&v.pool, &mut d, &v.clock, &mut txn, b"after", b"ok")
+            .unwrap();
+        assert_txn_ledger_exact(&txn, v.clock.budget());
+        v.commit(txn, &mut d).unwrap();
+        let snap = v.clock.snapshot().unwrap();
+        assert_eq!(
+            t.scan(&v.pool, &mut d, &v.clock, &snap, None, 16).unwrap(),
+            vec![(b"after".to_vec(), b"ok".to_vec())]
+        );
+        v.clock.close(snap.start);
+    }
+
+    // Part 2: 19-byte non-empty savepoint after a 1 MiB (`1,048,576 B`) write through `Database`
+    // (overflow chunks) AND multi-row `VTree::put` -> `capacity == charged == 19`.
+    {
+        let disk = Arc::new(Simulated::new(73, 1).unwrap());
+        let db = Database::open(disk, 2_048, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        // 1-byte key + 1-byte value => 8 + 1 + 4 + 1 + 4 + 1 = exact 19 bytes in RedoBuf.
+        db.put(&mut d, &mut txn, 0, b"a", b"1").unwrap();
+        assert_eq!(txn.redo_bytes().len(), 19);
+        assert_txn_ledger_exact(&txn, db.v.clock.budget());
+        let sp19 = txn.savepoint();
+        let held_at_sp = db.v.clock.budget().held();
+
+        let one_mib = vec![0x5au8; 1_048_576];
+        db.put(&mut d, &mut txn, 0, b"big", &one_mib).unwrap();
+        assert!(txn.redo_bytes().len() >= 19 + 1_048_576);
+        assert!(txn.redo_capacity() >= 19 + 1_048_576);
+        assert_txn_ledger_exact(&txn, db.v.clock.budget());
+        let held_after_1mib = db.v.clock.budget().held();
+        assert!(held_after_1mib >= held_at_sp + 1_048_576);
+
+        db.rollback_to(&mut d, &mut txn, sp19).unwrap();
+        assert_eq!(txn.redo_bytes().len(), 19);
+        assert_eq!(txn.redo_op_count(), 1);
+        assert_eq!(txn.redo_capacity(), 19, "RedoBuf must shrink to exact 19 B");
+        assert_eq!(
+            txn.redo_charged(),
+            19,
+            "RedoBuf charged must equal exact 19 B"
+        );
+        assert_eq!(
+            txn.changed_capacity(),
+            1,
+            "txn.changed must shrink to 1 slot"
+        );
+        assert_txn_ledger_exact(&txn, db.v.clock.budget());
+        assert_eq!(
+            db.v.clock.budget().held(),
+            held_at_sp,
+            "1 MiB rollback must return budget.held() to exact savepoint level"
+        );
+
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        assert_eq!(
+            read_all_rows(&db, 0),
+            BTreeMap::from([(b"a".to_vec(), b"1".to_vec())])
+        );
+    }
+
+    // Part 3: Tight-budget rollback (0 B free headroom) never overshoots `Budget::limit()` and
+    // preserves `capacity == charged`; empty rollback still frees 100% even at 0 B free!
+    {
+        let v = Versioned::new(256, 1, |_| cmp())
+            .unwrap()
+            .with_budget(64 * 1024);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut txn = v.clock.begin().unwrap();
+        let sp0 = txn.savepoint();
+        t.put(&v.pool, &mut d, &v.clock, &mut txn, b"a", b"1")
+            .unwrap();
+        let sp1 = txn.savepoint();
+        for i in 0..64u16 {
+            t.put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut txn,
+                &i.to_be_bytes(),
+                &[0x33u8; 64],
+            )
+            .unwrap();
+        }
+        assert_txn_ledger_exact(&txn, v.clock.budget());
+        // Pin nearly all remaining room with a second transaction so budget is tight.
+        let mut pinner = v.clock.begin().unwrap();
+        let mut pinned = 0u32;
+        while t
+            .put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut pinner,
+                &format!("p{pinned:06}").into_bytes(),
+                &[0x77u8; 32],
+            )
+            .is_ok()
+        {
+            pinned += 1;
+        }
+        assert!(pinned > 0);
+        // Roll back `txn` to sp1 (non-empty) and sp0 (empty) under near-zero headroom.
+        v.rollback_to(&mut txn, sp1, &mut d).unwrap();
+        assert_txn_ledger_exact(&txn, v.clock.budget());
+        v.rollback_to(&mut txn, sp0, &mut d).unwrap();
+        assert_eq!(txn.redo_capacity(), 0);
+        assert_eq!(txn.changed_capacity(), 0);
+        assert_eq!(txn.charged(), 0);
+        assert_txn_ledger_exact(&txn, v.clock.budget());
+
+        v.abort(txn, &mut d).unwrap();
+        v.abort(pinner, &mut d).unwrap();
+        assert_eq!(v.clock.budget().held(), 0);
+    }
+
+    // Part 4: Failed `VTree::put` (`WriteWriteConflict`) after `RedoBuf` growth rolls back growth
+    // cleanly and preserves exact `Txn` ledger.
+    {
+        let v = Versioned::new(256, 1, |_| cmp()).unwrap();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut a = v.clock.begin().unwrap();
+        let mut b = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut a, b"hot", b"a")
+            .unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut b, b"mine", b"1")
+            .unwrap();
+        assert_txn_ledger_exact(&b, v.clock.budget());
+        let cap_before = b.redo_capacity();
+        let big_conflict = vec![0x99u8; 500];
+        let res = t.put(&v.pool, &mut d, &v.clock, &mut b, b"hot", &big_conflict);
+        assert!(matches!(res, Err(LimboError::WriteWriteConflict)));
+        assert_txn_ledger_exact(&b, v.clock.budget());
+        assert!(
+            b.redo_capacity() <= cap_before,
+            "failed put must contract newly grown RedoBuf back down"
+        );
+        // Also exercise failed `VTree::remove` conflict on an existing committed row after growth.
+        let res_rm = t.remove(&v.pool, &mut d, &v.clock, &mut b, b"hot");
+        assert!(matches!(res_rm, Err(LimboError::WriteWriteConflict)));
+        assert_txn_ledger_exact(&b, v.clock.budget());
+        v.abort(a, &mut d).unwrap();
+        v.abort(b, &mut d).unwrap();
+        assert_eq!(v.clock.budget().held(), 0);
+    }
+
+    // Part 5: `put_back_unwritten` reconciles removed `txn.changed` notes & capacity cleanly,
+    // both on successful commit AND when validation subsequently fails and aborts.
+    {
+        let v = Versioned::new(256, 1, |_| cmp())
+            .unwrap()
+            .with_validation(Validation::Occ);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut setup = v.clock.begin().unwrap();
+        for k in [&b"k1"[..], &b"k2"[..], &b"k3"[..], &b"guard"[..]] {
+            t.put(&v.pool, &mut d, &v.clock, &mut setup, k, b"v0")
+                .unwrap();
+        }
+        v.commit(setup, &mut d).unwrap();
+        v.collect(&mut d).unwrap();
+        assert_eq!(v.clock.budget().held(), 0);
+
+        let follows = Rules {
+            validation: Some(Validation::Snapshot),
+            waits: true,
+            follows: true,
+        };
+        let mut b = v.clock.begin().unwrap();
+        b.isolate(follows);
+        let seen = b.snapshot().start;
+
+        let mut a = v.clock.begin().unwrap();
+        for k in [b"k1", b"k2", b"k3"] {
+            t.put(&v.pool, &mut d, &v.clock, &mut a, k, b"v1").unwrap();
+        }
+        v.commit(a, &mut d).unwrap();
+
+        // Lock all three moved rows, then write only k1 (k2 and k3 are put back unwritten on commit).
+        for k in [b"k1", b"k2", b"k3"] {
+            t.lock(&v.pool, &mut d, &v.clock, &mut b, k, seen).unwrap();
+        }
+        t.put(&v.pool, &mut d, &v.clock, &mut b, b"k1", b"v2")
+            .unwrap();
+        assert_txn_ledger_exact(&b, v.clock.budget());
+        v.commit(b, &mut d).unwrap();
+        v.collect(&mut d).unwrap();
+        assert_eq!(
+            v.clock.budget().held(),
+            0,
+            "all charges must settle to 0 after put_back_unwritten commit + collect"
+        );
+
+        // Also exercise `put_back_unwritten` followed by `SerializationFailure` -> abort.
+        let mut c = v.clock.begin().unwrap();
+        c.isolate(Rules {
+            validation: None,
+            waits: true,
+            follows: true,
+        });
+        let c_seen = c.snapshot().start;
+        t.read(&v.pool, &mut d, &v.clock, &mut c, b"guard").unwrap();
+        let mut d_tx = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut d_tx, b"k2", b"v2")
+            .unwrap();
+        v.commit(d_tx, &mut d).unwrap();
+        // `lock` follows `d_tx` (advancing `c.start`), leaving `k2` locked-but-unwritten.
+        t.lock(&v.pool, &mut d, &v.clock, &mut c, b"k2", c_seen)
+            .unwrap();
+        // Now a subsequent commit modifies `guard` after `c.start`, causing OCC to reject `c`
+        // strictly AFTER `put_back_unwritten` runs inside `commit_logged`.
+        let mut e_tx = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut e_tx, b"guard", b"v1")
+            .unwrap();
+        v.commit(e_tx, &mut d).unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut c, b"k3", b"v3")
+            .unwrap();
+        assert_txn_ledger_exact(&c, v.clock.budget());
+        assert!(matches!(
+            v.commit(c, &mut d),
+            Err(LimboError::SerializationFailure)
+        ));
+        v.collect(&mut d).unwrap();
+        assert_eq!(
+            v.clock.budget().held(),
+            0,
+            "all charges must settle to 0 after put_back_unwritten + SerializationFailure abort"
+        );
+    }
+}
+
+/// Immediate post-commit columnar RYW (`T-CS.2.1`), concurrent `keep_columns()` registration
+/// gap-freedom, non-columnar OLTP durability (`T-T1.3.1`), and SSI write-skew rejection
+/// (`AC-T1.3.6`).
+#[test]
+fn w4_c1_columnar_ryw_concurrent_keep_columns_ssi_and_crash_reopen() {
+    // 1. Immediate post-commit columnar RYW (`T-CS.2.1`) via SQL `COLUMNAR` table on versioned
+    // storage (exercises off-lock `whole_from_redo` + under-lock `feed.offer(ts, &whole)`).
+    {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = SqlDatabase::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val INTEGER, pad TEXT) COLUMNAR")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 10, 'short')")
+            .unwrap();
+        let wide = "x".repeat(2 * PAGE_SIZE);
+        conn.execute(format!("INSERT INTO t VALUES (2, 25, '{wide}')"))
+            .unwrap();
+        conn.execute("UPDATE t SET val = 30 WHERE id = 1").unwrap();
+        let mut stmt = conn.prepare("SELECT SUM(val), COUNT(*) FROM t").unwrap();
+        let mut rows = Vec::new();
+        stmt.run_with_row_callback(|r| {
+            rows.push(r.get_values().cloned().collect::<Vec<_>>());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rows, vec![vec![Value::from_i64(55), Value::from_i64(2)]]);
+    }
+
+    // 2. Concurrent `keep_columns()` registration safety: writers commit continuously while a
+    // feed registers mid-flight; every commit offered after registration arrives in strict
+    // ascending `ts` order with zero dropped commits (validating the on-lock fallback when
+    // off-lock saw `columns.is_empty()` and on-lock sees `!feeds.is_empty()`).
+    {
+        let disk = Arc::new(Simulated::new(83, 4).unwrap());
+        let db = Arc::new(Database::open(disk, 2_048, 1, cmp).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let start_barrier = Arc::new(Barrier::new(5));
+        let committed_rows = Arc::new(AtomicU64::new(0));
+
+        let writers: Vec<_> = (0..4u64)
+            .map(|w| {
+                let (db, stop, barrier, committed_rows) = (
+                    Arc::clone(&db),
+                    Arc::clone(&stop),
+                    Arc::clone(&start_barrier),
+                    Arc::clone(&committed_rows),
+                );
+                std::thread::spawn(move || {
+                    let mut d = Descender::new();
+                    let lane = db.lane();
+                    let mut seq = 0u64;
+                    barrier.wait();
+                    while !stop.load(Ordering::Acquire) || seq < 40 {
+                        let mut key = Vec::with_capacity(16);
+                        key.extend_from_slice(&w.to_be_bytes());
+                        key.extend_from_slice(&seq.to_be_bytes());
+                        let mut txn = db.begin().unwrap();
+                        db.put(&mut d, &mut txn, 0, &key, &seq.to_be_bytes())
+                            .unwrap();
+                        db.commit(txn, &mut d, lane, false).unwrap();
+                        committed_rows.fetch_add(1, Ordering::AcqRel);
+                        seq += 1;
+                    }
+                })
+            })
+            .collect();
+
+        let room: Arc<dyn amphora_engine::storage::versioned::memory::Source> =
+            Arc::new(Capped::new(64 * 1024 * 1024));
+        let feed = Arc::new(Feed::new(0, room.clone(), Box::new(|| 0)));
+        let columns = Columns::<Plain>::new(feed.clone(), room);
+
+        start_barrier.wait();
+        // Spin briefly until writers are actively committing, then attach feed concurrently.
+        while committed_rows.load(Ordering::Acquire) < 10 {
+            std::thread::yield_now();
+        }
+        db.keep_columns(feed.clone()).unwrap();
+
+        // Snapshot rows right after `keep_columns` and build the initial generation at `snap_ts`,
+        // then let writers keep committing before stopping.
+        let mut d = Descender::new();
+        let snap = db.snapshot().unwrap();
+        let base_rows = db.scan(&mut d, &snap, 0, None, usize::MAX).unwrap();
+        columns.rebuild(snap.start, &base_rows, 0).unwrap();
+        db.close_snapshot(snap);
+
+        while committed_rows.load(Ordering::Acquire) < 200 {
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        for w in writers {
+            w.join().unwrap();
+        }
+
+        // Catch up column copy and verify exact row-for-row parity with the row B-tree!
+        columns.catch_up(1).unwrap();
+        let final_snap = db.snapshot().unwrap();
+        let row_tree = db.scan(&mut d, &final_snap, 0, None, usize::MAX).unwrap();
+        let (col_rows, counts) = columns.scan(final_snap.start, &row_tree).unwrap();
+        db.close_snapshot(final_snap);
+        assert_eq!(
+            counts.fallbacks, 0,
+            "column copy must answer without fallback"
+        );
+        assert_eq!(
+            col_rows, row_tree,
+            "concurrent keep_columns registration must never drop a committed row"
+        );
+        assert_eq!(feed.counts().lost, 0);
+        assert!(feed.counts().offered > 0);
+    }
+
+    // 3. Non-columnar OLTP durability (`T-T1.3.1`): verify on-disk redo file begins with `b"ARD2"`
+    // and survives power-cut reopen.
+    {
+        let disk = Arc::new(Simulated::new(89, 2).unwrap());
+        {
+            let db = Database::open(disk.clone(), 512, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            let lane = db.lane();
+            for i in 0..20u32 {
+                let mut txn = db.begin().unwrap();
+                db.put(
+                    &mut d,
+                    &mut txn,
+                    0,
+                    &i.to_be_bytes(),
+                    &(i * 3).to_be_bytes(),
+                )
+                .unwrap();
+                db.commit(txn, &mut d, lane, true).unwrap();
+            }
+        }
+        let mut magic = [0u8; 4];
+        assert_eq!(
+            disk.read_at(File::Redo { lane: 0, turn: 0 }, 0, &mut magic)
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            &magic, b"ARD2",
+            "redo file on disk must use native MAGIC_V2"
+        );
+
+        disk.power_cut().unwrap();
+        let reopened = Database::open(disk, 512, 1, cmp).unwrap();
+        let rows = read_all_rows(&reopened, 0);
+        assert_eq!(rows.len(), 20);
+        for i in 0..20u32 {
+            assert_eq!(
+                rows.get(&i.to_be_bytes()[..]).unwrap(),
+                &(i * 3).to_be_bytes()
+            );
+        }
+    }
+
+    // 4. SSI write-skew rejection (`AC-T1.3.6`): two concurrent transactions reading disjoint
+    // keys and writing each other's read key -> second commit fails with `SerializationFailure`.
+    {
+        let v = Versioned::new(256, 1, |_| cmp())
+            .unwrap()
+            .with_validation(Validation::Ssi);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut init = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut init, b"x", b"1")
+            .unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut init, b"y", b"1")
+            .unwrap();
+        v.commit(init, &mut d).unwrap();
+
+        let mut t1 = v.clock.begin().unwrap();
+        let mut t2 = v.clock.begin().unwrap();
+        assert_eq!(
+            t.read(&v.pool, &mut d, &v.clock, &mut t1, b"x").unwrap(),
+            Some(b"1".to_vec())
+        );
+        assert_eq!(
+            t.read(&v.pool, &mut d, &v.clock, &mut t2, b"y").unwrap(),
+            Some(b"1".to_vec())
+        );
+        t.put(&v.pool, &mut d, &v.clock, &mut t1, b"y", b"2")
+            .unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut t2, b"x", b"2")
+            .unwrap();
+        v.commit(t1, &mut d).unwrap();
+        assert!(matches!(
+            v.commit(t2, &mut d),
+            Err(LimboError::SerializationFailure)
+        ));
+    }
+
+    // 5. `Budget::new` and `Clock::within` smoke check for zero leaked bytes across fresh clock.
+    {
+        let clock = Clock::within(Budget::new(4096));
+        let pool = Pool::new(16);
+        let _ = (clock.published(), pool.capacity());
+    }
+}

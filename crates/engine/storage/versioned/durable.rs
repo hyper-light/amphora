@@ -33,8 +33,8 @@ use super::disk::{Disk, File};
 use super::overflow;
 use super::page::PAGE_SIZE;
 use super::pool::{Pool, Room};
-use super::redo::{self, LaneId, Op, Redo};
-use super::version::{Locked, Savepoint, Snapshot, Ts, Txn, Versioned};
+use super::redo::{self, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
+use super::version::{Locked, RedoBuf, Savepoint, Snapshot, Ts, Txn, Versioned};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex, RwLock};
@@ -353,13 +353,13 @@ impl Journal {
         let Some(list) = read_exact(disk, file, list_at, list_len)? else {
             return Ok(None);
         };
-        let (records, valid) = redo::decode_all(&list);
-        if valid != list.len() || records.len() != 1 {
-            return Ok(None);
+        let record = redo::decode_sealed(&list)?;
+        if record.ts != stamp.ts {
+            return Err(corrupt(
+                "sealed checkpoint journal redo record timestamp mismatch",
+            ));
         }
-        let Some(list) = records.into_iter().next().map(|r| r.ops) else {
-            return Ok(None);
-        };
+        let list = record.ops;
         let rest = SEAL_BYTES.saturating_add(len).saturating_sub(pages_at);
         let entry_len = to_u64(ENTRY_BYTES)?;
         if !rest.is_multiple_of(entry_len) {
@@ -824,11 +824,24 @@ impl Database {
 
     /// Logs `op` alone at the next timestamp, durable, under the gate held exclusive.
     fn log_alone(&self, d: &mut Descender, op: Op) -> Result<()> {
+        let mut ops_stream = Vec::new();
+        let op_len = redo::op_encoded_len(&op)?;
+        ops_stream
+            .try_reserve_exact(op_len)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        redo::encode_op_into(&mut ops_stream, &op)?;
+        let frame = PreparedFrame::prepare_raw(&ops_stream, 1)?;
         let txn = self.v.clock.begin()?;
         let lane = self.redo.lane();
-        let ts = self.v.commit_logged(txn, d, |ts, _| {
-            self.redo.append(lane, ts, std::slice::from_ref(&op))
-        })?;
+        let ts = self.v.commit_logged(
+            txn,
+            d,
+            |_| Ok(()),
+            |ts, _, ()| {
+                let ready = self.redo.ready_framed(lane, ts, &frame, &ops_stream)?;
+                self.redo.push_framed(ready)
+            },
+        )?;
         self.redo.sync(&*self.disk, lane, ts)
     }
 
@@ -1115,24 +1128,39 @@ impl Database {
         let mut changes = 0usize;
         let ts = {
             let _changing = self.gate.read();
-            self.v.commit_logged(txn, d, |ts, ops| {
-                changes = ops.len();
-                let ready = self.redo.ready(lane, ts, ops)?;
-                let feeds = self.columns.read();
-                let whole = if feeds.is_empty() {
-                    None
-                } else {
-                    Some(self.whole(ops)?)
-                };
-                with()?;
-                self.redo.push(ready)?;
-                if let Some(whole) = whole {
-                    for feed in feeds.iter() {
-                        feed.offer(ts, &whole);
+            self.v.commit_logged(
+                txn,
+                d,
+                |redo| {
+                    let frame = PreparedFrame::prepare_raw(redo.as_bytes(), redo.op_count())?;
+                    let whole = if self.columns.read().is_empty() {
+                        None
+                    } else {
+                        Some(self.whole_from_redo(redo)?)
+                    };
+                    Ok((frame, whole))
+                },
+                |ts, redo, (frame, whole)| {
+                    changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
+                    let ready = self.redo.ready_framed(lane, ts, &frame, redo.as_bytes())?;
+                    let feeds = self.columns.read();
+                    let whole = if feeds.is_empty() {
+                        None
+                    } else if let Some(whole) = whole {
+                        Some(whole)
+                    } else {
+                        Some(self.whole_from_redo(redo)?)
+                    };
+                    with()?;
+                    self.redo.push_framed(ready)?;
+                    if let Some(whole) = whole {
+                        for feed in feeds.iter() {
+                            feed.offer(ts, &whole);
+                        }
                     }
-                }
-                Ok(())
-            })?
+                    Ok(())
+                },
+            )?
         };
         if durable {
             self.redo.sync(&*self.disk, lane, ts)?;
@@ -1246,17 +1274,26 @@ impl Database {
         Ok(None)
     }
 
-    /// `ops` as a column copy reads them (`AC-NS.2.4`): each put of a value that continues in
-    /// chunks with the chunks put after it in the same commit (every put of a long value writes
-    /// all of its chunks, in order, right after its cell), the overflow tree's own changes left
-    /// out.
-    fn whole(&self, ops: &[Op]) -> Result<Vec<Op>> {
-        // Each continuing put's chunk key prefix (its tree and key), to where it is in `out`.
+    /// Reconstructs whole row operations for column copies directly from `redo` via zero-copy
+    /// [`OpIter`] (`AC-NS.2.4`): each put whose value continues in overflow chunks is joined with
+    /// its chunks written in the same commit, omitting overflow-tree operations.
+    fn whole_from_redo(&self, redo: &RedoBuf) -> Result<Vec<Op>> {
+        self.whole_from_redo_bytes(
+            redo.as_bytes(),
+            usize::try_from(redo.op_count()).unwrap_or(0),
+        )
+    }
+
+    fn whole_from_redo_bytes(&self, bytes: &[u8], reserve_hint: usize) -> Result<Vec<Op>> {
         let mut open: rustc_hash::FxHashMap<Vec<u8>, usize> = rustc_hash::FxHashMap::default();
-        let mut out: Vec<Op> = Vec::with_capacity(ops.len());
-        for op in ops {
-            match op {
-                Op::Put { tree, key, value } if *tree == self.overflow => {
+        let mut out: Vec<Op> = Vec::new();
+        if reserve_hint > 0 {
+            out.try_reserve(reserve_hint)
+                .map_err(|_| LimboError::OutOfMemory)?;
+        }
+        for op in OpIter::new(bytes) {
+            match op? {
+                OpRef::Put { tree, key, value } if tree == self.overflow => {
                     let prefix = key.get(..key.len().saturating_sub(4)).unwrap_or_default();
                     if let Some(Op::Put { value: whole, .. }) =
                         open.get(prefix).and_then(|&at| out.get_mut(at))
@@ -1264,24 +1301,36 @@ impl Database {
                         whole.extend_from_slice(value);
                     }
                 }
-                Op::Remove { tree, .. } if *tree == self.overflow => {}
-                Op::Put { tree, key, value } => {
-                    let mut prefix = overflow::chunk_key(*tree, key, 0);
+                OpRef::Remove { tree, .. } if tree == self.overflow => {}
+                OpRef::Put { tree, key, value } => {
+                    let mut prefix = overflow::chunk_key(tree, key, 0);
                     prefix.truncate(prefix.len().saturating_sub(4));
                     if overflow::continues(key, value) {
                         open.insert(prefix, out.len());
                     } else {
                         open.remove(&prefix);
                     }
-                    out.push(op.clone());
+                    out.push(Op::Put {
+                        tree,
+                        key: key.to_vec(),
+                        value: value.to_vec(),
+                    });
                 }
-                Op::Remove { tree, key } => {
-                    let mut prefix = overflow::chunk_key(*tree, key, 0);
+                OpRef::Remove { tree, key } => {
+                    let mut prefix = overflow::chunk_key(tree, key, 0);
                     prefix.truncate(prefix.len().saturating_sub(4));
                     open.remove(&prefix);
-                    out.push(op.clone());
+                    out.push(Op::Remove {
+                        tree,
+                        key: key.to_vec(),
+                    });
                 }
-                Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } => out.push(op.clone()),
+                OpRef::Made { tree } => out.push(Op::Made { tree }),
+                OpRef::Dropped { tree } => out.push(Op::Dropped { tree }),
+                OpRef::Ordered { tree, order } => out.push(Op::Ordered {
+                    tree,
+                    order: order.to_vec(),
+                }),
             }
         }
         Ok(out)
@@ -3748,7 +3797,11 @@ mod tests {
                 key: overflow::chunk_key(0, &key, 2),
             },
         ];
-        let whole = db.whole(&ops).unwrap();
+        let mut ops_stream = Vec::new();
+        for op in &ops {
+            redo::encode_op_into(&mut ops_stream, op).unwrap();
+        }
+        let whole = db.whole_from_redo_bytes(&ops_stream, ops.len()).unwrap();
         assert_eq!(whole.len(), 1);
         let Op::Put { value, .. } = &whole[0] else {
             panic!("a put")

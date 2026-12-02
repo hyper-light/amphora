@@ -46,7 +46,7 @@ use super::blink::{Cell, Change, Descender, Tree};
 use super::memory::{self, ReclaimGuard, Source};
 use super::page::{self, Flags};
 use super::pool::Pool;
-use super::redo::Op;
+use super::redo::{self, Op, OpIter, OpRef};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -271,11 +271,11 @@ fn commit_if_fits(
     return_surplus: bool,
 ) -> Option<u64> {
     let new_credit = s.credit.checked_add(acquired)?;
-    let slack = new_credit.saturating_sub(s.held);
+    let slack = new_credit.checked_sub(s.held)?;
     if asked <= slack {
-        s.held = s.held.saturating_add(asked);
+        s.held = s.held.checked_add(asked)?;
         if return_surplus {
-            let surplus = new_credit.saturating_sub(s.held);
+            let surplus = new_credit.checked_sub(s.held)?;
             s.credit = s.held;
             Some(surplus)
         } else {
@@ -285,6 +285,10 @@ fn commit_if_fits(
     } else {
         None
     }
+}
+
+fn shard_credit_underflow() -> LimboError {
+    LimboError::InternalError("versioned storage: budget shard credit underflow".into())
 }
 
 impl BudgetInner {
@@ -421,9 +425,12 @@ impl BudgetInner {
         for shard in &self.shards {
             let freed = {
                 let mut s = shard.state.lock();
-                let slack = s.credit.saturating_sub(s.held);
-                s.credit = s.held;
-                slack
+                if let Some(slack) = s.credit.checked_sub(s.held) {
+                    s.credit = s.held;
+                    slack
+                } else {
+                    0
+                }
             };
             if freed > 0 {
                 self.return_global(freed);
@@ -481,7 +488,12 @@ impl BudgetInner {
                 self.return_global(held_grant);
                 return Err(LimboError::IntegerOverflow);
             };
-            let exact_need = asked.saturating_sub(after_credit.saturating_sub(s.held));
+            let Some(avail) = after_credit.checked_sub(s.held) else {
+                drop(s);
+                self.return_global(held_grant);
+                return Err(shard_credit_underflow());
+            };
+            let exact_need = asked.saturating_sub(avail);
             let full_top_up = asked.saturating_sub(held_grant);
             (exact_need, full_top_up)
         };
@@ -522,7 +534,12 @@ impl BudgetInner {
                     self.return_global(held_grant);
                     return Err(LimboError::IntegerOverflow);
                 };
-                let rem = asked.saturating_sub(after_credit.saturating_sub(s.held));
+                let Some(avail) = after_credit.checked_sub(s.held) else {
+                    drop(s);
+                    self.return_global(held_grant);
+                    return Err(shard_credit_underflow());
+                };
+                let rem = asked.saturating_sub(avail);
                 drop(s);
                 match self.try_acquire_global(what, rem) {
                     Ok(()) => {
@@ -590,7 +607,12 @@ impl BudgetInner {
                     self.return_global(held_grant);
                     return Err(LimboError::IntegerOverflow);
                 };
-                asked.saturating_sub(after_credit.saturating_sub(s.held))
+                let Some(avail) = after_credit.checked_sub(s.held) else {
+                    drop(s);
+                    self.return_global(held_grant);
+                    return Err(shard_credit_underflow());
+                };
+                asked.saturating_sub(avail)
             };
             if exact_need == 0 || exact_need >= prev_deficit {
                 self.return_global(held_grant);
@@ -615,44 +637,110 @@ impl BudgetInner {
     /// Reserves `n` bytes on `shard_idx` using Cormen §17.4 per-shard doubling, Pass-2 idle
     /// credit reclaim, exact-deficit fallback, and post-refusal monotonic late-release re-sampling.
     fn reserve_on(&self, shard_idx: usize, what: &'static str, n: usize) -> Result<u64> {
-        let asked = u64::try_from(n).map_err(|_| LimboError::IntegerOverflow)?;
-        if asked == 0 {
+        self.reserve_preferred_or_exact_on(shard_idx, what, n, n)
+    }
+
+    /// Reserves `preferred` bytes on `shard_idx`, falling back to `exact` (`<= preferred`) on
+    /// `MemoryBudget` inside a single Pass-1/Pass-2 cycle so doubling callers (`RedoBuf`,
+    /// `txn.changed`) never trigger double global reclaim sweeps on refusal.
+    fn reserve_preferred_or_exact_on(
+        &self,
+        shard_idx: usize,
+        what: &'static str,
+        preferred: usize,
+        exact: usize,
+    ) -> Result<u64> {
+        let exact_u64 = u64::try_from(exact).map_err(|_| LimboError::IntegerOverflow)?;
+        let preferred_u64 =
+            u64::try_from(preferred.max(exact)).map_err(|_| LimboError::IntegerOverflow)?;
+        if exact_u64 == 0 {
             return Ok(0);
         }
         let shard = self.shard(shard_idx)?;
 
-        let (need, more, held_before, slack_before, waiting_pass1) = {
+        let (exact_need, more, held_before, slack_before, waiting_pass1) = {
             let mut s = shard.state.lock();
             let waiting = self.shared_has_waiters();
-            if let Some(surplus) = commit_if_fits(&mut s, asked, 0, waiting) {
+            if let Some(surplus) = commit_if_fits(&mut s, preferred_u64, 0, waiting) {
                 drop(s);
                 if surplus > 0 {
                     self.return_global(surplus);
                 }
-                return Ok(asked);
+                return Ok(preferred_u64);
             }
-            let slack = s.credit.saturating_sub(s.held);
-            let need = asked.saturating_sub(slack);
+            let slack = s
+                .credit
+                .checked_sub(s.held)
+                .ok_or_else(shard_credit_underflow)?;
+            let pref_need = preferred_u64.saturating_sub(slack);
+            let exact_need = exact_u64.saturating_sub(slack);
             // Cormen §17.4 doubling: max(credit + need, 2 * credit) - credit == max(need, credit).
-            // When credit == 0, `more == need == asked` (seeded from caller's first request).
-            // While a process-budget waiter is parked, request only the exact deficit `need`.
-            let more = if waiting { need } else { need.max(s.credit) };
-            (need, more, s.held, slack, waiting)
+            // When credit == 0, `more == pref_need == preferred` (seeded from caller's request).
+            // While a process-budget waiter is parked, request only the exact deficit `pref_need`.
+            let more = if waiting {
+                pref_need
+            } else {
+                pref_need.max(s.credit)
+            };
+            (exact_need, more, s.held, slack, waiting)
         };
 
-        // Pass 1 (pre-reclaim): speculative doubling with exact-deficit fallback.
-        let pass1_refusal = match self.try_acquire_with_fallback(what, more, need) {
-            Ok(acquired) => match self.try_commit_on_shard(shard_idx, what, asked, acquired) {
-                Ok(()) => return Ok(asked),
-                Err(LimboError::MemoryBudget(err)) => Some((err, asked, held_before)),
+        // Pass 1 (pre-reclaim): try doubling grant for `preferred`, falling back directly to
+        // `exact_need` for `exact` (<= 2 global sweeps total on refusal).
+        let pass1_refusal = if exact_need == 0 {
+            match self.try_acquire_global(what, more) {
+                Ok(()) => match self.try_commit_on_shard(shard_idx, what, preferred_u64, more) {
+                    Ok(()) => return Ok(preferred_u64),
+                    Err(LimboError::MemoryBudget(_)) => None,
+                    Err(other) => return Err(other),
+                },
+                Err(LimboError::MemoryBudget(_)) => {
+                    let mut s = shard.state.lock();
+                    if let Some(surplus) =
+                        commit_if_fits(&mut s, exact_u64, 0, self.shared_has_waiters())
+                    {
+                        drop(s);
+                        if surplus > 0 {
+                            self.return_global(surplus);
+                        }
+                        return Ok(exact_u64);
+                    }
+                    None
+                }
                 Err(other) => return Err(other),
-            },
-            Err(LimboError::MemoryBudget(err)) => {
-                Some((err, need, held_before.saturating_sub(slack_before)))
             }
-            Err(other) => return Err(other),
+        } else {
+            match self.try_acquire_global(what, more) {
+                Ok(()) => match self.try_commit_on_shard(shard_idx, what, preferred_u64, more) {
+                    Ok(()) => return Ok(preferred_u64),
+                    Err(LimboError::MemoryBudget(err)) => Some((err, preferred_u64, held_before)),
+                    Err(other) => return Err(other),
+                },
+                Err(LimboError::MemoryBudget(_)) if more > exact_need => {
+                    match self.try_acquire_global(what, exact_need) {
+                        Ok(()) => {
+                            match self.try_commit_on_shard(shard_idx, what, exact_u64, exact_need) {
+                                Ok(()) => return Ok(exact_u64),
+                                Err(LimboError::MemoryBudget(err)) => {
+                                    Some((err, exact_u64, held_before))
+                                }
+                                Err(other) => return Err(other),
+                            }
+                        }
+                        Err(LimboError::MemoryBudget(err)) => {
+                            Some((err, exact_need, held_before.saturating_sub(slack_before)))
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
+                Err(LimboError::MemoryBudget(err)) => {
+                    Some((err, exact_need, held_before.saturating_sub(slack_before)))
+                }
+                Err(other) => return Err(other),
+            }
         };
         let taken_after_pass1 = self.taken();
+        let asked = exact_u64;
 
         // Pass 2: reclaim idle credits strictly outside all shard locks. When `Source::take`
         // already swept global idle credits on refusal, skip the duplicate process-wide sweep and
@@ -673,7 +761,10 @@ impl BudgetInner {
                 }
                 return Ok(asked);
             }
-            let slack = s.credit.saturating_sub(s.held);
+            let slack = s
+                .credit
+                .checked_sub(s.held)
+                .ok_or_else(shard_credit_underflow)?;
             (asked.saturating_sub(slack), s.held, waiting)
         };
         // Skip Pass-2 short-circuit if a waiter was observed (redirecting releases straight to
@@ -714,7 +805,10 @@ impl BudgetInner {
                             }
                             return Ok(asked);
                         }
-                        let slack = s.credit.saturating_sub(s.held);
+                        let slack = s
+                            .credit
+                            .checked_sub(s.held)
+                            .ok_or_else(shard_credit_underflow)?;
                         asked.saturating_sub(slack)
                     };
                     if exact_need >= prev_need {
@@ -752,14 +846,20 @@ impl BudgetInner {
             let mut s = shard.state.lock();
             s.held = s.held.saturating_sub(n);
             if matches!(self.backing, Backing::Shared { .. }) && memory::has_waiters() {
-                let slack = s.credit.saturating_sub(s.held);
-                s.credit = s.held;
-                slack
+                if let Some(slack) = s.credit.checked_sub(s.held) {
+                    s.credit = s.held;
+                    slack
+                } else {
+                    0
+                }
             } else if s.held.saturating_mul(4) < s.credit {
                 let keep = s.held.saturating_mul(2);
-                let freed = s.credit.saturating_sub(keep);
-                s.credit = keep;
-                freed
+                if let Some(freed) = s.credit.checked_sub(keep) {
+                    s.credit = keep;
+                    freed
+                } else {
+                    0
+                }
             } else {
                 0
             }
@@ -865,6 +965,17 @@ impl Budget {
         self.inner.reserve_on(shard, what, n)
     }
 
+    fn reserve_preferred_or_exact_on(
+        &self,
+        shard: usize,
+        what: &'static str,
+        preferred: usize,
+        exact: usize,
+    ) -> Result<u64> {
+        self.inner
+            .reserve_preferred_or_exact_on(shard, what, preferred, exact)
+    }
+
     fn release_on(&self, shard: usize, n: u64) {
         self.inner.release_on(shard, n);
     }
@@ -894,6 +1005,333 @@ impl Drop for Budget {
     }
 }
 
+/// Fallibly contracts `vec`'s backing buffer toward `target.max(vec.len())` without ever invoking
+/// infallible `Vec::shrink_to` on a non-zero target (which aborts on allocator OOM, `CLAUDE.md §1`)
+/// and without exceeding `budget` during the temporary copy.
+fn shrink_vec_fallible<T>(
+    vec: &mut Vec<T>,
+    target: usize,
+    budget: &Budget,
+    shard: usize,
+    what: &'static str,
+) -> Result<()> {
+    let target = target.max(vec.len());
+    let old_cap = vec.capacity();
+    if target >= old_cap {
+        return Ok(());
+    }
+    if target == 0 {
+        let old = std::mem::take(vec);
+        drop(old);
+        return Ok(());
+    }
+    let elem_size = size_of::<T>();
+    let temp_bytes = target
+        .checked_mul(elem_size)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let reserved_temp = match budget.reserve_on(shard, what, temp_bytes) {
+        Ok(n) => n,
+        Err(LimboError::MemoryBudget(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut shrunk: Vec<T> = Vec::new();
+    if shrunk.try_reserve_exact(target).is_err() {
+        budget.release_on(shard, reserved_temp);
+        return Ok(());
+    }
+    let new_cap = shrunk.capacity();
+    if new_cap >= old_cap {
+        drop(shrunk);
+        budget.release_on(shard, reserved_temp);
+        return Ok(());
+    }
+    let new_bytes = match new_cap
+        .checked_mul(elem_size)
+        .and_then(|b| u64::try_from(b).ok())
+    {
+        Some(b) => b,
+        None => {
+            drop(shrunk);
+            budget.release_on(shard, reserved_temp);
+            return Err(LimboError::IntegerOverflow);
+        }
+    };
+    let mut total_temp = reserved_temp;
+    if new_bytes > reserved_temp {
+        let surplus = match new_bytes
+            .checked_sub(reserved_temp)
+            .and_then(|d| usize::try_from(d).ok())
+        {
+            Some(s) => s,
+            None => {
+                drop(shrunk);
+                budget.release_on(shard, reserved_temp);
+                return Err(LimboError::IntegerOverflow);
+            }
+        };
+        match budget.reserve_on(shard, what, surplus) {
+            Ok(extra) => {
+                total_temp = match total_temp.checked_add(extra) {
+                    Some(t) => t,
+                    None => {
+                        drop(shrunk);
+                        budget.release_on(shard, total_temp);
+                        budget.release_on(shard, extra);
+                        return Err(LimboError::IntegerOverflow);
+                    }
+                };
+            }
+            Err(LimboError::MemoryBudget(_)) => {
+                drop(shrunk);
+                budget.release_on(shard, reserved_temp);
+                return Ok(());
+            }
+            Err(e) => {
+                drop(shrunk);
+                budget.release_on(shard, reserved_temp);
+                return Err(e);
+            }
+        }
+    }
+    shrunk.append(vec);
+    let old = std::mem::replace(vec, shrunk);
+    drop(old);
+    budget.release_on(shard, total_temp);
+    Ok(())
+}
+
+/// Ensures `vec` holds at least `needed_cap` elements using Cormen §17.4 doubling with
+/// exact-deficit fallback on `MemoryBudget`, fallible `try_reserve_exact`, and exact
+/// backing-capacity accounting (`u64::try_from(vec.capacity() * size_of::<T>()) == *cap_charged`).
+fn grow_vec_budgeted<T>(
+    vec: &mut Vec<T>,
+    needed_cap: usize,
+    cap_charged: &mut u64,
+    txn_charged: &mut u64,
+    budget: &Budget,
+    shard: usize,
+    what: &'static str,
+) -> Result<bool> {
+    let old_cap = vec.capacity();
+    if needed_cap <= old_cap {
+        return Ok(false);
+    }
+    let elem_size = size_of::<T>();
+    let exact_bytes = needed_cap
+        .checked_sub(old_cap)
+        .and_then(|d| d.checked_mul(elem_size))
+        .ok_or(LimboError::IntegerOverflow)?;
+    let target_cap = needed_cap.max(old_cap.saturating_mul(2));
+    let preferred_bytes = target_cap
+        .checked_sub(old_cap)
+        .and_then(|d| d.checked_mul(elem_size))
+        .unwrap_or(exact_bytes);
+    let preferred_cap = if preferred_bytes == exact_bytes {
+        needed_cap
+    } else {
+        target_cap
+    };
+    let reserved_delta =
+        budget.reserve_preferred_or_exact_on(shard, what, preferred_bytes, exact_bytes)?;
+    let granted_cap = if usize::try_from(reserved_delta).ok() == Some(preferred_bytes) {
+        preferred_cap
+    } else {
+        needed_cap
+    };
+    let additional = granted_cap
+        .checked_sub(vec.len())
+        .ok_or(LimboError::IntegerOverflow)?;
+    if vec.try_reserve_exact(additional).is_err() {
+        budget.release_on(shard, reserved_delta);
+        return Err(LimboError::OutOfMemory);
+    }
+    let actual_cap = vec.capacity();
+    let actual_bytes = actual_cap
+        .checked_mul(elem_size)
+        .and_then(|b| u64::try_from(b).ok())
+        .ok_or(LimboError::IntegerOverflow)?;
+    let expected_bytes = cap_charged
+        .checked_add(reserved_delta)
+        .ok_or(LimboError::IntegerOverflow)?;
+    if actual_bytes > expected_bytes {
+        let surplus = actual_bytes
+            .checked_sub(expected_bytes)
+            .and_then(|d| usize::try_from(d).ok())
+            .ok_or(LimboError::IntegerOverflow)?;
+        if let Err(e) = budget.reserve_on(shard, what, surplus) {
+            let _ = shrink_vec_fallible(vec, old_cap, budget, shard, what);
+            let after_cap = vec.capacity();
+            let after_bytes = after_cap
+                .checked_mul(elem_size)
+                .and_then(|b| u64::try_from(b).ok())
+                .unwrap_or(actual_bytes);
+            let kept_delta = after_bytes.saturating_sub(*cap_charged);
+            if kept_delta <= reserved_delta {
+                let refund = reserved_delta.saturating_sub(kept_delta);
+                if refund > 0 {
+                    budget.release_on(shard, refund);
+                }
+                *cap_charged = after_bytes;
+                *txn_charged = txn_charged
+                    .checked_add(kept_delta)
+                    .ok_or(LimboError::IntegerOverflow)?;
+            } else {
+                budget.release_on(shard, reserved_delta);
+            }
+            return Err(e);
+        }
+    } else if expected_bytes > actual_bytes {
+        let excess = expected_bytes
+            .checked_sub(actual_bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if excess > 0 {
+            budget.release_on(shard, excess);
+        }
+    }
+    let realized_delta = actual_bytes
+        .checked_sub(*cap_charged)
+        .ok_or(LimboError::IntegerOverflow)?;
+    *txn_charged = txn_charged
+        .checked_add(realized_delta)
+        .ok_or(LimboError::IntegerOverflow)?;
+    *cap_charged = actual_bytes;
+    Ok(true)
+}
+
+/// Fallibly contracts `vec` toward `target` (clamped to `vec.len()`) BEFORE refunding the exact
+/// realized byte decrease from `*cap_charged`, `*txn_charged`, and `budget`.
+fn shrink_vec_budgeted<T>(
+    vec: &mut Vec<T>,
+    target: usize,
+    cap_charged: &mut u64,
+    txn_charged: &mut u64,
+    budget: &Budget,
+    shard: usize,
+    what: &'static str,
+) -> Result<()> {
+    let elem_size = size_of::<T>();
+    let old_bytes = *cap_charged;
+    shrink_vec_fallible(vec, target, budget, shard, what)?;
+    let new_bytes = vec
+        .capacity()
+        .checked_mul(elem_size)
+        .and_then(|b| u64::try_from(b).ok())
+        .ok_or(LimboError::IntegerOverflow)?;
+    let freed = old_bytes.checked_sub(new_bytes).ok_or_else(|| {
+        LimboError::InternalError("versioned storage: vec capacity grew during shrink".into())
+    })?;
+    let new_txn_charged = txn_charged.checked_sub(freed).ok_or_else(|| {
+        LimboError::InternalError("versioned storage: transaction charge underflow".into())
+    })?;
+    *cap_charged = new_bytes;
+    *txn_charged = new_txn_charged;
+    if freed > 0 {
+        budget.release_on(shard, freed);
+    }
+    Ok(())
+}
+
+/// Contiguous per-transaction buffer of pure encoded [`Op`]s starting at byte `0`
+/// (`docs/design/engine.md §16.1`).
+///
+/// Hard invariant: `u64::try_from(self.bytes.capacity()) == Ok(self.charged)`.
+pub struct RedoBuf {
+    bytes: Vec<u8>,
+    op_count: u32,
+    charged: u64,
+}
+
+impl RedoBuf {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            op_count: 0,
+            charged: 0,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    pub fn op_count(&self) -> u32 {
+        self.op_count
+    }
+
+    pub fn charged(&self) -> u64 {
+        self.charged
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.op_count == 0 && self.bytes.is_empty()
+    }
+
+    fn prepare_grow(
+        &mut self,
+        add: usize,
+        budget: &Budget,
+        shard: usize,
+        txn_charged: &mut u64,
+    ) -> Result<bool> {
+        let _ = self.op_count.checked_add(1).ok_or(LimboError::TooBig)?;
+        let needed = self
+            .bytes
+            .len()
+            .checked_add(add)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let _ = u32::try_from(needed).map_err(|_| LimboError::TooBig)?;
+        grow_vec_budgeted(
+            &mut self.bytes,
+            needed,
+            &mut self.charged,
+            txn_charged,
+            budget,
+            shard,
+            "a transaction's changes",
+        )
+    }
+
+    fn shrink_to_budgeted(
+        &mut self,
+        target: usize,
+        budget: &Budget,
+        shard: usize,
+        txn_charged: &mut u64,
+    ) -> Result<()> {
+        shrink_vec_budgeted(
+            &mut self.bytes,
+            target,
+            &mut self.charged,
+            txn_charged,
+            budget,
+            shard,
+            "a transaction's changes",
+        )
+    }
+
+    fn push_put_unchecked_cap(&mut self, tree: u64, key: &[u8], value: &[u8]) -> Result<()> {
+        let next = self.op_count.checked_add(1).ok_or(LimboError::TooBig)?;
+        redo::encode_put_into(&mut self.bytes, tree, key, value)?;
+        self.op_count = next;
+        Ok(())
+    }
+
+    fn push_remove_unchecked_cap(&mut self, tree: u64, key: &[u8]) -> Result<()> {
+        let next = self.op_count.checked_add(1).ok_or(LimboError::TooBig)?;
+        redo::encode_remove_into(&mut self.bytes, tree, key)?;
+        self.op_count = next;
+        Ok(())
+    }
+}
+
 /// A read's view: the commits at or before `start`, and its own transaction's changes.
 #[derive(Clone, Copy, Debug)]
 pub struct Snapshot {
@@ -912,6 +1350,8 @@ pub struct Txn {
     /// ([`Txn::schema_seen_by`]). A commit that changed the catalog after it refuses its writes.
     schema_seen: Ts,
     changed: Vec<(u64, Vec<u8>)>,
+    /// Exact backing-array byte capacity currently charged for `changed` (subtotal of `charged`).
+    changed_cap_charged: u64,
     /// The trees it has changed a row of, each once, counted in [`Clock`]'s `writing` until it
     /// ends (G7 step 2, `AC-NS.2.1`). A rollback to a savepoint keeps them: counted a little
     /// longer, a summary is only built again.
@@ -919,16 +1359,17 @@ pub struct Txn {
     /// The thread it first changed a row on, counted with it among each tree's writers (lane
     /// g7s2-17): a wait on that thread for the tree's writers is refused.
     writer: Option<std::thread::ThreadId>,
-    /// Its changes in the order made: its redo record (decision 6).
-    ops: Vec<Op>,
+    /// Pure encoded `Op` stream in write order, capacity-charged inside `charged`
+    /// (`docs/design/engine.md §16.1`).
+    redo: RedoBuf,
     /// What it read through [`VTree::read`], [`VTree::read_range`] and [`Versioned::keep_read`]: its
     /// commit's validation.
     reads: Reads,
     /// Strong handle to the originating budget so a `Txn` outliving `Versioned::drop` keeps its
     /// live charges accounted in `Source` and drops free buffers before refunding.
     budget: Arc<BudgetInner>,
-    /// The bytes of `changed` and `ops` charged to the budget, and of `reads`, all attributed to
-    /// `budget_shard` so cross-thread releases settle in one shard lock.
+    /// Canonical transaction ledger (`docs/design/engine.md §16.1, §16.4`), attributed to
+    /// `budget_shard`: `charged == redo.charged + changed_cap_charged + sum(changed[i].1.capacity())`.
     budget_shard: usize,
     charged: u64,
     read_bytes: u64,
@@ -1203,9 +1644,44 @@ impl Txn {
     pub fn savepoint(&self) -> Savepoint {
         Savepoint {
             txn: self.id,
-            ops: self.ops.len(),
+            ops_bytes: self.redo.len(),
+            ops_count: self.redo.op_count(),
             changed: self.changed.len(),
         }
+    }
+
+    pub fn redo_bytes(&self) -> &[u8] {
+        self.redo.as_bytes()
+    }
+
+    pub fn redo_capacity(&self) -> usize {
+        self.redo.capacity()
+    }
+
+    pub fn redo_op_count(&self) -> u32 {
+        self.redo.op_count()
+    }
+
+    pub fn redo_charged(&self) -> u64 {
+        self.redo.charged()
+    }
+
+    pub fn changed_cap_charged(&self) -> u64 {
+        self.changed_cap_charged
+    }
+
+    pub fn changed_capacity(&self) -> usize {
+        self.changed.capacity()
+    }
+
+    pub fn changed_keys_capacity(&self) -> u64 {
+        self.changed.iter().fold(0u64, |acc, (_, k)| {
+            acc.saturating_add(u64::try_from(k.capacity()).unwrap_or(u64::MAX))
+        })
+    }
+
+    pub fn charged(&self) -> u64 {
+        self.charged
     }
 
     fn check_budget(&self, budget: &Budget) -> Result<()> {
@@ -1218,23 +1694,116 @@ impl Txn {
         }
     }
 
+    /// Reserves and allocates `noted_key` via `try_reserve_exact(key.len())` and grows
+    /// `self.changed` backing capacity via [`grow_vec_budgeted`] so the subsequent
+    /// `self.changed.push((tree, noted_key))` is infallible and preserves the exact `Txn` ledger.
+    fn prepare_changed_push(&mut self, budget: &Budget, key: &[u8]) -> Result<Vec<u8>> {
+        let key_len = key.len();
+        let mut key_reserved = if key_len > 0 {
+            budget.reserve_on(self.budget_shard, "a transaction's changes", key_len)?
+        } else {
+            0
+        };
+        let mut noted_key = Vec::new();
+        if key_len > 0 {
+            if noted_key.try_reserve_exact(key_len).is_err() {
+                budget.release_on(self.budget_shard, key_reserved);
+                return Err(LimboError::OutOfMemory);
+            }
+            noted_key.extend_from_slice(key);
+            let actual_key_cap = match u64::try_from(noted_key.capacity()) {
+                Ok(c) => c,
+                Err(_) => {
+                    drop(noted_key);
+                    budget.release_on(self.budget_shard, key_reserved);
+                    return Err(LimboError::IntegerOverflow);
+                }
+            };
+            if actual_key_cap > key_reserved {
+                let surplus = match actual_key_cap
+                    .checked_sub(key_reserved)
+                    .and_then(|d| usize::try_from(d).ok())
+                {
+                    Some(s) => s,
+                    None => {
+                        drop(noted_key);
+                        budget.release_on(self.budget_shard, key_reserved);
+                        return Err(LimboError::IntegerOverflow);
+                    }
+                };
+                if let Err(e) =
+                    budget.reserve_on(self.budget_shard, "a transaction's changes", surplus)
+                {
+                    drop(noted_key);
+                    budget.release_on(self.budget_shard, key_reserved);
+                    return Err(e);
+                }
+                key_reserved = actual_key_cap;
+            }
+        }
+        let needed_cap = match self.changed.len().checked_add(1) {
+            Some(n) => n,
+            None => {
+                drop(noted_key);
+                budget.release_on(self.budget_shard, key_reserved);
+                return Err(LimboError::IntegerOverflow);
+            }
+        };
+        if let Err(e) = grow_vec_budgeted(
+            &mut self.changed,
+            needed_cap,
+            &mut self.changed_cap_charged,
+            &mut self.charged,
+            budget,
+            self.budget_shard,
+            "a transaction's changes",
+        ) {
+            drop(noted_key);
+            budget.release_on(self.budget_shard, key_reserved);
+            return Err(e);
+        }
+        match self.charged.checked_add(key_reserved) {
+            Some(total) => {
+                self.charged = total;
+                Ok(noted_key)
+            }
+            None => {
+                drop(noted_key);
+                budget.release_on(self.budget_shard, key_reserved);
+                Err(LimboError::IntegerOverflow)
+            }
+        }
+    }
+
     /// Frees every heap buffer owned by this transaction FIRST, then releases its remaining
     /// charged bytes to its originating `BudgetInner` shard (idempotent on subsequent `Drop`).
     fn release_buffers_and_charge(&mut self) {
         let changed = std::mem::take(&mut self.changed);
-        let ops = std::mem::take(&mut self.ops);
+        self.changed_cap_charged = 0;
+        let redo_bytes = std::mem::take(&mut self.redo.bytes);
+        self.redo.op_count = 0;
+        self.redo.charged = 0;
         let reads = std::mem::take(&mut self.reads);
         let locked = std::mem::take(&mut self.locked);
         let trees = std::mem::take(&mut self.trees);
         drop(changed);
-        drop(ops);
+        drop(redo_bytes);
         drop(reads);
         drop(locked);
         drop(trees);
-        let total =
-            std::mem::take(&mut self.charged).saturating_add(std::mem::take(&mut self.read_bytes));
-        if total > 0 {
-            self.budget.release_on(self.budget_shard, total);
+        let charged = std::mem::take(&mut self.charged);
+        let read_bytes = std::mem::take(&mut self.read_bytes);
+        if let Some(refund) = charged.checked_add(read_bytes) {
+            if refund > 0 {
+                self.budget.release_on(self.budget_shard, refund);
+            }
+        } else {
+            if charged > 0 {
+                self.budget.release_on(self.budget_shard, charged);
+            }
+            if read_bytes > 0 {
+                self.budget.release_on(self.budget_shard, read_bytes);
+            }
         }
     }
 }
@@ -1245,12 +1814,13 @@ impl Drop for Txn {
     }
 }
 
-/// A place in a transaction to roll back to: how many changes it had made, and how many rows it
-/// had changed, when it was taken. Good until the transaction rolls back to one taken before it.
+/// A place in a transaction to roll back to: byte offset and op count in [`RedoBuf`], and changed
+/// row count when it was taken. Good until the transaction rolls back to one taken before it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Savepoint {
     txn: u64,
-    ops: usize,
+    ops_bytes: usize,
+    ops_count: u32,
     changed: usize,
 }
 
@@ -1260,24 +1830,6 @@ fn no_tree(id: u64) -> LimboError {
 
 /// A row: its tree and its key.
 type Row<'a> = (u64, &'a [u8]);
-
-/// The bytes a change's record took from the budget ([`VTree::put`], [`VTree::remove`]).
-fn op_bytes(op: &Op) -> u64 {
-    let n = match op {
-        Op::Put { key, value, .. } => size_of::<Op>()
-            .saturating_add(key.len())
-            .saturating_add(value.len()),
-        Op::Remove { key, .. } => size_of::<Op>().saturating_add(key.len()),
-        Op::Made { .. } | Op::Dropped { .. } => size_of::<Op>(),
-        Op::Ordered { order, .. } => size_of::<Op>().saturating_add(order.len()),
-    };
-    u64::try_from(n).unwrap_or(u64::MAX)
-}
-
-/// The bytes a transaction's note of a row it changed took from the budget ([`VTree::take`]).
-fn noted_bytes(key: &[u8]) -> u64 {
-    u64::try_from(size_of::<(u64, Vec<u8>)>().saturating_add(key.len())).unwrap_or(u64::MAX)
-}
 
 impl Clock {
     /// A clock whose versions and records may hold `budget` bytes.
@@ -1365,9 +1917,10 @@ impl Clock {
             start,
             schema_seen: start,
             changed: Vec::new(),
+            changed_cap_charged: 0,
             trees: Vec::new(),
             writer: None,
-            ops: Vec::new(),
+            redo: RedoBuf::new(),
             reads: Reads::default(),
             budget: Arc::clone(&self.budget.inner),
             budget_shard: self.budget.current_shard(),
@@ -1515,15 +2068,16 @@ impl Clock {
     }
 
     /// Publishes `txn`'s commit: its timestamp, after every commit before it; `log` given the
-    /// timestamp first, under the same lock (so commits are logged in timestamp order), and a
-    /// failure of it leaves the transaction open, for its caller to roll back.
-    fn commit(&self, txn: &Txn, log: impl FnOnce(Ts, &[Op]) -> Result<()>) -> Result<Ts> {
+    /// timestamp and encoded redo buffer first, under the same lock (so commits are logged in
+    /// timestamp order), and a failure of it leaves the transaction open, for its caller to roll
+    /// back.
+    fn commit(&self, txn: &Txn, log: impl FnOnce(Ts, &RedoBuf) -> Result<()>) -> Result<Ts> {
         let mut last = self.publish.lock();
         let ts = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         if ts >= TX {
             return Err(LimboError::IntegerOverflow);
         }
-        log(ts, &txn.ops)?;
+        log(ts, &txn.redo)?;
         self.states(txn.id)?
             .lock()
             .insert(txn.id, State::Committed(ts));
@@ -2071,19 +2625,23 @@ impl VTree {
             shard,
             value: before.clone(),
         };
-        let noted = size_of::<(u64, Vec<u8>)>().saturating_add(key.len());
-        let noted_bytes = u64::try_from(noted).map_err(|_| LimboError::IntegerOverflow)?;
         match heads.get_mut(key) {
             Some(head) => match clock.resolve(head.writer)? {
                 Writer::Open(id) if id == txn.id => {}
                 Writer::Open(id) => return Err(txn.taken(Some(id))),
                 Writer::Committed(ts) if ts > txn.start => return Err(txn.taken(None)),
                 Writer::Committed(ts) => {
-                    clock.budget.reserve_on(
-                        shard,
-                        "a row's version",
-                        older.bytes().saturating_add(noted),
-                    )?;
+                    let older_charge =
+                        clock
+                            .budget
+                            .reserve_on(shard, "a row's version", older.bytes())?;
+                    let noted_key = match txn.prepare_changed_push(&clock.budget, key) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            clock.budget.release_on(shard, older_charge);
+                            return Err(e);
+                        }
+                    };
                     head.older.insert(
                         0,
                         Older {
@@ -2092,8 +2650,7 @@ impl VTree {
                         },
                     );
                     head.writer = txn.id;
-                    txn.changed.push((self.id, key.to_vec()));
-                    txn.charged = txn.charged.saturating_add(noted_bytes);
+                    txn.changed.push((self.id, noted_key));
                 }
                 Writer::Aborted => {
                     return Err(LimboError::InternalError(
@@ -2102,13 +2659,20 @@ impl VTree {
                 }
             },
             None => {
-                clock.budget.reserve_on(
-                    shard,
-                    "a row's version",
-                    head_entry_bytes(key.len())
-                        .saturating_add(older.bytes())
-                        .saturating_add(noted),
-                )?;
+                let head_and_older = head_entry_bytes(key.len())
+                    .checked_add(older.bytes())
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let head_and_older_charge =
+                    clock
+                        .budget
+                        .reserve_on(shard, "a row's version", head_and_older)?;
+                let noted_key = match txn.prepare_changed_push(&clock.budget, key) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        clock.budget.release_on(shard, head_and_older_charge);
+                        return Err(e);
+                    }
+                };
                 heads.insert(
                     key.to_vec(),
                     Head {
@@ -2117,8 +2681,7 @@ impl VTree {
                         older: vec![older],
                     },
                 );
-                txn.changed.push((self.id, key.to_vec()));
-                txn.charged = txn.charged.saturating_add(noted_bytes);
+                txn.changed.push((self.id, noted_key));
             }
         }
         Ok(before)
@@ -2192,32 +2755,33 @@ impl VTree {
         Tree::check_row(key, value)?;
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
+        let op_len = redo::put_encoded_len(key.len(), value.len())?;
         self.tree.modify(pool, d, key, |cell| {
             let mut heads = self.heads(key)?.lock();
             self.bind_budget(&clock.budget)?;
-            let op = size_of::<Op>()
-                .saturating_add(key.len())
-                .saturating_add(value.len());
-            let n = clock
-                .budget
-                .reserve_on(txn.budget_shard, "a transaction's changes", op)?;
+            let old_len = txn.redo.len();
+            let grew =
+                txn.redo
+                    .prepare_grow(op_len, &clock.budget, txn.budget_shard, &mut txn.charged)?;
             let before = match self.take(clock, txn, key, cell, &mut heads) {
                 Ok(before) => before,
                 Err(e) => {
-                    clock.budget.release_on(txn.budget_shard, n);
+                    if grew {
+                        txn.redo.shrink_to_budgeted(
+                            old_len,
+                            &clock.budget,
+                            txn.budget_shard,
+                            &mut txn.charged,
+                        )?;
+                    }
                     return Err(e);
                 }
             };
-            txn.charged = txn.charged.saturating_add(n);
+            txn.redo.push_put_unchecked_cap(self.id, key, value)?;
             let flags = Flags {
                 versioned: true,
                 removed: false,
             };
-            txn.ops.push(Op::Put {
-                tree: self.id,
-                key: key.to_vec(),
-                value: value.to_vec(),
-            });
             Ok((Change::Put(value.to_vec(), flags), before))
         })
     }
@@ -2233,6 +2797,7 @@ impl VTree {
     ) -> Result<Option<Vec<u8>>> {
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
+        let op_len = redo::remove_encoded_len(key.len())?;
         self.tree.modify(pool, d, key, |cell| {
             let mut heads = self.heads(key)?.lock();
             let seen = Self::visible(clock, &txn.newest(), cell, heads.get(key))?;
@@ -2248,26 +2813,29 @@ impl VTree {
                 return Ok((Change::Keep, None));
             }
             self.bind_budget(&clock.budget)?;
-            let op = size_of::<Op>().saturating_add(key.len());
-            let n = clock
-                .budget
-                .reserve_on(txn.budget_shard, "a transaction's changes", op)?;
+            let old_len = txn.redo.len();
+            let grew =
+                txn.redo
+                    .prepare_grow(op_len, &clock.budget, txn.budget_shard, &mut txn.charged)?;
             let before = match self.take(clock, txn, key, cell, &mut heads) {
                 Ok(before) => before,
                 Err(e) => {
-                    clock.budget.release_on(txn.budget_shard, n);
+                    if grew {
+                        txn.redo.shrink_to_budgeted(
+                            old_len,
+                            &clock.budget,
+                            txn.budget_shard,
+                            &mut txn.charged,
+                        )?;
+                    }
                     return Err(e);
                 }
             };
-            txn.charged = txn.charged.saturating_add(n);
+            txn.redo.push_remove_unchecked_cap(self.id, key)?;
             let flags = Flags {
                 versioned: true,
                 removed: true,
             };
-            txn.ops.push(Op::Remove {
-                tree: self.id,
-                key: key.to_vec(),
-            });
             Ok((Change::Mark(flags), before))
         })
     }
@@ -2793,29 +3361,37 @@ impl Versioned {
     /// returns; its versions then name the timestamp, not the transaction. A commit that fails is
     /// rolled back.
     pub fn commit(&self, txn: Txn, d: &mut Descender) -> Result<Ts> {
-        self.commit_logged(txn, d, |_, _| Ok(()))
+        self.commit_logged(txn, d, |_| Ok(()), |_, _, ()| Ok(()))
     }
 
-    /// [`Versioned::commit`], `log` given the timestamp and the changes under the publish lock
-    /// (the redo log's append, in timestamp order); a failure of `log` rolls `txn` back. Validated
-    /// first, under the same lock, so no commit lands between its check and its timestamp: a
-    /// refusal (`SerializationFailure`) rolls `txn` back.
-    pub fn commit_logged(
+    /// [`Versioned::commit`], running `prepare` off-lock BEFORE acquiring `Clock::publish` (after
+    /// `put_back_unwritten`), then passing the timestamp, encoded [`RedoBuf`], and prepared state
+    /// to `log` under the publish lock (`docs/design/engine.md §16.1`). A failure in `prepare`,
+    /// validation, or `log` rolls `txn` back.
+    pub fn commit_logged<P>(
         &self,
         mut txn: Txn,
         d: &mut Descender,
-        log: impl FnOnce(Ts, &[Op]) -> Result<()>,
+        prepare: impl FnOnce(&RedoBuf) -> Result<P>,
+        log: impl FnOnce(Ts, &RedoBuf, P) -> Result<()>,
     ) -> Result<Ts> {
         txn.check_budget(&self.clock.budget)?;
         if let Err(e) = self.put_back_unwritten(&mut txn, d) {
             self.abort(txn, d)?;
             return Err(e);
         }
+        let prepared = match prepare(&txn.redo) {
+            Ok(p) => p,
+            Err(e) => {
+                self.abort(txn, d)?;
+                return Err(e);
+            }
+        };
         let reads = std::mem::take(&mut txn.reads);
         // The reads' charge moves to the kept commit, or is released here after dropping `reads`.
         let read_bytes = std::mem::take(&mut txn.read_bytes);
         let mut reached = false;
-        let published = self.clock.commit(&txn, |ts, ops| {
+        let published = self.clock.commit(&txn, |ts, redo| {
             reached = true;
             // A writer whose schema checks came before the catalog's newest change wrote against
             // an older one (lane g7s2-17; its limit, lane g7s2-19, `Txn::schema_seen_by`):
@@ -2838,7 +3414,7 @@ impl Versioned {
             };
             self.let_go(&mut recent);
             let kept = self.kept(&txn, reads, read_bytes, ts, out_first)?;
-            if let Err(e) = log(ts, ops) {
+            if let Err(e) = log(ts, redo, prepared) {
                 if let Some(c) = kept {
                     let charge = c.charge;
                     drop(c);
@@ -2884,28 +3460,68 @@ impl Versioned {
         if txn.locked.is_empty() {
             return Ok(());
         }
-        let written: FxHashSet<Row<'_>> = txn
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::Put { tree, key, .. } | Op::Remove { tree, key } => {
-                    Some((*tree, key.as_slice()))
+        let locked = std::mem::take(&mut txn.locked);
+        let back: FxHashSet<(u64, Vec<u8>)> = {
+            let mut written: FxHashSet<Row<'_>> = FxHashSet::default();
+            for op in OpIter::new(txn.redo.as_bytes()) {
+                match op? {
+                    OpRef::Put { tree, key, .. } | OpRef::Remove { tree, key } => {
+                        written.insert((tree, key));
+                    }
+                    OpRef::Made { .. } | OpRef::Dropped { .. } | OpRef::Ordered { .. } => {}
                 }
-                Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } => None,
-            })
-            .collect();
-        let mut back: FxHashSet<(u64, Vec<u8>)> = FxHashSet::default();
-        for (tree, key) in std::mem::take(&mut txn.locked) {
-            if !written.contains(&(tree, key.as_slice())) {
-                back.insert((tree, key));
             }
+            let mut back = FxHashSet::default();
+            for (tree, key) in locked {
+                if !written.contains(&(tree, key.as_slice())) {
+                    back.insert((tree, key));
+                }
+            }
+            back
+        };
+        if back.is_empty() {
+            return Ok(());
         }
         for (tree, key) in &back {
             self.tree(*tree)?
                 .restore(&self.pool, d, &self.clock, txn, key)?;
         }
-        txn.changed.retain(|row| !back.contains(row));
-        Ok(())
+        let mut removed_keys = 0u64;
+        let mut overflow = false;
+        txn.changed.retain(|row| {
+            if back.contains(row) {
+                match u64::try_from(row.1.capacity())
+                    .ok()
+                    .and_then(|c| removed_keys.checked_add(c))
+                {
+                    Some(sum) => removed_keys = sum,
+                    None => overflow = true,
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if overflow {
+            return Err(LimboError::IntegerOverflow);
+        }
+        let after_keys = txn.charged.checked_sub(removed_keys).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: transaction charge underflow".into())
+        })?;
+        txn.charged = after_keys;
+        if removed_keys > 0 {
+            self.clock.budget.release_on(txn.budget_shard, removed_keys);
+        }
+        let target_len = txn.changed.len();
+        shrink_vec_budgeted(
+            &mut txn.changed,
+            target_len,
+            &mut txn.changed_cap_charged,
+            &mut txn.charged,
+            &self.clock.budget,
+            txn.budget_shard,
+            "a transaction's changes",
+        )
     }
 
     /// Finishes an unchanged transaction at its snapshot when validation needs no read history
@@ -2916,7 +3532,7 @@ impl Versioned {
         txn.check_budget(&self.clock.budget)?;
         let validate_reads =
             self.validation == Validation::Ssi && (txn.reads.lost || !txn.reads.is_empty());
-        if !txn.ops.is_empty() || !txn.changed.is_empty() || validate_reads {
+        if !txn.redo.is_empty() || !txn.changed.is_empty() || validate_reads {
             return Ok(Some(txn));
         }
         self.clock.forget(&mut txn)?;
@@ -3214,68 +3830,136 @@ impl Versioned {
     /// row it changed.
     pub fn rollback_to(&self, txn: &mut Txn, sp: Savepoint, d: &mut Descender) -> Result<()> {
         txn.check_budget(&self.clock.budget)?;
-        if sp.txn != txn.id || sp.ops > txn.ops.len() || sp.changed > txn.changed.len() {
+        if sp.txn != txn.id
+            || sp.ops_bytes > txn.redo.len()
+            || sp.ops_count > txn.redo.op_count()
+            || sp.changed > txn.changed.len()
+        {
             return Err(LimboError::InternalError(
                 "versioned storage: a savepoint not of this transaction, or rolled back past"
                     .into(),
             ));
         }
-        let (kept, later) = txn.ops.split_at(sp.ops);
-        let fresh = txn.changed.get(sp.changed..).unwrap_or_default();
-        let fresh_rows: FxHashSet<Row<'_>> =
-            fresh.iter().map(|(t, k)| (*t, k.as_slice())).collect();
-        // Each row's last value before the savepoint (none: removed).
-        let mut then: FxHashMap<Row<'_>, Option<&[u8]>> = FxHashMap::default();
-        for op in kept {
-            match op {
-                Op::Put { tree, key, value } => {
-                    then.insert((*tree, key.as_slice()), Some(value.as_slice()))
+        {
+            let kept_bytes = txn.redo.as_bytes().get(..sp.ops_bytes).ok_or_else(|| {
+                LimboError::InternalError(
+                    "versioned storage: savepoint ops offset out of range".into(),
+                )
+            })?;
+            let later_bytes = txn.redo.as_bytes().get(sp.ops_bytes..).ok_or_else(|| {
+                LimboError::InternalError(
+                    "versioned storage: savepoint ops offset out of range".into(),
+                )
+            })?;
+            let fresh = txn.changed.get(sp.changed..).ok_or_else(|| {
+                LimboError::InternalError(
+                    "versioned storage: savepoint changed index out of range".into(),
+                )
+            })?;
+            let fresh_rows: FxHashSet<Row<'_>> =
+                fresh.iter().map(|(t, k)| (*t, k.as_slice())).collect();
+            let mut then: FxHashMap<Row<'_>, Option<&[u8]>> = FxHashMap::default();
+            let mut kept_count = 0u32;
+            for op in OpIter::new(kept_bytes) {
+                kept_count = kept_count
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                match op? {
+                    OpRef::Put { tree, key, value } => {
+                        then.insert((tree, key), Some(value));
+                    }
+                    OpRef::Remove { tree, key } => {
+                        then.insert((tree, key), None);
+                    }
+                    OpRef::Made { .. } | OpRef::Dropped { .. } | OpRef::Ordered { .. } => continue,
                 }
-                Op::Remove { tree, key } => then.insert((*tree, key.as_slice()), None),
-                // A transaction's changes are rows only: trees are made and dropped alone.
-                Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } => continue,
-            };
-        }
-        // Rows taken before the savepoint and changed after it, each once, with that value: none for
-        // one it had locked and not changed.
-        let mut again: Vec<(Row<'_>, Option<Option<&[u8]>>)> = Vec::new();
-        let mut seen: FxHashSet<Row<'_>> = FxHashSet::default();
-        for op in later {
-            let row = match op {
-                Op::Put { tree, key, .. } | Op::Remove { tree, key } => (*tree, key.as_slice()),
-                Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } => continue,
-            };
-            if fresh_rows.contains(&row) || !seen.insert(row) {
-                continue;
             }
-            let value = then.get(&row).copied();
-            let locked = || txn.locked.iter().any(|(t, k)| (*t, k.as_slice()) == row);
-            if value.is_none() && !locked() {
+            if kept_count != sp.ops_count {
                 return Err(LimboError::InternalError(
-                    "versioned storage: a row changed before a savepoint with no change of it"
-                        .into(),
+                    "versioned storage: savepoint op count mismatch".into(),
                 ));
             }
-            again.push((row, value));
+            let mut again: Vec<(Row<'_>, Option<Option<&[u8]>>)> = Vec::new();
+            let mut seen: FxHashSet<Row<'_>> = FxHashSet::default();
+            let mut later_count = 0u32;
+            for op in OpIter::new(later_bytes) {
+                later_count = later_count
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let row = match op? {
+                    OpRef::Put { tree, key, .. } | OpRef::Remove { tree, key } => (tree, key),
+                    OpRef::Made { .. } | OpRef::Dropped { .. } | OpRef::Ordered { .. } => continue,
+                };
+                if fresh_rows.contains(&row) || !seen.insert(row) {
+                    continue;
+                }
+                let value = then.get(&row).copied();
+                let locked = || txn.locked.iter().any(|(t, k)| (*t, k.as_slice()) == row);
+                if value.is_none() && !locked() {
+                    return Err(LimboError::InternalError(
+                        "versioned storage: a row changed before a savepoint with no change of it"
+                            .into(),
+                    ));
+                }
+                again.push((row, value));
+            }
+            if sp.ops_count.checked_add(later_count) != Some(txn.redo.op_count()) {
+                return Err(LimboError::InternalError(
+                    "versioned storage: redo buffer op count mismatch on rollback".into(),
+                ));
+            }
+            for ((tree, key), then) in &again {
+                self.tree(*tree)?
+                    .reset_own(&self.pool, d, txn, key, *then)?;
+            }
+            for (tree, key) in fresh.iter().rev() {
+                self.tree(*tree)?
+                    .restore(&self.pool, d, &self.clock, txn, key)?;
+            }
         }
-        for ((tree, key), then) in &again {
-            self.tree(*tree)?
-                .reset_own(&self.pool, d, txn, key, *then)?;
-        }
-        for (tree, key) in fresh.iter().rev() {
-            self.tree(*tree)?
-                .restore(&self.pool, d, &self.clock, txn, key)?;
-        }
-        let freed = later
+
+        let removed_keys = txn
+            .changed
+            .get(sp.changed..)
+            .ok_or_else(|| {
+                LimboError::InternalError(
+                    "versioned storage: savepoint changed index out of range".into(),
+                )
+            })?
             .iter()
-            .map(op_bytes)
-            .chain(fresh.iter().map(|(_, k)| noted_bytes(k)))
-            .fold(0u64, u64::saturating_add);
-        txn.ops.truncate(sp.ops);
+            .try_fold(0u64, |acc, (_, k)| {
+                u64::try_from(k.capacity())
+                    .ok()
+                    .and_then(|c| acc.checked_add(c))
+                    .ok_or(LimboError::IntegerOverflow)
+            })?;
+        txn.redo.bytes.truncate(sp.ops_bytes);
+        txn.redo.op_count = sp.ops_count;
         txn.changed.truncate(sp.changed);
-        self.clock.budget.release_on(txn.budget_shard, freed);
-        txn.charged = txn.charged.saturating_sub(freed);
-        Ok(())
+
+        let after_keys = txn.charged.checked_sub(removed_keys).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: transaction charge underflow".into())
+        })?;
+        txn.charged = after_keys;
+        if removed_keys > 0 {
+            self.clock.budget.release_on(txn.budget_shard, removed_keys);
+        }
+
+        shrink_vec_budgeted(
+            &mut txn.changed,
+            sp.changed,
+            &mut txn.changed_cap_charged,
+            &mut txn.charged,
+            &self.clock.budget,
+            txn.budget_shard,
+            "a transaction's changes",
+        )?;
+        txn.redo.shrink_to_budgeted(
+            sp.ops_bytes,
+            &self.clock.budget,
+            txn.budget_shard,
+            &mut txn.charged,
+        )
     }
 
     /// Drops the versions no open snapshot can see: rows whose cell's version every snapshot sees
