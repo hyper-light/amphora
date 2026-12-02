@@ -4,8 +4,9 @@
 //!   with none of Amphora's changes): its defaults (every commit
 //!   flushed, its own checkpoints), a connection for each thread, a write one transaction, and
 //!   SQLite's busy timeout, its own busy handler waiting out another writer's lock;
-//! - **SQLite** (rusqlite's bundled SQLite): its log (WAL) with every commit flushed
-//!   (`synchronous = FULL`), a connection for each thread, the same transactions.
+//! - **SQLite** (SQLite 3.54.1 linked via `bench/build.rs`, enforced at open on every platform):
+//!   its log (WAL) with every commit flushed (`synchronous = FULL`), a connection for each thread,
+//!   the same transactions.
 
 use std::collections::HashSet;
 use std::num::NonZero;
@@ -310,6 +311,61 @@ fn execute_event_chunk(
     Ok(())
 }
 
+/// Required SQLite release for competitor benchmarks (RULES.md 2026-12-01T18:39Z).
+pub const REQUIRED_SQLITE_VERSION: (u32, u32, u32) = (3, 54, 1);
+pub const REQUIRED_SQLITE_VERSION_STR: &str = "3.54.1";
+
+/// Linked `libsqlite3` does not match the required competitor benchmark release (`3.54.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqliteVersionMismatch {
+    pub linked: String,
+    pub required: &'static str,
+}
+
+impl std::fmt::Display for SqliteVersionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SQLite competitor benchmark requires SQLite {}, but linked libsqlite3 is {:?}; \
+             supply SQLite {} by setting SQLITE3_LIB_DIR (directory containing libsqlite3/sqlite3.lib), \
+             installing system libsqlite3 {} via pkg-config, or installing Homebrew sqlite on macOS",
+            self.required, self.linked, self.required, self.required
+        )
+    }
+}
+
+impl std::error::Error for SqliteVersionMismatch {}
+
+/// Parses a canonical `major.minor.patch` SQLite version string (e.g. `"3.54.1"`).
+pub fn parse_sqlite_version(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Verifies that `linked` matches [`REQUIRED_SQLITE_VERSION`] (`3.54.1`), failing closed on any
+/// older, newer, or malformed release string.
+pub fn check_sqlite_version(linked: &str) -> Result<(), SqliteVersionMismatch> {
+    if parse_sqlite_version(linked) == Some(REQUIRED_SQLITE_VERSION) {
+        Ok(())
+    } else {
+        Err(SqliteVersionMismatch {
+            linked: linked.to_owned(),
+            required: REQUIRED_SQLITE_VERSION_STR,
+        })
+    }
+}
+
+/// Verifies the runtime-linked `sqlite3_libversion()` matches SQLite `3.54.1` on every platform.
+pub fn require_sqlite_version() -> Result<(), SqliteVersionMismatch> {
+    check_sqlite_version(rusqlite::version())
+}
+
 pub struct Sqlite {
     path: PathBuf,
     memory: crate::sqlite::Memory,
@@ -320,6 +376,7 @@ pub struct Sqlite {
 
 impl Sqlite {
     pub fn open(dir: &str, memory: crate::sqlite::Memory) -> anyhow::Result<Self> {
+        require_sqlite_version()?;
         let path = fresh(dir)?;
         let s = Self {
             path,
@@ -877,10 +934,101 @@ mod tests {
         let stats = sqlite.stats();
         let ver = stats["version"].as_str().unwrap();
         assert_eq!(ver, rusqlite::version());
-        #[cfg(target_os = "macos")]
         assert_eq!(
-            ver, "3.54.1",
-            "macOS competitor benchmarks must link SQLite 3.54.1 (RULES.md)"
+            ver,
+            super::REQUIRED_SQLITE_VERSION_STR,
+            "competitor benchmarks must link SQLite 3.54.1 across all platforms (RULES.md)"
         );
+    }
+
+    #[test]
+    fn sqlite_version_check_accepts_3541_and_refuses_mismatched_or_malformed_versions() {
+        assert_eq!(super::parse_sqlite_version("3.54.1"), Some((3, 54, 1)));
+        assert!(super::check_sqlite_version("3.54.1").is_ok());
+        assert!(super::require_sqlite_version().is_ok());
+
+        for bad in [
+            "3.53.2",
+            "3.54.0",
+            "3.54.2",
+            "3.54",
+            "3.54.1.0",
+            "3.54.1-rc1",
+            "",
+        ] {
+            let err = super::check_sqlite_version(bad)
+                .expect_err("non-3.54.1 SQLite version must fail closed");
+            assert_eq!(err.linked, bad);
+            assert_eq!(err.required, "3.54.1");
+            let msg = err.to_string();
+            assert!(msg.contains("3.54.1"), "{msg}");
+            assert!(msg.contains("SQLITE3_LIB_DIR"), "{msg}");
+            assert!(msg.contains("pkg-config"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn session_upsert_is_idempotent_do_nothing_on_sqlite_and_turso() {
+        use crate::Event;
+        use crate::pool::Blocking;
+
+        // SQLite: duplicate session insert must preserve original rev/info without overwriting.
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite = Sqlite::open(
+            dir.path().join("s-sqlite").to_str().unwrap(),
+            Memory::Defaults,
+        )
+        .unwrap();
+        let c = sqlite.connection().unwrap();
+        c.execute(
+            crate::schema::SESSION_UPSERT,
+            rusqlite::params![
+                "s-1",
+                r#"{"first":true}"#,
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                0i64,
+                0i64,
+                1i64
+            ],
+        )
+        .unwrap();
+        c.execute(
+            crate::schema::SESSION_UPSERT,
+            rusqlite::params![
+                "s-1",
+                r#"{"second":true}"#,
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                9i64,
+                9i64,
+                99i64
+            ],
+        )
+        .unwrap();
+        let row: (String, i64, i64) = c
+            .query_row(
+                "SELECT info, updated_at, rev FROM sessions WHERE id = 's-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (r#"{"first":true}"#.to_owned(), 0, 1));
+
+        // Turso: executes `schema::SESSION_UPSERT` cleanly and preserves the first row on conflict.
+        let turso = super::Turso::open(dir.path().join("s-turso").to_str().unwrap()).unwrap();
+        let ev = Event {
+            session: "s-t1".to_owned(),
+            id: "e-1".to_owned(),
+            seq: 1,
+            at: 10,
+            kind: "user",
+            text: "hello".to_owned(),
+            body: "{}".to_owned(),
+        };
+        turso.write(&[ev]).unwrap();
+        assert_eq!(turso.history("s-t1", 10).unwrap(), 1);
     }
 }

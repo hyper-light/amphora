@@ -15,6 +15,7 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from memory_metrics import (
     AMPHORA_BASE_TARGETS as AMPHORA_TARGETS,
+    NON_DEDUP_FOOTNOTE,
     choose_memory_measure,
     is_amphora_target,
     memory_readings as k0_memory_readings,
@@ -161,7 +162,9 @@ def k0(rs):
                 "search_p50": float("inf"),
                 "rss": float("inf"),
                 "footprint": float("inf"),
+                "footprint_non_dedup": False,
                 "total_rss": float("inf"),
+                "total_rss_non_dedup": False,
                 "mem": float("inf"),
             },
         )
@@ -179,12 +182,20 @@ def k0(rs):
         rss_val = rep.get("rss_max_mb")
         if rss_val is not None:
             b["rss"] = min(b["rss"], rss_val)
-        footprint_mb, rss_mb, is_container = k0_memory_readings(r, rep)
-        readings.append((footprint_mb, rss_mb, is_container))
-        if footprint_mb is not None:
-            b["footprint"] = min(b["footprint"], footprint_mb)
-        if rss_mb is not None:
-            b["total_rss"] = min(b["total_rss"], rss_mb)
+        reading = k0_memory_readings(r, rep)
+        readings.append(reading)
+        if reading.footprint_mb is not None:
+            if reading.footprint_mb < b["footprint"] or (
+                reading.footprint_mb == b["footprint"] and not reading.is_non_dedup_sum
+            ):
+                b["footprint"] = reading.footprint_mb
+                b["footprint_non_dedup"] = reading.is_non_dedup_sum
+        if reading.rss_mb is not None:
+            if reading.rss_mb < b["total_rss"] or (
+                reading.rss_mb == b["total_rss"] and not reading.is_non_dedup_sum
+            ):
+                b["total_rss"] = reading.rss_mb
+                b["total_rss_non_dedup"] = reading.is_non_dedup_sum
     measure = choose_memory_measure(readings)
     mem_header = (
         "footprint MB (process + server)"
@@ -194,13 +205,25 @@ def k0(rs):
     out = ["## K0: kiln's conversation workload (1,000 sessions, 32 durable writers, 4 readers, 30 s), best of each metric", ""]
     out.append(f"| target | runs | writes /s | write p99 ms | write p99.9 ms | history read p99 ms | search p50 ms | {mem_header} |")
     out.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+    any_non_dedup = False
     for t, b in sorted(best.items(), key=lambda kv: -kv[1]["writes"]):
         mem = b["footprint"] if measure == "footprint" else b["total_rss"]
+        mem_non_dedup = (
+            b["footprint_non_dedup"] if measure == "footprint" else b["total_rss_non_dedup"]
+        )
         b["mem"] = mem
-        mem_cell = f"{mem:.0f}" if mem != float("inf") else "-"
+        if mem == float("inf"):
+            mem_cell = "-"
+        elif mem_non_dedup:
+            mem_cell = f"{mem:.0f} (sum)"
+            any_non_dedup = True
+        else:
+            mem_cell = f"{mem:.0f}"
         out.append(
             f"| {t} | {b['n']} | {fmt(b['writes'])} | {_fmt_ms(b['write_p99'], 2)} | {_fmt_ms(b['write_p999'], 2)} | {_fmt_ms(b['read_p99'], 3)} | {_fmt_ms(b['search_p50'], 2)} | {mem_cell} |"
         )
+    if any_non_dedup:
+        out += ["", NON_DEDUP_FOOTNOTE]
     return out, best
 
 

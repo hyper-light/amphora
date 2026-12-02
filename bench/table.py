@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from memory_metrics import (
     AMPHORA_BASE_TARGETS,
     AMPHORA_GROUPED_TARGETS,
+    NON_DEDUP_FOOTNOTE,
     choose_memory_measure,
     is_amphora_target,
     memory_readings,
@@ -32,8 +33,10 @@ def ratio(a, b, higher_better):
     return f"{x:.1f}x"
 
 
-def fmt_mem(v):
-    return "-" if v is None else f"{v:.1f}"
+def fmt_mem(v, non_dedup=False):
+    if v is None:
+        return "-"
+    return f"{v:.1f} (sum)" if non_dedup else f"{v:.1f}"
 
 
 def main(argv=None):
@@ -57,13 +60,13 @@ def main(argv=None):
                     target = f"{d['target']} ({groups} group{'' if groups == 1 else 's'})"
                 else:
                     target = d["target"]
-                fp_mb, rss_mb, is_container = memory_readings(r, d)
+                reading = memory_readings(r, d)
                 run = {
                     "load": r.get("load_before"),
                     "w/s": d.get("write_events_per_s") or 0,
                     "w": d.get("write_ms") or {},
                     "r": d.get("read_ms") or {},
-                    "mem_reading": (fp_mb, rss_mb, is_container),
+                    "mem_reading": reading,
                 }
                 have = rows[d["writers"]].get(target)
                 runs = (have or {}).get("runs", 0) + 1
@@ -78,7 +81,11 @@ def main(argv=None):
         ]
         measure = choose_memory_measure(live_readings)
         mem_header = "footprint MB" if measure == "footprint" else "RSS MB"
-        mem_of = lambda v: v["mem_reading"][0] if measure == "footprint" else v["mem_reading"][1]
+        mem_of = lambda v: (
+            v["mem_reading"].footprint_mb
+            if measure == "footprint"
+            else v["mem_reading"].rss_mb
+        )
 
         amps = [
             v
@@ -87,6 +94,8 @@ def main(argv=None):
         ]
         amp = max(amps, key=lambda v: v["w/s"], default={})
         amp_mem = mem_of(amp) if amp else None
+        amp_non_dedup = bool(amp and amp["mem_reading"].is_non_dedup_sum and amp_mem is not None)
+        any_non_dedup = False
 
         print(f"\n### {writers:,} writers\n")
         print(
@@ -103,6 +112,9 @@ def main(argv=None):
                 continue
             w, r = v["w"], v["r"]
             v_mem = mem_of(v)
+            v_non_dedup = v["mem_reading"].is_non_dedup_sum and v_mem is not None
+            if v_non_dedup:
+                any_non_dedup = True
             load = "-" if v["load"] is None else f"{v['load']}"
             cells = [
                 t,
@@ -115,20 +127,27 @@ def main(argv=None):
                 ms(w, "max"),
                 ms(r, "p50"),
                 ms(r, "p99"),
-                fmt_mem(v_mem),
+                fmt_mem(v_mem, v_non_dedup),
             ]
             if not is_amphora_target(t) and amp:
                 aw = amp["w"]
+                mem_ratio = (
+                    ""
+                    if (v_non_dedup or amp_non_dedup)
+                    else ratio(amp_mem, v_mem, False)
+                )
                 cells += [
                     ratio(amp["w/s"], v["w/s"], True),
                     ratio(aw.get("p99"), w.get("p99"), False),
                     ratio(aw.get("p999"), w.get("p999"), False),
                     ratio(aw.get("max"), w.get("max"), False),
-                    ratio(amp_mem, v_mem, False),
+                    mem_ratio,
                 ]
             else:
                 cells += ["", "", "", "", ""]
             print("| " + " | ".join(cells) + " |")
+        if any_non_dedup:
+            print(f"\n{NON_DEDUP_FOOTNOTE}")
 
 
 if __name__ == "__main__":

@@ -947,6 +947,149 @@ class SuiteTableAndBestOfAmphoraPgTest(unittest.TestCase):
         wo_out = self.run_script(BEST_OF, ["--k0", wo_path])
         self.assertIn("| sqlite | 1 | 400 | 2.50 | 5.00 | - | - | 11 |", wo_out)
 
+    def test_windows_non_dedup_working_set_sum_is_labeled_across_all_three_renderers(self):
+        # Windows multi-PID memory (`windows_working_set_sum`) is a plain non-deduplicated sum of
+        # WorkingSetSize; tables must label it `(sum)` + footnote and never equate it with
+        # deduplicated Linux PSS or compute inflated Amphora memory ratios against it.
+        k0_records = [
+            {
+                "load_before": "0.4",
+                "report": {
+                    "target": "amphora",
+                    "writers": 32,
+                    "write_events_per_s": 12000.0,
+                    "write_ms": {"p50": 1.0, "p99": 2.0, "p999": 4.0, "max": 8.0},
+                    "read_ms": {"p50": 0.2, "p99": 0.5},
+                    "search_ms": {"p50": 2.0},
+                    "rss_max_mb": 40.0,
+                    "total_rss_max_mb": 40.0,
+                    "total_footprint_peak_mb": None,
+                },
+            },
+            {
+                "load_before": "0.5",
+                "report": {
+                    "target": "postgres",
+                    "writers": 32,
+                    "write_events_per_s": 4000.0,
+                    "write_ms": {"p50": 2.0, "p99": 5.0, "p999": 10.0, "max": 20.0},
+                    "read_ms": {"p50": 0.4, "p99": 1.0},
+                    "search_ms": {"p50": 4.0},
+                    "rss_max_mb": 12.0,
+                    "total_rss_max_mb": 640.0,
+                    "total_footprint_peak_mb": None,
+                    "server_memory": {
+                        "server_pids_sampled": [100, 101, 102, 103],
+                        "server_rss_max_mb": 628.0,
+                        "server_footprint_peak_mb": None,
+                        "accounting": "windows_working_set_sum",
+                    },
+                },
+            },
+            {
+                "load_before": "0.5",
+                "report": {
+                    "target": "mysql",
+                    "writers": 32,
+                    "write_events_per_s": 3000.0,
+                    "write_ms": {"p50": 3.0, "p99": 6.0, "p999": 12.0, "max": 24.0},
+                    "read_ms": {"p50": 0.5, "p99": 1.2},
+                    "search_ms": {"p50": 5.0},
+                    "rss_max_mb": 12.0,
+                    "total_rss_max_mb": 200.0,
+                    "total_footprint_peak_mb": None,
+                    "server_memory": {
+                        "server_pids_sampled": [200, 201],
+                        "server_rss_max_mb": 188.0,
+                        "server_footprint_peak_mb": None,
+                        "accounting": "windows_working_set_pss",
+                    },
+                },
+            },
+        ]
+        k0_path = self.write_jsonl("win_sum_k0.jsonl", k0_records)
+
+        table_out = self.run_script(TABLE, [k0_path])
+        pg_row = next(l for l in table_out.splitlines() if l.startswith("| postgres |"))
+        mysql_row = next(l for l in table_out.splitlines() if l.startswith("| mysql |"))
+        pg_cells = [c.strip() for c in pg_row.strip("|").split("|")]
+        mysql_cells = [c.strip() for c in mysql_row.strip("|").split("|")]
+        self.assertEqual(pg_cells[10], "640.0 (sum)")
+        # Non-deduplicated Windows sum must not produce a misleading Amphora memory ratio.
+        self.assertEqual(pg_cells[15], "")
+        # Deduplicated Windows PSS row stays unlabeled and keeps its valid ratio (200 / 40 = 5.0x).
+        self.assertEqual(mysql_cells[10], "200.0")
+        self.assertEqual(mysql_cells[15], "5.0x")
+        self.assertIn("non-deduplicated", table_out)
+
+        best_out = self.run_script(BEST_OF, ["--k0", k0_path])
+        best_pg = next(l for l in best_out.splitlines() if l.startswith("| postgres |"))
+        best_mysql = next(l for l in best_out.splitlines() if l.startswith("| mysql |"))
+        self.assertEqual([c.strip() for c in best_pg.strip("|").split("|")][7], "640 (sum)")
+        self.assertEqual([c.strip() for c in best_mysql.strip("|").split("|")][7], "200")
+        self.assertIn("non-deduplicated", best_out)
+
+        suite_path = self.write_jsonl(
+            "win_sum_suite.jsonl",
+            [
+                suite_record(
+                    "postgres",
+                    [op_result("point_pk", 100.0)],
+                    report_extra={
+                        "rss_max_mb": 12.0,
+                        "total_rss_max_mb": 640.0,
+                        "total_footprint_peak_mb": None,
+                        "server_memory": {
+                            "server_pids_sampled": [100, 101],
+                            "server_rss_max_mb": 628.0,
+                            "server_footprint_peak_mb": None,
+                            "accounting": "windows_working_set_sum",
+                        },
+                    },
+                ),
+                suite_record(
+                    "mysql",
+                    [op_result("point_pk", 90.0)],
+                    report_extra={
+                        "rss_max_mb": 12.0,
+                        "total_rss_max_mb": 200.0,
+                        "total_footprint_peak_mb": None,
+                        "server_memory": {
+                            "server_pids_sampled": [200, 201],
+                            "server_rss_max_mb": 188.0,
+                            "server_footprint_peak_mb": None,
+                            "accounting": "windows_working_set_pss",
+                        },
+                    },
+                ),
+                suite_record(
+                    "mariadb",
+                    [op_result("point_pk", 80.0)],
+                    report_extra={
+                        "rss_max_mb": 12.0,
+                        "total_rss_max_mb": 180.0,
+                        "total_footprint_peak_mb": None,
+                        "server_memory": {
+                            "server_pids_sampled": [300, 301],
+                            "server_rss_max_mb": 168.0,
+                            "server_footprint_peak_mb": None,
+                            "accounting": "linux_smaps_rollup_pss",
+                        },
+                    },
+                ),
+            ],
+        )
+        suite_out = self.run_script(SUITE_TABLE, [suite_path])
+        pg_line = next(l for l in suite_out.splitlines() if l.startswith("- postgres:"))
+        mysql_line = next(l for l in suite_out.splitlines() if l.startswith("- mysql:"))
+        maria_line = next(l for l in suite_out.splitlines() if l.startswith("- mariadb:"))
+        self.assertIn("RSS 640.0 MB (sum, non-dedup)", pg_line)
+        self.assertIn("RSS 200.0 MB", mysql_line)
+        self.assertNotIn("sum", mysql_line)
+        self.assertIn("RSS 180.0 MB", maria_line)
+        self.assertNotIn("sum", maria_line)
+        self.assertIn("non-deduplicated", suite_out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -836,11 +836,7 @@ fn target_versions_link_sqlite_3541_and_default_postgres_19() {
     );
     let rep = parse_report(&out.stdout);
     let version = rep["engine"]["version"].as_str().unwrap();
-    if cfg!(target_os = "macos") {
-        assert_eq!(version, "3.54.1");
-    } else {
-        assert!(!version.is_empty());
-    }
+    assert_eq!(version, "3.54.1");
 }
 
 #[cfg(target_os = "macos")]

@@ -14,15 +14,7 @@ pub const SCHEMA: &[&str] = &[
 
 pub const META_SET: &str = "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value";
 
-pub const SESSION_UPSERT: &str = "INSERT INTO sessions (id, info, meta, state, changes, updated_at, epoch, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-    ON CONFLICT (id) DO UPDATE SET
-        info = COALESCE(excluded.info, sessions.info),
-        meta = COALESCE(excluded.meta, sessions.meta),
-        state = COALESCE(excluded.state, sessions.state),
-        changes = COALESCE(excluded.changes, sessions.changes),
-        updated_at = excluded.updated_at,
-        epoch = MAX(excluded.epoch, sessions.epoch),
-        rev = excluded.rev";
+pub const SESSION_UPSERT: &str = "INSERT OR IGNORE INTO sessions (id, info, meta, state, changes, updated_at, epoch, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 
 pub const EVENT_UPSERT: &str = "INSERT INTO events (session, id, seq, at, parent, by, kind, level, tool, status, text, body, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
     ON CONFLICT (session, id) DO UPDATE SET

@@ -12,6 +12,7 @@ from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from memory_metrics import (
     AMPHORA_BASE_TARGETS as AMPHORA_TARGETS,
+    NON_DEDUP_FOOTNOTE,
     choose_memory_measure,
     is_amphora_target,
     memory_readings,
@@ -63,12 +64,21 @@ def main(argv=None):
     readings = {t: memory_readings(r, rep) for t, (r, rep) in runs.items()}
     measure = choose_memory_measure(readings.values())
     measure_label = "footprint" if measure == "footprint" else "RSS"
+    any_non_dedup = False
     for t, (r, rep) in runs.items():
-        fp_mb, rss_mb, _ = readings[t]
-        mem = fp_mb if measure == "footprint" else rss_mb
-        mem_text = f"{measure_label} {mem} MB" if mem is not None else f"{measure_label} –"
+        reading = readings[t]
+        mem = reading.footprint_mb if measure == "footprint" else reading.rss_mb
+        if mem is not None and reading.is_non_dedup_sum:
+            mem_text = f"{measure_label} {mem} MB (sum, non-dedup)"
+            any_non_dedup = True
+        elif mem is not None:
+            mem_text = f"{measure_label} {mem} MB"
+        else:
+            mem_text = f"{measure_label} –"
         settle = f" + settle {rep['settle_s']:.1f} s" if "settle_s" in rep else ""
         print(f"- {t}: load {r.get('load_before')}–{r.get('load_after')}, items {rep['items']}, load {rep['load_s']:.1f} s + index {rep.get('index_s', 0):.1f} s{settle}, {mem_text}, commit {str(r.get('commit'))[:7]}")
+    if any_non_dedup:
+        print(f"- {NON_DEDUP_FOOTNOTE}")
     print()
     losses = []
     for c in clients:

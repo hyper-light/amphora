@@ -45,14 +45,11 @@ amphora-engine = { path = "../crates/engine", default-features = false, features
 [target.'cfg(unix)'.dependencies]
 pprof = { version = "0.14", default-features = false, features = ["flamegraph"] }
 
-# Non-Windows links the host/Homebrew SQLite 3.54.1 library via `bench/build.rs` using rusqlite's
-# prebuilt bindings (`in_gecko`); Windows builds the bundled amalgamation unless overridden via
-# `SQLITE3_LIB_DIR` + `LIBSQLITE3_SYS_USE_PKG_CONFIG=1`.
-[target.'cfg(not(target_os = "windows"))'.dependencies]
+# Links the host/configured SQLite 3.54.1 library across all platforms via `bench/build.rs`
+# (`SQLITE3_LIB_DIR`, Homebrew keg-only sqlite on macOS, or `pkg-config` / system `sqlite3`)
+# using rusqlite's prebuilt bindings (`in_gecko`) rather than compiling rusqlite's older bundled
+# 3.53.2 amalgamation. `vanilla::Sqlite::open` enforces `3.54.1` at runtime on every platform.
 rusqlite = { version = "0.40.2", features = ["in_gecko", "limits"] }
-
-[target.'cfg(target_os = "windows")'.dependencies]
-rusqlite = { version = "0.40.2", features = ["bundled", "limits"] }
 
 [dev-dependencies]
 # Tests' directories (clippy.toml bans std::env::temp_dir).

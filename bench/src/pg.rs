@@ -55,27 +55,13 @@ const INDEXES: [&str; 4] = [
 ];
 
 const SESSION_UPSERT: &str = "INSERT INTO sessions (id, info, meta, state, changes, updated_at, epoch, rev) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-    ON CONFLICT (id) DO UPDATE SET
-        info = COALESCE(EXCLUDED.info, sessions.info),
-        meta = COALESCE(EXCLUDED.meta, sessions.meta),
-        state = COALESCE(EXCLUDED.state, sessions.state),
-        changes = COALESCE(EXCLUDED.changes, sessions.changes),
-        updated_at = EXCLUDED.updated_at,
-        epoch = GREATEST(EXCLUDED.epoch, sessions.epoch),
-        rev = EXCLUDED.rev";
+    ON CONFLICT (id) DO NOTHING";
 
 const SESSION_UPSERT_BATCH: &str =
     "INSERT INTO sessions (id, info, meta, state, changes, updated_at, epoch, rev)
     SELECT u.id, '{}', NULL::text, NULL::text, NULL::text, 0::bigint, 0::bigint, u.rev
     FROM UNNEST($1::text[], $2::bigint[]) AS u(id, rev)
-    ON CONFLICT (id) DO UPDATE SET
-        info = COALESCE(EXCLUDED.info, sessions.info),
-        meta = COALESCE(EXCLUDED.meta, sessions.meta),
-        state = COALESCE(EXCLUDED.state, sessions.state),
-        changes = COALESCE(EXCLUDED.changes, sessions.changes),
-        updated_at = EXCLUDED.updated_at,
-        epoch = GREATEST(EXCLUDED.epoch, sessions.epoch),
-        rev = EXCLUDED.rev";
+    ON CONFLICT (id) DO NOTHING";
 
 const EVENT_UPSERT: &str = "INSERT INTO events (session, id, seq, at, parent, \"by\", kind, level, tool, status, text, body, rev) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
     ON CONFLICT (session, id) DO UPDATE SET
