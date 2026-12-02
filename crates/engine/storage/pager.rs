@@ -10250,6 +10250,128 @@ mod ptrmap_tests {
         );
     }
 
+    /// Fix-B R3 (P2 — cross-file `ghost_limit` isolation, end-to-end SQL): a large ~1,500-page DB
+    /// sharing a `SharedPages` pool with a write-active small ~50-page neighbor DB (both at
+    /// `cache_size = 200`) must preserve >= 95% L2 hit rate on the large DB's warm point reads.
+    #[test]
+    fn fix_b_r3_shared_pool_small_neighbor_db_preserves_large_db_l2_hit_rate() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        use crate::io::MemoryIO;
+        use crate::storage::shared_pages::SharedPages;
+
+        let make_db = |pool: &Arc<SharedPages>, name: &str, rows: usize| {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let db = crate::Database::open_file_with_flags(
+                io,
+                name,
+                OpenFlags::default(),
+                crate::DatabaseOpts::new(),
+                None,
+                Arc::new(crate::SqliteDialect),
+            )
+            .unwrap();
+            db.share_pages_in(pool).unwrap();
+            let conn = db.connect(crate::ConnectOpts::new()).unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, payload BLOB)")
+                .unwrap();
+            conn.execute(format!(
+                "INSERT INTO t SELECT value, 0, zeroblob(3000) FROM generate_series(1,{rows})"
+            ))
+            .unwrap();
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            let pages = match &conn
+                .prepare("PRAGMA page_count")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+            {
+                crate::Value::Numeric(crate::numeric::Numeric::Integer(n)) => *n,
+                other => panic!("unexpected page_count: {other:?}"),
+            };
+            (db, conn, pages)
+        };
+
+        let read_id = |stmt: &mut crate::Statement, id: usize, expected_n: i64| {
+            stmt.reset().unwrap();
+            stmt.bind_at(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                crate::Value::from_i64(id as i64),
+            )
+            .unwrap();
+            let rows = stmt.run_collect_rows().unwrap();
+            assert_eq!(rows, vec![vec![crate::Value::from_i64(expected_n)]]);
+        };
+
+        let pool = Arc::new(SharedPages::new(32_768));
+        let (large, large_setup, large_pages) = make_db(&pool, "/fix_b_r3_large.db", 1_536);
+        let (neighbor, writer, small_pages) = make_db(&pool, "/fix_b_r3_small.db", 48);
+        assert!(large_pages >= 1_400, "large_pages={large_pages}");
+        assert!(small_pages <= 100, "small_pages={small_pages}");
+
+        large_setup
+            .get_pager()
+            .db_file
+            .shared_pages()
+            .unwrap()
+            .forget_all();
+        writer
+            .get_pager()
+            .db_file
+            .shared_pages()
+            .unwrap()
+            .forget_all();
+
+        let large_reader = large.connect(crate::ConnectOpts::new()).unwrap();
+        let small_reader = neighbor.connect(crate::ConnectOpts::new()).unwrap();
+        for conn in [&large_reader, &small_reader, &writer] {
+            conn.execute("PRAGMA cache_size = 200").unwrap();
+        }
+
+        let mut primary = large_reader
+            .prepare("SELECT n FROM t WHERE id = ?1")
+            .unwrap();
+        let mut secondary = small_reader
+            .prepare("SELECT n FROM t WHERE id = ?1")
+            .unwrap();
+
+        let (mut hits, mut misses) = (0u64, 0u64);
+        let mut value = 0i64;
+        for pass in 0..8usize {
+            for batch in 0..16usize {
+                writer.execute("UPDATE t SET n = n + 1").unwrap();
+                value += 1;
+                for id in 1..=48 {
+                    read_id(&mut secondary, id, value);
+                }
+                let before = pool.counts();
+                for slot in 0..96usize {
+                    let id = (batch * 96 + slot) * 37 % 1_536 + 1;
+                    read_id(&mut primary, id, 0);
+                }
+                let after = pool.counts();
+                if pass >= 5 {
+                    hits += after.hits - before.hits;
+                    misses += after.misses - before.misses;
+                }
+            }
+        }
+        let total = hits + misses;
+        assert!(
+            total >= 3 * 1_536,
+            "expected >= {} SharedPages lookups on large DB, got {total}",
+            3 * 1_536
+        );
+        assert!(
+            hits * 100 >= 95 * total,
+            "small neighbor DB defeated large DB L2 retention: {hits}/{total} ({}%) < 95%",
+            hits * 100 / total
+        );
+    }
+
     /// Cache-hit fast path: `read_page_nonblock` must return `Done` with no
     /// disk-read completion and must not touch `pending_reads`.
     #[test]

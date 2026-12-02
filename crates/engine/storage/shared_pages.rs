@@ -119,7 +119,8 @@ pub enum ReadHint {
     Normal,
     /// Bulk sequential scan miss (read transaction missed past its own cache capacity): hits still
     /// serve from the pool, while misses stay inside the `A1in` trial window without touching
-    /// `B1`/`B2` ghosts, `ws_cap`, `ghost_limit`, or promoted working-set pages.
+    /// `B1`/`B2` ghosts, `ws_cap`, `file_ghost_limits`/`ghost_limit`, or promoted working-set
+    /// pages.
     Scan,
 }
 
@@ -127,8 +128,8 @@ pub enum ReadHint {
 /// - `ENTRY_ON_TRIAL`: kept on a normal first miss, not yet read since insertion; leaves a `B1`
 ///   ghost when evicted cold from `trial`.
 /// - `ENTRY_PROMOTED_COLD`: proven reused (or inserted directly), not read since the CLOCK hand
-///   last passed; eligible for CLOCK replacement and working-set aging (evicting into `B2` when
-///   `Arc::strong_count == 1`).
+///   last passed; eligible for hard CLOCK replacement (`victim`, unconditionally) and working-set
+///   CLOCK aging (`working_set_clock_slot`, evicting into `B2` only when `Arc::strong_count == 1`).
 /// - `ENTRY_PROMOTED_HOT`: read since insertion (or ghost-promoted) and since the CLOCK hand last
 ///   passed; CLOCK cools it to `ENTRY_PROMOTED_COLD` (never back to trial).
 /// - `ENTRY_ON_SCAN_TRIAL`: kept on a bulk-scan miss (`ReadHint::Scan`), not yet read since
@@ -394,24 +395,6 @@ impl<K: Copy + Eq + std::hash::Hash> IndexedFifo<K> {
         }
     }
 
-    /// Inserts `key` at the tail while keeping at most `bound` entries. Returns `true` iff at
-    /// least one older distinct entry was evicted from the head to stay within `bound`.
-    fn insert_bounded(&mut self, key: K, bound: usize) -> bool {
-        if bound == 0 {
-            let dropped = !self.index.is_empty();
-            self.clear();
-            return dropped;
-        }
-        if let Some(existing) = self.index.remove(&key) {
-            let _ = self.unlink(existing);
-        }
-        let before = self.index.len();
-        self.trim_to(bound.saturating_sub(1));
-        let dropped = self.index.len() < before;
-        self.push_back_unique(key);
-        dropped
-    }
-
     fn remove_where(&mut self, mut predicate: impl FnMut(K) -> bool) {
         let mut cursor = self.head;
         let budget = self.index.len();
@@ -451,8 +434,8 @@ impl<K: Copy + Eq + std::hash::Hash> IndexedFifo<K> {
     }
 
     /// Compacts when empty with retained capacity or when live entries drop strictly below `1/4`
-    /// of allocated slots (Cormen, Leiserson, Rivest & Stein, §17.4 dynamic tables: O(1)
-    /// amortized cost without thrashing).
+    /// of allocated capacity across `nodes`, `index`, or `free_slots` (Cormen, Leiserson, Rivest
+    /// & Stein, §17.4 dynamic tables: O(1) amortized cost without thrashing).
     fn compact_if_sparse(&mut self) {
         if self.index.is_empty() {
             if self.index.capacity() > 0
@@ -463,7 +446,11 @@ impl<K: Copy + Eq + std::hash::Hash> IndexedFifo<K> {
             }
             return;
         }
-        if self.index.len().saturating_mul(4) < self.nodes.len() {
+        let threshold = self.index.len().saturating_mul(4);
+        if threshold < self.nodes.capacity()
+            || threshold < self.index.capacity()
+            || threshold < self.free_slots.capacity()
+        {
             self.compact_to_fit();
         }
     }
@@ -631,11 +618,13 @@ struct Shard {
     added: u64,
     /// `B1` (`A1out` + superseded-frame ghosts): pages evicted cold from `trial`, refused on a
     /// full shard, or superseded by a newer committed WAL frame (`supersede_frame`), by
-    /// `(file, page)` alone, disjoint from `evicted_ghosts`, bounded by [`Self::ghost_bound`].
+    /// `(file, page)` alone, disjoint from `evicted_ghosts` under the joint ARC bound
+    /// `|B1| + |B2| <= ghost_bound_for(effective_limit)`.
     ghosts: IndexedFifo<(u64, u64)>,
     /// `B2`: pages previously promoted and evicted by working-set CLOCK aging (never trial or
-    /// `supersede_frame` evictions), by `(file, page)` alone, disjoint from `ghosts`, bounded by
-    /// [`Self::ghost_bound`]. Hits here grow `ws_cap`; unhit tail expirations shrink `ws_cap`.
+    /// `supersede_frame` evictions), by `(file, page)` alone, disjoint from `ghosts` under the
+    /// joint ARC bound `|B1| + |B2| <= ghost_bound_for(effective_limit)`. Hits here grow `ws_cap`;
+    /// unhit tail expirations shrink `ws_cap`.
     evicted_ghosts: IndexedFifo<(u64, u64)>,
     /// Images kept on a first miss, oldest first (2Q's `A1in`, Johnson & Shasha, VLDB 1994): one
     /// read again by then has proven its reuse (`Entry::mark_hit`) and stays; one not is put out,
@@ -643,11 +632,16 @@ struct Shard {
     /// ([`SharedPages::admit_and_insert`]). Every key here is resident in `map`.
     trial: IndexedFifo<Key>,
     /// Self-tuning promoted working-set target in pages for this shard (starts at `0`; effective
-    /// floor is `ws_cap.max(trial_limit)`).
+    /// floor is `ws_cap.max(trial_limit)`). Grows on `B2` hits as
+    /// `max(ws_cap, trial_limit, promoted_est) + 1` capped at `shard_effective_limit()`, and
+    /// shrinks by 1 on unhit `B2` tail expiry.
     ws_cap: usize,
-    /// Remembered per-shard ghost history bound (`ghost_window.div_ceil(SHARDS).min(limit)`) from
-    /// `ReadHint::Normal` calls so `supersede_frame` and `trim_ghosts` keep `B1`/`B2` history
-    /// intact during cold start.
+    /// Per-file desired per-shard ghost windows (`ghost_window.div_ceil(SHARDS)`) from
+    /// `ReadHint::Normal` misses (`no-shared-writes`: isolated per participating file so a small
+    /// neighbor database never shrinks a larger database's ghost history).
+    file_ghost_limits: FxHashMap<u64, usize>,
+    /// Cached `max` across `file_ghost_limits.values()` (`0` when empty), recomputed only when a
+    /// file's window changes or leaves via `forget_all`.
     ghost_limit: usize,
 }
 
@@ -710,8 +704,50 @@ impl Shard {
         (popped, promoted_popped)
     }
 
-    /// Ghosts a shard remembers per list (`B1` and `B2`): at least what it keeps resident, holds
+    /// Total ghosts currently remembered across `B1` and `B2`.
+    #[inline]
+    fn ghost_total(&self) -> usize {
+        self.ghosts.len().saturating_add(self.evicted_ghosts.len())
+    }
+
+    /// Records `file`'s per-shard ghost window without touching any other file's window, updating
+    /// cached `ghost_limit` only when `file`'s value changes.
+    fn record_file_ghost_limit(&mut self, file: u64, per_shard_ghosts: usize) {
+        let prev = self.file_ghost_limits.insert(file, per_shard_ghosts);
+        if prev == Some(per_shard_ghosts) {
+            return;
+        }
+        if per_shard_ghosts >= self.ghost_limit {
+            self.ghost_limit = per_shard_ghosts;
+        } else if prev == Some(self.ghost_limit) {
+            self.ghost_limit = self.file_ghost_limits.values().copied().max().unwrap_or(0);
+        }
+    }
+
+    /// Removes `file`'s ghost window entry (called when `file` leaves via `forget_all`),
+    /// recomputing cached `ghost_limit` and contracting `file_ghost_limits` if empty or sparse.
+    fn remove_file_ghost_limit(&mut self, file: u64) {
+        let removed = self.file_ghost_limits.remove(&file);
+        if removed == Some(self.ghost_limit) {
+            self.ghost_limit = self.file_ghost_limits.values().copied().max().unwrap_or(0);
+        }
+        self.shrink_file_ghost_limits_if_sparse();
+    }
+
+    fn shrink_file_ghost_limits_if_sparse(&mut self) {
+        if self.file_ghost_limits.is_empty() {
+            if self.file_ghost_limits.capacity() > 0 {
+                self.file_ghost_limits.shrink_to_fit();
+            }
+        } else if self.file_ghost_limits.len().saturating_mul(4) < self.file_ghost_limits.capacity()
+        {
+            self.file_ghost_limits.shrink_to_fit();
+        }
+    }
+
+    /// Unclamped joint ghost target for `B1 + B2`: at least what the shard keeps resident, holds
     /// on trial, or tracks via `ghost_limit` (2Q `A1out`), and at least one.
+    #[cfg(test)]
     fn ghost_bound(&self) -> usize {
         self.map
             .len()
@@ -720,33 +756,92 @@ impl Shard {
             .max(1)
     }
 
-    /// [`Self::ghost_bound`] clamped to the shard's live page limit.
+    /// Joint ARC ghost bound (`|B1| + |B2| <= ghost_bound_for(effective_limit)`), clamped to the
+    /// shard's live byte-derived page ceiling (`0` when `effective_limit == 0`).
     #[inline]
-    fn ghost_bound_for(&self, limit: usize) -> usize {
-        self.ghost_bound().min(limit).max(1)
+    fn ghost_bound_for(&self, effective_limit: usize) -> usize {
+        if effective_limit == 0 {
+            0
+        } else {
+            self.map
+                .len()
+                .max(self.trial.len())
+                .max(self.ghost_limit)
+                .min(effective_limit)
+                .max(1)
+        }
     }
 
-    /// Remembers `page` as a `B1` ghost (keeping `B1` and `B2` disjoint), forgetting the oldest
-    /// while `most` are remembered.
-    fn leave_ghost(&mut self, page: (u64, u64), most: usize) {
+    /// Remembers `page` as a `B1` ghost while keeping `B1` and `B2` disjoint and enforcing the
+    /// joint ARC bound `|B1| + |B2| <= bound`. Evicts oldest `B1` first; only if `B1` is empty
+    /// does it evict oldest unhit `B2` (decrementing `ws_cap` by 1).
+    fn leave_ghost(&mut self, page: (u64, u64), bound: usize) {
         self.evicted_ghosts.remove(&page);
-        let _ = self.ghosts.insert_bounded(page, most);
-    }
-
-    /// Remembers `page` as a `B2` working-set-evicted ghost (keeping `B1` and `B2` disjoint).
-    /// Returns `true` iff an older unhit `B2` entry expired to stay within `most`.
-    fn leave_evicted_ghost(&mut self, page: (u64, u64), most: usize) -> bool {
+        if bound == 0 {
+            self.ghosts.clear_and_shrink();
+            self.evicted_ghosts.clear_and_shrink();
+            return;
+        }
         self.ghosts.remove(&page);
-        self.evicted_ghosts.insert_bounded(page, most)
+        let excess = self.ghost_total().saturating_sub(bound.saturating_sub(1));
+        for _ in 0..excess {
+            if self.ghosts.pop_front().is_none() {
+                if self.evicted_ghosts.pop_front().is_some() {
+                    self.ws_cap = self.ws_cap.saturating_sub(1);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.ghosts.push_back_unique(page);
     }
 
-    /// Trims `B1` and `B2` ghosts to `self.ghost_bound_for(limit)`.
+    /// Remembers `page` as a `B2` working-set-evicted ghost while keeping `B1` and `B2` disjoint
+    /// and enforcing the joint ARC bound `|B1| + |B2| <= bound`. Prefers evicting oldest `B1`
+    /// first to preserve working-set eviction proof over stale single-miss ghosts; only when `B1`
+    /// is empty does it evict oldest unhit `B2` and return `true`.
+    fn leave_evicted_ghost(&mut self, page: (u64, u64), bound: usize) -> bool {
+        self.ghosts.remove(&page);
+        if bound == 0 {
+            self.ghosts.clear_and_shrink();
+            self.evicted_ghosts.clear_and_shrink();
+            return false;
+        }
+        self.evicted_ghosts.remove(&page);
+        let excess = self.ghost_total().saturating_sub(bound.saturating_sub(1));
+        let mut expired_b2 = false;
+        for _ in 0..excess {
+            if self.ghosts.pop_front().is_none() {
+                if self.evicted_ghosts.pop_front().is_some() {
+                    expired_b2 = true;
+                } else {
+                    break;
+                }
+            }
+        }
+        self.evicted_ghosts.push_back_unique(page);
+        expired_b2
+    }
+
+    /// Trims `B1` and `B2` ghosts to the joint ARC bound
+    /// `|B1| + |B2| <= ghost_bound_for(effective_limit)` (dropping oldest `B1` first, then `B2`)
+    /// and compacts sparse backing storage immediately.
     #[inline]
-    fn trim_ghosts(&mut self, limit: usize) {
-        self.ghost_limit = self.ghost_limit.min(limit);
-        let bound = self.ghost_bound_for(limit);
-        self.ghosts.trim_to(bound);
-        self.evicted_ghosts.trim_to(bound);
+    fn trim_ghosts(&mut self, effective_limit: usize) {
+        let bound = self.ghost_bound_for(effective_limit);
+        if bound == 0 {
+            self.ghosts.clear_and_shrink();
+            self.evicted_ghosts.clear_and_shrink();
+            return;
+        }
+        let excess = self.ghost_total().saturating_sub(bound);
+        for _ in 0..excess {
+            if self.ghosts.pop_front().is_none() && self.evicted_ghosts.pop_front().is_none() {
+                break;
+            }
+        }
+        self.ghosts.compact_if_sparse();
+        self.evicted_ghosts.compact_if_sparse();
     }
 
     /// Whether an image of `page` is kept at any version.
@@ -823,7 +918,11 @@ impl Shard {
             self.evicted_ghosts.compact_if_sparse();
             if self.ghosts.is_empty() && self.evicted_ghosts.is_empty() {
                 self.ws_cap = 0;
+                self.file_ghost_limits.clear();
+                self.file_ghost_limits.shrink_to_fit();
                 self.ghost_limit = 0;
+            } else {
+                self.shrink_file_ghost_limits_if_sparse();
             }
             return;
         }
@@ -854,6 +953,7 @@ impl Shard {
             self.trial.compact_to_fit();
             self.ghosts.compact_to_fit();
             self.evicted_ghosts.compact_to_fit();
+            self.shrink_file_ghost_limits_if_sparse();
         } else {
             if self.latest_frame.is_empty() && self.latest_frame.capacity() > 0 {
                 self.latest_frame.shrink_to_fit();
@@ -861,6 +961,7 @@ impl Shard {
             self.trial.compact_if_sparse();
             self.ghosts.compact_if_sparse();
             self.evicted_ghosts.compact_if_sparse();
+            self.shrink_file_ghost_limits_if_sparse();
         }
     }
 }
@@ -1042,43 +1143,28 @@ impl SharedPages {
         }
     }
 
-    /// Evicts by CLOCK from every shard down to its page and byte slices, read under the shard's
-    /// write lock (so an insert waiting on the lock never admits under a slice from before a fall
-    /// or a charge), and trims/compacts `trial` and `ghosts` to the lowered bounds. Every shard is
-    /// locked unconditionally. Called holding no shard.
+    /// Evicts by CLOCK from every shard down to its live page and byte slices, read under the
+    /// shard's write lock (so an insert waiting on the lock never admits under a slice from before
+    /// a fall or a charge), and trims/compacts `trial`, `B1`, and `B2` immediately to the lowered
+    /// live bounds. Every shard is locked unconditionally. Called holding no shard.
     fn shrink_shards(&self) {
         for cell in &self.shards {
             let mut shard = cell.shard.write();
-            let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
+            let (effective_limit, most) = (self.shard_effective_limit(), self.shard_byte_limit());
             Self::evict_to(&mut shard, 0, most);
             for _ in 0..shard.map.len() {
-                if shard.map.len() <= limit {
+                if shard.map.len() <= effective_limit {
                     break;
                 }
                 if !Self::victim(&mut shard) {
                     break;
                 }
             }
-            shard.ws_cap = if most == 0 {
-                0
-            } else {
-                shard.ws_cap.min(limit)
-            };
-            shard.ghost_limit = if most == 0 {
-                0
-            } else {
-                shard.ghost_limit.min(limit)
-            };
-            shard.trial.trim_to(limit);
+            shard.ws_cap = shard.ws_cap.min(effective_limit);
+            shard.trial.trim_to(effective_limit);
             shard.trial.compact_to_fit();
-            let ghost_cap = if most == 0 {
-                0
-            } else {
-                shard.ghost_bound_for(limit)
-            };
-            shard.ghosts.trim_to(ghost_cap);
+            shard.trim_ghosts(effective_limit);
             shard.ghosts.compact_to_fit();
-            shard.evicted_ghosts.trim_to(ghost_cap);
             shard.evicted_ghosts.compact_to_fit();
             shard.compact_sparse();
         }
@@ -1248,7 +1334,9 @@ impl SharedPages {
     /// Advances `shard.hand` by one ring slot for working-set CLOCK aging/eviction.
     ///
     /// Skips empty slots, trial slots, and live Decision-42 holders (`Arc::strong_count > 1`,
-    /// checked before `clock_second_chance` so pinned buffers are never cooled). Cools
+    /// checked before `clock_second_chance` so pinned buffers are never cooled or evicted by
+    /// working-set aging; hard pool capacity/byte-limit replacement in [`Self::victim`] and trial
+    /// FIFO eviction in [`Shard::drain_trial_excess`] enforce hard bounds unconditionally). Cools
     /// `PromotedHot -> PromotedCold` and evicts an unreferenced `PromotedCold` entry into `B2`
     /// (`evicted_ghosts`), shrinking `ws_cap` by 1 if an older unhit `B2` entry expired.
     fn working_set_clock_slot(shard: &mut Shard, ghost_bound: usize) -> WorkingSetStep {
@@ -1330,19 +1418,24 @@ impl SharedPages {
         self.admit_and_insert_with_budget(key, buffer, window, 0, hint)
     }
 
-    /// Amphora (W3E-2, W3E-3b, Fix-B R2): [`Self::admit_and_insert`] with explicit 2Q `A1in`
+    /// Amphora (W3E-2, W3E-3b, Fix-B R2/R3): [`Self::admit_and_insert`] with explicit 2Q `A1in`
     /// (`window`), metadata-only `A1out` (`ghost_window`), and [`ReadHint`].
     ///
     /// A key already present refreshes the existing entry and returns `false`. Under
-    /// [`ReadHint::Normal`], a hit in `B2` (`evicted_ghosts`) proves `ws_cap` was undersized,
-    /// grows `ws_cap`, and inserts off trial as `PromotedHot` without working-set eviction; a hit
-    /// in `B1` (`ghosts`) or an already-resident multi-version page promotes off trial after
-    /// enforcing `ws_cap.max(trial_limit)` via working-set CLOCK eviction into `B2`; a first miss
-    /// enters `trial` bounded by `window`'s shard slice and runs one O(1) CLOCK aging step when
+    /// [`ReadHint::Normal`], each file records its own per-shard ghost window in
+    /// `file_ghost_limits` (cached `ghost_limit = max`), so a smaller neighbor DB never clamps a
+    /// larger DB's history under the joint ARC bound `|B1| + |B2| <= ghost_bound_for(effective_limit)`.
+    /// A hit in `B2` (`evicted_ghosts`) proves `ws_cap` was undersized, sets
+    /// `ws_cap = max(ws_cap, trial_limit, promoted_est) + 1` (capped at `shard_effective_limit()`),
+    /// and inserts off trial as `PromotedHot` without working-set eviction; a hit in `B1`
+    /// (`ghosts`) or an already-resident multi-version page promotes off trial after enforcing
+    /// `ws_cap.max(trial_limit)` via working-set CLOCK eviction into `B2`; a first miss enters
+    /// `trial` bounded by `window`'s shard slice and runs one O(1) CLOCK aging step when
     /// off-trial promoted entries exceed `ws_cap.max(trial_limit)` (Johnson & Shasha 2Q, VLDB
     /// 1994; Megiddo & Modha ARC, FAST 2003; Bansal & Modha CAR, FAST 2004). Under
     /// [`ReadHint::Scan`], misses stay strictly inside `trial` without touching `B1`/`B2`,
-    /// `ws_cap`, `ghost_limit`, or promoted working-set pages (PostgreSQL `BAS_BULKREAD`).
+    /// `ws_cap`, `file_ghost_limits`/`ghost_limit`, or promoted working-set pages (PostgreSQL
+    /// `BAS_BULKREAD`).
     pub fn admit_and_insert_with_budget(
         &self,
         key: Key,
@@ -1366,8 +1459,16 @@ impl SharedPages {
             shard.evicted_ghosts.remove(&page);
             return false;
         }
-        let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
+        let (limit, most) = (self.shard_effective_limit(), self.shard_byte_limit());
+        if limit == 0 {
+            shard.ws_cap = 0;
+            shard.trim_ghosts(0);
+            shard.compact_sparse();
+            return false;
+        }
+        shard.ws_cap = shard.ws_cap.min(limit);
         if need > most {
+            shard.trim_ghosts(limit);
             shard.compact_sparse();
             return false;
         }
@@ -1375,9 +1476,7 @@ impl SharedPages {
         let trial_limit = window.div_ceil(SHARDS).max(1).min(limit);
         if hint == ReadHint::Normal {
             if ghost_window > 0 {
-                shard.ghost_limit = ghost_window.div_ceil(SHARDS).min(limit);
-            } else {
-                shard.ghost_limit = shard.ghost_limit.min(limit);
+                shard.record_file_ghost_limit(key.file, ghost_window.div_ceil(SHARDS));
             }
             let ghost_bound = shard.ghost_bound_for(limit);
             let keeps = shard.keeps_page(page);
@@ -1453,6 +1552,7 @@ impl SharedPages {
             if allow_ghosts {
                 shard.leave_ghost(page, ghost_bound);
             }
+            shard.trim_ghosts(limit);
             shard.compact_sparse();
             return false;
         }
@@ -1518,6 +1618,15 @@ impl SharedPages {
             .unwrap_or(0)
     }
 
+    /// Live per-shard page ceiling: static `shard_limit()` capped by whole [`PAGE_UNIT`] pages
+    /// fitting in the live `shard_byte_limit()` (`0` when less than one [`PAGE_UNIT`] per shard
+    /// remains).
+    #[inline]
+    fn shard_effective_limit(&self) -> usize {
+        self.shard_limit()
+            .min(self.shard_byte_limit().checked_div(PAGE_UNIT).unwrap_or(0))
+    }
+
     /// Evicts by CLOCK from `shard` until an image of `need` bytes fits under `most` beside what
     /// it keeps, evicting at most every image it keeps: whether it fits.
     fn evict_to(shard: &mut Shard, need: usize, most: usize) -> bool {
@@ -1555,12 +1664,21 @@ impl SharedPages {
             shard.evicted_ghosts.remove(&page);
             return;
         }
-        let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
+        let (limit, most) = (self.shard_effective_limit(), self.shard_byte_limit());
+        if limit == 0 {
+            shard.ws_cap = 0;
+            shard.trim_ghosts(0);
+            shard.compact_sparse();
+            return;
+        }
+        shard.ws_cap = shard.ws_cap.min(limit);
         if need > most || !Self::evict_to(&mut shard, need, most) {
+            shard.trim_ghosts(limit);
             shard.compact_sparse();
             return;
         }
         if shard.map.len() >= limit && (!Self::victim(&mut shard) || shard.map.len() >= limit) {
+            shard.trim_ghosts(limit);
             shard.compact_sparse();
             return;
         }
@@ -1642,10 +1760,10 @@ impl SharedPages {
         // A page whose kept image a newer version replaced was in use: leave a `B1` ghost (never
         // `B2`) so its new version re-admits on its first miss (`admit_and_insert`).
         if superseded {
-            let limit = self.shard_limit();
-            shard.ghost_limit = shard.ghost_limit.min(limit);
+            let limit = self.shard_effective_limit();
             let bound = shard.ghost_bound_for(limit);
             shard.leave_ghost((file, page), bound);
+            shard.trim_ghosts(limit);
         }
         shard.compact_sparse();
     }
@@ -1685,7 +1803,7 @@ impl SharedPages {
                 Self::remove(&mut shard, key);
             }
             if !gone.is_empty() {
-                shard.trim_ghosts(self.shard_limit());
+                shard.trim_ghosts(self.shard_effective_limit());
             }
             shard.compact_sparse();
         }
@@ -1733,7 +1851,7 @@ impl SharedPages {
                 Self::remove(&mut shard, key);
             }
             if !gone.is_empty() {
-                shard.trim_ghosts(self.shard_limit());
+                shard.trim_ghosts(self.shard_effective_limit());
             }
             shard.compact_sparse();
         }
@@ -1753,7 +1871,7 @@ impl SharedPages {
         if let Some(cell) = self.shard(key.file, key.page) {
             let mut shard = cell.shard.write();
             if Self::remove(&mut shard, key) {
-                shard.trim_ghosts(self.shard_limit());
+                shard.trim_ghosts(self.shard_effective_limit());
             }
             if let Some(front) = self.front_made() {
                 front.forget(key);
@@ -1801,21 +1919,24 @@ impl SharedPages {
     }
 
     /// Drops every database file version of `file`'s pages and clears `file`'s ghosts: done before
-    /// the file is cut.
+    /// the file is cut. Keeps `file`'s `file_ghost_limits` entry while the file remains open.
     pub fn forget_file(&self, file: u64) {
-        self.forget_where(file, |key| key.file == file && key.version == Version::File);
+        self.forget_where(file, false, |key| {
+            key.file == file && key.version == Version::File
+        });
     }
 
-    /// Drops every image of `file`'s pages, at every version, plus its trial keys and ghosts: done
-    /// when the file leaves the pool (its database closed) or is externally restored, so a pool
-    /// that outlives its databases keeps none of theirs.
+    /// Drops every image of `file`'s pages, at every version, plus its trial keys, ghosts, and
+    /// `file_ghost_limits` entry: done when the file leaves the pool (its database closed) or is
+    /// externally restored, so a pool that outlives its databases keeps none of theirs.
     pub fn forget_all(&self, file: u64) {
-        self.forget_where(file, |key| key.file == file);
+        self.forget_where(file, true, |key| key.file == file);
     }
 
-    /// Drops every image whose key `matches`, clears `file`'s ghosts, and trims remaining ghosts
-    /// to the shard's updated bound, locking every shard unconditionally.
-    fn forget_where(&self, file: u64, matches: impl Fn(&Key) -> bool) {
+    /// Drops every image whose key `matches`, clears `file`'s ghosts (and removes `file` from
+    /// `file_ghost_limits` when `drop_file_ghost_limit` is set), and trims remaining ghosts to the
+    /// shard's updated live bound, locking every shard unconditionally.
+    fn forget_where(&self, file: u64, drop_file_ghost_limit: bool, matches: impl Fn(&Key) -> bool) {
         for cell in &self.shards {
             let mut shard = cell.shard.write();
             let gone: Vec<Key> = shard
@@ -1832,11 +1953,16 @@ impl SharedPages {
             }
             shard.ghosts.remove_where(|(f_id, _)| f_id == file);
             shard.evicted_ghosts.remove_where(|(f_id, _)| f_id == file);
+            if drop_file_ghost_limit {
+                shard.remove_file_ghost_limit(file);
+            }
             if shard.map.is_empty() && shard.ghosts.is_empty() && shard.evicted_ghosts.is_empty() {
                 shard.ws_cap = 0;
+                shard.file_ghost_limits.clear();
+                shard.file_ghost_limits.shrink_to_fit();
                 shard.ghost_limit = 0;
             }
-            shard.trim_ghosts(self.shard_limit());
+            shard.trim_ghosts(self.shard_effective_limit());
             if shard.ghosts.is_empty() {
                 shard.ghosts.clear_and_shrink();
             }
@@ -2239,12 +2365,13 @@ mod tests {
     }
 
     /// Every shard's count of bytes is its images' bytes and within its byte slice, its ring's
-    /// slots are its images' and its free list's (each free slot empty), no more than its share
-    /// of the pages, every image sits in the ring slot it names, `latest_frame` matches cached
-    /// `Version::Frame` keys 1-to-1, `trial` holds only resident unique keys within `map.len()`,
-    /// and `ghosts` holds unique keys within `ghost_bound()`.
+    /// slots are its images' and its free list's (each free slot empty), no more than its live
+    /// share of the pages, every image sits in the ring slot it names, `latest_frame` matches
+    /// cached `Version::Frame` keys 1-to-1, `trial` holds only resident unique keys within
+    /// `map.len()`, `ghost_limit` equals `max(file_ghost_limits)`, and disjoint `B1`/`B2` stay
+    /// within the joint ARC bound `ghost_bound_for(effective_limit)`.
     fn assert_shard_invariants(pool: &SharedPages) {
-        let limit = pool.shard_limit();
+        let effective_limit = pool.shard_effective_limit();
         let most = pool.shard_byte_limit();
         for cell in &pool.shards {
             let shard = cell.shard.read();
@@ -2252,8 +2379,8 @@ mod tests {
             assert_eq!(shard.bytes, bytes, "a shard's count of its bytes");
             assert!(shard.bytes <= most, "{} bytes over {most}", shard.bytes);
             assert!(
-                shard.map.len() <= limit,
-                "{} images over shard_limit {limit}",
+                shard.map.len() <= effective_limit,
+                "{} images over shard_effective_limit {effective_limit}",
                 shard.map.len()
             );
             assert_eq!(shard.map.len() + shard.free_slots.len(), shard.ring.len());
@@ -2306,26 +2433,30 @@ mod tests {
             shard.ghosts.assert_invariants();
             shard.evicted_ghosts.assert_invariants();
             assert!(
-                shard.ws_cap <= limit,
-                "ws_cap ({}) exceeds shard_limit ({limit})",
+                shard.ws_cap <= effective_limit,
+                "ws_cap ({}) exceeds shard_effective_limit ({effective_limit})",
                 shard.ws_cap
             );
-            assert!(
-                shard.ghost_limit <= limit,
-                "ghost_limit ({}) exceeds shard_limit ({limit})",
+            let expected_ghost_limit = shard.file_ghost_limits.values().copied().max().unwrap_or(0);
+            assert_eq!(
+                shard.ghost_limit, expected_ghost_limit,
+                "ghost_limit ({}) disagrees with file_ghost_limits max ({expected_ghost_limit})",
                 shard.ghost_limit
             );
-            let ghost_bound = shard.ghost_bound_for(limit);
+            let ghost_bound = shard.ghost_bound_for(effective_limit);
+            let ghost_total = shard.ghosts.len() + shard.evicted_ghosts.len();
             assert!(
-                shard.ghosts.len() <= ghost_bound,
-                "ghosts ({}) exceeds ghost_bound ({ghost_bound})",
-                shard.ghosts.len()
-            );
-            assert!(
-                shard.evicted_ghosts.len() <= ghost_bound,
-                "evicted_ghosts ({}) exceeds ghost_bound ({ghost_bound})",
+                ghost_total <= ghost_bound,
+                "joint ghosts |B1|+|B2| ({ghost_total} = {} + {}) exceeds ghost_bound ({ghost_bound})",
+                shard.ghosts.len(),
                 shard.evicted_ghosts.len()
             );
+            if effective_limit == 0 {
+                assert_eq!(
+                    ghost_total, 0,
+                    "effective_limit == 0 must leave zero ghosts, found {ghost_total}"
+                );
+            }
             let b1: FxHashSet<(u64, u64)> = shard.ghosts.iter().copied().collect();
             for page in shard.evicted_ghosts.iter() {
                 assert!(
@@ -2336,6 +2467,10 @@ mod tests {
             if shard.map.is_empty() && shard.ghosts.is_empty() && shard.evicted_ghosts.is_empty() {
                 assert_eq!(shard.ws_cap, 0, "empty shard must reset ws_cap");
                 assert_eq!(shard.ghost_limit, 0, "empty shard must reset ghost_limit");
+                assert!(
+                    shard.file_ghost_limits.is_empty(),
+                    "empty shard must clear file_ghost_limits"
+                );
             }
         }
     }
@@ -4064,5 +4199,332 @@ mod tests {
             "pool.len() did not contract after ws_cap shrank: {shrunk_len} vs peak {peak_len}"
         );
         assert_shard_invariants(&pool);
+    }
+
+    /// Fix-B R3 (P2 — cross-file `ghost_limit` isolation, `no-shared-writes`): a small neighbor DB
+    /// committing and missing on a shared shard must never overwrite a larger DB's per-shard ghost
+    /// window or collapse its working-set hit rate, while `forget_all` removes the leaving file's
+    /// window so `ghost_limit` returns to the surviving DB's window.
+    #[test]
+    fn fix_b_r3_small_db_neighbor_never_clobbers_large_db_ghost_history() {
+        let l1_cap = 200usize;
+        let large_ghost_window = 64 * SHARDS;
+        let small_ghost_window = 200usize;
+        let expected_large_limit = large_ghost_window.div_ceil(SHARDS);
+        let expected_small_limit = small_ghost_window.div_ceil(SHARDS);
+        let (a_file, b_file, b_page) = (0u64, 54u64, 10u64);
+        assert_eq!(a_file % SHARDS_U64, (b_file + b_page) % SHARDS_U64);
+
+        for every in [1u64, 4, 8, 16] {
+            let pool = SharedPages::with_reads((1 << 30) / 4096, SharedPageReads::Locked);
+            let mut b_frame = 0u64;
+            let (mut hits, mut lookups, mut accesses) = (0usize, 0usize, 0u64);
+            for pass in 0..8usize {
+                for i in 0..40u64 {
+                    let key = Key {
+                        file: a_file,
+                        page: i * SHARDS_U64,
+                        version: Version::File,
+                    };
+                    let byte = ((i % 251) + 1) as u8;
+                    let hit = if let Some(buf) = pool.take_count(&key) {
+                        assert_eq!(buf.as_slice()[0], byte);
+                        true
+                    } else {
+                        let _ = pool.admit_and_insert_with_budget(
+                            key,
+                            buffer(byte),
+                            l1_cap,
+                            large_ghost_window,
+                            ReadHint::Normal,
+                        );
+                        false
+                    };
+                    if pass == 7 {
+                        lookups += 1;
+                        hits += usize::from(hit);
+                    }
+                    accesses += 1;
+                    if accesses % every == 0 {
+                        b_frame += 1;
+                        pool.supersede_frame(b_file, b_page, 1, b_frame);
+                        let bk = Key {
+                            file: b_file,
+                            page: b_page,
+                            version: Version::Frame {
+                                generation: 1,
+                                frame: b_frame,
+                            },
+                        };
+                        if pool.take_count(&bk).is_none() {
+                            let _ = pool.admit_and_insert_with_budget(
+                                bk,
+                                buffer(7),
+                                l1_cap,
+                                small_ghost_window,
+                                ReadHint::Normal,
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                hits, lookups,
+                "every={every}: small neighbor DB clobbered large DB working set ({hits}/{lookups})"
+            );
+            let cell = pool.shard(a_file, 0).unwrap();
+            assert_eq!(
+                cell.shard.read().ghost_limit,
+                expected_large_limit,
+                "every={every}: small neighbor DB overwrote shard ghost_limit"
+            );
+            assert_shard_invariants(&pool);
+
+            // `forget_file` drops only `Version::File` pages while keeping `file`'s window entry
+            // when the file stays open (e.g. still holding a WAL frame in the shard).
+            let a_frame = Key {
+                file: a_file,
+                page: 0,
+                version: Version::Frame {
+                    generation: 1,
+                    frame: 1,
+                },
+            };
+            pool.insert(a_frame, buffer(3));
+            pool.forget_file(a_file);
+            assert_eq!(
+                cell.shard.read().ghost_limit,
+                expected_large_limit,
+                "every={every}: forget_file must retain open file's ghost window"
+            );
+            assert!(cell.shard.read().file_ghost_limits.contains_key(&a_file));
+            assert_shard_invariants(&pool);
+
+            // File A shrinking its own window (e.g. after VACUUM) lowers only File A's entry
+            // without disturbing File B's entry.
+            let vacuum_window = 16 * SHARDS;
+            let _ = pool.admit_and_insert_with_budget(
+                Key {
+                    file: a_file,
+                    page: 99 * SHARDS_U64,
+                    version: Version::File,
+                },
+                buffer(5),
+                l1_cap,
+                vacuum_window,
+                ReadHint::Normal,
+            );
+            assert_eq!(
+                cell.shard.read().ghost_limit,
+                vacuum_window.div_ceil(SHARDS),
+                "every={every}: self-shrink (VACUUM) must lower File A's window cleanly"
+            );
+            assert_eq!(
+                cell.shard.read().file_ghost_limits.get(&b_file).copied(),
+                Some(expected_small_limit)
+            );
+            assert_shard_invariants(&pool);
+
+            // When the large DB leaves via `forget_all`, shard 0 removes its entry so
+            // `ghost_limit` drops back to the surviving small DB's window.
+            pool.forget_all(a_file);
+            {
+                let s = cell.shard.read();
+                assert!(
+                    !s.file_ghost_limits.contains_key(&a_file),
+                    "every={every}: forget_all(large) must remove leaving file from file_ghost_limits"
+                );
+                assert_eq!(
+                    s.ghost_limit, expected_small_limit,
+                    "every={every}: forget_all(large) did not restore small DB's ghost_limit"
+                );
+            }
+            assert_shard_invariants(&pool);
+
+            // Once the small DB also leaves, shard 0 resets completely.
+            pool.forget_all(b_file);
+            assert_eq!(cell.shard.read().ghost_limit, 0);
+            assert!(cell.shard.read().file_ghost_limits.is_empty());
+            assert_shard_invariants(&pool);
+        }
+    }
+
+    /// Fix-B R3 (P2 — `shrink_shards` live byte-limit contraction + P4 joint ARC `|B1|+|B2| <= c`):
+    /// shrinking a `SharedPages::following` pool from 50,048 pages down to 64 pages via `charge(0)`
+    /// must immediately trim `|B1| + |B2| <= 64` and compact `B1`/`B2` `IndexedFifo` backing
+    /// capacities without waiting for additional misses.
+    #[test]
+    fn fix_b_r3_following_pool_shrink_trims_and_compacts_ghost_metadata_to_live_byte_limit() {
+        const SPAN: usize = 50_048;
+        let published = std::sync::Arc::new(AtomicUsize::new(SPAN * PAGE_UNIT));
+        let live = published.clone();
+        let pool = Arc::new(SharedPages::following(
+            SPAN,
+            SharedPageReads::Locked,
+            std::sync::Arc::new(move || live.load(Ordering::SeqCst)),
+        ));
+        let f = pool.join();
+
+        // Warm 50,048 pages (`782`/shard) so `B1` fills to ~778 ghosts per shard.
+        for p in 1..=(SPAN as u64) {
+            let key = Key {
+                file: f,
+                page: p,
+                version: Version::File,
+            };
+            let _ = pool.admit_and_insert_with_budget(
+                key,
+                buffer((p % 251) as u8),
+                200,
+                SPAN,
+                ReadHint::Normal,
+            );
+        }
+        // Also populate `B2` on shard 0 by promoting a batch via `B1` hits and letting working-set
+        // CLOCK evict them into `B2`, proving BOTH `B1` and `B2` respect the joint bound and
+        // compact on shrink.
+        for k in 0..32u64 {
+            let p = 64 * (k + 1) - f;
+            let key = Key {
+                file: f,
+                page: p,
+                version: Version::File,
+            };
+            let _ = pool.admit_and_insert_with_budget(key, buffer(9), 200, SPAN, ReadHint::Normal);
+        }
+        assert_shard_invariants(&pool);
+
+        let peak_total_ghosts: usize = pool
+            .shards
+            .iter()
+            .map(|c| {
+                let s = c.shard.read();
+                s.ghosts.len() + s.evicted_ghosts.len()
+            })
+            .sum();
+        let peak_b1_nodes_cap: usize = pool
+            .shards
+            .iter()
+            .map(|c| c.shard.read().ghosts.nodes.capacity())
+            .sum();
+        let peak_b1_index_cap: usize = pool
+            .shards
+            .iter()
+            .map(|c| c.shard.read().ghosts.index.capacity())
+            .sum();
+        let s0_peak_b2_nodes_cap = pool
+            .shard(f, 64 - f)
+            .unwrap()
+            .shard
+            .read()
+            .evicted_ghosts
+            .nodes
+            .capacity();
+        assert!(
+            peak_total_ghosts > 40_000,
+            "precondition: expected > 40,000 ghosts before shrink, got {peak_total_ghosts}"
+        );
+        assert!(
+            s0_peak_b2_nodes_cap >= 16,
+            "precondition: expected shard 0 B2 nodes.capacity() >= 16 before shrink, got {s0_peak_b2_nodes_cap}"
+        );
+
+        // Drop the live byte limit from ~200 MiB down to 256 KiB (64 pages = 1 page/shard).
+        published.store(64 * PAGE_UNIT, Ordering::SeqCst);
+        drop(pool.charge(0).expect("charge(0) refreshes followed limit"));
+
+        assert_eq!(pool.byte_limit(), 64 * PAGE_UNIT);
+        assert!(pool.len() <= 64, "resident pages {} > 64", pool.len());
+
+        let mut after_total_ghosts = 0usize;
+        let mut after_b1_nodes_cap = 0usize;
+        let mut after_b1_index_cap = 0usize;
+        for (idx, cell) in pool.shards.iter().enumerate() {
+            let s = cell.shard.read();
+            let shard_ghosts = s.ghosts.len() + s.evicted_ghosts.len();
+            assert!(
+                shard_ghosts <= 1,
+                "shard {idx} retained {shard_ghosts} ghosts (B1={}, B2={}) after shrink to 1 page/shard",
+                s.ghosts.len(),
+                s.evicted_ghosts.len()
+            );
+            assert!(
+                s.ghosts.nodes.capacity() <= 4 && s.ghosts.index.capacity() <= 8,
+                "shard {idx} B1 backing capacity did not compact: nodes_cap={}, index_cap={}",
+                s.ghosts.nodes.capacity(),
+                s.ghosts.index.capacity()
+            );
+            assert!(
+                s.evicted_ghosts.nodes.capacity() <= 4 && s.evicted_ghosts.index.capacity() <= 8,
+                "shard {idx} B2 backing capacity did not compact: nodes_cap={}, index_cap={}",
+                s.evicted_ghosts.nodes.capacity(),
+                s.evicted_ghosts.index.capacity()
+            );
+            after_total_ghosts += shard_ghosts;
+            after_b1_nodes_cap += s.ghosts.nodes.capacity();
+            after_b1_index_cap += s.ghosts.index.capacity();
+        }
+        assert!(
+            after_total_ghosts <= 64,
+            "total ghosts {after_total_ghosts} > 64"
+        );
+        assert!(
+            after_b1_nodes_cap * 100 < peak_b1_nodes_cap,
+            "B1 nodes capacity barely shrank: {after_b1_nodes_cap} vs peak {peak_b1_nodes_cap}"
+        );
+        assert!(
+            after_b1_index_cap * 100 < peak_b1_index_cap,
+            "B1 index capacity barely shrank: {after_b1_index_cap} vs peak {peak_b1_index_cap}"
+        );
+        assert_shard_invariants(&pool);
+
+        // Dropping all the way to 0 bytes must empty resident pages and ghosts completely.
+        published.store(0, Ordering::SeqCst);
+        drop(pool.charge(0).expect("charge(0) refreshes limit to 0"));
+        assert_eq!(pool.byte_limit(), 0);
+        assert_eq!(pool.len(), 0);
+        for cell in &pool.shards {
+            let s = cell.shard.read();
+            assert_eq!(s.ghosts.len() + s.evicted_ghosts.len(), 0);
+            assert_eq!(s.ghosts.nodes.capacity(), 0);
+            assert_eq!(s.ghosts.index.capacity(), 0);
+            assert_eq!(s.evicted_ghosts.nodes.capacity(), 0);
+            assert_eq!(s.evicted_ghosts.index.capacity(), 0);
+        }
+        assert_shard_invariants(&pool);
+
+        // Verify the joint ARC bound `|B1| + |B2| <= bound` directly under combined B1/B2 churn:
+        // `leave_evicted_ghost` evicts stale `B1` before `B2`, and `leave_ghost` evicts `B2`
+        // (shrinking `ws_cap`) only once `B1` is empty.
+        let mut shard = Shard {
+            ws_cap: 3,
+            ..Shard::default()
+        };
+        for p in 1..=4u64 {
+            shard.leave_ghost((0, p), 4);
+        }
+        assert_eq!(shard.ghosts.len(), 4);
+        assert_eq!(shard.evicted_ghosts.len(), 0);
+        // Pushing 3 B2 entries under bound=4 must evict oldest B1 first (expired_b2 == false).
+        for p in 10..=12u64 {
+            assert!(
+                !shard.leave_evicted_ghost((0, p), 4),
+                "B2 insertion must evict B1 before expiring B2"
+            );
+            assert!(shard.ghosts.len() + shard.evicted_ghosts.len() <= 4);
+        }
+        assert_eq!(shard.ghosts.len(), 1);
+        assert_eq!(shard.evicted_ghosts.len(), 3);
+        // Next B2 evicts the last B1 entry (still expired_b2 == false); the one after expires B2.
+        assert!(!shard.leave_evicted_ghost((0, 13), 4));
+        assert_eq!(shard.ghosts.len(), 0);
+        assert_eq!(shard.evicted_ghosts.len(), 4);
+        assert!(shard.leave_evicted_ghost((0, 14), 4));
+        assert_eq!(shard.evicted_ghosts.len(), 4);
+        // Now B1 is empty and |B2| == 4: inserting a B1 ghost pops oldest unhit B2 and shrinks ws_cap.
+        shard.leave_ghost((0, 20), 4);
+        assert_eq!(shard.ghosts.len(), 1);
+        assert_eq!(shard.evicted_ghosts.len(), 3);
+        assert_eq!(shard.ws_cap, 2);
     }
 }
