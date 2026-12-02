@@ -277,12 +277,37 @@ over them by FNV-1a, so writes go on in parallel. A batch is one group's: a batc
 than one group is refused (`Refused::Groups`); keeping operations across groups atomic is
 CP-T1.10's. A read of a key goes to its group; a read of every key to each group. A database's number of groups is its own for good. The historical 512-row commit bound
 (`Config::commit_rows`) is superseded: `Config::default().commit_rows` is now `usize::MAX`
-(no picked row ceiling), with adaptive wave-split overlap sizing waves from live measured apply and
-flush durations and the backend's physical sync concurrency (`Engine::flush_concurrency`, defaulting
-to `1` for single-handle serialized WALs). An explicit `Config::commit_rows = 0` commits one whole
+(no picked row ceiling). Adaptive wave-split overlap and intra-flush coalescing are governed by
+the closed-form apply/flush queueing dual over live measured apply time `A` (tracked by
+`ApplyTiming`), flush time `F = last_flush_dur`, and idle physical sync slots
+`available_flush_slots = min(config.flushers, engine.flush_concurrency()).saturating_sub(active_flushers)`
+(zero picked constants): for a closed-loop backlog of `N` clients on one serialized sync slot,
+committing unsplit (`k = 1`) yields throughput `N / (A + F)` (latency `A + F`), whereas 2-wave
+double-buffered ping-pong (`k = 2`) overlaps Wave 2's apply (`A/2`) with Wave 1's flush (`F`)
+for steady-state throughput `N / max(A, 2F)` (and `N / max(A, A/2 + 3F/2)` under decision 14's
+cohort fence), which strictly wins iff `A > F`. `ApplyTiming` keeps single-batch turns
+(`single_dur`, `batches_committed == 1`) separate from multi-batch cohorts (`cohort =
+Some((cohort_dur, cohort_batches))`, `batches_committed >= 2`, summed across all waves of a split
+`WavePlan::Overlap` cohort via `CohortInFlight` and finalized on early cohort abort so partial
+waves never leak). That prevents a 1-batch post-flush arrival race or an `A/2 <= F` half-wave from
+wiping out a multi-batch cohort's apply time in the `F < A <= 2F` regime. For wave splitting on a
+backlog of `q >= 2` queued batches, `ApplyTiming::predict_cohort_apply(q)` uses the exact
+zero-constant 2-point affine cost model `d1 + (dm - d1) * (q - 1) / (nm - 1)` when `dm > d1`
+(`cohort.dur` when `dm <= d1` for immediate slow-to-fast workload-switch recovery, proportional
+`dm * q / nm` before any 1-batch sample, and `single_dur` without extrapolation on cold start). For
+intra-flush coalescing, `ApplyTiming::regime_apply_dur()` supplies `cohort_dur` when measured (else
+`single_dur`) to `WriterInbox::should_coalesce`. Accordingly: (1) when `available_flush_slots == 0`
+or either duration is unmeasured (`0`), `adaptive_wave_count` returns `1`; (2) when `A > F`
+(CPU-apply-bound) and `available_flush_slots >= 1`, `adaptive_wave_count` returns `2` and
+`WriterInbox::should_coalesce` returns `false` (`!last_flush_dur.is_zero() && regime_apply_dur >
+last_flush_dur`) so the writer overlaps the next wave's `apply` with the in-flight flush instead
+of idling for `F`; (3) when `A <= F` (fsync-bound), `adaptive_wave_count` returns `1` whenever
+`available_flush_slots <= 1` (keeping single-handle serialized WALs in one wave and one flush with
+full intra-flush coalescing) and `min(floor(F / A) + 1, available_flush_slots)` when `>= 2`
+independent physical sync targets are idle. An explicit `Config::commit_rows = 0` commits one whole
 batch at a time; an explicit `N > 0` never combines another batch whose rows would push the commit
-past `N` while still committing a single oversized `put` batch whole. Transaction page bounds remain
-enforced by the engine's cache boundary (decision 23).
+past `N` while still committing a single oversized `put` batch whole. Transaction page bounds
+remain enforced by the engine's cache boundary (decision 23).
 
 **Sources.** Partitioned single-writer engines: H-Store (Kallman et al., "H-Store: a
 High-Performance, Distributed Main Memory Transaction Processing System", VLDB 2008) and VoltDB, one
@@ -399,18 +424,33 @@ The events it waits on, and why each wait ends:
 
 **Planned wave-cohort early-flush exception (adaptive apply/flush overlap).** Under the ordinary
 fence above, every batch handed before the flusher's note (`before`) settles before the flush
-begins. When adaptive wave-split overlap (decision 10) splits a queued flush-bound backlog into
-multiple waves so later waves' `apply` overlaps an earlier wave's disk sync, an idle flusher has
-one narrow, cohort-bounded exception:
+begins. When adaptive wave-split overlap (decision 10) splits a queued backlog into multiple waves
+so later waves' `apply` overlaps an earlier wave's disk sync, an idle flusher has one narrow,
+cohort-bounded exception:
 
-- **When cohort membership becomes fixed:** at the start of a fresh split (`WavePlan::Idle` under
-  flush-bound timing `apply_dur < flush_dur`, idle physical sync capacity, and no split barrier —
-  no queued `Store::run` job, no coalesced intra-flush batch at the inbox front, no restart
-  request, no disk failure, no `reader_wait_all`, and `commit_rows != 0`), the writer freezes the
-  cohort to the exact leading row batches already in the inbox at that instant (`cohort_end =
-  committed.batches + cohort_batches`). Subsequent waves of that `WavePlan::Overlap` consume only
-  remaining members of that frozen cohort and never extend `cohort_end` to absorb batches handed
-  after the split began.
+- **When cohort membership becomes fixed:** at the start of a fresh split (`WavePlan::Idle` with no
+  split barrier — no queued `Store::run` job, no coalesced intra-flush batch at the inbox front, no
+  restart request, no disk failure, no `reader_wait_all`, and `commit_rows != 0`) in either active
+  overlap regime — CPU-apply-bound `apply_dur > flush_dur` (`A > F`) with `available_flush_slots >=
+  1` (`k = 2` double-buffered ping-pong, where `N / max(A, 2F) > N / (A + F) <=> A > F` and the
+  Decision-14 steady-state fixed point yields `N / max(A, A/2 + 3F/2) > N / (A + F) <=> A > F`), or
+  fsync-bound `apply_dur <= flush_dur` (`A <= F`) with `available_flush_slots = min(total_flushers,
+  flush_concurrency).saturating_sub(active_flushers) >= 2` (`k = min(floor(F / A) + 1,
+  available_flush_slots)`) — the writer freezes the cohort to the exact leading row batches already
+  in the inbox at that instant (`cohort_end = committed.batches + cohort_batches`). Under
+  fsync-bound timing (`A <= F`), single-handle serialized WALs (`Engine::flush_concurrency() == 1`)
+  and single-flusher stores (`total_flushers == 1`) have `available_flush_slots <= 1`, so they
+  never wave-split and always take the ordinary single-wave fence plus intra-flush coalescing. Once
+  the single slot is active (`active_flushers >= sync_slots`), `available_flush_slots == 0` returns
+  `k = 1`, draining returning cohorts intact, while `should_coalesce` skips its flush-wait sleep
+  only when `!last_flush_dur.is_zero() && regime_apply_dur > last_flush_dur` (switching back to
+  coalescing as soon as a multi-batch cohort commits in `<= last_flush_dur`, without letting a
+  single-batch arrival race or an `A/2` half-wave collapse the regime). On `Flusher::Plain`
+  success, `exit_guard.end_flush(...)` and `meter.flushed(...)` complete (and release the leaf
+  `wake.inbox` lock) strictly before `sends.flush_settled(...)` wakes waiting clients, so
+  post-flush submissions are never falsely stamped `coalesced = true`. Subsequent waves of a
+  `WavePlan::Overlap` consume only remaining members of the frozen cohort and never extend
+  `cohort_end` to absorb batches handed after the split began.
 - **Early-flush eligibility:** after a non-final wave of the frozen cohort commits, the writer
   publishes `WaveReady { ready_batches, cohort_end }`. An idle flusher may begin flushing
   `ready_batches` without waiting for the remaining waves of the same cohort **only while** its
@@ -475,9 +515,21 @@ insert of 2.9 to 3.3 ms at p50.
 The store's tests: a batch committed during a flush and one the busy writer had not yet taken are
 made durable by one flush, the next (`a_batch_handed_before_a_flush_begins_is_made_durable_by_it`);
 a sender told durable that sends nothing more holds no flush
-(`a_sender_told_durable_that_sends_nothing_more_holds_no_flush`); a wave-split early flush stays
-within its frozen cohort and never bypasses batches handed after a FIFO `Store::run` or after the
-split began (`w4a5_r2_wave_early_flush_honors_decision_14_for_post_run_unrelated_batch`,
+(`a_sender_told_durable_that_sends_nothing_more_holds_no_flush`); under fsync-bound timing
+(`apply_dur <= flush_dur`), single-handle serialized WALs (`Engine::flush_concurrency() == 1` or
+`flushers == 1`) commit a queued backlog in one wave and one flush and coalesce intra-flush
+arrivals (`w4a5_adaptive_wave_split_overlaps_apply_with_in_flight_flush_and_caps_plain_vs_settled`,
+`w4a5_r2_real_wal_settled_flusher_caps_sync_slots_to_single_handle`,
+`w4a5_fix_a_r2_single_slot_fsync_bound_stays_one_wave_and_coalesces_arrivals`,
+`w4a5_fix_a_r2_zero_flush_dur_keeps_single_wave_and_preserves_coalescing`); under CPU-apply-bound
+timing (`apply_dur > flush_dur`), a single-handle WAL double-buffers into `k = 2` waves and starts
+Wave 3's `apply` immediately during Wave 2's in-flight flush without sleeping in `should_coalesce`
+(`w4a5_fix_a_r2_single_slot_apply_bound_splits_two_waves_and_overlaps_wave3_apply`), and preserves
+2-wave overlap across 1-batch post-flush races, `F < A <= 2F` half-waves, and `Flusher::Plain`
+wakeups (`w4a5_fix_a_r3_single_batch_race_and_half_wave_preserve_two_wave_overlap`); a wave-split
+early flush stays within its frozen cohort and never bypasses batches handed after a FIFO
+`Store::run` or after the split began
+(`w4a5_r2_wave_early_flush_honors_decision_14_for_post_run_unrelated_batch`,
 `w4a5_r3_wave_replanning_freezes_cohort_boundary_for_decision_14`).
 
 **Falsified by.** Writers that settle into two groups under it (rows a flush near half the writers
@@ -934,11 +986,14 @@ of: a commit takes whole batches, in order, and ends before the next once the pa
 and as many again as the last batch wrote, would pass the point where the cache spills written pages
 into the log (90% of it); the rest go into the next commit at once (`Engine::apply_batches`,
 `Db::transaction_while_room`). The first batch always goes in, however large. Decision 10's historical 512-row default is
-superseded by `Config::default().commit_rows == usize::MAX` plus adaptive wave-split overlap, so
-under the default configuration this cache boundary (`Engine::apply_batches`,
-`Db::transaction_while_room`) is what bounds each transaction's pages, while an explicit
-`Config::commit_rows` (`0` for one whole batch at a time; `N > 0` never combining another batch past
-`N`, preserving the single oversized-batch exception) still applies when configured. Each accepted
+superseded by `Config::default().commit_rows == usize::MAX` plus adaptive wave-split overlap (which
+commits the full backlog in one wave on single-handle fsync-bound WALs where `apply_dur <=
+flush_dur`, double-buffers into `k = 2` waves when `apply_dur > flush_dur`, and scales up to
+`available_flush_slots` when `>= 2` independent physical sync slots are idle), so under the default
+configuration this cache boundary (`Engine::apply_batches`, `Db::transaction_while_room`) is what
+bounds each transaction's pages, while an explicit `Config::commit_rows` (`0` for one whole batch
+at a time; `N > 0` never combining another batch past `N`, preserving the single oversized-batch
+exception) still applies when configured. Each accepted
 prefix is published immediately (settling keys, dropping queue charges, and waking waiters before
 the next prefix runs), and after any partial prefix the next offered slice is bounded by amortized
 doubling (`2 * n`) so boundary work stays linear in the burst size.

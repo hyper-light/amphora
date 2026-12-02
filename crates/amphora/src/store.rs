@@ -112,11 +112,19 @@ pub trait Engine: Send + 'static {
     /// serializing on one file handle (default: `1`, matching a single WAL handle whose physical
     /// syncs serialize under one `WriteBackFile` mutex).
     ///
-    /// Adaptive wave-split overlap caps usable sync slots at
-    /// `min(config.flushers, engine.flush_concurrency())` (at least `1` when a flusher is
-    /// present), independently of whether durability settles inline ([`Engine::flusher`]) or via
-    /// callback ([`Engine::settled_flusher`]). Engines backed by independent sync targets override
-    /// this to report their real physical sync concurrency.
+    /// Adaptive wave-split overlap sizes waves from live measured `(apply_dur, flush_dur)` and
+    /// `available_flush_slots = min(config.flushers, engine.flush_concurrency()).saturating_sub(active_flushers)`:
+    /// - When `apply_dur > flush_dur` (CPU-apply-bound) and `available_flush_slots >= 1`: `k = 2`
+    ///   (2-wave double-buffered ping-pong, overlapping Wave 2's apply with Wave 1's flush;
+    ///   `N / max(A, 2F) > N / (A + F) <=> A > F`).
+    /// - When `apply_dur <= flush_dur` (fsync-bound): `k = 1` if `available_flush_slots <= 1`
+    ///   (never split an fsync-bound backlog into two serial syncs on one slot), and
+    ///   `min(floor(flush_dur / apply_dur) + 1, available_flush_slots)` when `>= 2` independent
+    ///   physical sync targets are idle.
+    ///
+    /// Engines backed by `>= 2` independent physical sync targets override this to report their
+    /// real sync concurrency, independently of whether durability settles inline
+    /// ([`Engine::flusher`]) or via callback ([`Engine::settled_flusher`]).
     fn flush_concurrency(&self) -> usize {
         1
     }
@@ -338,10 +346,12 @@ pub enum ForReaders {
 pub struct Config {
     /// Hard ceiling on rows committed together, however many more wait (`usize::MAX` by default:
     /// no arbitrary row cap; adaptive wave-split overlap sizes waves from live apply vs. flush
-    /// durations without ever splitting a single `put` batch). Explicit `0` commits one whole batch
-    /// at a time; explicit `N > 0` never combines another batch whose rows would push the commit
-    /// past `N` (a single batch of more than `N` rows still commits whole on its own). A commit of
-    /// fewer rows still ends where its engine's commit is full (decision 23).
+    /// durations and idle sync slots — `k = 1` on single-handle fsync-bound WALs, `k = 2`
+    /// double-buffered ping-pong when `apply_dur > flush_dur`, and multi-wave overlap when `>= 2`
+    /// physical sync slots are idle — without ever splitting a single `put` batch). Explicit `0`
+    /// commits one whole batch at a time; explicit `N > 0` never combines another batch whose rows
+    /// would push the commit past `N` (a single batch of more than `N` rows still commits whole on
+    /// its own). A commit of fewer rows still ends where its engine's commit is full (decision 23).
     pub commit_rows: usize,
     /// Reading connections, at most. Honored verbatim by [`Store::start`] and [`Store::start_with`]
     /// for the life of the store (preserved across [`ForReaders::Release`] and
@@ -1217,38 +1227,54 @@ fn flusher<E: Engine>(
         };
         exit_guard.begin_flush();
         let began = Instant::now();
-        let flushed = match flush {
+        match flush {
             Flusher::Plain(flush) => {
                 let flushed = flush();
-                sends.flush_settled(target, &flushed);
-                flushed
+                if flushed.is_ok() {
+                    let elapsed = began.elapsed();
+                    exit_guard.end_flush(if has_timed_commit {
+                        Some(elapsed)
+                    } else {
+                        None
+                    });
+                    meter.flushed(elapsed);
+                    sends.flush_settled(target, &flushed);
+                } else {
+                    sends.flush_settled(target, &flushed);
+                    // A flush that failed is the last.
+                    if !sends.disk_failed.load(Ordering::SeqCst) {
+                        sends.disk_failed();
+                    }
+                    wake.notify_disk_failed();
+                    return;
+                }
             }
             Flusher::Settled(flush) => {
                 let told = Arc::clone(sends);
                 let wake_cb = Arc::clone(wake);
-                flush(Box::new(move |settled| {
+                let flushed = flush(Box::new(move |settled| {
                     told.flush_settled(target, &settled);
                     if settled.is_err() {
                         wake_cb.notify_disk_failed();
                     }
-                }))
+                }));
+                // A flush that failed is the last.
+                if flushed.is_err() {
+                    if !sends.disk_failed.load(Ordering::SeqCst) {
+                        sends.disk_failed();
+                    }
+                    wake.notify_disk_failed();
+                    return;
+                }
+                let elapsed = began.elapsed();
+                exit_guard.end_flush(if has_timed_commit {
+                    Some(elapsed)
+                } else {
+                    None
+                });
+                meter.flushed(elapsed);
             }
-        };
-        // A flush that failed is the last.
-        if flushed.is_err() {
-            if !sends.disk_failed.load(Ordering::SeqCst) {
-                sends.disk_failed();
-            }
-            wake.notify_disk_failed();
-            return;
         }
-        let elapsed = began.elapsed();
-        exit_guard.end_flush(if has_timed_commit {
-            Some(elapsed)
-        } else {
-            None
-        });
-        meter.flushed(elapsed);
     }
 }
 
@@ -1697,6 +1723,129 @@ enum InboxState {
     Stopped,
 }
 
+/// Measured apply timing of a multi-batch cohort (`batches >= 2`, so `batches - 1 >= 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CohortSample {
+    dur: Duration,
+    batches: usize,
+}
+
+/// Running timing accumulator across waves of an active `WavePlan::Overlap` cohort.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CohortInFlight {
+    #[default]
+    Idle,
+    Active {
+        dur: Duration,
+        batches: usize,
+    },
+}
+
+/// Exact `floor((a * b) / d)` for `a: u128` and `b, d: usize`, saturating at `u128::MAX` only when
+/// the mathematical result exceeds `u128::MAX` (`a % d < d <= u64::MAX` and `b <= u64::MAX`
+/// guarantee `(a % d) * b < u128::MAX`).
+fn mul_div_u128(a: u128, b: usize, d: usize) -> u128 {
+    let d_u128 = u128::try_from(d).unwrap_or(u128::MAX);
+    let b_u128 = u128::try_from(b).unwrap_or(u128::MAX);
+    let Some(q) = a.checked_div(d_u128) else {
+        return 0;
+    };
+    let r = a.checked_rem(d_u128).unwrap_or(0);
+    let rem_term = r.saturating_mul(b_u128).checked_div(d_u128).unwrap_or(0);
+    q.saturating_mul(b_u128).saturating_add(rem_term)
+}
+
+fn duration_from_nanos_saturating(nanos: u128) -> Duration {
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    let secs = nanos.checked_div(NANOS_PER_SEC).unwrap_or(0);
+    let subsec_nanos = nanos.checked_rem(NANOS_PER_SEC).unwrap_or(0);
+    match u64::try_from(secs) {
+        Ok(secs) => Duration::new(secs, u32::try_from(subsec_nanos).unwrap_or(0)),
+        Err(_) => Duration::MAX,
+    }
+}
+
+/// Writer-owned apply-time model separating single-batch turns from full multi-batch cohorts
+/// (summed across all waves of a `WavePlan::Overlap` split), with a zero-constant 2-point affine
+/// backlog predictor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ApplyTiming {
+    single_dur: Duration,
+    cohort: Option<CohortSample>,
+    in_flight: CohortInFlight,
+}
+
+impl ApplyTiming {
+    fn record_turn(&mut self, batches_committed: usize, dur: Duration, continues_cohort: bool) {
+        if matches!(self.in_flight, CohortInFlight::Active { .. }) || continues_cohort {
+            if batches_committed > 0 {
+                self.in_flight = match self.in_flight {
+                    CohortInFlight::Idle => CohortInFlight::Active {
+                        dur,
+                        batches: batches_committed,
+                    },
+                    CohortInFlight::Active {
+                        dur: acc_dur,
+                        batches: acc_batches,
+                    } => CohortInFlight::Active {
+                        dur: acc_dur.saturating_add(dur),
+                        batches: acc_batches.saturating_add(batches_committed),
+                    },
+                };
+            }
+            if !continues_cohort {
+                self.finish_in_flight();
+            }
+        } else if batches_committed >= 2 {
+            self.cohort = Some(CohortSample {
+                dur,
+                batches: batches_committed,
+            });
+        } else if batches_committed == 1 {
+            self.single_dur = dur;
+        }
+    }
+
+    fn finish_in_flight(&mut self) {
+        let active = std::mem::take(&mut self.in_flight);
+        if let CohortInFlight::Active { dur, batches } = active {
+            if batches >= 2 {
+                self.cohort = Some(CohortSample { dur, batches });
+            } else if batches == 1 {
+                self.single_dur = dur;
+            }
+        }
+    }
+
+    fn predict_cohort_apply(&self, queued_batches: usize) -> Duration {
+        if queued_batches == 0 {
+            return Duration::ZERO;
+        }
+        let Some(cohort) = self.cohort else {
+            return self.single_dur;
+        };
+        if !self.single_dur.is_zero() {
+            let d1 = self.single_dur.as_nanos();
+            let dm = cohort.dur.as_nanos();
+            if dm <= d1 {
+                return cohort.dur;
+            }
+            let delta = dm.saturating_sub(d1);
+            let nm_minus_1 = cohort.batches.saturating_sub(1);
+            let q_minus_1 = queued_batches.saturating_sub(1);
+            let est_ns = d1.saturating_add(mul_div_u128(delta, q_minus_1, nm_minus_1));
+            duration_from_nanos_saturating(est_ns)
+        } else {
+            let est_ns = mul_div_u128(cohort.dur.as_nanos(), queued_batches, cohort.batches);
+            duration_from_nanos_saturating(est_ns)
+        }
+    }
+
+    fn regime_apply_dur(&self) -> Duration {
+        self.cohort.map_or(self.single_dur, |c| c.dur)
+    }
+}
+
 /// Adaptive wave-split overlap state owned exclusively by the single writer thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum WavePlan {
@@ -1712,14 +1861,22 @@ enum WavePlan {
     },
 }
 
-/// Target number of waves for a queued backlog, derived solely from live measured `(apply_dur,
-/// flush_dur)` and usable backend sync slots (zero picked constants, zero EWMA alpha):
-/// - `1` when no physical sync slot is available, either duration is unmeasured (`0`), or
-///   `apply_dur >= flush_dur` (CPU apply bound: preserve maximum group-commit batching).
-/// - Otherwise `floor(flush_dur / apply_dur) + 1`, capped at `available_flush_slots + 1` where
-///   `available_flush_slots = min(total_flushers, flush_concurrency).saturating_sub(active_flushers)`
-///   (`<= 2` waves for a single-handle WAL with `flush_concurrency == 1`, scaling higher only when
-///   an engine explicitly advertises `Engine::flush_concurrency() > 1` with `total_flushers > 1`).
+/// Target number of waves for a queued backlog, derived solely from the closed-form apply/flush
+/// queueing law over live measured `(apply_dur, flush_dur)` and idle physical sync slots (zero
+/// picked constants, zero EWMA alpha):
+/// - `1` when no physical sync slot is idle
+///   (`available_flush_slots = min(total_flushers, flush_concurrency).saturating_sub(active_flushers) == 0`),
+///   `total_flushers == 0`, `flush_concurrency == 0`, or either duration is unmeasured (`0`).
+/// - When `apply_dur > flush_dur` (`A > F`, CPU-apply-bound) and `available_flush_slots >= 1`:
+///   returns `2` (2-wave double-buffered ping-pong: `N / max(A, 2F) > N / (A + F) <=> A > F`, and
+///   under Decision 14's cohort fence `N / max(A, A/2 + 3F/2) > N / (A + F) <=> A > F`). Once the
+///   single slot is busy (`active_flushers >= sync_slots`), subsequent turns see
+///   `available_flush_slots == 0` -> `1` and drain returning cohorts intact without over-splitting.
+/// - When `apply_dur <= flush_dur` (`A <= F`, fsync-bound):
+///   - `1` when `available_flush_slots <= 1` (never split an fsync-bound backlog into two serial
+///     fsyncs on a single slot; Decision 14).
+///   - `floor(flush_dur / apply_dur) + 1`, clamped to `available_flush_slots`, when
+///     `available_flush_slots >= 2` (overlap across independent physical sync targets).
 fn adaptive_wave_count(
     apply_dur: Duration,
     flush_dur: Duration,
@@ -1727,12 +1884,7 @@ fn adaptive_wave_count(
     active_flushers: usize,
     flush_concurrency: usize,
 ) -> usize {
-    if total_flushers == 0
-        || flush_concurrency == 0
-        || apply_dur.is_zero()
-        || flush_dur.is_zero()
-        || apply_dur >= flush_dur
-    {
+    if total_flushers == 0 || flush_concurrency == 0 || apply_dur.is_zero() || flush_dur.is_zero() {
         return 1;
     }
     let sync_slots = total_flushers.min(flush_concurrency);
@@ -1740,14 +1892,19 @@ fn adaptive_wave_count(
     if available_flush_slots == 0 {
         return 1;
     }
-    let k_max = available_flush_slots.saturating_add(1);
+    if apply_dur > flush_dur {
+        return 2;
+    }
+    if available_flush_slots <= 1 {
+        return 1;
+    }
     let Some(ratio) = flush_dur.as_nanos().checked_div(apply_dur.as_nanos()) else {
         return 1;
     };
     usize::try_from(ratio)
         .unwrap_or(usize::MAX)
         .saturating_add(1)
-        .clamp(1, k_max)
+        .clamp(1, available_flush_slots)
 }
 
 /// Whole `Msg::Rows` messages to drain into the next wave (`ceil(queued_msgs / waves)`, clamped to
@@ -1862,13 +2019,17 @@ impl<E: Engine> WriterInbox<E> {
         )
     }
 
-    /// Coalesce `pending` rows only while all 6 conditions hold:
+    /// Coalesce `pending` rows only while all 7 conditions hold:
     /// 1. `!pending.is_empty() && pending.len() < commit_rows`
     /// 2. `msgs.is_empty() && state == InboxState::Open` (no `Msg::Run` waiting, not stopping)
     /// 3. `total_flushers > 0 && active_flushers >= total_flushers`
-    /// 4. `!reader_waiting` (`reader_wait_all == 0` and no key in `batches` is in `reader_wait_keys`)
-    /// 5. `!budget_pressure || pending_queue_bytes == 0`
-    /// 6. `!disk_failed && !restart_requested`
+    /// 4. `last_flush_dur.is_zero() || apply_dur <= last_flush_dur` (fsync-bound or unmeasured;
+    ///    when the current regime's cohort apply time exceeds `last_flush_dur`, applying
+    ///    immediately overlaps CPU work with the in-flight flush, and switches back to coalescing
+    ///    as soon as a multi-batch cohort commits in `<= last_flush_dur`)
+    /// 5. `!reader_waiting` (`reader_wait_all == 0` and no key in `batches` is in `reader_wait_keys`)
+    /// 6. `!budget_pressure || pending_queue_bytes == 0`
+    /// 7. `!disk_failed && !restart_requested`
     fn should_coalesce(
         &self,
         pending_len: usize,
@@ -1876,6 +2037,7 @@ impl<E: Engine> WriterInbox<E> {
         reader_waiting: bool,
         budget_pressure: bool,
         restart_requested: bool,
+        apply_dur: Duration,
     ) -> bool {
         if pending_len == 0 || pending_len >= commit_rows {
             return false;
@@ -1884,6 +2046,9 @@ impl<E: Engine> WriterInbox<E> {
             return false;
         }
         if self.total_flushers == 0 || self.active_flushers < self.total_flushers {
+            return false;
+        }
+        if !self.last_flush_dur.is_zero() && apply_dur > self.last_flush_dur {
             return false;
         }
         if reader_waiting {
@@ -1944,7 +2109,7 @@ struct WriterState {
     commits: u64,
     committed_budget_gen: u64,
     idle: Duration,
-    last_apply_dur: Duration,
+    apply_timing: ApplyTiming,
     wave_plan: WavePlan,
 }
 
@@ -2207,17 +2372,23 @@ impl<E: Engine> WriterWake<E> {
                             (None, 0, 0)
                         }
                         WavePlan::Idle if !no_split_barrier => {
-                            let waves = adaptive_wave_count(
-                                state.last_apply_dur,
-                                inbox.last_flush_dur,
-                                inbox.total_flushers,
-                                inbox.active_flushers,
-                                inbox.flush_concurrency,
-                            );
                             let queued = inbox.msgs.len();
-                            if waves > 1 && queued >= 2 {
-                                let (take, next_rem) = wave_slice(queued, waves);
-                                (Some(take), next_rem, queued)
+                            if queued >= 2 {
+                                let predicted_apply =
+                                    state.apply_timing.predict_cohort_apply(queued);
+                                let waves = adaptive_wave_count(
+                                    predicted_apply,
+                                    inbox.last_flush_dur,
+                                    inbox.total_flushers,
+                                    inbox.active_flushers,
+                                    inbox.flush_concurrency,
+                                );
+                                if waves > 1 {
+                                    let (take, next_rem) = wave_slice(queued, waves);
+                                    (Some(take), next_rem, queued)
+                                } else {
+                                    (None, 0, 0)
+                                }
                             } else {
                                 (None, 0, 0)
                             }
@@ -2377,6 +2548,7 @@ impl<E: Engine> WriterWake<E> {
                     reader_waiting,
                     budget_pressure,
                     restart_requested,
+                    state.apply_timing.regime_apply_dur(),
                 ) {
                     #[cfg(test)]
                     self.coalescing.notify_all();
@@ -3122,15 +3294,17 @@ fn compact_deque<T>(deque: &mut VecDeque<T>) {
 
 struct CommitOutcome {
     committed: bool,
+    batches_committed: usize,
     apply_dur: Option<Duration>,
     restart_refused: bool,
 }
 
 /// The writer: drains incoming rows, splits queued backlogs into adaptive waves to overlap
-/// `apply` with in-flight flushes when disk-sync bound, and coalesces arrivals while all flushers
-/// are busy syncing (woken immediately by new rows, a flusher finishing, a waiting reader, budget
-/// pressure, disk failure, log restart, or shutdown — zero timers, zero polling). A job commits
-/// everything queued before it first; a commit that fails is tried again batch by batch.
+/// `apply` with in-flight flushes under the closed-form apply/flush queueing dual, and coalesces
+/// arrivals while all flushers are busy syncing in fsync-bound regimes (woken immediately by new
+/// rows, a flusher finishing, a waiting reader, budget pressure, disk failure, log restart, or
+/// shutdown — zero timers, zero polling). A job commits everything queued before it first; a
+/// commit that fails is tried again batch by batch.
 fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
     env.wake.set_writer_thread(std::thread::current().id());
     let mut guard = WriterGuard::new(&env);
@@ -3138,7 +3312,7 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
         commits: 0,
         committed_budget_gen: 0,
         idle: env.config.idle_every,
-        last_apply_dur: Duration::ZERO,
+        apply_timing: ApplyTiming::default(),
         wave_plan: WavePlan::Idle,
     };
     let commit = |engine: &mut E,
@@ -3151,12 +3325,14 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
         if turn.batches.is_empty() {
             return CommitOutcome {
                 committed: false,
+                batches_committed: 0,
                 apply_dur: None,
                 restart_refused: false,
             };
         }
         let apply_began = Instant::now();
         let commits_before = *commits;
+        let mut batches_committed = 0usize;
         let mut restart_elapsed = Duration::ZERO;
         let mut restart_refused = false;
         // A commit made: counted, its watchers told; its number, for its batches' fates.
@@ -3276,6 +3452,7 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                     let n = n.min(offer);
                     if n > 0 {
                         let commit = made(commits, written, began);
+                        batches_committed = batches_committed.saturating_add(n);
                         if n < offer || offer_limit.is_some() {
                             offer_limit = Some(n.saturating_mul(2).max(1));
                         }
@@ -3317,6 +3494,7 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                 let (publish_state, timed_delta) = match engine.apply(rows) {
                     Ok(written) => {
                         let commit = made(commits, written, began);
+                        batches_committed = batches_committed.saturating_add(1);
                         (PublishState::Committed(commit), u64::from(record_timing))
                     }
                     Err(e) => {
@@ -3342,10 +3520,12 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
             }
         }
         let committed_delta = commits.saturating_sub(commits_before);
-        let apply_dur = (committed_delta > 0 && record_timing)
+        let committed = committed_delta > 0 && batches_committed > 0;
+        let apply_dur = (committed && record_timing)
             .then(|| apply_began.elapsed().saturating_sub(restart_elapsed));
         CommitOutcome {
-            committed: committed_delta > 0,
+            committed,
+            batches_committed,
             apply_dur,
             restart_refused,
         }
@@ -3369,15 +3549,23 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                     wave_remaining,
                     true,
                 );
-                if let Some(dur) = outcome.apply_dur {
-                    state.last_apply_dur = dur;
-                }
-                state.committed_budget_gen = budget_gen;
-                state.wave_plan = if outcome.committed {
+                let next_wave_plan = if outcome.committed {
                     next_plan
                 } else {
                     WavePlan::Idle
                 };
+                let continues_cohort = matches!(next_wave_plan, WavePlan::Overlap { .. });
+                if let Some(dur) = outcome.apply_dur {
+                    state.apply_timing.record_turn(
+                        outcome.batches_committed,
+                        dur,
+                        continues_cohort,
+                    );
+                } else if !continues_cohort {
+                    state.apply_timing.finish_in_flight();
+                }
+                state.committed_budget_gen = budget_gen;
+                state.wave_plan = next_wave_plan;
                 if !outcome.restart_refused {
                     let _ = env.readers.restart_if_asked(|| engine.restart_log());
                 }
@@ -3397,7 +3585,11 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                     true,
                 );
                 if let Some(dur) = outcome.apply_dur {
-                    state.last_apply_dur = dur;
+                    state
+                        .apply_timing
+                        .record_turn(outcome.batches_committed, dur, false);
+                } else {
+                    state.apply_timing.finish_in_flight();
                 }
                 if let Some(budget_gen) = commit_budget_gen {
                     state.committed_budget_gen = budget_gen;
@@ -3412,6 +3604,7 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                 env.meter.ran();
             }
             WriterTurn::Idle { .. } => {
+                state.apply_timing.finish_in_flight();
                 state.wave_plan = WavePlan::Idle;
                 let _ = env.readers.restart_if_asked(|| engine.restart_log());
             }
@@ -5708,9 +5901,11 @@ mod tests {
         });
     }
 
-    /// W4-A5 (`no-picked-constants`): verifies `Config::default().commit_rows == usize::MAX`,
-    /// `adaptive_wave_count` across unmeasured/apply-bound/single-handle/multi-handle/busy/overflow
-    /// regimes, `wave_slice` balanced whole-message partitioning, and `next_batch_fits`.
+    /// W4-A5 / Fix-A R2 (`no-picked-constants`): verifies `Config::default().commit_rows ==
+    /// usize::MAX`, `adaptive_wave_count` across the exact closed-form 2-regime law (`apply >
+    /// flush` double-buffered `k = 2` vs `apply <= flush` single-slot `k = 1` / multi-slot
+    /// `floor(f/a)+1`, plus unmeasured/zero-slot/overflow guards), `wave_slice`, and
+    /// `next_batch_fits`.
     #[test]
     fn w4a5_unit_adaptive_wave_count_and_wave_slice_cover_all_regimes_without_constants() {
         assert_eq!(Config::default().commit_rows, usize::MAX);
@@ -5719,27 +5914,64 @@ mod tests {
         // Unmeasured, no flushers, or zero flush_concurrency -> k = 1.
         assert_eq!(adaptive_wave_count(Duration::ZERO, ms(10), 1, 0, 1), 1);
         assert_eq!(adaptive_wave_count(ms(1), Duration::ZERO, 1, 0, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(10), Duration::ZERO, 1, 0, 1), 1);
         assert_eq!(adaptive_wave_count(ms(1), ms(10), 0, 0, 1), 1);
         assert_eq!(adaptive_wave_count(ms(1), ms(10), 0, 0, 3), 1);
+        assert_eq!(adaptive_wave_count(ms(10), ms(1), 0, 0, 1), 1);
         assert_eq!(adaptive_wave_count(ms(1), ms(10), 3, 0, 0), 1);
+        assert_eq!(adaptive_wave_count(ms(10), ms(1), 3, 0, 0), 1);
 
-        // CPU apply-bound (`apply_dur >= flush_dur`) -> k = 1.
-        assert_eq!(adaptive_wave_count(ms(10), ms(10), 2, 0, 2), 1);
-        assert_eq!(adaptive_wave_count(ms(12), ms(10), 2, 0, 2), 1);
-        assert_eq!(adaptive_wave_count(ms(12), ms(10), 1, 0, 1), 1);
+        // CPU apply-bound (`apply_dur > flush_dur`, A > F): 2-wave double-buffered ping-pong
+        // whenever `available_flush_slots >= 1`, returning 1 once all physical sync slots are busy
+        // (`available_flush_slots == 0`) so returning half-cohorts drain intact.
+        assert_eq!(adaptive_wave_count(ms(35), ms(4), 1, 0, 1), 2);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 1, 0, 1), 2);
+        assert_eq!(
+            adaptive_wave_count(
+                Duration::from_nanos(10_001),
+                Duration::from_nanos(10_000),
+                1,
+                0,
+                1
+            ),
+            2
+        );
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 2, 0, 1), 2);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 1, 0, 3), 2);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 2, 0, 2), 2);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 2, 1, 2), 2);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 3, 0, 3), 2);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 3, 2, 3), 2);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 1, 1, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 2, 1, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 1, 1, 3), 1);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 2, 2, 2), 1);
+        assert_eq!(adaptive_wave_count(ms(12), ms(10), 3, 3, 3), 1);
 
-        // Single-handle serialized sync (`flush_concurrency = 1`): capped at 2 when idle, 1 when
-        // busy, even if `total_flushers > 1` or `Engine::settled_flusher()` is used.
-        assert_eq!(adaptive_wave_count(ms(1), ms(2), 1, 0, 1), 2);
-        assert_eq!(adaptive_wave_count(ms(2), ms(3), 1, 0, 1), 2);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, 1), 2);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 4, 0, 1), 2);
+        // Exact boundary (`apply_dur == flush_dur`, A <= F): `1` on a single slot (max(A, 2F) ==
+        // A + F yields no throughput gain for a 2nd serial fsync), `2` on >= 2 independent slots.
+        assert_eq!(adaptive_wave_count(ms(10), ms(10), 1, 0, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(10), ms(10), 2, 0, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(10), ms(10), 1, 0, 2), 1);
+        assert_eq!(adaptive_wave_count(ms(10), ms(10), 2, 1, 2), 1);
+        assert_eq!(adaptive_wave_count(ms(10), ms(10), 2, 0, 2), 2);
+        assert_eq!(adaptive_wave_count(ms(10), ms(10), 3, 0, 3), 2);
+
+        // Fsync-bound (`apply_dur < flush_dur`) on a single-handle serialized WAL
+        // (`flush_concurrency == 1`) or single flusher (`total_flushers == 1`): ALWAYS returns 1
+        // so an fsync-bound backlog never splits into two serial fsyncs.
+        assert_eq!(adaptive_wave_count(ms(1), ms(2), 1, 0, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(2), ms(3), 1, 0, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 4, 0, 1), 1);
         assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 1, 1), 1);
         assert_eq!(adaptive_wave_count(ms(1), ms(100), 1, 1, 1), 1);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 1, 0, 3), 1);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 1, 1, 3), 1);
 
-        // Multi-target backend (`flush_concurrency > 1`): scales with live ratio up to
-        // `min(total_flushers, flush_concurrency).saturating_sub(active_flushers) + 1`.
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 1, 0, 3), 2);
+        // Fsync-bound multi-target backend (`total_flushers >= 2, flush_concurrency >= 2`): scales
+        // as `floor(flush_dur / apply_dur) + 1`, clamped to `available_flush_slots` (returning 1
+        // whenever `available_flush_slots <= 1`).
         assert_eq!(
             adaptive_wave_count(
                 Duration::from_micros(1_000),
@@ -5760,16 +5992,17 @@ mod tests {
             ),
             3
         );
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, 2), 3);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, 4), 3);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 1, 2), 2);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, 2), 2);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 0, 4), 2);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 1, 2), 1);
         assert_eq!(adaptive_wave_count(ms(1), ms(100), 2, 2, 2), 1);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 0, 3), 4);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 1, 3), 3);
-        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 0, 2), 3);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 0, 3), 3);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 1, 3), 2);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 2, 3), 1);
+        assert_eq!(adaptive_wave_count(ms(1), ms(100), 3, 0, 2), 2);
         assert_eq!(
             adaptive_wave_count(Duration::from_nanos(1), Duration::MAX, 3, 0, 3),
-            4
+            3
         );
 
         // `wave_slice`: balanced whole-message ceiling partitioning without overflow.
@@ -5797,6 +6030,188 @@ mod tests {
         assert!(next_batch_fits(2, 1, 3));
         assert!(!next_batch_fits(2, 2, 3));
         assert!(!next_batch_fits(usize::MAX, 1, usize::MAX));
+    }
+
+    /// Fix-A R2 (`no-picked-constants`): verifies `WriterInbox::should_coalesce` sleeps only when
+    /// `last_flush_dur.is_zero() || last_apply_dur <= last_flush_dur` (preserving coalescing for
+    /// unmeasured flushes and fsync-bound workloads) and returns `false` when
+    /// `!last_flush_dur.is_zero() && last_apply_dur > last_flush_dur` so apply overlaps the
+    /// in-flight flush.
+    #[test]
+    fn w4a5_fix_a_r2_unit_should_coalesce_respects_apply_vs_flush_regime() {
+        let ms = Duration::from_millis;
+        let mut inbox = WriterInbox::<Kept> {
+            total_flushers: 1,
+            active_flushers: 1,
+            flush_concurrency: 1,
+            ..WriterInbox::default()
+        };
+
+        // Unmeasured flush (`last_flush_dur == 0`): preserves coalescing even when apply > 0.
+        assert!(inbox.should_coalesce(10, usize::MAX, false, false, false, Duration::ZERO));
+        assert!(inbox.should_coalesce(10, usize::MAX, false, false, false, ms(35)));
+
+        // Measured flush (`last_flush_dur == 5 ms`): fsync-bound (`apply <= flush`) coalesces;
+        // CPU-apply-bound (`apply > flush`) returns false immediately.
+        inbox.last_flush_dur = ms(5);
+        assert!(inbox.should_coalesce(10, usize::MAX, false, false, false, Duration::ZERO));
+        assert!(inbox.should_coalesce(10, usize::MAX, false, false, false, ms(4)));
+        assert!(inbox.should_coalesce(10, usize::MAX, false, false, false, ms(5)));
+        assert!(!inbox.should_coalesce(
+            10,
+            usize::MAX,
+            false,
+            false,
+            false,
+            ms(5) + Duration::from_nanos(1),
+        ));
+        assert!(!inbox.should_coalesce(10, usize::MAX, false, false, false, ms(35)));
+
+        // Existing 6 invariants still suppress coalescing under fsync-bound timing (`1 ms <= 5 ms`).
+        assert!(!inbox.should_coalesce(0, usize::MAX, false, false, false, ms(1)));
+        assert!(!inbox.should_coalesce(10, 10, false, false, false, ms(1)));
+        assert!(!inbox.should_coalesce(10, usize::MAX, true, false, false, ms(1)));
+        assert!(!inbox.should_coalesce(10, usize::MAX, false, false, true, ms(1)));
+        inbox.pending_queue_bytes = 64;
+        assert!(!inbox.should_coalesce(10, usize::MAX, false, true, false, ms(1)));
+        inbox.pending_queue_bytes = 0;
+        assert!(inbox.should_coalesce(10, usize::MAX, false, true, false, ms(1)));
+        inbox.disk_failed = true;
+        assert!(!inbox.should_coalesce(10, usize::MAX, false, false, false, ms(1)));
+        inbox.disk_failed = false;
+        inbox.active_flushers = 0;
+        assert!(!inbox.should_coalesce(10, usize::MAX, false, false, false, ms(1)));
+    }
+
+    /// Fix-A R2 (`tests-assert-behaviour`): on a single-slot apply-bound store (`apply > flush`
+    /// -> `k = 2`), an untimed 1-row `reader_wait` commit with instant apply and slow flush (80 ms)
+    /// must NOT poison adaptive timing into `k = 1` (verified deterministically by awaiting
+    /// `reader_wait_keys` registration before releasing the writer).
+    #[test]
+    fn w4a5_fix_a_r2_unit_one_row_ryw_does_not_poison_apply_bound_timing() {
+        struct TimedEngine {
+            sizes: Arc<Mutex<Vec<usize>>>,
+            flush_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Engine for TimedEngine {
+            type Row = String;
+            type Reader = ();
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(_: &String) -> usize {
+                0
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                let idx = {
+                    let mut s = self.sizes.lock().unwrap();
+                    s.push(rows.len());
+                    s.len()
+                };
+                if idx == 1 {
+                    let began = Instant::now();
+                    while began.elapsed() < Duration::from_millis(25) {
+                        std::thread::park_timeout(Duration::from_millis(1));
+                    }
+                }
+                Ok(rows.len())
+            }
+            fn flusher(&self) -> Option<Flush> {
+                let fc = Arc::clone(&self.flush_calls);
+                Some(Box::new(move || {
+                    let id = fc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if id == 2 {
+                        let began = Instant::now();
+                        while began.elapsed() < Duration::from_millis(80) {
+                            std::thread::park_timeout(Duration::from_millis(2));
+                        }
+                    }
+                    Ok(())
+                }))
+            }
+        }
+
+        let far = Instant::now() + Duration::from_secs(10);
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let flush_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = Store::start(
+            TimedEngine {
+                sizes: Arc::clone(&sizes),
+                flush_calls,
+            },
+            Config {
+                flushers: 1,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        // Warmup: apply (~25 ms) >> flush (~0 ms) -> apply-bound (`k = 2`).
+        let warm = store.put(vec!["w1".to_owned(), "w2".to_owned()]).unwrap();
+        store.durable(&warm, far).unwrap();
+        store.sync(far).unwrap();
+        while store.counters().flushes < 1 {
+            std::thread::yield_now();
+        }
+
+        // Hold writer so `committed(Some("ryw"))` registers `reader_wait_keys` deterministically
+        // before the writer pops the 1-row `ryw` batch (`record_timing == false`).
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let busy = store.clone();
+        let job = std::thread::spawn(move || {
+            busy.run(far, move |_| {
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        held_rx.recv().unwrap();
+        let ryw = store.put(vec!["ryw".to_owned()]).unwrap();
+        let s_ryw = store.clone();
+        let reader = std::thread::spawn(move || s_ryw.committed(Some("ryw"), far));
+        while !locked(&store.wake.inbox)
+            .reader_wait_keys
+            .contains_key("ryw")
+        {
+            std::thread::yield_now();
+        }
+        go_tx.send(()).unwrap();
+        job.join().unwrap().unwrap();
+        reader.join().unwrap().unwrap();
+        store.durable(&ryw, far).unwrap();
+        store.sync(far).unwrap();
+        while store.counters().flushes < 2 {
+            std::thread::yield_now();
+        }
+
+        // Post-RYW backlog of 10 batches MUST still split into `[5, 5]` (`k = 2`).
+        let (held_tx2, held_rx2) = mpsc::channel::<()>();
+        let (go_tx2, go_rx2) = mpsc::channel::<()>();
+        let busy2 = store.clone();
+        let job2 = std::thread::spawn(move || {
+            busy2.run(far, move |_| {
+                held_tx2.send(()).unwrap();
+                go_rx2.recv().unwrap();
+                Ok(())
+            })
+        });
+        held_rx2.recv().unwrap();
+        let mut last = None;
+        for i in 0..10 {
+            last = Some(store.put(vec![format!("p{i}")]).unwrap());
+        }
+        go_tx2.send(()).unwrap();
+        job2.join().unwrap().unwrap();
+        store.durable(last.as_ref().unwrap(), far).unwrap();
+        store.sync(far).unwrap();
+
+        let post: Vec<usize> = sizes.lock().unwrap()[2..].to_vec();
+        assert_eq!(
+            post,
+            vec![5, 5],
+            "untimed 1-row RYW commit with slow flush must not poison apply-bound single-slot timing out of k = 2"
+        );
     }
 
     /// W4-A5 R2 P2 #3 & #6 + coalescing race (`data-structures-first`, `minimize-state-stores`):
@@ -5933,28 +6348,57 @@ mod tests {
         }
 
         // 3. Writes pushed while all flushers are busy stay one commit even if the flush ends
-        //    before the writer moves them from `msgs` into `pending`.
+        //    before the writer moves them from `msgs` into `pending` (tested on a 2-slot backend
+        //    where `adaptive_wave_count` would otherwise split into 2 waves).
         {
+            struct MultiSlotEngine {
+                sizes: Arc<Mutex<Vec<usize>>>,
+                rows: Arc<Mutex<usize>>,
+                flush_calls: Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl Engine for MultiSlotEngine {
+                type Row = String;
+                type Reader = ();
+                fn key(row: &String) -> &str {
+                    row.as_str()
+                }
+                fn row_bytes(_: &String) -> usize {
+                    0
+                }
+                fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                    self.sizes.lock().unwrap().push(rows.len());
+                    *self.rows.lock().unwrap() += rows.len();
+                    Ok(rows.len())
+                }
+                fn flusher(&self) -> Option<Flush> {
+                    let fc = Arc::clone(&self.flush_calls);
+                    Some(Box::new(move || {
+                        if fc.fetch_add(1, Ordering::SeqCst) == 0 {
+                            let began = Instant::now();
+                            while began.elapsed() < Duration::from_millis(20) {
+                                std::thread::park_timeout(Duration::from_millis(1));
+                            }
+                        }
+                        Ok(())
+                    }))
+                }
+                fn flush_concurrency(&self) -> usize {
+                    2
+                }
+            }
             let sizes = Arc::new(Mutex::new(Vec::new()));
             let rows = Arc::new(Mutex::new(0usize));
             let flush_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let fc = Arc::clone(&flush_calls);
-            let flush: Flush = Box::new(move || {
-                if fc.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let began = Instant::now();
-                    while began.elapsed() < Duration::from_millis(20) {
-                        std::thread::park_timeout(Duration::from_millis(1));
-                    }
-                }
-                Ok(())
-            });
-            let store = Store::start_with(
-                SimpleEngine {
+            let store = Store::start(
+                MultiSlotEngine {
                     sizes: Arc::clone(&sizes),
                     rows: Arc::clone(&rows),
+                    flush_calls,
                 },
-                Config::default(),
-                Some(flush),
+                Config {
+                    flushers: 2,
+                    ..Config::default()
+                },
             )
             .unwrap();
             // Warm up flush-bound timing.
@@ -6148,29 +6592,67 @@ mod tests {
             assert_eq!(rows.lock().unwrap().len(), 22);
         }
 
-        // Subcase 2: queued `Msg::Run` barrier behind 10 `Msg::Rows` under flush-bound timing
+        // Subcase 2: queued `Msg::Run` barrier behind 10 `Msg::Rows` under flush-bound timing on a
+        // 2-slot backend (where `adaptive_wave_count` would otherwise split into 2 waves)
         // suppresses wave-splitting and commits all 10 preceding rows in one commit before running.
         {
+            struct ConcurrentCountingEngine {
+                sizes: Arc<Mutex<Vec<usize>>>,
+                rows: Arc<Mutex<Vec<String>>>,
+                flush_calls: Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl Engine for ConcurrentCountingEngine {
+                type Row = String;
+                type Reader = Arc<Mutex<Vec<String>>>;
+
+                fn key(row: &String) -> &str {
+                    row.as_str()
+                }
+                fn row_bytes(row: &String) -> usize {
+                    row.len()
+                }
+                fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                    let began = Instant::now();
+                    self.sizes.lock().unwrap().push(rows.len());
+                    self.rows.lock().unwrap().extend(rows.iter().cloned());
+                    while began.elapsed().is_zero() {
+                        std::hint::spin_loop();
+                    }
+                    Ok(rows.len())
+                }
+                fn flusher(&self) -> Option<Flush> {
+                    let fc = Arc::clone(&self.flush_calls);
+                    Some(Box::new(move || {
+                        if fc.fetch_add(1, Ordering::SeqCst) == 0 {
+                            let began = Instant::now();
+                            while began.elapsed() < Duration::from_millis(15) {
+                                std::thread::park_timeout(Duration::from_millis(1));
+                            }
+                        }
+                        Ok(())
+                    }))
+                }
+                fn flush_concurrency(&self) -> usize {
+                    2
+                }
+                fn opener(&self) -> Option<Opener<Self::Reader>> {
+                    let rows = Arc::clone(&self.rows);
+                    Some(Arc::new(move || Ok(Arc::clone(&rows))))
+                }
+            }
             let sizes = Arc::new(Mutex::new(Vec::new()));
             let rows = Arc::new(Mutex::new(Vec::new()));
             let flush_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let fc = Arc::clone(&flush_calls);
-            let flush: Flush = Box::new(move || {
-                if fc.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let began = Instant::now();
-                    while began.elapsed() < Duration::from_millis(15) {
-                        std::thread::park_timeout(Duration::from_millis(1));
-                    }
-                }
-                Ok(())
-            });
-            let store = Store::start_with(
-                CountingEngine {
+            let store = Store::start(
+                ConcurrentCountingEngine {
                     sizes: Arc::clone(&sizes),
                     rows: Arc::clone(&rows),
+                    flush_calls,
                 },
-                Config::default(),
-                Some(flush),
+                Config {
+                    flushers: 2,
+                    ..Config::default()
+                },
             )
             .unwrap();
 
@@ -6178,6 +6660,9 @@ mod tests {
             let seed = store.put(vec!["seed".to_owned()]).unwrap();
             store.durable(&seed, far).unwrap();
             store.sync(far).unwrap();
+            while store.counters().flushes < 1 {
+                std::thread::yield_now();
+            }
 
             let (held_tx, held_rx) = mpsc::channel::<()>();
             let (go_tx, go_rx) = mpsc::channel::<()>();
@@ -6331,5 +6816,295 @@ mod tests {
         compact_deque(&mut deque);
         assert!(deque.is_empty());
         assert_eq!(deque.capacity(), 0);
+    }
+
+    /// Fix-A R3 (`no-shared-writes`, `tests-assert-behaviour`): `Flusher::Plain` must complete
+    /// `exit_guard.end_flush(...)` and `meter.flushed(...)` BEFORE `sends.flush_settled(...)`
+    /// wakes `Store::durable()`. Deterministically pauses the flusher on `sends.notices` inside
+    /// `made_durable` (strictly after `sends.durable` wakes `durable()`) so any client waking from
+    /// `durable()` observes `active_flushers == 0`, recorded `last_flush_dur > 0`, incremented
+    /// `counters().flushes`, `coalesced == false` on immediate post-flush `put()`s, and a `[2, 2]`
+    /// split once the writer drains.
+    #[test]
+    fn w4a5_fix_a_r3_unit_plain_flusher_ends_flush_before_waking_durable() {
+        struct PlainOrderEngine {
+            sizes: Arc<Mutex<Vec<usize>>>,
+            flush_gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        }
+        impl Engine for PlainOrderEngine {
+            type Row = String;
+            type Reader = ();
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(_: &String) -> usize {
+                0
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                let idx = {
+                    let mut s = self.sizes.lock().unwrap();
+                    s.push(rows.len());
+                    s.len()
+                };
+                if idx == 1 {
+                    let began = Instant::now();
+                    while began.elapsed() < Duration::from_millis(25) {
+                        std::thread::park_timeout(Duration::from_millis(1));
+                    }
+                }
+                Ok(rows.len())
+            }
+            fn flusher(&self) -> Option<Flush> {
+                let gate = Arc::clone(&self.flush_gate);
+                Some(Box::new(move || {
+                    let (m, cv) = &*gate;
+                    let mut s = m.lock().unwrap();
+                    if !s.0 {
+                        s.0 = true;
+                        cv.notify_all();
+                        while !s.1 {
+                            s = cv.wait(s).unwrap();
+                        }
+                    }
+                    drop(s);
+                    let began = Instant::now();
+                    while began.elapsed() < Duration::from_millis(2) {
+                        std::thread::park_timeout(Duration::from_millis(1));
+                    }
+                    Ok(())
+                }))
+            }
+        }
+
+        let far = Instant::now() + Duration::from_secs(10);
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let flush_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let store = Store::start(
+            PlainOrderEngine {
+                sizes: Arc::clone(&sizes),
+                flush_gate: Arc::clone(&flush_gate),
+            },
+            Config {
+                flushers: 1,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        let seed = store.put(vec!["seed".to_owned()]).unwrap();
+        {
+            let (m, cv) = &*flush_gate;
+            let mut s = m.lock().unwrap();
+            while !s.0 {
+                s = cv.wait(s).unwrap();
+            }
+        }
+
+        // Hold writer so post-flush puts accumulate in `inbox.msgs` for inspection before drain.
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let busy = store.clone();
+        let job = std::thread::spawn(move || {
+            busy.run(far, move |_| {
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        held_rx.recv().unwrap();
+
+        // Pause the flusher inside `Sends::made_durable` right after `sends.durable` wakes
+        // `durable(&seed)` by holding `sends.notices` (notifier is parked in `Condvar::wait`).
+        let notices_guard = locked(&store.sends.notices);
+        {
+            let (m, cv) = &*flush_gate;
+            m.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        store.durable(&seed, far).unwrap();
+
+        let (active_after_durable, last_flush_after_durable) = {
+            let inbox = locked(&store.wake.inbox);
+            (inbox.active_flushers, inbox.last_flush_dur)
+        };
+        let flushes_after_durable = store.counters().flushes;
+
+        let mut last = None;
+        for i in 0..4 {
+            last = Some(store.put(vec![format!("post{i}")]).unwrap());
+        }
+        let coalesced_flags: Vec<bool> = locked(&store.wake.inbox)
+            .msgs
+            .iter()
+            .filter_map(|m| match m {
+                Msg::Rows { coalesced, .. } => Some(*coalesced),
+                Msg::Run(_) => None,
+            })
+            .collect();
+
+        // Release `notices_guard` before asserting so the flusher never stalls on test failure.
+        drop(notices_guard);
+        go_tx.send(()).unwrap();
+        job.join().unwrap().unwrap();
+        store.durable(last.as_ref().unwrap(), far).unwrap();
+        store.sync(far).unwrap();
+
+        assert_eq!(
+            active_after_durable, 0,
+            "Flusher::Plain must decrement active_flushers via end_flush before waking durable()"
+        );
+        assert!(
+            !last_flush_after_durable.is_zero(),
+            "Flusher::Plain must publish last_flush_dur before waking durable()"
+        );
+        assert_eq!(
+            flushes_after_durable, 1,
+            "Flusher::Plain must increment meter.flushes before waking durable()"
+        );
+        assert_eq!(
+            coalesced_flags,
+            vec![false, false, false, false],
+            "post-flush puts after durable() must not be stamped coalesced=true"
+        );
+        let post: Vec<usize> = sizes.lock().unwrap()[1..].to_vec();
+        assert_eq!(
+            post,
+            vec![2, 2],
+            "post-flush 4-batch backlog must split into [2, 2] without false coalesced suppression"
+        );
+    }
+
+    /// Fix-A R3 (`data-structures-first`, `no-implicit-states`, `no-picked-constants`): verifies
+    /// `ApplyTiming` across single-batch race immunity, half-wave `F < A <= 2F` cohort
+    /// accumulation, exact 2-point affine prediction (linear, sublinear, constant-sleep, and
+    /// proportional fallback), cold-start non-extrapolation, `finish_in_flight` abort isolation,
+    /// workload-switch recovery, and `u128`/`Duration::MAX` overflow safety.
+    #[test]
+    fn w4a5_fix_a_r3_unit_apply_timing_preserves_cohort_across_single_batch_and_half_waves() {
+        let us = Duration::from_micros;
+        let ms = Duration::from_millis;
+
+        // 1. Cold start & non-extrapolation when only `single_dur` has been observed.
+        let mut t = ApplyTiming::default();
+        assert_eq!(t.regime_apply_dur(), Duration::ZERO);
+        assert_eq!(t.predict_cohort_apply(0), Duration::ZERO);
+        assert_eq!(t.predict_cohort_apply(16), Duration::ZERO);
+
+        t.record_turn(1, us(650), false);
+        assert_eq!(t.regime_apply_dur(), us(650));
+        assert_eq!(t.predict_cohort_apply(1), us(650));
+        assert_eq!(t.predict_cohort_apply(16), us(650));
+        assert_eq!(t.predict_cohort_apply(600), us(650));
+
+        // 2. Proportional fallback when a multi-batch cohort lands before any 1-batch turn.
+        let mut prop = ApplyTiming::default();
+        prop.record_turn(4, ms(16), false);
+        assert_eq!(prop.regime_apply_dur(), ms(16));
+        assert_eq!(prop.predict_cohort_apply(0), Duration::ZERO);
+        assert_eq!(prop.predict_cohort_apply(2), ms(8));
+        assert_eq!(prop.predict_cohort_apply(4), ms(16));
+        assert_eq!(prop.predict_cohort_apply(8), ms(32));
+
+        // 3. Linear workload (`insert_batch_100`): 1-batch race immunity + half-wave accumulation.
+        let mut linear = ApplyTiming::default();
+        linear.record_turn(15, us(21_750), false);
+        // Single-batch post-flush race (1.45 ms < 6.35 ms) updates `single_dur` ONLY.
+        linear.record_turn(1, us(1_450), false);
+        assert_eq!(linear.regime_apply_dur(), us(21_750));
+        assert_eq!(linear.predict_cohort_apply(1), us(1_450));
+        assert_eq!(linear.predict_cohort_apply(15), us(21_750));
+        assert_eq!(linear.predict_cohort_apply(8), us(11_600));
+        assert_eq!(linear.predict_cohort_apply(4), us(5_800));
+        assert_eq!(linear.predict_cohort_apply(16), us(23_200));
+
+        // Half-wave `F < A <= 2F` split: two 4-batch waves of 5.8 ms (each <= 6.35 ms) accumulate
+        // to `(11.6 ms, 8)` instead of overwriting cohort timing with a 5.8 ms half-wave.
+        linear.record_turn(4, us(5_800), true);
+        assert_eq!(linear.regime_apply_dur(), us(21_750));
+        linear.record_turn(4, us(5_800), false);
+        assert_eq!(linear.regime_apply_dur(), us(11_600));
+        assert_eq!(linear.predict_cohort_apply(8), us(11_600));
+        assert_eq!(linear.predict_cohort_apply(15), us(21_750));
+        assert_eq!(
+            adaptive_wave_count(linear.predict_cohort_apply(8), us(6_350), 1, 0, 1),
+            2
+        );
+
+        // Another 1-batch race turn still leaves the accumulated `(11.6 ms, 8)` cohort intact.
+        linear.record_turn(1, us(1_450), false);
+        assert_eq!(linear.regime_apply_dur(), us(11_600));
+        assert_eq!(linear.predict_cohort_apply(8), us(11_600));
+
+        // 4. Workload switch (`insert_batch_100` -> `insert_one`): first >=2-batch light cohort
+        //    immediately restores fsync-bound regime (`<= 4.5 ms`) for BOTH `regime_apply_dur` and
+        //    `predict_cohort_apply`, even before a new 1-batch light turn arrives.
+        linear.record_turn(8, us(700), false);
+        assert_eq!(linear.regime_apply_dur(), us(700));
+        assert_eq!(linear.predict_cohort_apply(8), us(700));
+        assert_eq!(linear.predict_cohort_apply(16), us(700));
+        assert_eq!(
+            adaptive_wave_count(linear.predict_cohort_apply(16), us(4_500), 1, 0, 1),
+            1
+        );
+
+        // 5. Sublinear / fixed-commit-cost workload (`insert_one` / `k0_b1`).
+        let mut sub = ApplyTiming::default();
+        sub.record_turn(1, us(650), false);
+        sub.record_turn(16, us(800), false);
+        assert_eq!(sub.regime_apply_dur(), us(800));
+        assert_eq!(sub.predict_cohort_apply(1), us(650));
+        assert_eq!(sub.predict_cohort_apply(16), us(800));
+        assert_eq!(sub.predict_cohort_apply(31), us(950));
+        assert_eq!(
+            adaptive_wave_count(sub.predict_cohort_apply(31), us(4_500), 1, 0, 1),
+            1
+        );
+
+        // 6. Constant-sleep workload (`cohort_dur == single_dur` and noisy `cohort_dur < single_dur`).
+        let mut constant = ApplyTiming::default();
+        constant.record_turn(1, ms(5), false);
+        constant.record_turn(8, ms(5), false);
+        assert_eq!(constant.predict_cohort_apply(1), ms(5));
+        assert_eq!(constant.predict_cohort_apply(32), ms(5));
+        constant.record_turn(1, us(5_100), false);
+        assert_eq!(constant.predict_cohort_apply(32), ms(5));
+
+        // 7. Early overlap abort (`finish_in_flight`) and zero-batch guards: partial waves never
+        //    leak into a later unrelated cohort.
+        let mut abort = ApplyTiming::default();
+        abort.record_turn(1, ms(2), false);
+        abort.record_turn(4, ms(8), true);
+        abort.finish_in_flight();
+        assert_eq!(abort.regime_apply_dur(), ms(8));
+        assert_eq!(abort.predict_cohort_apply(4), ms(8));
+        // Later unrelated cohort must NOT accumulate the already-finished 8 ms.
+        abort.record_turn(2, ms(1), false);
+        assert_eq!(abort.regime_apply_dur(), ms(1));
+        assert_eq!(abort.predict_cohort_apply(2), ms(1));
+
+        // Interrupted 1-batch wave updates `single_dur` without overwriting `cohort`.
+        abort.record_turn(1, ms(3), true);
+        abort.finish_in_flight();
+        assert_eq!(abort.regime_apply_dur(), ms(1));
+        assert_eq!(abort.single_dur, ms(3));
+        // Idle `finish_in_flight` and 0-batch turns are no-ops.
+        abort.finish_in_flight();
+        abort.record_turn(0, ms(99), false);
+        assert_eq!(abort.regime_apply_dur(), ms(1));
+        assert_eq!(abort.single_dur, ms(3));
+
+        // 8. `u128` / `Duration::MAX` overflow safety without truncation or panics.
+        let mut big = ApplyTiming::default();
+        big.record_turn(1, Duration::from_nanos(1), false);
+        big.record_turn(4, Duration::MAX, false);
+        assert_eq!(big.predict_cohort_apply(usize::MAX), Duration::MAX);
+
+        let mut big_exact = ApplyTiming::default();
+        big_exact.record_turn(usize::MAX, Duration::MAX, true);
+        big_exact.record_turn(usize::MAX, Duration::MAX, false);
+        assert_eq!(big_exact.regime_apply_dur(), Duration::MAX);
+        assert_eq!(big_exact.predict_cohort_apply(usize::MAX), Duration::MAX);
+        big_exact.record_turn(1, Duration::from_secs(1), false);
+        assert_eq!(big_exact.predict_cohort_apply(usize::MAX), Duration::MAX);
     }
 }
