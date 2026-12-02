@@ -1016,6 +1016,16 @@ impl Drop for Connection {
     }
 }
 
+struct ResolvedBulkTarget {
+    database_id: usize,
+    main_schema: Arc<Schema>,
+    target_schema: Arc<Schema>,
+    temp_schema: Option<Arc<Schema>>,
+    resolved_table: Arc<crate::schema::Table>,
+    expected_width: usize,
+    has_rowid: bool,
+}
+
 struct BulkFallbackTarget<'a> {
     database_id: usize,
     table_name: &'a str,
@@ -3067,27 +3077,13 @@ impl Connection {
         crate::storage::bulk_insert::record_fast_path_run(self.skipping_id());
     }
 
-    /// Inserts a typed batch of rows into `table` using the synchronous sorted-batch bulk-insert
-    /// engine when the table is eligible, or fails closed atomically to prepared-statement
-    /// execution inside a transaction/savepoint when ineligible (e.g., triggers, `WITHOUT ROWID`,
-    /// `AUTOINCREMENT`, `GENERATED`, `STRICT`, partial/expression indexes, self-referencing FKs).
-    #[instrument(skip_all, level = Level::DEBUG)]
-    #[amphora_engine_macros::trace_stack]
-    pub fn bulk_insert_rows<R: AsRef<[Value]>>(
-        self: &Arc<Connection>,
+    fn resolve_bulk_insert_target(
+        &self,
         table: &str,
-        columns: Option<&[&str]>,
-        rows: &[R],
-        opts: crate::BulkInsertOpts,
-    ) -> Result<crate::BulkInsertOutcome> {
-        use crate::storage::bulk_insert::{
-            analyze_eligibility, emit_bulk_insert_program_body, BatchRowidKinds, BulkBatchSource,
-            BulkConflictIntent, BulkEligibility, BulkEligibilityContext, BulkInsertOutcome,
-            DirectRows,
-        };
+        col_slice: &[&str],
+    ) -> Result<ResolvedBulkTarget> {
         use crate::translate::planner::ROWID_STRS;
         use crate::util::normalize_ident;
-        use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
 
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
@@ -3130,7 +3126,6 @@ impl Connection {
             crate::bail_parse_error!("cannot modify materialized view {table}");
         }
 
-        let col_slice: &[&str] = columns.unwrap_or(&[]);
         let expected_width = if col_slice.is_empty() {
             resolved_table
                 .columns()
@@ -3152,12 +3147,109 @@ impl Connection {
             col_slice.len()
         };
 
+        let has_rowid = resolved_table.btree().is_some_and(|bt| bt.has_rowid);
+        Ok(ResolvedBulkTarget {
+            database_id,
+            main_schema,
+            target_schema,
+            temp_schema,
+            resolved_table,
+            expected_width,
+            has_rowid,
+        })
+    }
+
+    fn analyze_bulk_insert_eligibility(
+        &self,
+        target: &ResolvedBulkTarget,
+        col_slice: &[&str],
+    ) -> Result<crate::storage::bulk_insert::BulkEligibility> {
+        use crate::storage::bulk_insert::{
+            analyze_eligibility, BulkConflictIntent, BulkEligibility, BulkEligibilityContext,
+        };
+
+        let cdc_active = self.get_capture_data_changes_info().is_some();
+        if let Some(btree_table) = target.resolved_table.btree() {
+            let other_temp = if target.database_id == crate::TEMP_DB_ID {
+                None
+            } else {
+                target.temp_schema.as_deref()
+            };
+            analyze_eligibility(&BulkEligibilityContext {
+                table: &btree_table,
+                schema: &target.target_schema,
+                temp_schema: other_temp,
+                database_id: target.database_id,
+                connection: self,
+                conflict: BulkConflictIntent::Abort,
+                columns: col_slice,
+                cdc_active,
+                is_subprogram: false,
+            })
+        } else {
+            Ok(BulkEligibility::Ineligible)
+        }
+    }
+
+    /// Reports whether [`Connection::bulk_insert_rows`] will execute its sorted-batch fast path
+    /// for `table`, `columns`, and `opts` without inspecting individual row values.
+    ///
+    /// Runs the exact same target resolution and [`analyze_eligibility`] checks as
+    /// [`Connection::bulk_insert_rows`], and treats nullable/explicit rowid inputs on
+    /// non-transactional rowid backends conservatively so callers never assume fast-path execution
+    /// for a batch that could fall back mid-stream.
+    pub fn can_bulk_insert_rows(
+        &self,
+        table: &str,
+        columns: Option<&[&str]>,
+        opts: crate::BulkInsertOpts,
+    ) -> Result<bool> {
+        use crate::storage::bulk_insert::{BatchRowidKinds, BulkEligibility};
+
+        let col_slice: &[&str] = columns.unwrap_or(&[]);
+        let target = self.resolve_bulk_insert_target(table, col_slice)?;
+        let BulkEligibility::Eligible(plan) =
+            self.analyze_bulk_insert_eligibility(&target, col_slice)?
+        else {
+            return Ok(false);
+        };
+        let mut rowid_kinds = BatchRowidKinds::initial_for(&plan.rowid_input);
+        if plan.has_non_transactional_rowid(self) && plan.rowid_input.nullable_input_idx().is_some()
+        {
+            rowid_kinds.record_unknown_param();
+        }
+        Ok(!plan.non_transactional_rowid_requires_fallback(self, opts.fk_check_mode, rowid_kinds))
+    }
+
+    /// Inserts a typed batch of rows into `table` using the synchronous sorted-batch bulk-insert
+    /// engine when the table is eligible, or fails closed atomically to prepared-statement
+    /// execution inside a transaction/savepoint when ineligible (e.g., triggers, `WITHOUT ROWID`,
+    /// `AUTOINCREMENT`, `GENERATED`, `STRICT`, partial/expression indexes, self-referencing FKs).
+    #[instrument(skip_all, level = Level::DEBUG)]
+    #[amphora_engine_macros::trace_stack]
+    pub fn bulk_insert_rows<R: AsRef<[Value]>>(
+        self: &Arc<Connection>,
+        table: &str,
+        columns: Option<&[&str]>,
+        rows: &[R],
+        opts: crate::BulkInsertOpts,
+    ) -> Result<crate::BulkInsertOutcome> {
+        use crate::storage::bulk_insert::{
+            emit_bulk_insert_program_body, BatchRowidKinds, BulkBatchSource, BulkEligibility,
+            BulkInsertOutcome, DirectRows,
+        };
+        use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
+
+        let col_slice: &[&str] = columns.unwrap_or(&[]);
+        let target = self.resolve_bulk_insert_target(table, col_slice)?;
+
         for row in rows {
             let slice = row.as_ref();
-            if slice.len() != expected_width {
+            if slice.len() != target.expected_width {
                 crate::bail_parse_error!(
-                    "table {} has {expected_width} columns but {} values were supplied",
-                    resolved_table.get_name(),
+                    "table {} has {} columns but {} values were supplied",
+                    target.resolved_table.get_name(),
+                    target.expected_width,
                     slice.len()
                 );
             }
@@ -3172,29 +3264,7 @@ impl Connection {
             });
         }
 
-        let cdc_active = self.get_capture_data_changes_info().is_some();
-        let has_rowid = resolved_table.btree().is_some_and(|bt| bt.has_rowid);
-
-        let eligibility = if let Some(btree_table) = resolved_table.btree() {
-            let other_temp = if database_id == crate::TEMP_DB_ID {
-                None
-            } else {
-                temp_schema.as_deref()
-            };
-            analyze_eligibility(&BulkEligibilityContext {
-                table: &btree_table,
-                schema: &target_schema,
-                temp_schema: other_temp,
-                database_id,
-                connection: self,
-                conflict: BulkConflictIntent::Abort,
-                columns: col_slice,
-                cdc_active,
-                is_subprogram: false,
-            })?
-        } else {
-            BulkEligibility::Ineligible
-        };
+        let eligibility = self.analyze_bulk_insert_eligibility(&target, col_slice)?;
 
         let plan_opt = match eligibility {
             BulkEligibility::Eligible(plan) => {
@@ -3243,7 +3313,7 @@ impl Connection {
                 None,
                 ProgramBuilderOpts::new(num_cursors, 0, 0),
             );
-            if database_id == crate::MAIN_DB_ID {
+            if target.database_id == crate::MAIN_DB_ID {
                 program.write_target = Some(crate::row_changes::WriteTarget {
                     counter: self.db.row_changes.counter(&plan.table.name),
                     changes: self.db.row_changes.clone(),
@@ -3251,7 +3321,8 @@ impl Connection {
                 });
             }
             program.prologue();
-            program.begin_write_on_database(database_id, target_schema.schema_version)?;
+            program
+                .begin_write_on_database(target.database_id, target.target_schema.schema_version)?;
             emit_bulk_insert_program_body(
                 &mut program,
                 *plan,
@@ -3261,7 +3332,7 @@ impl Connection {
                 })))),
                 opts.fk_check_mode,
             )?;
-            program.epilogue(&main_schema);
+            program.epilogue(&target.main_schema);
 
             let built = program.build(Arc::clone(self), true, "")?;
             let pager = self.pager.load().clone();
@@ -3280,12 +3351,12 @@ impl Connection {
         // Fail-closed ACID fallback for ineligible tables.
         self.bulk_insert_rows_fallback(
             &BulkFallbackTarget {
-                database_id,
-                table_name: resolved_table.get_name(),
+                database_id: target.database_id,
+                table_name: target.resolved_table.get_name(),
                 columns: col_slice,
-                expected_width,
-                has_rowid,
-                is_btree_table: resolved_table.btree().is_some(),
+                expected_width: target.expected_width,
+                has_rowid: target.has_rowid,
+                is_btree_table: target.resolved_table.btree().is_some(),
             },
             rows,
             opts.fk_check_mode,
@@ -3300,6 +3371,10 @@ impl Connection {
     ) -> Result<crate::BulkInsertOutcome> {
         use crate::storage::bulk_insert::{BulkInsertOutcome, FkCheckMode};
         use std::fmt::Write as _;
+
+        // Parser's numbered bind-variable upper bound (`crates/engine-parser/src/parser.rs:255`,
+        // `create_variable`: `?1..=?250000`).
+        const PARSER_MAX_VARIABLE_NUMBER: usize = 250_000;
 
         fn quote_ident(name: &str) -> String {
             let mut out = String::new();
@@ -3339,39 +3414,73 @@ impl Connection {
 
         let run_res: Result<i64> = match fk_check_mode {
             FkCheckMode::PostBatch => (|| {
-                // Single multi-row parameterized statement preserves statement-end immediate FK
-                // verification (e.g. self-referencing FKs) while `scope` guarantees atomicity
-                // even across `ON CONFLICT FAIL` and `ON CONFLICT ROLLBACK`.
-                let mut sql = header;
-                let mut param_num: usize = 1;
-                for (row_idx, _) in rows.iter().enumerate() {
-                    if row_idx > 0 {
-                        sql.push_str(", ");
-                    }
-                    sql.push('(');
-                    for col_idx in 0..target.expected_width {
-                        if col_idx > 0 {
-                            sql.push_str(", ");
+                // Multi-row parameterized statements preserve statement-end immediate FK checks
+                // (e.g. self-referencing FKs) when the batch fits under the parser's variable cap;
+                // larger batches chunk under `PARSER_MAX_VARIABLE_NUMBER` inside the same `scope`
+                // so atomicity holds across all chunks.
+                let max_rows_per_chunk = PARSER_MAX_VARIABLE_NUMBER
+                    .checked_div(target.expected_width.max(1))
+                    .unwrap_or(1)
+                    .max(1);
+                let mut total_inserted: i64 = 0;
+                let mut cached: Option<(usize, Statement)> = None;
+                for chunk in rows.chunks(max_rows_per_chunk) {
+                    let stmt = if matches!(cached.as_ref(), Some((len, _)) if *len == chunk.len()) {
+                        let Some((_, stmt)) = cached.as_mut() else {
+                            return Err(LimboError::InternalError(
+                                "cached fallback statement missing".into(),
+                            ));
+                        };
+                        stmt.reset()?;
+                        stmt
+                    } else {
+                        // Release any prior compiled chunk statement before building the next SQL.
+                        drop(cached.take());
+                        let mut sql = header.clone();
+                        let mut param_num: usize = 1;
+                        for (row_idx, _) in chunk.iter().enumerate() {
+                            if row_idx > 0 {
+                                sql.push_str(", ");
+                            }
+                            sql.push('(');
+                            for col_idx in 0..target.expected_width {
+                                if col_idx > 0 {
+                                    sql.push_str(", ");
+                                }
+                                let _ = write!(sql, "?{param_num}");
+                                param_num =
+                                    param_num.checked_add(1).ok_or(LimboError::OutOfMemory)?;
+                            }
+                            sql.push(')');
                         }
-                        let _ = write!(sql, "?{param_num}");
-                        param_num = param_num.checked_add(1).ok_or(LimboError::OutOfMemory)?;
+                        let mut stmt = self.prepare(&sql)?;
+                        stmt.subprogram_state().contain_rollback_to_savepoint = true;
+                        cached = Some((chunk.len(), stmt));
+                        let Some((_, stmt)) = cached.as_mut() else {
+                            return Err(LimboError::InternalError(
+                                "prepared fallback statement missing".into(),
+                            ));
+                        };
+                        stmt
+                    };
+                    let mut bind_idx: usize = 1;
+                    for row in chunk {
+                        for val in row.as_ref() {
+                            let nz = std::num::NonZero::new(bind_idx).ok_or_else(|| {
+                                LimboError::InternalError("zero parameter index".into())
+                            })?;
+                            stmt.bind_at(nz, val.clone())?;
+                            bind_idx = bind_idx.checked_add(1).ok_or(LimboError::OutOfMemory)?;
+                        }
                     }
-                    sql.push(')');
-                }
-                let mut stmt = self.prepare(&sql)?;
-                stmt.subprogram_state().contain_rollback_to_savepoint = true;
-                let mut bind_idx: usize = 1;
-                for row in rows {
-                    for val in row.as_ref() {
-                        let nz = std::num::NonZero::new(bind_idx).ok_or_else(|| {
-                            LimboError::InternalError("zero parameter index".into())
+                    stmt.run_ignore_rows()?;
+                    total_inserted = total_inserted
+                        .checked_add(self.changes().max(0))
+                        .ok_or_else(|| {
+                            LimboError::InternalError("bulk insert change count overflow".into())
                         })?;
-                        stmt.bind_at(nz, val.clone())?;
-                        bind_idx = bind_idx.checked_add(1).ok_or(LimboError::OutOfMemory)?;
-                    }
                 }
-                stmt.run_ignore_rows()?;
-                Ok(self.changes().max(0))
+                Ok(total_inserted)
             })(),
             FkCheckMode::PerRow => (|| {
                 // Per-row boundary execution inside the API-owned transaction or savepoint.

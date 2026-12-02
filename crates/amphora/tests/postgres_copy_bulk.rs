@@ -2304,6 +2304,7 @@ fn open_session_with_conn(
     (conn, session)
 }
 
+/// Requirement citations: `AC-T1.1.1`, `T-PG.11.1`.
 #[test]
 fn copy_bulk_fast_path_runs_for_text_csv_binary_and_persists_across_reopen() {
     let _guard = db_slot();
@@ -2512,6 +2513,7 @@ fn copy_bulk_fast_path_runs_for_text_csv_binary_and_persists_across_reopen() {
     );
 }
 
+/// Requirement citations: `AC-T1.1.1`, `AC-MB.1.2`, `T-PG.11.1`.
 #[test]
 fn copy_bulk_mid_wave_errors_exact_context_sqlstate_autocommit_and_explicit_begin() {
     let _guard = db_slot();
@@ -2935,6 +2937,7 @@ fn copy_bulk_mid_wave_errors_exact_context_sqlstate_autocommit_and_explicit_begi
     );
 }
 
+/// Requirement citations: `AC-T1.1.1`, `T-PG.11.1`.
 #[test]
 fn copy_ineligible_tables_fall_back_to_copy_insert_cleanly() {
     let _guard = db_slot();
@@ -3083,6 +3086,7 @@ fn copy_ineligible_tables_fall_back_to_copy_insert_cleanly() {
     assert_eq!(conn.bulk_insert_fast_path_runs(), runs_before);
 }
 
+/// Requirement citations: `AC-T1.1.1`, `AC-MB.1.2`, `T-PG.11.1`.
 #[test]
 fn copy_tight_memory_budget_multi_wave_bulk_insert_and_zero_leaks() {
     let _guard = db_slot();
@@ -3212,6 +3216,7 @@ fn copy_tight_memory_budget_multi_wave_bulk_insert_and_zero_leaks() {
     );
 }
 
+/// Requirement citations: `AC-T1.1.1`, `T-PG.11.1`.
 #[test]
 fn copy_freeze_executes_bulk_insert_fast_path_and_persists_across_reopen() {
     let _guard = db_slot();
@@ -3401,6 +3406,7 @@ fn build_copy_stream(sql: &str, payload: &[u8], chunk_size: usize) -> Vec<u8> {
     stream
 }
 
+/// Requirement citations: `AC-T1.1.1`, `AC-MB.1.2`, `T-PG.11.1`.
 #[test]
 fn copy_bulk_wide_table_and_indexed_defaults_stay_within_memory_budget() {
     let _guard = db_slot();
@@ -3634,4 +3640,443 @@ fn copy_bulk_wide_table_and_indexed_defaults_stay_within_memory_budget() {
             vec![vec![Some("2".into())]]
         );
     }
+}
+
+/// Regression for R2 P2 (`AC-T1.1.1`, `AC-MB.1.2`, `T-PG.11.1`):
+/// Do: run `COPY FROM STDIN` on tables with function-call `CHECK` constraints rejected by
+/// `analyze_eligibility` (N2: 8 int cols, 100,000 rows / 800,000 cells, 32 MiB budget, 1 MiB
+/// CopyData chunks; N1: 2 int cols, 60,000 rows, 4 MiB budget, 1 MiB chunks inside `BEGIN`),
+/// plus a compilable `CHECK (c0 >= 0)` positive control and a function-`CHECK` violation check.
+/// Expect: COPY routes straight to `copy_insert` (`fast_path_runs == 0`), N2 succeeds with
+/// `COPY 100000` (never hitting `?250000`), N1 stays within `<= 1.0x` session budget with zero
+/// leaked charges, function-`CHECK` violations report `23514` at the exact failing line, and
+/// compilable `CHECK` tables stay on the fast path within budget.
+#[test]
+fn copy_function_check_fallback_large_wave_succeeds_and_stays_within_budget() {
+    let _guard = db_slot();
+
+    // 1. N2 mirror: 8 int cols + `CHECK (abs(c0) >= 0)`, 100,000 rows (800,000 cells),
+    //    32 MiB budget, 1 MiB CopyData chunks (each chunk > 250,000 cells).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let limit: u64 = 32 * 1024 * 1024;
+        let budget = Budget::new(Box::new(FixedLimit(limit)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join("n2_fn_check.db"),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        conn.execute(
+            "CREATE TABLE n2 (c0 int, c1 int, c2 int, c3 int, c4 int, c5 int, c6 int, c7 int, CHECK (abs(c0) >= 0))",
+        )
+        .unwrap();
+
+        let n = 100_000usize;
+        let mut payload = Vec::with_capacity(n * 16);
+        for i in 0..n {
+            let d = i % 10;
+            payload
+                .extend_from_slice(format!("{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\n").as_bytes());
+        }
+
+        let before_runs = conn.bulk_insert_fast_path_runs();
+        let msgs = run_copy_chunked(&mut session, "COPY n2 FROM STDIN", &payload, 1024 * 1024);
+        let errs: Vec<_> = msgs
+            .iter()
+            .filter(|(t, _)| *t == b'E')
+            .map(|(_, b)| {
+                (
+                    error_field(b, b'C'),
+                    error_field(b, b'M'),
+                    error_field(b, b'W'),
+                )
+            })
+            .collect();
+        assert!(
+            errs.is_empty(),
+            "N2 COPY must succeed without errors: {errs:?}"
+        );
+        assert_eq!(command_tags(&msgs), vec![format!("COPY {n}")]);
+        assert_eq!(
+            conn.bulk_insert_fast_path_runs() - before_runs,
+            0,
+            "function-CHECK table is ineligible for bulk fast path"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(
+            data_rows(&drive(&mut session, &query_msg("SELECT count(*) FROM n2"))),
+            vec![vec![Some("100000".into())]]
+        );
+    }
+
+    // 2. N1 mirror: 2 int cols + `CHECK (abs(c0) >= 0)`, 60,000 rows, 4 MiB session budget,
+    //    1 MiB CopyData chunks inside explicit `BEGIN ... COMMIT`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let limit: u64 = 4 * 1024 * 1024;
+        let budget = Budget::new(Box::new(FixedLimit(limit)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join("n1_fn_check.db"),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        conn.execute("CREATE TABLE n1 (c0 int, c1 int, CHECK (abs(c0) >= 0))")
+            .unwrap();
+
+        let n = 60_000usize;
+        let mut payload = Vec::new();
+        for i in 0..n {
+            payload.extend_from_slice(format!("{i}\t{}\n", i * 7).as_bytes());
+        }
+
+        let before_runs = conn.bulk_insert_fast_path_runs();
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        let base = counting_alloc::reset_peak();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY n1 (c0, c1) FROM STDIN",
+            &payload,
+            1024 * 1024,
+        );
+        let peak_growth = counting_alloc::peak().saturating_sub(base);
+        let retained_after = counting_alloc::cur().saturating_sub(base);
+        let transient = peak_growth.saturating_sub(retained_after);
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("COMMIT"))),
+            vec!["COMMIT"]
+        );
+
+        assert_eq!(command_tags(&msgs), vec![format!("COPY {n}")]);
+        assert_eq!(
+            conn.bulk_insert_fast_path_runs() - before_runs,
+            0,
+            "function-CHECK table must bypass bulk_insert_rows"
+        );
+        assert!(
+            u64::try_from(transient).unwrap() <= limit,
+            "N1 function-CHECK COPY transient heap ({transient} B) exceeded session budget ({limit} B)"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+        let bounds = conn
+            .prepare("SELECT count(*), min(c0), max(c0), max(c1) FROM n1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            bounds,
+            vec![vec![
+                amphora_engine::Value::from_i64(60_000),
+                amphora_engine::Value::from_i64(0),
+                amphora_engine::Value::from_i64(59_999),
+                amphora_engine::Value::from_i64(419_993),
+            ]]
+        );
+    }
+
+    // 3. Function-CHECK violation still reports exact 23514 + `COPY <tbl>, line <N>` and rolls back.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(Box::new(FixedLimit(64 * 1024)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join("fn_check_err.db"),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        conn.execute("CREATE TABLE n_err (c0 int, CHECK (abs(c0) < 10))")
+            .unwrap();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY n_err FROM STDIN",
+            b"1\n-5\n-12\n3\n",
+            4096,
+        );
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23514"));
+        assert_eq!(
+            error_field(&err.1, b'W').as_deref(),
+            Some("COPY n_err, line 3")
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT count(*) FROM n_err")
+            )),
+            vec![vec![Some("0".into())]]
+        );
+    }
+
+    // 4. Positive control: compilable `CHECK (c0 >= 0)` stays on the bulk fast path within budget.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let limit: u64 = 4 * 1024 * 1024;
+        let budget = Budget::new(Box::new(FixedLimit(limit)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join("n_cmp_check.db"),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        conn.execute("CREATE TABLE n_cmp (c0 int, c1 int, CHECK (c0 >= 0))")
+            .unwrap();
+
+        let n = 20_000usize;
+        let mut payload = Vec::new();
+        for i in 0..n {
+            payload.extend_from_slice(format!("{i}\t{}\n", i * 7).as_bytes());
+        }
+
+        let before_runs = conn.bulk_insert_fast_path_runs();
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        let base = counting_alloc::reset_peak();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY n_cmp (c0, c1) FROM STDIN",
+            &payload,
+            1024 * 1024,
+        );
+        let peak_growth = counting_alloc::peak().saturating_sub(base);
+        let retained_after = counting_alloc::cur().saturating_sub(base);
+        let transient = peak_growth.saturating_sub(retained_after);
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("COMMIT"))),
+            vec!["COMMIT"]
+        );
+
+        assert_eq!(command_tags(&msgs), vec![format!("COPY {n}")]);
+        assert!(
+            conn.bulk_insert_fast_path_runs() > before_runs,
+            "compilable CHECK table must remain on bulk_insert_rows fast path"
+        );
+        assert!(
+            u64::try_from(transient).unwrap() <= limit,
+            "compilable CHECK COPY transient heap ({transient} B) exceeded session budget ({limit} B)"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+    }
+}
+
+/// Regression for R2 P2 defense-in-depth (`AC-T1.1.1`, `T-PG.11.1`):
+/// Do: call `Connection::bulk_insert_rows` directly on an ineligible function-CHECK table with
+/// 8 cols × 40,000 rows = 320,000 cells (> parser's `?250000` variable cap), both succeeding and
+/// failing a mid-batch constraint in chunk 2 under autocommit and explicit `BEGIN`.
+/// Expect: `bulk_insert_rows_fallback` chunks cleanly under `?250000`, preserves exact
+/// `rows_inserted`, `last_insert_rowid`, `changes()`, and `total_changes()`, and rolls back every
+/// prior chunk atomically on mid-batch failure.
+#[test]
+fn bulk_insert_rows_fallback_chunks_over_variable_cap_and_rolls_back_atomically() {
+    use amphora_engine::{BulkInsertOpts, FkCheckMode, LimboError, Value as EngineValue};
+
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fallback_chunking.db");
+    let eng = amphora_engine::Database::open_file(
+        Arc::new(PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        Arc::new(PostgresDialect::new()),
+    )
+    .unwrap();
+    let conn = eng
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+
+    conn.execute(
+        "CREATE TABLE fb_big (c0 int, c1 int, c2 int, c3 int, c4 int, c5 int, c6 int, c7 int, CHECK (abs(c0) < 1000000))",
+    )
+    .unwrap();
+    conn.execute("CREATE TABLE fb_elig (c0 int, CHECK (c0 >= 0))")
+        .unwrap();
+    conn.execute("CREATE TABLE fb_auto_uniq (c0 int UNIQUE)")
+        .unwrap();
+    conn.execute("CREATE TABLE fb_pk_uniq (id int PRIMARY KEY, u int UNIQUE)")
+        .unwrap();
+
+    // Verify `can_bulk_insert_rows` single source of truth matches engine eligibility.
+    assert!(
+        !conn
+            .can_bulk_insert_rows(
+                "fb_big",
+                None,
+                BulkInsertOpts {
+                    fk_check_mode: FkCheckMode::PostBatch,
+                },
+            )
+            .unwrap()
+    );
+    assert!(
+        conn.can_bulk_insert_rows(
+            "fb_elig",
+            None,
+            BulkInsertOpts {
+                fk_check_mode: FkCheckMode::PostBatch,
+            },
+        )
+        .unwrap()
+    );
+    assert!(
+        !conn
+            .can_bulk_insert_rows(
+                "fb_auto_uniq",
+                None,
+                BulkInsertOpts {
+                    fk_check_mode: FkCheckMode::PostBatch,
+                },
+            )
+            .unwrap()
+    );
+    assert!(
+        conn.can_bulk_insert_rows(
+            "fb_pk_uniq",
+            None,
+            BulkInsertOpts {
+                fk_check_mode: FkCheckMode::PostBatch,
+            },
+        )
+        .unwrap()
+    );
+    assert!(
+        conn.can_bulk_insert_rows(
+            "does_not_exist",
+            None,
+            BulkInsertOpts {
+                fk_check_mode: FkCheckMode::PostBatch,
+            },
+        )
+        .is_err()
+    );
+
+    conn.execute("INSERT INTO fb_big VALUES (0, 0, 0, 0, 0, 0, 0, 0)")
+        .unwrap();
+    let seed_rowid = conn.last_insert_rowid();
+    let total_before = conn.total_changes();
+    assert_eq!(conn.changes(), 1);
+
+    let n: usize = 40_000;
+    let rows: Vec<[EngineValue; 8]> = (0..n)
+        .map(|i| {
+            let v = i64::try_from(i).unwrap();
+            [
+                EngineValue::from_i64(v),
+                EngineValue::from_i64(v + 1),
+                EngineValue::from_i64(v + 2),
+                EngineValue::from_i64(v + 3),
+                EngineValue::from_i64(v + 4),
+                EngineValue::from_i64(v + 5),
+                EngineValue::from_i64(v + 6),
+                EngineValue::from_i64(v + 7),
+            ]
+        })
+        .collect();
+
+    // 1. Autocommit batch > 250,000 cells (320,000 cells -> 2 chunks: 31,250 + 8,750).
+    let out = conn
+        .bulk_insert_rows(
+            "fb_big",
+            None,
+            &rows,
+            BulkInsertOpts {
+                fk_check_mode: FkCheckMode::PostBatch,
+            },
+        )
+        .unwrap();
+    assert!(!out.used_fast_path);
+    assert_eq!(out.rows_inserted, u64::try_from(n).unwrap());
+    assert_eq!(conn.changes(), i64::try_from(n).unwrap());
+    assert_eq!(
+        conn.total_changes(),
+        total_before + i64::try_from(n).unwrap()
+    );
+    assert_eq!(out.last_insert_rowid, Some(conn.last_insert_rowid()));
+    assert!(conn.last_insert_rowid() > seed_rowid);
+    assert!(conn.get_auto_commit());
+    assert_eq!(
+        conn.prepare("SELECT count(*), min(c0), max(c0) FROM fb_big")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![
+            EngineValue::from_i64(40_001),
+            EngineValue::from_i64(0),
+            EngineValue::from_i64(39_999),
+        ]]
+    );
+
+    // 2. Mid-batch CHECK failure in chunk 2 (row 35,000 > 31,250) rolls back chunk 1 atomically
+    //    in both autocommit and explicit BEGIN (preserving prior in-tx writes).
+    let mut bad_rows = rows;
+    bad_rows[35_000][0] = EngineValue::from_i64(1_000_000);
+
+    // 2a. Autocommit rollback.
+    let total_before_auto_fail = conn.total_changes();
+    let err = conn
+        .bulk_insert_rows(
+            "fb_big",
+            None,
+            &bad_rows,
+            BulkInsertOpts {
+                fk_check_mode: FkCheckMode::PostBatch,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, LimboError::Constraint(_)),
+        "expected Constraint error, got {err:?}"
+    );
+    assert!(conn.get_auto_commit());
+    assert_eq!(conn.changes(), 0);
+    assert_eq!(conn.total_changes(), total_before_auto_fail);
+    assert_eq!(
+        conn.prepare("SELECT count(*) FROM fb_big")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![EngineValue::from_i64(40_001)]]
+    );
+
+    // 2b. Explicit BEGIN rollback via savepoint: chunk 1 undone, prior tx row preserved.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO fb_big VALUES (42, 0, 0, 0, 0, 0, 0, 0)")
+        .unwrap();
+    let total_before_tx_fail = conn.total_changes();
+    let err = conn
+        .bulk_insert_rows(
+            "fb_big",
+            None,
+            &bad_rows,
+            BulkInsertOpts {
+                fk_check_mode: FkCheckMode::PostBatch,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, LimboError::Constraint(_)),
+        "expected Constraint error inside BEGIN, got {err:?}"
+    );
+    assert!(!conn.get_auto_commit());
+    assert_eq!(conn.changes(), 0);
+    assert_eq!(conn.total_changes(), total_before_tx_fail);
+    assert_eq!(
+        conn.prepare("SELECT count(*) FROM fb_big")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![EngineValue::from_i64(40_002)]]
+    );
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        conn.prepare("SELECT count(*) FROM fb_big")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![EngineValue::from_i64(40_002)]]
+    );
 }
