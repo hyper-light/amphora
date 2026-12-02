@@ -396,6 +396,30 @@ The events it waits on, and why each wait ends:
    disk failing ends the wait. Batches handed after the note aren't waited for, so senders that keep
    coming can't hold a flush.
 
+**Planned wave-cohort early-flush exception (adaptive apply/flush overlap).** Under the ordinary
+fence above, every batch handed before the flusher's note (`before`) settles before the flush
+begins. When adaptive wave-split overlap (decision 10) splits a queued flush-bound backlog into
+multiple waves so later waves' `apply` overlaps an earlier wave's disk sync, an idle flusher has
+one narrow, cohort-bounded exception:
+
+- **When cohort membership becomes fixed:** at the start of a fresh split (`WavePlan::Idle` under
+  flush-bound timing `apply_dur < flush_dur`, idle physical sync capacity, and no split barrier —
+  no queued `Store::run` job, no coalesced intra-flush batch at the inbox front, no restart
+  request, no disk failure, no `reader_wait_all`, and `commit_rows != 0`), the writer freezes the
+  cohort to the exact leading row batches already in the inbox at that instant (`cohort_end =
+  committed.batches + cohort_batches`). Subsequent waves of that `WavePlan::Overlap` consume only
+  remaining members of that frozen cohort and never extend `cohort_end` to absorb batches handed
+  after the split began.
+- **Early-flush eligibility:** after a non-final wave of the frozen cohort commits, the writer
+  publishes `WaveReady { ready_batches, cohort_end }`. An idle flusher may begin flushing
+  `ready_batches` without waiting for the remaining waves of the same cohort **only while** its
+  handed snapshot falls inside that frozen cohort (`before <= cohort_end`).
+- **Fence preserved for all outside work:** if any batch outside the frozen cohort (arriving after
+  the split began or after a FIFO `Store::run` job) was handed before the flusher took its note
+  (`before > cohort_end`), early flush is disabled and the ordinary fence applies in full so later
+  batches are never bypassed. Once the cohort settles (`committed.batches >= cohort_end`),
+  `WaveReady` clears.
+
 Nothing waits for a sender to send again, so a sender that stops sending holds no flush.
 
 **Why.** Writers that each wait for their own write send their next one as soon as they're told.
@@ -450,12 +474,16 @@ insert of 2.9 to 3.3 ms at p50.
 The store's tests: a batch committed during a flush and one the busy writer had not yet taken are
 made durable by one flush, the next (`a_batch_handed_before_a_flush_begins_is_made_durable_by_it`);
 a sender told durable that sends nothing more holds no flush
-(`a_sender_told_durable_that_sends_nothing_more_holds_no_flush`).
+(`a_sender_told_durable_that_sends_nothing_more_holds_no_flush`); a wave-split early flush stays
+within its frozen cohort and never bypasses batches handed after a FIFO `Store::run` or after the
+split began (`w4a5_r2_wave_early_flush_honors_decision_14_for_post_run_unrelated_batch`,
+`w4a5_r3_wave_replanning_freezes_cohort_boundary_for_decision_14`).
 
 **Falsified by.** Writers that settle into two groups under it (rows a flush near half the writers
 at 32 or more); a flush begun on another event, never a timer, that gives more writes a second at
-32 writers and more with no longer a write's p50 at one; or a flush held by a sender that stopped
-sending (the second test).
+32 writers and more with no longer a write's p50 at one; a flush held by a sender that stopped
+sending (the second test); or a wave-split early flush covering a batch handed outside the frozen
+cohort before the flusher's note.
 
 ## 15. The checkpoint copies what the flusher made durable
 

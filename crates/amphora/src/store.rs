@@ -557,9 +557,15 @@ impl std::error::Error for Refused {}
 type Job<E> = Box<dyn FnOnce(&mut E) + Send>;
 
 enum Msg<E: Engine> {
-    /// Rows, the keys they are of, what becomes of them, and their charge (none: they charge
-    /// nothing, [`Engine::row_bytes`]).
-    Rows(Vec<E::Row>, Vec<String>, Arc<Fate>, Option<Charge>),
+    /// Rows, the keys they are of, what becomes of them, their charge (none: they charge
+    /// nothing, [`Engine::row_bytes`]), and whether they arrived while all flushers were busy.
+    Rows {
+        rows: Vec<E::Row>,
+        keys: Vec<String>,
+        fate: Arc<Fate>,
+        queued: Option<Charge>,
+        coalesced: bool,
+    },
     /// Run on the engine, between commits (what was sent before it is committed first).
     Run(Job<E>),
 }
@@ -576,7 +582,8 @@ pub type Then = Box<dyn FnOnce(Result<(), Refused>) + Send>;
 
 /// What becomes of a batch: its state, and who is told once it is durable.
 struct Fate {
-    /// [`UNSETTLED`], [`FAILED`], or the number of the commit its batch is in (numbered from 1).
+    /// [`UNSETTLED`], [`FAILED`], [`STOPPED`], [`DISK_FAILED`], or the number of the commit its
+    /// batch is in (numbered from 1).
     state: AtomicU64,
     then: Mutex<Option<Then>>,
 }
@@ -589,10 +596,21 @@ impl std::fmt::Debug for Fate {
     }
 }
 
-/// A batch not yet committed, nor failed.
+/// A batch not yet committed, failed, or abandoned on stop.
 const UNSETTLED: u64 = 0;
 /// A batch whose commit failed.
 const FAILED: u64 = u64::MAX;
+/// A batch abandoned before commit because the writer stopped or unwound.
+const STOPPED: u64 = u64::MAX - 1;
+/// A batch abandoned before commit after a flush of the store's disk failed.
+const DISK_FAILED: u64 = u64::MAX - 2;
+
+/// Outcome handed to the notifier thread for a settled batch's callback.
+#[derive(Clone, Copy)]
+enum Notice {
+    Committed(u64),
+    Refused(Refused),
+}
 
 /// The batches whose senders are told once they are durable ([`Store::put_then`]), for the
 /// notifier.
@@ -605,6 +623,9 @@ struct Notices {
     /// Commits durable.
     durable: u64,
     disk_failed: bool,
+    stopping: bool,
+    #[cfg(test)]
+    waits: usize,
 }
 
 /// Batches settled (committed, failed or let go) and commits made, counted together.
@@ -680,6 +701,8 @@ struct Sends {
     claims: Mutex<Claims>,
     notices: Mutex<Notices>,
     noticed: Condvar,
+    #[cfg(test)]
+    notifier_parked: Condvar,
 }
 
 /// The flushes begun ([`flusher`]): a flush's target is made durable only once it and every flush
@@ -748,6 +771,8 @@ impl Default for Sends {
             claims: Mutex::default(),
             notices: Mutex::default(),
             noticed: Condvar::new(),
+            #[cfg(test)]
+            notifier_parked: Condvar::new(),
         }
     }
 }
@@ -923,13 +948,13 @@ impl Sends {
         durable.commits
     }
 
-    /// The batches of a commit (numbered `commit`, or none: it failed) that have a sender to tell.
-    fn to_tell(&self, fates: impl Iterator<Item = (Arc<Fate>, Option<u64>)>) {
+    /// Files each settled batch's notification outcome for the notifier thread.
+    fn to_tell(&self, fates: impl Iterator<Item = (Arc<Fate>, Notice)>) {
         let mut notices = locked(&self.notices);
-        for (fate, commit) in fates {
-            match commit {
-                Some(c) => notices.awaiting.push_back((c, fate)),
-                None => notices.refused.push((fate, Refused::Failed)),
+        for (fate, notice) in fates {
+            match notice {
+                Notice::Committed(c) => notices.awaiting.push_back((c, fate)),
+                Notice::Refused(why) => notices.refused.push((fate, why)),
             }
         }
         self.noticed.notify_all();
@@ -965,10 +990,12 @@ impl Sends {
             loop {
                 match fate.state.load(Ordering::Acquire) {
                     FAILED => return Err(Refused::Failed),
+                    STOPPED => return Err(Refused::Stopped),
+                    DISK_FAILED => return Err(Refused::Disk),
                     UNSETTLED if self.disk_failed.load(Ordering::SeqCst) => {
                         return Err(Refused::Disk);
                     }
-                    UNSETTLED if self.stopping.load(Ordering::Relaxed) => {
+                    UNSETTLED if self.stopping.load(Ordering::Acquire) => {
                         return Err(Refused::Stopped);
                     }
                     UNSETTLED => {}
@@ -1008,6 +1035,15 @@ impl Sends {
         {
             let _committed = locked(&self.committed);
             self.done.notify_all();
+        }
+        {
+            let _durable = locked(&self.durable);
+            self.flushed.notify_all();
+        }
+        {
+            let mut notices = locked(&self.notices);
+            notices.stopping = true;
+            self.noticed.notify_all();
         }
         self.ending.end(&Refused::Stopped.ended());
     }
@@ -1079,14 +1115,18 @@ fn notifier(sends: &Sends) {
                 {
                     break;
                 }
-                if notices.awaiting.is_empty() && sends.stopping.load(Ordering::Relaxed) {
+                if notices.awaiting.is_empty() && notices.stopping {
                     return;
+                }
+                #[cfg(test)]
+                {
+                    notices.waits = notices.waits.saturating_add(1);
+                    sends.notifier_parked.notify_all();
                 }
                 notices = sends
                     .noticed
-                    .wait_timeout(notices, Duration::from_secs(1))
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
+                    .wait(notices)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
             let durable = notices.durable;
             let mut ready = Vec::new();
@@ -1521,19 +1561,41 @@ impl<R: Send + 'static> Readers<R> {
         self.restart.clear();
     }
 
-    /// Starts the log again with `restart`, if the checkpointer asked: the writer's switch to the
-    /// log's free segment, which waits for no read and no pass (decision 45).
-    fn restart_if_asked(&self, restart: impl FnOnce() -> anyhow::Result<bool>) {
-        if !self.restart.is_pending() {
-            return;
-        }
+    fn run_restart(&self, restart: impl FnOnce() -> anyhow::Result<bool>) -> RestartOutcome {
         let began = Instant::now();
         let restarted = restart();
         self.meter.restarted(Duration::ZERO, began.elapsed());
         self.restart.record(&restarted);
-        if let Err(e) = restarted {
-            tracing::warn!(target: "amphora.store", event = "restart_failed", error = %format!("{e:#}"), "the log couldn't be started again");
+        match restarted {
+            Ok(true) => RestartOutcome::Done,
+            Ok(false) => RestartOutcome::Refused,
+            Err(e) => {
+                tracing::warn!(target: "amphora.store", event = "restart_failed", error = %format!("{e:#}"), "the log couldn't be started again");
+                RestartOutcome::Done
+            }
         }
+    }
+
+    /// Starts the log again with `restart`, if the checkpointer asked (newly requested or
+    /// previously refused): the writer's switch to the log's free segment, which waits for no read
+    /// and no pass (decision 45).
+    fn restart_if_asked(&self, restart: impl FnOnce() -> anyhow::Result<bool>) -> RestartOutcome {
+        if !self.restart.is_pending() {
+            return RestartOutcome::NotRun;
+        }
+        self.run_restart(restart)
+    }
+
+    /// Starts the log again with `restart` only on a brand-new checkpointer request (`Requested`),
+    /// preserving the refused-restart retry policy across intra-turn transaction boundaries.
+    fn restart_if_requested(
+        &self,
+        restart: impl FnOnce() -> anyhow::Result<bool>,
+    ) -> RestartOutcome {
+        if !self.restart.is_requested() {
+            return RestartOutcome::NotRun;
+        }
+        self.run_restart(restart)
     }
 
     /// Runs `f` on a reader, on this thread: one idle, or one opened now, or the first given back
@@ -1620,9 +1682,18 @@ impl<R: Send + 'static> Readers<R> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartOutcome {
+    NotRun,
+    Done,
+    Refused,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum InboxState {
     Open,
     Disconnected,
+    /// Writer is stopping or unwinding and settling drained batches before exposing `Stopped`.
+    Stopping,
     Stopped,
 }
 
@@ -1632,9 +1703,13 @@ enum WavePlan {
     /// Inspect live `(apply_dur, flush_dur)` and backlog when starting a fresh commit turn.
     #[default]
     Idle,
-    /// Completing the remaining waves of an active backlog split so each wave's `apply` overlaps
-    /// with the prior wave's in-flight flush.
-    Overlap { remaining: usize },
+    /// Completing the remaining waves of a frozen backlog cohort so each wave's `apply` overlaps
+    /// with the prior wave's in-flight flush without ever moving Decision 14's `cohort_end` to
+    /// include post-split arrivals.
+    Overlap {
+        remaining_waves: usize,
+        remaining_batches: usize,
+    },
 }
 
 /// Target number of waves for a queued backlog, derived solely from live measured `(apply_dur,
@@ -1693,7 +1768,7 @@ fn wave_slice(queued_msgs: usize, waves: usize) -> (usize, usize) {
 
 fn front_rows_len<E: Engine>(msgs: &VecDeque<Msg<E>>) -> Option<usize> {
     match msgs.front() {
-        Some(Msg::Rows(rows, _, _, _)) => Some(rows.len()),
+        Some(Msg::Rows { rows, .. }) => Some(rows.len()),
         _ => None,
     }
 }
@@ -1717,14 +1792,11 @@ struct WriterInbox<E: Engine> {
     /// `queued_runs == 0` guarantees every item in `msgs` is `Msg::Rows` in `O(1)`.
     queued_runs: usize,
     state: InboxState,
+    writer_thread: Option<std::thread::ThreadId>,
     active_flushers: usize,
     total_flushers: usize,
     flush_concurrency: usize,
     last_flush_dur: Duration,
-    /// Set when a `Msg::Rows` arrives while all flushers are busy (`active >= total > 0`) so
-    /// intra-flush coalesced writes stay one commit even if the flush ends before the writer moves
-    /// them from `msgs` into `pending`.
-    coalesced_while_flushing: bool,
     disk_failed: bool,
     reader_wait_all: usize,
     reader_wait_keys: HashMap<String, usize>,
@@ -1743,11 +1815,11 @@ impl<E: Engine> Default for WriterInbox<E> {
             msgs: VecDeque::new(),
             queued_runs: 0,
             state: InboxState::Open,
+            writer_thread: None,
             active_flushers: 0,
             total_flushers: 0,
             flush_concurrency: 0,
             last_flush_dur: Duration::ZERO,
-            coalesced_while_flushing: false,
             disk_failed: false,
             reader_wait_all: 0,
             reader_wait_keys: HashMap::new(),
@@ -1786,7 +1858,7 @@ impl<E: Engine> WriterInbox<E> {
         }
         matches!(
             self.msgs.front(),
-            Some(Msg::Rows(_, keys, _, _)) if self.keys_match_reader(keys)
+            Some(Msg::Rows { keys, .. }) if self.keys_match_reader(keys)
         )
     }
 
@@ -1830,7 +1902,10 @@ impl<E: Engine> WriterInbox<E> {
 fn sum_inbox_bytes<E: Engine>(msgs: &VecDeque<Msg<E>>) -> u64 {
     msgs.iter()
         .filter_map(|msg| match msg {
-            Msg::Rows(_, _, _, Some(charge)) => Some(charge.bytes()),
+            Msg::Rows {
+                queued: Some(charge),
+                ..
+            } => Some(charge.bytes()),
             _ => None,
         })
         .try_fold(0u64, u64::checked_add)
@@ -1889,24 +1964,34 @@ impl<E: Engine> WriterWake<E> {
         locked(&self.inbox).flush_concurrency = flush_concurrency;
     }
 
-    fn push(&self, msg: Msg<E>) -> Result<(), (Msg<E>, Refused)> {
+    fn set_writer_thread(&self, thread_id: std::thread::ThreadId) {
+        locked(&self.inbox).writer_thread = Some(thread_id);
+    }
+
+    fn push(&self, mut msg: Msg<E>) -> Result<(), (Msg<E>, Refused)> {
         let mut inbox = locked(&self.inbox);
+        while inbox.state == InboxState::Stopping
+            && inbox.writer_thread != Some(std::thread::current().id())
+        {
+            inbox = self.cv.wait(inbox).unwrap_or_else(PoisonError::into_inner);
+        }
         if inbox.state != InboxState::Open {
             drop(inbox);
             return Err((msg, Refused::Stopped));
         }
-        match &msg {
-            Msg::Rows(_, _, _, charge) => {
-                if let Some(charge) = charge {
+        match &mut msg {
+            Msg::Rows {
+                queued, coalesced, ..
+            } => {
+                if let Some(charge) = queued {
                     let Some(next) = inbox.inbox_queue_bytes.checked_add(charge.bytes()) else {
                         drop(inbox);
                         return Err((msg, Refused::Full));
                     };
                     inbox.inbox_queue_bytes = next;
                 }
-                if inbox.total_flushers > 0 && inbox.active_flushers >= inbox.total_flushers {
-                    inbox.coalesced_while_flushing = true;
-                }
+                *coalesced =
+                    inbox.total_flushers > 0 && inbox.active_flushers >= inbox.total_flushers;
             }
             Msg::Run(_) => {
                 inbox.queued_runs = inbox.queued_runs.saturating_add(1);
@@ -1925,16 +2010,19 @@ impl<E: Engine> WriterWake<E> {
         }
     }
 
-    fn stop_and_drain(&self) -> VecDeque<Msg<E>> {
+    fn begin_stop_and_drain(&self) -> VecDeque<Msg<E>> {
         let mut inbox = locked(&self.inbox);
-        inbox.state = InboxState::Stopped;
+        inbox.state = InboxState::Stopping;
         inbox.queued_runs = 0;
-        inbox.coalesced_while_flushing = false;
         inbox.inbox_queue_bytes = 0;
         inbox.pending_queue_bytes = 0;
-        let drained = std::mem::take(&mut inbox.msgs);
+        std::mem::take(&mut inbox.msgs)
+    }
+
+    fn finish_stop(&self) {
+        let mut inbox = locked(&self.inbox);
+        inbox.state = InboxState::Stopped;
         self.cv.notify_all();
-        drained
     }
 
     fn notify_disk_failed(&self) {
@@ -2025,11 +2113,12 @@ impl<E: Engine> WriterWake<E> {
 
     fn next_turn(
         &self,
-        pending: &mut Vec<E::Row>,
-        batches: &mut VecDeque<Batch>,
+        turn: &mut ActiveTurn<E>,
         env: &WriterEnv<E>,
         state: &WriterState,
     ) -> WriterTurn<E> {
+        let pending = &mut turn.pending;
+        let batches = &mut turn.batches;
         let commit_rows = env.config.commit_rows;
         // Declared before `inbox` so any released `VecDeque` backing buffer drops outside the lock.
         let mut freed_msgs: VecDeque<Msg<E>> = VecDeque::new();
@@ -2067,7 +2156,6 @@ impl<E: Engine> WriterWake<E> {
             if must_yield_pending {
                 let record_timing = !(pending.len() == 1 && reader_waiting);
                 inbox.pending_queue_bytes = 0;
-                inbox.coalesced_while_flushing = false;
                 release_empty_msgs(&mut inbox, &mut freed_msgs);
                 return WriterTurn::Commit {
                     budget_gen: inbox.budget_pressure_gen,
@@ -2077,7 +2165,7 @@ impl<E: Engine> WriterWake<E> {
                 };
             }
 
-            if pending.is_empty() && !matches!(inbox.msgs.front(), Some(Msg::Rows(..))) {
+            if pending.is_empty() && !matches!(inbox.msgs.front(), Some(Msg::Rows { .. })) {
                 plan = WavePlan::Idle;
             }
 
@@ -2085,21 +2173,34 @@ impl<E: Engine> WriterWake<E> {
                 .is_some_and(|next_rows| next_batch_fits(pending.len(), next_rows, commit_rows));
             if front_fits {
                 let (msg_cap, planned_remaining, cohort_total) = if pending.is_empty() {
-                    let coalesced = inbox.coalesced_while_flushing;
-                    inbox.coalesced_while_flushing = false;
+                    let front_coalesced = matches!(
+                        inbox.msgs.front(),
+                        Some(Msg::Rows {
+                            coalesced: true,
+                            ..
+                        })
+                    );
                     // O(1) barrier check: `queued_runs == 0` guarantees every entry in `inbox.msgs`
                     // is `Msg::Rows`, so `inbox.msgs.len()` is the exact leading row-message run.
                     let no_split_barrier = commit_rows == 0
-                        || coalesced
+                        || front_coalesced
                         || inbox.queued_runs > 0
                         || restart_requested
                         || inbox.disk_failed
                         || inbox.reader_wait_all > 0;
                     match plan {
-                        WavePlan::Overlap { remaining } if !no_split_barrier => {
-                            let queued = inbox.msgs.len();
-                            let (take, next_rem) = wave_slice(queued, remaining);
-                            (Some(take), next_rem, queued)
+                        WavePlan::Overlap {
+                            remaining_waves,
+                            remaining_batches,
+                        } if !no_split_barrier => {
+                            let cohort_left = remaining_batches.min(inbox.msgs.len());
+                            if cohort_left == 0 {
+                                plan = WavePlan::Idle;
+                                (None, 0, 0)
+                            } else {
+                                let (take, next_rem) = wave_slice(cohort_left, remaining_waves);
+                                (Some(take), next_rem, cohort_left)
+                            }
                         }
                         WavePlan::Overlap { .. } => {
                             plan = WavePlan::Idle;
@@ -2134,7 +2235,14 @@ impl<E: Engine> WriterWake<E> {
                         next_batch_fits(pending.len(), next_rows, commit_rows)
                     })
                 {
-                    if let Some(Msg::Rows(rows, keys, fate, queued)) = inbox.msgs.pop_front() {
+                    if let Some(Msg::Rows {
+                        rows,
+                        keys,
+                        fate,
+                        queued,
+                        ..
+                    }) = inbox.msgs.pop_front()
+                    {
                         let bytes = queued.as_ref().map_or(0, Charge::bytes);
                         inbox.inbox_queue_bytes = inbox
                             .inbox_queue_bytes
@@ -2143,16 +2251,17 @@ impl<E: Engine> WriterWake<E> {
                         if !pending_matches_reader_key && inbox.keys_match_reader(&keys) {
                             pending_matches_reader_key = true;
                         }
+                        let row_count = rows.len();
                         if pending.is_empty() && pending.capacity() == 0 {
-                            *pending = rows;
+                            *pending = VecDeque::from(rows);
                         } else {
                             pending.extend(rows);
                         }
                         batches.push_back(Batch {
-                            end: pending.len(),
+                            rows: row_count,
                             keys,
                             fate,
-                            _queued: queued,
+                            queued,
                         });
                         popped_this_drain = popped_this_drain.saturating_add(1);
                         if let Some(next) = inbox.pending_queue_bytes.checked_add(bytes) {
@@ -2162,7 +2271,6 @@ impl<E: Engine> WriterWake<E> {
                                 inbox.reader_wait_all > 0 || pending_matches_reader_key;
                             let record_timing = !(pending.len() == 1 && reader_waiting);
                             inbox.pending_queue_bytes = 0;
-                            inbox.coalesced_while_flushing = false;
                             release_empty_msgs(&mut inbox, &mut freed_msgs);
                             return WriterTurn::Commit {
                                 budget_gen: inbox.budget_pressure_gen,
@@ -2186,7 +2294,6 @@ impl<E: Engine> WriterWake<E> {
                 if yielded_early {
                     let record_timing = !(pending.len() == 1 && reader_waiting);
                     inbox.pending_queue_bytes = 0;
-                    inbox.coalesced_while_flushing = false;
                     release_empty_msgs(&mut inbox, &mut freed_msgs);
                     return WriterTurn::Commit {
                         budget_gen: inbox.budget_pressure_gen,
@@ -2199,18 +2306,19 @@ impl<E: Engine> WriterWake<E> {
                 if (msg_cap.is_some() || matches!(plan, WavePlan::Overlap { .. }))
                     && !pending.is_empty()
                 {
-                    let has_more_rows = matches!(inbox.msgs.front(), Some(Msg::Rows(..)));
-                    let next_plan = if planned_remaining > 0 && has_more_rows {
-                        WavePlan::Overlap {
-                            remaining: planned_remaining,
-                        }
-                    } else {
-                        WavePlan::Idle
-                    };
-                    let wave_remaining = matches!(next_plan, WavePlan::Overlap { .. }).then(|| {
-                        u64::try_from(cohort_total.saturating_sub(popped_this_drain))
-                            .unwrap_or(u64::MAX)
-                    });
+                    let remaining_in_cohort = cohort_total.saturating_sub(popped_this_drain);
+                    let has_more_rows = matches!(inbox.msgs.front(), Some(Msg::Rows { .. }));
+                    let next_plan =
+                        if planned_remaining > 0 && remaining_in_cohort > 0 && has_more_rows {
+                            WavePlan::Overlap {
+                                remaining_waves: planned_remaining,
+                                remaining_batches: remaining_in_cohort,
+                            }
+                        } else {
+                            WavePlan::Idle
+                        };
+                    let wave_remaining = matches!(next_plan, WavePlan::Overlap { .. })
+                        .then(|| u64::try_from(remaining_in_cohort).unwrap_or(u64::MAX));
                     let record_timing = !(pending.len() == 1 && reader_waiting);
                     inbox.pending_queue_bytes = 0;
                     release_empty_msgs(&mut inbox, &mut freed_msgs);
@@ -2230,7 +2338,6 @@ impl<E: Engine> WriterWake<E> {
             if !pending.is_empty() && (pending.len() >= commit_rows || front_blocked_by_cap) {
                 let record_timing = !(pending.len() == 1 && reader_waiting);
                 inbox.pending_queue_bytes = 0;
-                inbox.coalesced_while_flushing = false;
                 release_empty_msgs(&mut inbox, &mut freed_msgs);
                 return WriterTurn::Commit {
                     budget_gen: inbox.budget_pressure_gen,
@@ -2247,7 +2354,6 @@ impl<E: Engine> WriterWake<E> {
                 let commit_record_timing = !(pending.len() == 1 && reader_waiting);
                 let commit_budget_gen = (!pending.is_empty()).then(|| {
                     inbox.pending_queue_bytes = 0;
-                    inbox.coalesced_while_flushing = false;
                     inbox.budget_pressure_gen
                 });
                 release_empty_msgs(&mut inbox, &mut freed_msgs);
@@ -2260,7 +2366,6 @@ impl<E: Engine> WriterWake<E> {
 
             if inbox.state != InboxState::Open {
                 inbox.pending_queue_bytes = 0;
-                inbox.coalesced_while_flushing = false;
                 release_empty_msgs(&mut inbox, &mut freed_msgs);
                 return WriterTurn::Disconnected;
             }
@@ -2280,7 +2385,6 @@ impl<E: Engine> WriterWake<E> {
                 }
                 let record_timing = !(pending.len() == 1 && reader_waiting);
                 inbox.pending_queue_bytes = 0;
-                inbox.coalesced_while_flushing = false;
                 release_empty_msgs(&mut inbox, &mut freed_msgs);
                 return WriterTurn::Commit {
                     budget_gen: inbox.budget_pressure_gen,
@@ -2445,42 +2549,153 @@ struct WriterEnv<E: Engine> {
     pressure: Arc<QueuePressureRegistration>,
 }
 
-struct WriterExitGuard<'a, E: Engine> {
-    wake: &'a WriterWake<E>,
-    sends: &'a Sends,
-    pressure: &'a QueuePressureRegistration,
+/// Rows and batches owned by the writer for the active turn, dropped and settled together on
+/// unwind or shutdown so no live payload outlives its charge and no accepted batch is stranded.
+struct ActiveTurn<E: Engine> {
+    pending: VecDeque<E::Row>,
+    batches: VecDeque<Batch>,
+    ends: Vec<usize>,
+}
+
+impl<E: Engine> Default for ActiveTurn<E> {
+    fn default() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            batches: VecDeque::new(),
+            ends: Vec::new(),
+        }
+    }
+}
+
+impl<E: Engine> ActiveTurn<E> {
+    fn abandon(
+        &mut self,
+        refusal: Refused,
+        sends: &Sends,
+        telling: &mut Vec<(Arc<Fate>, Notice)>,
+        abandoned: &mut u64,
+    ) {
+        // Release all remaining in-turn row payloads and backing buffers before returning charges.
+        self.pending = VecDeque::new();
+        self.ends = Vec::new();
+        let drained = std::mem::take(&mut self.batches);
+        for Batch {
+            keys, fate, queued, ..
+        } in drained
+        {
+            drop(queued);
+            settle_abandoned_batch(keys, fate, refusal, sends, telling, abandoned);
+        }
+    }
+}
+
+fn settle_abandoned_batch(
+    keys: Vec<String>,
+    fate: Arc<Fate>,
+    refusal: Refused,
+    sends: &Sends,
+    telling: &mut Vec<(Arc<Fate>, Notice)>,
+    abandoned: &mut u64,
+) {
+    let terminal_state = match refusal {
+        Refused::Failed => FAILED,
+        Refused::Disk => DISK_FAILED,
+        _ => STOPPED,
+    };
+    if fate
+        .state
+        .compare_exchange(
+            UNSETTLED,
+            terminal_state,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        if locked(&fate.then).is_some() {
+            telling.push((fate, Notice::Refused(refusal)));
+        }
+        sends.settled(&keys);
+        *abandoned = abandoned.saturating_add(1);
+    }
+}
+
+struct WriterGuard<'a, E: Engine> {
+    env: &'a WriterEnv<E>,
+    turn: ActiveTurn<E>,
+    active_job: Option<Job<E>>,
     stopped: bool,
 }
 
-impl<E: Engine> WriterExitGuard<'_, E> {
+impl<'a, E: Engine> WriterGuard<'a, E> {
+    fn new(env: &'a WriterEnv<E>) -> Self {
+        Self {
+            env,
+            turn: ActiveTurn::default(),
+            active_job: None,
+            stopped: false,
+        }
+    }
+
     fn stop_now(&mut self) {
         if self.stopped {
             return;
         }
         self.stopped = true;
-        self.pressure.unregister();
-        let leftover = self.wake.stop_and_drain();
-        let mut dropped = 0u64;
+        self.env.pressure.unregister();
+        let refusal = if self.env.sends.disk_failed.load(Ordering::SeqCst) {
+            Refused::Disk
+        } else {
+            Refused::Stopped
+        };
+        let mut abandoned = 0u64;
+        let mut telling: Vec<(Arc<Fate>, Notice)> = Vec::new();
+
+        // Settle every remaining in-turn batch first, preserving any already-published prefix.
+        self.turn
+            .abandon(refusal, &self.env.sends, &mut telling, &mut abandoned);
+
+        // Transition inbox to `Stopping`, drain leftover messages, and settle them before exposing
+        // `Stopped` or dropping queued `Msg::Run` responders.
+        let leftover = self.env.wake.begin_stop_and_drain();
+        let mut leftover_runs: Vec<Job<E>> = Vec::new();
         for msg in leftover {
-            if let Msg::Rows(_, keys, fate, queued) = msg {
-                drop(queued);
-                fate.state.store(FAILED, Ordering::Release);
-                if locked(&fate.then).is_some() {
-                    self.sends.to_tell(std::iter::once((fate, None)));
+            match msg {
+                Msg::Rows {
+                    rows,
+                    keys,
+                    fate,
+                    queued,
+                    ..
+                } => {
+                    drop(rows);
+                    drop(queued);
+                    settle_abandoned_batch(
+                        keys,
+                        fate,
+                        refusal,
+                        &self.env.sends,
+                        &mut telling,
+                        &mut abandoned,
+                    );
                 }
-                self.sends.settled(&keys);
-                if let Some(next) = dropped.checked_add(1) {
-                    dropped = next;
-                }
+                Msg::Run(job) => leftover_runs.push(job),
             }
         }
-        if dropped > 0 {
-            self.sends.wake(dropped, 0);
+        if !telling.is_empty() {
+            self.env.sends.to_tell(telling.into_iter());
         }
+        if abandoned > 0 {
+            self.env.sends.wake(abandoned, 0);
+        }
+        self.env.sends.stop();
+        self.env.wake.finish_stop();
+        drop(self.active_job.take());
+        drop(leftover_runs);
     }
 }
 
-impl<E: Engine> Drop for WriterExitGuard<'_, E> {
+impl<E: Engine> Drop for WriterGuard<'_, E> {
     fn drop(&mut self) {
         self.stop_now();
     }
@@ -2588,9 +2803,13 @@ impl<E: Engine> Store<E> {
             budget,
             pressure: pressure.clone(),
         };
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("amphora-writer".into())
-            .spawn(move || writer(engine, env))?;
+            .spawn(move || writer(engine, env))
+        {
+            sends.stop();
+            return Err(e.into());
+        }
         let disconnect = Arc::new(Disconnect {
             wake: wake.clone(),
             pressure,
@@ -2666,15 +2885,25 @@ impl<E: Engine> Store<E> {
             then: Mutex::new(then),
         });
         self.wake
-            .push(Msg::Rows(rows, keys, fate.clone(), queued))
+            .push(Msg::Rows {
+                rows,
+                keys,
+                fate: fate.clone(),
+                queued,
+                coalesced: false,
+            })
             .map_err(|(back, refused)| {
-                // Never committed: drop charge first, then settle keys so nothing waits on it.
-                if let Msg::Rows(_, keys, _, queued) = back {
+                // Never committed: drop payload before charge, then settle keys so nothing waits.
+                if let Msg::Rows {
+                    rows, keys, queued, ..
+                } = back
+                {
+                    drop(rows);
                     drop(queued);
                     self.sends.settled(&keys);
                     self.sends.wake(1, 0);
                 }
-                refused
+                self.sends.ended().unwrap_or(refused)
             })?;
         Ok(Ticket(Some(fate)))
     }
@@ -2868,18 +3097,33 @@ fn notify(watchers: &Mutex<Vec<Watcher>>) {
     locked(watchers).retain(|w| w());
 }
 
-/// A batch taken off the queue and not yet committed: where its rows end among those pending, the
-/// keys they are of, what becomes of them, and their charge, given back once their commit ends.
+/// A batch taken off the queue and not yet committed: its row count at the front of `pending`, the
+/// keys they are of, what becomes of them, and their charge, given back once their rows drop.
 struct Batch {
-    end: usize,
+    rows: usize,
     keys: Vec<String>,
     fate: Arc<Fate>,
-    _queued: Option<Charge>,
+    queued: Option<Charge>,
+}
+
+#[derive(Clone, Copy)]
+enum PublishState {
+    Committed(u64),
+    Failed,
+}
+
+fn compact_deque<T>(deque: &mut VecDeque<T>) {
+    if deque.is_empty() {
+        *deque = VecDeque::new();
+    } else if deque.len().saturating_mul(2) <= deque.capacity() {
+        deque.shrink_to_fit();
+    }
 }
 
 struct CommitOutcome {
     committed: bool,
     apply_dur: Option<Duration>,
+    restart_refused: bool,
 }
 
 /// The writer: drains incoming rows, splits queued backlogs into adaptive waves to overlap
@@ -2888,15 +3132,8 @@ struct CommitOutcome {
 /// pressure, disk failure, log restart, or shutdown — zero timers, zero polling). A job commits
 /// everything queued before it first; a commit that fails is tried again batch by batch.
 fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
-    let mut exit = WriterExitGuard {
-        wake: &env.wake,
-        sends: &env.sends,
-        pressure: &env.pressure,
-        stopped: false,
-    };
-    let mut pending: Vec<E::Row> = Vec::new();
-    let mut batches: VecDeque<Batch> = VecDeque::new();
-    let mut ends: Vec<usize> = Vec::new();
+    env.wake.set_writer_thread(std::thread::current().id());
+    let mut guard = WriterGuard::new(&env);
     let mut state = WriterState {
         commits: 0,
         committed_budget_gen: 0,
@@ -2905,53 +3142,70 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
         wave_plan: WavePlan::Idle,
     };
     let commit = |engine: &mut E,
-                  pending: &mut Vec<E::Row>,
-                  batches: &mut VecDeque<Batch>,
-                  ends: &mut Vec<usize>,
+                  turn: &mut ActiveTurn<E>,
                   commits: &mut u64,
                   record_timing: bool,
-                  wave_remaining: Option<u64>|
+                  wave_remaining: Option<u64>,
+                  service_restart: bool|
      -> CommitOutcome {
-        if batches.is_empty() {
+        if turn.batches.is_empty() {
             return CommitOutcome {
                 committed: false,
                 apply_dur: None,
+                restart_refused: false,
             };
         }
         let apply_began = Instant::now();
         let commits_before = *commits;
+        let mut restart_elapsed = Duration::ZERO;
+        let mut restart_refused = false;
         // A commit made: counted, its watchers told; its number, for its batches' fates.
         let made = |commits: &mut u64, written: usize, began: Instant| {
-            *commits = commits.saturating_add(1);
+            *commits = commits.saturating_add(1).min(DISK_FAILED.saturating_sub(1));
             env.meter.committed(written, began.elapsed());
             notify(&env.watchers);
             *commits
         };
-        let publish_prefix = |pending: &mut Vec<E::Row>,
-                              batches: &mut VecDeque<Batch>,
-                              ends: &mut Vec<usize>,
+        let publish_prefix = |turn: &mut ActiveTurn<E>,
                               count: usize,
+                              publish_state: PublishState,
                               commits_now: u64,
                               committed_delta: u64,
                               timed_delta: u64| {
-            let mut telling: Vec<(Arc<Fate>, Option<u64>)> = Vec::new();
+            let take = count.min(turn.batches.len());
+            let prefix_rows = turn
+                .batches
+                .iter()
+                .take(take)
+                .fold(0usize, |acc, b| acc.saturating_add(b.rows));
+            for _ in 0..prefix_rows {
+                let _ = turn.pending.pop_front();
+            }
+            let finished_turn = take >= turn.batches.len();
+            if finished_turn {
+                turn.pending = VecDeque::new();
+            } else {
+                compact_deque(&mut turn.pending);
+            }
+            let mut telling: Vec<(Arc<Fate>, Notice)> = Vec::new();
             let mut settled_count = 0u64;
-            for _ in 0..count {
+            for _ in 0..take {
                 let Some(Batch {
-                    keys,
-                    fate,
-                    _queued,
-                    ..
-                }) = batches.pop_front()
+                    keys, fate, queued, ..
+                }) = turn.batches.pop_front()
                 else {
                     break;
                 };
-                // Return queue charges before settling keys so readers waking on `committed`
-                // observe released budget room immediately.
-                drop(_queued);
+                // Row ownership and contracted backing storage are already released above before
+                // returning the charge, and before settling keys so waking waiters see free room.
+                drop(queued);
+                let (state_val, notice) = match publish_state {
+                    PublishState::Committed(c) => (c, Notice::Committed(c)),
+                    PublishState::Failed => (FAILED, Notice::Refused(Refused::Failed)),
+                };
+                fate.state.store(state_val, Ordering::Release);
                 if locked(&fate.then).is_some() {
-                    let st = fate.state.load(Ordering::Acquire);
-                    telling.push((fate.clone(), if st == FAILED { None } else { Some(st) }));
+                    telling.push((fate, notice));
                 }
                 env.sends.settled(&keys);
                 settled_count = settled_count.saturating_add(1);
@@ -2959,11 +3213,15 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
             if !telling.is_empty() {
                 env.sends.to_tell(telling.into_iter());
             }
-            let finished_turn = batches.is_empty();
             if finished_turn {
-                *pending = Vec::new();
-                *batches = VecDeque::new();
-                *ends = Vec::new();
+                turn.batches = VecDeque::new();
+                turn.ends = Vec::new();
+            } else {
+                compact_deque(&mut turn.batches);
+                if turn.batches.len().saturating_mul(2) <= turn.ends.capacity() {
+                    turn.ends.clear();
+                    turn.ends.shrink_to(turn.batches.len());
+                }
             }
             let turn_wave_remaining = if finished_turn && committed_delta > 0 {
                 wave_remaining
@@ -2973,110 +3231,127 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
             env.sends
                 .wake_commit(settled_count, commits_now, timed_delta, turn_wave_remaining);
         };
-
-        // The batches in as few commits as the engine takes them in (decision 23): `start` is the
-        // first row of `batches.front()`. After any strict partial acceptance `n < offer`, bound
-        // the next offer by `2 * n` (amortized doubling, CLRS §17.4) so total offered boundaries
-        // stay strictly `< 3 * N` even when an engine accepts one batch per commit.
-        let mut start = 0usize;
-        let mut offer_limit: Option<usize> = None;
-        while !batches.is_empty() {
-            let remaining = batches.len();
-            let offer = offer_limit.map_or(remaining, |limit| limit.min(remaining));
-            let Some(last_offered) = offer.checked_sub(1).and_then(|i| batches.get(i)) else {
-                break;
-            };
-            let offer_end = last_offered.end;
-            ends.clear();
-            for b in batches.iter().take(offer) {
-                ends.push(b.end.saturating_sub(start));
+        let mut try_mid_turn_restart = |engine: &mut E| {
+            if !service_restart {
+                return;
             }
             let began = Instant::now();
-            let failure = match engine
-                .apply_batches(pending.get(start..offer_end).unwrap_or_default(), ends)
-            {
+            match env.readers.restart_if_requested(|| engine.restart_log()) {
+                RestartOutcome::NotRun => {}
+                RestartOutcome::Done => {
+                    restart_elapsed = restart_elapsed.saturating_add(began.elapsed());
+                }
+                RestartOutcome::Refused => {
+                    restart_elapsed = restart_elapsed.saturating_add(began.elapsed());
+                    restart_refused = true;
+                }
+            }
+        };
+
+        // The batches in as few commits as the engine takes them in (decision 23): `turn.pending`
+        // starts at `turn.batches.front()`. After any strict partial acceptance `n < offer`, bound
+        // the next offer by `2 * n` (amortized doubling, CLRS §17.4) so total offered boundaries
+        // stay strictly `< 3 * N` even when an engine accepts one batch per commit.
+        let mut offer_limit: Option<usize> = None;
+        while !turn.batches.is_empty() {
+            let remaining = turn.batches.len();
+            let offer = offer_limit.map_or(remaining, |limit| limit.min(remaining));
+            if offer == 0 {
+                break;
+            }
+            turn.ends.clear();
+            let mut offer_rows = 0usize;
+            for b in turn.batches.iter().take(offer) {
+                offer_rows = offer_rows.saturating_add(b.rows);
+                turn.ends.push(offer_rows);
+            }
+            let slice = turn
+                .pending
+                .make_contiguous()
+                .get(..offer_rows)
+                .unwrap_or_default();
+            let began = Instant::now();
+            let failure = match engine.apply_batches(slice, &turn.ends) {
                 Ok((n, written)) => {
                     let n = n.min(offer);
-                    match n.checked_sub(1).and_then(|last| batches.get(last)) {
-                        Some(last) => {
-                            let commit = made(commits, written, began);
-                            for b in batches.iter().take(n) {
-                                b.fate.state.store(commit, Ordering::Release);
-                            }
-                            start = last.end;
-                            if n < offer || offer_limit.is_some() {
-                                offer_limit = Some(n.saturating_mul(2).max(1));
-                            }
-                            let committed_delta = commits.saturating_sub(commits_before);
-                            let timed_delta = u64::from(record_timing);
-                            publish_prefix(
-                                pending,
-                                batches,
-                                ends,
-                                n,
-                                *commits,
-                                committed_delta,
-                                timed_delta,
-                            );
-                            continue;
+                    if n > 0 {
+                        let commit = made(commits, written, began);
+                        if n < offer || offer_limit.is_some() {
+                            offer_limit = Some(n.saturating_mul(2).max(1));
                         }
-                        None => {
-                            anyhow::anyhow!("the engine committed none of {offer} batches")
+                        let committed_delta = commits.saturating_sub(commits_before);
+                        let timed_delta = u64::from(record_timing);
+                        publish_prefix(
+                            turn,
+                            n,
+                            PublishState::Committed(commit),
+                            *commits,
+                            committed_delta,
+                            timed_delta,
+                        );
+                        if !turn.batches.is_empty() {
+                            try_mid_turn_restart(engine);
                         }
+                        continue;
                     }
+                    anyhow::anyhow!("the engine committed none of {offer} batches")
                 }
                 Err(e) => e,
             };
             tracing::warn!(target: "amphora.store", event = "commit_failed", error = %format!("{failure:#}"), batches = offer, "a commit failed; its batches are tried one by one");
+            // The failed offer rolled back cleanly; service any newly requested restart before
+            // starting single-batch fallback.
+            try_mid_turn_restart(engine);
             // Each batch in the failed offer alone: one that can't be committed takes no other
             // with it, and any unoffered suffix returns to `apply_batches`.
             for _ in 0..offer {
-                let Some(front_end) = batches.front().map(|b| b.end) else {
+                let Some(batch_rows) = turn.batches.front().map(|b| b.rows) else {
                     break;
                 };
-                let rows = pending.get(start..front_end).unwrap_or_default();
-                start = front_end;
+                let rows = turn
+                    .pending
+                    .make_contiguous()
+                    .get(..batch_rows)
+                    .unwrap_or_default();
                 let began = Instant::now();
-                let timed_delta = match engine.apply(rows) {
+                let (publish_state, timed_delta) = match engine.apply(rows) {
                     Ok(written) => {
                         let commit = made(commits, written, began);
-                        if let Some(b) = batches.front() {
-                            b.fate.state.store(commit, Ordering::Release);
-                        }
-                        u64::from(record_timing)
+                        (PublishState::Committed(commit), u64::from(record_timing))
                     }
                     Err(e) => {
-                        if let Some(b) = batches.front() {
-                            b.fate.state.store(FAILED, Ordering::Release);
-                        }
                         let failed = env.meter.failed();
                         if failed.is_power_of_two() {
                             tracing::warn!(target: "amphora.store", event = "batch_failed", error = %format!("{e:#}"), failed, "a batch couldn't be committed; its sender is told");
                         }
-                        0
+                        (PublishState::Failed, 0)
                     }
                 };
                 let committed_delta = commits.saturating_sub(commits_before);
                 publish_prefix(
-                    pending,
-                    batches,
-                    ends,
+                    turn,
                     1,
+                    publish_state,
                     *commits,
                     committed_delta,
                     timed_delta,
                 );
+                if !turn.batches.is_empty() {
+                    try_mid_turn_restart(engine);
+                }
             }
         }
         let committed_delta = commits.saturating_sub(commits_before);
-        let apply_dur = (committed_delta > 0 && record_timing).then(|| apply_began.elapsed());
+        let apply_dur = (committed_delta > 0 && record_timing)
+            .then(|| apply_began.elapsed().saturating_sub(restart_elapsed));
         CommitOutcome {
             committed: committed_delta > 0,
             apply_dur,
+            restart_refused,
         }
     };
     loop {
-        let turn = env.wake.next_turn(&mut pending, &mut batches, &env, &state);
+        let turn = env.wake.next_turn(&mut guard.turn, &env, &state);
         let began = Instant::now();
         let quiet = matches!(turn, WriterTurn::Idle { quiet: true });
         match turn {
@@ -3088,12 +3363,11 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
             } => {
                 let outcome = commit(
                     &mut engine,
-                    &mut pending,
-                    &mut batches,
-                    &mut ends,
+                    &mut guard.turn,
                     &mut state.commits,
                     record_timing,
                     wave_remaining,
+                    true,
                 );
                 if let Some(dur) = outcome.apply_dur {
                     state.last_apply_dur = dur;
@@ -3104,21 +3378,23 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                 } else {
                     WavePlan::Idle
                 };
-                env.readers.restart_if_asked(|| engine.restart_log());
+                if !outcome.restart_refused {
+                    let _ = env.readers.restart_if_asked(|| engine.restart_log());
+                }
             }
             WriterTurn::Run {
                 job,
                 commit_budget_gen,
                 commit_record_timing,
             } => {
+                guard.active_job = Some(job);
                 let outcome = commit(
                     &mut engine,
-                    &mut pending,
-                    &mut batches,
-                    &mut ends,
+                    &mut guard.turn,
                     &mut state.commits,
                     commit_record_timing,
                     None,
+                    true,
                 );
                 if let Some(dur) = outcome.apply_dur {
                     state.last_apply_dur = dur;
@@ -3127,26 +3403,29 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                     state.committed_budget_gen = budget_gen;
                 }
                 state.wave_plan = WavePlan::Idle;
-                job(&mut engine);
+                if !outcome.restart_refused {
+                    let _ = env.readers.restart_if_requested(|| engine.restart_log());
+                }
+                if let Some(job) = guard.active_job.take() {
+                    job(&mut engine);
+                }
                 env.meter.ran();
             }
             WriterTurn::Idle { .. } => {
                 state.wave_plan = WavePlan::Idle;
-                env.readers.restart_if_asked(|| engine.restart_log());
+                let _ = env.readers.restart_if_asked(|| engine.restart_log());
             }
             WriterTurn::Disconnected => {
                 let _ = commit(
                     &mut engine,
-                    &mut pending,
-                    &mut batches,
-                    &mut ends,
+                    &mut guard.turn,
                     &mut state.commits,
                     false,
                     None,
+                    false,
                 );
                 env.readers.release();
-                exit.stop_now();
-                env.sends.stop();
+                guard.stop_now();
                 return;
             }
         }
@@ -3166,16 +3445,14 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
             tracing::error!(target: "amphora.store", event = "upkeep_failed", error = %format!("{e:#}"), "the engine's upkeep failed; the store stops");
             let _ = commit(
                 &mut engine,
-                &mut pending,
-                &mut batches,
-                &mut ends,
+                &mut guard.turn,
                 &mut state.commits,
                 false,
                 None,
+                false,
             );
             env.readers.release();
-            exit.stop_now();
-            env.sends.stop();
+            guard.stop_now();
             return;
         }
         env.meter.held(began.elapsed());
@@ -5937,5 +6214,122 @@ mod tests {
                 "queued Msg::Run barrier must commit all 10 preceding rows in one shot without splitting"
             );
         }
+    }
+
+    /// W4-A5 R3 P4 #2 (`event-driven`, `no-picked-constants`): the notifier thread must wait
+    /// directly on `Condvar::wait` and exit immediately on `Sends::stop()` without a 1-second
+    /// timed-wait poll loop, while still delivering any committed callbacks awaiting durability.
+    #[test]
+    fn w4a5_r3_unit_notifier_wakes_immediately_on_stop_without_polling() {
+        // Subcase 1: idle notifier parks once and wakes immediately on `Sends::stop()`.
+        {
+            let sends = Arc::new(Sends::default());
+            let (done_tx, done_rx) = mpsc::channel();
+            let (first_tx, first_rx) = mpsc::channel();
+            let sends_thread = Arc::clone(&sends);
+            let handle = std::thread::spawn(move || {
+                notifier(&sends_thread);
+                let _ = done_tx.send(());
+            });
+
+            let fate = Arc::new(Fate {
+                state: AtomicU64::new(FAILED),
+                then: Mutex::new(Some(Box::new(move |res| {
+                    let _ = first_tx.send(res);
+                }))),
+            });
+            sends.to_tell(std::iter::once((fate, Notice::Refused(Refused::Failed))));
+            assert_eq!(
+                first_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Err(Refused::Failed)
+            );
+            // Wait deterministically until notifier enters its condvar wait after the callback.
+            {
+                let mut notices = locked(&sends.notices);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while notices.waits == 0 {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "notifier never parked on sends.noticed");
+                    notices = sends.notifier_parked.wait_timeout(notices, left).unwrap().0;
+                }
+            }
+            let waits_before_stop = locked(&sends.notices).waits;
+            sends.stop();
+            assert_eq!(
+                done_rx.recv_timeout(Duration::from_millis(250)),
+                Ok(()),
+                "notifier did not wake immediately on Sends::stop(); still stuck in timed poll"
+            );
+            handle.join().unwrap();
+            assert_eq!(
+                locked(&sends.notices).waits,
+                waits_before_stop,
+                "notifier must exit on the stop wake without re-entering wait"
+            );
+        }
+
+        // Subcase 2: stopping while a committed callback awaits durability must keep notifier
+        // alive until `made_durable` covers that commit, deliver `Ok(())`, and then exit.
+        {
+            let sends = Arc::new(Sends::default());
+            let (done_tx, done_rx) = mpsc::channel();
+            let (cb_tx, cb_rx) = mpsc::channel();
+            let sends_thread = Arc::clone(&sends);
+            let handle = std::thread::spawn(move || {
+                notifier(&sends_thread);
+                let _ = done_tx.send(());
+            });
+
+            let fate = Arc::new(Fate {
+                state: AtomicU64::new(1),
+                then: Mutex::new(Some(Box::new(move |res| {
+                    let _ = cb_tx.send(res);
+                }))),
+            });
+            sends.to_tell(std::iter::once((fate, Notice::Committed(1))));
+            sends.stop();
+            assert_eq!(
+                done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "notifier must wait for awaiting committed callback before exiting on stop"
+            );
+            sends.made_durable(Progress {
+                batches: 1,
+                commits: 1,
+            });
+            assert_eq!(cb_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Ok(()));
+            assert_eq!(done_rx.recv_timeout(Duration::from_millis(250)), Ok(()));
+            handle.join().unwrap();
+        }
+    }
+
+    /// W4-A5 R3 P2 #3 (`minimize-state-stores`): verifies `compact_deque` contracts backing
+    /// storage geometrically without O(N^2) work as elements drain from the front and releases all
+    /// capacity when emptied.
+    #[test]
+    fn w4a5_r3_unit_compact_deque_bounds_retained_backing_storage() {
+        let mut deque: VecDeque<[u8; 4096]> = VecDeque::with_capacity(64);
+        for i in 0..64u8 {
+            deque.push_back([i; 4096]);
+        }
+        assert!(deque.capacity() >= 64);
+
+        for remaining in (1..64usize).rev() {
+            let _ = deque.pop_front();
+            compact_deque(&mut deque);
+            assert_eq!(deque.len(), remaining);
+            assert!(
+                deque.capacity() < remaining.saturating_mul(2).max(2),
+                "retained backing capacity {} exceeded 2x live rows {}",
+                deque.capacity(),
+                remaining
+            );
+            // Contiguous prefix invariant: front-only popping never wraps the ring buffer.
+            assert!(deque.as_slices().1.is_empty());
+        }
+        let _ = deque.pop_front();
+        compact_deque(&mut deque);
+        assert!(deque.is_empty());
+        assert_eq!(deque.capacity(), 0);
     }
 }

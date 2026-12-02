@@ -4057,3 +4057,986 @@ fn w4a5_r2_positive_commit_rows_never_combines_past_cap_when_each_put_fits() {
     let sizes: Vec<usize> = shared_held.commits()[1..].iter().map(|c| c.rows).collect();
     assert_eq!(sizes, vec![2, 2]);
 }
+
+/// W4-A5 R3 P2 #1 (`restart.rs`, `waverestart.rs`, `event-driven`): a newly requested WAL restart
+/// during a multi-transaction commit turn must be serviced at the very next safe transaction
+/// boundary across (A) single-turn `apply_batches` partial prefixes, (B) adaptive wave splits, and
+/// (C) single-batch fallback loops, while (D) preserving the refused-restart retry policy (never
+/// spinning on every transaction in a turn after `Ok(false)`).
+#[test]
+fn w4a5_r3_wal_restart_services_at_next_transaction_boundary_across_prefix_wave_and_fallback() {
+    #[derive(Default)]
+    struct RestartTurnState {
+        log: u64,
+        passes: usize,
+        commits: usize,
+        allow_restart: bool,
+        restart_at: Vec<usize>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Prefix { pause_last_row: u32 },
+        Fallback { pause_last_row: u32 },
+    }
+
+    struct RestartTurnEngine {
+        mode: Mode,
+        slow_warmup_flush: bool,
+        state: Arc<(std::sync::Mutex<RestartTurnState>, std::sync::Condvar)>,
+        first_tx: std::sync::mpsc::Sender<()>,
+        first_go: std::sync::mpsc::Receiver<()>,
+        last_tx: std::sync::mpsc::Sender<()>,
+        last_go: std::sync::mpsc::Receiver<()>,
+        failed_once: bool,
+    }
+
+    impl Engine for RestartTurnEngine {
+        type Row = u32;
+        type Reader = Arc<(std::sync::Mutex<RestartTurnState>, std::sync::Condvar)>;
+
+        fn key(id: &u32) -> &str {
+            if *id == 0 { "first" } else { "other" }
+        }
+        fn row_bytes(_: &u32) -> usize {
+            4
+        }
+        fn flusher(&self) -> Option<Flush> {
+            if !self.slow_warmup_flush {
+                return None;
+            }
+            let warm = std::sync::atomic::AtomicBool::new(true);
+            Some(Box::new(move || {
+                if warm.swap(false, Ordering::SeqCst) {
+                    park_for(Duration::from_millis(60));
+                }
+                Ok(())
+            }))
+        }
+        fn opener(&self) -> Option<Opener<Self::Reader>> {
+            let state = Arc::clone(&self.state);
+            Some(Arc::new(move || Ok(Arc::clone(&state))))
+        }
+        fn uncopied(r: &mut Self::Reader) -> anyhow::Result<Option<Checkpointed>> {
+            Ok(Some(Checkpointed {
+                log: r.0.lock().unwrap().log,
+                left: 0,
+            }))
+        }
+        fn checkpoint(r: &mut Self::Reader) -> anyhow::Result<Checkpointed> {
+            let mut s = r.0.lock().unwrap();
+            let log = s.log;
+            if log > 0 {
+                s.passes += 1;
+                r.1.notify_all();
+            }
+            Ok(Checkpointed { log, left: 0 })
+        }
+        fn restart_log(&mut self) -> anyhow::Result<bool> {
+            let mut s = self.state.0.lock().unwrap();
+            let done = s.commits;
+            s.restart_at.push(done);
+            let ok = s.allow_restart;
+            if ok {
+                s.log = 0;
+            }
+            self.state.1.notify_all();
+            Ok(ok)
+        }
+        fn apply(&mut self, rows: &[u32]) -> anyhow::Result<usize> {
+            let Mode::Fallback { pause_last_row } = self.mode else {
+                anyhow::bail!("unexpected fallback")
+            };
+            let id = rows[0];
+            if id == 0 {
+                self.first_tx.send(())?;
+                self.first_go.recv_timeout(Duration::from_secs(8))?;
+            } else if id == pause_last_row {
+                self.last_tx.send(())?;
+                self.last_go.recv_timeout(Duration::from_secs(8))?;
+            }
+            self.state.0.lock().unwrap().commits += 1;
+            Ok(rows.len())
+        }
+        fn apply_batches(
+            &mut self,
+            rows: &[u32],
+            ends: &[usize],
+        ) -> anyhow::Result<(usize, usize)> {
+            assert_eq!(ends[0], 1);
+            match self.mode {
+                Mode::Prefix { pause_last_row } => {
+                    let id = rows[0];
+                    if id == 0 {
+                        self.first_tx.send(())?;
+                        self.first_go.recv_timeout(Duration::from_secs(8))?;
+                    } else if id == pause_last_row {
+                        self.last_tx.send(())?;
+                        self.last_go.recv_timeout(Duration::from_secs(8))?;
+                    }
+                    self.state.0.lock().unwrap().commits += 1;
+                    Ok((1, 1))
+                }
+                Mode::Fallback { .. } => {
+                    if !self.failed_once && rows[0] == 0 {
+                        self.failed_once = true;
+                        anyhow::bail!("trigger single-batch fallback");
+                    }
+                    self.state.0.lock().unwrap().commits += 1;
+                    Ok((ends.len(), rows.len()))
+                }
+            }
+        }
+    }
+
+    // Subcase A: single multi-transaction turn (1,025 batches, 1 per commit) must service the
+    // restart right after tx 1, long before tx 1,025 begins.
+    {
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (first_resume, first_go) = std::sync::mpsc::channel();
+        let (last_tx, last_rx) = std::sync::mpsc::channel();
+        let (last_resume, last_go) = std::sync::mpsc::channel();
+        let state = Arc::new((
+            std::sync::Mutex::new(RestartTurnState {
+                allow_restart: true,
+                ..RestartTurnState::default()
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let store = Store::start(
+            RestartTurnEngine {
+                mode: Mode::Prefix {
+                    pause_last_row: 1024,
+                },
+                slow_warmup_flush: false,
+                state: Arc::clone(&state),
+                first_tx,
+                first_go,
+                last_tx,
+                last_go,
+                failed_once: false,
+            },
+            Config {
+                log_frames: 64,
+                checkpoint_every: Duration::from_millis(1),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let hold = WriterHold::acquire(&store);
+        for i in 0..1025u32 {
+            store.put(vec![i]).unwrap();
+        }
+        hold.release();
+        first_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        {
+            let mut s = state.0.lock().unwrap();
+            s.log = 256;
+            let (s, _) = state
+                .1
+                .wait_timeout_while(s, Duration::from_secs(5), |st| st.passes < 2)
+                .unwrap();
+            assert!(s.passes >= 2);
+        }
+        first_resume.send(()).unwrap();
+        last_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        let seen = state.0.lock().unwrap().restart_at.clone();
+        last_resume.send(()).unwrap();
+        store.sync(soon()).unwrap();
+        assert_eq!(
+            seen,
+            vec![1],
+            "WAL restart requested during tx 1 of a 1,025-tx turn must run right after tx 1, got {seen:?}"
+        );
+    }
+
+    // Subcase B: adaptive wave split (first wave = 513 txes) must service the restart right after
+    // wave 1's first transaction (commit 2 after warmup), not wait for all 513 txes.
+    {
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (first_resume, first_go) = std::sync::mpsc::channel();
+        let (last_tx, last_rx) = std::sync::mpsc::channel();
+        let (last_resume, last_go) = std::sync::mpsc::channel();
+        let state = Arc::new((
+            std::sync::Mutex::new(RestartTurnState {
+                allow_restart: true,
+                ..RestartTurnState::default()
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let store = Store::start(
+            RestartTurnEngine {
+                mode: Mode::Prefix {
+                    pause_last_row: 512,
+                },
+                slow_warmup_flush: true,
+                state: Arc::clone(&state),
+                first_tx,
+                first_go,
+                last_tx,
+                last_go,
+                failed_once: false,
+            },
+            Config {
+                log_frames: 64,
+                checkpoint_every: Duration::from_millis(1),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let warm = store.put(vec![2000]).unwrap();
+        store.durable(&warm, soon()).unwrap();
+        while store.counters().flushes == 0 {
+            std::thread::yield_now();
+        }
+        let hold = WriterHold::acquire(&store);
+        for i in 0..1025u32 {
+            store.put(vec![i]).unwrap();
+        }
+        hold.release();
+        first_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        {
+            let mut s = state.0.lock().unwrap();
+            s.log = 256;
+            let (s, _) = state
+                .1
+                .wait_timeout_while(s, Duration::from_secs(5), |st| st.passes < 2)
+                .unwrap();
+            assert!(s.passes >= 2);
+        }
+        first_resume.send(()).unwrap();
+        last_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        let seen = state.0.lock().unwrap().restart_at.clone();
+        last_resume.send(()).unwrap();
+        store.sync(soon()).unwrap();
+        assert_eq!(
+            seen,
+            vec![2],
+            "WAL restart requested during wave 1 tx 1 must run right after commit 2, got {seen:?}"
+        );
+    }
+
+    // Subcase C: single-batch fallback loop must service a newly requested restart right after
+    // fallback batch 0, not wait for the rest of the fallback batches.
+    {
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (first_resume, first_go) = std::sync::mpsc::channel();
+        let (last_tx, last_rx) = std::sync::mpsc::channel();
+        let (last_resume, last_go) = std::sync::mpsc::channel();
+        let state = Arc::new((
+            std::sync::Mutex::new(RestartTurnState {
+                allow_restart: true,
+                ..RestartTurnState::default()
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let store = Store::start(
+            RestartTurnEngine {
+                mode: Mode::Fallback { pause_last_row: 7 },
+                slow_warmup_flush: false,
+                state: Arc::clone(&state),
+                first_tx,
+                first_go,
+                last_tx,
+                last_go,
+                failed_once: false,
+            },
+            Config {
+                log_frames: 64,
+                checkpoint_every: Duration::from_millis(1),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let hold = WriterHold::acquire(&store);
+        for i in 0..8u32 {
+            store.put(vec![i]).unwrap();
+        }
+        hold.release();
+        first_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        {
+            let mut s = state.0.lock().unwrap();
+            s.log = 256;
+            let (s, _) = state
+                .1
+                .wait_timeout_while(s, Duration::from_secs(5), |st| st.passes < 2)
+                .unwrap();
+            assert!(s.passes >= 2);
+        }
+        first_resume.send(()).unwrap();
+        last_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        let seen = state.0.lock().unwrap().restart_at.clone();
+        last_resume.send(()).unwrap();
+        store.sync(soon()).unwrap();
+        assert_eq!(
+            seen,
+            vec![1],
+            "WAL restart requested during fallback batch 0 must run right after batch 0, got {seen:?}"
+        );
+    }
+
+    // Subcase D: refused restart (`Ok(false)`) during tx 1 of a 16-tx turn must be attempted ONCE
+    // after tx 1 (never spin-retried on txes 2..16), then retried and satisfied on the next turn.
+    {
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (first_resume, first_go) = std::sync::mpsc::channel();
+        let (last_tx, last_rx) = std::sync::mpsc::channel();
+        let (last_resume, last_go) = std::sync::mpsc::channel();
+        let state = Arc::new((
+            std::sync::Mutex::new(RestartTurnState {
+                allow_restart: false,
+                ..RestartTurnState::default()
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let store = Store::start(
+            RestartTurnEngine {
+                mode: Mode::Prefix { pause_last_row: 15 },
+                slow_warmup_flush: false,
+                state: Arc::clone(&state),
+                first_tx,
+                first_go,
+                last_tx,
+                last_go,
+                failed_once: false,
+            },
+            Config {
+                log_frames: 64,
+                checkpoint_every: Duration::from_millis(1),
+                idle_every: Duration::from_secs(60),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let hold = WriterHold::acquire(&store);
+        for i in 0..16u32 {
+            store.put(vec![i]).unwrap();
+        }
+        hold.release();
+        first_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        {
+            let mut s = state.0.lock().unwrap();
+            s.log = 256;
+            let (s, _) = state
+                .1
+                .wait_timeout_while(s, Duration::from_secs(5), |st| st.passes < 2)
+                .unwrap();
+            assert!(s.passes >= 2);
+        }
+        first_resume.send(()).unwrap();
+        last_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        let during_turn = state.0.lock().unwrap().restart_at.clone();
+        last_resume.send(()).unwrap();
+        store.sync(soon()).unwrap();
+        let after_first_turn = state.0.lock().unwrap().restart_at.clone();
+        assert_eq!(
+            during_turn,
+            vec![1],
+            "refused restart must be tried once after tx 1 and NOT spin on txes 2..15, got {during_turn:?}"
+        );
+        assert_eq!(
+            after_first_turn,
+            vec![1],
+            "refused restart already attempted in this turn must wait for the next turn, got {after_first_turn:?}"
+        );
+        state.0.lock().unwrap().allow_restart = true;
+        let next = store.put(vec![99]).unwrap();
+        store.durable(&next, soon()).unwrap();
+        let after_second_turn = state.0.lock().unwrap().restart_at.clone();
+        assert_eq!(
+            after_second_turn,
+            vec![1, 17],
+            "refused restart must retry and succeed on the next commit turn, got {after_second_turn:?}"
+        );
+    }
+}
+
+/// W4-A5 R3 P2 #2 (`cohort.rs`, `no-implicit-states`, Decision 14): replanning wave 2 of a
+/// multi-wave split must keep the original frozen cohort end and never absorb a post-split write
+/// into `WaveReady::cohort_end` so Decision 14's flush fence is preserved.
+#[test]
+fn w4a5_r3_wave_replanning_freezes_cohort_boundary_for_decision_14() {
+    struct CohortEngine {
+        applied: Arc<std::sync::Mutex<Vec<usize>>>,
+        flushes: Arc<std::sync::Mutex<Vec<usize>>>,
+        original_began: std::sync::mpsc::Sender<()>,
+        original_go: std::sync::mpsc::Receiver<()>,
+        tail_began: std::sync::mpsc::Sender<()>,
+        tail_go: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Engine for CohortEngine {
+        type Row = &'static str;
+        type Reader = ();
+
+        fn key(row: &Self::Row) -> &str {
+            row
+        }
+        fn row_bytes(_: &Self::Row) -> usize {
+            0
+        }
+        fn flush_concurrency(&self) -> usize {
+            2
+        }
+        fn apply(&mut self, rows: &[Self::Row]) -> anyhow::Result<usize> {
+            if rows.contains(&"first") {
+                self.original_began.send(())?;
+                self.original_go.recv_timeout(Duration::from_secs(8))?;
+            }
+            if rows.contains(&"later") {
+                self.tail_began.send(())?;
+                self.tail_go.recv_timeout(Duration::from_secs(8))?;
+            }
+            self.applied.lock().unwrap().push(rows.len());
+            Ok(rows.len())
+        }
+        fn settled_flusher(&self) -> Option<amphora::store::SettledFlush> {
+            let applied = Arc::clone(&self.applied);
+            let flushes = Arc::clone(&self.flushes);
+            Some(Box::new(move |settle| {
+                let rows = applied.lock().unwrap().iter().sum::<usize>();
+                flushes.lock().unwrap().push(rows);
+                if rows == 1 {
+                    park_for(Duration::from_millis(60));
+                }
+                settle(Ok(()));
+                Ok(())
+            }))
+        }
+    }
+
+    let (original_began, before) = std::sync::mpsc::channel();
+    let (resume, original_go) = std::sync::mpsc::channel();
+    let (tail_began, tail) = std::sync::mpsc::channel();
+    let (finish, tail_go) = std::sync::mpsc::channel();
+    let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let flushes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store = Store::start(
+        CohortEngine {
+            applied: Arc::clone(&applied),
+            flushes: Arc::clone(&flushes),
+            original_began,
+            original_go,
+            tail_began,
+            tail_go,
+        },
+        Config {
+            flushers: 2,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+
+    let seed = store.put(vec!["seed"]).unwrap();
+    store.durable(&seed, soon()).unwrap();
+    while store.counters().flushes == 0 {
+        std::thread::yield_now();
+    }
+
+    let hold = WriterHold::acquire(&store);
+    let first = store.put(vec!["first"]).unwrap();
+    for _ in 1..6 {
+        store.put(vec!["cohort"]).unwrap();
+    }
+    hold.release();
+
+    before.recv_timeout(Duration::from_secs(8)).unwrap();
+    let later = store.put(vec!["later"]).unwrap();
+    resume.send(()).unwrap();
+    tail.recv_timeout(Duration::from_secs(8)).unwrap();
+
+    let first_while_tail = store.durable(&first, Instant::now() + Duration::from_millis(250));
+    let before_flush = flushes.lock().unwrap().clone();
+    finish.send(()).unwrap();
+    store.durable(&later, soon()).unwrap();
+    store.sync(soon()).unwrap();
+    let final_flushes = flushes.lock().unwrap().clone();
+
+    assert_eq!(
+        first_while_tail,
+        Err(Refused::Timeout),
+        "first ticket must not bypass Decision 14 while post-split `later` is still held in apply"
+    );
+    assert_eq!(
+        before_flush,
+        vec![1],
+        "replanning wave 2 must not move cohort_end to include `later`: got {before_flush:?}"
+    );
+    assert_eq!(
+        final_flushes,
+        vec![1, 8],
+        "final flush must cover all 8 rows together under Decision 14, got {final_flushes:?}"
+    );
+}
+
+/// W4-A5 R3 P2 #3 (`partial.rs memory`, `minimize-state-stores`): publishing a durable prefix must
+/// drop ownership of its row payloads BEFORE returning its queue charge, so live resident payload
+/// bytes never exceed charged queue bytes while subsequent offers are blocked.
+#[test]
+fn w4a5_r3_prefix_publish_drops_row_payloads_before_returning_queue_charge() {
+    use std::sync::Weak;
+
+    struct PayloadRow {
+        key: &'static str,
+        id: u32,
+        data: Arc<Vec<u8>>,
+    }
+
+    struct PartialMemoryEngine {
+        entered: std::sync::mpsc::Sender<()>,
+        resumed: std::sync::mpsc::Receiver<()>,
+        calls: usize,
+        writes: Arc<std::sync::Mutex<Vec<u32>>>,
+    }
+
+    impl Engine for PartialMemoryEngine {
+        type Row = PayloadRow;
+        type Reader = ();
+
+        fn key(row: &PayloadRow) -> &str {
+            row.key
+        }
+        fn row_bytes(row: &PayloadRow) -> usize {
+            row.data.len()
+        }
+        fn apply(&mut self, _: &[PayloadRow]) -> anyhow::Result<usize> {
+            anyhow::bail!("unexpected fallback")
+        }
+        fn apply_batches(
+            &mut self,
+            rows: &[PayloadRow],
+            ends: &[usize],
+        ) -> anyhow::Result<(usize, usize)> {
+            self.calls += 1;
+            assert_eq!(ends.last().copied(), Some(rows.len()));
+            if self.calls == 1 {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .extend(rows[..ends[0]].iter().map(|r| r.id));
+                return Ok((1, ends[0]));
+            }
+            if self.calls == 2 {
+                self.entered.send(())?;
+                self.resumed.recv_timeout(Duration::from_secs(8))?;
+            }
+            self.writes
+                .lock()
+                .unwrap()
+                .extend(rows.iter().map(|r| r.id));
+            Ok((ends.len(), rows.len()))
+        }
+    }
+
+    let _budget_guard = BUDGET_LOCK.write().unwrap();
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (go, resumed) = std::sync::mpsc::channel();
+    let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store = Store::start(
+        PartialMemoryEngine {
+            entered,
+            resumed,
+            calls: 0,
+            writes: Arc::clone(&writes),
+        },
+        Config::default(),
+    )
+    .unwrap();
+
+    let hold = WriterHold::acquire(&store);
+    let mut tickets = Vec::new();
+    let mut early: Vec<Weak<Vec<u8>>> = Vec::new();
+    let mut id = 0u32;
+    for (index, (key, count)) in [("early", 3), ("bad", 2), ("good", 4), ("tail", 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut rows = Vec::new();
+        for _ in 0..count {
+            let data = Arc::new(vec![42u8; if index == 0 { 1024 * 1024 } else { 16 }]);
+            if index == 0 {
+                early.push(Arc::downgrade(&data));
+            }
+            rows.push(PayloadRow { key, id, data });
+            id += 1;
+        }
+        tickets.push(store.put(rows).unwrap());
+    }
+    let before_prefix = amphora::memory::process().held(amphora::memory::Use::Queues);
+    hold.release();
+
+    waiting.recv_timeout(Duration::from_secs(8)).unwrap();
+    let held_while_blocked = amphora::memory::process().held(amphora::memory::Use::Queues);
+    let live: usize = early
+        .iter()
+        .filter_map(Weak::upgrade)
+        .map(|d| d.len())
+        .sum();
+    let first_ticket = store.durable(&tickets[0], Instant::now());
+    let first_key = store.committed(Some("early"), Instant::now());
+
+    go.send(()).unwrap();
+    store.sync(soon()).unwrap();
+
+    assert_eq!(first_ticket, Ok(()));
+    assert_eq!(first_key, Ok(()));
+    assert_eq!(
+        live, 0,
+        "published prefix rows must be dropped before releasing their queue charge (still {live} live bytes vs {held_while_blocked} charged)"
+    );
+    assert!(
+        u64::try_from(live).unwrap() <= held_while_blocked,
+        "live prefix bytes ({live}) exceeded charged queue bytes ({held_while_blocked})"
+    );
+    assert!(
+        before_prefix.saturating_sub(held_while_blocked) >= 2 * 1024 * 1024,
+        "expected >= 2 MiB of prefix charge to be released (before={before_prefix}, held={held_while_blocked})"
+    );
+    assert_eq!(*writes.lock().unwrap(), (0..10u32).collect::<Vec<_>>());
+}
+
+/// W4-A5 R3 P2 #4 (`panicevidence.rs`, `never-trade-functionality`): an engine panic after a
+/// committed prefix must preserve the published prefix while settling every remaining in-turn AND
+/// in-inbox batch, key barrier, ticket, callback, and global sync strictly once with a typed
+/// terminal refusal, releasing row payloads before their charges.
+#[test]
+fn w4a5_r3_writer_panic_after_prefix_settles_remaining_tickets_keys_callbacks_and_sync() {
+    use std::sync::Weak;
+
+    struct PanicRow {
+        key: &'static str,
+        id: u32,
+        data: Arc<Vec<u8>>,
+    }
+
+    struct PanicEngine {
+        entered: std::sync::mpsc::Sender<()>,
+        resumed: std::sync::mpsc::Receiver<()>,
+        calls: usize,
+        writes: Arc<std::sync::Mutex<Vec<u32>>>,
+    }
+
+    impl Engine for PanicEngine {
+        type Row = PanicRow;
+        type Reader = ();
+
+        fn key(row: &PanicRow) -> &str {
+            row.key
+        }
+        fn row_bytes(row: &PanicRow) -> usize {
+            row.data.len()
+        }
+        fn apply(&mut self, _: &[PanicRow]) -> anyhow::Result<usize> {
+            anyhow::bail!("unexpected fallback")
+        }
+        fn apply_batches(
+            &mut self,
+            rows: &[PanicRow],
+            ends: &[usize],
+        ) -> anyhow::Result<(usize, usize)> {
+            self.calls += 1;
+            if self.calls == 1 {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .extend(rows[..ends[0]].iter().map(|r| r.id));
+                return Ok((1, ends[0]));
+            }
+            if self.calls == 2 {
+                self.entered.send(())?;
+                self.resumed.recv_timeout(Duration::from_secs(8))?;
+                panic!("controlled engine unwind after a committed prefix");
+            }
+            Ok((ends.len(), rows.len()))
+        }
+    }
+
+    // Subcase A: no flusher (`panicevidence.rs`), 4 in-turn batches, panic on offer 2.
+    {
+        let _budget_guard = BUDGET_LOCK.write().unwrap();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (go, resumed) = std::sync::mpsc::channel();
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = Store::start(
+            PanicEngine {
+                entered,
+                resumed,
+                calls: 0,
+                writes: Arc::clone(&writes),
+            },
+            Config::default(),
+        )
+        .unwrap();
+
+        let hold = WriterHold::acquire(&store);
+        let (cb_tx, cb_rx) = std::sync::mpsc::channel();
+        let mut tickets = Vec::new();
+        let mut abandoned_weaks: Vec<Weak<Vec<u8>>> = Vec::new();
+        let mut id = 0u32;
+        for (index, (key, count)) in [("early", 3), ("bad", 2), ("good", 4), ("tail", 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut rows = Vec::new();
+            for _ in 0..count {
+                let data = Arc::new(vec![9u8; 64]);
+                if index > 0 {
+                    abandoned_weaks.push(Arc::downgrade(&data));
+                }
+                rows.push(PanicRow { key, id, data });
+                id += 1;
+            }
+            let tx = cb_tx.clone();
+            tickets.push(
+                store
+                    .put_then(rows, soon(), move |res| {
+                        let _ = tx.send((index, res));
+                    })
+                    .unwrap(),
+            );
+        }
+        drop(cb_tx);
+        hold.release();
+
+        waiting.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!(store.durable(&tickets[0], Instant::now()), Ok(()));
+        assert_eq!(store.committed(Some("early"), Instant::now()), Ok(()));
+
+        // Release call 2 to panic, then wait for confirmed writer exit via `store.run`.
+        go.send(()).unwrap();
+        let barrier = store.run(soon(), |_| Ok(()));
+        assert_eq!(
+            barrier.err().and_then(|e| e.downcast::<Refused>().ok()),
+            Some(Refused::Stopped)
+        );
+
+        let tickets_out: Vec<_> = tickets
+            .iter()
+            .map(|t| store.durable(t, Instant::now()))
+            .collect();
+        let keys =
+            ["early", "bad", "good", "tail"].map(|k| store.committed(Some(k), Instant::now()));
+        let sync = store.sync(Instant::now());
+
+        let mut callbacks = Vec::new();
+        for _ in 0..4 {
+            callbacks.push(
+                cb_rx
+                    .recv_timeout(Duration::from_secs(4))
+                    .expect("missing callback after writer panic"),
+            );
+        }
+        callbacks.sort_by_key(|x| x.0);
+
+        drop(tickets);
+        assert_eq!(
+            cb_rx.recv_timeout(Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "every accepted callback must run strictly once and then disconnect"
+        );
+        let live_abandoned: usize = abandoned_weaks
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|d| d.len())
+            .sum();
+
+        assert_eq!(
+            tickets_out,
+            vec![
+                Ok(()),
+                Err(Refused::Stopped),
+                Err(Refused::Stopped),
+                Err(Refused::Stopped),
+            ]
+        );
+        assert_eq!(keys, [Ok(()); 4]);
+        assert_eq!(sync, Ok(()));
+        assert_eq!(
+            callbacks,
+            vec![
+                (0, Ok(())),
+                (1, Err(Refused::Stopped)),
+                (2, Err(Refused::Stopped)),
+                (3, Err(Refused::Stopped)),
+            ]
+        );
+        assert_eq!(*writes.lock().unwrap(), vec![0, 1, 2]);
+        assert_eq!(live_abandoned, 0);
+    }
+
+    // Subcase B: with a real flusher AND an inbox batch + queued Run behind the panicking turn.
+    {
+        let _budget_guard = BUDGET_LOCK.write().unwrap();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (go, resumed) = std::sync::mpsc::channel();
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flush: Flush = Box::new(|| Ok(()));
+        let store = Store::start_with(
+            PanicEngine {
+                entered,
+                resumed,
+                calls: 0,
+                writes: Arc::clone(&writes),
+            },
+            Config::default(),
+            Some(flush),
+        )
+        .unwrap();
+
+        let hold = WriterHold::acquire(&store);
+        let (cb_tx, cb_rx) = std::sync::mpsc::channel();
+        let mut tickets = Vec::new();
+        for (index, key) in ["early", "bad", "in_turn"].into_iter().enumerate() {
+            let tx = cb_tx.clone();
+            let row = PanicRow {
+                key,
+                id: u32::try_from(index).unwrap(),
+                data: Arc::new(vec![1u8; 32]),
+            };
+            tickets.push(
+                store
+                    .put_then(vec![row], soon(), move |res| {
+                        let _ = tx.send((index, res));
+                    })
+                    .unwrap(),
+            );
+        }
+        hold.release();
+
+        waiting.recv_timeout(Duration::from_secs(8)).unwrap();
+        // Queue one more batch + a Run while call 2 is parked (so they sit in the inbox).
+        let tx = cb_tx.clone();
+        tickets.push(
+            store
+                .put_then(
+                    vec![PanicRow {
+                        key: "in_inbox",
+                        id: 3,
+                        data: Arc::new(vec![1u8; 32]),
+                    }],
+                    soon(),
+                    move |res| {
+                        let _ = tx.send((3, res));
+                    },
+                )
+                .unwrap(),
+        );
+        drop(cb_tx);
+
+        let run_store = store.clone();
+        let run_handle = std::thread::spawn(move || run_store.run(soon(), |_| Ok(())));
+        go.send(()).unwrap();
+
+        let run_res = run_handle.join().unwrap();
+        assert_eq!(
+            run_res.err().and_then(|e| e.downcast::<Refused>().ok()),
+            Some(Refused::Stopped)
+        );
+        assert_eq!(store.durable(&tickets[0], soon()), Ok(()));
+        assert_eq!(store.durable(&tickets[1], soon()), Err(Refused::Stopped));
+        assert_eq!(store.durable(&tickets[2], soon()), Err(Refused::Stopped));
+        assert_eq!(store.durable(&tickets[3], soon()), Err(Refused::Stopped));
+        for k in ["early", "bad", "in_turn", "in_inbox"] {
+            assert_eq!(store.committed(Some(k), soon()), Ok(()));
+        }
+        assert_eq!(store.sync(soon()), Ok(()));
+
+        let mut callbacks = Vec::new();
+        for _ in 0..4 {
+            callbacks.push(
+                cb_rx
+                    .recv_timeout(Duration::from_secs(4))
+                    .expect("missing callback in flushed panic subcase"),
+            );
+        }
+        callbacks.sort_by_key(|x| x.0);
+        assert_eq!(
+            callbacks,
+            vec![
+                (0, Ok(())),
+                (1, Err(Refused::Stopped)),
+                (2, Err(Refused::Stopped)),
+                (3, Err(Refused::Stopped)),
+            ]
+        );
+    }
+}
+
+/// W4-A5 R3 P2 #5 (`coalesced.rs`, `no-implicit-states`): writes admitted while all flushers are
+/// busy must retain coalescing suppression across both (A) explicit `commit_rows` capped turns and
+/// (B) a preceding FIFO `Store::run` job, instead of clearing a single inbox-wide flag on the
+/// first drain.
+#[test]
+fn w4a5_r3_coalesced_intra_flush_writes_stay_unsplit_across_cap_and_fifo_run() {
+    struct CoalesceEngine(Arc<std::sync::Mutex<Vec<usize>>>);
+
+    impl Engine for CoalesceEngine {
+        type Row = u32;
+        type Reader = ();
+
+        fn key(_: &u32) -> &str {
+            "k"
+        }
+        fn row_bytes(_: &u32) -> usize {
+            0
+        }
+        fn apply(&mut self, rows: &[u32]) -> anyhow::Result<usize> {
+            self.0.lock().unwrap().push(rows.len());
+            Ok(rows.len())
+        }
+    }
+
+    for (mode, commit_rows, expected) in [
+        ("cap", 8usize, vec![1, 8, 8]),
+        ("run", usize::MAX, vec![1, 1, 16]),
+    ] {
+        let (entered, active) = std::sync::mpsc::channel();
+        let (finish, release) = std::sync::mpsc::channel();
+        let release = std::sync::Mutex::new(Some(release));
+        let commits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flush: Flush = Box::new(move || {
+            if let Some(r) = release.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                r.recv_timeout(Duration::from_secs(8)).unwrap();
+            }
+            Ok(())
+        });
+        let store = Store::start_with(
+            CoalesceEngine(Arc::clone(&commits)),
+            Config {
+                commit_rows,
+                ..Config::default()
+            },
+            Some(flush),
+        )
+        .unwrap();
+
+        let seed = store.put(vec![0]).unwrap();
+        active.recv_timeout(Duration::from_secs(8)).unwrap();
+
+        let hold = WriterHold::acquire(&store);
+        if mode == "run" {
+            store.put(vec![1]).unwrap();
+            assert!(store.run(Instant::now(), |_| Ok(())).is_err());
+        }
+        for i in 0..16u32 {
+            store.put(vec![i]).unwrap();
+        }
+        // Let the warmup flush duration clearly exceed in-memory apply duration so adaptive
+        // wave-splitting would fire if coalescing suppression were lost.
+        park_for(Duration::from_millis(50));
+        finish.send(()).unwrap();
+        store.durable(&seed, soon()).unwrap();
+        while store.counters().flushes == 0 {
+            std::thread::yield_now();
+        }
+        hold.release();
+        store.sync(soon()).unwrap();
+
+        let got = commits.lock().unwrap().clone();
+        assert_eq!(
+            got, expected,
+            "mode={mode}: 16 writes admitted during one held flush lost coalescing suppression: got {got:?}, expected {expected:?}"
+        );
+    }
+}
