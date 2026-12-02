@@ -2034,6 +2034,9 @@ pub struct Pager {
     /// once strictly past `page_cache.capacity()`, subsequent misses carry [`ReadHint::Scan`]
     /// (PostgreSQL `BAS_BULKREAD` principle).
     tx_shared_misses: AtomicUsize,
+    /// Amphora (Fix-B): live database page span observed from `header.database_size` or page
+    /// reads, used to size `SharedPages` `ReadHint::Normal` 2Q `A1in` windows without header I/O.
+    known_db_pages: AtomicUsize,
     #[cfg(test)]
     spill_yield: SpillYieldHook,
     /// Test-only: yields once in `cache_insert` for an armed page, as a spill in flight makes it.
@@ -2443,6 +2446,7 @@ impl Pager {
             shared_registered: AtomicBool::new(shared_registered),
             wal_prune_epoch: AtomicU64::new(wal_prune_epoch),
             tx_shared_misses: AtomicUsize::new(0),
+            known_db_pages: AtomicUsize::new(0),
             #[cfg(test)]
             spill_yield: SpillYieldHook::new(),
             #[cfg(test)]
@@ -3905,6 +3909,32 @@ impl Pager {
         self.tx_shared_misses
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1)
+    }
+
+    /// Amphora (Fix-B): records the live `header.database_size` observed when page 1 is read or
+    /// updated, allowing shrinkage after vacuum while preserving lock-free reads.
+    #[inline]
+    fn record_header_db_pages(&self, database_size: u32) {
+        if let Ok(pages) = usize::try_from(database_size) {
+            if pages > 0 {
+                self.known_db_pages.store(pages, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Amphora (Fix-B): tracks the live database page span via lock-free `fetch_max` on reads,
+    /// avoiding cache-line writes when `page_no` is already within the known span.
+    #[inline]
+    fn known_db_pages(&self, page_no: u64) -> usize {
+        let observed = usize::try_from(page_no).unwrap_or(usize::MAX);
+        let prev = self.known_db_pages.load(Ordering::Relaxed);
+        if observed > prev {
+            self.known_db_pages
+                .fetch_max(observed, Ordering::Relaxed)
+                .max(observed)
+        } else {
+            prev
+        }
     }
 
     #[inline(always)]
@@ -5404,11 +5434,28 @@ impl Pager {
         // newer committed frame published back into `SharedPages`. Admission and insertion run
         // atomically in `finish_read_page` once I/O succeeds (`SharedPages::admit_and_insert`).
         if own_after.is_none() {
-            let window = self.page_cache.read().capacity();
-            let hint = if self.record_tx_shared_miss() > window {
+            let l1_cap = self.page_cache.read().capacity();
+            let hint = if self.record_tx_shared_miss() > l1_cap {
                 ReadHint::Scan
             } else {
                 ReadHint::Normal
+            };
+            let db_pages = self.known_db_pages(page_no);
+            let window = match hint {
+                ReadHint::Scan => l1_cap,
+                ReadHint::Normal => {
+                    let page_bytes =
+                        usize::try_from(self.get_page_size().unwrap_or_default().get())
+                            .unwrap_or(crate::storage::shared_pages::PAGE_UNIT);
+                    let pool_pages = shared.pages().page_budget(page_bytes);
+                    // Johnson & Shasha 2Q (`A1in = 25%` of cacheable pages, VLDB 1994 §3):
+                    // decouples normal L2 admission from shrunken shared-reader L1 (`CacheSize::MIN`).
+                    db_pages
+                        .min(pool_pages)
+                        .checked_div(4)
+                        .unwrap_or(0)
+                        .max(l1_cap)
+                }
             };
             let current = match (frame, version) {
                 (Some(frame_ref), Version::Frame { generation, frame }) => {
@@ -7706,6 +7753,7 @@ impl Pager {
                             .write()
                             .force_insert_page(page_key, page.clone())?;
                         header.database_size = new_db_size.into();
+                        self.record_header_db_pages(new_db_size);
                         *state = AllocatePageState::Start;
                         return Ok(IOResult::Done(page));
                     }
@@ -7825,8 +7873,9 @@ impl Pager {
     pub fn with_header<T>(&self, f: impl Fn(&DatabaseHeader) -> T) -> IOResultOr<T> {
         let header_ref = return_if_io!(HeaderRef::from_pager(self));
         let header = header_ref.borrow();
-        // Update cached schema cookie when reading header
+        // Update cached schema cookie and observed database page count when reading header
         self.set_schema_cookie(Some(header.schema_cookie.get()));
+        self.record_header_db_pages(header.database_size.get());
         Ok(IOResult::Done(f(header)))
     }
 
@@ -7834,8 +7883,9 @@ impl Pager {
         let header_ref = return_if_io!(HeaderRefMut::from_pager(self));
         let header = header_ref.borrow_mut();
         let result = f(header);
-        // Update cached schema cookie after modification
+        // Update cached schema cookie and observed database page count after modification
         self.set_schema_cookie(Some(header.schema_cookie.get()));
+        self.record_header_db_pages(header.database_size.get());
         Ok(IOResult::Done(result))
     }
 
@@ -9222,11 +9272,17 @@ mod ptrmap_tests {
         for conn in &readers {
             conn.get_pager().end_read_tx();
         }
-        // Only the trial slice (4 pages) for that shard (plus at most page 1 from header reads)
-        // may stay resident — the earlier 12 cold pages must NOT have leaked outside `trial`.
+        // Only the derived 2Q `A1in` trial slice for that shard (plus at most page 1 from header
+        // reads) may stay resident — the earlier cold pages must NOT have leaked outside `trial`.
+        let trial_bound = (db_pages as usize / 4).max(200).div_ceil(64);
         assert!(
-            pool.len() <= 5,
-            "concurrent cold reads leaked {} pages (trial bound = 4 for target shard)",
+            trial_bound < pages.len(),
+            "test fixture must exceed shard trial_bound ({trial_bound} vs {})",
+            pages.len()
+        );
+        assert!(
+            pool.len() <= trial_bound + 1,
+            "concurrent cold reads leaked {} pages (trial bound = {trial_bound} for target shard)",
             pool.len()
         );
         let oldest_key = shared_file.key(pages[0] as u64, Version::File);
@@ -9235,11 +9291,9 @@ mod ptrmap_tests {
             "oldest concurrent cold page leaked past trial eviction"
         );
 
-        // Now verify a failed read never consumes the live ghost of `pages[0]`:
-        // `pages[0]` was put out on trial above, so its ghost is live (with 4 images kept and
-        // 12 evicted, pages[11..=8] are the 4 most recent ghosts; take pages[11], whose ghost
-        // is guaranteed live in the shard).
-        let ghosted_page = pages[11];
+        // Now verify a failed read never consumes the live ghost of the most recently evicted
+        // trial page (`pages[16 - trial_bound - 1]`), whose ghost is guaranteed live in the shard.
+        let ghosted_page = pages[pages.len() - trial_bound - 1];
         let ghosted_key = shared_file.key(ghosted_page as u64, Version::File);
         assert!(pool.take_count(&ghosted_key).is_none());
 
@@ -10067,6 +10121,149 @@ mod ptrmap_tests {
                 .unwrap()[0][0]
                 .to_string(),
             "mutated-v2"
+        );
+    }
+
+    /// Fix-B (AC-MB.1.2, Decision 42): a shared reader keeping `CacheSize::MIN` (200 pages) in L1
+    /// over a K0-scale ~2,000-page table must bootstrap the working set into `SharedPages` L2 and
+    /// sustain >= 95% L2 hit rate across random point lookups and rotating writer `UPDATE`s.
+    #[test]
+    fn fix_b_shared_reader_l1_200_bootstraps_and_retains_k0_working_set_under_writes() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fix_b_k0_l2.db");
+        let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+        let db = crate::Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(
+            (1 << 30) / 4096,
+        ));
+        db.share_pages_in(&pool).unwrap();
+
+        let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+        let rows_count = 12_000i64;
+        writer
+            .execute("CREATE TABLE k0 (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+            .unwrap();
+        writer
+            .execute(format!(
+                "INSERT INTO k0 SELECT value, hex(zeroblob(300)) FROM generate_series(1, {rows_count})"
+            ))
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+        let table_pages = match &writer
+            .prepare("PRAGMA page_count")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()[0][0]
+        {
+            crate::Value::Numeric(crate::numeric::Numeric::Integer(n)) => *n as usize,
+            other => panic!("unexpected page_count: {other:?}"),
+        };
+        assert!(
+            table_pages >= 1_800,
+            "expected >= 1,800 pages (~28+/shard) for K0-scale fixture, got {table_pages}"
+        );
+
+        let reader = db.connect(crate::ConnectOpts::new()).unwrap();
+        reader
+            .execute(format!(
+                "PRAGMA cache_size = {}",
+                crate::storage::page_cache::MINIMUM_PAGE_CACHE_SIZE_IN_PAGES
+            ))
+            .unwrap();
+        reader.get_pager().set_page_path(PagePath::Plain);
+
+        // One deterministic id per ~6 rows (~2,000 distinct leaf pages spanning the whole table).
+        let mut ids: Vec<i64> = (1..=rows_count).step_by(6).collect();
+        let mut rng = 0xd1b5_4a32_d192_ed03u64;
+        let next_u64 = |state: &mut u64| -> u64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        };
+
+        // Warmup: 4 shuffled passes + rotating writer updates triggering `supersede_frame`.
+        let mut read_stmt = reader
+            .prepare("SELECT length(v) FROM k0 WHERE id = ?1")
+            .unwrap();
+        let mut update_stmt = writer
+            .prepare("UPDATE k0 SET v = hex(zeroblob(300)) WHERE id = ?1")
+            .unwrap();
+        for pass in 0..4usize {
+            for i in (1..ids.len()).rev() {
+                let j = (next_u64(&mut rng) as usize) % (i + 1);
+                ids.swap(i, j);
+            }
+            for (step, &id) in ids.iter().enumerate() {
+                read_stmt.reset().unwrap();
+                read_stmt
+                    .bind_at(
+                        std::num::NonZeroUsize::new(1).unwrap(),
+                        crate::Value::from_i64(id),
+                    )
+                    .unwrap();
+                let rows = read_stmt.run_collect_rows().unwrap();
+                assert_eq!(rows, vec![vec![crate::Value::from_i64(600)]]);
+                if pass >= 1 && step % 50 == 0 {
+                    update_stmt.reset().unwrap();
+                    update_stmt
+                        .bind_at(
+                            std::num::NonZeroUsize::new(1).unwrap(),
+                            crate::Value::from_i64(id),
+                        )
+                        .unwrap();
+                    let _ = update_stmt.run_collect_rows().unwrap();
+                }
+            }
+        }
+
+        // Steady-state measurement: 2 full shuffled passes with `L1 = 200` (must miss L1 heavily
+        // and serve >= 95% of L1 misses directly from `SharedPages` L2 with zero `pread`).
+        let l1_misses_before = reader.get_pager().page_cache_misses();
+        let file_reads_before = reader.get_pager().page_file_reads();
+        for _ in 0..2 {
+            for i in (1..ids.len()).rev() {
+                let j = (next_u64(&mut rng) as usize) % (i + 1);
+                ids.swap(i, j);
+            }
+            for &id in &ids {
+                read_stmt.reset().unwrap();
+                read_stmt
+                    .bind_at(
+                        std::num::NonZeroUsize::new(1).unwrap(),
+                        crate::Value::from_i64(id),
+                    )
+                    .unwrap();
+                let rows = read_stmt.run_collect_rows().unwrap();
+                assert_eq!(rows, vec![vec![crate::Value::from_i64(600)]]);
+            }
+        }
+        let l1_misses = reader.get_pager().page_cache_misses() - l1_misses_before;
+        let file_reads = reader.get_pager().page_file_reads() - file_reads_before;
+        assert!(
+            l1_misses > 2_000,
+            "L1=200 reader must exercise SharedPages L2 heavily, saw only {l1_misses} L1 misses"
+        );
+        let shared_hits = l1_misses.saturating_sub(file_reads);
+        let hit_pct = (shared_hits * 100) / l1_misses;
+        assert!(
+            hit_pct >= 95,
+            "K0-scale working set SharedPages L2 hit rate collapsed to {hit_pct}% ({shared_hits}/{l1_misses}, file_reads={file_reads}, pool.len()={}/{table_pages})",
+            pool.len()
         );
     }
 
