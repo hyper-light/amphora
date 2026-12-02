@@ -5304,4 +5304,196 @@ mod tests {
         drop(budget_inner);
         assert_eq!(source.held(), 0);
     }
+
+    /// W4-C3 R4 (P4): with a `Source` where `reclaims_on_refusal() == true`, Pass 2's
+    /// short-circuit (`source_reclaims && reclaimed_local == 0 && prev_need >= tried_need`)
+    /// fires when a shard-local late release frees at most the starting slack (`L <= S0`,
+    /// returning `Err(MemoryBudget)` with zero Pass-2 `Source::take` / sweep calls) and lets
+    /// Pass 2 run and return `Ok(asked)` when the late release frees strictly more (`L > S0`,
+    /// reducing `prev_need < tried_need`).
+    #[test]
+    fn w4_c3_r4_pass_two_short_circuit_reclaims_on_refusal_late_release() {
+        use std::sync::atomic::AtomicUsize;
+
+        type AfterLocalReclaimHook = Box<dyn FnOnce() + Send + Sync>;
+
+        struct ReclaimingHookSource {
+            inner: super::super::memory::Capped,
+            budget: Mutex<Option<Weak<BudgetInner>>>,
+            take_calls: AtomicUsize,
+            refusal_sweeps: AtomicUsize,
+            on_after_local_reclaim: Mutex<Option<AfterLocalReclaimHook>>,
+        }
+
+        impl Source for ReclaimingHookSource {
+            fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+                self.take_calls.fetch_add(1, Ordering::AcqRel);
+                match self.inner.take(what, bytes) {
+                    Ok(()) => Ok(()),
+                    Err(LimboError::MemoryBudget(_)) => {
+                        self.refusal_sweeps.fetch_add(1, Ordering::AcqRel);
+                        if let Some(b) = self.budget.lock().as_ref().and_then(Weak::upgrade) {
+                            let _ = b.reclaim_idle();
+                        }
+                        self.inner.take(what, bytes)
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+
+            fn give(&self, bytes: u64) {
+                self.inner.give(bytes);
+            }
+
+            fn room(&self) -> Result<u64> {
+                self.inner.room()
+            }
+
+            fn reclaims_on_refusal(&self) -> bool {
+                if let Some(hook) = self.on_after_local_reclaim.lock().take() {
+                    hook();
+                }
+                true
+            }
+        }
+
+        // Identical pre-Pass-1 state across all cases: `limit = 10`, external `pin = 1`,
+        // shard 0 = `(held = 6, credit = 8)` (`S0 = 2`), and `asked = 6` (`tried_need = 4`).
+        // Pass 1 fails `take(8)` (which sweeps `S0 = 2` -> shard 0 = `(6, 6)`, `Source.held = 7`,
+        // `room = 3`) and fails `take(4)` (`7 + 4 > 10`). Pass 2 then runs `reclaim_idle()`
+        // (`reclaimed_local == 0`) followed by `source.reclaims_on_refusal()`, where the hook
+        // lands a shard-local late release of `late_release` bytes on shard 0.
+        let run_case = |late_release: u64| {
+            let hook_src = Arc::new(ReclaimingHookSource {
+                inner: super::super::memory::Capped::new(10),
+                budget: Mutex::new(None),
+                take_calls: AtomicUsize::new(0),
+                refusal_sweeps: AtomicUsize::new(0),
+                on_after_local_reclaim: Mutex::new(None),
+            });
+            let src: Arc<dyn Source> = hook_src.clone();
+            let inner = Arc::new(BudgetInner::new(
+                Backing::Shared {
+                    source: src,
+                    confirmed_taken: AtomicU64::new(0),
+                },
+                1,
+                None,
+            ));
+            *hook_src.budget.lock() = Some(Arc::downgrade(&inner));
+            let budget = Budget { inner };
+
+            assert_eq!(budget.reserve_on(0, "seed", 8).unwrap(), 8);
+            budget.release_on(0, 2);
+            hook_src.inner.take("pin", 1).unwrap();
+            assert_eq!(
+                (budget.held(), budget.taken(), hook_src.inner.held()),
+                (6, 8, 9)
+            );
+
+            hook_src.take_calls.store(0, Ordering::Release);
+            hook_src.refusal_sweeps.store(0, Ordering::Release);
+
+            let inner_cb = Arc::clone(&budget.inner);
+            let src_cb = Arc::clone(&hook_src);
+            let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hook_ran_cb = Arc::clone(&hook_ran);
+            let takes_at_pass2_entry = Arc::new(AtomicUsize::new(0));
+            let takes_at_pass2_entry_cb = Arc::clone(&takes_at_pass2_entry);
+            let sweeps_at_pass2_entry = Arc::new(AtomicUsize::new(0));
+            let sweeps_at_pass2_entry_cb = Arc::clone(&sweeps_at_pass2_entry);
+            *hook_src.on_after_local_reclaim.lock() = Some(Box::new(move || {
+                hook_ran_cb.store(true, Ordering::Release);
+                takes_at_pass2_entry_cb
+                    .store(src_cb.take_calls.load(Ordering::Acquire), Ordering::Release);
+                sweeps_at_pass2_entry_cb.store(
+                    src_cb.refusal_sweeps.load(Ordering::Acquire),
+                    Ordering::Release,
+                );
+                inner_cb.release_on(0, late_release);
+            }));
+
+            let res = budget.reserve_on(0, "ask6", 6);
+            assert!(
+                hook_ran.load(Ordering::Acquire),
+                "expected reserve_on to reach Pass 2's reclaims_on_refusal check"
+            );
+            let pass1_takes = takes_at_pass2_entry.load(Ordering::Acquire);
+            let pass1_sweeps = sweeps_at_pass2_entry.load(Ordering::Acquire);
+            assert_eq!(
+                pass1_takes, 2,
+                "Pass 1 should try doubling (8) then exact deficit (4)"
+            );
+            assert_eq!(pass1_sweeps, 2, "Pass 1 should sweep once per refused take");
+            let total_takes = hook_src.take_calls.load(Ordering::Acquire);
+            let total_sweeps = hook_src.refusal_sweeps.load(Ordering::Acquire);
+            let final_held = budget.held();
+            let final_taken = budget.taken();
+            let final_src_held = hook_src.inner.held();
+
+            budget.release_on(0, final_held);
+            hook_src.inner.give(1);
+            assert_eq!(
+                (budget.held(), budget.taken(), hook_src.inner.held()),
+                (0, 0, 0)
+            );
+
+            (
+                res,
+                total_takes - pass1_takes,
+                total_sweeps - pass1_sweeps,
+                final_held,
+                final_taken,
+                final_src_held,
+            )
+        };
+
+        // Case 1 (`L = 3 > S0 = 2`): `prev_need = 6 - 3 = 3 < tried_need (4)` -> short-circuit
+        // does NOT fire; Pass 2 runs and returns `Ok(6)` with exact accounting `(9, 9, 10)`.
+        let (res_gt, pass2_takes_gt, pass2_sweeps_gt, held_gt, taken_gt, src_gt) = run_case(3);
+        assert_eq!(
+            res_gt.expect("L > S0 must bypass Pass-2 short-circuit and succeed"),
+            6
+        );
+        assert!(
+            pass2_takes_gt >= 1,
+            "Pass 2 must issue a Source::take once prev_need < tried_need"
+        );
+        assert_eq!(pass2_sweeps_gt, 1);
+        assert_eq!((held_gt, taken_gt, src_gt), (9, 9, 10));
+
+        // Case 2 (`L = 2 == S0 = 2`): `prev_need = 6 - 2 = 4 == tried_need (4)` -> short-circuit
+        // fires on equality and returns `Err(MemoryBudget)` with ZERO Pass-2 Source::take / sweeps.
+        let (res_eq, pass2_takes_eq, pass2_sweeps_eq, held_eq, taken_eq, src_eq) = run_case(2);
+        assert!(
+            matches!(res_eq, Err(LimboError::MemoryBudget(ref full)) if full.limit == 10 && full.asked == 4),
+            "L == S0 must short-circuit with Pass 1's MemoryBudget(limit=10, asked=4), got {res_eq:?}"
+        );
+        assert_eq!(
+            pass2_takes_eq, 0,
+            "L == S0 short-circuit must not issue any Pass-2 Source::take"
+        );
+        assert_eq!(
+            pass2_sweeps_eq, 0,
+            "L == S0 short-circuit must not issue any Pass-2 refusal sweep"
+        );
+        assert_eq!((held_eq, taken_eq, src_eq), (4, 6, 7));
+
+        // Case 3 (`L = 1 < S0 = 2`): `prev_need = 6 - 1 = 5 > tried_need (4)` -> short-circuit
+        // fires and returns `Err(MemoryBudget)` with ZERO Pass-2 Source::take / sweeps.
+        let (res_lt, pass2_takes_lt, pass2_sweeps_lt, held_lt, taken_lt, src_lt) = run_case(1);
+        assert!(
+            matches!(res_lt, Err(LimboError::MemoryBudget(ref full)) if full.limit == 10 && full.asked == 4),
+            "L < S0 must short-circuit with Pass 1's MemoryBudget(limit=10, asked=4), got {res_lt:?}"
+        );
+        assert_eq!(
+            pass2_takes_lt, 0,
+            "L < S0 short-circuit must not issue any Pass-2 Source::take"
+        );
+        assert_eq!(
+            pass2_sweeps_lt, 0,
+            "L < S0 short-circuit must not issue any Pass-2 refusal sweep"
+        );
+        assert_eq!((held_lt, taken_lt, src_lt), (5, 6, 7));
+    }
 }

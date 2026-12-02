@@ -910,8 +910,9 @@ impl Pool {
 
     /// Installs `buf` into `fr` under its exclusive latch. If `fr` already held a `PAGE_SIZE`
     /// buffer, drops the latch, frees `buf`, and refunds its charge strictly outside the latch
-    /// before re-latching `fr`; returns `None` only if `reclaim` emptied `fr` in between (in
-    /// which case `reclaim` already listed `fr` in `self.empty`).
+    /// before re-latching `fr`; returns `None` if `reclaim` emptied `fr` in between (`reclaim`
+    /// pushes `fr` onto `self.empty` after dropping its latch, not before) or if `fr` now holds a
+    /// loaded page (`fr.tag != 0`).
     fn install_or_refund<'a>(
         &self,
         fr: &'a Frame,
@@ -928,7 +929,11 @@ impl Pool {
             self.give_to_source(page_bytes());
         }
         let g = fr.page.write();
-        (g.len() == PAGE_SIZE).then_some(g)
+        if g.len() == PAGE_SIZE && fr.tag.load(Ordering::Acquire) == 0 {
+            Some(g)
+        } else {
+            None
+        }
     }
 
     /// The page buffer of a frame under its exclusive latch, which holds no page, let go: its
@@ -3165,9 +3170,11 @@ mod tests {
         assert_eq!(src.held.load(Ordering::Acquire), 0);
     }
 
-    /// W4-C3 R3 (P5): when `install_or_refund` finds a frame already holding a `PAGE_SIZE` buffer,
-    /// it drops the page write latch, frees the unused buffer, and calls `Source::give` strictly
-    /// outside the page write latch before re-acquiring and returning the guard.
+    /// W4-C3 R3/R4 (P5): when `install_or_refund` finds a frame already holding a `PAGE_SIZE`
+    /// buffer, it drops the page write latch, frees the unused buffer, and calls `Source::give`
+    /// strictly outside the page write latch before re-acquiring; it returns `Some(guard)` only if
+    /// the frame still holds a `PAGE_SIZE` buffer and no loaded page (`fr.tag == 0`), and returns
+    /// `None` if a page is loaded on `fr` before or during the dropped-latch refund window.
     #[test]
     fn w4_c3_r3_install_or_refund_frees_and_refunds_outside_page_latch() {
         struct LatchCheckSource {
@@ -3175,6 +3182,7 @@ mod tests {
             pool: OnceLock<crate::sync::Weak<Pool>>,
             give_calls: AtomicUsize,
             latch_held_during_give: AtomicUsize,
+            load_tag_during_give: AtomicU64,
         }
 
         impl Source for LatchCheckSource {
@@ -3188,7 +3196,13 @@ mod tests {
                         self.give_calls.fetch_add(1, Ordering::AcqRel);
                         if let Some(run) = pool.runs.first().and_then(|c| c.get()) {
                             if let Some(fr) = run.first() {
-                                if fr.page.try_write().is_none() {
+                                if let Some(_g) = fr.page.try_write() {
+                                    let simulated_tag =
+                                        self.load_tag_during_give.swap(0, Ordering::AcqRel);
+                                    if simulated_tag != 0 {
+                                        fr.tag.store(simulated_tag, Ordering::Release);
+                                    }
+                                } else {
                                     self.latch_held_during_give.fetch_add(1, Ordering::AcqRel);
                                 }
                             }
@@ -3208,20 +3222,28 @@ mod tests {
             pool: OnceLock::new(),
             give_calls: AtomicUsize::new(0),
             latch_held_during_give: AtomicUsize::new(0),
+            load_tag_during_give: AtomicU64::new(0),
         });
         let pool = Arc::new(Pool::shared(src.clone()));
         let _ = src.pool.set(Arc::downgrade(&pool));
 
-        // Allocate frame 0 so it already holds a `PAGE_SIZE` buffer.
-        let p = pool.allocate().unwrap();
-        assert_eq!(p, 1);
+        // Phase 1: seed frame 0 with a `PAGE_SIZE` buffer and no loaded page (`tag == 0`).
+        let fr = pool.frame(0).unwrap();
+        let (seed_buf, seed_reserved) = pool.alloc_page_buf().unwrap();
+        assert!(seed_reserved);
+        let seed_guard = pool
+            .install_or_refund(fr, seed_buf, seed_reserved)
+            .expect("empty frame 0 installs its initial PAGE_SIZE buffer");
+        assert_eq!(seed_guard.len(), PAGE_SIZE);
+        assert_eq!(fr.tag.load(Ordering::Acquire), 0);
+        drop(seed_guard);
+
         let held_before = src.inner.held();
         let taken_before = pool.taken.load(Ordering::Acquire);
         let buffers_before = pool.buffers.load(Ordering::Acquire);
 
         let (extra_buf, reserved) = pool.alloc_page_buf().unwrap();
         assert!(reserved);
-        let fr = pool.frame(0).unwrap();
         let guard = pool
             .install_or_refund(fr, extra_buf, reserved)
             .expect("frame 0 still holds its PAGE_SIZE buffer");
@@ -3242,7 +3264,76 @@ mod tests {
         assert_eq!(pool.taken.load(Ordering::Acquire), taken_before);
         assert_eq!(pool.buffers.load(Ordering::Acquire), buffers_before);
 
+        // Phase 2: once frame 0 holds a loaded page (`tag == 1`), `install_or_refund` still
+        // refunds outside the latch and returns `None` rather than handing out a loaded frame.
+        let p = pool.allocate().unwrap();
+        assert_eq!(p, 1);
+        assert_eq!(fr.tag.load(Ordering::Acquire), 1);
+        let held_loaded = src.inner.held();
+        let taken_loaded = pool.taken.load(Ordering::Acquire);
+        let buffers_loaded = pool.buffers.load(Ordering::Acquire);
+        let gives_before_loaded = src.give_calls.load(Ordering::Acquire);
+
+        let (loaded_buf, loaded_reserved) = pool.alloc_page_buf().unwrap();
+        assert!(loaded_reserved);
+        assert!(
+            pool.install_or_refund(fr, loaded_buf, loaded_reserved)
+                .is_none(),
+            "install_or_refund must return None rather than hand out a loaded frame"
+        );
+        assert_eq!(
+            src.give_calls.load(Ordering::Acquire),
+            gives_before_loaded + 1
+        );
+        assert_eq!(src.latch_held_during_give.load(Ordering::Acquire), 0);
+        assert_eq!(src.inner.held(), held_loaded);
+        assert_eq!(pool.taken.load(Ordering::Acquire), taken_loaded);
+        assert_eq!(pool.buffers.load(Ordering::Acquire), buffers_loaded);
+
         drop(pool);
         assert_eq!(src.inner.held(), 0);
+
+        // Phase 3: if CLOCK loads a page into an initially unloaded (`tag == 0`) frame while
+        // `install_or_refund` drops the latch to refund, re-latching sees `tag != 0` and returns
+        // `None`.
+        let src2 = Arc::new(LatchCheckSource {
+            inner: Capped::new(1024 * 1024),
+            pool: OnceLock::new(),
+            give_calls: AtomicUsize::new(0),
+            latch_held_during_give: AtomicUsize::new(0),
+            load_tag_during_give: AtomicU64::new(0),
+        });
+        let pool2 = Arc::new(Pool::shared(src2.clone()));
+        let _ = src2.pool.set(Arc::downgrade(&pool2));
+        let fr2 = pool2.frame(0).unwrap();
+        let (seed2, r2) = pool2.alloc_page_buf().unwrap();
+        drop(
+            pool2
+                .install_or_refund(fr2, seed2, r2)
+                .expect("empty frame 0 installs initial buffer"),
+        );
+        assert_eq!(fr2.tag.load(Ordering::Acquire), 0);
+        let held2_before = src2.inner.held();
+        let taken2_before = pool2.taken.load(Ordering::Acquire);
+        let buffers2_before = pool2.buffers.load(Ordering::Acquire);
+
+        src2.load_tag_during_give.store(7, Ordering::Release);
+        let (race_buf, race_reserved) = pool2.alloc_page_buf().unwrap();
+        assert!(race_reserved);
+        assert!(
+            pool2
+                .install_or_refund(fr2, race_buf, race_reserved)
+                .is_none(),
+            "install_or_refund must return None if CLOCK loads a page while the latch is dropped"
+        );
+        assert_eq!(fr2.tag.load(Ordering::Acquire), 7);
+        assert_eq!(src2.give_calls.load(Ordering::Acquire), 1);
+        assert_eq!(src2.latch_held_during_give.load(Ordering::Acquire), 0);
+        assert_eq!(src2.inner.held(), held2_before);
+        assert_eq!(pool2.taken.load(Ordering::Acquire), taken2_before);
+        assert_eq!(pool2.buffers.load(Ordering::Acquire), buffers2_before);
+
+        drop(pool2);
+        assert_eq!(src2.inner.held(), 0);
     }
 }
