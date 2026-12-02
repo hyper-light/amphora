@@ -4152,6 +4152,7 @@ impl Pager {
                 wal.end_read_tx();
             }
             complete_commit();
+            self.finish_log_base_commit();
             self.clear_savepoints()?;
             return Ok(IOResult::Done(()));
         }
@@ -6048,10 +6049,19 @@ impl Pager {
             sync_mode,
             data_sync_retry,
         );
-        if result.is_err() {
-            self.commit_info.write().reset();
+        match &result {
+            Ok(IOResult::Done(())) => self.finish_log_base_commit(),
+            Err(_) => self.commit_info.write().reset(),
+            Ok(IOResult::IO(_)) => {}
         }
         result
+    }
+
+    /// Reconcile the `BufferPool`'s `LogBase` free-list after any completed write commit
+    /// (including empty write transactions with zero dirty pages).
+    fn finish_log_base_commit(&self) {
+        let cache_budget = self.page_cache.read().capacity();
+        self.buffer_pool.on_commit_log_base(Some(cache_budget));
     }
 
     pub fn commit_wal_end(&self) {
@@ -6343,9 +6353,6 @@ impl Pager {
                     if need_checkpoint {
                         commit_info.state = CommitState::AutoCheckpoint;
                     }
-                    drop(commit_info);
-                    let cache_budget = self.page_cache.read().capacity();
-                    self.buffer_pool.on_commit_log_base(Some(cache_budget));
                     return Ok(IOResult::Done(()));
                 }
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
@@ -10882,6 +10889,9 @@ mod checkpoint_phase_tests {
         ) {
             return;
         }
+        let _scratch_scope = crate::storage::packed::scoped_encode_scratch(Arc::new(
+            crate::storage::packed::EncodeScratchPool::new(),
+        ));
         for format in [
             crate::storage::packed::LogFormat::Mixed,
             crate::storage::packed::LogFormat::Packed,
@@ -11003,6 +11013,287 @@ mod checkpoint_phase_tests {
                 .run_collect_rows()
                 .unwrap();
             assert_eq!(check[0][0].to_text(), Some("ok"));
+        }
+    }
+
+    /// W4-A4 R2 (Bug 3): a cross-thread `PRAGMA wal_checkpoint(TRUNCATE)` (matching production
+    /// `Store`'s dedicated checkpointer thread) must immediately release the idle writer thread's
+    /// `EncodeScratch` buffers and LZ4 table while the writer thread stays alive.
+    #[test]
+    fn w4a4_r2_cross_thread_checkpoint_releases_writer_encode_scratch_before_thread_exit() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises packed WAL checkpoint scratch release; versioned storage writes no packed WAL",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("w4a4_r2_cross_ckpt.db");
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        db.wal_format(crate::storage::packed::LogFormat::Packed)
+            .unwrap();
+        let checkpointer = db.connect(ConnectOpts::new()).unwrap();
+
+        let shared_scratch = Arc::new(crate::storage::packed::EncodeScratchPool::new());
+        let _ckpt_scratch_scope =
+            crate::storage::packed::scoped_encode_scratch(Arc::clone(&shared_scratch));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+        let (check_tx, check_rx) = std::sync::mpsc::sync_channel(0);
+        let (stats_tx, stats_rx) = std::sync::mpsc::sync_channel(0);
+        let writer_db = Arc::clone(&db);
+        let writer_scratch = Arc::clone(&shared_scratch);
+        let handle = std::thread::spawn(move || {
+            let _writer_scratch_scope =
+                crate::storage::packed::scoped_encode_scratch(writer_scratch);
+            let writer = writer_db.connect(ConnectOpts::new()).unwrap();
+            writer.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+            writer
+                .execute("CREATE TABLE t(k INTEGER PRIMARY KEY, b BLOB)")
+                .unwrap();
+            writer
+                .execute("INSERT INTO t VALUES(1, zeroblob(100000))")
+                .unwrap();
+            let before_ckpt = crate::storage::packed::encode_scratch_stats();
+            ready_tx.send((writer, before_ckpt)).unwrap();
+            // Stay alive across the checkpointer thread's TRUNCATE checkpoint.
+            check_rx.recv().unwrap();
+            let after_ckpt = crate::storage::packed::encode_scratch_stats();
+            stats_tx.send(after_ckpt).unwrap();
+        });
+
+        let (writer, before_ckpt) = ready_rx.recv().unwrap();
+        let one_slot_4k_cap = lz4_flex::block::get_maximum_output_size(4096 + 16);
+        assert!(
+            before_ckpt.total_bytes_cap > 0,
+            "writer commit must have initialized packed encode scratch"
+        );
+        assert!(
+            before_ckpt.total_bytes_cap <= one_slot_4k_cap && !before_ckpt.is_large_table,
+            "writer 100 KiB insert on 4 KiB pages must cap retained scratch to 1-slot bound (cap={}, large={})",
+            before_ckpt.total_bytes_cap,
+            before_ckpt.is_large_table
+        );
+        checkpointer
+            .checkpoint(CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+        let wal_len = std::fs::metadata(format!("{}-wal", db_path.display()))
+            .unwrap()
+            .len();
+        assert_eq!(wal_len, 0, "truncate checkpoint must empty the WAL file");
+
+        check_tx.send(()).unwrap();
+        let after_ckpt = stats_rx.recv().unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(
+            after_ckpt.total_bytes_cap, 0,
+            "cross-thread checkpoint must release writer's encode scratch before thread exit"
+        );
+        assert!(
+            !after_ckpt.has_table,
+            "cross-thread checkpoint must drop writer's LZ4 hash table before thread exit"
+        );
+        let rows = checkpointer
+            .prepare("SELECT length(b) FROM t WHERE k = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].as_int(), Some(100_000));
+        drop(writer);
+    }
+
+    /// W4-A4 R2 (Bug 4): consecutive empty SQL write transactions (`BEGIN IMMEDIATE; COMMIT;`
+    /// with 0 dirty pages) must advance `LogBaseFreeList` through `Warm -> Cooling -> Idle` and
+    /// drain retained pre-image buffers to 0 without requiring a checkpoint.
+    #[test]
+    fn w4a4_r2_empty_sql_write_transactions_drain_log_base_free_list() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises packed WAL LogBase draining on empty SQL write commits",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("w4a4_r2_sql_idle.db");
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        db.wal_format(crate::storage::packed::LogFormat::Packed)
+            .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        conn.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+        conn.execute("CREATE TABLE t(k INTEGER PRIMARY KEY, mark INTEGER, b BLOB)")
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        for i in 1..=48i64 {
+            conn.execute(format!("INSERT INTO t VALUES({i}, 2, zeroblob(3000))"))
+                .unwrap();
+        }
+        conn.execute("COMMIT").unwrap();
+
+        conn.execute("BEGIN IMMEDIATE").unwrap();
+        conn.execute("UPDATE t SET mark = 3").unwrap();
+        conn.execute("COMMIT").unwrap();
+        let after_update = db.buffer_pool.log_base_free_count();
+        assert!(
+            after_update >= 16,
+            "48-row update must capture and retain >= 16 pre-image buffers (got {after_update})"
+        );
+
+        let pager = conn.get_pager();
+        for round in 1..=3 {
+            conn.execute("BEGIN IMMEDIATE").unwrap();
+            assert!(
+                pager.holds_write_lock(),
+                "round {round}: must hold write lock"
+            );
+            assert_eq!(
+                conn.dirty_pages(),
+                0,
+                "round {round}: must have 0 dirty pages"
+            );
+            conn.execute("COMMIT").unwrap();
+            assert!(
+                !pager.holds_write_lock(),
+                "round {round}: commit must release write lock"
+            );
+        }
+        assert_eq!(
+            db.buffer_pool.log_base_free_count(),
+            0,
+            "consecutive empty SQL write commits must drain LogBaseFreeList to 0 buffers"
+        );
+        assert_eq!(db.buffer_pool.log_base_free_bytes(), 0);
+
+        let rows = conn
+            .prepare("SELECT count(*) FROM t WHERE mark = 3")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows[0][0].as_int(), Some(48));
+        let check = conn
+            .prepare("PRAGMA integrity_check")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(check[0][0].to_text(), Some("ok"));
+    }
+
+    /// W4-A4 R2 (`sql_lifecycle`): attached packed DB rollback+retry and `4096..=65536` page-size
+    /// savepoint+`VACUUM` transitions across `Packed` and `Mixed` must keep rows intact and pass
+    /// `PRAGMA integrity_check` on reopen.
+    #[test]
+    fn w4a4_r2_packed_and_mixed_attach_rollback_and_vacuum_page_sizes() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises packed/mixed WAL attach rollback and VACUUM page-size transitions",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let open_attach = |path: &std::path::Path| -> Arc<Database> {
+            Database::open_file_with_flags(
+                Arc::new(PlatformIO::new().unwrap()),
+                path.to_str().unwrap(),
+                OpenFlags::default(),
+                crate::DatabaseOpts::new()
+                    .with_attach(true)
+                    .with_vacuum(true),
+                None,
+                Arc::new(SqliteDialect),
+            )
+            .unwrap()
+        };
+        let query_text = |conn: &Arc<crate::Connection>, sql: &str| -> String {
+            let mut rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+            assert_eq!(rows.len(), 1);
+            rows.remove(0)[0].to_text().unwrap().to_owned()
+        };
+
+        // 1. Attached packed DB rollback + retry + reopen.
+        let main_path = dir.path().join("attach_main.db");
+        let aux_path = dir.path().join("attach_aux.db");
+        {
+            let aux = open_attach(&aux_path);
+            aux.wal_format(crate::storage::packed::LogFormat::Packed)
+                .unwrap();
+            let c = aux.connect(ConnectOpts::new()).unwrap();
+            c.execute("CREATE TABLE t(v TEXT)").unwrap();
+            c.execute("INSERT INTO t VALUES ('initial')").unwrap();
+        }
+        {
+            let main = open_attach(&main_path);
+            main.wal_format(crate::storage::packed::LogFormat::Packed)
+                .unwrap();
+            let c = main.connect(ConnectOpts::new()).unwrap();
+            c.execute("CREATE TABLE t(v TEXT)").unwrap();
+            c.execute("INSERT INTO t VALUES ('initial')").unwrap();
+            c.execute(format!(
+                "ATTACH '{}' AS aux",
+                aux_path.to_str().unwrap().replace('\'', "''")
+            ))
+            .unwrap();
+            c.execute("BEGIN IMMEDIATE").unwrap();
+            c.execute("UPDATE main.t SET v='aborted'").unwrap();
+            c.execute("UPDATE aux.t SET v='aborted'").unwrap();
+            c.execute("ROLLBACK").unwrap();
+            assert_eq!(query_text(&c, "SELECT v FROM main.t"), "initial");
+            assert_eq!(query_text(&c, "SELECT v FROM aux.t"), "initial");
+            c.execute("UPDATE aux.t SET v='retry'").unwrap();
+            c.execute("DETACH aux").unwrap();
+        }
+        let reopened_aux = open_attach(&aux_path).connect(ConnectOpts::new()).unwrap();
+        assert_eq!(query_text(&reopened_aux, "SELECT v FROM t"), "retry");
+
+        // 2. Page sizes 4096..=65536 savepoint rollback + VACUUM resize to 8192 + reopen.
+        for size in [4096u32, 8192, 16384, 32768, 65536] {
+            for format in [
+                crate::storage::packed::LogFormat::Packed,
+                crate::storage::packed::LogFormat::Mixed,
+            ] {
+                let path = dir.path().join(format!("vacuum_{format:?}_{size}.db"));
+                let actual_size = {
+                    let db = open_attach(&path);
+                    let c = db.connect(ConnectOpts::new()).unwrap();
+                    c.execute(format!("PRAGMA page_size={size}")).unwrap();
+                    db.wal_format(format).unwrap();
+                    c.execute("CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT)")
+                        .unwrap();
+                    c.execute("INSERT INTO t VALUES(1, 'initial')").unwrap();
+                    assert_eq!(c.get_page_size().get(), size);
+                    c.execute("BEGIN").unwrap();
+                    c.execute("UPDATE t SET v='kept' WHERE k=1").unwrap();
+                    c.execute("SAVEPOINT s").unwrap();
+                    c.execute("UPDATE t SET v='aborted' WHERE k=1").unwrap();
+                    c.execute("ROLLBACK TO s").unwrap();
+                    c.execute("COMMIT").unwrap();
+                    assert_eq!(query_text(&c, "SELECT v FROM t"), "kept");
+                    c.execute("PRAGMA page_size=8192").unwrap();
+                    c.execute("VACUUM").unwrap();
+                    assert_eq!(query_text(&c, "PRAGMA integrity_check"), "ok");
+                    c.get_page_size().get()
+                };
+                let reopened = open_attach(&path).connect(ConnectOpts::new()).unwrap();
+                assert_eq!(query_text(&reopened, "SELECT v FROM t"), "kept");
+                assert_eq!(reopened.get_page_size().get(), actual_size);
+                assert_eq!(query_text(&reopened, "PRAGMA integrity_check"), "ok");
+            }
         }
     }
 }

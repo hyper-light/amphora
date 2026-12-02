@@ -263,187 +263,290 @@ fn raw_len_bound(page_size: usize) -> Result<usize> {
         .ok_or_else(|| corrupt("record too large"))
 }
 
-/// Demand observed during a single `encode` or `one_slot_records` call, bounding retained
-/// scratch capacity via Cormen et al. §17.4 quarter-shrink.
+/// Raw length of a single-entry packed record for one full `page_size` image:
+/// `[entry_count: 4 B][entry_header: ENTRY_HEADER][page_size]`.
+fn one_slot_raw_len(page_size: usize) -> usize {
+    4usize
+        .saturating_add(ENTRY_HEADER)
+        .saturating_add(page_size)
+}
+
+/// Demand observed during a single `encode` or `one_slot_records` call.
 #[derive(Default, Clone, Copy)]
 struct ScratchDemand {
-    max_raw_len: usize,
-    max_compressed_cap: usize,
-    single_raw_len: usize,
-    precomp_bytes_len: usize,
-    entries_len: usize,
-    bins_len: usize,
     used_compression: bool,
 }
 
-impl ScratchDemand {
-    fn note_compress(&mut self, raw_len: usize, max_out: usize) {
-        self.used_compression = true;
-        self.max_raw_len = self.max_raw_len.max(raw_len);
-        self.max_compressed_cap = self.max_compressed_cap.max(max_out);
-    }
-}
-
-/// Reusable per-thread writer scratch for packed-record LZ4 compression and one-slot packing.
-/// Capacity contracts via Cormen et al. §17.4 quarter-shrink when commit demand drops and releases
-/// completely on checkpoint or rollback via [`release_encode_scratch`].
+/// Reusable writer scratch for packed-record LZ4 compression.
+///
+/// Retained capacity is bounded to one 1-slot record for the active `page_size` so multi-page
+/// bursts never linger across calls; idle/empty/uncompressed calls, checkpoints, and rollbacks
+/// release all retained scratch to 0 bytes from any thread via [`release_encode_scratch`].
 #[derive(Default)]
 struct EncodeScratch {
     table: Option<lz4_flex::block::CompressTable>,
     compressed: Vec<u8>,
-    single_raw: Vec<u8>,
-    precomp_bytes: Vec<u8>,
-    precomp_ranges: Vec<Option<(usize, usize)>>,
-    sized: Vec<(usize, usize, usize)>,
-    bins: Vec<(Vec<usize>, usize)>,
-    queue: VecDeque<Vec<usize>>,
-}
-
-/// Contracts a cleared scratch vector to twice observed demand once demand drops to at most a
-/// quarter of capacity (Cormen et al., Introduction to Algorithms §17.4: O(1) amortized).
-fn shrink_vec_to_demand<T>(buf: &mut Vec<T>, demand: usize) {
-    buf.clear();
-    if demand == 0 {
-        buf.shrink_to_fit();
-    } else if demand.saturating_mul(4) <= buf.capacity() {
-        buf.shrink_to(demand.saturating_mul(2));
-    }
-}
-
-fn shrink_deque_to_demand<T>(buf: &mut VecDeque<T>, demand: usize) {
-    buf.clear();
-    if demand == 0 {
-        buf.shrink_to_fit();
-    } else if demand.saturating_mul(4) <= buf.capacity() {
-        buf.shrink_to(demand.saturating_mul(2));
-    }
-}
-
-fn shrink_byte_scratch(buf: &mut Vec<u8>, demand: usize) {
-    if demand == 0 {
-        buf.clear();
-        buf.shrink_to_fit();
-    } else if demand.saturating_mul(4) <= buf.capacity() {
-        let target = demand.saturating_mul(2);
-        buf.truncate(target);
-        buf.shrink_to(target);
-    }
 }
 
 impl EncodeScratch {
-    fn compress_into(
-        raw: &[u8],
-        compressed: &mut Vec<u8>,
-        table: &mut Option<lz4_flex::block::CompressTable>,
-        demand: &mut ScratchDemand,
-    ) -> Result<usize> {
+    fn compress_raw(&mut self, raw: &[u8], demand: &mut ScratchDemand) -> Result<usize> {
         #[cfg(test)]
         LZ4_COMPRESS_CALLS.with(|c| c.set(c.get().saturating_add(1)));
 
+        demand.used_compression = true;
         let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
-        demand.note_compress(raw.len(), max_out);
-        if compressed.len() < max_out {
-            compressed.resize(max_out, 0);
+        if self.compressed.len() < max_out {
+            if self.compressed.capacity() < max_out {
+                let needed = max_out.saturating_sub(self.compressed.len());
+                self.compressed.reserve_exact(needed);
+            }
+            self.compressed.resize(max_out, 0);
         }
-        let out = compressed
+        let out = self
+            .compressed
             .get_mut(..max_out)
             .ok_or_else(|| corrupt("compression output cut short"))?;
-        let active_table = table.get_or_insert_with(|| {
-            if raw.len() < usize::from(u16::MAX) {
-                lz4_flex::block::CompressTable::small()
-            } else {
-                lz4_flex::block::CompressTable::large()
-            }
-        });
+        // Select the exact `CompressTable` variant `lz4_flex::block::compress` uses
+        // (`HashTable4KU16` iff `raw.len() < u16::MAX`, else `HashTable4K`) before every block so
+        // compressed output and frame-spill decisions never depend on prior encode history.
+        let want_small = raw.len() < usize::from(u16::MAX);
+        let active_table = match (want_small, &mut self.table) {
+            (true, Some(t @ lz4_flex::block::CompressTable::Small(_)))
+            | (false, Some(t @ lz4_flex::block::CompressTable::Large(_))) => t,
+            (true, slot) => slot.insert(lz4_flex::block::CompressTable::small()),
+            (false, slot) => slot.insert(lz4_flex::block::CompressTable::large()),
+        };
         lz4_flex::block::compress_into_with_table(raw, out, active_table)
             .map_err(|_| corrupt("compression output overflow"))
     }
 
-    fn compress_raw(&mut self, raw: &[u8], demand: &mut ScratchDemand) -> Result<usize> {
-        Self::compress_into(raw, &mut self.compressed, &mut self.table, demand)
-    }
-
-    fn compress_single_raw(&mut self, demand: &mut ScratchDemand) -> Result<usize> {
-        Self::compress_into(
-            &self.single_raw,
-            &mut self.compressed,
-            &mut self.table,
-            demand,
-        )
-    }
-
-    fn finish(&mut self, demand: ScratchDemand) {
-        shrink_byte_scratch(&mut self.compressed, demand.max_compressed_cap);
-        shrink_vec_to_demand(&mut self.single_raw, demand.single_raw_len);
-        shrink_vec_to_demand(&mut self.precomp_bytes, demand.precomp_bytes_len);
-        shrink_vec_to_demand(&mut self.precomp_ranges, demand.entries_len);
-        shrink_vec_to_demand(&mut self.sized, demand.entries_len);
-        shrink_vec_to_demand(&mut self.bins, demand.bins_len);
-        shrink_deque_to_demand(&mut self.queue, demand.bins_len);
-        if !demand.used_compression {
-            self.table = None;
-        } else if demand.max_raw_len < usize::from(u16::MAX)
+    fn cap_for_page_size(&mut self, page_size: usize) {
+        let one_slot_raw = one_slot_raw_len(page_size);
+        let one_slot_cap = lz4_flex::block::get_maximum_output_size(one_slot_raw);
+        if self.compressed.capacity() > one_slot_cap {
+            self.compressed.truncate(one_slot_cap);
+            self.compressed.shrink_to(one_slot_cap);
+        }
+        if one_slot_raw < usize::from(u16::MAX)
             && matches!(self.table, Some(lz4_flex::block::CompressTable::Large(_)))
         {
-            self.table = Some(lz4_flex::block::CompressTable::small());
+            self.table = None;
+        }
+    }
+}
+
+struct EncodeScratchSlot {
+    epoch: u64,
+    in_use: usize,
+    scratch: Option<EncodeScratch>,
+}
+
+impl EncodeScratchSlot {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            in_use: 0,
+            scratch: None,
+        }
+    }
+}
+
+/// Shared reclaimable single-slot pool for [`EncodeScratch`].
+///
+/// Writers check out the scratch before compressing (zero lock held during LZ4) and park a
+/// 1-slot-capped buffer on drop; any thread (such as a dedicated checkpointer thread) can drain
+/// retained scratch to 0 bytes immediately via [`Self::release`].
+pub(crate) struct EncodeScratchPool {
+    active: std::sync::atomic::AtomicBool,
+    slot: std::sync::Mutex<EncodeScratchSlot>,
+}
+
+impl EncodeScratchPool {
+    pub(crate) const fn new() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicBool::new(false),
+            slot: std::sync::Mutex::new(EncodeScratchSlot::new()),
+        }
+    }
+
+    fn checkout(&self) -> (EncodeScratch, Option<u64>) {
+        let Ok(mut slot) = self.slot.lock() else {
+            return (EncodeScratch::default(), None);
+        };
+        slot.in_use = slot.in_use.saturating_add(1);
+        self.active
+            .store(true, std::sync::atomic::Ordering::Release);
+        let epoch = slot.epoch;
+        let scratch = slot.scratch.take().unwrap_or_default();
+        (scratch, Some(epoch))
+    }
+
+    fn checkin(&self, scratch: Option<EncodeScratch>, checkout_epoch: Option<u64>) {
+        let Some(checkout_epoch) = checkout_epoch else {
+            drop(scratch);
+            return;
+        };
+        let overflow = match self.slot.lock() {
+            Ok(mut slot) => {
+                slot.in_use = slot.in_use.saturating_sub(1);
+                let overflow = match scratch {
+                    Some(s) if slot.epoch == checkout_epoch && slot.scratch.is_none() => {
+                        slot.scratch = Some(s);
+                        None
+                    }
+                    other => other,
+                };
+                if slot.scratch.is_none() && slot.in_use == 0 {
+                    self.active
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+                overflow
+            }
+            Err(_) => scratch,
+        };
+        drop(overflow);
+    }
+
+    pub(crate) fn release(&self) {
+        if !self.active.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let old = {
+            let mut slot = match self.slot.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            slot.epoch = slot.epoch.wrapping_add(1);
+            let old = slot.scratch.take();
+            if slot.in_use == 0 {
+                self.active
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            old
+        };
+        drop(old);
+    }
+
+    fn with_scratch<T, F>(&self, page_size: usize, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut EncodeScratch, &mut ScratchDemand) -> Result<T>,
+    {
+        let (scratch, checkout_epoch) = self.checkout();
+        let mut guard = ScratchGuard {
+            pool: self,
+            page_size,
+            checkout_epoch,
+            scratch: Some(scratch),
+            demand: ScratchDemand::default(),
+        };
+        let Some(scratch) = guard.scratch.as_mut() else {
+            return Err(corrupt("encode scratch unexpectedly missing"));
+        };
+        f(scratch, &mut guard.demand)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> EncodeScratchStats {
+        let Ok(slot) = self.slot.lock() else {
+            return EncodeScratchStats::default();
+        };
+        let Some(scratch) = slot.scratch.as_ref() else {
+            return EncodeScratchStats::default();
+        };
+        let compressed_cap = scratch.compressed.capacity();
+        EncodeScratchStats {
+            compressed_cap,
+            compressed_ptr: scratch.compressed.as_ptr() as usize,
+            total_bytes_cap: compressed_cap,
+            has_table: scratch.table.is_some(),
+            is_large_table: matches!(
+                scratch.table,
+                Some(lz4_flex::block::CompressTable::Large(_))
+            ),
         }
     }
 }
 
 struct ScratchGuard<'a> {
-    scratch: &'a mut EncodeScratch,
+    pool: &'a EncodeScratchPool,
+    page_size: usize,
+    checkout_epoch: Option<u64>,
+    scratch: Option<EncodeScratch>,
     demand: ScratchDemand,
 }
 
 impl Drop for ScratchGuard<'_> {
     fn drop(&mut self) {
-        self.scratch.finish(self.demand);
+        let retained = self.scratch.take().and_then(|mut scratch| {
+            if !self.demand.used_compression {
+                return None;
+            }
+            scratch.cap_for_page_size(self.page_size);
+            Some(scratch)
+        });
+        self.pool.checkin(retained, self.checkout_epoch);
     }
 }
 
-crate::thread::thread_local! {
-    static ENCODE_SCRATCH: std::cell::RefCell<Option<EncodeScratch>> =
+static ENCODE_SCRATCH: EncodeScratchPool = EncodeScratchPool::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SCRATCH_OVERRIDE: std::cell::RefCell<Option<Arc<EncodeScratchPool>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-fn with_encode_scratch<T, F>(f: F) -> Result<T>
-where
-    F: FnOnce(&mut EncodeScratch, &mut ScratchDemand) -> Result<T>,
-{
-    let mut f = Some(f);
-    let tls = ENCODE_SCRATCH.try_with(|cell| {
-        let Ok(mut slot) = cell.try_borrow_mut() else {
-            return None;
-        };
-        let func = f.take()?;
-        let scratch = slot.get_or_insert_with(EncodeScratch::default);
-        let mut guard = ScratchGuard {
-            scratch,
-            demand: ScratchDemand::default(),
-        };
-        Some(func(guard.scratch, &mut guard.demand))
-    });
-    match tls {
-        Ok(Some(res)) => res,
-        _ => match f.take() {
-            Some(func) => {
-                let mut local = EncodeScratch::default();
-                let mut demand = ScratchDemand::default();
-                func(&mut local, &mut demand)
-            }
-            None => Err(corrupt("encode scratch unexpectedly consumed")),
-        },
+#[cfg(test)]
+pub(crate) struct EncodeScratchTestScope {
+    prev: Option<Arc<EncodeScratchPool>>,
+}
+
+#[cfg(test)]
+impl Drop for EncodeScratchTestScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        let _ = TEST_SCRATCH_OVERRIDE.try_with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
     }
 }
 
-/// Releases this thread's retained packed-record encoding scratch buffers and LZ4 hash table
-/// (called on checkpoint and rollback so idle threads retain zero scratch heap).
+#[cfg(test)]
+pub(crate) fn scoped_encode_scratch(pool: Arc<EncodeScratchPool>) -> EncodeScratchTestScope {
+    let prev = TEST_SCRATCH_OVERRIDE
+        .try_with(|cell| cell.borrow_mut().replace(pool))
+        .unwrap_or(None);
+    EncodeScratchTestScope { prev }
+}
+
+#[cfg(test)]
+fn current_test_scratch_override() -> Option<Arc<EncodeScratchPool>> {
+    TEST_SCRATCH_OVERRIDE
+        .try_with(|cell| cell.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+fn with_encode_scratch<T, F>(page_size: usize, f: F) -> Result<T>
+where
+    F: FnOnce(&mut EncodeScratch, &mut ScratchDemand) -> Result<T>,
+{
+    #[cfg(test)]
+    if let Some(pool) = current_test_scratch_override() {
+        return pool.with_scratch(page_size, f);
+    }
+    ENCODE_SCRATCH.with_scratch(page_size, f)
+}
+
+/// Releases retained packed-record encoding scratch buffers and the LZ4 hash table across threads
+/// (called on checkpoint, rollback, empty packs, and uncompressed encodes).
 pub(crate) fn release_encode_scratch() {
-    let _ = ENCODE_SCRATCH.try_with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            *slot = None;
-        }
-    });
+    #[cfg(test)]
+    if let Some(pool) = current_test_scratch_override() {
+        pool.release();
+        return;
+    }
+    ENCODE_SCRATCH.release();
 }
 
 #[cfg(test)]
@@ -451,8 +554,6 @@ pub(crate) fn release_encode_scratch() {
 pub(crate) struct EncodeScratchStats {
     pub(crate) compressed_cap: usize,
     pub(crate) compressed_ptr: usize,
-    pub(crate) single_raw_cap: usize,
-    pub(crate) precomp_bytes_cap: usize,
     pub(crate) total_bytes_cap: usize,
     pub(crate) has_table: bool,
     pub(crate) is_large_table: bool,
@@ -460,33 +561,10 @@ pub(crate) struct EncodeScratchStats {
 
 #[cfg(test)]
 pub(crate) fn encode_scratch_stats() -> EncodeScratchStats {
-    ENCODE_SCRATCH
-        .try_with(|cell| {
-            let Ok(slot) = cell.try_borrow() else {
-                return EncodeScratchStats::default();
-            };
-            let Some(scratch) = slot.as_ref() else {
-                return EncodeScratchStats::default();
-            };
-            let total_bytes_cap = scratch
-                .compressed
-                .capacity()
-                .saturating_add(scratch.single_raw.capacity())
-                .saturating_add(scratch.precomp_bytes.capacity());
-            EncodeScratchStats {
-                compressed_cap: scratch.compressed.capacity(),
-                compressed_ptr: scratch.compressed.as_ptr() as usize,
-                single_raw_cap: scratch.single_raw.capacity(),
-                precomp_bytes_cap: scratch.precomp_bytes.capacity(),
-                total_bytes_cap,
-                has_table: scratch.table.is_some(),
-                is_large_table: matches!(
-                    scratch.table,
-                    Some(lz4_flex::block::CompressTable::Large(_))
-                ),
-            }
-        })
-        .unwrap_or_default()
+    if let Some(pool) = current_test_scratch_override() {
+        return pool.stats();
+    }
+    ENCODE_SCRATCH.stats()
 }
 
 fn validate_entry(body: Body<'_>, page_size: usize) -> Result<u8> {
@@ -677,6 +755,7 @@ pub(crate) fn encode(
         return Err(corrupt("a record holds 1 to 1024 pages"));
     }
     if !compress {
+        release_encode_scratch();
         if entries.len() == 1 {
             let (page, body) = entries
                 .first()
@@ -700,7 +779,7 @@ pub(crate) fn encode(
         let payload = build_payload(raw.len(), 0, &raw)?;
         return Ok((payload, Record::index(made, raw)?));
     }
-    with_encode_scratch(|scratch, demand| {
+    with_encode_scratch(page_size, |scratch, demand| {
         if entries.len() == 1 {
             let (page, body) = entries
                 .first()
@@ -735,6 +814,7 @@ pub(crate) struct OneSlot {
 /// record of its own.
 pub(crate) fn one_slot_records(entries: &[(u32, Body<'_>)], page_size: usize) -> Result<OneSlot> {
     if entries.is_empty() {
+        release_encode_scratch();
         return Ok(OneSlot {
             records: Vec::new(),
             frames: Vec::new(),
@@ -743,7 +823,7 @@ pub(crate) fn one_slot_records(entries: &[(u32, Body<'_>)], page_size: usize) ->
     if entries.len() > MOST_PAGES {
         return Err(corrupt("a record holds 1 to 1024 pages"));
     }
-    with_encode_scratch(|scratch, demand| {
+    with_encode_scratch(page_size, |scratch, demand| {
         if entries.len() == 1 {
             let (page, body) = entries
                 .first()
@@ -789,65 +869,55 @@ pub(crate) fn one_slot_records(entries: &[(u32, Body<'_>)], page_size: usize) ->
         let fixed = PAYLOAD_HEADER
             .checked_add(4)
             .ok_or_else(|| corrupt("record too large"))?;
-        demand.entries_len = entries.len();
-        scratch.precomp_bytes.clear();
-        scratch.precomp_ranges.clear();
-        scratch.sized.clear();
-        scratch.bins.clear();
-        scratch.queue.clear();
-        scratch.single_raw.clear();
+        let mut single_raw = Vec::new();
+        let mut precomp_bytes = Vec::new();
+        let mut precomp_ranges = Vec::with_capacity(entries.len());
+        let mut sized = Vec::with_capacity(entries.len());
+        let mut bins: Vec<(Vec<usize>, usize)> = Vec::new();
         let mut frames = Vec::new();
 
         for (index, &(page, body)) in entries.iter().enumerate() {
             let kind = validate_entry(body, page_size)?;
             match body {
                 Body::Image(_) => {
-                    let _ = write_single_raw(&mut scratch.single_raw, page, kind, body)?;
-                    demand.single_raw_len = demand.single_raw_len.max(scratch.single_raw.len());
-                    let comp_len = scratch.compress_single_raw(demand)?;
-                    let use_comp = comp_len < scratch.single_raw.len();
+                    let _ = write_single_raw(&mut single_raw, page, kind, body)?;
+                    let comp_len = scratch.compress_raw(&single_raw, demand)?;
+                    let use_comp = comp_len < single_raw.len();
                     let exact_alone = PAYLOAD_HEADER
-                        .checked_add(if use_comp {
-                            comp_len
-                        } else {
-                            scratch.single_raw.len()
-                        })
+                        .checked_add(if use_comp { comp_len } else { single_raw.len() })
                         .ok_or_else(|| corrupt("entry too large"))?;
                     if !use_comp || exact_alone > page_size {
                         frames.push(index);
-                        scratch.precomp_ranges.push(None);
+                        precomp_ranges.push(None);
                     } else {
                         let comp = scratch
                             .compressed
                             .get(..comp_len)
                             .ok_or_else(|| corrupt("compression output cut short"))?;
-                        let start = scratch.precomp_bytes.len();
-                        scratch.precomp_bytes.extend_from_slice(comp);
-                        let end = scratch.precomp_bytes.len();
-                        scratch.precomp_ranges.push(Some((start, end)));
+                        let start = precomp_bytes.len();
+                        precomp_bytes.extend_from_slice(comp);
+                        let end = precomp_bytes.len();
+                        precomp_ranges.push(Some((start, end)));
                         let marginal = exact_alone.saturating_sub(fixed);
-                        scratch.sized.push((index, marginal, exact_alone));
+                        sized.push((index, marginal, exact_alone));
                     }
                 }
                 Body::Delta { runs, .. } => {
-                    scratch.precomp_ranges.push(None);
+                    precomp_ranges.push(None);
                     let size = ENTRY_HEADER
                         .checked_add(runs.len())
                         .ok_or_else(|| corrupt("entry too large"))?;
                     let alone = fixed
                         .checked_add(size)
                         .ok_or_else(|| corrupt("entry too large"))?;
-                    scratch.sized.push((index, size, alone));
+                    sized.push((index, size, alone));
                 }
             }
         }
-        demand.precomp_bytes_len = scratch.precomp_bytes.len();
 
-        scratch
-            .sized
-            .sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        for &(index, size, alone) in &scratch.sized {
-            let room = scratch.bins.iter_mut().find_map(|(held, used)| {
+        sized.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for &(index, size, alone) in &sized {
+            let room = bins.iter_mut().find_map(|(held, used)| {
                 let after = used.checked_add(size).filter(|&n| n <= page_size)?;
                 Some((held, used, after))
             });
@@ -856,20 +926,17 @@ pub(crate) fn one_slot_records(entries: &[(u32, Body<'_>)], page_size: usize) ->
                     held.push(index);
                     *used = after;
                 }
-                None => scratch.bins.push((vec![index], alone)),
+                None => bins.push((vec![index], alone)),
             }
         }
-        demand.bins_len = scratch.bins.len();
-        let mut records = Vec::with_capacity(scratch.bins.len());
-        for (held, _) in scratch.bins.drain(..) {
-            scratch.queue.push_back(held);
-        }
+        let mut records = Vec::with_capacity(bins.len());
+        let mut queue: VecDeque<Vec<usize>> = bins.into_iter().map(|(held, _)| held).collect();
 
         // Each pass encodes a record or moves one entry out of it: at most twice the entries.
-        while let Some(mut held) = scratch.queue.pop_front() {
+        while let Some(mut held) = queue.pop_front() {
             if held.len() == 1 {
                 if let Some(&idx) = held.first() {
-                    if let Some(Some((start, end))) = scratch.precomp_ranges.get(idx).copied() {
+                    if let Some(Some((start, end))) = precomp_ranges.get(idx).copied() {
                         let (page, body) = entries
                             .get(idx)
                             .copied()
@@ -877,8 +944,7 @@ pub(crate) fn one_slot_records(entries: &[(u32, Body<'_>)], page_size: usize) ->
                         let kind = validate_entry(body, page_size)?;
                         let mut raw = Vec::new();
                         let entry = write_single_raw(&mut raw, page, kind, body)?;
-                        let comp = scratch
-                            .precomp_bytes
+                        let comp = precomp_bytes
                             .get(start..end)
                             .ok_or_else(|| corrupt("precompressed slice out of bounds"))?;
                         let stored_len =
@@ -899,8 +965,8 @@ pub(crate) fn one_slot_records(entries: &[(u32, Body<'_>)], page_size: usize) ->
             if payload.len() <= page_size || held.len() == 1 {
                 records.push((held, payload, record));
             } else if let Some(moved) = held.pop() {
-                scratch.queue.push_front(held);
-                scratch.queue.push_back(vec![moved]);
+                queue.push_front(held);
+                queue.push_back(vec![moved]);
             }
         }
         Ok(OneSlot { records, frames })
@@ -2724,81 +2790,276 @@ mod tests {
     }
 
     /// W4-A4: writer scratch buffers reuse allocations across consecutive commits without
-    /// reallocating, contract immediately via Cormen §17.4 quarter-shrink after a burst, and
-    /// release to 0 bytes on `release_encode_scratch()`.
+    /// reallocating, cap burst capacity immediately to the 1-slot record bound (never retaining
+    /// multi-page burst buffers or `CompressTable::Large` for 4 KiB pages), and release to 0 bytes
+    /// on `release_encode_scratch()`.
     #[test]
     fn w4a4_encode_scratch_reuses_across_commits_and_shrinks_after_burst() {
-        std::thread::spawn(|| {
-            release_encode_scratch();
-            let empty = encode_scratch_stats();
-            assert_eq!(empty.total_bytes_cap, 0);
-            assert!(!empty.has_table);
+        let pool = Arc::new(EncodeScratchPool::new());
+        let _scope = scoped_encode_scratch(pool);
+        release_encode_scratch();
+        let empty = encode_scratch_stats();
+        assert_eq!(empty.total_bytes_cap, 0);
+        assert!(!empty.has_table);
 
-            let size = 4096;
-            let p1 = page(11, size);
-            let _ = one_slot_records(&[(1, Body::Image(&p1))], size).unwrap();
-            let steady = encode_scratch_stats();
-            assert!(steady.compressed_cap >= lz4_flex::block::get_maximum_output_size(size + 16));
-            assert!(steady.has_table && !steady.is_large_table);
+        let size = 4096;
+        let one_slot_cap = lz4_flex::block::get_maximum_output_size(size + 4 + ENTRY_HEADER);
+        let p1 = page(11, size);
+        let _ = one_slot_records(&[(1, Body::Image(&p1))], size).unwrap();
+        let steady = encode_scratch_stats();
+        assert_eq!(steady.compressed_cap, one_slot_cap);
+        assert!(steady.has_table && !steady.is_large_table);
 
-            // Consecutive steady-state commits must reuse the exact same compressed scratch buffer.
-            for round in 0..16u32 {
-                let p = page((round as u8).wrapping_add(1), size);
-                let res = one_slot_records(&[(round + 1, Body::Image(&p))], size).unwrap();
-                assert_eq!(res.records.len(), 1);
-                let cur = encode_scratch_stats();
-                assert_eq!(
-                    cur.compressed_ptr, steady.compressed_ptr,
-                    "round {round}: scratch buffer must be reused in place without reallocating"
-                );
-                assert_eq!(cur.compressed_cap, steady.compressed_cap);
-                assert!(cur.has_table && !cur.is_large_table);
-            }
-
-            // Large 64-page (~256 KiB) burst grows `compressed` and upgrades `CompressTable::Large`.
-            let burst_pages: Vec<(u32, &[u8])> =
-                (1..=64u32).map(|id| (id, p1.as_slice())).collect();
-            let _ = encode(&images(&burst_pages), size, true).unwrap();
-            let after_burst = encode_scratch_stats();
-            assert!(after_burst.compressed_cap >= 64 * size);
-            assert!(after_burst.is_large_table);
-
-            // One subsequent 1-page commit contracts `compressed` via Cormen §17.4 quarter-shrink
-            // and downgrades `CompressTable` back to `Small`.
-            let _ = encode(&[(1, Body::Image(&p1))], size, true).unwrap();
-            let shrunk = encode_scratch_stats();
-            let small_need = lz4_flex::block::get_maximum_output_size(size + 4 + ENTRY_HEADER);
-            assert!(
-                shrunk.compressed_cap < after_burst.compressed_cap / 4
-                    && shrunk.compressed_cap <= small_need * 3,
-                "burst scratch must quarter-shrink promptly: cap={} vs burst={} / 2*need={}",
-                shrunk.compressed_cap,
-                after_burst.compressed_cap,
-                small_need * 2
+        // Consecutive steady-state commits must reuse the exact same compressed scratch buffer.
+        for round in 0..16u32 {
+            let p = page((round as u8).wrapping_add(1), size);
+            let res = one_slot_records(&[(round + 1, Body::Image(&p))], size).unwrap();
+            assert_eq!(res.records.len(), 1);
+            let cur = encode_scratch_stats();
+            assert_eq!(
+                cur.compressed_ptr, steady.compressed_ptr,
+                "round {round}: scratch buffer must be reused in place without reallocating"
             );
-            assert!(shrunk.has_table && !shrunk.is_large_table);
+            assert_eq!(cur.compressed_cap, steady.compressed_cap);
+            assert!(cur.has_table && !cur.is_large_table);
+        }
 
-            // Multi-image `one_slot_records` burst followed by 1-entry commit releases precomp/raw.
-            let many_entries: Vec<(u32, Body<'_>)> = (1..=64u32)
-                .map(|id| (id, Body::Image(p1.as_slice())))
-                .collect();
-            let _ = one_slot_records(&many_entries, size).unwrap();
-            let after_multi = encode_scratch_stats();
-            assert!(after_multi.precomp_bytes_cap > 0);
-            assert!(after_multi.single_raw_cap >= size + 4 + ENTRY_HEADER);
+        // Large 64-page (~256 KiB) burst must cap retained scratch to the 1-slot record bound
+        // immediately on return and drop `CompressTable::Large`.
+        let burst_pages: Vec<(u32, &[u8])> = (1..=64u32).map(|id| (id, p1.as_slice())).collect();
+        let _ = encode(&images(&burst_pages), size, true).unwrap();
+        let after_burst = encode_scratch_stats();
+        assert!(
+            after_burst.compressed_cap <= one_slot_cap,
+            "64-page 4 KiB burst must not retain burst scratch: cap={} > one_slot_cap={one_slot_cap}",
+            after_burst.compressed_cap
+        );
+        assert!(!after_burst.is_large_table);
 
-            let _ = one_slot_records(&[(1, Body::Image(&p1))], size).unwrap();
-            let after_single = encode_scratch_stats();
-            assert_eq!(after_single.precomp_bytes_cap, 0);
-            assert_eq!(after_single.single_raw_cap, 0);
+        // Subsequent 1-page commit re-establishes `Small` table and stays at the 1-slot bound.
+        let _ = encode(&[(1, Body::Image(&p1))], size, true).unwrap();
+        let shrunk = encode_scratch_stats();
+        assert_eq!(shrunk.compressed_cap, one_slot_cap);
+        assert!(shrunk.has_table && !shrunk.is_large_table);
 
-            // Explicit checkpoint/rollback release frees all scratch heap and the LZ4 hash table.
+        // Multi-image `one_slot_records` burst must never retain multi-page precomp/raw buffers
+        // or `CompressTable::Large` on 4 KiB pages.
+        let many_entries: Vec<(u32, Body<'_>)> = (1..=64u32)
+            .map(|id| (id, Body::Image(p1.as_slice())))
+            .collect();
+        let _ = one_slot_records(&many_entries, size).unwrap();
+        let after_multi = encode_scratch_stats();
+        assert_eq!(after_multi.total_bytes_cap, one_slot_cap);
+        assert!(!after_multi.is_large_table);
+
+        let _ = one_slot_records(&[(1, Body::Image(&p1))], size).unwrap();
+        let after_single = encode_scratch_stats();
+        assert_eq!(after_single.total_bytes_cap, one_slot_cap);
+        assert!(after_single.has_table && !after_single.is_large_table);
+
+        // Explicit checkpoint/rollback release frees all scratch heap and the LZ4 hash table.
+        release_encode_scratch();
+        let released = encode_scratch_stats();
+        assert_eq!(released.total_bytes_cap, 0);
+        assert!(!released.has_table);
+    }
+
+    fn reference_multi_payload(entries: &[(u32, Body<'_>)]) -> Vec<u8> {
+        let mut raw = u32::try_from(entries.len()).unwrap().to_be_bytes().to_vec();
+        for &(id, body) in entries {
+            let (kind, depth, bytes) = match body {
+                Body::Image(img) => (IMAGE, 0u8, img),
+                Body::Delta { depth, runs } => (DELTA, depth, runs),
+            };
+            raw.extend_from_slice(&id.to_be_bytes());
+            raw.extend_from_slice(&[kind, depth, 0, 0]);
+            raw.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+        }
+        for &(_, body) in entries {
+            raw.extend_from_slice(body.bytes());
+        }
+        let compressed = lz4_flex::block::compress(&raw);
+        let (stored_len, stored) = if compressed.len() < raw.len() {
+            (
+                u32::try_from(compressed.len()).unwrap(),
+                compressed.as_slice(),
+            )
+        } else {
+            (0u32, raw.as_slice())
+        };
+        let mut out = Vec::with_capacity(PAYLOAD_HEADER + stored.len());
+        out.extend_from_slice(&stored_len.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(raw.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(stored);
+        out
+    }
+
+    fn probe_page(seed: usize, size: usize) -> Vec<u8> {
+        let mut x = (seed as u64).wrapping_add(1);
+        let mut bytes = vec![0u8; size];
+        for b in &mut bytes {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x % 8) as u8;
+        }
+        bytes[size / 2..].fill(0);
+        bytes
+    }
+
+    /// W4-A4 R2 (Bug 1): `encode` and `one_slot_records` must produce bit-for-bit identical LZ4
+    /// payloads and identical `records`/`frames` layouts regardless of prior large encodes
+    /// (`64 KiB -> 4 KiB`, `16-page 4 KiB -> 1-page 4 KiB`, and mixed-size matrices).
+    #[test]
+    fn w4a4_r2_compress_output_and_one_slot_layout_are_history_independent() {
+        let _scope = scoped_encode_scratch(Arc::new(EncodeScratchPool::new()));
+        // 1. wire: 64 KiB encode must not alter subsequent 4..=32 KiB payloads.
+        let big = vec![7u8; 65536];
+        for size in [4096usize, 8192, 16384, 32768] {
+            let small = probe_page(0, size);
+            let entry = [(42u32, Body::Image(&small))];
+            let oracle = reference_single_payload(42, Body::Image(&small));
+
             release_encode_scratch();
-            let released = encode_scratch_stats();
-            assert_eq!(released.total_bytes_cap, 0);
-            assert!(!released.has_table);
-        })
-        .join()
-        .unwrap();
+            let (fresh_enc, _) = encode(&entry, size, true).unwrap();
+            assert_eq!(
+                fresh_enc, oracle,
+                "size={size}: fresh encode must match oracle"
+            );
+
+            let _ = encode(&[(2, Body::Image(&big))], 65536, true).unwrap();
+            assert!(
+                encode_scratch_stats().is_large_table,
+                "64 KiB encode must leave Large table active to exercise Large -> Small switch"
+            );
+            let after_one = one_slot_records(&entry, size).unwrap();
+            assert_eq!(after_one.records.len(), 1);
+            assert!(after_one.frames.is_empty());
+            assert_eq!(
+                after_one.records[0].1, oracle,
+                "size={size}: one_slot_records after 64 KiB encode must match fresh oracle byte-for-byte"
+            );
+
+            let _ = encode(&[(2, Body::Image(&big))], 65536, true).unwrap();
+            let (after_enc, _) = encode(&entry, size, true).unwrap();
+            assert_eq!(
+                after_enc, oracle,
+                "size={size}: encode after 64 KiB encode must match fresh oracle byte-for-byte"
+            );
+        }
+
+        // 2. edge: same 4 KiB page size throughout; 16-page encode must not cause spurious frame spill.
+        let sz = 4096usize;
+        let zero_page = vec![0u8; sz];
+        let warm: Vec<(u32, Body<'_>)> = (1..=16u32)
+            .map(|id| (id, Body::Image(&zero_page)))
+            .collect();
+        let mut x = 1u64;
+        let mut sample = vec![0u8; sz];
+        for b in &mut sample {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x % 9) as u8;
+        }
+        let edge_entry = [(42u32, Body::Image(&sample))];
+        release_encode_scratch();
+        let cold = one_slot_records(&edge_entry, sz).unwrap();
+        let _ = encode(&warm, sz, true).unwrap();
+        let hot = one_slot_records(&edge_entry, sz).unwrap();
+        assert_eq!(
+            cold.frames, hot.frames,
+            "16-page 4 KiB encode must not flip 1-page frame spill decision"
+        );
+        assert_eq!(cold.records.len(), hot.records.len());
+        assert_eq!(cold.records[0].1, hot.records[0].1);
+        assert_eq!(
+            hot.records[0].1,
+            reference_single_payload(42, Body::Image(&sample))
+        );
+
+        // 3. matrix: 4096 -> 8192 -> 16384 -> 32768 -> 65536 -> 4096 mixed image/delta matrix.
+        let delta = [0u8, 0, 0, 0, 123];
+        for size in [4096usize, 8192, 16384, 32768, 65536, 4096] {
+            let imgs: Vec<Vec<u8>> = (0..20).map(|i| probe_page(i, size)).collect();
+            let entries: Vec<(u32, Body<'_>)> = imgs
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    (
+                        u32::try_from(20 - i).unwrap(),
+                        if i % 3 == 0 {
+                            Body::Delta {
+                                depth: 1,
+                                runs: &delta,
+                            }
+                        } else {
+                            Body::Image(b)
+                        },
+                    )
+                })
+                .collect();
+            let packed = one_slot_records(&entries, size).unwrap();
+            for (indices, bytes, _) in &packed.records {
+                let members: Vec<(u32, Body<'_>)> = indices.iter().map(|&i| entries[i]).collect();
+                let golden = reference_multi_payload(&members);
+                assert_eq!(
+                    bytes, &golden,
+                    "size={size} members={indices:?}: payload diverged from reference oracle"
+                );
+            }
+        }
+    }
+
+    /// W4-A4 R2 (Bug 2): `EncodeScratch` must never retain multi-page burst buffers across calls,
+    /// and zero-work (`one_slot_records(&[], ...)`) and uncompressed (`encode(..., false)`) paths
+    /// must release retained scratch to 0 bytes.
+    #[test]
+    fn w4a4_r2_zero_work_uncompressed_and_burst_paths_never_retain_burst_scratch() {
+        let _scope = scoped_encode_scratch(Arc::new(EncodeScratchPool::new()));
+        let size = 65536usize;
+        let image = probe_page(1, size);
+        let batch: Vec<(u32, Body<'_>)> =
+            (1..=128u32).map(|id| (id, Body::Image(&image))).collect();
+        let one_slot_64k_cap = lz4_flex::block::get_maximum_output_size(size + 4 + ENTRY_HEADER);
+
+        drop(one_slot_records(&batch, size).unwrap());
+        let after_burst = encode_scratch_stats();
+        assert!(
+            after_burst.total_bytes_cap <= one_slot_64k_cap,
+            "128 x 64 KiB burst must never retain multi-page scratch (got {} B > 1-slot cap {one_slot_64k_cap} B)",
+            after_burst.total_bytes_cap
+        );
+
+        let empty = one_slot_records(&[], size).unwrap();
+        assert!(empty.records.is_empty() && empty.frames.is_empty());
+        let after_empty = encode_scratch_stats();
+        assert_eq!(
+            after_empty.total_bytes_cap, 0,
+            "empty one_slot_records must release scratch to 0 B"
+        );
+        assert!(!after_empty.has_table);
+
+        drop(one_slot_records(&batch, size).unwrap());
+        let _ = encode(&batch[..1], size, false).unwrap();
+        let after_uncompressed = encode_scratch_stats();
+        assert_eq!(
+            after_uncompressed.total_bytes_cap, 0,
+            "uncompressed encode must release scratch to 0 B"
+        );
+        assert!(!after_uncompressed.has_table);
+
+        // Multi-page 4 KiB burst must cap retained scratch to 1-slot 4 KiB bound and drop Large table.
+        let p4 = probe_page(2, 4096);
+        let burst_4k: Vec<(u32, Body<'_>)> = (1..=64u32).map(|id| (id, Body::Image(&p4))).collect();
+        let one_slot_4k_cap = lz4_flex::block::get_maximum_output_size(4096 + 4 + ENTRY_HEADER);
+        let _ = encode(&burst_4k, 4096, true).unwrap();
+        let after_4k_burst = encode_scratch_stats();
+        assert!(
+            after_4k_burst.total_bytes_cap <= one_slot_4k_cap,
+            "64 x 4 KiB burst must cap scratch to 1-slot bound (got {} B > {one_slot_4k_cap} B)",
+            after_4k_burst.total_bytes_cap
+        );
+        assert!(!after_4k_burst.is_large_table);
     }
 }

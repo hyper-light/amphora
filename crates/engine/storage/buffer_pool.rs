@@ -594,6 +594,17 @@ impl LogBasePoolState {
         self.epoch_peak.min(self.ceiling())
     }
 
+    fn max_free(&self) -> usize {
+        self.ceiling().saturating_sub(self.checked_out)
+    }
+
+    fn trim_free_to(&mut self, limit: usize, evicted: &mut Vec<Box<[u8]>>) {
+        if self.free.len() > limit {
+            evicted.extend(self.free.drain(limit..));
+            self.shrink_free_vec();
+        }
+    }
+
     fn shrink_free_vec(&mut self) {
         if self.free.is_empty() {
             self.free.shrink_to_fit();
@@ -658,6 +669,8 @@ impl LogBaseFreeList {
                 }
                 stale.push(candidate);
             }
+            let max_free = state.max_free();
+            state.trim_free_to(max_free, &mut stale);
             (reused, stale)
         };
         drop(stale);
@@ -681,21 +694,27 @@ impl LogBaseFreeList {
     }
 
     fn release(&self, buf: Box<[u8]>) {
-        let rejected = {
+        let (rejected, excess) = {
             let mut state = self.state.lock();
             state.checked_out = state.checked_out.saturating_sub(1);
-            let cap = state.effective_cap();
-            if !buf.is_empty() && buf.len() == state.page_size && state.free.len() < cap {
-                state.free.push(buf);
-                None
-            } else {
-                if state.is_idle() {
-                    self.active.store(false, Ordering::Release);
-                }
-                Some(buf)
+            let max_free = state.max_free();
+            let cap = state.effective_cap().min(max_free);
+            let rejected =
+                if !buf.is_empty() && buf.len() == state.page_size && state.free.len() < cap {
+                    state.free.push(buf);
+                    None
+                } else {
+                    Some(buf)
+                };
+            let mut excess = Vec::new();
+            state.trim_free_to(max_free, &mut excess);
+            if state.is_idle() {
+                self.active.store(false, Ordering::Release);
             }
+            (rejected, excess)
         };
         drop(rejected);
+        drop(excess);
     }
 
     fn on_page_size(&self, page_size: usize) {
@@ -728,12 +747,13 @@ impl LogBaseFreeList {
                 state.budget_cap = Some(budget);
             }
             let ceiling = state.ceiling();
+            let max_free = state.max_free();
             let demand = state.epoch_peak.min(ceiling);
             let keep = if demand == 0 && state.checked_out == 0 {
                 match state.idle_phase {
                     LogBaseIdlePhase::Warm => {
                         state.idle_phase = LogBaseIdlePhase::Cooling;
-                        state.free.len().div_ceil(2).min(ceiling)
+                        state.free.len().div_ceil(2).min(max_free)
                     }
                     LogBaseIdlePhase::Cooling => 0,
                 }
@@ -742,9 +762,9 @@ impl LogBaseFreeList {
                 if demand > 0 && demand.saturating_mul(4) <= state.free.len() {
                     // Cormen et al., Introduction to Algorithms §17.4: shrink to 2x live demand
                     // once free-list exceeds 4x demand, O(1) amortized while releasing burst memory.
-                    demand.saturating_mul(2).min(ceiling)
+                    demand.saturating_mul(2).min(max_free)
                 } else {
-                    state.free.len().min(ceiling)
+                    state.free.len().min(max_free)
                 }
             };
             let evicted = if state.free.len() > keep {
@@ -771,9 +791,9 @@ impl LogBaseFreeList {
             if let Some(budget) = cache_budget {
                 state.budget_cap = Some(budget);
             }
-            let ceiling = state.ceiling();
-            let evicted = if state.free.len() > ceiling {
-                state.free.split_off(ceiling)
+            let max_free = state.max_free();
+            let evicted = if state.free.len() > max_free {
+                state.free.split_off(max_free)
             } else {
                 Vec::new()
             };
@@ -792,9 +812,9 @@ impl LogBaseFreeList {
         let evicted = {
             let mut state = self.state.lock();
             state.budget_cap = Some(cache_budget);
-            let ceiling = state.ceiling();
-            let evicted = if state.free.len() > ceiling {
-                state.free.split_off(ceiling)
+            let max_free = state.max_free();
+            let evicted = if state.free.len() > max_free {
+                state.free.split_off(max_free)
             } else {
                 Vec::new()
             };
@@ -4994,5 +5014,46 @@ mod slab_pool_tests {
         assert!(pool.log_base_free_count() <= 32);
         pool.drain_log_base_free_list();
         assert_eq!(pool.log_base_free_count(), 0);
+    }
+
+    /// W4-A4 R2 (Bug 5): lowering the live `cache_budget` on `acquire_log_base` must proactively
+    /// trim already-queued excess free buffers (dropping them outside the lock) rather than
+    /// retaining stale pre-shrink burst buffers across acquire and return.
+    #[test]
+    fn w4a4_r2_log_base_shrinking_budget_trims_queued_buffers_on_acquire_and_release() {
+        let pool = BufferPool::default();
+        let page = vec![0x99u8; 4096];
+
+        let burst: Vec<LogBaseBuffer> = (0..32)
+            .map(|_| pool.acquire_log_base(&page, Some(200)))
+            .collect();
+        drop(burst);
+        pool.on_commit_log_base(Some(200));
+        assert_eq!(pool.log_base_free_count(), 32);
+
+        // Lower budget to 4 pages on acquire: queued free buffers must trim immediately.
+        let held = pool.acquire_log_base(&page, Some(4));
+        assert_eq!(pool.log_base_checked_out(), 1);
+        assert!(
+            pool.log_base_free_count() + pool.log_base_checked_out() <= 4,
+            "shrinking budget to 4 must trim excess queued buffers on acquire (free={}, checked_out={})",
+            pool.log_base_free_count(),
+            pool.log_base_checked_out()
+        );
+        drop(held);
+        assert_eq!(pool.log_base_checked_out(), 0);
+        assert!(
+            pool.log_base_free_count() <= 4,
+            "after returning checkout under budget=4, free count must be <= 4 (got {})",
+            pool.log_base_free_count()
+        );
+        assert!(pool.log_base_free_bytes() <= 4 * 4096);
+
+        // Lower budget to 0 pages: both queued buffers and returned checkout must drain to 0.
+        let zero = pool.acquire_log_base(&page, Some(0));
+        assert_eq!(pool.log_base_free_count(), 0);
+        drop(zero);
+        assert_eq!(pool.log_base_free_count(), 0);
+        assert_eq!(pool.log_base_free_bytes(), 0);
     }
 }
