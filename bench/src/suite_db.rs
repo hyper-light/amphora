@@ -1362,6 +1362,16 @@ struct Sqlite {
 
 impl Sqlite {
     fn open(dir: &str, reuse: bool, memory: crate::sqlite::Memory) -> anyhow::Result<Self> {
+        Self::open_with_version(dir, reuse, memory, rusqlite::version())
+    }
+
+    fn open_with_version(
+        dir: &str,
+        reuse: bool,
+        memory: crate::sqlite::Memory,
+        linked_version: &str,
+    ) -> anyhow::Result<Self> {
+        crate::vanilla::check_sqlite_version(linked_version)?;
         Ok(Self {
             path: suite_db(dir, reuse)?,
             memory,
@@ -1369,6 +1379,7 @@ impl Sqlite {
     }
 
     fn connect(&self) -> anyhow::Result<rusqlite::Connection> {
+        crate::vanilla::require_sqlite_version()?;
         let c = rusqlite::Connection::open(&self.path)?;
         crate::sqlite::configure(&c, self.memory, WAIT)?;
         Ok(c)
@@ -2652,5 +2663,45 @@ mod tests {
             persisted,
             vec![vec![Some("88.5".to_owned()), Some("55".to_owned())]]
         );
+    }
+
+    #[test]
+    fn sqlite_suite_open_enforces_required_sqlite_version_and_refuses_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_dir = dir.path().join("bad-ver");
+        let err = super::Sqlite::open_with_version(
+            bad_dir.to_str().unwrap(),
+            false,
+            crate::sqlite::Memory::Defaults,
+            "3.53.2",
+        )
+        .err()
+        .expect("suite SQLite open must refuse mismatched version 3.53.2");
+        let mismatch = err
+            .downcast_ref::<crate::vanilla::SqliteVersionMismatch>()
+            .expect("must return typed SqliteVersionMismatch");
+        assert_eq!(mismatch.linked, "3.53.2");
+        assert_eq!(
+            mismatch.required,
+            crate::vanilla::REQUIRED_SQLITE_VERSION_STR
+        );
+        assert!(
+            !bad_dir.exists(),
+            "refused open must fail before creating suite DB directory"
+        );
+
+        let ok_dir = dir.path().join("ok-ver");
+        let opened = super::Sqlite::open_with_version(
+            ok_dir.to_str().unwrap(),
+            false,
+            crate::sqlite::Memory::Defaults,
+            crate::vanilla::REQUIRED_SQLITE_VERSION_STR,
+        )
+        .unwrap();
+        let conn = opened.connect().unwrap();
+        let ver: String = conn
+            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, crate::vanilla::REQUIRED_SQLITE_VERSION_STR);
     }
 }

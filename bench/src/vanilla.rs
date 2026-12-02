@@ -425,6 +425,7 @@ impl Sqlite {
         {
             return Ok(c);
         }
+        require_sqlite_version()?;
         let conn = rusqlite::Connection::open(&self.path)?;
         crate::sqlite::configure(&conn, self.memory, BUSY_TIMEOUT)?;
         Ok(SqliteConn {
@@ -1016,6 +1017,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (r#"{"first":true}"#.to_owned(), 0, 1));
+
+        // `ON CONFLICT (id) DO NOTHING` must refuse NOT NULL violations (unlike `INSERT OR IGNORE`,
+        // which silently drops them and diverges from PostgreSQL's `ON CONFLICT (id) DO NOTHING`).
+        let null_err = c
+            .execute(
+                crate::schema::SESSION_UPSERT,
+                rusqlite::params![
+                    "s-null",
+                    r#"{"bad":true}"#,
+                    None::<String>,
+                    None::<String>,
+                    None::<String>,
+                    None::<i64>,
+                    0i64,
+                    1i64
+                ],
+            )
+            .expect_err("NULL into NOT NULL updated_at must fail, never silently drop");
+        assert_eq!(
+            null_err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation),
+            "expected NOT NULL constraint error, got {null_err:?}"
+        );
+        let null_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = 's-null'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(null_count, 0);
 
         // Turso: executes `schema::SESSION_UPSERT` cleanly and preserves the first row on conflict.
         let turso = super::Turso::open(dir.path().join("s-turso").to_str().unwrap()).unwrap();

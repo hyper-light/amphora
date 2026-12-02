@@ -4,14 +4,17 @@
 //!   `ru_maxrss`, Windows's `PeakWorkingSetSize`) and, on macOS, its lifetime peak physical
 //!   footprint (`footprint_peak_mb`, `proc_pid_rusage`'s `ri_lifetime_max_phys_footprint`: the
 //!   memory charged to it, its compressed pages included, which the resident set leaves out);
-//! - simultaneous live snapshots of external server processes (`--server-pids` / `--server-tree`),
-//!   deduplicating overlapping shared mappings across all 5 targets — Linux (`smaps_rollup` PSS /
-//!   `smaps` shared-VMA pigeonhole fallback), macOS (per-PID-budgeted `PROC_PIDREGIONPATHINFO`
-//!   connected-component pigeonhole sweep), and Windows (`K32QueryWorkingSet` proportional working
-//!   set `windows_working_set_pss`, falling back honestly to labelled `windows_working_set_sum`
-//!   when `PROCESS_VM_READ` is denied) — retiring exited processes immediately and sampling
-//!   continuously through the run at an adaptive cadence derived strictly from measured probe cost
-//!   and hardware parallelism;
+//! - simultaneous live snapshots of external server processes (`--server-pids` / `--server-tree`)
+//!   across all 5 targets — Linux (`smaps_rollup` / `smaps` `Pss:` `linux_smaps_rollup_pss`,
+//!   returning `unavailable` if neither reports `Pss:`), Windows (`K32QueryWorkingSet` proportional
+//!   working set `windows_working_set_pss` over one reusable bounded scratch buffer, falling back
+//!   honestly to labelled `windows_working_set_sum` when `PROCESS_VM_READ` is denied), and macOS
+//!   (exact single-PID `single_pid`; multi-PID proven bounds `macos_rss_bounds` reporting the
+//!   non-undercounting upper bound `sum` alongside proven `server_rss_lower_bound_mb` /
+//!   `server_footprint_lower_bound_mb`, because unentitled XNU denies per-PID hardware pmap
+//!   residency and charges unwalked private kernel page tables to `ri_phys_footprint`) — retiring
+//!   exited processes immediately and sampling continuously through the run at an adaptive cadence
+//!   derived strictly from measured probe cost and hardware parallelism;
 //! - this process's resident set now (`rss_now_mb`: macOS's `ri_resident_size`, Linux's `VmRSS`,
 //!   Windows's `WorkingSetSize`).
 
@@ -21,7 +24,6 @@ use std::collections::HashMap;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::hash::Hash;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -237,6 +239,12 @@ pub struct ServerMemory {
     pub pids_sampled: Vec<i32>,
     pub rss_max_mb: Option<f64>,
     pub footprint_peak_mb: Option<f64>,
+    /// Proven lower bound on deduplicated group RSS in MiB when exact per-PID pmap sharing cannot
+    /// be observed (`macos_rss_bounds` / `sum_fallback`); `None` when `rss_max_mb` is exact.
+    pub rss_lower_bound_mb: Option<f64>,
+    /// Proven lower bound on deduplicated group physical footprint in MiB on macOS multi-PID
+    /// (`macos_rss_bounds` / `sum_fallback`); `None` elsewhere.
+    pub footprint_lower_bound_mb: Option<f64>,
     /// Separate private committed bytes on Windows (`PrivateUsage`), never conflated with RSS.
     pub private_commit_mb: Option<f64>,
     /// Maximum simultaneous `client_current + live_server_group` RSS observed across snapshots.
@@ -261,6 +269,8 @@ impl ServerMemory {
             "server_pids_sampled": self.pids_sampled,
             "server_rss_max_mb": self.rss_max_mb,
             "server_footprint_peak_mb": self.footprint_peak_mb,
+            "server_rss_lower_bound_mb": self.rss_lower_bound_mb,
+            "server_footprint_lower_bound_mb": self.footprint_lower_bound_mb,
             "server_private_commit_mb": self.private_commit_mb,
             "simultaneous_total_rss_max_mb": self.simultaneous_total_rss_max_mb,
             "simultaneous_total_footprint_peak_mb": self.simultaneous_total_footprint_peak_mb,
@@ -271,6 +281,21 @@ impl ServerMemory {
             "sample_interval_ms": self.sample_interval_ms,
         })
     }
+}
+
+/// Aggregated simultaneous reading for a live process group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AggregatedGroup {
+    /// Reported group memory: exact on single-PID, Linux `Pss:`, and Windows `K32QueryWorkingSet`
+    /// PSS; proven upper bound (`sum`) on macOS multi-PID (`macos_rss_bounds`) and non-dedup
+    /// fallbacks (`sum_fallback`, `windows_working_set_sum`).
+    reading: Reading,
+    /// Proven lower bound (`<= true_group <= reading`) when exact per-PID sharing cannot be
+    /// observed (`macos_rss_bounds` / `sum_fallback`); `None` when `reading` is exact.
+    lower_bound: Option<Reading>,
+    /// Separate private committed bytes on Windows (`PrivateUsage`).
+    private_commit: Option<u64>,
+    accounting: &'static str,
 }
 
 /// Returns `true` for in-process targets whose engine runs inside `amphora-bench` itself; every
@@ -473,75 +498,44 @@ pub fn read(pid: Pid) -> Result<Reading, ReadError> {
     platform::read(pid)
 }
 
-/// One shared VM region mapping `[offset, offset + size)` of backing `object` with
-/// `resident_bytes` resident in one process.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+/// One shared macOS VM region mapping `[offset, offset + size)` of kernel object `object` with
+/// VM-object-level `resident_bytes` resident.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SharedRegion<K> {
-    object: K,
+struct SharedRegion {
+    object: u32,
     offset: u64,
     size: u64,
     resident_bytes: u64,
 }
 
-/// How an elementary shared VM-object interval's unique physical capacity is bounded from its
-/// source OS counter:
-/// - `ObjectResidency`: macOS `PROC_PIDREGIONPATHINFO` (`pri_pages_resident` is VM-object-level
-///   across all processes, so unique physical bytes in `[a, b)` cannot exceed `max_p(min(res, w))`).
-/// - `IntervalWidth`: Linux `/proc/<pid>/smaps` (`Rss:` / `Shared_Clean + Shared_Dirty` are
-///   per-process pmap counts, so two processes faulting disjoint halves of `[a, b)` can hold up to
-///   `width = b - a` unique physical bytes).
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IntervalCapacity {
-    #[cfg(any(target_os = "macos", test))]
-    ObjectResidency,
-    #[cfg(any(target_os = "linux", test))]
-    IntervalWidth,
-}
-
 /// One elementary VM-object sub-interval shared by at least two live processes in a group.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug)]
 struct SharedInterval {
-    /// Upper bound on unique physical bytes resident in this sub-interval across the group.
-    unique_bytes: u64,
     /// Process indices covering this sub-interval.
     procs: Vec<usize>,
 }
 
-/// Result of sweeping one class of VM regions across a live process group.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-struct ClassSweep {
-    /// Bytes from regions in this class that can reside in sub-intervals mapped exclusively by
-    /// each process (added to that process's non-overlapping floor).
-    non_ovl_per_proc: Vec<u64>,
-    /// Maximum bytes each process can contribute to group-overlapping sub-intervals in this class.
+/// Overlapping VM-object intervals across a live macOS process group.
+#[cfg(any(target_os = "macos", test))]
+struct OverlapSweep {
+    /// Upper bound on bytes each process can hold in group-overlapping sub-intervals of this class.
     ovl_cap_per_proc: Vec<u64>,
     /// Elementary sub-intervals covered by at least two processes in the group.
     ovl_intervals: Vec<SharedInterval>,
 }
 
-/// Sweeps one class of VM regions across `n` processes by `(object, [offset, offset+size))`:
-/// - Exclusive sub-intervals (covered by 1 process) credit `non_ovl_per_proc` so disjoint ranges
-///   of the same object and unique `MAP_PRIVATE` files are never misattributed to shared objects.
-/// - Overlapping sub-intervals (covered by `>= 2` processes) record their unique physical capacity
-///   per `capacity_mode` and bound each process's overlapping capacity by both its per-region
-///   pigeonhole surplus `res.saturating_sub(exclusive_width)` and its covered interval capacities.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-fn sweep_region_class<K>(
-    per_pid: &[&[SharedRegion<K>]],
-    capacity_mode: IntervalCapacity,
-) -> ClassSweep
-where
-    K: Eq + Hash + Copy,
-{
+/// Sweeps one class of macOS VM regions across `n` processes by `(object, [offset, offset + size))`
+/// to identify sub-intervals covered by `>= 2` processes and bound each process's overlapping
+/// capacity without assuming per-PID pmap placement.
+#[cfg(any(target_os = "macos", test))]
+fn sweep_overlapping_regions(per_pid: &[&[SharedRegion]]) -> OverlapSweep {
     let n = per_pid.len();
-    let mut non_ovl = vec![0u64; n];
     let mut ovl_cap = vec![0u64; n];
     let mut ovl_intervals: Vec<SharedInterval> = Vec::new();
 
-    let mut by_object: HashMap<K, Vec<(usize, SharedRegion<K>)>> = HashMap::new();
+    let mut by_object: HashMap<u32, Vec<(usize, SharedRegion)>> = HashMap::new();
     for (proc_idx, regions) in per_pid.iter().enumerate() {
         for &reg in *regions {
             if reg.size == 0 || reg.resident_bytes == 0 {
@@ -556,28 +550,30 @@ where
 
     let mut coords: Vec<u64> = Vec::new();
     let mut per_proc_cap: HashMap<usize, u64> = HashMap::new();
-    let mut obj_excl_cap: HashMap<usize, u64> = HashMap::new();
     let mut obj_ovl_iv_cap: HashMap<usize, u64> = HashMap::new();
+    let mut obj_entry_res: HashMap<usize, u64> = HashMap::new();
 
     for entries in by_object.values() {
         coords.clear();
-        for &(_, reg) in entries {
+        obj_entry_res.clear();
+        for &(proc_idx, reg) in entries {
             let end = reg.offset.saturating_add(reg.size);
             if end > reg.offset {
                 coords.push(reg.offset);
                 coords.push(end);
             }
+            let res = reg.resident_bytes.min(reg.size);
+            let slot = obj_entry_res.entry(proc_idx).or_insert(0);
+            *slot = slot.saturating_add(res);
         }
         coords.sort_unstable();
         coords.dedup();
 
-        let mut entry_excl_width = vec![0u64; entries.len()];
-        obj_excl_cap.clear();
         obj_ovl_iv_cap.clear();
-
         for pair in coords.windows(2) {
-            let a = pair[0];
-            let b = pair[1];
+            let [a, b] = *pair else {
+                continue;
+            };
             let width = b.saturating_sub(a);
             if width == 0 {
                 continue;
@@ -593,91 +589,46 @@ where
                     }
                 }
             }
-            if per_proc_cap.len() == 1 {
-                if let Some((&only_proc, &cap)) = per_proc_cap.iter().next() {
-                    let slot = obj_excl_cap.entry(only_proc).or_insert(0);
-                    *slot = slot.saturating_add(cap);
-                    for (entry_idx, &(proc_idx, reg)) in entries.iter().enumerate() {
-                        let end = reg.offset.saturating_add(reg.size);
-                        if proc_idx == only_proc && reg.offset <= a && end >= b {
-                            entry_excl_width[entry_idx] =
-                                entry_excl_width[entry_idx].saturating_add(width);
-                        }
-                    }
-                }
-            } else if per_proc_cap.len() >= 2 {
-                let mut max_cap = 0u64;
+            if per_proc_cap.len() >= 2 {
                 let mut procs = Vec::with_capacity(per_proc_cap.len());
                 for (&proc_idx, &cap) in &per_proc_cap {
-                    max_cap = max_cap.max(cap);
                     procs.push(proc_idx);
                     let slot = obj_ovl_iv_cap.entry(proc_idx).or_insert(0);
                     *slot = slot.saturating_add(cap);
                 }
-                let unique_bytes = match capacity_mode {
-                    #[cfg(any(target_os = "macos", test))]
-                    IntervalCapacity::ObjectResidency => max_cap,
-                    #[cfg(any(target_os = "linux", test))]
-                    IntervalCapacity::IntervalWidth => width,
-                };
-                ovl_intervals.push(SharedInterval {
-                    unique_bytes,
-                    procs,
-                });
+                ovl_intervals.push(SharedInterval { procs });
             }
         }
 
-        let mut obj_entry_non_ovl: HashMap<usize, u64> = HashMap::new();
-        let mut obj_entry_ovl_avail: HashMap<usize, u64> = HashMap::new();
-        for (entry_idx, &(proc_idx, reg)) in entries.iter().enumerate() {
-            let res = reg.resident_bytes.min(reg.size);
-            let excl_w = entry_excl_width[entry_idx];
-            let entry_non_ovl = res.min(excl_w);
-            let entry_ovl_avail = res.saturating_sub(excl_w);
-            let n_slot = obj_entry_non_ovl.entry(proc_idx).or_insert(0);
-            *n_slot = n_slot.saturating_add(entry_non_ovl);
-            let o_slot = obj_entry_ovl_avail.entry(proc_idx).or_insert(0);
-            *o_slot = o_slot.saturating_add(entry_ovl_avail);
-        }
-        for (&proc_idx, &excl_cap) in &obj_excl_cap {
-            let bound = obj_entry_non_ovl
-                .get(&proc_idx)
-                .copied()
-                .unwrap_or(0)
-                .min(excl_cap);
-            non_ovl[proc_idx] = non_ovl[proc_idx].saturating_add(bound);
-        }
         for (&proc_idx, &iv_cap) in &obj_ovl_iv_cap {
-            let avail = obj_entry_ovl_avail
+            let avail = obj_entry_res
                 .get(&proc_idx)
                 .copied()
                 .unwrap_or(0)
                 .min(iv_cap);
-            ovl_cap[proc_idx] = ovl_cap[proc_idx].saturating_add(avail);
+            if let Some(slot) = ovl_cap.get_mut(proc_idx) {
+                *slot = slot.saturating_add(avail);
+            }
         }
     }
 
-    ClassSweep {
-        non_ovl_per_proc: non_ovl,
+    OverlapSweep {
         ovl_cap_per_proc: ovl_cap,
         ovl_intervals,
     }
 }
 
-/// Connected-component pigeonhole duplicate bytes for multi-PID VM-region deduplication (macOS
-/// `PROC_PIDREGIONPATHINFO` and Linux `/proc/<pid>/smaps` VMA fallback).
+/// Connected-component upper bound on duplicate bytes across a live macOS process group.
 ///
-/// Given each process's proven shared pmap/ledger budget `budgets[p]` (already bounded by
-/// `ovl_cap_per_proc[p] <= sum_{I covered by p} I.unique_bytes`) and the overlapping VM-object
-/// intervals `ovl_intervals`, partitions active processes (`budgets[p] > 0`) and their mapped
-/// intervals into connected components iteratively (zero recursion). Within each component `K`,
-/// every byte in `sum_{p in K} budgets[p]` must live in `K`'s shared intervals (total physical
-/// capacity `U_K = sum_{I in K} I.unique_bytes`), so `(sum_{p in K} budgets[p]).saturating_sub(U_K)`
-/// is a mathematically sound duplicate deduction that never undercounts untouched sharers,
-/// disjoint halves of one mapping, or swapped multi-file sharers, and provably guarantees
-/// `group_total >= max_p(reading_p)`.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-fn connected_component_pigeonhole_dup(budgets: &[u64], ovl_intervals: &[SharedInterval]) -> u64 {
+/// Given each process's upper bound `budgets[p]` on bytes it could share with peers in
+/// `ovl_intervals`, partitions active processes (`budgets[p] > 0`) and their mapped intervals into
+/// connected components iteratively (zero recursion). Inside each component `K` with `>= 2`
+/// processes, actual shared bytes `s[p] <= budgets[p]` satisfy
+/// `sum_{p in K} s[p] - max_{p in K} s[p] <= sum_{p in K} budgets[p] - max_{p in K} budgets[p]`.
+/// Summing across disjoint components therefore yields a proven upper bound on true duplicate
+/// bytes, so `sum(reading) - total_max_dup` is a proven lower bound (`<= true_group <= sum`).
+#[cfg(any(target_os = "macos", test))]
+fn connected_component_max_dup(budgets: &[u64], ovl_intervals: &[SharedInterval]) -> u64 {
     let n = budgets.len();
     let active_count = budgets.iter().filter(|&&b| b > 0).count();
     if active_count < 2 || ovl_intervals.is_empty() {
@@ -688,9 +639,13 @@ fn connected_component_pigeonhole_dup(budgets: &[u64], ovl_intervals: &[SharedIn
     let mut iv_to_proc: Vec<Vec<usize>> = vec![Vec::new(); ovl_intervals.len()];
     for (iv_idx, iv) in ovl_intervals.iter().enumerate() {
         for &p in &iv.procs {
-            if p < n && budgets[p] > 0 {
-                proc_to_iv[p].push(iv_idx);
-                iv_to_proc[iv_idx].push(p);
+            if budgets.get(p).is_some_and(|&b| b > 0) {
+                if let Some(list) = proc_to_iv.get_mut(p) {
+                    list.push(iv_idx);
+                }
+                if let Some(list) = iv_to_proc.get_mut(iv_idx) {
+                    list.push(p);
+                }
             }
         }
     }
@@ -698,30 +653,42 @@ fn connected_component_pigeonhole_dup(budgets: &[u64], ovl_intervals: &[SharedIn
     let mut visited_p = vec![false; n];
     let mut visited_iv = vec![false; ovl_intervals.len()];
     let mut stack: Vec<usize> = Vec::new();
-    let mut total_dup = 0u64;
+    let mut total_max_dup = 0u64;
 
     for start_p in 0..n {
-        if budgets[start_p] == 0 || visited_p[start_p] {
+        if budgets.get(start_p).copied().unwrap_or(0) == 0
+            || visited_p.get(start_p).copied().unwrap_or(true)
+        {
             continue;
         }
-        visited_p[start_p] = true;
+        if let Some(flag) = visited_p.get_mut(start_p) {
+            *flag = true;
+        }
         stack.push(start_p);
         let mut comp_procs = 0usize;
         let mut comp_budget_sum = 0u64;
-        let mut comp_unique_sum = 0u64;
+        let mut comp_budget_max = 0u64;
 
         while let Some(p) = stack.pop() {
+            let b = budgets.get(p).copied().unwrap_or(0);
             comp_procs = comp_procs.saturating_add(1);
-            comp_budget_sum = comp_budget_sum.saturating_add(budgets[p]);
-            for &iv_idx in &proc_to_iv[p] {
-                if !visited_iv[iv_idx] {
-                    visited_iv[iv_idx] = true;
-                    comp_unique_sum =
-                        comp_unique_sum.saturating_add(ovl_intervals[iv_idx].unique_bytes);
-                    for &q in &iv_to_proc[iv_idx] {
-                        if !visited_p[q] {
-                            visited_p[q] = true;
-                            stack.push(q);
+            comp_budget_sum = comp_budget_sum.saturating_add(b);
+            comp_budget_max = comp_budget_max.max(b);
+            if let Some(ivs) = proc_to_iv.get(p) {
+                for &iv_idx in ivs {
+                    if let Some(iv_flag) = visited_iv.get_mut(iv_idx)
+                        && !*iv_flag
+                    {
+                        *iv_flag = true;
+                        if let Some(peers) = iv_to_proc.get(iv_idx) {
+                            for &q in peers {
+                                if let Some(p_flag) = visited_p.get_mut(q)
+                                    && !*p_flag
+                                {
+                                    *p_flag = true;
+                                    stack.push(q);
+                                }
+                            }
                         }
                     }
                 }
@@ -729,26 +696,27 @@ fn connected_component_pigeonhole_dup(budgets: &[u64], ovl_intervals: &[SharedIn
         }
 
         if comp_procs >= 2 {
-            total_dup = total_dup.saturating_add(comp_budget_sum.saturating_sub(comp_unique_sum));
+            total_max_dup =
+                total_max_dup.saturating_add(comp_budget_sum.saturating_sub(comp_budget_max));
         }
     }
-    total_dup
+    total_max_dup
 }
 
-/// Per-process macOS VM region breakdown (`PROC_PIDREGIONPATHINFO`) for sound, non-undercounting
-/// multi-PID deduplication against pmap/ledger counters (`ri_resident_size` and `ri_phys_footprint`).
+/// Per-process macOS VM region breakdown (`PROC_PIDREGIONPATHINFO`) for proven multi-PID bounds
+/// `[lower_bound, upper_bound]` alongside `ri_resident_size` and `ri_phys_footprint`.
 ///
-/// XNU's `pri_pages_resident` counts pages resident in the backing VM object rather than pages
-/// mapped into a specific process's pmap. Subtracting object-level overlap directly from summed
-/// `ri_resident_size` / `ri_phys_footprint` over-deducts whenever an idle sharer maps shared
-/// memory without faulting it. Recording private floors alongside `anon_shared`, `file_shared`,
-/// and `anon_cow` lets [`aggregate_macos_group`] cap each PID's shared contribution to what is
-/// actually present in its own `ri_resident_size` / `ri_phys_footprint`.
+/// Unentitled macOS denies `task_for_pid`/`task_read_for_pid` on other processes, and
+/// `PROC_PIDREGIONPATHINFO`'s `pri_pages_resident` is VM-object-level (identical for a 64 MiB
+/// toucher and an untouched idle sharer). In addition, `ri_resident_size` includes shared dyld
+/// cache (`anon_cow`) pages and `ri_phys_footprint` includes unwalked private kernel page tables.
+/// Recording private floors plus every shareable class lets [`aggregate_macos_group`] report the
+/// non-undercounting upper bound (`sum`) paired with a mathematically proven lower bound (`<= true`).
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct MacProcessRegions {
-    /// Exclusively private resident bytes (`SM_PRIVATE | SM_PRIVATE_ALIASED` `pri_pages_resident`
-    /// plus `SM_COW` `pri_pages_shared_now_private`).
+    /// Exclusively private resident bytes (`SM_PRIVATE | SM_PRIVATE_ALIASED` deduplicated per
+    /// object plus `SM_COW` `pri_pages_shared_now_private`).
     private_rss_bytes: u64,
     /// Exclusively private anonymous footprint bytes (`vip_path[0] == 0`, including
     /// `pri_pages_swapped_out` compressed pages charged to `ri_phys_footprint`).
@@ -756,31 +724,41 @@ struct MacProcessRegions {
     /// Anonymous shared regions (`SM_SHARED | SM_TRUESHARED | SM_SHARED_ALIASED` with
     /// `vip_path[0] == 0`, e.g. PostgreSQL `MAP_SHARED | MAP_ANON` `shared_buffers`), charged by
     /// XNU to both `ri_resident_size` and `ri_phys_footprint` when faulted into a process's pmap.
-    anon_shared: Vec<SharedRegion<u32>>,
+    anon_shared: Vec<SharedRegion>,
     /// Named file-backed mapped regions (`SM_SHARED*` or `SM_COW` with `vip_path[0] != 0`, e.g.
     /// shared `mmap` files, executables, and `.dylib`s), charged by XNU to `ri_resident_size`
     /// only (never `ri_phys_footprint`).
-    file_shared: Vec<SharedRegion<u32>>,
+    file_shared: Vec<SharedRegion>,
     /// Non-private residual of anonymous `SM_COW` regions (dyld shared cache, forked anonymous
-    /// `MAP_PRIVATE`): non-overlapping entries credit the owning PID's private floor.
-    anon_cow: Vec<SharedRegion<u32>>,
+    /// `MAP_PRIVATE`), shareable in `ri_resident_size`.
+    anon_cow: Vec<SharedRegion>,
+    /// Dirty non-private residual of anonymous `SM_COW` regions (`pri_pages_dirtied` above `snp`),
+    /// the only `anon_cow` subset shareable in `ri_phys_footprint`.
+    anon_cow_dirty: Vec<SharedRegion>,
 }
 
-/// Aggregates simultaneous macOS per-PID current readings into one deduplicated group reading
-/// using per-PID pmap/ledger budgets and connected-component pigeonhole deduplication.
-///
-/// Always satisfies the physical invariants:
-/// `max_p(ri_resident_size) <= group_rss <= sum_p(ri_resident_size)` and
-/// `max_p(ri_phys_footprint) <= group_footprint <= sum_p(ri_phys_footprint)`.
+/// Aggregates simultaneous macOS per-PID current readings into exact single-PID figures or honest
+/// multi-PID proven bounds `[lower_bound, upper_bound]`:
+/// - 1 PID: exact `(ri_resident_size, ri_phys_footprint)` (`single_pid`).
+/// - Multi-PID with VM regions for every PID (`macos_rss_bounds`): `reading` is the exact proven
+///   upper bound (`sum`, never undercounting idle sharers or kernel page tables), and
+///   `lower_bound` is `max(max_member, sum - connected_component_max_dup)` (`<= true_group <= sum`).
+/// - Multi-PID when VM regions are unavailable for any PID (`sum_fallback`): `reading` is `sum`
+///   and `lower_bound` is `max_member`.
 #[cfg(any(target_os = "macos", test))]
 fn aggregate_macos_group(
-    samples: &[(Reading, Option<MacProcessRegions>)],
-) -> Option<(Reading, &'static str)> {
+    samples: &[(Reading, Option<&MacProcessRegions>)],
+) -> Option<AggregatedGroup> {
     if samples.is_empty() {
         return None;
     }
-    if samples.len() == 1 {
-        return Some((samples[0].0, "single_pid"));
+    if let [(only, _)] = samples {
+        return Some(AggregatedGroup {
+            reading: *only,
+            lower_bound: None,
+            private_commit: None,
+            accounting: "single_pid",
+        });
     }
     let rss_sum = samples
         .iter()
@@ -789,178 +767,116 @@ fn aggregate_macos_group(
     let fp_sum = samples
         .iter()
         .try_fold(0u64, |sum, (r, _)| sum.checked_add(r.footprint_peak_bytes?));
-    let fp_max = samples
-        .iter()
-        .filter_map(|(r, _)| r.footprint_peak_bytes)
-        .max()
-        .unwrap_or(0);
-
-    let with_regions = samples.iter().filter(|(_, m)| m.is_some()).count();
-    if with_regions >= 2 {
-        let empty: &[SharedRegion<u32>] = &[];
-        let anon_refs: Vec<&[SharedRegion<u32>]> = samples
+    let fp_max = fp_sum.map(|_| {
+        samples
             .iter()
-            .map(|(_, m)| m.as_ref().map_or(empty, |r| r.anon_shared.as_slice()))
-            .collect();
-        let file_refs: Vec<&[SharedRegion<u32>]> = samples
-            .iter()
-            .map(|(_, m)| m.as_ref().map_or(empty, |r| r.file_shared.as_slice()))
-            .collect();
-        let cow_refs: Vec<&[SharedRegion<u32>]> = samples
-            .iter()
-            .map(|(_, m)| m.as_ref().map_or(empty, |r| r.anon_cow.as_slice()))
-            .collect();
+            .filter_map(|(r, _)| r.footprint_peak_bytes)
+            .max()
+            .unwrap_or(0)
+    });
+    let upper = Reading {
+        rss_bytes: rss_sum,
+        footprint_peak_bytes: fp_sum,
+    };
 
-        let cow_sweep = sweep_region_class(&cow_refs, IntervalCapacity::ObjectResidency);
-        let anon_sweep = sweep_region_class(&anon_refs, IntervalCapacity::ObjectResidency);
-        let file_sweep = sweep_region_class(&file_refs, IntervalCapacity::ObjectResidency);
+    if samples.iter().all(|(_, m)| m.is_some()) {
+        let mut rss_per_pid: Vec<Vec<SharedRegion>> = Vec::with_capacity(samples.len());
+        let mut fp_per_pid: Vec<Vec<SharedRegion>> = Vec::with_capacity(samples.len());
+        for (_, regions) in samples {
+            let Some(reg) = regions else {
+                return Some(AggregatedGroup {
+                    reading: upper,
+                    lower_bound: Some(Reading {
+                        rss_bytes: rss_max,
+                        footprint_peak_bytes: fp_max,
+                    }),
+                    private_commit: None,
+                    accounting: "sum_fallback",
+                });
+            };
+            let mut rss_regs = Vec::with_capacity(
+                reg.anon_shared
+                    .len()
+                    .saturating_add(reg.file_shared.len())
+                    .saturating_add(reg.anon_cow.len()),
+            );
+            rss_regs.extend_from_slice(&reg.anon_shared);
+            rss_regs.extend_from_slice(&reg.file_shared);
+            rss_regs.extend_from_slice(&reg.anon_cow);
+            rss_per_pid.push(rss_regs);
 
-        let n = samples.len();
-        let mut c_anon = vec![0u64; n];
-        let mut c_file = vec![0u64; n];
+            let mut fp_regs = Vec::with_capacity(
+                reg.anon_shared
+                    .len()
+                    .saturating_add(reg.anon_cow_dirty.len()),
+            );
+            fp_regs.extend_from_slice(&reg.anon_shared);
+            fp_regs.extend_from_slice(&reg.anon_cow_dirty);
+            fp_per_pid.push(fp_regs);
+        }
+
+        let rss_refs: Vec<&[SharedRegion]> = rss_per_pid.iter().map(Vec::as_slice).collect();
+        let fp_refs: Vec<&[SharedRegion]> = fp_per_pid.iter().map(Vec::as_slice).collect();
+        let rss_sweep = sweep_overlapping_regions(&rss_refs);
+        let fp_sweep = sweep_overlapping_regions(&fp_refs);
+
+        let mut rss_budgets = Vec::with_capacity(samples.len());
+        let mut fp_budgets = Vec::with_capacity(samples.len());
         for (i, (reading, regions)) in samples.iter().enumerate() {
-            let Some(reg) = regions.as_ref() else {
-                // Without region data for this PID, never attribute any of its RSS/footprint as
-                // duplicate (`c_anon = 0`, `c_file = 0`).
+            let Some(reg) = regions else {
+                rss_budgets.push(reading.rss_bytes);
+                fp_budgets.push(reading.footprint_peak_bytes.unwrap_or(0));
                 continue;
             };
-            let non_ovl_rss = reg
-                .private_rss_bytes
-                .saturating_add(cow_sweep.non_ovl_per_proc[i])
-                .saturating_add(anon_sweep.non_ovl_per_proc[i])
-                .saturating_add(file_sweep.non_ovl_per_proc[i]);
-            let non_ovl_fp = reg
-                .private_fp_bytes
-                .saturating_add(cow_sweep.non_ovl_per_proc[i])
-                .saturating_add(anon_sweep.non_ovl_per_proc[i]);
+            let rss_priv = reg.private_rss_bytes.min(reading.rss_bytes);
+            let rss_ovl = rss_sweep.ovl_cap_per_proc.get(i).copied().unwrap_or(0);
+            rss_budgets.push(reading.rss_bytes.saturating_sub(rss_priv).min(rss_ovl));
 
-            let rss_avail = reading.rss_bytes.saturating_sub(non_ovl_rss);
-            let fp_avail = reading
-                .footprint_peak_bytes
-                .map_or(rss_avail, |fp| fp.saturating_sub(non_ovl_fp));
-
-            // Anonymous shared mappings (e.g. `MAP_SHARED | MAP_ANON`) are charged by XNU to BOTH
-            // `ri_phys_footprint` and `ri_resident_size` when faulted into a process's pmap.
-            let anon_budget = fp_avail.min(rss_avail).min(anon_sweep.ovl_cap_per_proc[i]);
-            c_anon[i] = anon_budget;
-
-            // File-backed shared mappings are charged to `ri_resident_size` only, using the
-            // remaining RSS budget after private and anonymous-shared bytes.
-            c_file[i] = rss_avail
-                .saturating_sub(anon_budget)
-                .min(file_sweep.ovl_cap_per_proc[i]);
+            let fp_budget = match reading.footprint_peak_bytes {
+                Some(fp) => {
+                    let fp_priv = reg.private_fp_bytes.min(fp);
+                    let fp_ovl = fp_sweep.ovl_cap_per_proc.get(i).copied().unwrap_or(0);
+                    fp.saturating_sub(fp_priv).min(fp_ovl)
+                }
+                None => 0,
+            };
+            fp_budgets.push(fp_budget);
         }
 
-        let fp_dup = connected_component_pigeonhole_dup(&c_anon, &anon_sweep.ovl_intervals);
-        let file_dup = connected_component_pigeonhole_dup(&c_file, &file_sweep.ovl_intervals);
-        let rss_dup = fp_dup.saturating_add(file_dup);
+        let rss_max_dup = connected_component_max_dup(&rss_budgets, &rss_sweep.ovl_intervals);
+        let fp_max_dup = connected_component_max_dup(&fp_budgets, &fp_sweep.ovl_intervals);
 
-        return Some((
-            Reading {
-                rss_bytes: rss_sum.saturating_sub(rss_dup).max(rss_max),
-                footprint_peak_bytes: fp_sum.map(|s| s.saturating_sub(fp_dup).max(fp_max)),
-            },
-            "macos_vm_regions_dedup",
-        ));
-    }
-    Some((
-        Reading {
-            rss_bytes: rss_sum,
-            footprint_peak_bytes: fp_sum,
-        },
-        "sum_fallback",
-    ))
-}
+        let rss_lb = rss_sum.saturating_sub(rss_max_dup).max(rss_max);
+        let fp_lb = fp_sum
+            .zip(fp_max)
+            .map(|(s, m)| s.saturating_sub(fp_max_dup).max(m));
 
-/// Exact upper bound on how many resident bytes a single unchanged process `p` can ever contribute
-/// as duplicates with another process `a`: bounded by both `p`'s non-private resident bytes and
-/// `p`'s total shared VM region residency (`anon_shared + file_shared`).
-#[cfg(any(target_os = "macos", test))]
-fn mac_max_shared_rss_budget(reading: Reading, reg: &MacProcessRegions) -> u64 {
-    let shared_cap = reg
-        .anon_shared
-        .iter()
-        .chain(reg.file_shared.iter())
-        .fold(0u64, |acc, r| {
-            acc.saturating_add(r.resident_bytes.min(r.size))
-        });
-    reading
-        .rss_bytes
-        .saturating_sub(reg.private_rss_bytes)
-        .min(shared_cap)
-}
-
-/// Exact upper bound on how many physical-footprint bytes a single unchanged process `p` can ever
-/// contribute as duplicates with another process `a`: only `anon_shared` regions are charged to
-/// `ri_phys_footprint` across processes.
-#[cfg(any(target_os = "macos", test))]
-fn mac_max_shared_fp_budget(reading: Reading, reg: &MacProcessRegions) -> Option<u64> {
-    let fp = reading.footprint_peak_bytes?;
-    let anon_cap = reg.anon_shared.iter().fold(0u64, |acc, r| {
-        acc.saturating_add(r.resident_bytes.min(r.size))
-    });
-    Some(fp.saturating_sub(reg.private_fp_bytes).min(anon_cap))
-}
-
-/// Mathematically guaranteed lower bound on deduplicated group `(rss, footprint)` when ONLY the
-/// process at `growing_idx` changed while every other process `p != growing_idx` is unchanged with
-/// fresh [`MacProcessRegions`].
-///
-/// Proof: in every connected component `C` of [`connected_component_pigeonhole_dup`], if
-/// `growing_idx ∈ C` then `c[growing_idx] <= U(C)` so `dup(C) <= sum_{p ∈ C \ {growing_idx}} c[p]`;
-/// otherwise pick any `q ∈ C`, `c[q] <= U(C)` so `dup(C) <= sum_{p ∈ C} c[p]`. Summing across all
-/// disjoint components gives `total_dup <= sum_{p != growing_idx} max_budget(p)`. Thus subtracting
-/// `sum_{p != growing_idx} max_budget(p)` can NEVER overcount any shared region, while letting the
-/// sampler track sub-5 ms private allocation ramps at `proc_pid_rusage` (`~5 µs`) cadence without
-/// being blinded by a `~0.6–1.5 ms` `PROC_PIDREGIONPATHINFO` walk mid-ramp.
-#[cfg(any(target_os = "macos", test))]
-fn macos_single_pid_growth_lower_bound(
-    readings: &[Reading],
-    growing_idx: usize,
-    other_regions: &[Option<&MacProcessRegions>],
-) -> Option<Reading> {
-    if readings.len() < 2 || growing_idx >= readings.len() || readings.len() != other_regions.len()
-    {
-        return None;
-    }
-    let rss_sum = readings
-        .iter()
-        .try_fold(0u64, |acc, r| acc.checked_add(r.rss_bytes))?;
-    let rss_max = readings.iter().map(|r| r.rss_bytes).max().unwrap_or(0);
-    let fp_sum = readings
-        .iter()
-        .try_fold(0u64, |acc, r| acc.checked_add(r.footprint_peak_bytes?));
-    let fp_max = readings
-        .iter()
-        .filter_map(|r| r.footprint_peak_bytes)
-        .max()
-        .unwrap_or(0);
-
-    let mut max_rss_dup = 0u64;
-    let mut max_fp_dup = Some(0u64);
-    for (i, (&reading, reg_opt)) in readings.iter().zip(other_regions.iter()).enumerate() {
-        if i == growing_idx {
-            continue;
-        }
-        let reg = (*reg_opt)?;
-        max_rss_dup = max_rss_dup.saturating_add(mac_max_shared_rss_budget(reading, reg));
-        max_fp_dup = max_fp_dup.and_then(|acc| {
-            let b = mac_max_shared_fp_budget(reading, reg)?;
-            Some(acc.saturating_add(b))
+        return Some(AggregatedGroup {
+            reading: upper,
+            lower_bound: Some(Reading {
+                rss_bytes: rss_lb,
+                footprint_peak_bytes: fp_lb,
+            }),
+            private_commit: None,
+            accounting: "macos_rss_bounds",
         });
     }
-    Some(Reading {
-        rss_bytes: rss_sum.saturating_sub(max_rss_dup).max(rss_max),
-        footprint_peak_bytes: fp_sum
-            .zip(max_fp_dup)
-            .map(|(s, d)| s.saturating_sub(d).max(fp_max)),
+
+    Some(AggregatedGroup {
+        reading: upper,
+        lower_bound: Some(Reading {
+            rss_bytes: rss_max,
+            footprint_peak_bytes: fp_max,
+        }),
+        private_commit: None,
+        accounting: "sum_fallback",
     })
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{MacProcessRegions, Pid, ReadError, Reading, SharedRegion};
-    use std::collections::{HashSet, VecDeque};
+    use super::{AggregatedGroup, MacProcessRegions, Pid, ReadError, Reading, SharedRegion};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::{c_int, c_long, c_void};
     use std::time::Duration;
 
@@ -1135,6 +1051,12 @@ mod platform {
         let page_bytes = page_size_bytes()?;
         let buf_len = c_int::try_from(std::mem::size_of::<ProcRegionWithPathInfo>()).ok()?;
         let mut regions = MacProcessRegions::default();
+        // Per-object `(sum_clipped, max_unclipped)` avoids double-counting `SM_PRIVATE_ALIASED`
+        // while preserving disjoint slices of one private VM object.
+        let mut priv_rss_by_obj: HashMap<u32, (u64, u64)> = HashMap::new();
+        let mut priv_fp_by_obj: HashMap<u32, (u64, u64)> = HashMap::new();
+        let mut priv_rss_unkeyed: u64 = 0;
+        let mut priv_fp_unkeyed: u64 = 0;
         let mut addr: u64 = 0;
         let mut saw_any = false;
         loop {
@@ -1158,32 +1080,46 @@ mod platform {
             saw_any = true;
             let ri = &rpi.prp_prinfo;
             if ri.pri_size > 0 && (ri.pri_pages_resident > 0 || ri.pri_pages_swapped_out > 0) {
-                let res_bytes = u64::from(ri.pri_pages_resident)
-                    .saturating_mul(page_bytes)
-                    .min(ri.pri_size);
+                let unclipped_res = u64::from(ri.pri_pages_resident).saturating_mul(page_bytes);
+                let res_bytes = unclipped_res.min(ri.pri_size);
                 let snp_bytes = u64::from(ri.pri_pages_shared_now_private)
                     .saturating_mul(page_bytes)
                     .min(res_bytes);
                 let swap_bytes = u64::from(ri.pri_pages_swapped_out).saturating_mul(page_bytes);
-                let is_anon = rpi.vip_path[0] == 0;
+                let dirtied_bytes = u64::from(ri.pri_pages_dirtied)
+                    .saturating_mul(page_bytes)
+                    .min(ri.pri_size);
+                let is_anon = rpi.vip_path.first().copied() == Some(0);
 
                 match ri.pri_share_mode {
                     SM_PRIVATE | SM_PRIVATE_ALIASED => {
-                        regions.private_rss_bytes =
-                            regions.private_rss_bytes.saturating_add(res_bytes);
-                        if is_anon {
-                            let fp_bytes = res_bytes.saturating_add(swap_bytes).min(ri.pri_size);
-                            regions.private_fp_bytes =
-                                regions.private_fp_bytes.saturating_add(fp_bytes);
+                        if ri.pri_obj_id != 0 {
+                            let entry = priv_rss_by_obj.entry(ri.pri_obj_id).or_insert((0, 0));
+                            entry.0 = entry.0.saturating_add(res_bytes);
+                            entry.1 = entry.1.max(unclipped_res);
+                            if is_anon {
+                                let unclipped_fp = unclipped_res.saturating_add(swap_bytes);
+                                let fp_bytes =
+                                    res_bytes.saturating_add(swap_bytes).min(ri.pri_size);
+                                let fp_entry =
+                                    priv_fp_by_obj.entry(ri.pri_obj_id).or_insert((0, 0));
+                                fp_entry.0 = fp_entry.0.saturating_add(fp_bytes);
+                                fp_entry.1 = fp_entry.1.max(unclipped_fp);
+                            }
+                        } else {
+                            priv_rss_unkeyed = priv_rss_unkeyed.saturating_add(res_bytes);
+                            if is_anon {
+                                let fp_bytes =
+                                    res_bytes.saturating_add(swap_bytes).min(ri.pri_size);
+                                priv_fp_unkeyed = priv_fp_unkeyed.saturating_add(fp_bytes);
+                            }
                         }
                     }
                     SM_COW => {
-                        regions.private_rss_bytes =
-                            regions.private_rss_bytes.saturating_add(snp_bytes);
+                        priv_rss_unkeyed = priv_rss_unkeyed.saturating_add(snp_bytes);
                         if is_anon {
                             let fp_bytes = snp_bytes.saturating_add(swap_bytes).min(ri.pri_size);
-                            regions.private_fp_bytes =
-                                regions.private_fp_bytes.saturating_add(fp_bytes);
+                            priv_fp_unkeyed = priv_fp_unkeyed.saturating_add(fp_bytes);
                         }
                         let rem = res_bytes.saturating_sub(snp_bytes);
                         if rem > 0 && ri.pri_obj_id != 0 {
@@ -1195,6 +1131,13 @@ mod platform {
                             };
                             if is_anon {
                                 regions.anon_cow.push(reg);
+                                let dirty_rem = dirtied_bytes.saturating_sub(snp_bytes).min(rem);
+                                if dirty_rem > 0 {
+                                    regions.anon_cow_dirty.push(SharedRegion {
+                                        resident_bytes: dirty_rem,
+                                        ..reg
+                                    });
+                                }
                             } else {
                                 regions.file_shared.push(reg);
                             }
@@ -1226,7 +1169,20 @@ mod platform {
             }
             addr = next;
         }
-        if saw_any { Some(regions) } else { None }
+        if !saw_any {
+            return None;
+        }
+        regions.private_rss_bytes = priv_rss_by_obj
+            .values()
+            .fold(priv_rss_unkeyed, |acc, &(sum_c, max_u)| {
+                acc.saturating_add(sum_c.min(max_u))
+            });
+        regions.private_fp_bytes = priv_fp_by_obj
+            .values()
+            .fold(priv_fp_unkeyed, |acc, &(sum_c, max_u)| {
+                acc.saturating_add(sum_c.min(max_u))
+            });
+        Some(regions)
     }
 
     fn list_direct_children(ppid: Pid) -> Vec<Pid> {
@@ -1331,24 +1287,22 @@ mod platform {
         /// needs a region refresh, so `SamplerState::refresh` can reuse `last_group` with zero
         /// cloning or interval-sweep overhead.
         pub unchanged: bool,
-        /// When only one PID grew while all others are unchanged with fresh regions, holds the
-        /// mathematically guaranteed lower bound from [`super::macos_single_pid_growth_lower_bound`]
-        /// so `SamplerState::refresh` records peak progress at `~5 µs` `rusage` resolution without
-        /// calling `aggregate_macos_group` on stale regions for the growing PID.
-        pub fast_lower_bound: Option<Reading>,
+        /// When a single PID is actively growing, holds exact proven `(upper_bound = sum,
+        /// lower_bound = max_member)` at `~5 µs` `rusage` resolution so transient ramps are never
+        /// blinded by a `~0.6–1.5 ms` `PROC_PIDREGIONPATHINFO` walk mid-ramp.
+        pub fast_bounds: Option<(Reading, Reading)>,
     }
 
     /// Two-phase simultaneous macOS snapshot across `live_pids`:
     /// 1. Reads `proc_pid_rusage` (`~0.8 µs/PID`) for every live PID first so the per-PID
     ///    `(rss, footprint)` snapshot has microsecond skew across the group.
-    /// 2. While a single PID is actively growing and every other PID is unchanged with fresh
-    ///    cached regions, emits the theorem-guaranteed lower bound
-    ///    [`super::macos_single_pid_growth_lower_bound`] at `~5 µs` resolution and marks that PID
-    ///    `regions_dirty`, refreshing its VM regions immediately on the first non-growing tick or
-    ///    boundary snapshot.
+    /// 2. While a single PID is actively growing and every peer is unchanged, emits exact
+    ///    `(sum, max_member)` bounds at `~5 µs` resolution and marks that PID `regions_dirty`,
+    ///    refreshing its VM regions on the first settled tick or boundary snapshot to tighten the
+    ///    lower bound.
     /// 3. Otherwise scans `PROC_PIDREGIONPATHINFO` (`~0.6 ms/PID`) ONLY for PIDs that are missing
-    ///    cached regions or changed/dirty when `force_regions` is set or the raw sum can beat a
-    ///    recorded peak.
+    ///    cached regions or changed/dirty when `force_regions` is set or the snapshot can advance
+    ///    recorded peaks.
     pub fn sample_live_group(
         live_pids: &[Pid],
         cached: &std::collections::BTreeMap<Pid, PidSample>,
@@ -1361,19 +1315,27 @@ mod platform {
         let mut raw_rows: Vec<(Pid, Result<Reading, ReadError>)> =
             Vec::with_capacity(live_pids.len());
         let mut raw_rss_sum: u64 = 0;
+        let mut raw_rss_max: u64 = 0;
         let mut raw_fp_sum: u64 = 0;
+        let mut raw_fp_max: u64 = 0;
         let mut missing_cached_regions = false;
+        let mut any_dirty = false;
         let mut all_ok = true;
         let mut changed_indices: Vec<usize> = Vec::new();
         for (idx, &pid) in live_pids.iter().enumerate() {
             match read_current(pid) {
                 Ok(reading) => {
                     raw_rss_sum = raw_rss_sum.saturating_add(reading.rss_bytes);
-                    raw_fp_sum =
-                        raw_fp_sum.saturating_add(reading.footprint_peak_bytes.unwrap_or(0));
+                    raw_rss_max = raw_rss_max.max(reading.rss_bytes);
+                    let fp = reading.footprint_peak_bytes.unwrap_or(0);
+                    raw_fp_sum = raw_fp_sum.saturating_add(fp);
+                    raw_fp_max = raw_fp_max.max(fp);
                     let prev = cached.get(&pid);
                     if multi && prev.and_then(|c| c.regions.as_ref()).is_none() {
                         missing_cached_regions = true;
+                    }
+                    if prev.is_some_and(|p| p.regions_dirty) {
+                        any_dirty = true;
                     }
                     if prev.is_none_or(|p| p.reading != reading) {
                         changed_indices.push(idx);
@@ -1387,27 +1349,29 @@ mod platform {
             }
         }
         // Zero-allocation steady-state fast path: nothing changed and every cached region set is
-        // fresh, so skip cloning `MacProcessRegions` and re-sweeping intervals.
+        // fresh, so skip re-sweeping intervals.
         if !force_regions
             && all_ok
             && changed_indices.is_empty()
             && !missing_cached_regions
-            && live_pids
-                .iter()
-                .all(|pid| cached.get(pid).is_some_and(|p| !p.regions_dirty))
+            && !any_dirty
         {
             return GroupSnapshot {
                 outcomes: Vec::new(),
                 changed: false,
                 rising: false,
                 unchanged: true,
-                fast_lower_bound: None,
+                fast_bounds: None,
             };
         }
 
         let beats_group = high_group.is_none_or(|g| {
             raw_rss_sum > g.rss_bytes || raw_fp_sum > g.footprint_peak_bytes.unwrap_or(0)
         });
+        let settles_dirty_peak = any_dirty
+            && high_group.is_none_or(|g| {
+                raw_rss_sum >= g.rss_bytes || raw_fp_sum >= g.footprint_peak_bytes.unwrap_or(0)
+            });
         let beats_combined = match (client_now, high_combined) {
             (Some(c), Some(h)) => {
                 c.rss_bytes.saturating_add(raw_rss_sum) > h.rss_bytes
@@ -1420,18 +1384,16 @@ mod platform {
             _ => false,
         };
 
-        // Fast-path single-PID growth ramp: ride transient allocations at `proc_pid_rusage`
-        // microsecond cadence using the exact lower bound from unchanged peers' fresh regions.
+        // Fast-path single-PID growth ramp: capture exact `sum` upper bound and `max_member` lower
+        // bound at `proc_pid_rusage` microsecond cadence without stalling on region walks.
         if multi
             && !force_regions
             && all_ok
-            && changed_indices.len() == 1
             && (beats_group || beats_combined)
+            && let [growing_idx] = changed_indices.as_slice()
+            && let Some((growing_pid, Ok(growing_reading))) = raw_rows.get(*growing_idx)
         {
-            let growing_idx = changed_indices[0];
-            let (growing_pid, Ok(growing_reading)) = &raw_rows[growing_idx] else {
-                unreachable!("all_ok verified every row is Ok");
-            };
+            let growing_idx = *growing_idx;
             let grew = cached.get(growing_pid).is_some_and(|p| {
                 growing_reading.rss_bytes > p.reading.rss_bytes
                     || growing_reading.footprint_peak_bytes > p.reading.footprint_peak_bytes
@@ -1443,29 +1405,19 @@ mod platform {
                         .is_some_and(|p| !p.regions_dirty && p.regions.is_some())
             });
             if grew && others_fresh {
-                let readings: Vec<Reading> = raw_rows
-                    .iter()
-                    .filter_map(|(_, r)| r.as_ref().ok().copied())
-                    .collect();
-                let other_regs: Vec<Option<&MacProcessRegions>> = live_pids
-                    .iter()
+                let upper = Reading {
+                    rss_bytes: raw_rss_sum,
+                    footprint_peak_bytes: Some(raw_fp_sum),
+                };
+                let lower = Reading {
+                    rss_bytes: raw_rss_max,
+                    footprint_peak_bytes: Some(raw_fp_max),
+                };
+                let out = raw_rows
+                    .into_iter()
                     .enumerate()
-                    .map(|(i, pid)| {
-                        if i == growing_idx {
-                            None
-                        } else {
-                            cached.get(pid).and_then(|p| p.regions.as_ref())
-                        }
-                    })
-                    .collect();
-                if let Some(lb) =
-                    super::macos_single_pid_growth_lower_bound(&readings, growing_idx, &other_regs)
-                {
-                    let out = raw_rows
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (pid, res))| {
-                            let reading = res.expect("all_ok verified every row is Ok");
+                    .map(|(i, (pid, res))| match res {
+                        Ok(reading) => {
                             let prev = cached.get(&pid);
                             let regions = prev.and_then(|p| p.regions.clone());
                             let regions_dirty = i == growing_idx;
@@ -1477,21 +1429,26 @@ mod platform {
                                     regions_dirty,
                                 }),
                             )
-                        })
-                        .collect();
-                    return GroupSnapshot {
-                        outcomes: out,
-                        changed: true,
-                        rising: true,
-                        unchanged: false,
-                        fast_lower_bound: Some(lb),
-                    };
-                }
+                        }
+                        Err(e) => (pid, Err(e)),
+                    })
+                    .collect();
+                return GroupSnapshot {
+                    outcomes: out,
+                    changed: true,
+                    rising: true,
+                    unchanged: false,
+                    fast_bounds: Some((upper, lower)),
+                };
             }
         }
 
-        let need_exact_regions =
-            multi && (force_regions || missing_cached_regions || beats_group || beats_combined);
+        let need_exact_regions = multi
+            && (force_regions
+                || missing_cached_regions
+                || beats_group
+                || settles_dirty_peak
+                || beats_combined);
 
         let mut out: Vec<(Pid, Result<PidSample, ReadError>)> = Vec::with_capacity(raw_rows.len());
         let mut refreshed: Vec<(Pid, Reading)> = Vec::new();
@@ -1551,18 +1508,16 @@ mod platform {
             changed: any_changed,
             rising,
             unchanged: false,
-            fast_lower_bound: None,
+            fast_bounds: None,
         }
     }
 
-    pub fn aggregate_samples(
-        samples: &[PidSample],
-    ) -> Option<(Reading, Option<u64>, &'static str)> {
-        let pairs: Vec<(Reading, Option<MacProcessRegions>)> = samples
+    pub fn aggregate_samples(samples: &[&PidSample]) -> Option<AggregatedGroup> {
+        let pairs: Vec<(Reading, Option<&MacProcessRegions>)> = samples
             .iter()
-            .map(|s| (s.reading, s.regions.clone()))
+            .map(|s| (s.reading, s.regions.as_ref()))
             .collect();
-        super::aggregate_macos_group(&pairs).map(|(r, how)| (r, None, how))
+        super::aggregate_macos_group(&pairs)
     }
 }
 
@@ -1623,25 +1578,13 @@ fn linux_status_bytes(bytes: &[u8], pid: Pid, key: &str) -> Result<u64, ReadErro
         .ok_or_else(|| refused(format!("unreadable {key}{line}")))
 }
 
-/// Backing-file identity `(dev_major, dev_minor, inode)` for a `/proc/<pid>/smaps` VMA.
-#[cfg(any(target_os = "linux", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct LinuxFileKey {
-    dev_major: u32,
-    dev_minor: u32,
-    inode: u64,
-}
-
 /// Simultaneous Linux per-PID memory snapshot parsed from `/proc/<pid>/status` (`VmRSS:`) and
-/// optional `/proc/<pid>/smaps_rollup` (`Pss:`) or `/proc/<pid>/smaps` (per-VMA `Pss:`, or
-/// private-floor + `(dev, inode, offset, size, shared_bytes)` intervals when `Pss:` is absent).
+/// optional `/proc/<pid>/smaps_rollup` or `/proc/<pid>/smaps` (`Pss:`).
 #[cfg(any(target_os = "linux", test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LinuxSample {
     rss_bytes: u64,
     pss_bytes: Option<u64>,
-    private_rss_bytes: u64,
-    shared_vmas: Option<Vec<SharedRegion<LinuxFileKey>>>,
 }
 
 /// Parses one `<key> <N> kB` line from a `/proc/<pid>/*` text file.
@@ -1679,112 +1622,25 @@ fn parse_kib_suffix(rest: &str) -> Option<u64> {
         .and_then(|kb| to_bytes(kb, KB_BYTES))
 }
 
+/// Sums per-VMA `Pss:` lines from `/proc/<pid>/smaps` (present since Linux 2.6.25; Rust std
+/// requires Linux >= 3.2). Returns `None` if no VMA header is present, any VMA lacks `Pss:`, or
+/// any `Pss:` value overflows or fails to parse.
 #[cfg(any(target_os = "linux", test))]
-struct LinuxSmapsParsed {
-    pss_bytes: Option<u64>,
-    private_rss_bytes: u64,
-    shared_vmas: Vec<SharedRegion<LinuxFileKey>>,
-}
-
-/// Parses `/proc/<pid>/smaps` into summed `Pss:` (when every VMA reports `Pss:`) plus a per-PID
-/// private resident floor and shared VMA intervals `(dev, inode, offset, size, shared_bytes)`
-/// using `Shared_Clean + Shared_Dirty` (pages with kernel `mapcount >= 2`) whenever reported,
-/// falling back to `Rss:` only on minimal formats that omit `Shared_*`/`Private_*` lines.
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_smaps(bytes: &[u8]) -> Option<LinuxSmapsParsed> {
+fn parse_linux_smaps_pss(bytes: &[u8]) -> Option<u64> {
     let text = String::from_utf8_lossy(bytes);
-    let mut saw_vma = false;
-    let mut pss_sum = Some(0u64);
-    let mut saw_pss = false;
-    let mut private_rss_bytes: u64 = 0;
-    let mut vmas: Vec<SharedRegion<LinuxFileKey>> = Vec::new();
-    let mut cur_header: Option<(LinuxFileKey, u64, u64, bool)> = None;
-    let mut cur_rss: u64 = 0;
-    let mut cur_shared: u64 = 0;
-    let mut cur_private: u64 = 0;
-    let mut saw_shared_split = false;
-
-    let flush = |hdr: &mut Option<(LinuxFileKey, u64, u64, bool)>,
-                 rss: &mut u64,
-                 shared_bytes: &mut u64,
-                 private_bytes: &mut u64,
-                 has_split: &mut bool,
-                 priv_acc: &mut u64,
-                 out: &mut Vec<SharedRegion<LinuxFileKey>>| {
-        if let Some((key, offset, size, shared_vma)) = hdr.take()
-            && size > 0
-            && *rss > 0
-        {
-            let vma_rss = (*rss).min(size);
-            if key.inode != 0 && (shared_vma || (*has_split && *shared_bytes > 0)) {
-                if *has_split {
-                    let shareable = (*shared_bytes).min(vma_rss);
-                    let priv_part = (*private_bytes)
-                        .max(vma_rss.saturating_sub(shareable))
-                        .min(vma_rss);
-                    *priv_acc = priv_acc.saturating_add(priv_part);
-                    if shareable > 0 {
-                        out.push(SharedRegion {
-                            object: key,
-                            offset,
-                            size,
-                            resident_bytes: shareable,
-                        });
-                    }
-                } else {
-                    out.push(SharedRegion {
-                        object: key,
-                        offset,
-                        size,
-                        resident_bytes: vma_rss,
-                    });
-                }
-            } else {
-                *priv_acc = priv_acc.saturating_add(vma_rss);
-            }
-        }
-        *rss = 0;
-        *shared_bytes = 0;
-        *private_bytes = 0;
-        *has_split = false;
-    };
-
+    let mut vma_count: usize = 0;
+    let mut pss_count: usize = 0;
+    let mut pss_sum: u64 = 0;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Pss:") {
-            saw_pss = true;
-            let val = parse_kib_suffix(rest);
-            pss_sum = pss_sum.and_then(|s| s.checked_add(val?));
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("Rss:") {
-            if let Some(val) = parse_kib_suffix(rest) {
-                cur_rss = val;
-            }
-            continue;
-        }
-        if let Some(rest) = line
-            .strip_prefix("Shared_Clean:")
-            .or_else(|| line.strip_prefix("Shared_Dirty:"))
-        {
-            saw_shared_split = true;
-            if let Some(val) = parse_kib_suffix(rest) {
-                cur_shared = cur_shared.saturating_add(val);
-            }
-            continue;
-        }
-        if let Some(rest) = line
-            .strip_prefix("Private_Clean:")
-            .or_else(|| line.strip_prefix("Private_Dirty:"))
-        {
-            saw_shared_split = true;
-            if let Some(val) = parse_kib_suffix(rest) {
-                cur_private = cur_private.saturating_add(val);
-            }
+            let val = parse_kib_suffix(rest)?;
+            pss_sum = pss_sum.checked_add(val)?;
+            pss_count = pss_count.saturating_add(1);
             continue;
         }
         // VMA header line: `<start>-<end> <perms> <offset> <major>:<minor> <inode> [path]`
         let mut parts = line.split_whitespace();
-        let (Some(range), Some(perms), Some(off_hex), Some(dev), Some(ino_str)) = (
+        let (Some(range), Some(_perms), Some(off_hex), Some(dev), Some(ino_str)) = (
             parts.next(),
             parts.next(),
             parts.next(),
@@ -1799,56 +1655,21 @@ fn parse_linux_smaps(bytes: &[u8]) -> Option<LinuxSmapsParsed> {
         let Some((maj_hex, min_hex)) = dev.split_once(':') else {
             continue;
         };
-        let (Ok(start), Ok(end), Ok(offset), Ok(dev_major), Ok(dev_minor), Ok(inode)) = (
-            u64::from_str_radix(start_hex, 16),
-            u64::from_str_radix(end_hex, 16),
-            u64::from_str_radix(off_hex, 16),
-            u32::from_str_radix(maj_hex, 16),
-            u32::from_str_radix(min_hex, 16),
-            ino_str.parse::<u64>(),
-        ) else {
-            continue;
-        };
-        flush(
-            &mut cur_header,
-            &mut cur_rss,
-            &mut cur_shared,
-            &mut cur_private,
-            &mut saw_shared_split,
-            &mut private_rss_bytes,
-            &mut vmas,
-        );
-        saw_vma = true;
-        let size = end.saturating_sub(start);
-        let is_shared = perms.contains('s');
-        cur_header = Some((
-            LinuxFileKey {
-                dev_major,
-                dev_minor,
-                inode,
-            },
-            offset,
-            size,
-            is_shared,
-        ));
+        if u64::from_str_radix(start_hex, 16).is_ok()
+            && u64::from_str_radix(end_hex, 16).is_ok()
+            && u64::from_str_radix(off_hex, 16).is_ok()
+            && u32::from_str_radix(maj_hex, 16).is_ok()
+            && u32::from_str_radix(min_hex, 16).is_ok()
+            && ino_str.parse::<u64>().is_ok()
+        {
+            vma_count = vma_count.saturating_add(1);
+        }
     }
-    flush(
-        &mut cur_header,
-        &mut cur_rss,
-        &mut cur_shared,
-        &mut cur_private,
-        &mut saw_shared_split,
-        &mut private_rss_bytes,
-        &mut vmas,
-    );
-    if !saw_vma {
-        return None;
+    if vma_count > 0 && pss_count == vma_count {
+        Some(pss_sum)
+    } else {
+        None
     }
-    Some(LinuxSmapsParsed {
-        pss_bytes: if saw_pss { pss_sum } else { None },
-        private_rss_bytes,
-        shared_vmas: vmas,
-    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1859,44 +1680,29 @@ fn parse_linux_status_sample(
     pid: Pid,
 ) -> Result<LinuxSample, ReadError> {
     let rss_bytes = linux_status_bytes(status_bytes, pid, "VmRSS:")?;
-    let mut pss_bytes = smaps_rollup_bytes.and_then(|b| parse_linux_smaps_rollup(b, pid).ok());
-    let mut private_rss_bytes = 0u64;
-    let mut shared_vmas = None;
-    if pss_bytes.is_none()
-        && let Some(raw_smaps) = smaps_bytes
-        && let Some(parsed) = parse_linux_smaps(raw_smaps)
-    {
-        pss_bytes = parsed.pss_bytes;
-        private_rss_bytes = parsed.private_rss_bytes;
-        shared_vmas = Some(parsed.shared_vmas);
-    }
+    let pss_bytes = smaps_rollup_bytes
+        .and_then(|b| parse_linux_smaps_rollup(b, pid).ok())
+        .or_else(|| smaps_bytes.and_then(parse_linux_smaps_pss));
     Ok(LinuxSample {
         rss_bytes,
         pss_bytes,
-        private_rss_bytes,
-        shared_vmas,
     })
 }
 
-/// Aggregates simultaneous Linux per-PID snapshots without discounting unrelated file mappings:
+/// Aggregates simultaneous Linux per-PID snapshots:
 /// - 1 PID: current `VmRSS` (`single_pid`).
-/// - Multi-PID with `Pss:` (`smaps_rollup` or `smaps`) for every PID: sum of `Pss:`
+/// - Multi-PID with `Pss:` (`smaps_rollup` or per-VMA `smaps`) for every PID: sum of `Pss:`
 ///   (`linux_smaps_rollup_pss`), counting shared pages once and disjoint pages in full.
-/// - Multi-PID with `/proc/<pid>/smaps` VMA intervals for every PID: uses per-PID `Shared_Clean +
-///   Shared_Dirty` budgets with connected-component pigeonhole deduplication over overlapping
-///   `[offset, offset + size)` intervals (`IntervalCapacity::IntervalWidth`), never undercounting
-///   disjoint halves of one VMA or untouched sharers (`linux_smaps_vma_dedup`).
-/// - Multi-PID when mapping overlap cannot be established: returns `None` (unavailable) rather
-///   than guessing from process-level `RssFile`/`RssShmem` counters.
+/// - Multi-PID when `Pss:` cannot be read for any PID: returns `None` (`unavailable`).
 #[cfg(any(target_os = "linux", test))]
 fn aggregate_linux_group(samples: &[LinuxSample]) -> Option<(Reading, &'static str)> {
     if samples.is_empty() {
         return None;
     }
-    if samples.len() == 1 {
+    if let [only] = samples {
         return Some((
             Reading {
-                rss_bytes: samples[0].rss_bytes,
+                rss_bytes: only.rss_bytes,
                 footprint_peak_bytes: None,
             },
             "single_pid",
@@ -1912,38 +1718,6 @@ fn aggregate_linux_group(samples: &[LinuxSample]) -> Option<(Reading, &'static s
                 footprint_peak_bytes: None,
             },
             "linux_smaps_rollup_pss",
-        ));
-    }
-    if samples.iter().all(|s| s.shared_vmas.is_some()) {
-        let rss_sum = samples
-            .iter()
-            .try_fold(0u64, |sum, s| sum.checked_add(s.rss_bytes))?;
-        let rss_max = samples.iter().map(|s| s.rss_bytes).max().unwrap_or(0);
-        let empty: &[SharedRegion<LinuxFileKey>] = &[];
-        let vma_refs: Vec<&[SharedRegion<LinuxFileKey>]> = samples
-            .iter()
-            .map(|s| s.shared_vmas.as_deref().unwrap_or(empty))
-            .collect();
-        let sweep = sweep_region_class(&vma_refs, IntervalCapacity::IntervalWidth);
-        let budgets: Vec<u64> = samples
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let non_ovl = s
-                    .private_rss_bytes
-                    .saturating_add(sweep.non_ovl_per_proc[i]);
-                s.rss_bytes
-                    .saturating_sub(non_ovl)
-                    .min(sweep.ovl_cap_per_proc[i])
-            })
-            .collect();
-        let dup = connected_component_pigeonhole_dup(&budgets, &sweep.ovl_intervals);
-        return Some((
-            Reading {
-                rss_bytes: rss_sum.saturating_sub(dup).max(rss_max),
-                footprint_peak_bytes: None,
-            },
-            "linux_smaps_vma_dedup",
         ));
     }
     None
@@ -2034,12 +1808,58 @@ fn windows_working_set_pss_bytes(ws_blocks: &[usize], page_bytes: u64) -> Option
     u64::try_from(rounded).ok()
 }
 
+/// Next element capacity for Windows `K32QueryWorkingSet`'s reusable scratch buffer after
+/// `ERROR_BAD_LENGTH` reported `needed` working-set entries:
+/// - First growth rounds `needed + 1` (`NumberOfEntries` + `needed` blocks) up to an OS page
+///   multiple plus one extra OS page (`page_bytes / elem_bytes` entries of live-fault headroom)
+///   instead of doubling `2 * needed` per PID per tick.
+/// - Repeated `ERROR_BAD_LENGTH` during rapid growth doubles `current_cap` so retries strictly
+///   converge in `O(log N)` steps.
+/// - Always capped by `max_elems` (Win32 `cb: DWORD` limit); returns `None` once growth can no
+///   longer advance.
+#[cfg(any(target_os = "windows", test))]
+fn next_windows_ws_cap(
+    current_cap: usize,
+    needed: usize,
+    page_bytes: u64,
+    elem_bytes: usize,
+    max_elems: usize,
+) -> Option<usize> {
+    if elem_bytes == 0 || page_bytes == 0 || max_elems <= current_cap {
+        return None;
+    }
+    let page_elems = usize::try_from(page_bytes)
+        .ok()?
+        .checked_div(elem_bytes)?
+        .max(1);
+    let min_needed = needed.checked_add(1)?;
+    let with_headroom = min_needed
+        .checked_add(page_elems)
+        .and_then(|n| n.checked_add(page_elems.saturating_sub(1)))
+        .and_then(|n| n.checked_div(page_elems)?.checked_mul(page_elems))
+        .unwrap_or(max_elems);
+    let grown = if with_headroom > current_cap {
+        with_headroom
+    } else {
+        current_cap
+            .saturating_mul(2)
+            .max(min_needed)
+            .max(current_cap.saturating_add(page_elems))
+    };
+    let next_cap = grown.min(max_elems);
+    if next_cap > current_cap {
+        Some(next_cap)
+    } else {
+        None
+    }
+}
+
 /// Aggregates simultaneous Windows per-PID snapshots using resident working-set counters for RSS,
 /// NEVER substituting nonresident private commit (`PrivateUsage`) for RSS:
 /// - 1 PID: `WorkingSetSize` (`single_pid`).
 /// - Multi-PID with `K32QueryWorkingSet` PSS on every PID: sums proportional working set across
-///   the group (`windows_working_set_pss`), deduplicating shared pages across busy sharers while
-///   never undercounting untouched sharers.
+///   the group (`windows_working_set_pss`), counting each resident page proportionally to its
+///   per-page `ShareCount` (untouched shared mappings have no working-set block in idle peers).
 /// - Multi-PID fallback when `K32QueryWorkingSet` is denied (e.g. restricted handle without
 ///   `PROCESS_VM_READ`): sums `WorkingSetSize` transparently labelled `windows_working_set_sum` so
 ///   tables mark it as a non-deduplicated sum.
@@ -2050,10 +1870,10 @@ fn aggregate_windows_group(samples: &[WindowsSample]) -> Option<(Reading, &'stat
     if samples.is_empty() {
         return None;
     }
-    if samples.len() == 1 {
+    if let [only] = samples {
         return Some((
             Reading {
-                rss_bytes: samples[0].working_set_bytes,
+                rss_bytes: only.working_set_bytes,
                 footprint_peak_bytes: None,
             },
             "single_pid",
@@ -2128,7 +1948,7 @@ struct ProcessEntry32W {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{LinuxSample, Pid, ReadError, Reading};
+    use super::{AggregatedGroup, LinuxSample, Pid, ReadError, Reading};
 
     pub type PidSample = LinuxSample;
 
@@ -2159,10 +1979,14 @@ mod platform {
         super::parse_linux_status_sample(&status, rollup.as_deref(), smaps.as_deref(), pid)
     }
 
-    pub fn aggregate_samples(
-        samples: &[PidSample],
-    ) -> Option<(Reading, Option<u64>, &'static str)> {
-        super::aggregate_linux_group(samples).map(|(r, how)| (r, None, how))
+    pub fn aggregate_samples(samples: &[&PidSample]) -> Option<AggregatedGroup> {
+        let copied: Vec<LinuxSample> = samples.iter().map(|s| **s).collect();
+        super::aggregate_linux_group(&copied).map(|(reading, accounting)| AggregatedGroup {
+            reading,
+            lower_bound: None,
+            private_commit: None,
+            accounting,
+        })
     }
 
     pub fn discover_tree(roots: &[Pid], exclude: Option<Pid>) -> Vec<Pid> {
@@ -2195,10 +2019,27 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{Pid, ProcessEntry32W, ReadError, Reading, WindowsSample, WindowsSystemInfo};
+    use super::{
+        AggregatedGroup, Pid, ProcessEntry32W, ReadError, Reading, WindowsSample, WindowsSystemInfo,
+    };
     use std::ffi::c_void;
 
     pub type PidSample = WindowsSample;
+
+    /// One reusable bounded scratch buffer for `K32QueryWorkingSet` across all server PIDs and
+    /// ticks so sampling never allocates a fresh working-set vector per PID per tick inside the
+    /// measured client process.
+    #[derive(Default)]
+    pub struct Scratch {
+        ws_buf: Vec<usize>,
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            self.ws_buf.clear();
+            self.ws_buf.shrink_to_fit();
+        }
+    }
 
     const PROCESS_VM_READ: u32 = 0x0010;
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
@@ -2259,45 +2100,41 @@ mod platform {
             GetSystemInfo(&raw mut info);
         }
         let ps = u64::from(info.dw_page_size);
-        (ps > 0).then_some(ps)
+        if ps > 0 { Some(ps) } else { None }
     }
 
-    fn query_working_set_pss(handle: *mut c_void) -> Option<u64> {
+    fn query_working_set_pss(handle: *mut c_void, ws_buf: &mut Vec<usize>) -> Option<u64> {
         let page_bytes = system_page_size_bytes()?;
         let elem_bytes = std::mem::size_of::<usize>();
-        let max_elems = usize::try_from(u32::MAX).ok()? / elem_bytes;
-        // Minimal `PSAPI_WORKING_SET_INFORMATION` probe (`NumberOfEntries` + 1 block).
-        let mut cap: usize = 2;
+        let max_elems = usize::try_from(u32::MAX).ok()?.checked_div(elem_bytes)?;
+        // Minimal `PSAPI_WORKING_SET_INFORMATION` probe (`NumberOfEntries` + 1 block) on first
+        // use; subsequent calls reuse `ws_buf` with zero allocation once steady-state WS fits.
+        let mut cap: usize = ws_buf.len().max(2).min(max_elems);
         loop {
-            let mut buf: Vec<usize> = Vec::new();
-            buf.try_reserve_exact(cap).ok()?;
-            buf.resize(cap, 0);
-            let cb = u32::try_from(buf.len().checked_mul(elem_bytes)?).ok()?;
-            // SAFETY: `buf` is a live writable `usize`-aligned buffer of `cb` bytes matching
-            // `PSAPI_WORKING_SET_INFORMATION` (`NumberOfEntries` followed by `WorkingSetInfo[]`).
-            let ok = unsafe { K32QueryWorkingSet(handle, buf.as_mut_ptr().cast::<c_void>(), cb) };
+            if ws_buf.len() < cap {
+                ws_buf.try_reserve_exact(cap - ws_buf.len()).ok()?;
+                ws_buf.resize(cap, 0);
+            }
+            let active_len = ws_buf.len().min(max_elems);
+            let cb = u32::try_from(active_len.checked_mul(elem_bytes)?).ok()?;
+            // SAFETY: `ws_buf` is a live writable `usize`-aligned buffer of at least `cb` bytes
+            // matching `PSAPI_WORKING_SET_INFORMATION` (`NumberOfEntries` + `WorkingSetInfo[]`).
+            let ok =
+                unsafe { K32QueryWorkingSet(handle, ws_buf.as_mut_ptr().cast::<c_void>(), cb) };
             if ok != 0 {
-                let count = *buf.first()?;
+                let count = *ws_buf.first()?;
                 let end = 1usize.checked_add(count)?;
-                let entries = buf.get(1..end)?;
+                let entries = ws_buf.get(1..end)?;
                 return super::windows_working_set_pss_bytes(entries, page_bytes);
             }
             if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_BAD_LENGTH) {
                 return None;
             }
-            // `K32QueryWorkingSet` writes the needed entry count into `NumberOfEntries` (`buf[0]`)
-            // on `ERROR_BAD_LENGTH`. Double for live faults between calls, capped by Win32's
-            // `cb: DWORD` (`u32::MAX`) API limit.
-            let needed = *buf.first()?;
-            let next_cap = needed
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(1))
-                .unwrap_or(max_elems)
-                .min(max_elems);
-            if next_cap <= cap {
-                return None;
-            }
-            cap = next_cap;
+            // `K32QueryWorkingSet` writes the needed entry count into `NumberOfEntries` (`ws_buf[0]`)
+            // on `ERROR_BAD_LENGTH`. Grow with bounded OS-page headroom up to `max_elems`.
+            let needed = *ws_buf.first()?;
+            cap =
+                super::next_windows_ws_cap(active_len, needed, page_bytes, elem_bytes, max_elems)?;
         }
     }
 
@@ -2340,6 +2177,7 @@ mod platform {
         need_pss: bool,
         _cached: Option<&PidSample>,
         _force_regions: bool,
+        scratch: &mut Scratch,
     ) -> Result<PidSample, ReadError> {
         let raw_pid = u32::try_from(pid.0).map_err(|_| ReadError::Refused {
             pid,
@@ -2377,7 +2215,7 @@ mod platform {
         if let Some(ref mut s) = sample
             && can_query_ws
         {
-            s.pss_bytes = query_working_set_pss(handle);
+            s.pss_bytes = query_working_set_pss(handle, &mut scratch.ws_buf);
         }
         // SAFETY: `handle` was returned non-null by `OpenProcess` above.
         unsafe {
@@ -2390,19 +2228,24 @@ mod platform {
     }
 
     pub fn read(pid: Pid) -> Result<Reading, ReadError> {
-        let s = sample_pid(pid, false, None, false)?;
+        let mut scratch = Scratch::default();
+        let s = sample_pid(pid, false, None, false, &mut scratch)?;
         Ok(Reading {
             rss_bytes: s.peak_working_set_bytes,
             footprint_peak_bytes: None,
         })
     }
 
-    pub fn aggregate_samples(
-        samples: &[PidSample],
-    ) -> Option<(Reading, Option<u64>, &'static str)> {
-        let (reading, how) = super::aggregate_windows_group(samples)?;
-        let priv_commit = super::windows_private_commit_bytes(samples);
-        Some((reading, priv_commit, how))
+    pub fn aggregate_samples(samples: &[&PidSample]) -> Option<AggregatedGroup> {
+        let copied: Vec<WindowsSample> = samples.iter().map(|s| **s).collect();
+        let (reading, accounting) = super::aggregate_windows_group(&copied)?;
+        let private_commit = super::windows_private_commit_bytes(&copied);
+        Some(AggregatedGroup {
+            reading,
+            lower_bound: None,
+            private_commit,
+            accounting,
+        })
     }
 
     pub fn discover_tree(roots: &[Pid], exclude: Option<Pid>) -> Vec<Pid> {
@@ -2457,7 +2300,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod platform {
-    use super::{Pid, ReadError, Reading};
+    use super::{AggregatedGroup, Pid, ReadError, Reading};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct PidSample(pub Reading);
@@ -2478,9 +2321,7 @@ mod platform {
         read(pid).map(PidSample)
     }
 
-    pub fn aggregate_samples(
-        _samples: &[PidSample],
-    ) -> Option<(Reading, Option<u64>, &'static str)> {
+    pub fn aggregate_samples(_samples: &[&PidSample]) -> Option<AggregatedGroup> {
         None
     }
 
@@ -2542,11 +2383,15 @@ struct SamplerState {
     /// Last per-PID sample (for macOS unchanged-`(rss, fp)` region-scan cache ONLY; never mixed
     /// back into `current` after a process exits).
     cached: BTreeMap<Pid, platform::PidSample>,
+    /// One reusable bounded scratch buffer for Windows `K32QueryWorkingSet`.
+    #[cfg(target_os = "windows")]
+    scratch: platform::Scratch,
     /// Retired/unreadable PIDs recorded with their failure reason for `server_pids_unread_at_end`.
     retired_errors: BTreeMap<Pid, String>,
     /// Last aggregated live-group reading, reused on zero-change steady-state polls.
-    last_group: Option<(Reading, Option<u64>, &'static str)>,
+    last_group: Option<AggregatedGroup>,
     high_group: Option<Reading>,
+    high_lower_bound: Option<Reading>,
     high_private_commit: Option<u64>,
     high_combined: Option<Reading>,
     accounting: &'static str,
@@ -2590,7 +2435,7 @@ impl SamplerState {
             };
         }
         let client_now = client_current_reading();
-        let (batch, changed, rising, unchanged, fast_lower_bound) = {
+        let (batch, changed, rising, unchanged, fast_bounds) = {
             #[cfg(target_os = "macos")]
             {
                 let snap = platform::sample_live_group(
@@ -2606,27 +2451,28 @@ impl SamplerState {
                     snap.changed,
                     snap.rising,
                     snap.unchanged,
-                    snap.fast_lower_bound,
+                    snap.fast_bounds,
                 )
             }
             #[cfg(not(target_os = "macos"))]
             {
                 let multi = self.live_pids.len() > 1;
                 let mut any_changed = false;
-                let rows: Vec<_> = self
-                    .live_pids
-                    .iter()
-                    .map(|&pid| {
-                        let prev = self.cached.get(&pid);
-                        let res = platform::sample_pid(pid, multi, prev, force_regions);
-                        match (&res, prev) {
-                            (Ok(cur), Some(old)) if cur == old => {}
-                            _ => any_changed = true,
-                        }
-                        (pid, res)
-                    })
-                    .collect();
-                (rows, any_changed, false, false, None::<Reading>)
+                let mut rows = Vec::with_capacity(self.live_pids.len());
+                for &pid in &self.live_pids {
+                    let prev = self.cached.get(&pid);
+                    #[cfg(target_os = "windows")]
+                    let res =
+                        platform::sample_pid(pid, multi, prev, force_regions, &mut self.scratch);
+                    #[cfg(not(target_os = "windows"))]
+                    let res = platform::sample_pid(pid, multi, prev, force_regions);
+                    match (&res, prev) {
+                        (Ok(cur), Some(old)) if cur == old => {}
+                        _ => any_changed = true,
+                    }
+                    rows.push((pid, res));
+                }
+                (rows, any_changed, false, false, None::<(Reading, Reading)>)
             }
         };
         let aggregated =
@@ -2634,17 +2480,14 @@ impl SamplerState {
                 self.last_group
             } else {
                 let mut still_live: Vec<Pid> = Vec::with_capacity(self.live_pids.len());
-                let mut current: Vec<platform::PidSample> =
-                    Vec::with_capacity(self.live_pids.len());
                 for (pid, outcome) in batch {
                     match outcome {
                         Ok(sample) => {
                             if !self.ever_sampled.contains(&pid) {
                                 self.ever_sampled.push(pid);
                             }
-                            self.cached.insert(pid, sample.clone());
+                            self.cached.insert(pid, sample);
                             still_live.push(pid);
-                            current.push(sample);
                         }
                         Err(e) => {
                             // Retire exited/unreadable PID immediately so its stale memory can never
@@ -2661,9 +2504,19 @@ impl SamplerState {
                 }
                 self.live_pids = still_live;
 
-                let agg = if let Some(lb) = fast_lower_bound {
-                    Some((lb, None, "macos_vm_regions_dedup"))
+                let agg = if let Some((upper, lower)) = fast_bounds {
+                    Some(AggregatedGroup {
+                        reading: upper,
+                        lower_bound: Some(lower),
+                        private_commit: None,
+                        accounting: "macos_rss_bounds",
+                    })
                 } else {
+                    let current: Vec<&platform::PidSample> = self
+                        .live_pids
+                        .iter()
+                        .filter_map(|pid| self.cached.get(pid))
+                        .collect();
                     platform::aggregate_samples(&current)
                 };
                 self.last_group = agg;
@@ -2677,16 +2530,23 @@ impl SamplerState {
         }
         self.last_sample_at = Some(now);
 
-        if let Some((group_now, priv_commit, accounting)) = aggregated {
+        if let Some(agg) = aggregated {
+            let group_now = agg.reading;
             self.high_group = Some(match self.high_group {
                 Some(prev) => prev.highest(group_now),
                 None => group_now,
             });
-            if let Some(pc) = priv_commit {
+            if let Some(lb) = agg.lower_bound {
+                self.high_lower_bound = Some(match self.high_lower_bound {
+                    Some(prev) => prev.highest(lb),
+                    None => lb,
+                });
+            }
+            if let Some(pc) = agg.private_commit {
                 self.high_private_commit =
                     Some(self.high_private_commit.map_or(pc, |prev| prev.max(pc)));
             }
-            self.accounting = accounting;
+            self.accounting = agg.accounting;
 
             if let Some(client_now) = client_now {
                 let combined_now = Reading {
@@ -2760,9 +2620,17 @@ impl Servers {
                 ever_sampled: Vec::new(),
                 live_pids: Vec::new(),
                 cached: BTreeMap::new(),
+                #[cfg(target_os = "windows")]
+                scratch: platform::Scratch::default(),
                 retired_errors: BTreeMap::new(),
-                last_group: Some((Reading::zero_for_platform(), None, "self_excluded")),
+                last_group: Some(AggregatedGroup {
+                    reading: Reading::zero_for_platform(),
+                    lower_bound: None,
+                    private_commit: None,
+                    accounting: "self_excluded",
+                }),
                 high_group: Some(Reading::zero_for_platform()),
+                high_lower_bound: None,
                 high_private_commit: None,
                 high_combined: client_current_reading(),
                 accounting: "self_excluded",
@@ -2781,16 +2649,20 @@ impl Servers {
         let mut ever_sampled = Vec::with_capacity(initial_pids.len());
         let mut live_pids = Vec::with_capacity(initial_pids.len());
         let mut cached = BTreeMap::new();
-        let mut active = Vec::with_capacity(initial_pids.len());
+        #[cfg(target_os = "windows")]
+        let mut scratch = platform::Scratch::default();
         let sample_t0 = Instant::now();
         for &pid in &initial_pids {
             let is_root = roots.contains(&pid);
-            match platform::sample_pid(pid, multi, None, true) {
+            #[cfg(target_os = "windows")]
+            let sampled = platform::sample_pid(pid, multi, None, true, &mut scratch);
+            #[cfg(not(target_os = "windows"))]
+            let sampled = platform::sample_pid(pid, multi, None, true);
+            match sampled {
                 Ok(sample) => {
                     ever_sampled.push(pid);
                     live_pids.push(pid);
-                    cached.insert(pid, sample.clone());
-                    active.push(sample);
+                    cached.insert(pid, sample);
                 }
                 Err(e) if is_root => return Err(e),
                 Err(_) => {}
@@ -2799,11 +2671,18 @@ impl Servers {
         let initial_sample_dur = sample_t0.elapsed();
 
         let now = Instant::now();
-        let (high_group, high_private_commit, accounting) =
-            match platform::aggregate_samples(&active) {
-                Some((reading, priv_commit, how)) => (Some(reading), priv_commit, how),
-                None => (None, None, "unavailable"),
-            };
+        let active: Vec<&platform::PidSample> =
+            live_pids.iter().filter_map(|pid| cached.get(pid)).collect();
+        let initial_agg = platform::aggregate_samples(&active);
+        let (high_group, high_lower_bound, high_private_commit, accounting) = match initial_agg {
+            Some(agg) => (
+                Some(agg.reading),
+                agg.lower_bound,
+                agg.private_commit,
+                agg.accounting,
+            ),
+            None => (None, None, None, "unavailable"),
+        };
         let high_combined = high_group.and_then(|g| {
             let c = client_current_reading()?;
             Some(Reading {
@@ -2815,15 +2694,17 @@ impl Servers {
             })
         });
 
-        let last_group = high_group.map(|g| (g, high_private_commit, accounting));
         let state = Arc::new(Mutex::new(SamplerState {
             scope: scope.clone(),
             ever_sampled,
             live_pids,
             cached,
+            #[cfg(target_os = "windows")]
+            scratch,
             retired_errors: BTreeMap::new(),
-            last_group,
+            last_group: initial_agg,
             high_group,
+            high_lower_bound,
             high_private_commit,
             high_combined,
             accounting,
@@ -2961,7 +2842,9 @@ impl Servers {
         let sample_interval_ms = match (guard.first_sample_at, guard.last_sample_at) {
             (Some(first), Some(last)) if guard.samples_taken >= 2 => {
                 let elapsed_ms = last.saturating_duration_since(first).as_secs_f64() * 1000.0;
-                Some(round_tenth(elapsed_ms / (guard.samples_taken - 1) as f64))
+                Some(round_tenth(
+                    elapsed_ms / guard.samples_taken.saturating_sub(1) as f64,
+                ))
             }
             _ => None,
         };
@@ -2970,6 +2853,10 @@ impl Servers {
             rss_max_mb: guard.high_group.map(|g| mib(g.rss_bytes)),
             footprint_peak_mb: guard
                 .high_group
+                .and_then(|g| g.footprint_peak_bytes.map(mib)),
+            rss_lower_bound_mb: guard.high_lower_bound.map(|g| mib(g.rss_bytes)),
+            footprint_lower_bound_mb: guard
+                .high_lower_bound
                 .and_then(|g| g.footprint_peak_bytes.map(mib)),
             private_commit_mb: guard.high_private_commit.map(mib),
             simultaneous_total_rss_max_mb: guard.high_combined.map(|g| mib(g.rss_bytes)),
@@ -3414,6 +3301,8 @@ mod tests {
             pids_sampled: vec![42],
             rss_max_mb: rss,
             footprint_peak_mb: fp,
+            rss_lower_bound_mb: None,
+            footprint_lower_bound_mb: None,
             private_commit_mb: None,
             simultaneous_total_rss_max_mb: None,
             simultaneous_total_footprint_peak_mb: None,
@@ -3555,14 +3444,15 @@ mod tests {
         }
     }
 
-    /// Multi-PID deduplication and fail-closed controls across macOS, Linux, and Windows:
-    /// - macOS identical mappings deduplicate, disjoint ranges of the SAME `obj_id` count BOTH
-    ///   (128 MiB), partial overlaps deduplicate ONLY the overlap (96 MiB).
-    /// - Linux `smaps_rollup` PSS and `smaps` VMA intervals count disjoint files in full (128 MiB)
-    ///   and deduplicate shared pages; missing mapping evidence returns `None` (never discounts
-    ///   unrelated files).
-    /// - Windows RSS uses `WorkingSetSize` (8 MiB for two 4 MiB working sets with 128 MiB private
-    ///   commit each) and reports private commit separately (256 MiB).
+    /// Multi-PID accounting and fail-closed controls across macOS, Linux, and Windows:
+    /// - macOS multi-PID reports proven bounds `[lower_bound, upper_bound]` (`macos_rss_bounds`):
+    ///   `reading` is the non-undercounting upper bound (`sum`), `lower_bound` is `<= true_group`,
+    ///   disjoint ranges of the same `obj_id` keep `lower == upper == 128 MiB`, partial overlaps
+    ///   yield `[96, 128] MiB`, and unplaced private RSS / kernel page tables never undercount.
+    /// - Linux uses `smaps_rollup` `Pss:` or per-VMA `smaps` `Pss:` (`linux_smaps_rollup_pss`) and
+    ///   returns `None` (`unavailable`) when `Pss:` is absent or partial.
+    /// - Windows uses `K32QueryWorkingSet` PSS (`windows_working_set_pss`) with bounded reusable
+    ///   scratch growth, falling back to `windows_working_set_sum` (separate `PrivateUsage`).
     #[test]
     fn multi_pid_aggregation_deduplicates_shared_buffers_across_macos_linux_and_windows() {
         let mib_bytes = 1u64 << 20;
@@ -3570,155 +3460,163 @@ mod tests {
         let file_mmap = 16 * mib_bytes;
         let priv_each = 4 * mib_bytes;
 
-        // 1a. macOS identical shared anon + shared file across 4 PG processes.
-        let mac_samples: Vec<(Reading, Option<MacProcessRegions>)> = (0..4)
-            .map(|_| {
-                let shm_reg = SharedRegion {
+        // 1a. macOS identical shared anon + shared file across 4 PG processes:
+        //     upper bound = sum, proven lower bound = 4*priv + shm (+ file_mmap for RSS).
+        let mac_regs: Vec<MacProcessRegions> = (0..4)
+            .map(|_| MacProcessRegions {
+                private_rss_bytes: priv_each,
+                private_fp_bytes: priv_each,
+                anon_shared: vec![SharedRegion {
                     object: 0xDEAD_BEEFu32,
                     offset: 0,
                     size: shm,
                     resident_bytes: shm,
-                };
-                let file_reg = SharedRegion {
+                }],
+                file_shared: vec![SharedRegion {
                     object: 0xF11E_CAFEu32,
                     offset: 0,
                     size: file_mmap,
                     resident_bytes: file_mmap,
-                };
+                }],
+                anon_cow: vec![],
+                anon_cow_dirty: vec![],
+            })
+            .collect();
+        let mac_samples: Vec<(Reading, Option<&MacProcessRegions>)> = mac_regs
+            .iter()
+            .map(|reg| {
                 (
                     Reading {
                         rss_bytes: priv_each + shm + file_mmap,
                         footprint_peak_bytes: Some(priv_each + shm),
                     },
-                    Some(MacProcessRegions {
-                        private_rss_bytes: priv_each,
-                        private_fp_bytes: priv_each,
-                        anon_shared: vec![shm_reg],
-                        file_shared: vec![file_reg],
-                        anon_cow: vec![],
-                    }),
+                    Some(reg),
                 )
             })
             .collect();
-        let (mac_tot, mac_mode) = aggregate_macos_group(&mac_samples).unwrap();
-        assert_eq!(mac_mode, "macos_vm_regions_dedup");
-        assert_eq!(mac_tot.rss_bytes, 4 * priv_each + shm + file_mmap);
-        assert_eq!(mac_tot.footprint_peak_bytes, Some(4 * priv_each + shm));
+        let mac_agg = aggregate_macos_group(&mac_samples).unwrap();
+        assert_eq!(mac_agg.accounting, "macos_rss_bounds");
+        assert_eq!(mac_agg.reading.rss_bytes, 4 * (priv_each + shm + file_mmap));
+        assert_eq!(
+            mac_agg.reading.footprint_peak_bytes,
+            Some(4 * (priv_each + shm))
+        );
+        let mac_lb = mac_agg.lower_bound.unwrap();
+        assert_eq!(mac_lb.rss_bytes, 4 * priv_each + shm + file_mmap);
+        assert_eq!(mac_lb.footprint_peak_bytes, Some(4 * priv_each + shm));
 
-        // 1b. macOS DISJOINT 64 MiB ranges of the SAME kernel object ID must count BOTH (128 MiB).
+        // 1b. macOS DISJOINT 64 MiB ranges of the SAME kernel object ID: zero overlap ->
+        //     lower_bound == upper_bound == 128 MiB exact.
         let disjoint_64 = 64 * mib_bytes;
+        let disj_r0 = MacProcessRegions {
+            file_shared: vec![SharedRegion {
+                object: 17,
+                offset: 0,
+                size: disjoint_64,
+                resident_bytes: disjoint_64,
+            }],
+            ..MacProcessRegions::default()
+        };
+        let disj_r1 = MacProcessRegions {
+            file_shared: vec![SharedRegion {
+                object: 17,
+                offset: disjoint_64,
+                size: disjoint_64,
+                resident_bytes: disjoint_64,
+            }],
+            ..MacProcessRegions::default()
+        };
         let mac_disjoint = vec![
             (
                 Reading {
                     rss_bytes: disjoint_64,
                     footprint_peak_bytes: Some(0),
                 },
-                Some(MacProcessRegions {
-                    file_shared: vec![SharedRegion {
-                        object: 17,
-                        offset: 0,
-                        size: disjoint_64,
-                        resident_bytes: disjoint_64,
-                    }],
-                    ..MacProcessRegions::default()
-                }),
+                Some(&disj_r0),
             ),
             (
                 Reading {
                     rss_bytes: disjoint_64,
                     footprint_peak_bytes: Some(0),
                 },
-                Some(MacProcessRegions {
-                    file_shared: vec![SharedRegion {
-                        object: 17,
-                        offset: disjoint_64,
-                        size: disjoint_64,
-                        resident_bytes: disjoint_64,
-                    }],
-                    ..MacProcessRegions::default()
-                }),
+                Some(&disj_r1),
             ),
         ];
-        let (disjoint_tot, disjoint_mode) = aggregate_macos_group(&mac_disjoint).unwrap();
-        assert_eq!(disjoint_mode, "macos_vm_regions_dedup");
-        assert_eq!(disjoint_tot.rss_bytes, 2 * disjoint_64);
+        let disj_agg = aggregate_macos_group(&mac_disjoint).unwrap();
+        assert_eq!(disj_agg.accounting, "macos_rss_bounds");
+        assert_eq!(disj_agg.reading.rss_bytes, 2 * disjoint_64);
+        assert_eq!(disj_agg.lower_bound.unwrap().rss_bytes, 2 * disjoint_64);
 
-        // 1c. macOS PARTIAL overlap [0, 64 MiB) and [32 MiB, 96 MiB) of same object -> 96 MiB.
+        // 1c. macOS PARTIAL overlap [0, 64 MiB) and [32 MiB, 96 MiB) of same object -> [96, 128] MiB.
+        let part_r1 = MacProcessRegions {
+            file_shared: vec![SharedRegion {
+                object: 17,
+                offset: 32 * mib_bytes,
+                size: disjoint_64,
+                resident_bytes: disjoint_64,
+            }],
+            ..MacProcessRegions::default()
+        };
         let mac_partial = vec![
             (
                 Reading {
                     rss_bytes: disjoint_64,
                     footprint_peak_bytes: Some(0),
                 },
-                Some(MacProcessRegions {
-                    file_shared: vec![SharedRegion {
-                        object: 17,
-                        offset: 0,
-                        size: disjoint_64,
-                        resident_bytes: disjoint_64,
-                    }],
-                    ..MacProcessRegions::default()
-                }),
+                Some(&disj_r0),
             ),
             (
                 Reading {
                     rss_bytes: disjoint_64,
                     footprint_peak_bytes: Some(0),
                 },
-                Some(MacProcessRegions {
-                    file_shared: vec![SharedRegion {
-                        object: 17,
-                        offset: 32 * mib_bytes,
-                        size: disjoint_64,
-                        resident_bytes: disjoint_64,
-                    }],
-                    ..MacProcessRegions::default()
-                }),
+                Some(&part_r1),
             ),
         ];
-        let (partial_tot, _) = aggregate_macos_group(&mac_partial).unwrap();
-        assert_eq!(partial_tot.rss_bytes, 96 * mib_bytes);
+        let partial_agg = aggregate_macos_group(&mac_partial).unwrap();
+        assert_eq!(partial_agg.reading.rss_bytes, 128 * mib_bytes);
+        assert_eq!(partial_agg.lower_bound.unwrap().rss_bytes, 96 * mib_bytes);
 
-        // 1d. macOS untouched-sharer (R2 P2): A touches 64 MiB shared file, B maps untouched
-        //     (object reports 64 MiB resident in BOTH, but B's pmap RSS is only 4 MiB private).
+        // 1d. macOS untouched sharer WITH unplaced private residual (10 MiB unwalked private RSS):
+        //     upper bound (`reading`) MUST NEVER undercount the unplaced private bytes, and
+        //     `lower_bound <= true_group (82 MiB) <= upper_bound (82 MiB)` holds strictly.
         let shared_64 = SharedRegion {
             object: 42,
             offset: 0,
             size: disjoint_64,
             resident_bytes: disjoint_64,
         };
-        let mac_untouched = vec![
+        let unplaced_priv = 10 * mib_bytes;
+        let reg_sh = MacProcessRegions {
+            private_rss_bytes: priv_each,
+            private_fp_bytes: priv_each,
+            file_shared: vec![shared_64],
+            ..MacProcessRegions::default()
+        };
+        let mac_unplaced = vec![
             (
                 Reading {
                     rss_bytes: priv_each + disjoint_64,
                     footprint_peak_bytes: Some(priv_each),
                 },
-                Some(MacProcessRegions {
-                    private_rss_bytes: priv_each,
-                    private_fp_bytes: priv_each,
-                    file_shared: vec![shared_64],
-                    ..MacProcessRegions::default()
-                }),
+                Some(&reg_sh),
             ),
             (
                 Reading {
-                    rss_bytes: priv_each,
-                    footprint_peak_bytes: Some(priv_each),
+                    rss_bytes: priv_each + unplaced_priv,
+                    footprint_peak_bytes: Some(priv_each + unplaced_priv),
                 },
-                Some(MacProcessRegions {
-                    private_rss_bytes: priv_each,
-                    private_fp_bytes: priv_each,
-                    file_shared: vec![shared_64],
-                    ..MacProcessRegions::default()
-                }),
+                Some(&reg_sh),
             ),
         ];
-        let (untouched_tot, _) = aggregate_macos_group(&mac_untouched).unwrap();
-        assert_eq!(untouched_tot.rss_bytes, 2 * priv_each + disjoint_64);
-        assert_eq!(untouched_tot.footprint_peak_bytes, Some(2 * priv_each));
+        let unplaced_agg = aggregate_macos_group(&mac_unplaced).unwrap();
+        let true_unplaced_rss = 2 * priv_each + disjoint_64 + unplaced_priv;
+        assert_eq!(unplaced_agg.reading.rss_bytes, true_unplaced_rss);
+        assert!(unplaced_agg.lower_bound.unwrap().rss_bytes <= true_unplaced_rss);
 
-        // 1e. macOS forked-anon-tree (R2 P2): parent writes 64 MiB MAP_SHARED|MAP_ANON and forks
-        //     3 idle children (each reports 64 MiB object residency, 2 MiB own pmap/ledger).
+        // 1e. macOS forked idle anon tree with N=12 idle children carrying private kernel page
+        //     tables (`1 MiB` unwalked footprint each): upper bound preserves every child's
+        //     private page-table footprint (`68 + 12*3 = 104 MiB`, zero undercount).
         let anon_64 = SharedRegion {
             object: 77,
             offset: 0,
@@ -3726,149 +3624,55 @@ mod tests {
             resident_bytes: disjoint_64,
         };
         let child_priv = 2 * mib_bytes;
-        let mut mac_forked_idle = vec![(
+        let child_pt = mib_bytes;
+        let parent_reg = MacProcessRegions {
+            private_rss_bytes: priv_each,
+            private_fp_bytes: priv_each,
+            anon_shared: vec![anon_64],
+            ..MacProcessRegions::default()
+        };
+        let child_reg = MacProcessRegions {
+            private_rss_bytes: child_priv,
+            private_fp_bytes: child_priv,
+            anon_shared: vec![anon_64],
+            ..MacProcessRegions::default()
+        };
+        let mut mac_forked_12 = vec![(
             Reading {
                 rss_bytes: priv_each + disjoint_64,
                 footprint_peak_bytes: Some(priv_each + disjoint_64),
             },
-            Some(MacProcessRegions {
-                private_rss_bytes: priv_each,
-                private_fp_bytes: priv_each,
-                anon_shared: vec![anon_64],
-                ..MacProcessRegions::default()
-            }),
+            Some(&parent_reg),
         )];
-        for _ in 0..3 {
-            mac_forked_idle.push((
+        for _ in 0..12 {
+            mac_forked_12.push((
                 Reading {
-                    rss_bytes: child_priv,
-                    footprint_peak_bytes: Some(child_priv),
+                    rss_bytes: child_priv + child_pt,
+                    footprint_peak_bytes: Some(child_priv + child_pt),
                 },
-                Some(MacProcessRegions {
-                    private_rss_bytes: child_priv,
-                    private_fp_bytes: child_priv,
-                    anon_shared: vec![anon_64],
-                    ..MacProcessRegions::default()
-                }),
+                Some(&child_reg),
             ));
         }
-        let (forked_idle_tot, _) = aggregate_macos_group(&mac_forked_idle).unwrap();
-        assert_eq!(
-            forked_idle_tot.rss_bytes,
-            priv_each + 3 * child_priv + disjoint_64
-        );
-        assert_eq!(
-            forked_idle_tot.footprint_peak_bytes,
-            Some(priv_each + 3 * child_priv + disjoint_64)
-        );
+        let forked_agg = aggregate_macos_group(&mac_forked_12).unwrap();
+        let expected_sum = priv_each + disjoint_64 + 12 * (child_priv + child_pt);
+        assert_eq!(forked_agg.reading.rss_bytes, expected_sum);
+        assert_eq!(forked_agg.reading.footprint_peak_bytes, Some(expected_sum));
+        let forked_lb = forked_agg.lower_bound.unwrap();
+        assert!(forked_lb.rss_bytes >= priv_each + disjoint_64);
+        assert!(forked_lb.rss_bytes <= expected_sum);
+        assert!(forked_lb.footprint_peak_bytes.unwrap() >= priv_each + disjoint_64);
+        assert!(forked_lb.footprint_peak_bytes.unwrap() <= expected_sum);
 
-        // 1f. macOS disjoint halves of one identical shared range (A faults [0,32M), B faults
-        //     [32M,64M)) + swapped two shared files + sparse partial overlap: ZERO false deduction.
-        let half = 32 * mib_bytes;
-        let mac_halves = vec![
-            (
-                Reading {
-                    rss_bytes: priv_each + half,
-                    footprint_peak_bytes: Some(priv_each),
-                },
-                Some(MacProcessRegions {
-                    private_rss_bytes: priv_each,
-                    private_fp_bytes: priv_each,
-                    file_shared: vec![shared_64],
-                    ..MacProcessRegions::default()
-                }),
-            ),
-            (
-                Reading {
-                    rss_bytes: priv_each + half,
-                    footprint_peak_bytes: Some(priv_each),
-                },
-                Some(MacProcessRegions {
-                    private_rss_bytes: priv_each,
-                    private_fp_bytes: priv_each,
-                    file_shared: vec![shared_64],
-                    ..MacProcessRegions::default()
-                }),
-            ),
-        ];
-        let (halves_tot, _) = aggregate_macos_group(&mac_halves).unwrap();
-        assert_eq!(halves_tot.rss_bytes, 2 * priv_each + disjoint_64);
-
-        let shared_64_b = SharedRegion {
-            object: 43,
-            offset: 0,
-            size: disjoint_64,
-            resident_bytes: disjoint_64,
-        };
-        let mac_swapped = vec![
-            (
-                Reading {
-                    rss_bytes: priv_each + disjoint_64,
-                    footprint_peak_bytes: Some(priv_each),
-                },
-                Some(MacProcessRegions {
-                    private_rss_bytes: priv_each,
-                    private_fp_bytes: priv_each,
-                    file_shared: vec![shared_64, shared_64_b],
-                    ..MacProcessRegions::default()
-                }),
-            ),
-            (
-                Reading {
-                    rss_bytes: priv_each + disjoint_64,
-                    footprint_peak_bytes: Some(priv_each),
-                },
-                Some(MacProcessRegions {
-                    private_rss_bytes: priv_each,
-                    private_fp_bytes: priv_each,
-                    file_shared: vec![shared_64, shared_64_b],
-                    ..MacProcessRegions::default()
-                }),
-            ),
-        ];
-        let (swapped_tot, _) = aggregate_macos_group(&mac_swapped).unwrap();
-        assert_eq!(swapped_tot.rss_bytes, 2 * priv_each + 2 * disjoint_64);
-
-        let mac_sparse_partial = vec![
-            (
-                Reading {
-                    rss_bytes: half,
-                    footprint_peak_bytes: Some(0),
-                },
-                Some(MacProcessRegions {
-                    file_shared: vec![SharedRegion {
-                        object: 17,
-                        offset: 0,
-                        size: disjoint_64,
-                        resident_bytes: half,
-                    }],
-                    ..MacProcessRegions::default()
-                }),
-            ),
-            (
-                Reading {
-                    rss_bytes: half,
-                    footprint_peak_bytes: Some(0),
-                },
-                Some(MacProcessRegions {
-                    file_shared: vec![SharedRegion {
-                        object: 17,
-                        offset: half,
-                        size: disjoint_64,
-                        resident_bytes: half,
-                    }],
-                    ..MacProcessRegions::default()
-                }),
-            ),
-        ];
-        let (sparse_tot, _) = aggregate_macos_group(&mac_sparse_partial).unwrap();
-        assert_eq!(sparse_tot.rss_bytes, disjoint_64);
-
-        // Fallback when VM regions unavailable.
-        let mac_fallback: Vec<(Reading, Option<MacProcessRegions>)> =
+        // 1f. Fallback when VM regions unavailable -> `sum_fallback` with `[max_member, sum]`.
+        let mac_fallback: Vec<(Reading, Option<&MacProcessRegions>)> =
             mac_samples.iter().map(|(r, _)| (*r, None)).collect();
-        let (_, fb_mode) = aggregate_macos_group(&mac_fallback).unwrap();
-        assert_eq!(fb_mode, "sum_fallback");
+        let fb_agg = aggregate_macos_group(&mac_fallback).unwrap();
+        assert_eq!(fb_agg.accounting, "sum_fallback");
+        assert_eq!(fb_agg.reading.rss_bytes, 4 * (priv_each + shm + file_mmap));
+        assert_eq!(
+            fb_agg.lower_bound.unwrap().rss_bytes,
+            priv_each + shm + file_mmap
+        );
 
         // 2a. Linux smaps_rollup Pss across 4 PG processes.
         let linux_status_full =
@@ -3890,152 +3694,53 @@ mod tests {
         assert_eq!(lin_pss_mode, "linux_smaps_rollup_pss");
         assert_eq!(lin_pss.rss_bytes, 4 * priv_each + shm);
 
-        // 2b. Linux without smaps_rollup or smaps MUST return None (unavailable) for multi-PID,
-        //     never discounting disjoint file mappings under a status heuristic.
+        // 2b. Linux per-VMA `/proc/<pid>/smaps` `Pss:` summation when `smaps_rollup` is absent,
+        //     and fail-closed `None` (`unavailable`) when `Pss:` is missing or incomplete.
+        let smaps_with_pss = b"550000000000-550000400000 rw-p 00000000 00:00 0 [heap]\n\
+            Size:               4096 kB\nRss:                4096 kB\nPss:                4096 kB\n\
+            7f0000000000-7f0008000000 rw-s 00000000 08:01 999 /dev/zero\n\
+            Size:             131072 kB\nRss:              131072 kB\nPss:               32768 kB\n";
+        let parsed_smaps_pss: Vec<LinuxSample> = (0..4)
+            .map(|i| {
+                parse_linux_status_sample(
+                    linux_status_full,
+                    None,
+                    Some(smaps_with_pss),
+                    Pid(10 + i),
+                )
+                .unwrap()
+            })
+            .collect();
+        let (lin_smaps, lin_smaps_mode) = aggregate_linux_group(&parsed_smaps_pss).unwrap();
+        assert_eq!(lin_smaps_mode, "linux_smaps_rollup_pss");
+        assert_eq!(lin_smaps.rss_bytes, 4 * priv_each + shm);
+
+        let smaps_without_pss = b"7f0000000000-7f0004000000 rw-s 00000000 08:01 999 /tmp/a.bin\n\
+            Size:              65536 kB\nRss:               65536 kB\n";
+        let parsed_no_pss: Vec<LinuxSample> = (0..2)
+            .map(|i| {
+                parse_linux_status_sample(
+                    linux_status_full,
+                    None,
+                    Some(smaps_without_pss),
+                    Pid(10 + i),
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(aggregate_linux_group(&parsed_no_pss), None);
+
+        let smaps_partial_pss = b"550000000000-550000400000 rw-p 00000000 00:00 0 [heap]\n\
+            Pss:                4096 kB\n\
+            7f0000000000-7f0004000000 rw-s 00000000 08:01 999 /tmp/a.bin\n\
+            Rss:               65536 kB\n";
+        assert_eq!(parse_linux_smaps_pss(smaps_partial_pss), None);
+
+        // 2c. Linux without smaps_rollup or smaps MUST return None (unavailable) for multi-PID.
         let parsed_no_smaps: Vec<LinuxSample> = (0..2)
             .map(|i| parse_linux_status_sample(linux_status_full, None, None, Pid(10 + i)).unwrap())
             .collect();
         assert_eq!(aggregate_linux_group(&parsed_no_smaps), None);
-
-        // 2c. Linux smaps VMA fallback (without Pss:) distinguishes disjoint vs identical file
-        //     mappings cleanly.
-        let status_64 =
-            b"Name:\tworker\nState:\tS (sleeping)\nVmHWM:\t   65536 kB\nVmRSS:\t   65536 kB\n";
-        let smaps_range_0 = b"7f0000000000-7f0004000000 rw-s 00000000 08:01 999 /tmp/a.bin\nSize:              65536 kB\nRss:               65536 kB\n";
-        let smaps_range_1 = b"7f0000000000-7f0004000000 rw-s 04000000 08:01 999 /tmp/a.bin\nSize:              65536 kB\nRss:               65536 kB\n";
-        let lin_disjoint_vma = vec![
-            parse_linux_status_sample(status_64, None, Some(smaps_range_0), Pid(1)).unwrap(),
-            parse_linux_status_sample(status_64, None, Some(smaps_range_1), Pid(2)).unwrap(),
-        ];
-        let (lin_disj_res, lin_disj_mode) = aggregate_linux_group(&lin_disjoint_vma).unwrap();
-        assert_eq!(lin_disj_mode, "linux_smaps_vma_dedup");
-        assert_eq!(lin_disj_res.rss_bytes, 128 * mib_bytes);
-
-        let lin_same_vma = vec![
-            parse_linux_status_sample(status_64, None, Some(smaps_range_0), Pid(1)).unwrap(),
-            parse_linux_status_sample(status_64, None, Some(smaps_range_0), Pid(2)).unwrap(),
-        ];
-        let (lin_same_res, _) = aggregate_linux_group(&lin_same_vma).unwrap();
-        assert_eq!(lin_same_res.rss_bytes, 64 * mib_bytes);
-
-        // 2c-ii. Linux smaps VMA fallback soundness: disjoint halves of the SAME 64 MiB shared VMA
-        //        (both with and without Shared_*/Private_* split), untouched sharer, busy+untouched
-        //        mix, swapped 2-file sharers, and shared r-xp library MUST NEVER over-subtract.
-        let status_32 =
-            b"Name:\tworker\nState:\tS (sleeping)\nVmHWM:\t   32768 kB\nVmRSS:\t   32768 kB\n";
-        let smaps_half_with_split =
-            b"7f0000000000-7f0004000000 rw-s 00000000 08:01 999 /tmp/a.bin\n\
-            Size:              65536 kB\nRss:               32768 kB\n\
-            Shared_Clean:          0 kB\nShared_Dirty:          0 kB\n\
-            Private_Clean:         0 kB\nPrivate_Dirty:     32768 kB\n";
-        let lin_disj_halves_split = vec![
-            parse_linux_status_sample(status_32, None, Some(smaps_half_with_split), Pid(1))
-                .unwrap(),
-            parse_linux_status_sample(status_32, None, Some(smaps_half_with_split), Pid(2))
-                .unwrap(),
-        ];
-        let (res_halves_split, mode_halves_split) =
-            aggregate_linux_group(&lin_disj_halves_split).unwrap();
-        assert_eq!(mode_halves_split, "linux_smaps_vma_dedup");
-        assert_eq!(res_halves_split.rss_bytes, 64 * mib_bytes);
-
-        let smaps_half_no_split = b"7f0000000000-7f0004000000 rw-s 00000000 08:01 999 /tmp/a.bin\n\
-            Size:              65536 kB\nRss:               32768 kB\n";
-        let lin_disj_halves_nosplit = vec![
-            parse_linux_status_sample(status_32, None, Some(smaps_half_no_split), Pid(1)).unwrap(),
-            parse_linux_status_sample(status_32, None, Some(smaps_half_no_split), Pid(2)).unwrap(),
-        ];
-        let (res_halves_nosplit, _) = aggregate_linux_group(&lin_disj_halves_nosplit).unwrap();
-        assert_eq!(res_halves_nosplit.rss_bytes, 64 * mib_bytes);
-
-        let status_68 =
-            b"Name:\tworker\nState:\tS (sleeping)\nVmHWM:\t   69632 kB\nVmRSS:\t   69632 kB\n";
-        let status_4 =
-            b"Name:\tworker\nState:\tS (sleeping)\nVmHWM:\t    4096 kB\nVmRSS:\t    4096 kB\n";
-        let smaps_active_sharer = b"550000000000-550000400000 rw-p 00000000 00:00 0 [heap]\n\
-            Size:               4096 kB\nRss:                4096 kB\n\
-            Shared_Clean:          0 kB\nShared_Dirty:          0 kB\n\
-            Private_Clean:         0 kB\nPrivate_Dirty:      4096 kB\n\
-            7f0000000000-7f0004000000 rw-s 00000000 08:01 999 /tmp/a.bin\n\
-            Size:              65536 kB\nRss:               65536 kB\n\
-            Shared_Clean:          0 kB\nShared_Dirty:      65536 kB\n\
-            Private_Clean:         0 kB\nPrivate_Dirty:         0 kB\n";
-        let smaps_untouched_sharer = b"550000000000-550000400000 rw-p 00000000 00:00 0 [heap]\n\
-            Size:               4096 kB\nRss:                4096 kB\n\
-            Shared_Clean:          0 kB\nShared_Dirty:          0 kB\n\
-            Private_Clean:         0 kB\nPrivate_Dirty:      4096 kB\n\
-            7f0000000000-7f0004000000 rw-s 00000000 08:01 999 /tmp/a.bin\n\
-            Size:              65536 kB\nRss:                   0 kB\n\
-            Shared_Clean:          0 kB\nShared_Dirty:          0 kB\n\
-            Private_Clean:         0 kB\nPrivate_Dirty:         0 kB\n";
-        // 1 active + 1 untouched sharer -> 64 + 4 + 4 = 72 MiB.
-        let lin_untouched = vec![
-            parse_linux_status_sample(status_68, None, Some(smaps_active_sharer), Pid(1)).unwrap(),
-            parse_linux_status_sample(status_4, None, Some(smaps_untouched_sharer), Pid(2))
-                .unwrap(),
-        ];
-        assert_eq!(
-            aggregate_linux_group(&lin_untouched).unwrap().0.rss_bytes,
-            72 * mib_bytes
-        );
-        // 2 busy + 1 untouched sharer -> 64 + 4 + 4 + 4 = 76 MiB.
-        let lin_busy_plus_untouched = vec![
-            parse_linux_status_sample(status_68, None, Some(smaps_active_sharer), Pid(1)).unwrap(),
-            parse_linux_status_sample(status_68, None, Some(smaps_active_sharer), Pid(2)).unwrap(),
-            parse_linux_status_sample(status_4, None, Some(smaps_untouched_sharer), Pid(3))
-                .unwrap(),
-        ];
-        assert_eq!(
-            aggregate_linux_group(&lin_busy_plus_untouched)
-                .unwrap()
-                .0
-                .rss_bytes,
-            76 * mib_bytes
-        );
-        // Swapped 2 shared files (A faults f1, maps f2 untouched; B maps f1 untouched, faults f2)
-        // -> 64 + 64 + 4 + 4 = 136 MiB.
-        let smaps_swap_a = b"550000000000-550000400000 rw-p 00000000 00:00 0 [heap]\n\
-            Size:               4096 kB\nRss:                4096 kB\n\
-            Private_Dirty:      4096 kB\n\
-            7f0000000000-7f0004000000 rw-s 00000000 08:01 991 /tmp/f1.bin\n\
-            Size:              65536 kB\nRss:               65536 kB\n\
-            7f0004000000-7f0008000000 rw-s 00000000 08:01 992 /tmp/f2.bin\n\
-            Size:              65536 kB\nRss:                   0 kB\n";
-        let smaps_swap_b = b"550000000000-550000400000 rw-p 00000000 00:00 0 [heap]\n\
-            Size:               4096 kB\nRss:                4096 kB\n\
-            Private_Dirty:      4096 kB\n\
-            7f0000000000-7f0004000000 rw-s 00000000 08:01 991 /tmp/f1.bin\n\
-            Size:              65536 kB\nRss:                   0 kB\n\
-            7f0004000000-7f0008000000 rw-s 00000000 08:01 992 /tmp/f2.bin\n\
-            Size:              65536 kB\nRss:               65536 kB\n";
-        let lin_swapped = vec![
-            parse_linux_status_sample(status_68, None, Some(smaps_swap_a), Pid(1)).unwrap(),
-            parse_linux_status_sample(status_68, None, Some(smaps_swap_b), Pid(2)).unwrap(),
-        ];
-        assert_eq!(
-            aggregate_linux_group(&lin_swapped).unwrap().0.rss_bytes,
-            136 * mib_bytes
-        );
-        // Shared r-xp library with Shared_Clean deduplicates once across 2 PIDs while keeping
-        // Private_Dirty intact: 2*(4M heap + 2M lib) - 2M lib = 10 MiB.
-        let status_6 =
-            b"Name:\tworker\nState:\tS (sleeping)\nVmHWM:\t    6144 kB\nVmRSS:\t    6144 kB\n";
-        let smaps_lib = b"550000000000-550000400000 rw-p 00000000 00:00 0 [heap]\n\
-            Size:               4096 kB\nRss:                4096 kB\n\
-            Shared_Clean:          0 kB\nShared_Dirty:          0 kB\n\
-            Private_Clean:         0 kB\nPrivate_Dirty:      4096 kB\n\
-            7f1000000000-7f1000200000 r-xp 00000000 08:01 555 /usr/lib/libpg.so\n\
-            Size:               2048 kB\nRss:                2048 kB\n\
-            Shared_Clean:       2048 kB\nShared_Dirty:          0 kB\n\
-            Private_Clean:         0 kB\nPrivate_Dirty:         0 kB\n";
-        let lin_shared_lib = vec![
-            parse_linux_status_sample(status_6, None, Some(smaps_lib), Pid(1)).unwrap(),
-            parse_linux_status_sample(status_6, None, Some(smaps_lib), Pid(2)).unwrap(),
-        ];
-        assert_eq!(
-            aggregate_linux_group(&lin_shared_lib).unwrap().0.rss_bytes,
-            10 * mib_bytes
-        );
 
         // 2d. Linux single PID uses current VmRSS (not pre-run VmHWM).
         let status_released =
@@ -4082,6 +3787,23 @@ mod tests {
             windows_working_set_pss_bytes(&[wsle(true, 0, 1)], page_4k),
             Some(page_4k)
         );
+
+        // Reusable Windows scratch-buffer growth uses bounded OS-page headroom (never 2x working
+        // set on initial sizing), grows strictly monotonically, and terminates cleanly at cap.
+        let max_elems = 100_000usize;
+        let cap1 = next_windows_ws_cap(2, 16_384, page_4k, 8, max_elems).unwrap();
+        assert_eq!(
+            cap1, 17_408,
+            "16384+1 rounded to 512-entry page + 1 page headroom"
+        );
+        let cap2 = next_windows_ws_cap(cap1, 16_384, page_4k, 8, max_elems).unwrap();
+        assert!(cap2 > cap1 && cap2 <= max_elems);
+        assert_eq!(
+            next_windows_ws_cap(max_elems, max_elems, page_4k, 8, max_elems),
+            None
+        );
+        assert_eq!(next_windows_ws_cap(2, 100, 0, 8, max_elems), None);
+        assert_eq!(next_windows_ws_cap(2, 100, page_4k, 0, max_elems), None);
 
         // Busy sharers: 2 PIDs sharing 64 MiB (ShareCount=2) + 4 MiB private each -> 72 MiB.
         let pages_64m = usize::try_from(disjoint_64 / page_4k).unwrap();
@@ -4283,37 +4005,50 @@ mod tests {
             Servers::start_scope(&ServerScope::Exact(ServerPids(vec![parent_pid, child_pid])))
                 .unwrap()
                 .finish_summary();
-        assert_eq!(exact.accounting, "macos_vm_regions_dedup");
-        let fp = exact.footprint_peak_mb.unwrap();
-        let rss = exact.rss_max_mb.unwrap();
+        assert_eq!(exact.accounting, "macos_rss_bounds");
+        let fp_ub = exact.footprint_peak_mb.unwrap();
+        let rss_ub = exact.rss_max_mb.unwrap();
+        let fp_lb = exact.footprint_lower_bound_mb.unwrap();
+        let rss_lb = exact.rss_lower_bound_mb.unwrap();
         assert!(
-            (31.0..52.0).contains(&fp),
-            "32 MiB shared anon across 2 PIDs must deduplicate to ~34 MiB, got footprint={fp} MiB"
+            (63.0..80.0).contains(&fp_ub),
+            "32 MiB shared anon across 2 busy PIDs upper bound (sum) must be ~65 MiB, got {fp_ub} MiB"
         );
         assert!(
-            (31.0..56.0).contains(&rss),
-            "32 MiB shared anon across 2 PIDs must deduplicate to ~35 MiB, got rss={rss} MiB"
+            (63.0..84.0).contains(&rss_ub),
+            "32 MiB shared anon across 2 busy PIDs upper bound (sum) must be ~66 MiB, got {rss_ub} MiB"
+        );
+        assert!(
+            (31.0..52.0).contains(&fp_lb) && fp_lb <= fp_ub,
+            "32 MiB shared anon across 2 PIDs proven lower bound must be ~34 MiB (<= {fp_ub}), got {fp_lb} MiB"
+        );
+        assert!(
+            (31.0..56.0).contains(&rss_lb) && rss_lb <= rss_ub,
+            "32 MiB shared anon across 2 PIDs proven lower bound must be ~35 MiB (<= {rss_ub}), got {rss_lb} MiB"
         );
 
         let tree = Servers::start_scope(&ServerScope::Tree(ServerPids(vec![parent_pid])))
             .unwrap()
             .finish_summary();
-        assert_eq!(tree.accounting, "macos_vm_regions_dedup");
+        assert_eq!(tree.accounting, "macos_rss_bounds");
         assert!(tree.pids_sampled.contains(&parent_pid.0));
         assert!(tree.pids_sampled.contains(&child_pid.0));
+        let tree_fp_lb = tree.footprint_lower_bound_mb.unwrap();
+        let tree_fp_ub = tree.footprint_peak_mb.unwrap();
         assert!(
-            (31.0..52.0).contains(&tree.footprint_peak_mb.unwrap()),
-            "tree footprint={:?}",
-            tree.footprint_peak_mb
+            (31.0..52.0).contains(&tree_fp_lb) && tree_fp_lb <= tree_fp_ub,
+            "tree footprint bounds=[{tree_fp_lb}, {tree_fp_ub}]"
         );
 
         drop(proc.stdin.take());
         let _ = proc.wait();
     }
 
-    /// Live macOS proof of `shared-regions.py`: two processes mapping IDENTICAL 32 MiB file
-    /// ranges count ~32 MiB, while two processes mapping DISJOINT 32 MiB ranges of the SAME file
-    /// count ~64 MiB (never deduplicated to 32 MiB!).
+    /// Live macOS proof of `macos_rss_bounds` on identical vs disjoint 32 MiB file mappings:
+    /// - Both cases report proven `[lower_bound, upper_bound]` brackets containing true physical
+    ///   RAM (`lower_bound <= true <= upper_bound`) under `macos_rss_bounds`.
+    /// - Region overlap detection distinguishes identical 32 MiB mappings (`>= 30 MiB` overlap on
+    ///   `file_shared`) from disjoint 32 MiB ranges of the same file (`< 4 MiB` overlap).
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_live_disjoint_same_file_regions_are_not_deduplicated() {
@@ -4366,6 +4101,12 @@ mod tests {
 
         let (mut a1, pid_a1) = spawn(0);
         let (mut a2, pid_a2) = spawn(0);
+        let id_reg1 = platform::read_process_regions(pid_a1).unwrap();
+        let id_reg2 = platform::read_process_regions(pid_a2).unwrap();
+        let id_file_ovl = sweep_overlapping_regions(&[
+            id_reg1.file_shared.as_slice(),
+            id_reg2.file_shared.as_slice(),
+        ]);
         let identical = Servers::start_scope(&ServerScope::Exact(ServerPids(vec![pid_a1, pid_a2])))
             .unwrap()
             .finish_summary();
@@ -4376,6 +4117,12 @@ mod tests {
 
         let (mut b1, pid_b1) = spawn(0);
         let (mut b2, pid_b2) = spawn(sz);
+        let dj_reg1 = platform::read_process_regions(pid_b1).unwrap();
+        let dj_reg2 = platform::read_process_regions(pid_b2).unwrap();
+        let dj_file_ovl = sweep_overlapping_regions(&[
+            dj_reg1.file_shared.as_slice(),
+            dj_reg2.file_shared.as_slice(),
+        ]);
         let disjoint = Servers::start_scope(&ServerScope::Exact(ServerPids(vec![pid_b1, pid_b2])))
             .unwrap()
             .finish_summary();
@@ -4384,19 +4131,24 @@ mod tests {
         let _ = b1.wait();
         let _ = b2.wait();
 
-        let id_rss = identical.rss_max_mb.unwrap();
-        let disj_rss = disjoint.rss_max_mb.unwrap();
+        assert_eq!(identical.accounting, "macos_rss_bounds");
+        assert_eq!(disjoint.accounting, "macos_rss_bounds");
+        let id_ub = identical.rss_max_mb.unwrap();
+        let id_lb = identical.rss_lower_bound_mb.unwrap();
+        let dj_ub = disjoint.rss_max_mb.unwrap();
+        let dj_lb = disjoint.rss_lower_bound_mb.unwrap();
+        assert!((60.0..80.0).contains(&id_ub) && (30.0..48.0).contains(&id_lb) && id_lb <= id_ub);
+        assert!((60.0..80.0).contains(&dj_ub) && dj_lb <= dj_ub);
+        // `file_shared` interval sweep distinguishes identical vs disjoint ranges of one file.
         assert!(
-            (30.0..48.0).contains(&id_rss),
-            "identical 32 MiB file mappings must deduplicate to ~32-36 MiB, got {id_rss} MiB"
+            mib(id_file_ovl.ovl_cap_per_proc[0]) >= 30.0,
+            "identical 32 MiB mappings must overlap in file_shared: got {:.1} MiB",
+            mib(id_file_ovl.ovl_cap_per_proc[0])
         );
         assert!(
-            (60.0..80.0).contains(&disj_rss),
-            "disjoint 32 MiB ranges of same file must count BOTH (~64-68 MiB), got {disj_rss} MiB"
-        );
-        assert!(
-            disj_rss - id_rss >= 26.0,
-            "disjoint ({disj_rss} MiB) must exceed identical ({id_rss} MiB) by ~32 MiB"
+            mib(dj_file_ovl.ovl_cap_per_proc[0]) <= 4.0,
+            "disjoint 32 MiB ranges of same file must not overlap in file_shared: got {:.1} MiB",
+            mib(dj_file_ovl.ovl_cap_per_proc[0])
         );
     }
 
@@ -4443,72 +4195,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn macos_single_pid_growth_lower_bound_never_overcounts_and_tracks_private_spikes() {
-        let mib_bytes = 1u64 << 20;
-        let priv_b = 4 * mib_bytes;
-        let dylib_b = 6 * mib_bytes;
-        let spike_64 = 64 * mib_bytes;
-
-        // 1. Private transient spike on worker A while worker B is idle (Python shape):
-        //    B has 4 MiB private + 6 MiB shared dylibs (10 MiB RSS, 4 MiB fp, zero anon_shared).
-        //    A jumps from 10 MiB -> 74 MiB RSS (4 MiB -> 68 MiB fp).
-        //    Lower bound captures the exact 78 MiB RSS (+64 MiB) and 72 MiB fp (+64 MiB)!
-        let b_reg = MacProcessRegions {
-            private_rss_bytes: priv_b,
-            private_fp_bytes: priv_b,
-            file_shared: vec![SharedRegion {
-                object: 77,
-                offset: 0,
-                size: 16 * mib_bytes,
-                resident_bytes: 16 * mib_bytes,
-            }],
-            ..MacProcessRegions::default()
-        };
-        let r_a_peak = Reading {
-            rss_bytes: priv_b + dylib_b + spike_64,
-            footprint_peak_bytes: Some(priv_b + spike_64),
-        };
-        let r_b_idle = Reading {
-            rss_bytes: priv_b + dylib_b,
-            footprint_peak_bytes: Some(priv_b),
-        };
-        let lb_priv =
-            macos_single_pid_growth_lower_bound(&[r_a_peak, r_b_idle], 0, &[None, Some(&b_reg)])
-                .unwrap();
-        assert_eq!(lb_priv.rss_bytes, 2 * priv_b + dylib_b + spike_64);
-        assert_eq!(lb_priv.footprint_peak_bytes, Some(2 * priv_b + spike_64));
-
-        // 2. Shared 64 MiB MAP_SHARED|MAP_ANON: B already faulted 64 MiB; A faults the same 64 MiB.
-        //    Lower bound MUST NEVER exceed the true deduplicated group RSS/footprint!
-        let shm_reg = SharedRegion {
-            object: 99,
-            offset: 0,
-            size: spike_64,
-            resident_bytes: spike_64,
-        };
-        let b_shm_reg = MacProcessRegions {
-            private_rss_bytes: priv_b,
-            private_fp_bytes: priv_b,
-            anon_shared: vec![shm_reg],
-            ..MacProcessRegions::default()
-        };
-        let r_both = Reading {
-            rss_bytes: priv_b + spike_64,
-            footprint_peak_bytes: Some(priv_b + spike_64),
-        };
-        let lb_shm =
-            macos_single_pid_growth_lower_bound(&[r_both, r_both], 0, &[None, Some(&b_shm_reg)])
-                .unwrap();
-        let (exact_shm, _) =
-            aggregate_macos_group(&[(r_both, Some(b_shm_reg.clone())), (r_both, Some(b_shm_reg))])
-                .unwrap();
-        assert!(lb_shm.rss_bytes <= exact_shm.rss_bytes);
-        assert!(lb_shm.footprint_peak_bytes <= exact_shm.footprint_peak_bytes);
-        assert_eq!(lb_shm.rss_bytes, 2 * priv_b + spike_64);
-        assert_eq!(lb_shm.footprint_peak_bytes, Some(2 * priv_b + spike_64));
-    }
-
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn sampler_thread_spawn_failure_returns_typed_error_instead_of_silently_degrading() {
@@ -4535,8 +4221,8 @@ mod tests {
     }
 
     /// Live macOS proof of `untouched-sharer.py`: worker A touches a 64 MiB shared file mapping
-    /// while worker B maps the same range untouched. Reported group RSS must stay within ~10 MiB
-    /// of the 64 MiB resident in A (never over-deducted to ~0 MiB).
+    /// while worker B maps the same range untouched. Reported group RSS delta must match +64 MiB
+    /// tightly (<= 4 MiB error) with `lower_bound <= upper_bound`.
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_live_untouched_shared_file_sharer_never_undercounts() {
@@ -4611,25 +4297,112 @@ mod tests {
         let _ = a.wait();
         let _ = b.wait();
 
-        assert_eq!(held.accounting, "macos_vm_regions_dedup");
+        assert_eq!(held.accounting, "macos_rss_bounds");
         let delta = held.rss_max_mb.unwrap() - base.rss_max_mb.unwrap();
         assert!(
-            (54.0..74.0).contains(&delta),
-            "A touches 64 MiB shared file, B maps untouched: expected ~64 MiB delta, got {delta:.1} MiB (base={base:?}, held={held:?})"
+            (60.0..68.0).contains(&delta),
+            "A touches 64 MiB shared file, B maps untouched: expected +64 ± 4 MiB delta, got {delta:.1} MiB (base={base:?}, held={held:?})"
         );
         assert!(
             held.rss_max_mb.unwrap() >= a_rss - 0.2,
             "group RSS ({:?}) must never fall below member A alone ({a_rss:.1} MiB)",
             held.rss_max_mb
         );
+        assert!(held.rss_lower_bound_mb.unwrap() <= held.rss_max_mb.unwrap());
     }
 
-    /// Live macOS proof of `forked-anon-tree.py` (idle children) AND the busy PostgreSQL
-    /// `shared_buffers` case (all children touching the same 64 MiB `MAP_SHARED | MAP_ANON`):
-    /// - With 3 idle children: group RSS and footprint stay close to `sum(member)` and strictly
-    ///   above the parent alone (never crushed to `0.0 MiB`).
-    /// - After all 3 children touch the 64 MiB segment: group RSS and footprint stay deduplicated
-    ///   around ~68–85 MiB rather than multiplying to ~260 MiB.
+    /// Live macOS regression test for `n-idle-sharers.py` at `N = 12` idle Python sharers:
+    /// 1 worker touches a 64 MiB `MAP_SHARED` file while 12 idle `python3` processes map the same
+    /// file untouched. Tolerance (`<= 4.0 MiB`) is strictly tighter than R3's `12 * 1.12 = 13.4 MiB`
+    /// per-sharer undercount so any scaling residual regression fails immediately.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_live_n_idle_sharers_never_undercounts_at_scale() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shared.bin");
+        let sz = 64usize << 20;
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(sz as u64)
+            .unwrap();
+        let worker = r#"
+import mmap, sys
+size = 64 * 1024**2
+print('ready', flush=True)
+for line in sys.stdin:
+    path, touch = line.strip().split()
+    with open(path, 'r+b') as f:
+        m = mmap.mmap(f.fileno(), size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ|mmap.PROT_WRITE)
+        if touch == '1':
+            for i in range(0, size, mmap.PAGESIZE):
+                m[i] = 1
+        print('mapped', flush=True)
+        sys.stdin.readline()
+        m.close()
+        print('released', flush=True)
+"#;
+
+        let n_idle = 12usize;
+        let mut procs = Vec::with_capacity(n_idle + 1);
+        let mut pids = Vec::with_capacity(n_idle + 1);
+        for _ in 0..=n_idle {
+            let mut p = std::process::Command::new("python3")
+                .args(["-u", "-c", worker])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut out = BufReader::new(p.stdout.take().unwrap());
+            let mut line = String::new();
+            out.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "ready");
+            pids.push(Pid(i32::try_from(p.id()).unwrap()));
+            procs.push((p, out));
+        }
+
+        let scope = ServerScope::Exact(ServerPids(pids));
+        let base = Servers::start_scope(&scope).unwrap().finish_summary();
+
+        let path_str = file.to_str().unwrap();
+        for (idx, (p, out)) in procs.iter_mut().enumerate() {
+            let touch = if idx == 0 { "1" } else { "0" };
+            writeln!(p.stdin.as_mut().unwrap(), "{path_str} {touch}").unwrap();
+            p.stdin.as_mut().unwrap().flush().unwrap();
+            let mut line = String::new();
+            out.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "mapped");
+        }
+
+        let held = Servers::start_scope(&scope).unwrap().finish_summary();
+
+        for (mut p, _) in procs {
+            drop(p.stdin.take());
+            let _ = p.wait();
+        }
+
+        assert_eq!(base.accounting, "macos_rss_bounds");
+        assert_eq!(held.accounting, "macos_rss_bounds");
+        let ub_delta = held.rss_max_mb.unwrap() - base.rss_max_mb.unwrap();
+        let lb_delta = held.rss_lower_bound_mb.unwrap() - base.rss_lower_bound_mb.unwrap();
+        assert!(
+            (60.0..68.0).contains(&ub_delta),
+            "12 idle python3 sharers must report +64 ± 4 MiB upper-bound delta, got {ub_delta:.1} MiB (base={base:?}, held={held:?})"
+        );
+        assert!(
+            (60.0..68.0).contains(&lb_delta),
+            "12 idle python3 sharers must report +64 ± 4 MiB lower-bound delta, got {lb_delta:.1} MiB (base={base:?}, held={held:?})"
+        );
+        assert!(base.rss_lower_bound_mb.unwrap() <= base.rss_max_mb.unwrap());
+        assert!(held.rss_lower_bound_mb.unwrap() <= held.rss_max_mb.unwrap());
+    }
+
+    /// Live macOS proof of `forked-anon-tree.py` (idle children) AND busy PostgreSQL
+    /// `shared_buffers` shape (all children touching the same 64 MiB `MAP_SHARED | MAP_ANON`):
+    /// - With 3 idle children: upper bound (`rss_max_mb` / `footprint_peak_mb`) matches `sum`
+    ///   within 2 MiB (zero kernel-page-table undercount) and `lower_bound <= upper_bound`.
+    /// - After all 3 children touch the 64 MiB segment: `lower_bound` stays deduplicated around
+    ///   ~67–90 MiB while `upper_bound` reports the non-undercounting raw sum (~260 MiB).
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_live_forked_anon_tree_idle_and_busy_children_deduplicate_soundly() {
@@ -4698,24 +4471,32 @@ mod tests {
             .map(|&p| platform::read_current(p).unwrap())
             .collect();
         let idle_rss_sum = mib(idle_each.iter().map(|r| r.rss_bytes).sum());
+        let idle_fp_sum = mib(idle_each
+            .iter()
+            .map(|r| r.footprint_peak_bytes.unwrap())
+            .sum());
         let idle_parent_rss = mib(idle_each[0].rss_bytes);
         let idle_parent_fp = mib(idle_each[0].footprint_peak_bytes.unwrap());
 
         let idle_tree = Servers::start_scope(&ServerScope::Tree(ServerPids(vec![parent_pid])))
             .unwrap()
             .finish_summary();
-        assert_eq!(idle_tree.accounting, "macos_vm_regions_dedup");
+        assert_eq!(idle_tree.accounting, "macos_rss_bounds");
         assert_eq!(idle_tree.pids_sampled.len(), 4);
         let idle_rss = idle_tree.rss_max_mb.unwrap();
         let idle_fp = idle_tree.footprint_peak_mb.unwrap();
+        let idle_rss_lb = idle_tree.rss_lower_bound_mb.unwrap();
+        let idle_fp_lb = idle_tree.footprint_lower_bound_mb.unwrap();
         assert!(
-            idle_rss >= idle_rss_sum - 10.0 && idle_rss >= idle_parent_rss - 0.2,
-            "idle forked tree RSS undercounted: reported={idle_rss:.1} MiB vs sum={idle_rss_sum:.1} MiB (parent={idle_parent_rss:.1} MiB)"
+            (idle_rss - idle_rss_sum).abs() <= 2.0 && idle_rss >= idle_parent_rss - 0.2,
+            "idle forked tree RSS upper bound must match sum={idle_rss_sum:.1} MiB, got {idle_rss:.1} MiB"
         );
         assert!(
-            idle_fp >= idle_parent_fp - 0.2,
-            "idle forked tree footprint undercounted: reported={idle_fp:.1} MiB vs parent={idle_parent_fp:.1} MiB"
+            (idle_fp - idle_fp_sum).abs() <= 2.0 && idle_fp >= idle_parent_fp - 0.2,
+            "idle forked tree footprint upper bound must match sum={idle_fp_sum:.1} MiB, got {idle_fp:.1} MiB"
         );
+        assert!(idle_rss_lb >= idle_parent_rss - 0.2 && idle_rss_lb <= idle_rss);
+        assert!(idle_fp_lb >= idle_parent_fp - 0.2 && idle_fp_lb <= idle_fp);
 
         // Phase 2: wake all 3 children to touch every page of the 64 MiB shared anon region.
         proc.stdin.as_mut().unwrap().write_all(b"t").unwrap();
@@ -4737,16 +4518,26 @@ mod tests {
         let busy_tree = Servers::start_scope(&ServerScope::Tree(ServerPids(vec![parent_pid])))
             .unwrap()
             .finish_summary();
-        assert_eq!(busy_tree.accounting, "macos_vm_regions_dedup");
-        let busy_rss = busy_tree.rss_max_mb.unwrap();
-        let busy_fp = busy_tree.footprint_peak_mb.unwrap();
+        assert_eq!(busy_tree.accounting, "macos_rss_bounds");
+        let busy_rss_ub = busy_tree.rss_max_mb.unwrap();
+        let busy_fp_ub = busy_tree.footprint_peak_mb.unwrap();
+        let busy_rss_lb = busy_tree.rss_lower_bound_mb.unwrap();
+        let busy_fp_lb = busy_tree.footprint_lower_bound_mb.unwrap();
         assert!(
-            (63.0..95.0).contains(&busy_rss),
-            "busy 4-PID 64 MiB shared anon tree RSS must deduplicate to ~68-80 MiB (raw sum {busy_rss_sum:.1} MiB), got {busy_rss:.1} MiB"
+            busy_rss_ub >= 240.0,
+            "busy 4-PID upper bound must match raw sum (~256+ MiB), got {busy_rss_ub:.1} MiB"
         );
         assert!(
-            (63.0..90.0).contains(&busy_fp),
-            "busy 4-PID 64 MiB shared anon tree footprint must deduplicate to ~66-78 MiB, got {busy_fp:.1} MiB"
+            busy_fp_ub >= 240.0,
+            "busy 4-PID footprint upper bound must match raw sum (~256+ MiB), got {busy_fp_ub:.1} MiB"
+        );
+        assert!(
+            (63.0..95.0).contains(&busy_rss_lb) && busy_rss_lb <= busy_rss_ub,
+            "busy 4-PID 64 MiB shared anon tree RSS lower bound must deduplicate to ~68-80 MiB, got {busy_rss_lb:.1} MiB"
+        );
+        assert!(
+            (63.0..90.0).contains(&busy_fp_lb) && busy_fp_lb <= busy_fp_ub,
+            "busy 4-PID 64 MiB shared anon tree footprint lower bound must deduplicate to ~66-78 MiB, got {busy_fp_lb:.1} MiB"
         );
 
         drop(proc.stdin.take());

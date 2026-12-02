@@ -1090,6 +1090,92 @@ class SuiteTableAndBestOfAmphoraPgTest(unittest.TestCase):
         self.assertNotIn("sum", maria_line)
         self.assertIn("non-deduplicated", suite_out)
 
+    def test_macos_rss_bounds_is_labeled_as_non_dedup_sum_across_all_three_renderers(self):
+        # macOS multi-PID (`macos_rss_bounds`) reports proven upper-bound sums (never undercounting
+        # idle sharers or kernel page tables) alongside lower bounds; scoreboards must mark it
+        # `(sum)` and suppress inflated Amphora memory ratios against it.
+        k0_records = [
+            {
+                "load_before": "0.4",
+                "report": {
+                    "target": "amphora",
+                    "writers": 32,
+                    "write_events_per_s": 12000.0,
+                    "write_ms": {"p50": 1.0, "p99": 2.0, "p999": 4.0, "max": 8.0},
+                    "read_ms": {"p50": 0.2, "p99": 0.5},
+                    "search_ms": {"p50": 2.0},
+                    "rss_max_mb": 40.0,
+                    "footprint_peak_mb": 14.0,
+                    "total_rss_max_mb": 40.0,
+                    "total_footprint_peak_mb": 14.0,
+                },
+            },
+            {
+                "load_before": "0.5",
+                "report": {
+                    "target": "postgres",
+                    "writers": 32,
+                    "write_events_per_s": 4000.0,
+                    "write_ms": {"p50": 2.0, "p99": 5.0, "p999": 10.0, "max": 20.0},
+                    "read_ms": {"p50": 0.4, "p99": 1.0},
+                    "search_ms": {"p50": 4.0},
+                    "rss_max_mb": 12.0,
+                    "footprint_peak_mb": 8.0,
+                    "total_rss_max_mb": 272.0,
+                    "total_footprint_peak_mb": 266.0,
+                    "server_memory": {
+                        "server_pids_sampled": [100, 101, 102, 103],
+                        "server_rss_max_mb": 260.0,
+                        "server_footprint_peak_mb": 258.0,
+                        "server_rss_lower_bound_mb": 68.0,
+                        "server_footprint_lower_bound_mb": 67.0,
+                        "accounting": "macos_rss_bounds",
+                    },
+                },
+            },
+        ]
+        k0_path = self.write_jsonl("mac_bounds_k0.jsonl", k0_records)
+
+        table_out = self.run_script(TABLE, [k0_path])
+        pg_row = next(l for l in table_out.splitlines() if l.startswith("| postgres |"))
+        pg_cells = [c.strip() for c in pg_row.strip("|").split("|")]
+        self.assertEqual(pg_cells[10], "266.0 (sum)")
+        self.assertEqual(pg_cells[15], "")
+        self.assertIn("macos_rss_bounds", table_out)
+
+        best_out = self.run_script(BEST_OF, ["--k0", k0_path])
+        best_pg = next(l for l in best_out.splitlines() if l.startswith("| postgres |"))
+        self.assertEqual([c.strip() for c in best_pg.strip("|").split("|")][7], "266 (sum)")
+        self.assertIn("macos_rss_bounds", best_out)
+
+        suite_path = self.write_jsonl(
+            "mac_bounds_suite.jsonl",
+            [
+                suite_record(
+                    "postgres",
+                    [op_result("point_pk", 100.0)],
+                    report_extra={
+                        "rss_max_mb": 12.0,
+                        "footprint_peak_mb": 8.0,
+                        "total_rss_max_mb": 272.0,
+                        "total_footprint_peak_mb": 266.0,
+                        "server_memory": {
+                            "server_pids_sampled": [100, 101, 102, 103],
+                            "server_rss_max_mb": 260.0,
+                            "server_footprint_peak_mb": 258.0,
+                            "server_rss_lower_bound_mb": 68.0,
+                            "server_footprint_lower_bound_mb": 67.0,
+                            "accounting": "macos_rss_bounds",
+                        },
+                    },
+                ),
+            ],
+        )
+        suite_out = self.run_script(SUITE_TABLE, [suite_path])
+        pg_line = next(l for l in suite_out.splitlines() if l.startswith("- postgres:"))
+        self.assertIn("footprint 266.0 MB (sum, non-dedup)", pg_line)
+        self.assertIn("macos_rss_bounds", suite_out)
+
 
 if __name__ == "__main__":
     unittest.main()

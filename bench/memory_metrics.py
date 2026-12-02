@@ -9,7 +9,8 @@ records always select the same measure and preserve provenance:
   into RSS or substituting client-only RSS.
 - Native runs with `total_footprint_peak_mb` / `total_rss_max_mb` use those fields verbatim (an
   explicit `null` fails closed to `None`) and preserve `server_memory.accounting` so non-deduplicated
-  multi-process sums (`windows_working_set_sum`, `sum_fallback`) are explicitly labelled in tables.
+  multi-process sums (`windows_working_set_sum`, `sum_fallback`, `macos_rss_bounds`) are explicitly
+  labelled in tables.
 - Legacy pre-`total_*` runs with nested `server_memory` sum client + server only when both sides
   are present; pure embedded legacy runs fall back to client `footprint_peak_mb` / `rss_max_mb` /
   `rss_anon_max_mb`.
@@ -19,11 +20,14 @@ from typing import NamedTuple, Optional
 
 AMPHORA_BASE_TARGETS = frozenset({"amphora", "amphora-pg", "amphora-serve"})
 AMPHORA_GROUPED_TARGETS = frozenset({"amphora", "amphora-pg"})
-NON_DEDUP_ACCOUNTING = frozenset({"windows_working_set_sum", "sum_fallback"})
+NON_DEDUP_ACCOUNTING = frozenset(
+    {"windows_working_set_sum", "sum_fallback", "macos_rss_bounds"}
+)
 NON_DEDUP_FOOTNOTE = (
-    "Note: `(sum)` marks a non-deduplicated multi-process working-set/RSS sum "
-    "(shared pages counted once per process), not comparable to deduplicated Linux PSS "
-    "or macOS VM-region figures."
+    "Note: `(sum)` marks a non-deduplicated multi-process working-set/RSS sum or macOS "
+    "multi-PID upper bound (`macos_rss_bounds`, where XNU denies unentitled per-PID pmap "
+    "residency; proven lower bounds are recorded in `server_rss_lower_bound_mb` / "
+    "`server_footprint_lower_bound_mb`), not comparable to deduplicated Linux/Windows PSS."
 )
 
 

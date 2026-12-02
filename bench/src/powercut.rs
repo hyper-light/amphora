@@ -370,6 +370,7 @@ impl Target {
                 })
             }
             Target::Sqlite { path } => {
+                crate::vanilla::require_sqlite_version()?;
                 let c = rusqlite::Connection::open(path)?;
                 c.busy_handler(None)?;
                 c.pragma_update(None, "journal_mode", "WAL")?;
@@ -399,6 +400,7 @@ impl Target {
                 serde_json::json!({ "engine": "amphora", "storage": storage, "synchronous": "FULL", "journal": "WAL", "busy_handler": "none" })
             }
             Target::Sqlite { path } => {
+                crate::vanilla::require_sqlite_version()?;
                 let c = rusqlite::Connection::open(path)?;
                 let mode: String =
                     c.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;

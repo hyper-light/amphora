@@ -145,6 +145,15 @@ pub fn main() -> anyhow::Result<()> {
 
 /// The suite's SQLite database, read-only, on a connection set up as the suite's target's.
 fn open_sqlite(path: &Path, memory: Memory) -> anyhow::Result<rusqlite::Connection> {
+    open_sqlite_with_version(path, memory, rusqlite::version())
+}
+
+fn open_sqlite_with_version(
+    path: &Path,
+    memory: Memory,
+    linked_version: &str,
+) -> anyhow::Result<rusqlite::Connection> {
+    crate::vanilla::check_sqlite_version(linked_version)?;
     let c =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     crate::sqlite::configure(&c, memory, crate::suite_db::WAIT)?;
@@ -206,5 +215,15 @@ mod tests {
             let mut run = super::sqlite(c);
             assert_eq!(run("SELECT x FROM t", &[]).unwrap(), vec!["Integer(7)"]);
         }
+        let err = super::open_sqlite_with_version(&path, Memory::Defaults, "3.53.2")
+            .expect_err("query SQLite open must refuse mismatched version 3.53.2");
+        let mismatch = err
+            .downcast_ref::<crate::vanilla::SqliteVersionMismatch>()
+            .expect("must return typed SqliteVersionMismatch");
+        assert_eq!(mismatch.linked, "3.53.2");
+        assert_eq!(
+            mismatch.required,
+            crate::vanilla::REQUIRED_SQLITE_VERSION_STR
+        );
     }
 }

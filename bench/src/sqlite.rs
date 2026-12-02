@@ -76,6 +76,7 @@ pub fn configure(
     memory: Memory,
     busy_timeout: Duration,
 ) -> anyhow::Result<()> {
+    crate::vanilla::require_sqlite_version()?;
     // rusqlite's `busy_timeout` panics (`expect("too big")`, rusqlite 0.40 src/busy.rs) on a wait
     // SQLite's `int` of milliseconds can't hold.
     if i32::try_from(busy_timeout.as_millis()).is_err() {

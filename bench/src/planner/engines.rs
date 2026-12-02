@@ -558,6 +558,11 @@ pub struct Sqlite {
 
 impl Sqlite {
     pub fn open(dir: &Path, cache_kib: i64) -> anyhow::Result<Self> {
+        Self::open_with_version(dir, cache_kib, rusqlite::version())
+    }
+
+    fn open_with_version(dir: &Path, cache_kib: i64, linked_version: &str) -> anyhow::Result<Self> {
+        crate::vanilla::check_sqlite_version(linked_version)?;
         std::fs::create_dir_all(dir)?;
         let conn = rusqlite::Connection::open(dir.join("bench.db"))?;
         // A read-heavy SQLite in production maps its file and keeps temporaries in memory. The
@@ -1525,5 +1530,39 @@ mod clickhouse_tests {
             Some("CREATE TABLE aka_name (id Int64, person_id Int64, name Nullable(String), md5sum Nullable(String)) ENGINE = MergeTree ORDER BY tuple()")
         );
         assert_eq!(clickhouse_table("CREATE INDEX x ON t (a)"), None);
+    }
+
+    #[test]
+    fn planner_sqlite_open_enforces_required_sqlite_version_and_refuses_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_dir = dir.path().join("bad-planner-sqlite");
+        let err = super::Sqlite::open_with_version(&bad_dir, 2000, "3.53.2")
+            .err()
+            .expect("planner SQLite open must refuse mismatched version 3.53.2");
+        let mismatch = err
+            .downcast_ref::<crate::vanilla::SqliteVersionMismatch>()
+            .expect("must return typed SqliteVersionMismatch");
+        assert_eq!(mismatch.linked, "3.53.2");
+        assert_eq!(
+            mismatch.required,
+            crate::vanilla::REQUIRED_SQLITE_VERSION_STR
+        );
+        assert!(
+            !bad_dir.exists(),
+            "refused planner open must fail before creating DB directory"
+        );
+
+        let ok_dir = dir.path().join("ok-planner-sqlite");
+        let mut opened = super::Sqlite::open_with_version(
+            &ok_dir,
+            2000,
+            crate::vanilla::REQUIRED_SQLITE_VERSION_STR,
+        )
+        .unwrap();
+        let about = super::Target::about(&mut opened).unwrap();
+        assert_eq!(
+            about["version"].as_str(),
+            Some(crate::vanilla::REQUIRED_SQLITE_VERSION_STR)
+        );
     }
 }
