@@ -657,7 +657,8 @@ struct WaveReady {
     cohort_end: u64,
 }
 
-/// Committed progress plus wave-split flush coordination under `Sends::committed`.
+/// Committed progress plus wave-split and apply-timing flush coordination under
+/// `Sends::committed`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Committed {
     batches: u64,
@@ -667,6 +668,9 @@ struct Committed {
     timed_commits: u64,
     /// Planned wave cohort eligible for early flush without violating Decision 14 for later work.
     wave: Option<WaveReady>,
+    /// Writer's latest `ApplyTiming` snapshot, published on every commit so an idle flusher can
+    /// evaluate `apply_hides_flush` without touching `WriterWake::inbox`.
+    apply_timing: ApplyTiming,
 }
 
 impl Committed {
@@ -699,6 +703,9 @@ struct Sends {
     /// Batches settled and commits made, durable: a flush that began after them ended.
     durable: Mutex<Progress>,
     flushed: Condvar,
+    /// Last timed flush duration in nanoseconds (`0` = unmeasured, saturated at `u64::MAX`),
+    /// stored on timed flush completion and read lock-free by `apply_hides_flush`.
+    last_flush_ns: AtomicU64,
     /// Its engine's commits are durable as they end: no flusher.
     durable_as_committed: AtomicBool,
     /// The writer has stopped: the flusher flushes what is left, then stops.
@@ -774,6 +781,7 @@ impl Default for Sends {
             done: Condvar::new(),
             durable: Mutex::new(Progress::default()),
             flushed: Condvar::new(),
+            last_flush_ns: AtomicU64::new(0),
             durable_as_committed: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             disk_failed: AtomicBool::new(false),
@@ -831,7 +839,7 @@ impl Sends {
     /// `batches` more are settled, and `commits` made in all: readers and senders waiting on them
     /// look again.
     fn wake(&self, batches: u64, commits: u64) {
-        self.wake_commit(batches, commits, 0, None);
+        self.wake_commit(batches, commits, 0, None, None);
     }
 
     fn wake_commit(
@@ -840,12 +848,16 @@ impl Sends {
         commits: u64,
         timed_delta: u64,
         wave_remaining: Option<u64>,
+        apply_timing: Option<ApplyTiming>,
     ) {
         let now = {
             let mut committed = locked(&self.committed);
             committed.batches = committed.batches.saturating_add(batches);
             committed.commits = committed.commits.max(commits);
             committed.timed_commits = committed.timed_commits.saturating_add(timed_delta);
+            if let Some(timing) = apply_timing {
+                committed.apply_timing = timing;
+            }
             if let Some(remaining) = wave_remaining {
                 committed.wave = Some(WaveReady {
                     ready_batches: committed.batches,
@@ -863,6 +875,11 @@ impl Sends {
         if self.durable_as_committed.load(Ordering::Relaxed) {
             self.made_durable(now);
         }
+    }
+
+    fn record_flush_dur(&self, dur: Duration) {
+        let ns = u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX);
+        self.last_flush_ns.store(ns, Ordering::Release);
     }
 
     /// Waits until the batches of `key` handed over before now are committed (every key's: None),
@@ -1171,6 +1188,27 @@ fn notifier(sends: &Sends) {
     }
 }
 
+/// Returns whether both the committed `ready_batches` about to flush and the handed
+/// `pending_batches` about to apply have clamped predicted apply durations strictly exceeding
+/// `last_flush_ns`, satisfying the closed-form two-half double-buffering condition
+/// (`A_ready > F && A_pending > F`, zero picked constants; `0` means unmeasured).
+fn apply_hides_flush(
+    apply_timing: ApplyTiming,
+    ready_batches: usize,
+    pending_batches: usize,
+    last_flush_ns: u64,
+) -> bool {
+    if last_flush_ns == 0 || ready_batches == 0 || pending_batches == 0 {
+        return false;
+    }
+    let flush_ns = u128::from(last_flush_ns);
+    apply_timing.predict_clamped_apply(ready_batches).as_nanos() > flush_ns
+        && apply_timing
+            .predict_clamped_apply(pending_batches)
+            .as_nanos()
+            > flush_ns
+}
+
 /// A flusher: flushes what was committed as soon as there is some no flusher has begun a flush
 /// for, again and again; each flush makes durable what was committed before it began, once every
 /// flush begun before it has ended well too ([`Claims`]). With one flusher a commit waits for the
@@ -1202,7 +1240,19 @@ fn flusher<E: Engine>(
                         let wave_ready = committed.wave.is_some_and(|w| {
                             w.ready_batches > claims.batches && before <= w.cohort_end
                         });
-                        if committed.batches >= before || wave_ready || ending {
+                        let ready_batches =
+                            usize::try_from(committed.batches.saturating_sub(claims.batches))
+                                .unwrap_or(usize::MAX);
+                        let pending_batches =
+                            usize::try_from(before.saturating_sub(committed.batches))
+                                .unwrap_or(usize::MAX);
+                        let apply_hides = apply_hides_flush(
+                            committed.apply_timing,
+                            ready_batches,
+                            pending_batches,
+                            sends.last_flush_ns.load(Ordering::Acquire),
+                        );
+                        if committed.batches >= before || wave_ready || apply_hides || ending {
                             let progress = committed.progress();
                             let has_timed_commit = committed.timed_commits > claims.timed_commits;
                             claims.batches = committed.batches;
@@ -1232,6 +1282,9 @@ fn flusher<E: Engine>(
                 let flushed = flush();
                 if flushed.is_ok() {
                     let elapsed = began.elapsed();
+                    if has_timed_commit {
+                        sends.record_flush_dur(elapsed);
+                    }
                     exit_guard.end_flush(if has_timed_commit {
                         Some(elapsed)
                     } else {
@@ -1267,6 +1320,9 @@ fn flusher<E: Engine>(
                     return;
                 }
                 let elapsed = began.elapsed();
+                if has_timed_commit {
+                    sends.record_flush_dur(elapsed);
+                }
                 exit_guard.end_flush(if has_timed_commit {
                     Some(elapsed)
                 } else {
@@ -1839,6 +1895,19 @@ impl ApplyTiming {
             let est_ns = mul_div_u128(cohort.dur.as_nanos(), queued_batches, cohort.batches);
             duration_from_nanos_saturating(est_ns)
         }
+    }
+
+    /// Monotone lower-bound apply predictor for `batches`: interpolates within `[1, cohort.batches]`
+    /// and clamps `batches > cohort.batches` to `cohort.dur` so a small-cohort sample never
+    /// extrapolates OS jitter into a false early flush (zero picked constants).
+    fn predict_clamped_apply(&self, batches: usize) -> Duration {
+        if batches == 0 {
+            return Duration::ZERO;
+        }
+        let Some(cohort) = self.cohort else {
+            return self.single_dur;
+        };
+        self.predict_cohort_apply(batches.min(cohort.batches))
     }
 
     fn regime_apply_dur(&self) -> Duration {
@@ -3294,8 +3363,6 @@ fn compact_deque<T>(deque: &mut VecDeque<T>) {
 
 struct CommitOutcome {
     committed: bool,
-    batches_committed: usize,
-    apply_dur: Option<Duration>,
     restart_refused: bool,
 }
 
@@ -3317,24 +3384,26 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
     };
     let commit = |engine: &mut E,
                   turn: &mut ActiveTurn<E>,
-                  commits: &mut u64,
+                  state: &mut WriterState,
                   record_timing: bool,
                   wave_remaining: Option<u64>,
                   service_restart: bool|
      -> CommitOutcome {
         if turn.batches.is_empty() {
+            if wave_remaining.is_none() {
+                state.apply_timing.finish_in_flight();
+            }
             return CommitOutcome {
                 committed: false,
-                batches_committed: 0,
-                apply_dur: None,
                 restart_refused: false,
             };
         }
         let apply_began = Instant::now();
-        let commits_before = *commits;
+        let commits_before = state.commits;
         let mut batches_committed = 0usize;
         let mut restart_elapsed = Duration::ZERO;
         let mut restart_refused = false;
+        let mut timing_updated = false;
         // A commit made: counted, its watchers told; its number, for its batches' fates.
         let made = |commits: &mut u64, written: usize, began: Instant| {
             *commits = commits.saturating_add(1).min(DISK_FAILED.saturating_sub(1));
@@ -3343,11 +3412,12 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
             *commits
         };
         let publish_prefix = |turn: &mut ActiveTurn<E>,
+                              state: &mut WriterState,
                               count: usize,
                               publish_state: PublishState,
-                              commits_now: u64,
-                              committed_delta: u64,
-                              timed_delta: u64| {
+                              batches_committed: usize,
+                              restart_elapsed: Duration|
+         -> bool {
             let take = count.min(turn.batches.len());
             let prefix_rows = turn
                 .batches
@@ -3399,30 +3469,54 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                     turn.ends.shrink_to(turn.batches.len());
                 }
             }
+            let committed_delta = state.commits.saturating_sub(commits_before);
+            let timed_delta = match publish_state {
+                PublishState::Committed(_) => u64::from(record_timing),
+                PublishState::Failed => 0,
+            };
             let turn_wave_remaining = if finished_turn && committed_delta > 0 {
                 wave_remaining
             } else {
                 None
             };
-            env.sends
-                .wake_commit(settled_count, commits_now, timed_delta, turn_wave_remaining);
-        };
-        let mut try_mid_turn_restart = |engine: &mut E| {
-            if !service_restart {
-                return;
-            }
-            let began = Instant::now();
-            match env.readers.restart_if_requested(|| engine.restart_log()) {
-                RestartOutcome::NotRun => {}
-                RestartOutcome::Done => {
-                    restart_elapsed = restart_elapsed.saturating_add(began.elapsed());
-                }
-                RestartOutcome::Refused => {
-                    restart_elapsed = restart_elapsed.saturating_add(began.elapsed());
-                    restart_refused = true;
+            if finished_turn {
+                let committed = committed_delta > 0 && batches_committed > 0;
+                let continues_cohort = committed && wave_remaining.is_some();
+                if committed && record_timing {
+                    let dur = apply_began.elapsed().saturating_sub(restart_elapsed);
+                    state
+                        .apply_timing
+                        .record_turn(batches_committed, dur, continues_cohort);
+                } else if !continues_cohort {
+                    state.apply_timing.finish_in_flight();
                 }
             }
+            env.sends.wake_commit(
+                settled_count,
+                state.commits,
+                timed_delta,
+                turn_wave_remaining,
+                Some(state.apply_timing),
+            );
+            finished_turn
         };
+        let try_mid_turn_restart =
+            |engine: &mut E, restart_elapsed: &mut Duration, restart_refused: &mut bool| {
+                if !service_restart {
+                    return;
+                }
+                let began = Instant::now();
+                match env.readers.restart_if_requested(|| engine.restart_log()) {
+                    RestartOutcome::NotRun => {}
+                    RestartOutcome::Done => {
+                        *restart_elapsed = restart_elapsed.saturating_add(began.elapsed());
+                    }
+                    RestartOutcome::Refused => {
+                        *restart_elapsed = restart_elapsed.saturating_add(began.elapsed());
+                        *restart_refused = true;
+                    }
+                }
+            };
 
         // The batches in as few commits as the engine takes them in (decision 23): `turn.pending`
         // starts at `turn.batches.front()`. After any strict partial acceptance `n < offer`, bound
@@ -3451,23 +3545,25 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                 Ok((n, written)) => {
                     let n = n.min(offer);
                     if n > 0 {
-                        let commit = made(commits, written, began);
+                        let commit = made(&mut state.commits, written, began);
                         batches_committed = batches_committed.saturating_add(n);
                         if n < offer || offer_limit.is_some() {
                             offer_limit = Some(n.saturating_mul(2).max(1));
                         }
-                        let committed_delta = commits.saturating_sub(commits_before);
-                        let timed_delta = u64::from(record_timing);
-                        publish_prefix(
+                        timing_updated |= publish_prefix(
                             turn,
+                            state,
                             n,
                             PublishState::Committed(commit),
-                            *commits,
-                            committed_delta,
-                            timed_delta,
+                            batches_committed,
+                            restart_elapsed,
                         );
                         if !turn.batches.is_empty() {
-                            try_mid_turn_restart(engine);
+                            try_mid_turn_restart(
+                                engine,
+                                &mut restart_elapsed,
+                                &mut restart_refused,
+                            );
                         }
                         continue;
                     }
@@ -3478,7 +3574,7 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
             tracing::warn!(target: "amphora.store", event = "commit_failed", error = %format!("{failure:#}"), batches = offer, "a commit failed; its batches are tried one by one");
             // The failed offer rolled back cleanly; service any newly requested restart before
             // starting single-batch fallback.
-            try_mid_turn_restart(engine);
+            try_mid_turn_restart(engine, &mut restart_elapsed, &mut restart_refused);
             // Each batch in the failed offer alone: one that can't be committed takes no other
             // with it, and any unoffered suffix returns to `apply_batches`.
             for _ in 0..offer {
@@ -3491,42 +3587,48 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                     .get(..batch_rows)
                     .unwrap_or_default();
                 let began = Instant::now();
-                let (publish_state, timed_delta) = match engine.apply(rows) {
+                let publish_state = match engine.apply(rows) {
                     Ok(written) => {
-                        let commit = made(commits, written, began);
+                        let commit = made(&mut state.commits, written, began);
                         batches_committed = batches_committed.saturating_add(1);
-                        (PublishState::Committed(commit), u64::from(record_timing))
+                        PublishState::Committed(commit)
                     }
                     Err(e) => {
                         let failed = env.meter.failed();
                         if failed.is_power_of_two() {
                             tracing::warn!(target: "amphora.store", event = "batch_failed", error = %format!("{e:#}"), failed, "a batch couldn't be committed; its sender is told");
                         }
-                        (PublishState::Failed, 0)
+                        PublishState::Failed
                     }
                 };
-                let committed_delta = commits.saturating_sub(commits_before);
-                publish_prefix(
+                timing_updated |= publish_prefix(
                     turn,
+                    state,
                     1,
                     publish_state,
-                    *commits,
-                    committed_delta,
-                    timed_delta,
+                    batches_committed,
+                    restart_elapsed,
                 );
                 if !turn.batches.is_empty() {
-                    try_mid_turn_restart(engine);
+                    try_mid_turn_restart(engine, &mut restart_elapsed, &mut restart_refused);
                 }
             }
         }
-        let committed_delta = commits.saturating_sub(commits_before);
+        let committed_delta = state.commits.saturating_sub(commits_before);
         let committed = committed_delta > 0 && batches_committed > 0;
-        let apply_dur = (committed && record_timing)
-            .then(|| apply_began.elapsed().saturating_sub(restart_elapsed));
+        if !timing_updated {
+            let continues_cohort = committed && wave_remaining.is_some();
+            if committed && record_timing {
+                let dur = apply_began.elapsed().saturating_sub(restart_elapsed);
+                state
+                    .apply_timing
+                    .record_turn(batches_committed, dur, continues_cohort);
+            } else if !continues_cohort {
+                state.apply_timing.finish_in_flight();
+            }
+        }
         CommitOutcome {
             committed,
-            batches_committed,
-            apply_dur,
             restart_refused,
         }
     };
@@ -3544,28 +3646,17 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                 let outcome = commit(
                     &mut engine,
                     &mut guard.turn,
-                    &mut state.commits,
+                    &mut state,
                     record_timing,
                     wave_remaining,
                     true,
                 );
-                let next_wave_plan = if outcome.committed {
+                state.committed_budget_gen = budget_gen;
+                state.wave_plan = if outcome.committed {
                     next_plan
                 } else {
                     WavePlan::Idle
                 };
-                let continues_cohort = matches!(next_wave_plan, WavePlan::Overlap { .. });
-                if let Some(dur) = outcome.apply_dur {
-                    state.apply_timing.record_turn(
-                        outcome.batches_committed,
-                        dur,
-                        continues_cohort,
-                    );
-                } else if !continues_cohort {
-                    state.apply_timing.finish_in_flight();
-                }
-                state.committed_budget_gen = budget_gen;
-                state.wave_plan = next_wave_plan;
                 if !outcome.restart_refused {
                     let _ = env.readers.restart_if_asked(|| engine.restart_log());
                 }
@@ -3579,18 +3670,11 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                 let outcome = commit(
                     &mut engine,
                     &mut guard.turn,
-                    &mut state.commits,
+                    &mut state,
                     commit_record_timing,
                     None,
                     true,
                 );
-                if let Some(dur) = outcome.apply_dur {
-                    state
-                        .apply_timing
-                        .record_turn(outcome.batches_committed, dur, false);
-                } else {
-                    state.apply_timing.finish_in_flight();
-                }
                 if let Some(budget_gen) = commit_budget_gen {
                     state.committed_budget_gen = budget_gen;
                 }
@@ -3609,14 +3693,7 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
                 let _ = env.readers.restart_if_asked(|| engine.restart_log());
             }
             WriterTurn::Disconnected => {
-                let _ = commit(
-                    &mut engine,
-                    &mut guard.turn,
-                    &mut state.commits,
-                    false,
-                    None,
-                    false,
-                );
+                let _ = commit(&mut engine, &mut guard.turn, &mut state, false, None, false);
                 env.readers.release();
                 guard.stop_now();
                 return;
@@ -3636,14 +3713,7 @@ fn writer<E: Engine>(mut engine: E, env: WriterEnv<E>) {
         });
         if let Err(e) = upkeep_result {
             tracing::error!(target: "amphora.store", event = "upkeep_failed", error = %format!("{e:#}"), "the engine's upkeep failed; the store stops");
-            let _ = commit(
-                &mut engine,
-                &mut guard.turn,
-                &mut state.commits,
-                false,
-                None,
-                false,
-            );
+            let _ = commit(&mut engine, &mut guard.turn, &mut state, false, None, false);
             env.readers.release();
             guard.stop_now();
             return;
@@ -7106,5 +7176,1133 @@ mod tests {
         assert_eq!(big_exact.predict_cohort_apply(usize::MAX), Duration::MAX);
         big_exact.record_turn(1, Duration::from_secs(1), false);
         assert_eq!(big_exact.predict_cohort_apply(usize::MAX), Duration::MAX);
+    }
+
+    fn r2_park_for(dur: Duration) {
+        let began = Instant::now();
+        while began.elapsed() < dur {
+            let left = dur.saturating_sub(began.elapsed());
+            std::thread::park_timeout(left.min(Duration::from_millis(1)));
+        }
+    }
+
+    /// AC-T1.1.1 (R2, `no-picked-constants`, Decision 14): in an apply-bound 2-wave cohort
+    /// (`apply > flush`), once Wave 1 settles and Wave-1 clients resubmit Wave 3 (`X` batches)
+    /// while Wave 2 is applying, Wave 2's flush MUST begin and make Wave 2 durable immediately
+    /// while Wave 3's `X` is STILL held in `apply`, because both `predict_clamped_apply(ready)`
+    /// and `predict_clamped_apply(pending)` strictly exceed `last_flush_ns`. Verified on both
+    /// `Flusher::Plain` and `Flusher::Settled`.
+    #[test]
+    fn r2_unit_apply_bound_wave2_early_flushes_when_pending_apply_hides_flush() {
+        for use_settled in [false, true] {
+            struct ApplyBoundR2Engine {
+                use_settled: bool,
+                sizes: Arc<Mutex<Vec<usize>>>,
+                last_flush: Arc<Mutex<Duration>>,
+                flushes_began: Arc<std::sync::atomic::AtomicUsize>,
+                wave2_entered: mpsc::Sender<()>,
+                wave2_go: mpsc::Receiver<()>,
+                wave3_entered: mpsc::Sender<()>,
+                wave3_go: mpsc::Receiver<()>,
+            }
+            impl Engine for ApplyBoundR2Engine {
+                type Row = String;
+                type Reader = ();
+
+                fn key(row: &String) -> &str {
+                    row.as_str()
+                }
+                fn row_bytes(_: &String) -> usize {
+                    0
+                }
+                fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                    let is_wave2 = rows.iter().any(|r| r == "c2");
+                    let is_wave3 = rows.iter().any(|r| r == "x0");
+                    if is_wave2 {
+                        self.wave2_entered.send(()).unwrap();
+                        self.wave2_go.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    if is_wave3 {
+                        self.wave3_entered.send(()).unwrap();
+                        self.wave3_go.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    if !is_wave3 {
+                        let flush_ref = *self.last_flush.lock().unwrap();
+                        let per_batch = flush_ref.saturating_mul(3).max(Duration::from_millis(15));
+                        let count = u32::try_from(rows.len()).unwrap();
+                        r2_park_for(per_batch.saturating_mul(count));
+                    }
+                    self.sizes.lock().unwrap().push(rows.len());
+                    Ok(rows.len())
+                }
+                fn flusher(&self) -> Option<Flush> {
+                    if self.use_settled {
+                        return None;
+                    }
+                    let last_flush = Arc::clone(&self.last_flush);
+                    let flushes_began = Arc::clone(&self.flushes_began);
+                    Some(Box::new(move || {
+                        flushes_began.fetch_add(1, Ordering::AcqRel);
+                        let began = Instant::now();
+                        r2_park_for(Duration::from_millis(3));
+                        *last_flush.lock().unwrap() = began.elapsed();
+                        Ok(())
+                    }))
+                }
+                fn settled_flusher(&self) -> Option<SettledFlush> {
+                    if !self.use_settled {
+                        return None;
+                    }
+                    let last_flush = Arc::clone(&self.last_flush);
+                    let flushes_began = Arc::clone(&self.flushes_began);
+                    Some(Box::new(move |settle| {
+                        flushes_began.fetch_add(1, Ordering::AcqRel);
+                        let began = Instant::now();
+                        r2_park_for(Duration::from_millis(3));
+                        *last_flush.lock().unwrap() = began.elapsed();
+                        settle(Ok(()));
+                        Ok(())
+                    }))
+                }
+            }
+
+            let far = Instant::now() + Duration::from_secs(10);
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let last_flush = Arc::new(Mutex::new(Duration::ZERO));
+            let flushes_began = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (w2_entered_tx, w2_entered_rx) = mpsc::channel();
+            let (w2_go_tx, w2_go_rx) = mpsc::channel();
+            let (w3_entered_tx, w3_entered_rx) = mpsc::channel();
+            let (w3_go_tx, w3_go_rx) = mpsc::channel();
+
+            let store = Store::start(
+                ApplyBoundR2Engine {
+                    use_settled,
+                    sizes: Arc::clone(&sizes),
+                    last_flush: Arc::clone(&last_flush),
+                    flushes_began: Arc::clone(&flushes_began),
+                    wave2_entered: w2_entered_tx,
+                    wave2_go: w2_go_rx,
+                    wave3_entered: w3_entered_tx,
+                    wave3_go: w3_go_rx,
+                },
+                Config {
+                    flushers: 1,
+                    ..Config::default()
+                },
+            )
+            .unwrap();
+
+            // Warmup: 4-batch cohort (~60 ms apply >> ~3 ms flush) establishes apply-bound cohort.
+            let (held_tx, held_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let busy = store.clone();
+            let hold = std::thread::spawn(move || {
+                busy.run(far, move |_| {
+                    held_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut warmup_last = None;
+            for i in 0..4 {
+                warmup_last = Some(store.put(vec![format!("w{i}")]).unwrap());
+            }
+            go_tx.send(()).unwrap();
+            hold.join().unwrap().unwrap();
+            store.durable(warmup_last.as_ref().unwrap(), far).unwrap();
+            while store.counters().flushes < 1 {
+                std::thread::yield_now();
+            }
+
+            // Enqueue 4-batch cohort `[c0, c1, c2, c3]` while writer is held -> splits `[2, 2]`.
+            let (held_tx, held_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let busy = store.clone();
+            let hold = std::thread::spawn(move || {
+                busy.run(far, move |_| {
+                    held_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let _w1_a = store.put(vec!["c0".to_owned()]).unwrap();
+            let w1_b = store.put(vec!["c1".to_owned()]).unwrap();
+            let _w2_a = store.put(vec!["c2".to_owned()]).unwrap();
+            let w2_b = store.put(vec!["c3".to_owned()]).unwrap();
+            go_tx.send(()).unwrap();
+            hold.join().unwrap().unwrap();
+
+            // Wave 1 commits and starts Flush #2 while Wave 2 pauses in `apply`.
+            w2_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            store.durable(&w1_b, far).unwrap();
+            while store.counters().flushes < 2 {
+                std::thread::yield_now();
+            }
+
+            // Wave-1 clients resubmit Wave 3 (`X = 2` batches) before Wave 2 commits.
+            let _x0 = store.put(vec!["x0".to_owned()]).unwrap();
+            let x1 = store.put(vec!["x1".to_owned()]).unwrap();
+
+            // Release Wave 2; wait until Wave 3 is held in `apply`.
+            w2_go_tx.send(()).unwrap();
+            w3_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // Wave 2 MUST flush early and become durable while Wave 3 is STILL held in `apply`.
+            let w2_while_w3_held =
+                store.durable(&w2_b, Instant::now() + Duration::from_millis(500));
+            let flushes_while_w3_held = flushes_began.load(Ordering::Acquire);
+            let sizes_while_w3_held = sizes.lock().unwrap().clone();
+
+            // Release Wave 3 before asserting so worker threads always exit cleanly on failure.
+            w3_go_tx.send(()).unwrap();
+            store.durable(&x1, far).unwrap();
+            store.sync(far).unwrap();
+
+            assert_eq!(
+                sizes_while_w3_held,
+                vec![4, 2, 2],
+                "expected warmup [4] + 2-wave cohort [2, 2] before Wave 3 held (use_settled={use_settled})"
+            );
+            assert_eq!(
+                w2_while_w3_held,
+                Ok(()),
+                "Wave 2 must flush early while Wave 3 is held in apply when predict_clamped_apply(ready) > F && predict_clamped_apply(pending) > F (use_settled={use_settled})"
+            );
+            assert!(
+                flushes_while_w3_held >= 3,
+                "Flush #3 for Wave 2 must have begun while Wave 3 was still held (got {flushes_while_w3_held}, use_settled={use_settled})"
+            );
+            assert_eq!(sizes.lock().unwrap().iter().sum::<usize>(), 10);
+        }
+    }
+
+    /// AC-T1.1.1 (R2, `no-picked-constants`, Decision 14): under fsync-bound timing
+    /// (`flush_dur > predicted_apply(X)`), the same resubmission sequence with `X` held in `apply`
+    /// MUST preserve Decision 14's `before` fence: Wave 2 does NOT flush early while `X` is held,
+    /// and total flush count after releasing `X` stays unchanged (one combined flush for Wave 2 + X).
+    #[test]
+    fn r2_unit_fsync_bound_preserves_decision_14_fence_and_flush_count() {
+        struct FsyncBoundR2Engine {
+            sizes: Arc<Mutex<Vec<usize>>>,
+            flushes_began: Arc<std::sync::atomic::AtomicUsize>,
+            flush2_began: Mutex<Option<mpsc::Sender<()>>>,
+            flush2_go: Mutex<Option<mpsc::Receiver<()>>>,
+            wave2_entered: mpsc::Sender<()>,
+            wave2_go: mpsc::Receiver<()>,
+            wave3_entered: mpsc::Sender<()>,
+            wave3_go: mpsc::Receiver<()>,
+        }
+        impl Engine for FsyncBoundR2Engine {
+            type Row = String;
+            type Reader = ();
+
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(_: &String) -> usize {
+                0
+            }
+            fn flush_concurrency(&self) -> usize {
+                2
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                let began = Instant::now();
+                if rows.iter().any(|r| r == "c2") {
+                    self.wave2_entered.send(()).unwrap();
+                    self.wave2_go.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                if rows.iter().any(|r| r == "x0") {
+                    self.wave3_entered.send(()).unwrap();
+                    self.wave3_go.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                while began.elapsed().is_zero() {
+                    std::hint::spin_loop();
+                }
+                self.sizes.lock().unwrap().push(rows.len());
+                Ok(rows.len())
+            }
+            fn flusher(&self) -> Option<Flush> {
+                let flushes_began = Arc::clone(&self.flushes_began);
+                let flush2_began = self.flush2_began.lock().unwrap().take();
+                let flush2_go = self.flush2_go.lock().unwrap().take();
+                let flush2_began = Arc::new(Mutex::new(flush2_began));
+                let flush2_go = Arc::new(Mutex::new(flush2_go));
+                Some(Box::new(move || {
+                    let idx = flushes_began.fetch_add(1, Ordering::AcqRel) + 1;
+                    let began = Instant::now();
+                    if idx == 1 {
+                        r2_park_for(Duration::from_millis(80));
+                    } else if idx == 2 {
+                        if let Some(tx) = flush2_began.lock().unwrap().take() {
+                            tx.send(()).unwrap();
+                        }
+                        if let Some(rx) = flush2_go.lock().unwrap().take() {
+                            rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                        }
+                        let left = Duration::from_millis(80).saturating_sub(began.elapsed());
+                        if !left.is_zero() {
+                            r2_park_for(left);
+                        }
+                    } else {
+                        r2_park_for(Duration::from_millis(5));
+                    }
+                    Ok(())
+                }))
+            }
+        }
+
+        let far = Instant::now() + Duration::from_secs(10);
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let flushes_began = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (f2_began_tx, f2_began_rx) = mpsc::channel();
+        let (f2_go_tx, f2_go_rx) = mpsc::channel();
+        let (w2_entered_tx, w2_entered_rx) = mpsc::channel();
+        let (w2_go_tx, w2_go_rx) = mpsc::channel();
+        let (w3_entered_tx, w3_entered_rx) = mpsc::channel();
+        let (w3_go_tx, w3_go_rx) = mpsc::channel();
+
+        let store = Store::start(
+            FsyncBoundR2Engine {
+                sizes: Arc::clone(&sizes),
+                flushes_began: Arc::clone(&flushes_began),
+                flush2_began: Mutex::new(Some(f2_began_tx)),
+                flush2_go: Mutex::new(Some(f2_go_rx)),
+                wave2_entered: w2_entered_tx,
+                wave2_go: w2_go_rx,
+                wave3_entered: w3_entered_tx,
+                wave3_go: w3_go_rx,
+            },
+            Config {
+                flushers: 2,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        // Warmup establishes fsync-bound timing (`flush ~80 ms >> apply < 1 ms`).
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let busy = store.clone();
+        let hold = std::thread::spawn(move || {
+            busy.run(far, move |_| {
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut warmup_last = None;
+        for i in 0..4 {
+            warmup_last = Some(store.put(vec![format!("w{i}")]).unwrap());
+        }
+        go_tx.send(()).unwrap();
+        hold.join().unwrap().unwrap();
+        store.durable(warmup_last.as_ref().unwrap(), far).unwrap();
+        while store.counters().flushes < 1 {
+            std::thread::yield_now();
+        }
+
+        // Enqueue 4-batch cohort `[c0, c1, c2, c3]` -> 2-slot fsync-bound splits `[2, 2]`.
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let busy = store.clone();
+        let hold = std::thread::spawn(move || {
+            busy.run(far, move |_| {
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _w1_a = store.put(vec!["c0".to_owned()]).unwrap();
+        let w1_b = store.put(vec!["c1".to_owned()]).unwrap();
+        let _w2_a = store.put(vec!["c2".to_owned()]).unwrap();
+        let w2_b = store.put(vec!["c3".to_owned()]).unwrap();
+        go_tx.send(()).unwrap();
+        hold.join().unwrap().unwrap();
+
+        // Wait until Flush #2 has claimed Wave 1 and Wave 2 is paused in `apply`.
+        f2_began_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        w2_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Resubmit Wave 3 (`X = 2` batches) before Wave 2 commits, then release Wave 2 immediately
+        // so Wave 2's measured apply stays << 80 ms flush duration.
+        let _x0 = store.put(vec!["x0".to_owned()]).unwrap();
+        let x1 = store.put(vec!["x1".to_owned()]).unwrap();
+        w2_go_tx.send(()).unwrap();
+        w3_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Let Flush #2 finish (`>= 80 ms`) so Wave 1 is durable and both flushers are idle.
+        f2_go_tx.send(()).unwrap();
+        store.durable(&w1_b, far).unwrap();
+        while store.counters().flushes < 2 {
+            std::thread::yield_now();
+        }
+
+        // Decision 14 must hold: Wave 2 must NOT flush early while `X` is held in `apply`.
+        let w2_while_x_held = store.durable(&w2_b, Instant::now() + Duration::from_millis(120));
+        let flushes_while_x_held = flushes_began.load(Ordering::Acquire);
+
+        // Release Wave 3 before asserting so all threads finish cleanly.
+        w3_go_tx.send(()).unwrap();
+        store.durable(&w2_b, far).unwrap();
+        store.durable(&x1, far).unwrap();
+        store.sync(far).unwrap();
+
+        assert_eq!(
+            w2_while_x_held,
+            Err(Refused::Timeout),
+            "fsync-bound Wave 2 must honor Decision 14 fence while X is held in apply"
+        );
+        assert_eq!(
+            flushes_while_x_held, 2,
+            "no extra flush may start while fsync-bound X is held in apply"
+        );
+        assert_eq!(
+            flushes_began.load(Ordering::Acquire),
+            3,
+            "releasing X must coalesce Wave 2 and X into one single Flush #3 (total 3)"
+        );
+        assert_eq!(store.counters().flushes, 3);
+        assert_eq!(*sizes.lock().unwrap(), vec![4, 2, 2, 2]);
+    }
+
+    /// AC-T1.1.1 (R2, `no-picked-constants`, Decision 14): in an apply-bound cohort regime
+    /// (`cohort(4) > F`, `single_dur < F`), when only 1 stray batch `X` arrives and is held in
+    /// `apply` after Wave 2 commits, `predict_clamped_apply(1) == single_dur <= F` MUST preserve
+    /// Decision 14 coalescing (no unhidden early flush for Wave 2). Also checks `apply_hides_flush`
+    /// boundary conditions.
+    #[test]
+    fn r2_unit_single_stray_batch_below_flush_dur_still_coalesces() {
+        struct StrayBatchR2Engine {
+            sizes: Arc<Mutex<Vec<usize>>>,
+            flush_target: Arc<Mutex<Duration>>,
+            flushes_began: Arc<std::sync::atomic::AtomicUsize>,
+            wave2_entered: mpsc::Sender<()>,
+            wave2_go: mpsc::Receiver<()>,
+            stray_entered: mpsc::Sender<()>,
+            stray_go: mpsc::Receiver<()>,
+        }
+        impl Engine for StrayBatchR2Engine {
+            type Row = String;
+            type Reader = ();
+
+            fn key(row: &String) -> &str {
+                row.as_str()
+            }
+            fn row_bytes(_: &String) -> usize {
+                0
+            }
+            fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                if rows == ["s0"] {
+                    let began = Instant::now();
+                    r2_park_for(Duration::from_millis(5));
+                    let single_dur = began.elapsed();
+                    *self.flush_target.lock().unwrap() =
+                        single_dur.saturating_mul(3).max(Duration::from_millis(25));
+                } else if rows.iter().any(|r| r == "c2") {
+                    self.wave2_entered.send(()).unwrap();
+                    self.wave2_go.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let f = *self.flush_target.lock().unwrap();
+                    r2_park_for(f);
+                } else if rows.iter().any(|r| r == "stray") {
+                    self.stray_entered.send(()).unwrap();
+                    self.stray_go.recv_timeout(Duration::from_secs(10)).unwrap();
+                } else {
+                    // 4-batch warmup takes ~2*F (> F); 2-batch Wave 1 takes ~F.
+                    let f = *self.flush_target.lock().unwrap();
+                    let half_f = f.checked_div(2).unwrap_or(f);
+                    let count = u32::try_from(rows.len()).unwrap();
+                    r2_park_for(half_f.saturating_mul(count));
+                }
+                self.sizes.lock().unwrap().push(rows.len());
+                Ok(rows.len())
+            }
+            fn flusher(&self) -> Option<Flush> {
+                let flush_target = Arc::clone(&self.flush_target);
+                let flushes_began = Arc::clone(&self.flushes_began);
+                Some(Box::new(move || {
+                    flushes_began.fetch_add(1, Ordering::AcqRel);
+                    let f = *flush_target.lock().unwrap();
+                    r2_park_for(f);
+                    Ok(())
+                }))
+            }
+        }
+
+        let far = Instant::now() + Duration::from_secs(10);
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let flush_target = Arc::new(Mutex::new(Duration::from_millis(25)));
+        let flushes_began = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (w2_entered_tx, w2_entered_rx) = mpsc::channel();
+        let (w2_go_tx, w2_go_rx) = mpsc::channel();
+        let (stray_entered_tx, stray_entered_rx) = mpsc::channel();
+        let (stray_go_tx, stray_go_rx) = mpsc::channel();
+
+        let store = Store::start(
+            StrayBatchR2Engine {
+                sizes: Arc::clone(&sizes),
+                flush_target: Arc::clone(&flush_target),
+                flushes_began: Arc::clone(&flushes_began),
+                wave2_entered: w2_entered_tx,
+                wave2_go: w2_go_rx,
+                stray_entered: stray_entered_tx,
+                stray_go: stray_go_rx,
+            },
+            Config {
+                flushers: 1,
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        // Warmup 1: single batch establishes `single_dur <= F / 3 < F`.
+        let s0 = store.put(vec!["s0".to_owned()]).unwrap();
+        store.durable(&s0, far).unwrap();
+        while store.counters().flushes < 1 {
+            std::thread::yield_now();
+        }
+
+        // Warmup 2: 4-batch cohort establishes `cohort(4) ~ 2*F > F` while keeping `single_dur < F`.
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let busy = store.clone();
+        let hold = std::thread::spawn(move || {
+            busy.run(far, move |_| {
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut w_last = None;
+        for i in 0..4 {
+            w_last = Some(store.put(vec![format!("w{i}")]).unwrap());
+        }
+        go_tx.send(()).unwrap();
+        hold.join().unwrap().unwrap();
+        store.durable(w_last.as_ref().unwrap(), far).unwrap();
+        while store.counters().flushes < 2 {
+            std::thread::yield_now();
+        }
+
+        // Enqueue 4-batch cohort `[c0, c1, c2, c3]` -> splits `[2, 2]`.
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let busy = store.clone();
+        let hold = std::thread::spawn(move || {
+            busy.run(far, move |_| {
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            })
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _w1_a = store.put(vec!["c0".to_owned()]).unwrap();
+        let w1_b = store.put(vec!["c1".to_owned()]).unwrap();
+        let _w2_a = store.put(vec!["c2".to_owned()]).unwrap();
+        let w2_b = store.put(vec!["c3".to_owned()]).unwrap();
+        go_tx.send(()).unwrap();
+        hold.join().unwrap().unwrap();
+
+        // Wait for Wave 2 to enter `apply` and Wave 1's Flush #3 to settle.
+        w2_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        store.durable(&w1_b, far).unwrap();
+        while store.counters().flushes < 3 {
+            std::thread::yield_now();
+        }
+
+        // Submit ONLY 1 stray batch (`pending_batches == 1`, `predict_clamped_apply(1) <= F`).
+        let stray = store.put(vec!["stray".to_owned()]).unwrap();
+        w2_go_tx.send(()).unwrap();
+        stray_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        // Wave 2 MUST NOT fire an unhidden early flush while the single stray batch is held.
+        let w2_while_stray_held = store.durable(&w2_b, Instant::now() + Duration::from_millis(120));
+        let flushes_while_stray_held = flushes_began.load(Ordering::Acquire);
+
+        stray_go_tx.send(()).unwrap();
+        store.durable(&w2_b, far).unwrap();
+        store.durable(&stray, far).unwrap();
+        store.sync(far).unwrap();
+
+        assert_eq!(
+            w2_while_stray_held,
+            Err(Refused::Timeout),
+            "single stray batch with predict_clamped_apply(1) <= F must keep Decision 14 coalescing intact"
+        );
+        assert_eq!(
+            flushes_while_stray_held, 3,
+            "no unhidden early flush may start while the single stray batch is held"
+        );
+        assert_eq!(
+            flushes_began.load(Ordering::Acquire),
+            4,
+            "Wave 2 and the single stray batch must coalesce into Flush #4 (total 4)"
+        );
+        assert_eq!(*sizes.lock().unwrap(), vec![1, 4, 2, 2, 1]);
+
+        // Direct boundary checks on `apply_hides_flush` (zero picked constants).
+        let ms = Duration::from_millis;
+        let f_ns = 5_000_000u64; // 5 ms
+
+        // Unmeasured apply or unmeasured flush or 0 ready/pending always return false.
+        let cold = ApplyTiming::default();
+        assert!(!apply_hides_flush(cold, 8, 8, f_ns));
+        assert!(!apply_hides_flush(cold, 0, 8, f_ns));
+        assert!(!apply_hides_flush(cold, 8, 0, f_ns));
+        assert!(!apply_hides_flush(cold, 8, 8, 0));
+
+        // Exact tie `predicted == F` -> false; `predicted == F + 1 ns` -> true.
+        let mut tie = ApplyTiming::default();
+        tie.record_turn(1, Duration::from_nanos(f_ns), false);
+        assert!(!apply_hides_flush(tie, 1, 1, 0));
+        assert!(!apply_hides_flush(tie, 0, 1, f_ns));
+        assert!(!apply_hides_flush(tie, 1, 0, f_ns));
+        assert!(!apply_hides_flush(tie, 1, 1, f_ns));
+        assert!(apply_hides_flush(tie, 1, 1, f_ns - 1));
+        tie.record_turn(1, Duration::from_nanos(f_ns + 1), false);
+        assert!(apply_hides_flush(tie, 1, 1, f_ns));
+
+        // Only `single_dur` measured (`cohort == None`, `1 ms < 5 ms`): never extrapolates.
+        let mut single_only = ApplyTiming::default();
+        single_only.record_turn(1, ms(1), false);
+        assert!(!apply_hides_flush(single_only, 16, 16, f_ns));
+
+        // Apply-bound cohort (`cohort(16) = 20 ms > 5 ms`, `single_dur = 1 ms < 5 ms`):
+        // stray 1-batch (`1 ms`) and 4-batch (`4.8 ms`) stay false on either half;
+        // 5-batch (`6.066 ms`) and 8-batch (`9.866 ms`) on both halves return true.
+        let mut linear = ApplyTiming::default();
+        linear.record_turn(1, ms(1), false);
+        linear.record_turn(16, ms(20), false);
+        assert!(!apply_hides_flush(linear, 0, 8, f_ns));
+        assert!(!apply_hides_flush(linear, 8, 0, f_ns));
+        assert!(!apply_hides_flush(linear, 8, 8, 0));
+        assert!(!apply_hides_flush(linear, 8, 1, f_ns));
+        assert!(!apply_hides_flush(linear, 1, 8, f_ns));
+        assert!(!apply_hides_flush(linear, 8, 4, f_ns));
+        assert!(!apply_hides_flush(linear, 4, 8, f_ns));
+        assert!(apply_hides_flush(linear, 5, 5, f_ns));
+        assert!(apply_hides_flush(linear, 8, 8, f_ns));
+
+        // Saturation / `Duration::MAX` safety.
+        let mut big = ApplyTiming::default();
+        big.record_turn(1, Duration::from_nanos(1), false);
+        big.record_turn(4, Duration::MAX, false);
+        assert!(apply_hides_flush(big, usize::MAX, usize::MAX, u64::MAX));
+    }
+
+    /// AC-T1.1.1 (R2 R2, `no-picked-constants`, Decision 14): a small 2-batch cohort blip whose
+    /// measured duration is below `last_flush_ns` MUST NOT linearly extrapolate OS jitter into a
+    /// false early flush when `ready_batches` and `pending_batches` exceed `cohort.batches`.
+    /// Verified on both `Flusher::Plain` and `Flusher::Settled`.
+    #[test]
+    fn r2_unit_small_cohort_blip_does_not_extrapolate_into_early_flush() {
+        let us = Duration::from_micros;
+        let ms = Duration::from_millis;
+        let f_ns = 4_200_000u64; // 4.2 ms
+        let mut blip = ApplyTiming::default();
+        blip.record_turn(1, us(400), false);
+        blip.record_turn(2, us(900), false);
+        // Unconstrained linear extrapolation from a 2-batch blip shoots from 0.9 ms to 7.9 ms
+        // (> 4.2 ms), whereas clamped prediction bounds at the measured 0.9 ms cohort duration.
+        assert_eq!(blip.predict_cohort_apply(16), us(7_900));
+        assert!(blip.predict_cohort_apply(16).as_nanos() > u128::from(f_ns));
+        assert_eq!(blip.predict_clamped_apply(0), Duration::ZERO);
+        assert_eq!(blip.predict_clamped_apply(1), us(400));
+        assert_eq!(blip.predict_clamped_apply(2), us(900));
+        assert_eq!(blip.predict_clamped_apply(16), us(900));
+        assert!(!apply_hides_flush(blip, 16, 16, f_ns));
+
+        // Additional `predict_clamped_apply` branches: `cohort == None`, `single_dur == 0`,
+        // and noisy `cohort.dur <= single_dur`.
+        let mut single_only = ApplyTiming::default();
+        single_only.record_turn(1, us(400), false);
+        assert_eq!(single_only.predict_clamped_apply(0), Duration::ZERO);
+        assert_eq!(single_only.predict_clamped_apply(1), us(400));
+        assert_eq!(single_only.predict_clamped_apply(16), us(400));
+        assert!(!apply_hides_flush(single_only, 16, 16, f_ns));
+
+        let mut cohort_only = ApplyTiming::default();
+        cohort_only.record_turn(16, ms(10), false);
+        assert_eq!(cohort_only.predict_clamped_apply(8), ms(5));
+        assert_eq!(cohort_only.predict_clamped_apply(16), ms(10));
+        assert_eq!(cohort_only.predict_clamped_apply(32), ms(10));
+
+        let mut noisy = ApplyTiming::default();
+        noisy.record_turn(1, ms(6), false);
+        noisy.record_turn(4, ms(5), false);
+        assert_eq!(noisy.predict_clamped_apply(1), ms(5));
+        assert_eq!(noisy.predict_clamped_apply(2), ms(5));
+        assert_eq!(noisy.predict_clamped_apply(16), ms(5));
+
+        for use_settled in [false, true] {
+            struct BlipR2Engine {
+                use_settled: bool,
+                sizes: Arc<Mutex<Vec<usize>>>,
+                d1_dur: Arc<Mutex<Duration>>,
+                d2_dur: Arc<Mutex<Duration>>,
+                flushes_began: Arc<std::sync::atomic::AtomicUsize>,
+                flush2_began: Mutex<Option<mpsc::Sender<()>>>,
+                flush2_go: Mutex<Option<mpsc::Receiver<()>>>,
+                pending_entered: mpsc::Sender<()>,
+                pending_go: mpsc::Receiver<()>,
+            }
+            impl BlipR2Engine {
+                fn make_flush(&self) -> impl Fn() + Send + Sync + 'static {
+                    let d1_dur = Arc::clone(&self.d1_dur);
+                    let d2_dur = Arc::clone(&self.d2_dur);
+                    let flushes_began = Arc::clone(&self.flushes_began);
+                    let flush2_began =
+                        Arc::new(Mutex::new(self.flush2_began.lock().unwrap().take()));
+                    let flush2_go = Arc::new(Mutex::new(self.flush2_go.lock().unwrap().take()));
+                    move || {
+                        let idx = flushes_began.fetch_add(1, Ordering::AcqRel) + 1;
+                        let began = Instant::now();
+                        if idx == 1 {
+                            let d1 = *d1_dur.lock().unwrap();
+                            r2_park_for(d1.saturating_mul(12).max(Duration::from_millis(36)));
+                        } else if idx == 2 {
+                            if let Some(tx) = flush2_began.lock().unwrap().take() {
+                                tx.send(()).unwrap();
+                            }
+                            if let Some(rx) = flush2_go.lock().unwrap().take() {
+                                rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                            }
+                            let d2 = *d2_dur.lock().unwrap();
+                            let target = d2.saturating_mul(3).max(Duration::from_millis(27));
+                            let left = target.saturating_sub(began.elapsed());
+                            if !left.is_zero() {
+                                r2_park_for(left);
+                            }
+                        } else {
+                            r2_park_for(Duration::from_millis(3));
+                        }
+                    }
+                }
+            }
+            impl Engine for BlipR2Engine {
+                type Row = String;
+                type Reader = ();
+
+                fn key(row: &String) -> &str {
+                    row.as_str()
+                }
+                fn row_bytes(_: &String) -> usize {
+                    0
+                }
+                fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                    let began = Instant::now();
+                    if rows == ["s0"] {
+                        r2_park_for(Duration::from_millis(3));
+                        *self.d1_dur.lock().unwrap() = began.elapsed();
+                    } else if rows.iter().any(|r| r == "b0") {
+                        let d1 = *self.d1_dur.lock().unwrap();
+                        r2_park_for(d1.saturating_mul(3));
+                        *self.d2_dur.lock().unwrap() = began.elapsed();
+                    } else if rows.iter().any(|r| r == "p0") {
+                        self.pending_entered.send(()).unwrap();
+                        self.pending_go
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    } else {
+                        while began.elapsed().is_zero() {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    self.sizes.lock().unwrap().push(rows.len());
+                    Ok(rows.len())
+                }
+                fn flusher(&self) -> Option<Flush> {
+                    if self.use_settled {
+                        return None;
+                    }
+                    let run = self.make_flush();
+                    Some(Box::new(move || {
+                        run();
+                        Ok(())
+                    }))
+                }
+                fn settled_flusher(&self) -> Option<SettledFlush> {
+                    if !self.use_settled {
+                        return None;
+                    }
+                    let run = self.make_flush();
+                    Some(Box::new(move |settle| {
+                        run();
+                        settle(Ok(()));
+                        Ok(())
+                    }))
+                }
+            }
+
+            let far = Instant::now() + Duration::from_secs(10);
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let d1_dur = Arc::new(Mutex::new(Duration::from_millis(3)));
+            let d2_dur = Arc::new(Mutex::new(Duration::from_millis(9)));
+            let flushes_began = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (f2_began_tx, f2_began_rx) = mpsc::channel();
+            let (f2_go_tx, f2_go_rx) = mpsc::channel();
+            let (p_entered_tx, p_entered_rx) = mpsc::channel();
+            let (p_go_tx, p_go_rx) = mpsc::channel();
+
+            let store = Store::start(
+                BlipR2Engine {
+                    use_settled,
+                    sizes: Arc::clone(&sizes),
+                    d1_dur: Arc::clone(&d1_dur),
+                    d2_dur: Arc::clone(&d2_dur),
+                    flushes_began: Arc::clone(&flushes_began),
+                    flush2_began: Mutex::new(Some(f2_began_tx)),
+                    flush2_go: Mutex::new(Some(f2_go_rx)),
+                    pending_entered: p_entered_tx,
+                    pending_go: p_go_rx,
+                },
+                Config {
+                    flushers: 1,
+                    ..Config::default()
+                },
+            )
+            .unwrap();
+
+            // Warmup 1: single batch establishes `single_dur = d1` (~3 ms) and `F1 >= 12 * d1`.
+            let s0 = store.put(vec!["s0".to_owned()]).unwrap();
+            store.durable(&s0, far).unwrap();
+            while store.counters().flushes < 1 && Instant::now() < far {
+                std::thread::yield_now();
+            }
+
+            // Trigger held Flush #2 with a 2-batch commit `[w0, w1]`.
+            let (held_tx, held_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let busy = store.clone();
+            let hold = std::thread::spawn(move || {
+                busy.run(far, move |_| {
+                    held_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let _w0 = store.put(vec!["w0".to_owned()]).unwrap();
+            let w1 = store.put(vec!["w1".to_owned()]).unwrap();
+            go_tx.send(()).unwrap();
+            hold.join().unwrap().unwrap();
+            f2_began_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // While Flush #2 is held, accumulate 10 ready batches as five 2-batch commits whose
+            // final 2-batch blip `[b0, b1]` measures `d2 = 3 * d1 < F2 = 3 * d2`.
+            for pair in 0..4 {
+                let _a = store.put(vec![format!("r{}", pair * 2)]).unwrap();
+                let _b = store.put(vec![format!("r{}", pair * 2 + 1)]).unwrap();
+                store.run(far, |_| Ok(())).unwrap();
+            }
+            let _b0 = store.put(vec!["b0".to_owned()]).unwrap();
+            let b1 = store.put(vec!["b1".to_owned()]).unwrap();
+            store.run(far, |_| Ok(())).unwrap();
+
+            // Queue 16 pending batches atomically behind a writer hold, then pause them in `apply`.
+            let (hp_tx, hp_rx) = mpsc::channel::<()>();
+            let (hp_go_tx, hp_go_rx) = mpsc::channel::<()>();
+            let busy = store.clone();
+            let hold_p = std::thread::spawn(move || {
+                busy.run(far, move |_| {
+                    hp_tx.send(()).unwrap();
+                    hp_go_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            hp_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut p_last = None;
+            for i in 0..16 {
+                p_last = Some(store.put(vec![format!("p{i}")]).unwrap());
+            }
+            let p_last = p_last.unwrap();
+            let s_bar = store.clone();
+            let p_bar = std::thread::spawn(move || s_bar.run(far, |_| Ok(())));
+            while locked(&store.wake.inbox).queued_runs < 1 {
+                std::thread::yield_now();
+            }
+            hp_go_tx.send(()).unwrap();
+            hold_p.join().unwrap().unwrap();
+            p_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // Release Flush #2 (`F2 >= 3 * d2`); flusher now sees `ready_batches = 10`,
+            // `pending_batches = 16`, and `cohort = (2, d2)`.
+            f2_go_tx.send(()).unwrap();
+            store.durable(&w1, far).unwrap();
+            while store.counters().flushes < 2 && Instant::now() < far {
+                std::thread::yield_now();
+            }
+
+            let b1_while_p_held = store.durable(&b1, Instant::now() + Duration::from_millis(120));
+            let flushes_while_p_held = flushes_began.load(Ordering::Acquire);
+
+            p_go_tx.send(()).unwrap();
+            p_bar.join().unwrap().unwrap();
+            store.durable(&b1, far).unwrap();
+            store.durable(&p_last, far).unwrap();
+            store.sync(far).unwrap();
+            while store.counters().flushes < 3 && Instant::now() < far {
+                std::thread::yield_now();
+            }
+
+            assert_eq!(
+                b1_while_p_held,
+                Err(Refused::Timeout),
+                "2-batch blip (d2 < F) must not extrapolate into early flush (use_settled={use_settled})"
+            );
+            assert_eq!(
+                flushes_while_p_held, 2,
+                "no premature Flush #3 may start while p0..p15 is held (use_settled={use_settled})"
+            );
+            assert_eq!(
+                flushes_began.load(Ordering::Acquire),
+                3,
+                "ready 10 batches + pending 16 batches must coalesce into Flush #3 (use_settled={use_settled})"
+            );
+            assert_eq!(store.counters().flushes, 3);
+            assert_eq!(*sizes.lock().unwrap(), vec![1, 2, 2, 2, 2, 2, 2, 16]);
+        }
+    }
+
+    /// AC-T1.1.1 (R2 R2, `no-picked-constants`, Decision 14): even in an apply-bound cohort regime
+    /// (`cohort(8) > F`, `single_dur < F`), a 1-batch committed RYW crumb (`ready_batches = 1`)
+    /// beside large pending work (`pending_batches = 7`, `A_pending > F`) MUST coalesce under
+    /// Decision 14 instead of wasting an early fsync, on both `Flusher::Plain` and
+    /// `Flusher::Settled`.
+    #[test]
+    fn r2_unit_tiny_ready_crumb_still_coalesces_despite_large_pending_apply() {
+        let us = Duration::from_micros;
+        let ms = Duration::from_millis;
+        let f_ns = 4_200_000u64; // 4.2 ms
+        let mut timing = ApplyTiming::default();
+        timing.record_turn(1, us(500), false);
+        timing.record_turn(16, ms(10), false);
+
+        // 1-batch RYW crumb has `predict_clamped_apply(1) = 0.5 ms <= 4.2 ms`, so early flush
+        // MUST stay false even when `pending_batches = 15` (`~9.367 ms > 4.2 ms`), while balanced
+        // halves `ready_batches = 8, pending_batches = 8` (`~4.933 ms > 4.2 ms`) return true.
+        assert_eq!(timing.predict_clamped_apply(1), us(500));
+        assert_eq!(
+            timing.predict_clamped_apply(6),
+            Duration::from_nanos(3_666_666)
+        );
+        assert_eq!(timing.predict_clamped_apply(7), us(4_300));
+        assert_eq!(
+            timing.predict_clamped_apply(8),
+            Duration::from_nanos(4_933_333)
+        );
+        assert_eq!(
+            timing.predict_clamped_apply(15),
+            Duration::from_nanos(9_366_666)
+        );
+        assert_eq!(timing.predict_clamped_apply(16), ms(10));
+        assert_eq!(timing.predict_clamped_apply(32), ms(10));
+        assert!(!apply_hides_flush(timing, 1, 15, f_ns));
+        assert!(!apply_hides_flush(timing, 15, 1, f_ns));
+        assert!(!apply_hides_flush(timing, 6, 10, f_ns));
+        assert!(apply_hides_flush(timing, 7, 7, f_ns));
+        assert!(apply_hides_flush(timing, 8, 8, f_ns));
+        assert!(apply_hides_flush(timing, 16, 16, f_ns));
+        assert!(apply_hides_flush(timing, 32, 32, f_ns));
+
+        for use_settled in [false, true] {
+            struct CrumbR2Engine {
+                use_settled: bool,
+                sizes: Arc<Mutex<Vec<usize>>>,
+                flush_target: Arc<Mutex<Duration>>,
+                flushes_began: Arc<std::sync::atomic::AtomicUsize>,
+                pending_entered: mpsc::Sender<()>,
+                pending_go: mpsc::Receiver<()>,
+            }
+            impl Engine for CrumbR2Engine {
+                type Row = String;
+                type Reader = ();
+
+                fn key(row: &String) -> &str {
+                    row.as_str()
+                }
+                fn row_bytes(_: &String) -> usize {
+                    0
+                }
+                fn apply(&mut self, rows: &[String]) -> anyhow::Result<usize> {
+                    if rows == ["s0"] {
+                        let began = Instant::now();
+                        r2_park_for(Duration::from_millis(2));
+                        let d1 = began.elapsed();
+                        *self.flush_target.lock().unwrap() =
+                            d1.saturating_mul(5).max(Duration::from_millis(12));
+                    } else if rows.iter().any(|r| r == "w0") {
+                        let f = *self.flush_target.lock().unwrap();
+                        r2_park_for(f.saturating_mul(4));
+                    } else if rows.iter().any(|r| r == "p0") {
+                        self.pending_entered.send(()).unwrap();
+                        self.pending_go
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }
+                    self.sizes.lock().unwrap().push(rows.len());
+                    Ok(rows.len())
+                }
+                fn flusher(&self) -> Option<Flush> {
+                    if self.use_settled {
+                        return None;
+                    }
+                    let flush_target = Arc::clone(&self.flush_target);
+                    let flushes_began = Arc::clone(&self.flushes_began);
+                    Some(Box::new(move || {
+                        flushes_began.fetch_add(1, Ordering::AcqRel);
+                        let f = *flush_target.lock().unwrap();
+                        r2_park_for(f);
+                        Ok(())
+                    }))
+                }
+                fn settled_flusher(&self) -> Option<SettledFlush> {
+                    if !self.use_settled {
+                        return None;
+                    }
+                    let flush_target = Arc::clone(&self.flush_target);
+                    let flushes_began = Arc::clone(&self.flushes_began);
+                    Some(Box::new(move |settle| {
+                        flushes_began.fetch_add(1, Ordering::AcqRel);
+                        let f = *flush_target.lock().unwrap();
+                        r2_park_for(f);
+                        settle(Ok(()));
+                        Ok(())
+                    }))
+                }
+            }
+
+            let far = Instant::now() + Duration::from_secs(10);
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let flush_target = Arc::new(Mutex::new(Duration::from_millis(12)));
+            let flushes_began = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (p_entered_tx, p_entered_rx) = mpsc::channel();
+            let (p_go_tx, p_go_rx) = mpsc::channel();
+
+            let store = Store::start(
+                CrumbR2Engine {
+                    use_settled,
+                    sizes: Arc::clone(&sizes),
+                    flush_target: Arc::clone(&flush_target),
+                    flushes_began: Arc::clone(&flushes_began),
+                    pending_entered: p_entered_tx,
+                    pending_go: p_go_rx,
+                },
+                Config {
+                    flushers: 1,
+                    ..Config::default()
+                },
+            )
+            .unwrap();
+
+            // Warmup 1: single batch establishes `single_dur = d1 <= F / 5`.
+            let s0 = store.put(vec!["s0".to_owned()]).unwrap();
+            store.durable(&s0, far).unwrap();
+            while store.counters().flushes < 1 && Instant::now() < far {
+                std::thread::yield_now();
+            }
+
+            // Warmup 2: 8-batch cohort establishes `cohort(8) ~ 4*F > F` while `single_dur < F`.
+            let (held_tx, held_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let busy = store.clone();
+            let hold = std::thread::spawn(move || {
+                busy.run(far, move |_| {
+                    held_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut w_last = None;
+            for i in 0..8 {
+                w_last = Some(store.put(vec![format!("w{i}")]).unwrap());
+            }
+            go_tx.send(()).unwrap();
+            hold.join().unwrap().unwrap();
+            store.durable(w_last.as_ref().unwrap(), far).unwrap();
+            while store.counters().flushes < 2 && Instant::now() < far {
+                std::thread::yield_now();
+            }
+
+            // Hold writer so `"crumb"` + RYW reader + 7 pending batches `p0..p6` + trailing barrier
+            // are all queued before the writer resumes.
+            let (held_tx, held_rx) = mpsc::channel::<()>();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let busy = store.clone();
+            let hold = std::thread::spawn(move || {
+                busy.run(far, move |_| {
+                    held_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let crumb = store.put(vec!["crumb".to_owned()]).unwrap();
+            let s_ryw = store.clone();
+            let ryw_reader = std::thread::spawn(move || s_ryw.committed(Some("crumb"), far));
+            while !locked(&store.wake.inbox)
+                .reader_wait_keys
+                .contains_key("crumb")
+            {
+                std::thread::yield_now();
+            }
+            let mut p_last = None;
+            for i in 0..7 {
+                p_last = Some(store.put(vec![format!("p{i}")]).unwrap());
+            }
+            let p_last = p_last.unwrap();
+            let s_bar = store.clone();
+            let p_bar = std::thread::spawn(move || s_bar.run(far, |_| Ok(())));
+            while locked(&store.wake.inbox).queued_runs < 1 {
+                std::thread::yield_now();
+            }
+
+            // Release writer: `"crumb"` yields early for RYW (`ready_batches = 1`, `record_timing =
+            // false`), then `p0..p6` (`pending_batches = 7`, `A_pending > F`) pauses in `apply`.
+            go_tx.send(()).unwrap();
+            hold.join().unwrap().unwrap();
+            ryw_reader.join().unwrap().unwrap();
+            p_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // Decision 14 must hold: the 1-batch RYW crumb MUST NOT waste an early fsync.
+            let crumb_while_p_held =
+                store.durable(&crumb, Instant::now() + Duration::from_millis(120));
+            let flushes_while_p_held = flushes_began.load(Ordering::Acquire);
+
+            p_go_tx.send(()).unwrap();
+            p_bar.join().unwrap().unwrap();
+            store.durable(&crumb, far).unwrap();
+            store.durable(&p_last, far).unwrap();
+            store.sync(far).unwrap();
+            while store.counters().flushes < 3 && Instant::now() < far {
+                std::thread::yield_now();
+            }
+
+            assert_eq!(
+                crumb_while_p_held,
+                Err(Refused::Timeout),
+                "1-batch RYW crumb (A_ready <= F) must coalesce instead of early-flushing (use_settled={use_settled})"
+            );
+            assert_eq!(
+                flushes_while_p_held, 2,
+                "no early Flush #3 may start for a 1-batch crumb while p0..p6 is held (use_settled={use_settled})"
+            );
+            assert_eq!(
+                flushes_began.load(Ordering::Acquire),
+                3,
+                "1-batch crumb and p0..p6 must coalesce into one Flush #3 (use_settled={use_settled})"
+            );
+            assert_eq!(store.counters().flushes, 3);
+            assert_eq!(*sizes.lock().unwrap(), vec![1, 8, 1, 7]);
+        }
     }
 }

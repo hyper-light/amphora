@@ -451,14 +451,44 @@ cohort-bounded exception:
   post-flush submissions are never falsely stamped `coalesced = true`. Subsequent waves of a
   `WavePlan::Overlap` consume only remaining members of the frozen cohort and never extend
   `cohort_end` to absorb batches handed after the split began.
-- **Early-flush eligibility:** after a non-final wave of the frozen cohort commits, the writer
-  publishes `WaveReady { ready_batches, cohort_end }`. An idle flusher may begin flushing
-  `ready_batches` without waiting for the remaining waves of the same cohort **only while** its
-  handed snapshot falls inside that frozen cohort (`before <= cohort_end`).
-- **Fence preserved for all outside work:** if any batch outside the frozen cohort (arriving after
-  the split began or after a FIFO `Store::run` job) was handed before the flusher took its note
-  (`before > cohort_end`), early flush is disabled and the ordinary fence applies in full so later
-  batches are never bypassed. Once the cohort settles (`committed.batches >= cohort_end`),
+- **Early-flush eligibility (two closed-form rules, zero picked constants):**
+  1. **Intra-cohort `wave_ready`:** after a non-final wave of the frozen cohort commits, the writer
+     publishes `WaveReady { ready_batches, cohort_end }`. An idle flusher may begin flushing
+     `ready_batches` without waiting for the remaining waves of the same cohort **only while** its
+     handed snapshot falls inside that frozen cohort (`before <= cohort_end`).
+  2. **Apply-bound `apply_hides_flush`:** once a cohort completes (`committed.wave` clears to
+     `None`), earlier-wave clients woken by Flush #1 may already have resubmitted `pending_batches =
+     before - committed.batches` new batches before Wave 2 commits (`ready_batches =
+     committed.batches - claims.batches`). To avoid idling through Wave 3's apply when both halves
+     of the double-buffered ping-pong hide their own fsyncs without leaking extra fsyncs on
+     fsync-bound mixed workloads or RYW crumbs, the writer publishes its inline `Copy` `ApplyTiming`
+     snapshot in `Committed::apply_timing` on every commit (immediately after `record_turn` /
+     `finish_in_flight`, untouched by non-commit `wake` refusals), and both `Flusher::Plain` and
+     `Flusher::Settled` store each timed flush's duration in `Sends::last_flush_ns: AtomicU64`
+     (`0` = unmeasured, saturated at `u64::MAX`, zero new `Arc`s or locks, keeping
+     `WriterWake::inbox` strictly a leaf lock). Rather than extrapolating past `cohort.batches`
+     (which would amplify OS jitter on a 2-batch RYW blip), `ApplyTiming::predict_clamped_apply(q)`
+     uses monotonicity of `apply(q)` with zero picked constants: `Duration::ZERO` for `q == 0`,
+     `single_dur` when `cohort` is `None`, and `predict_cohort_apply(q.min(cohort.batches))` when
+     `cohort` is `Some(cohort)` (pure bounded interpolation for `q <= cohort.batches`, exact
+     measured lower bound `cohort.dur` for `q > cohort.batches`). An idle flusher begins flushing
+     immediately when `apply_hides_flush(committed.apply_timing, ready_batches, pending_batches,
+     last_flush_ns)` holds — the closed-form two-half double-buffering condition:
+     `last_flush_ns > 0 && ready_batches > 0 && pending_batches > 0 &&
+     predict_clamped_apply(ready_batches).as_nanos() > u128::from(last_flush_ns) &&
+     predict_clamped_apply(pending_batches).as_nanos() > u128::from(last_flush_ns)`
+     (`A_ready > F && A_pending > F`). Strict `>` on both halves preserves Decision 14 coalescing on
+     ties, unmeasured durations, all fsync-bound workloads (`cohort.dur <= last_flush_dur`,
+     including small-cohort RYW blips even when `ready_batches` and `pending_batches` exceed
+     `cohort.batches`), stray single-batch pending arrivals (`predict_clamped_apply(1) <=
+     last_flush_dur`), and 1-batch committed RYW crumbs (`ready_batches == 1`) beside large pending
+     work whose apply `> F`. `Claims::ended_well` FIFO durability ordering is unchanged.
+- **Fence preserved whenever apply does not hide the flush:** if any batch outside the frozen
+  cohort (arriving after the split began or after a FIFO `Store::run` job) was handed before the
+  flusher took its note (`before > cohort_end`) and `apply_hides_flush` is `false` (fsync-bound
+  timing, unmeasured flush duration, small-cohort blip, or either half's clamped predicted apply
+  `<= last_flush_dur`), early flush is disabled and the ordinary fence applies in full so later
+  batches coalesce into the same flush. Once the cohort settles (`committed.batches >= cohort_end`),
   `WaveReady` clears.
 
 Nothing waits for a sender to send again, so a sender that stops sending holds no flush.
@@ -526,17 +556,30 @@ timing (`apply_dur > flush_dur`), a single-handle WAL double-buffers into `k = 2
 Wave 3's `apply` immediately during Wave 2's in-flight flush without sleeping in `should_coalesce`
 (`w4a5_fix_a_r2_single_slot_apply_bound_splits_two_waves_and_overlaps_wave3_apply`), and preserves
 2-wave overlap across 1-batch post-flush races, `F < A <= 2F` half-waves, and `Flusher::Plain`
-wakeups (`w4a5_fix_a_r3_single_batch_race_and_half_wave_preserve_two_wave_overlap`); a wave-split
-early flush stays within its frozen cohort and never bypasses batches handed after a FIFO
-`Store::run` or after the split began
+wakeups (`w4a5_fix_a_r3_single_batch_race_and_half_wave_preserve_two_wave_overlap`); under apply-bound
+timing, when Wave 1's settled clients resubmit `X` batches such that both Wave 2's committed
+`ready_batches` and Wave 3's `pending_batches` have `predict_clamped_apply(...) > last_flush_ns`,
+Wave 2 flushes early across `before` on both `Flusher::Plain` and `Flusher::Settled` while `X` is
+still held in `apply`
+(`r2_unit_apply_bound_wave2_early_flushes_when_pending_apply_hides_flush`), while fsync-bound
+resubmissions (`r2_unit_fsync_bound_preserves_decision_14_fence_and_flush_count`), single stray
+pending batches with `predict_clamped_apply(1) <= last_flush_ns`
+(`r2_unit_single_stray_batch_below_flush_dur_still_coalesces`), small 2-batch cohort blips clamped
+at `cohort.dur <= last_flush_ns` without linear extrapolation
+(`r2_unit_small_cohort_blip_does_not_extrapolate_into_early_flush`), and 1-batch committed RYW
+crumbs beside large pending work whose apply exceeds `last_flush_ns`
+(`r2_unit_tiny_ready_crumb_still_coalesces_despite_large_pending_apply`) preserve Decision 14
+coalescing and exact flush counts on both `Flusher::Plain` and `Flusher::Settled`; a wave-split
+early flush stays within its frozen cohort under fsync-bound timing and never bypasses batches
+handed after a FIFO `Store::run` or after the split began
 (`w4a5_r2_wave_early_flush_honors_decision_14_for_post_run_unrelated_batch`,
 `w4a5_r3_wave_replanning_freezes_cohort_boundary_for_decision_14`).
 
 **Falsified by.** Writers that settle into two groups under it (rows a flush near half the writers
 at 32 or more); a flush begun on another event, never a timer, that gives more writes a second at
 32 writers and more with no longer a write's p50 at one; a flush held by a sender that stopped
-sending (the second test); or a wave-split early flush covering a batch handed outside the frozen
-cohort before the flusher's note.
+sending (the second test); or an early flush bypassing a batch handed outside the frozen cohort
+before the flusher's note when `apply_hides_flush` is `false`.
 
 ## 15. The checkpoint copies what the flusher made durable
 
