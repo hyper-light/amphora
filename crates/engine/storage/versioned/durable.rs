@@ -622,7 +622,7 @@ impl Database {
         Ok(Self {
             disk,
             v,
-            redo: Redo::new(replay.ends, turn, replay.newest)?,
+            redo: Redo::new(replay.ends, turn, stamp.ts, replay.newest)?,
             gate: RwLock::new(()),
             last: Mutex::new(stamp.seq),
             columns: RwLock::new(Vec::new()),
@@ -749,7 +749,7 @@ impl Database {
         Ok(Self {
             disk,
             v,
-            redo: Redo::new(ends, 0, 0)?,
+            redo: Redo::new(ends, 0, 0, 0)?,
             gate: RwLock::new(()),
             last: Mutex::new(0),
             columns: RwLock::new(Vec::new()),
@@ -832,13 +832,15 @@ impl Database {
         redo::encode_op_into(&mut ops_stream, &op)?;
         let frame = PreparedFrame::prepare_raw(&ops_stream, 1)?;
         let txn = self.v.clock.begin()?;
-        let lane = self.redo.lane();
+        let mut lane = self.redo.route_lane(0);
         let ts = self.v.commit_logged(
             txn,
             d,
             |_| Ok(()),
             |ts, _, ()| {
-                let ready = self.redo.ready_framed(lane, ts, &frame, &ops_stream)?;
+                let routed = self.redo.route_lane(ts);
+                lane = routed;
+                let ready = self.redo.ready_framed(routed, ts, &frame, &ops_stream)?;
                 self.redo.push_framed(ready)
             },
         )?;
@@ -1098,15 +1100,52 @@ impl Database {
         Ok(before)
     }
 
-    /// A redo lane for a writer to commit on: its own while there are as many lanes as writers.
+    /// A redo lane for a fixed-lane writer to commit on: its own while there are as many lanes as
+    /// writers.
     pub fn lane(&self) -> LaneId {
         self.redo.lane()
+    }
+
+    /// Total redo lane slot capacity allocated for this database.
+    pub fn lane_count(&self) -> usize {
+        self.redo.lane_count()
+    }
+
+    /// Active routing width for balanced `ts % routing_lanes` commits (`docs/design/engine.md §16.2`).
+    pub fn routing_lanes(&self) -> usize {
+        self.redo.routing_lanes()
+    }
+
+    /// Sets the active routing width (`1..=lane_count()`) for balanced commit-timestamp routing.
+    pub fn set_routing_lanes(&self, width: usize) -> Result<()> {
+        self.redo.set_routing_lanes(width)
+    }
+
+    /// Exact gap-free durable commit prefix across data checkpoints and redo lanes.
+    pub fn durable(&self) -> u64 {
+        self.redo.durable()
+    }
+
+    /// Commit timestamp durably covered by `File::Data` checkpoints.
+    pub fn checkpoint_durable(&self) -> u64 {
+        self.redo.checkpoint_durable()
     }
 
     /// Commits `txn`, logged to `lane`; durable before it returns if `durable` (every commit up to
     /// it durable), else once a later [`Database::sync`] returns. Its timestamp.
     pub fn commit(&self, txn: Txn, d: &mut Descender, lane: LaneId, durable: bool) -> Result<Ts> {
         self.commit_with(txn, d, lane, durable, || Ok(()))
+    }
+
+    /// Commits `txn`, routing its redo record lock-free by commit timestamp (`ts % routing_lanes`,
+    /// `docs/design/engine.md §16.2`). Returns `(ts, own_lane)`.
+    pub fn commit_routed(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+        durable: bool,
+    ) -> Result<(Ts, LaneId)> {
+        self.commit_with_routed(txn, d, durable, || Ok(()))
     }
 
     /// [`Database::commit`], with `with` run once the commit's verdict is in and before it is
@@ -1123,9 +1162,34 @@ impl Database {
         durable: bool,
         with: impl FnOnce() -> Result<()>,
     ) -> Result<Ts> {
+        self.commit_inner(txn, d, Some(lane), durable, with)
+            .map(|(ts, _)| ts)
+    }
+
+    /// [`Database::commit_with`], routing the commit's lane inside `Clock::publish` directly from
+    /// its consecutive timestamp (`own_lane = ts % routing_lanes`, `docs/design/engine.md §16.2`).
+    pub fn commit_with_routed(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+        durable: bool,
+        with: impl FnOnce() -> Result<()>,
+    ) -> Result<(Ts, LaneId)> {
+        self.commit_inner(txn, d, None, durable, with)
+    }
+
+    fn commit_inner(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+        fixed_lane: Option<LaneId>,
+        durable: bool,
+        with: impl FnOnce() -> Result<()>,
+    ) -> Result<(Ts, LaneId)> {
         // Shared for the publish, which a checkpoint's timestamp must not split, and for a
         // rollback a failed append makes, which changes pages.
         let mut changes = 0usize;
+        let mut chosen_lane = fixed_lane.unwrap_or_else(|| self.redo.route_lane(0));
         let ts = {
             let _changing = self.gate.read();
             self.v.commit_logged(
@@ -1141,6 +1205,8 @@ impl Database {
                     Ok((frame, whole))
                 },
                 |ts, redo, (frame, whole)| {
+                    let lane = fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
+                    chosen_lane = lane;
                     changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
                     let ready = self.redo.ready_framed(lane, ts, &frame, redo.as_bytes())?;
                     let feeds = self.columns.read();
@@ -1163,11 +1229,11 @@ impl Database {
             )?
         };
         if durable {
-            self.redo.sync(&*self.disk, lane, ts)?;
+            self.redo.sync(&*self.disk, chosen_lane, ts)?;
         }
         self.owe(changes, d);
         self.checkpoint_when_due();
-        Ok(ts)
+        Ok((ts, chosen_lane))
     }
 
     /// Checkpoints once the redo log a recovery would replay holds as many bytes as the data file
@@ -4119,5 +4185,58 @@ mod tests {
         sim.power_cut().unwrap();
         let db = Database::open(sim, 2_000, 1, cmp).unwrap();
         assert_eq!(rows(&db), want);
+    }
+
+    /// W4-C2a (`docs/design/engine.md §16.2` lines 818, 832): checkpoint 1 switches turn `0 -> 1`
+    /// and is refused (`MemoryBudget`), unsynced commit `ts = 2` lands in turn `1` (`pending =
+    /// [[], [2]]`), retry checkpoint 2 covers `ts = 2` and cuts turn `0`. Expect:
+    /// `checkpoint_durable() == 2`, `durable() == 2`, `db.sync()` performs zero disk syncs, and
+    /// power-cut reopen recovers every row with exact watermarks.
+    #[test]
+    fn w4_c2a_refused_then_retried_checkpoint_keeps_exact_durable_and_skips_sync() {
+        let sim = Arc::new(Simulated::new(41, 4).unwrap());
+        let disk = Arc::new(AllDiskCounts::new(sim.clone()));
+        let mut d = Descender::new();
+        {
+            let db = Database::open(disk.clone(), 128, 1, cmp).unwrap();
+            let mut tx1 = db.begin().unwrap();
+            db.put(&mut d, &mut tx1, 0, b"a", b"1").unwrap();
+            assert_eq!(db.commit_routed(tx1, &mut d, true).unwrap().0, 1);
+            assert_eq!(db.durable(), 1);
+            assert_eq!(db.checkpoint_durable(), 0);
+
+            // Checkpoint 1 switches turn 0 -> 1 then refuses with MemoryBudget.
+            db.v.pool.refuse_next_copy();
+            assert!(matches!(db.checkpoint(), Err(LimboError::MemoryBudget(_))));
+            assert_eq!(db.checkpoint_durable(), 0);
+
+            // Commit 2 lands in turn 1 unsynced (`pending = [[], [2]]`).
+            let mut tx2 = db.begin().unwrap();
+            db.put(&mut d, &mut tx2, 0, b"b", b"2").unwrap();
+            assert_eq!(db.commit_routed(tx2, &mut d, false).unwrap().0, 2);
+            assert_eq!(db.durable(), 1);
+
+            // Retry checkpoint 2 covers ts = 2 and cuts turn 0 (leaving [2] in pending[1]).
+            assert_eq!(db.checkpoint().unwrap(), 2);
+            assert_eq!(db.checkpoint_durable(), 2);
+            assert_eq!(db.durable(), 2);
+
+            // `db.sync()` for ts = 2 must skip cleanly with zero disk operations.
+            let counts_after_retry = disk.counted();
+            assert_eq!(db.sync().unwrap(), 2);
+            assert_eq!(disk.counted(), counts_after_retry);
+        }
+
+        sim.power_cut().unwrap();
+        let reopened = Database::open(sim, 128, 1, cmp).unwrap();
+        let want: BTreeMap<_, _> = [
+            (b"a".to_vec(), b"1".to_vec()),
+            (b"b".to_vec(), b"2".to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(rows(&reopened), want);
+        assert_eq!(reopened.checkpoint_durable(), 2);
+        assert_eq!(reopened.durable(), 2);
     }
 }

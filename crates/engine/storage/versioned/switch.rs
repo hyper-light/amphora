@@ -1110,7 +1110,7 @@ impl Switch {
                     match unwritten {
                         Ok(Some(txn)) => self
                             .db
-                            .commit_with(txn, &mut d, self.db.lane(), true, || {
+                            .commit_with_routed(txn, &mut d, true, || {
                                 with.map_or(Ok(()), |with| with())
                             })
                             .map(|_| ()),

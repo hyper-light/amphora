@@ -42,6 +42,12 @@ const MAGIC_V2_BYTES: [u8; 4] = MAGIC_V2.to_le_bytes();
 const RETIRED_MAGIC_V1: u32 = 0x4f44_5241;
 /// Exact byte width of a `MAGIC_V2` header (`0..41`).
 pub const HEAD_V2: usize = 41;
+/// Byte offset of `body_len` (`u32` LE) inside a `MAGIC_V2` header (`13..17`).
+const BODY_LEN_OFFSET: usize = 13;
+/// Byte offset of `ts` (`u64` LE) inside a `MAGIC_V2` header (`17..25`).
+const TS_OFFSET: usize = 17;
+/// End byte offset of `ts` (`u64` LE) inside a `MAGIC_V2` header (`17..25`).
+const TS_END: usize = 25;
 /// Byte prefix covered by `header_hash` (`0..33`).
 const HEADER_HASHED_LEN: usize = 33;
 /// Uncompressed `ops_stream` payload flag.
@@ -668,10 +674,63 @@ impl PreparedFrame {
     }
 }
 
-/// A lane's records appended and not yet flushed, and how many, by turn.
+/// A lane's records appended and not yet flushed, and their count and timestamp bounds, by turn.
 struct Pending {
     bytes: [Vec<u8>; 2],
     records: [u64; 2],
+    first_ts: [u64; 2],
+    last_ts: [u64; 2],
+}
+
+/// Walks 41-byte `MAGIC_V2` headers in `buf` to find the smallest commit timestamp strictly above
+/// `lane_durable` (`docs/design/engine.md §16.2`).
+fn scan_earliest_ts_above(buf: &[u8], lane_durable: u64) -> Option<u64> {
+    let mut offset = 0usize;
+    while let Some(header) = buf.get(offset..).and_then(|rest| rest.get(..HEAD_V2)) {
+        let body_len_bytes: [u8; 4] = header.get(BODY_LEN_OFFSET..TS_OFFSET)?.try_into().ok()?;
+        let ts_bytes: [u8; 8] = header.get(TS_OFFSET..TS_END)?.try_into().ok()?;
+        let ts = u64::from_le_bytes(ts_bytes);
+        if ts > lane_durable {
+            return Some(ts);
+        }
+        let body_len = usize::try_from(u32::from_le_bytes(body_len_bytes)).ok()?;
+        let step = HEAD_V2.checked_add(body_len)?;
+        offset = offset.checked_add(step)?;
+    }
+    None
+}
+
+/// Exact smallest commit timestamp in `pending` strictly greater than `lane_durable`, or
+/// `u64::MAX` when no un-durable commit remains (`docs/design/engine.md §16.2`).
+fn earliest_undurable(pending: &mut Pending, lane_durable: u64) -> u64 {
+    let mut earliest = u64::MAX;
+    for t in 0..2 {
+        let records = pending.records.get(t).copied().unwrap_or(0);
+        let last_ts = pending.last_ts.get(t).copied().unwrap_or(0);
+        if records == 0 || last_ts <= lane_durable {
+            if let Some(first) = pending.first_ts.get_mut(t) {
+                *first = 0;
+            }
+            continue;
+        }
+        let first_ts = pending.first_ts.get(t).copied().unwrap_or(0);
+        if first_ts > lane_durable {
+            earliest = earliest.min(first_ts);
+            continue;
+        }
+        // Mixed turn (`first_ts <= lane_durable < last_ts`), e.g. after a refused-and-retried
+        // checkpoint switch: walk the framed headers in `pending.bytes[t]` to advance `first_ts`.
+        let found = pending
+            .bytes
+            .get(t)
+            .and_then(|buf| scan_earliest_ts_above(buf, lane_durable))
+            .unwrap_or(last_ts);
+        if let Some(first) = pending.first_ts.get_mut(t) {
+            *first = found;
+        }
+        earliest = earliest.min(found);
+    }
+    earliest
 }
 
 /// What the log's flushes have done: their count and the records they carried. Records over
@@ -683,12 +742,15 @@ pub struct Counters {
     pub records: u64,
 }
 
-/// A lane: its pending records, where its files' records end (held for a flush), and the newest
-/// commit through which its every record is durable.
+/// A 128-byte-aligned redo lane (preventing false sharing across adjacent lane atomics on both
+/// `aarch64` and `x86_64`, `docs/design/engine.md §16.2, §16.4`).
+#[repr(align(128))]
 struct Lane {
     pending: Mutex<Pending>,
     ends: Mutex<[u64; 2]>,
     durable: AtomicU64,
+    last_pushed_ts: AtomicU64,
+    dirty_since_ts: AtomicU64,
 }
 
 /// Verified stack-framed `MAGIC_V2` append capability ([`Redo::ready_framed`],
@@ -700,19 +762,30 @@ pub struct ReadyFrame<'a> {
     payload: &'a [u8],
 }
 
-/// A writer's lane, as [`Redo::lane`] hands them out.
+/// A writer's lane, as [`Redo::lane`] or [`Redo::route_lane`] assigns it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LaneId(usize);
 
-/// The redo log over a disk's lanes.
+impl LaneId {
+    /// Zero-based lane index.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// The redo log over a disk's lanes (`docs/design/engine.md §16.2`).
 pub struct Redo {
     lanes: Vec<Lane>,
     /// The turn appends go to; switched by a checkpoint, under the clock's publish lock as appends.
     turn: AtomicUsize,
+    /// Commit timestamp durably covered by `File::Data` checkpoints (`<= redo_durable`).
+    checkpoint_durable: AtomicU64,
     /// The newest commit appended to any lane: set after its record is in its lane's pending bytes,
     /// so a flush that takes a lane's bytes takes every record of the lane up to it.
     appended: AtomicU64,
-    /// Lanes handed to writers so far, round the lanes.
+    /// Active routing width for balanced `ts % routing_lanes` commit assignment (`1..=lanes.len()`).
+    routing_lanes: AtomicUsize,
+    /// Lanes handed to fixed-lane writers so far, round the lanes.
     handed: AtomicUsize,
     flushes: AtomicU64,
     flushed: AtomicU64,
@@ -737,12 +810,29 @@ fn missing() -> LimboError {
 
 impl Redo {
     /// The log as recovery left it: `ends[lane][turn]` where each file's records end, appends going
-    /// to `turn`, every commit through `durable` durable.
-    pub fn new(ends: Vec<[u64; 2]>, turn: usize, durable: u64) -> Result<Self> {
+    /// to `turn`, `File::Data` checkpoint covering `checkpoint_durable`, and synced redo covering
+    /// `redo_durable` (`checkpoint_durable <= redo_durable`, `docs/design/engine.md §16.2`).
+    pub fn new(
+        ends: Vec<[u64; 2]>,
+        turn: usize,
+        checkpoint_durable: u64,
+        redo_durable: u64,
+    ) -> Result<Self> {
         if ends.is_empty() {
             return Err(LimboError::InvalidArgument(
                 "versioned storage: a redo log needs a lane".into(),
             ));
+        }
+        if turn >= 2 {
+            return Err(LimboError::InvalidArgument(format!(
+                "versioned storage: invalid redo turn {turn}"
+            )));
+        }
+        if checkpoint_durable > redo_durable {
+            return Err(LimboError::InvalidArgument(format!(
+                "versioned storage: checkpoint durable watermark ({checkpoint_durable}) exceeds \
+                 redo durable watermark ({redo_durable})"
+            )));
         }
         let mut logged = [0u64; 2];
         for lane in &ends {
@@ -750,6 +840,7 @@ impl Redo {
                 *sum = sum.checked_add(*n).ok_or(LimboError::IntegerOverflow)?;
             }
         }
+        let lane_count = ends.len();
         Ok(Self {
             lanes: ends
                 .into_iter()
@@ -757,13 +848,19 @@ impl Redo {
                     pending: Mutex::new(Pending {
                         bytes: [Vec::new(), Vec::new()],
                         records: [0, 0],
+                        first_ts: [0, 0],
+                        last_ts: [0, 0],
                     }),
                     ends: Mutex::new(e),
-                    durable: AtomicU64::new(durable),
+                    durable: AtomicU64::new(redo_durable),
+                    last_pushed_ts: AtomicU64::new(redo_durable),
+                    dirty_since_ts: AtomicU64::new(u64::MAX),
                 })
                 .collect(),
-            turn: AtomicUsize::new(turn.min(1)),
-            appended: AtomicU64::new(durable),
+            turn: AtomicUsize::new(turn),
+            checkpoint_durable: AtomicU64::new(checkpoint_durable),
+            appended: AtomicU64::new(redo_durable),
+            routing_lanes: AtomicUsize::new(lane_count),
             handed: AtomicUsize::new(0),
             flushes: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
@@ -772,8 +869,46 @@ impl Redo {
         })
     }
 
-    /// A lane for a writer: each in turn, round the lanes (one each while there are as many lanes
-    /// as writers).
+    /// Total lane slot capacity allocated for this redo log.
+    pub fn lane_count(&self) -> usize {
+        self.lanes.len()
+    }
+
+    /// Current active routing width for commit-timestamp lane routing (`1..=lane_count()`).
+    pub fn routing_lanes(&self) -> usize {
+        self.routing_lanes.load(Ordering::Acquire)
+    }
+
+    /// Sets the active routing width for balanced `ts % routing_lanes` commit routing
+    /// (`1..=lane_count()`).
+    pub fn set_routing_lanes(&self, width: usize) -> Result<()> {
+        if width == 0 || width > self.lanes.len() {
+            return Err(LimboError::InvalidArgument(format!(
+                "versioned storage: routing_lanes ({width}) must be in 1..={}",
+                self.lanes.len()
+            )));
+        }
+        self.routing_lanes.store(width, Ordering::Release);
+        Ok(())
+    }
+
+    /// Lock-free balanced lane assignment from commit timestamp (`ts % routing_lanes`,
+    /// `docs/design/engine.md §16.2`).
+    pub fn route_lane(&self, ts: u64) -> LaneId {
+        let width = self
+            .routing_lanes
+            .load(Ordering::Acquire)
+            .clamp(1, self.lanes.len());
+        let width_u64 = u64::try_from(width).unwrap_or(1);
+        let idx = ts
+            .checked_rem(width_u64)
+            .and_then(|r| usize::try_from(r).ok())
+            .unwrap_or(0);
+        LaneId(idx)
+    }
+
+    /// A lane for a fixed-lane writer: each in turn, round the lanes (one each while there are as
+    /// many lanes as writers).
     pub fn lane(&self) -> LaneId {
         let n = self.handed.fetch_add(1, Ordering::Relaxed);
         LaneId(n.checked_rem(self.lanes.len()).unwrap_or(0))
@@ -783,8 +918,9 @@ impl Redo {
         self.lanes.get(lane).ok_or_else(missing)
     }
 
-    /// Appends the record of commit `ts` to `lane` (call in timestamp order, every timestamp: under
-    /// the clock's publish lock).
+    /// Appends the record of commit `ts` to `lane` (test helper; production commits use
+    /// [`Redo::ready_framed`] + [`Redo::push_framed`]).
+    #[cfg(test)]
     pub fn append(&self, lane: LaneId, ts: u64, ops: &[Op]) -> Result<()> {
         let op_count = u32::try_from(ops.len()).map_err(|_| LimboError::TooBig)?;
         let mut payload = Vec::new();
@@ -852,8 +988,9 @@ impl Redo {
         let n = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
         let turn = self.turn.load(Ordering::Acquire);
         let logged = self.logged.get(turn).ok_or_else(missing)?;
+        let target = self.get(lane.0)?;
         {
-            let mut p = self.get(lane.0)?.pending.lock();
+            let mut p = target.pending.lock();
             let dst = p.bytes.get_mut(turn).ok_or_else(missing)?;
             dst.reserve(total);
             dst.extend_from_slice(&header);
@@ -861,6 +998,16 @@ impl Redo {
             if let Some(count) = p.records.get_mut(turn) {
                 *count = count.saturating_add(1);
             }
+            if let Some(first) = p.first_ts.get_mut(turn) {
+                if *first == 0 {
+                    *first = ts;
+                }
+            }
+            if let Some(last) = p.last_ts.get_mut(turn) {
+                *last = ts;
+            }
+            target.dirty_since_ts.fetch_min(ts, Ordering::AcqRel);
+            target.last_pushed_ts.store(ts, Ordering::Release);
         }
         logged.fetch_add(n, Ordering::AcqRel);
         self.appended.store(ts, Ordering::Release);
@@ -889,39 +1036,137 @@ impl Redo {
             .map_or(0, |n| n.load(Ordering::Acquire))
     }
 
-    /// Makes every commit through `ts` durable, `lane`'s first (where its writer's record is),
-    /// then any other lane holding one not yet durable.
-    pub fn sync(&self, disk: &dyn Disk, lane: LaneId, ts: u64) -> Result<()> {
-        self.usable()?;
-        self.flush_through(disk, lane.0, ts)?;
-        self.sync_all(disk, ts)
+    /// Lock-free clean-lane skip predicate (`docs/design/engine.md §16.2`): zero mutexes and zero
+    /// atomic writes whenever `lane` holds no un-durable commit with timestamp `<= ts`.
+    fn is_clean_for(&self, lane: &Lane, ts: u64) -> bool {
+        let durable = lane.durable.load(Ordering::Acquire);
+        if durable >= ts {
+            return true;
+        }
+        if lane.last_pushed_ts.load(Ordering::Acquire) <= durable {
+            return true;
+        }
+        lane.dirty_since_ts.load(Ordering::Acquire) > ts
     }
 
-    /// Makes every commit through `ts` durable, lane by lane.
+    /// Makes every commit through `ts` durable, skipping clean lanes lock-free and flushing all
+    /// dirty lanes holding any commit `<= ts` in parallel (`own_lane` inline when dirty).
+    pub fn sync(&self, disk: &dyn Disk, lane: LaneId, ts: u64) -> Result<()> {
+        self.sync_lanes(disk, Some(lane.0), ts)
+    }
+
+    /// Makes every commit through `ts` durable across all dirty lanes, skipping clean lanes
+    /// lock-free and flushing multiple dirty lanes in parallel.
     pub fn sync_all(&self, disk: &dyn Disk, ts: u64) -> Result<()> {
+        self.sync_lanes(disk, None, ts)
+    }
+
+    fn sync_lanes(&self, disk: &dyn Disk, own_lane: Option<usize>, ts: u64) -> Result<()> {
         self.usable()?;
-        for i in 0..self.lanes.len() {
-            self.flush_through(disk, i, ts)?;
+        if let Some(own) = own_lane {
+            self.get(own)?;
         }
-        Ok(())
+        let mut own_is_dirty = false;
+        let mut first_dirty: Option<usize> = None;
+        let mut extra_dirty: Vec<usize> = Vec::new();
+        for (i, lane) in self.lanes.iter().enumerate() {
+            if self.is_clean_for(lane, ts) {
+                continue;
+            }
+            if own_lane == Some(i) {
+                own_is_dirty = true;
+            } else if first_dirty.is_none() {
+                first_dirty = Some(i);
+            } else {
+                extra_dirty.push(i);
+            }
+        }
+        match (own_is_dirty, first_dirty, extra_dirty.is_empty()) {
+            (false, None, true) => Ok(()),
+            (true, None, true) => {
+                if let Some(own) = own_lane {
+                    self.flush_through(disk, own, ts)
+                } else {
+                    Ok(())
+                }
+            }
+            (false, Some(only), true) => self.flush_through(disk, only, ts),
+            _ => {
+                let (inline_lane, parallel_lanes): (usize, Vec<usize>) = if own_is_dirty {
+                    let mut others = Vec::with_capacity(
+                        usize::from(first_dirty.is_some()).saturating_add(extra_dirty.len()),
+                    );
+                    if let Some(first) = first_dirty {
+                        others.push(first);
+                    }
+                    others.extend(extra_dirty);
+                    (own_lane.ok_or_else(missing)?, others)
+                } else {
+                    (first_dirty.ok_or_else(missing)?, extra_dirty)
+                };
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(parallel_lanes.len());
+                    let mut fallback = Vec::new();
+                    for lane_idx in parallel_lanes {
+                        match std::thread::Builder::new()
+                            .spawn_scoped(scope, move || self.flush_through(disk, lane_idx, ts))
+                        {
+                            Ok(handle) => handles.push(handle),
+                            Err(_) => fallback.push(lane_idx),
+                        }
+                    }
+                    let mut first_err = self.flush_through(disk, inline_lane, ts).err();
+                    for lane_idx in fallback {
+                        if let Err(e) = self.flush_through(disk, lane_idx, ts) {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                    for handle in handles {
+                        let err = match handle.join() {
+                            Ok(Ok(())) => None,
+                            Ok(Err(e)) => Some(e),
+                            Err(_) => {
+                                self.poison();
+                                Some(LimboError::InternalError(
+                                    "versioned storage: a redo flush thread panicked".into(),
+                                ))
+                            }
+                        };
+                        if first_err.is_none() {
+                            first_err = err;
+                        }
+                    }
+                    match first_err {
+                        Some(e) => Err(e),
+                        None => Ok(()),
+                    }
+                })
+            }
+        }
     }
 
     /// Makes lane `i` durable through `ts`: nothing to do if a flush did already; else, under its
-    /// flush lock, what it holds pending written and flushed (none, if it holds nothing).
+    /// flush lock, writes and syncs what it holds pending and updates `durable` and
+    /// `dirty_since_ts`.
     fn flush_through(&self, disk: &dyn Disk, i: usize, ts: u64) -> Result<()> {
         let lane = self.get(i)?;
-        if lane.durable.load(Ordering::Acquire) >= ts {
+        if self.is_clean_for(lane, ts) {
             return Ok(());
         }
         let mut ends = lane.ends.lock();
         self.usable()?;
-        if lane.durable.load(Ordering::Acquire) >= ts {
+        if self.is_clean_for(lane, ts) {
             return Ok(());
         }
         let (bytes, records, through, turn) = {
             let mut p = lane.pending.lock();
-            // Read under the lane's lock: every record of the lane up to it is in what is taken.
-            let through = self.appended.load(Ordering::Acquire);
+            // Read under `lane.pending`: every commit of this lane through `through` is drained.
+            let drained_last = std::mem::take(&mut p.last_ts);
+            p.first_ts = [0, 0];
+            let max_drained = drained_last.iter().copied().max().unwrap_or(0);
+            let through = self.appended.load(Ordering::Acquire).max(max_drained);
             (
                 std::mem::take(&mut p.bytes),
                 std::mem::take(&mut p.records)
@@ -942,16 +1187,31 @@ impl Redo {
                 self.poison();
                 return Err(e);
             }
-            let n = u64::try_from(chunk.len()).map_err(|_| LimboError::IntegerOverflow)?;
+            let Ok(n) = u64::try_from(chunk.len()) else {
+                self.poison();
+                return Err(LimboError::IntegerOverflow);
+            };
+            let Some(next_end) = end.checked_add(n) else {
+                self.poison();
+                return Err(LimboError::IntegerOverflow);
+            };
             if let Some(e) = ends.get_mut(t) {
-                *e = end.checked_add(n).ok_or(LimboError::IntegerOverflow)?;
+                *e = next_end;
             }
         }
         if records > 0 {
             self.flushes.fetch_add(1, Ordering::Relaxed);
             self.flushed.fetch_add(records, Ordering::Relaxed);
         }
-        lane.durable.fetch_max(through, Ordering::AcqRel);
+        let d = lane
+            .durable
+            .fetch_max(through, Ordering::AcqRel)
+            .max(through);
+        {
+            let mut p = lane.pending.lock();
+            let next_dirty = earliest_undurable(&mut p, d);
+            lane.dirty_since_ts.store(next_dirty, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -969,13 +1229,23 @@ impl Redo {
         self.held(0).saturating_add(self.held(1))
     }
 
-    /// The newest commit through which every lane is durable.
+    /// Commit timestamp durably covered by `File::Data` checkpoints.
+    pub fn checkpoint_durable(&self) -> u64 {
+        self.checkpoint_durable.load(Ordering::Acquire)
+    }
+
+    /// Exact gap-free durable commit prefix across untouched lanes, recovery, and retried
+    /// checkpoints (`docs/design/engine.md §16.2`).
     pub fn durable(&self) -> u64 {
-        self.lanes
-            .iter()
-            .map(|l| l.durable.load(Ordering::Acquire))
-            .min()
-            .unwrap_or(0)
+        let cp = self.checkpoint_durable.load(Ordering::Acquire);
+        let mut prefix = self.appended.load(Ordering::Acquire);
+        for lane in &self.lanes {
+            let ds = lane.dirty_since_ts.load(Ordering::Acquire);
+            if ds <= prefix {
+                prefix = ds.saturating_sub(1);
+            }
+        }
+        prefix.max(cp)
     }
 
     /// Refused once a flush has failed.
@@ -995,28 +1265,50 @@ impl Redo {
     /// Cuts every lane's file of turn `turn` to nothing, with its records not yet flushed: a
     /// checkpoint durable on the data file holds its commits, every one up to `covered`.
     pub fn cut(&self, disk: &dyn Disk, turn: usize, covered: u64) -> Result<()> {
+        if turn >= 2 {
+            return Err(LimboError::InvalidArgument(format!(
+                "versioned storage: invalid redo turn {turn}"
+            )));
+        }
         for (i, lane) in self.lanes.iter().enumerate() {
             let mut ends = lane.ends.lock();
             {
                 let mut p = lane.pending.lock();
                 if let Some(bytes) = p.bytes.get_mut(turn) {
-                    bytes.clear();
+                    *bytes = Vec::new();
                 }
                 if let Some(n) = p.records.get_mut(turn) {
                     *n = 0;
                 }
+                if let Some(first) = p.first_ts.get_mut(turn) {
+                    *first = 0;
+                }
+                if let Some(last) = p.last_ts.get_mut(turn) {
+                    *last = 0;
+                }
             }
             let file = File::Redo { lane: i, turn };
-            disk.truncate(file, 0)?;
-            disk.sync(file)?;
+            if let Err(e) = disk.truncate(file, 0).and_then(|()| disk.sync(file)) {
+                self.poison();
+                return Err(e);
+            }
             if let Some(e) = ends.get_mut(turn) {
                 *e = 0;
             }
-            lane.durable.fetch_max(covered, Ordering::AcqRel);
+            let d = lane
+                .durable
+                .fetch_max(covered, Ordering::AcqRel)
+                .max(covered);
+            {
+                let mut p = lane.pending.lock();
+                let next_dirty = earliest_undurable(&mut p, d);
+                lane.dirty_since_ts.store(next_dirty, Ordering::Release);
+            }
         }
         if let Some(n) = self.logged.get(turn) {
             n.store(0, Ordering::Release);
         }
+        self.checkpoint_durable.fetch_max(covered, Ordering::AcqRel);
         Ok(())
     }
 }
@@ -1279,7 +1571,7 @@ mod tests {
     #[test]
     fn one_flush_makes_every_commit_appended_before_it_durable() {
         let disk = counting(1);
-        let redo = Redo::new(vec![[0, 0]], 0, 0).unwrap();
+        let redo = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
         let lane = redo.lane();
         for ts in 1..=10 {
             redo.append(lane, ts, &ops(1)).unwrap();
@@ -1306,7 +1598,7 @@ mod tests {
     #[test]
     fn a_commit_is_durable_once_every_lane_is_through_it() {
         let disk = counting(3);
-        let redo = Redo::new(vec![[0, 0]; 3], 0, 0).unwrap();
+        let redo = Redo::new(vec![[0, 0]; 3], 0, 0, 0).unwrap();
         let lanes: Vec<_> = (0..3).map(|_| redo.lane()).collect();
         redo.append(lanes[0], 1, &ops(1)).unwrap();
         redo.append(lanes[1], 2, &ops(2)).unwrap();
@@ -1326,7 +1618,7 @@ mod tests {
     #[test]
     fn appended_commits_are_durable_once_synced_and_merged_in_order() {
         let disk = crate::sync::Arc::new(Simulated::new(3, 4).unwrap());
-        let redo = crate::sync::Arc::new(Redo::new(vec![[0, 0]; 4], 0, 0).unwrap());
+        let redo = crate::sync::Arc::new(Redo::new(vec![[0, 0]; 4], 0, 0, 0).unwrap());
         let clock = crate::sync::Arc::new(Mutex::new(0u64));
         let threads: Vec<_> = (0..8)
             .map(|_| {
@@ -1418,5 +1710,83 @@ mod tests {
             merge(read(&disk).unwrap(), 2, 0),
             Err(LimboError::Corrupt(_))
         ));
+    }
+
+    /// `docs/design/engine.md §16.2`: `Lane` is 128-byte aligned to eliminate false sharing on
+    /// both `aarch64` and `x86_64`, and clean lanes skip both `ends` and `pending` mutexes under
+    /// all three skip conditions (`durable >= ts`, `last_pushed_ts <= durable`, `dirty_since_ts > ts`).
+    #[test]
+    fn w4_c2a_lane_alignment_and_zero_mutex_clean_lane_skip() {
+        assert_eq!(std::mem::align_of::<Lane>(), 128);
+        assert_eq!(std::mem::size_of::<Lane>() % 128, 0);
+
+        let disk = crate::sync::Arc::new(counting(8));
+        let redo = crate::sync::Arc::new(Redo::new(vec![[0, 0]; 8], 0, 0, 0).unwrap());
+
+        // Condition 1 (`durable >= ts`): lane 1 flushed through ts = 1.
+        redo.append(LaneId(1), 1, &ops(1)).unwrap();
+        redo.sync(&*disk, LaneId(1), 1).unwrap();
+        assert_eq!(disk.syncs.load(Ordering::Relaxed), 1);
+        assert_eq!(redo.durable(), 1);
+
+        // Push ts = 2 on lane 0, ts = 3 on lane 2 (dirty_since_ts = 3 > 2 -> Condition 3).
+        // Lanes 3..8 are untouched (last_pushed_ts == 0 <= durable == 0 -> Condition 2).
+        // Lane 1 has last_pushed_ts == 1 <= durable == 1 -> Condition 2, and durable == 1 < 2.
+        redo.append(LaneId(0), 2, &ops(2)).unwrap();
+        redo.append(LaneId(2), 3, &ops(3)).unwrap();
+        assert_eq!(redo.durable(), 1);
+
+        // Hold BOTH `ends` and `pending` locks on ALL clean lanes (1..8) while another thread
+        // syncs ts = 2 on lane 0: any mutex acquisition on lanes 1..8 would deadlock.
+        let held_locks: Vec<_> = (1..8)
+            .map(|i| (redo.lanes[i].ends.lock(), redo.lanes[i].pending.lock()))
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (disk_t, redo_t) = (disk.clone(), redo.clone());
+        let handle = std::thread::spawn(move || {
+            let res = redo_t.sync(&*disk_t, LaneId(0), 2);
+            tx.send(res).unwrap();
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("clean lanes must skip without acquiring ends or pending mutexes");
+        res.unwrap();
+        handle.join().unwrap();
+        // Also verify zero-mutex skip for `sync_all(2)` and Condition 1 (`durable >= 1` on lane 1
+        // and `durable >= 2` on lane 0).
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let (disk_t2, redo_t2) = (disk.clone(), redo.clone());
+        let handle2 = std::thread::spawn(move || {
+            let res = redo_t2.sync_all(&*disk_t2, 2);
+            tx2.send(res).unwrap();
+        });
+        rx2.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("sync_all must skip all clean lanes lock-free")
+            .unwrap();
+        handle2.join().unwrap();
+        drop(held_locks);
+
+        // Only lane 0 flushed for ts = 2 (total syncs: 1 from ts=1 + 1 from ts=2 = 2).
+        assert_eq!(disk.syncs.load(Ordering::Relaxed), 2);
+        assert_eq!(redo.durable(), 2);
+        // Condition 1 explicit check: lane 0 holds `durable >= 2` even after pushing ts = 4 to
+        // lane 0 (so `last_pushed_ts = 4 > 2`), while `sync(lane 0, 2)` still skips lane 0 without
+        // locking `ends` or `pending`!
+        redo.append(LaneId(0), 4, &ops(4)).unwrap();
+        let _l0_ends = redo.lanes[0].ends.lock();
+        let _l0_pending = redo.lanes[0].pending.lock();
+        let _l2_ends = redo.lanes[2].ends.lock();
+        let _l2_pending = redo.lanes[2].pending.lock();
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        let (disk_t3, redo_t3) = (disk.clone(), redo.clone());
+        let handle3 = std::thread::spawn(move || {
+            let res = redo_t3.sync(&*disk_t3, LaneId(0), 2);
+            tx3.send(res).unwrap();
+        });
+        rx3.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Condition 1 (durable >= ts) must skip without mutexes")
+            .unwrap();
+        handle3.join().unwrap();
+        assert_eq!(disk.syncs.load(Ordering::Relaxed), 2);
     }
 }
