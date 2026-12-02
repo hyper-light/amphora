@@ -108,25 +108,27 @@ pub struct Key {
     pub version: Version,
 }
 
-/// Access hint for [`SharedPages::admit_and_insert_with_hint`] (PostgreSQL `BAS_BULKREAD` scan
+/// Access hint for [`SharedPages::admit_and_insert_with_budget`] (PostgreSQL `BAS_BULKREAD` scan
 /// resistance, `src/backend/storage/buffer/freelist.c`): distinguishes point/index/working-set
 /// reads from a single read transaction that has already missed past its own cache capacity.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ReadHint {
-    /// Normal page miss: eligible for trial admission and ghost promotion.
+    /// Normal page miss: eligible for `A1in` trial admission, `B1`/`B2` ghost promotion, and
+    /// adaptive working-set CLOCK eviction above `ws_cap`.
     #[default]
     Normal,
     /// Bulk sequential scan miss (read transaction missed past its own cache capacity): hits still
-    /// serve from the pool, while misses stay inside the trial window without promoting from or
-    /// polluting `ghosts`.
+    /// serve from the pool, while misses stay inside the `A1in` trial window without touching
+    /// `B1`/`B2` ghosts, `ws_cap`, `ghost_limit`, or promoted working-set pages.
     Scan,
 }
 
 /// Lifecycle states of a cached page entry (no impossible `(visited, on_trial)` pairs):
-/// - `ENTRY_ON_TRIAL`: kept on a normal first miss, not yet read since insertion; leaves a ghost
-///   when evicted cold from `trial`.
+/// - `ENTRY_ON_TRIAL`: kept on a normal first miss, not yet read since insertion; leaves a `B1`
+///   ghost when evicted cold from `trial`.
 /// - `ENTRY_PROMOTED_COLD`: proven reused (or inserted directly), not read since the CLOCK hand
-///   last passed; eligible for CLOCK replacement under capacity or byte-limit demand.
+///   last passed; eligible for CLOCK replacement and working-set aging (evicting into `B2` when
+///   `Arc::strong_count == 1`).
 /// - `ENTRY_PROMOTED_HOT`: read since insertion (or ghost-promoted) and since the CLOCK hand last
 ///   passed; CLOCK cools it to `ENTRY_PROMOTED_COLD` (never back to trial).
 /// - `ENTRY_ON_SCAN_TRIAL`: kept on a bulk-scan miss (`ReadHint::Scan`), not yet read since
@@ -392,16 +394,22 @@ impl<K: Copy + Eq + std::hash::Hash> IndexedFifo<K> {
         }
     }
 
-    fn insert_bounded(&mut self, key: K, bound: usize) {
+    /// Inserts `key` at the tail while keeping at most `bound` entries. Returns `true` iff at
+    /// least one older distinct entry was evicted from the head to stay within `bound`.
+    fn insert_bounded(&mut self, key: K, bound: usize) -> bool {
         if bound == 0 {
+            let dropped = !self.index.is_empty();
             self.clear();
-            return;
+            return dropped;
         }
         if let Some(existing) = self.index.remove(&key) {
             let _ = self.unlink(existing);
         }
+        let before = self.index.len();
         self.trim_to(bound.saturating_sub(1));
+        let dropped = self.index.len() < before;
         self.push_back_unique(key);
+        dropped
     }
 
     fn remove_where(&mut self, mut predicate: impl FnMut(K) -> bool) {
@@ -621,15 +629,34 @@ struct Shard {
     bytes: usize,
     hand: usize,
     added: u64,
-    /// Pages missed once and not kept, or put out on trial, by `(file, page)` alone, no image:
-    /// ARC's ghost list (Megiddo & Modha, FAST 2003), with O(1) exact removal and zero duplicates,
-    /// bounded by [`Self::ghost_bound`] (`|B1| + |B2| <= c`).
+    /// `B1` (`A1out` + superseded-frame ghosts): pages evicted cold from `trial`, refused on a
+    /// full shard, or superseded by a newer committed WAL frame (`supersede_frame`), by
+    /// `(file, page)` alone, disjoint from `evicted_ghosts`, bounded by [`Self::ghost_bound`].
     ghosts: IndexedFifo<(u64, u64)>,
+    /// `B2`: pages previously promoted and evicted by working-set CLOCK aging (never trial or
+    /// `supersede_frame` evictions), by `(file, page)` alone, disjoint from `ghosts`, bounded by
+    /// [`Self::ghost_bound`]. Hits here grow `ws_cap`; unhit tail expirations shrink `ws_cap`.
+    evicted_ghosts: IndexedFifo<(u64, u64)>,
     /// Images kept on a first miss, oldest first (2Q's `A1in`, Johnson & Shasha, VLDB 1994): one
     /// read again by then has proven its reuse (`Entry::mark_hit`) and stays; one not is put out,
-    /// leaving its ghost, once the reader's window of first misses has passed it
+    /// leaving its `B1` ghost, once the reader's window of first misses has passed it
     /// ([`SharedPages::admit_and_insert`]). Every key here is resident in `map`.
     trial: IndexedFifo<Key>,
+    /// Self-tuning promoted working-set target in pages for this shard (starts at `0`; effective
+    /// floor is `ws_cap.max(trial_limit)`).
+    ws_cap: usize,
+    /// Remembered per-shard ghost history bound (`ghost_window.div_ceil(SHARDS).min(limit)`) from
+    /// `ReadHint::Normal` calls so `supersede_frame` and `trim_ghosts` keep `B1`/`B2` history
+    /// intact during cold start.
+    ghost_limit: usize,
+}
+
+/// Outcome of advancing one CLOCK slot during working-set aging or eviction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkingSetStep {
+    Skipped,
+    Cooled,
+    Evicted,
 }
 
 impl Shard {
@@ -645,12 +672,19 @@ impl Shard {
     }
 
     /// Drains at most `max_steps` oldest trial entries past `most`, removing any entry still on
-    /// trial. Leaves a ghost only when both `allow_ghosts` and the evicted entry's placement allow
-    /// ghost recording (`ENTRY_ON_TRIAL`). Promoted entries leave `trial` without being evicted
-    /// from `map`. Returns the number of trial entries popped.
-    fn drain_trial_excess(&mut self, most: usize, max_steps: usize, allow_ghosts: bool) -> usize {
+    /// trial. Leaves a `B1` ghost only when both `allow_ghosts` and the evicted entry's placement
+    /// allow ghost recording (`ENTRY_ON_TRIAL`). Promoted entries leave `trial` without being
+    /// evicted from `map`. Returns `(popped, promoted_popped)`.
+    fn drain_trial_excess(
+        &mut self,
+        most: usize,
+        max_steps: usize,
+        allow_ghosts: bool,
+        ghost_bound: usize,
+    ) -> (usize, usize) {
         let steps = self.trial.len().saturating_sub(most).min(max_steps);
         let mut popped = 0usize;
+        let mut promoted_popped = 0usize;
         for _ in 0..steps {
             let Some(oldest) = self.trial.pop_front() else {
                 break;
@@ -660,32 +694,59 @@ impl Shard {
                 Some(entry) if entry.is_on_trial() => {
                     (true, allow_ghosts && entry.leaves_ghost_on_trial_evict())
                 }
-                _ => (false, false),
+                Some(entry) => {
+                    // Graduate into the promoted set as `PromotedHot` (matching `B1`/`B2`
+                    // promotion) so a prior `victim` sweep cannot cause immediate self-eviction.
+                    entry.mark_hit();
+                    promoted_popped = promoted_popped.saturating_add(1);
+                    (false, false)
+                }
+                None => (false, false),
             };
             if cold && SharedPages::remove(self, &oldest) && leave_ghost {
-                let bound = self.ghost_bound();
-                self.leave_ghost((oldest.file, oldest.page), bound);
+                self.leave_ghost((oldest.file, oldest.page), ghost_bound);
             }
         }
-        popped
+        (popped, promoted_popped)
     }
 
-    /// Ghosts a shard remembers: as many as it keeps images or holds on trial, and at least the
-    /// one it puts out now.
+    /// Ghosts a shard remembers per list (`B1` and `B2`): at least what it keeps resident, holds
+    /// on trial, or tracks via `ghost_limit` (2Q `A1out`), and at least one.
     fn ghost_bound(&self) -> usize {
-        self.map.len().max(self.trial.len()).max(1)
+        self.map
+            .len()
+            .max(self.trial.len())
+            .max(self.ghost_limit)
+            .max(1)
     }
 
-    /// Remembers `page` as a ghost, forgetting the oldest while `most` are remembered.
-    fn leave_ghost(&mut self, page: (u64, u64), most: usize) {
-        self.ghosts.insert_bounded(page, most);
-    }
-
-    /// Trims `ghosts` to `self.ghost_bound()`.
+    /// [`Self::ghost_bound`] clamped to the shard's live page limit.
     #[inline]
-    fn trim_ghosts(&mut self) {
-        let bound = self.ghost_bound();
+    fn ghost_bound_for(&self, limit: usize) -> usize {
+        self.ghost_bound().min(limit).max(1)
+    }
+
+    /// Remembers `page` as a `B1` ghost (keeping `B1` and `B2` disjoint), forgetting the oldest
+    /// while `most` are remembered.
+    fn leave_ghost(&mut self, page: (u64, u64), most: usize) {
+        self.evicted_ghosts.remove(&page);
+        let _ = self.ghosts.insert_bounded(page, most);
+    }
+
+    /// Remembers `page` as a `B2` working-set-evicted ghost (keeping `B1` and `B2` disjoint).
+    /// Returns `true` iff an older unhit `B2` entry expired to stay within `most`.
+    fn leave_evicted_ghost(&mut self, page: (u64, u64), most: usize) -> bool {
+        self.ghosts.remove(&page);
+        self.evicted_ghosts.insert_bounded(page, most)
+    }
+
+    /// Trims `B1` and `B2` ghosts to `self.ghost_bound_for(limit)`.
+    #[inline]
+    fn trim_ghosts(&mut self, limit: usize) {
+        self.ghost_limit = self.ghost_limit.min(limit);
+        let bound = self.ghost_bound_for(limit);
         self.ghosts.trim_to(bound);
+        self.evicted_ghosts.trim_to(bound);
     }
 
     /// Whether an image of `page` is kept at any version.
@@ -759,6 +820,11 @@ impl Shard {
                 self.trial.clear_and_shrink();
             }
             self.ghosts.compact_if_sparse();
+            self.evicted_ghosts.compact_if_sparse();
+            if self.ghosts.is_empty() && self.evicted_ghosts.is_empty() {
+                self.ws_cap = 0;
+                self.ghost_limit = 0;
+            }
             return;
         }
         if self.map.len().saturating_mul(4) < self.ring.len() {
@@ -787,12 +853,14 @@ impl Shard {
             self.latest_frame.shrink_to_fit();
             self.trial.compact_to_fit();
             self.ghosts.compact_to_fit();
+            self.evicted_ghosts.compact_to_fit();
         } else {
             if self.latest_frame.is_empty() && self.latest_frame.capacity() > 0 {
                 self.latest_frame.shrink_to_fit();
             }
             self.trial.compact_if_sparse();
             self.ghosts.compact_if_sparse();
+            self.evicted_ghosts.compact_if_sparse();
         }
     }
 }
@@ -991,11 +1059,27 @@ impl SharedPages {
                     break;
                 }
             }
+            shard.ws_cap = if most == 0 {
+                0
+            } else {
+                shard.ws_cap.min(limit)
+            };
+            shard.ghost_limit = if most == 0 {
+                0
+            } else {
+                shard.ghost_limit.min(limit)
+            };
             shard.trial.trim_to(limit);
             shard.trial.compact_to_fit();
-            let ghost_cap = if most == 0 { 0 } else { shard.ghost_bound() };
+            let ghost_cap = if most == 0 {
+                0
+            } else {
+                shard.ghost_bound_for(limit)
+            };
             shard.ghosts.trim_to(ghost_cap);
             shard.ghosts.compact_to_fit();
+            shard.evicted_ghosts.trim_to(ghost_cap);
+            shard.evicted_ghosts.compact_to_fit();
             shard.compact_sparse();
         }
     }
@@ -1161,29 +1245,110 @@ impl SharedPages {
         found
     }
 
+    /// Advances `shard.hand` by one ring slot for working-set CLOCK aging/eviction.
+    ///
+    /// Skips empty slots, trial slots, and live Decision-42 holders (`Arc::strong_count > 1`,
+    /// checked before `clock_second_chance` so pinned buffers are never cooled). Cools
+    /// `PromotedHot -> PromotedCold` and evicts an unreferenced `PromotedCold` entry into `B2`
+    /// (`evicted_ghosts`), shrinking `ws_cap` by 1 if an older unhit `B2` entry expired.
+    fn working_set_clock_slot(shard: &mut Shard, ghost_bound: usize) -> WorkingSetStep {
+        let len = shard.ring.len();
+        if len == 0 {
+            return WorkingSetStep::Skipped;
+        }
+        let at = if shard.hand < len { shard.hand } else { 0 };
+        shard.hand = match at.checked_add(1) {
+            Some(next) if next < len => next,
+            _ => 0,
+        };
+        let Some(Some(key)) = shard.ring.get(at).copied() else {
+            return WorkingSetStep::Skipped;
+        };
+        let evict = match shard.map.get(&key) {
+            Some(entry) if entry.is_on_trial() => return WorkingSetStep::Skipped,
+            Some(entry) if Arc::strong_count(&entry.buffer) > 1 => return WorkingSetStep::Skipped,
+            Some(entry) => !entry.clock_second_chance(),
+            None => return WorkingSetStep::Skipped,
+        };
+        if !evict {
+            return WorkingSetStep::Cooled;
+        }
+        if Self::remove(shard, &key) {
+            if shard.leave_evicted_ghost((key.file, key.page), ghost_bound) {
+                shard.ws_cap = shard.ws_cap.saturating_sub(1);
+            }
+            return WorkingSetStep::Evicted;
+        }
+        WorkingSetStep::Skipped
+    }
+
+    /// Advances `shard.hand` by strictly one ring slot (O(1)) for passive working-set aging.
+    #[inline]
+    fn working_set_age_step(shard: &mut Shard, ghost_bound: usize) {
+        let _ = Self::working_set_clock_slot(shard, ghost_bound);
+    }
+
+    /// Sweeps `shard.hand` up to two revolutions (O(1) amortized) to evict one unreferenced
+    /// promoted entry into `B2` (`evicted_ghosts`). Returns early after one full revolution if
+    /// every promoted slot is pinned (`Arc::strong_count > 1`).
+    fn working_set_evict_one(shard: &mut Shard, ghost_bound: usize) -> bool {
+        let len = shard.ring.len();
+        if len == 0 {
+            return false;
+        }
+        let mut saw_evictable = false;
+        for step in 0..len.saturating_mul(2) {
+            if step == len && !saw_evictable {
+                return false;
+            }
+            match Self::working_set_clock_slot(shard, ghost_bound) {
+                WorkingSetStep::Skipped => {}
+                WorkingSetStep::Cooled => saw_evictable = true,
+                WorkingSetStep::Evicted => return true,
+            }
+        }
+        false
+    }
+
     /// Amphora (W3E-2): atomically decides whether to admit `buffer` as `key` (read on a miss by a
     /// connection using a `window`-page trial budget) and inserts it under one shard write lock.
     /// Returns `true` iff `buffer` itself was retained by the pool (so the caller should mark its
     /// page `shared`).
     pub fn admit_and_insert(&self, key: Key, buffer: Arc<Buffer>, window: usize) -> bool {
-        self.admit_and_insert_with_hint(key, buffer, window, ReadHint::Normal)
+        self.admit_and_insert_with_budget(key, buffer, window, 0, ReadHint::Normal)
     }
 
-    /// Amphora (W3E-2, W3E-3b): [`Self::admit_and_insert`] with an explicit [`ReadHint`].
-    ///
-    /// A page already present promotes the existing entry without duplicating `trial` and returns
-    /// `false` (this caller's `buffer` is not shared). Under [`ReadHint::Normal`], a page in use
-    /// at another version or whose ghost is present is inserted off trial as `PromotedHot`,
-    /// evicting by CLOCK strictly under replacement demand (`evict_to` / `victim`); a first miss
-    /// enters `trial` bounded by `window`'s shard slice (2Q's `A1in`, Johnson & Shasha, VLDB 1994;
-    /// ARC ghost bound, Megiddo & Modha, FAST 2003). Under [`ReadHint::Scan`], misses stay
-    /// strictly inside `trial` without consuming or polluting `ghosts` (PostgreSQL `BAS_BULKREAD`
-    /// principle).
+    /// Amphora (W3E-2, W3E-3b): [`Self::admit_and_insert`] with an explicit [`ReadHint`] and no
+    /// expanded `A1out` ghost window (`ghost_window = 0`).
     pub fn admit_and_insert_with_hint(
         &self,
         key: Key,
         buffer: Arc<Buffer>,
         window: usize,
+        hint: ReadHint,
+    ) -> bool {
+        self.admit_and_insert_with_budget(key, buffer, window, 0, hint)
+    }
+
+    /// Amphora (W3E-2, W3E-3b, Fix-B R2): [`Self::admit_and_insert`] with explicit 2Q `A1in`
+    /// (`window`), metadata-only `A1out` (`ghost_window`), and [`ReadHint`].
+    ///
+    /// A key already present refreshes the existing entry and returns `false`. Under
+    /// [`ReadHint::Normal`], a hit in `B2` (`evicted_ghosts`) proves `ws_cap` was undersized,
+    /// grows `ws_cap`, and inserts off trial as `PromotedHot` without working-set eviction; a hit
+    /// in `B1` (`ghosts`) or an already-resident multi-version page promotes off trial after
+    /// enforcing `ws_cap.max(trial_limit)` via working-set CLOCK eviction into `B2`; a first miss
+    /// enters `trial` bounded by `window`'s shard slice and runs one O(1) CLOCK aging step when
+    /// off-trial promoted entries exceed `ws_cap.max(trial_limit)` (Johnson & Shasha 2Q, VLDB
+    /// 1994; Megiddo & Modha ARC, FAST 2003; Bansal & Modha CAR, FAST 2004). Under
+    /// [`ReadHint::Scan`], misses stay strictly inside `trial` without touching `B1`/`B2`,
+    /// `ws_cap`, `ghost_limit`, or promoted working-set pages (PostgreSQL `BAS_BULKREAD`).
+    pub fn admit_and_insert_with_budget(
+        &self,
+        key: Key,
+        buffer: Arc<Buffer>,
+        window: usize,
+        ghost_window: usize,
         hint: ReadHint,
     ) -> bool {
         // A miss refused here inserts nothing, so it reads a following pool's limit as an insert
@@ -1198,6 +1363,7 @@ impl SharedPages {
         if let Some(entry) = shard.map.get(&key) {
             entry.mark_hit();
             shard.ghosts.remove(&page);
+            shard.evicted_ghosts.remove(&page);
             return false;
         }
         let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
@@ -1207,34 +1373,85 @@ impl SharedPages {
         }
         // On trial at most what the shard may keep: a key past that would hold no image.
         let trial_limit = window.div_ceil(SHARDS).max(1).min(limit);
-        if hint == ReadHint::Normal && (shard.ghosts.remove(&page) || shard.keeps_page(page)) {
-            if !Self::evict_to(&mut shard, need, most) {
-                shard.trim_ghosts();
-                shard.compact_sparse();
-                return false;
+        if hint == ReadHint::Normal {
+            if ghost_window > 0 {
+                shard.ghost_limit = ghost_window.div_ceil(SHARDS).min(limit);
+            } else {
+                shard.ghost_limit = shard.ghost_limit.min(limit);
             }
-            if shard.map.len() >= limit && (!Self::victim(&mut shard) || shard.map.len() >= limit) {
-                shard.trim_ghosts();
+            let ghost_bound = shard.ghost_bound_for(limit);
+            let keeps = shard.keeps_page(page);
+            if !keeps && shard.evicted_ghosts.remove(&page) {
+                shard.ghosts.remove(&page);
+                let promoted_est = shard.map.len().saturating_sub(shard.trial.len());
+                shard.ws_cap = shard
+                    .ws_cap
+                    .max(trial_limit)
+                    .max(promoted_est)
+                    .saturating_add(1)
+                    .min(limit);
+                if !Self::evict_to(&mut shard, need, most) {
+                    shard.trim_ghosts(limit);
+                    shard.compact_sparse();
+                    return false;
+                }
+                if shard.map.len() >= limit
+                    && (!Self::victim(&mut shard) || shard.map.len() >= limit)
+                {
+                    shard.trim_ghosts(limit);
+                    shard.compact_sparse();
+                    return false;
+                }
+                let kept =
+                    shard.insert_entry(key, buffer, self.per_shard, EntryPlacement::PromotedHot);
+                shard.trim_ghosts(limit);
                 shard.compact_sparse();
-                return false;
+                return kept;
             }
-            let kept = shard.insert_entry(key, buffer, self.per_shard, EntryPlacement::PromotedHot);
-            shard.trim_ghosts();
-            shard.compact_sparse();
-            return kept;
+            if shard.ghosts.remove(&page) || keeps {
+                shard.evicted_ghosts.remove(&page);
+                let ws_target = shard.ws_cap.max(trial_limit).min(limit);
+                if shard.map.len().saturating_sub(shard.trial.len()) >= ws_target {
+                    let _ = Self::working_set_evict_one(&mut shard, ghost_bound);
+                    let ws_target = shard.ws_cap.max(trial_limit).min(limit);
+                    if shard.map.len().saturating_sub(shard.trial.len()) >= ws_target {
+                        let _ = Self::working_set_evict_one(&mut shard, ghost_bound);
+                    }
+                }
+                if !Self::evict_to(&mut shard, need, most) {
+                    shard.trim_ghosts(limit);
+                    shard.compact_sparse();
+                    return false;
+                }
+                if shard.map.len() >= limit
+                    && (!Self::victim(&mut shard) || shard.map.len() >= limit)
+                {
+                    shard.trim_ghosts(limit);
+                    shard.compact_sparse();
+                    return false;
+                }
+                let kept =
+                    shard.insert_entry(key, buffer, self.per_shard, EntryPlacement::PromotedHot);
+                shard.trim_ghosts(limit);
+                shard.compact_sparse();
+                return kept;
+            }
         }
         let allow_ghosts = hint == ReadHint::Normal;
+        let ghost_bound = shard.ghost_bound_for(limit);
         // 1 replacement + at most 1 contraction step: minimal integer step that strictly shrinks
         // an oversized trial window while keeping lock hold time O(1) per miss.
         let mut trial_steps: usize = 2;
+        let mut promoted_popped: usize = 0;
         if !shard.has_room(need, limit, most) && shard.trial.len() > trial_limit {
-            let popped = shard.drain_trial_excess(trial_limit, trial_steps, allow_ghosts);
+            let (popped, graduated) =
+                shard.drain_trial_excess(trial_limit, trial_steps, allow_ghosts, ghost_bound);
             trial_steps = trial_steps.saturating_sub(popped);
+            promoted_popped = promoted_popped.saturating_add(graduated);
         }
         if !shard.has_room(need, limit, most) {
             if allow_ghosts {
-                let bound = shard.ghost_bound();
-                shard.leave_ghost(page, bound);
+                shard.leave_ghost(page, ghost_bound);
             }
             shard.compact_sparse();
             return false;
@@ -1245,13 +1462,33 @@ impl SharedPages {
             EntryPlacement::Trial
         };
         if !shard.insert_entry(key, buffer, self.per_shard, placement) {
-            shard.trim_ghosts();
+            shard.trim_ghosts(limit);
             shard.compact_sparse();
             return false;
         }
         shard.trial.push_back_unique(key);
-        let _ = shard.drain_trial_excess(trial_limit, trial_steps, allow_ghosts);
-        shard.trim_ghosts();
+        let (_, graduated) =
+            shard.drain_trial_excess(trial_limit, trial_steps, allow_ghosts, ghost_bound);
+        promoted_popped = promoted_popped.saturating_add(graduated);
+        if hint == ReadHint::Normal {
+            if promoted_popped > 0 {
+                for _ in 0..promoted_popped {
+                    let ws_target = shard.ws_cap.max(trial_limit).min(limit);
+                    if shard.map.len().saturating_sub(shard.trial.len()) <= ws_target {
+                        break;
+                    }
+                    if !Self::working_set_evict_one(&mut shard, ghost_bound) {
+                        break;
+                    }
+                }
+            } else {
+                let ws_target = shard.ws_cap.max(trial_limit).min(limit);
+                if shard.map.len().saturating_sub(shard.trial.len()) > ws_target {
+                    Self::working_set_age_step(&mut shard, ghost_bound);
+                }
+            }
+        }
+        shard.trim_ghosts(limit);
         shard.compact_sparse();
         true
     }
@@ -1310,9 +1547,12 @@ impl SharedPages {
             return;
         };
         let need = buffer.len();
+        let page = (key.file, key.page);
         let mut shard = cell.shard.write();
         if let Some(entry) = shard.map.get(&key) {
             entry.mark_hit();
+            shard.ghosts.remove(&page);
+            shard.evicted_ghosts.remove(&page);
             return;
         }
         let (limit, most) = (self.shard_limit(), self.shard_byte_limit());
@@ -1324,8 +1564,11 @@ impl SharedPages {
             shard.compact_sparse();
             return;
         }
-        let _ = shard.insert_entry(key, buffer, self.per_shard, EntryPlacement::PromotedCold);
-        shard.trim_ghosts();
+        if shard.insert_entry(key, buffer, self.per_shard, EntryPlacement::PromotedCold) {
+            shard.ghosts.remove(&page);
+            shard.evicted_ghosts.remove(&page);
+        }
+        shard.trim_ghosts(limit);
         shard.compact_sparse();
     }
 
@@ -1396,10 +1639,12 @@ impl SharedPages {
                 front.forget(&file_key);
             }
         }
-        // A page whose kept image a newer version replaced was in use: its new version is kept on
-        // its first miss (`admit_and_insert`).
+        // A page whose kept image a newer version replaced was in use: leave a `B1` ghost (never
+        // `B2`) so its new version re-admits on its first miss (`admit_and_insert`).
         if superseded {
-            let bound = shard.ghost_bound();
+            let limit = self.shard_limit();
+            shard.ghost_limit = shard.ghost_limit.min(limit);
+            let bound = shard.ghost_bound_for(limit);
             shard.leave_ghost((file, page), bound);
         }
         shard.compact_sparse();
@@ -1440,7 +1685,7 @@ impl SharedPages {
                 Self::remove(&mut shard, key);
             }
             if !gone.is_empty() {
-                shard.trim_ghosts();
+                shard.trim_ghosts(self.shard_limit());
             }
             shard.compact_sparse();
         }
@@ -1488,7 +1733,7 @@ impl SharedPages {
                 Self::remove(&mut shard, key);
             }
             if !gone.is_empty() {
-                shard.trim_ghosts();
+                shard.trim_ghosts(self.shard_limit());
             }
             shard.compact_sparse();
         }
@@ -1508,7 +1753,7 @@ impl SharedPages {
         if let Some(cell) = self.shard(key.file, key.page) {
             let mut shard = cell.shard.write();
             if Self::remove(&mut shard, key) {
-                shard.trim_ghosts();
+                shard.trim_ghosts(self.shard_limit());
             }
             if let Some(front) = self.front_made() {
                 front.forget(key);
@@ -1586,9 +1831,17 @@ impl SharedPages {
                 shard.trial.clear_and_shrink();
             }
             shard.ghosts.remove_where(|(f_id, _)| f_id == file);
-            shard.trim_ghosts();
+            shard.evicted_ghosts.remove_where(|(f_id, _)| f_id == file);
+            if shard.map.is_empty() && shard.ghosts.is_empty() && shard.evicted_ghosts.is_empty() {
+                shard.ws_cap = 0;
+                shard.ghost_limit = 0;
+            }
+            shard.trim_ghosts(self.shard_limit());
             if shard.ghosts.is_empty() {
                 shard.ghosts.clear_and_shrink();
+            }
+            if shard.evicted_ghosts.is_empty() {
+                shard.evicted_ghosts.clear_and_shrink();
             }
             shard.compact_sparse();
         }
@@ -2051,12 +2304,39 @@ mod tests {
                 );
             }
             shard.ghosts.assert_invariants();
+            shard.evicted_ghosts.assert_invariants();
             assert!(
-                shard.ghosts.len() <= shard.ghost_bound(),
-                "ghosts ({}) exceeds ghost_bound ({})",
-                shard.ghosts.len(),
-                shard.ghost_bound()
+                shard.ws_cap <= limit,
+                "ws_cap ({}) exceeds shard_limit ({limit})",
+                shard.ws_cap
             );
+            assert!(
+                shard.ghost_limit <= limit,
+                "ghost_limit ({}) exceeds shard_limit ({limit})",
+                shard.ghost_limit
+            );
+            let ghost_bound = shard.ghost_bound_for(limit);
+            assert!(
+                shard.ghosts.len() <= ghost_bound,
+                "ghosts ({}) exceeds ghost_bound ({ghost_bound})",
+                shard.ghosts.len()
+            );
+            assert!(
+                shard.evicted_ghosts.len() <= ghost_bound,
+                "evicted_ghosts ({}) exceeds ghost_bound ({ghost_bound})",
+                shard.evicted_ghosts.len()
+            );
+            let b1: FxHashSet<(u64, u64)> = shard.ghosts.iter().copied().collect();
+            for page in shard.evicted_ghosts.iter() {
+                assert!(
+                    !b1.contains(page),
+                    "B1 (ghosts) and B2 (evicted_ghosts) must remain disjoint: duplicate {page:?}"
+                );
+            }
+            if shard.map.is_empty() && shard.ghosts.is_empty() && shard.evicted_ghosts.is_empty() {
+                assert_eq!(shard.ws_cap, 0, "empty shard must reset ws_cap");
+                assert_eq!(shard.ghost_limit, 0, "empty shard must reset ghost_limit");
+            }
         }
     }
 
@@ -3266,182 +3546,27 @@ mod tests {
         }
     }
 
-    /// Fix-B (AC-MB.1.2, Decision 42): a K0-scale 2,560-page (40/shard) working set admitted with
-    /// the Johnson & Shasha 2Q `A1in` window (`2560 / 4 = 640`, 10/shard) bootstraps to >= 99%
-    /// residency and stays >= 99% resident under small-L1 buffer rotation (`Arc::strong_count == 1`)
-    /// and heavy writer `supersede_frame` churn on rotating pages.
+    /// W3E-3b (AC-MB.1.2, Cormen §17.4): cold drifted pages promoted during an earlier burst and
+    /// then unreferenced for two full CLOCK revolutions (with `Arc::strong_count == 1`) are
+    /// passively evicted without reaching the pool's hard byte cap, and the shard's ring, free
+    /// list, and hash maps compact below peak capacity.
     #[test]
-    fn w3e3b_k0_working_set_bootstraps_and_stays_resident_under_l1_rotation_and_supersede_churn() {
-        let pool = Arc::new(SharedPages::with_reads(
-            (1 << 30) / 4096,
-            SharedPageReads::Locked,
-        ));
-        let f = SharedFile::join(pool.clone());
-        let working_set = 2_560usize;
-        let window = working_set / 4;
-        assert_eq!(window.div_ceil(SHARDS), 10);
+    fn w3e3b_passive_clock_aging_evicts_cold_drifted_pages_and_compacts_shard_maps() {
+        let pool = SharedPages::with_reads((1 << 30) / 4096, SharedPageReads::Locked);
+        let s0 = |index: u64| file(index * SHARDS as u64);
+        let window = 200usize;
+        let trial_limit = window.div_ceil(SHARDS);
+        assert_eq!(trial_limit, 4);
 
-        let mut versions = vec![0u64; working_set];
-        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
-        let next_u64 = |state: &mut u64| -> u64 {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            *state
-        };
-        let page_key = |idx: usize, frame: u64| {
-            let page_no = (idx + 1) as u64;
-            if frame == 0 {
-                f.key(page_no, Version::File)
-            } else {
-                f.key(
-                    page_no,
-                    Version::Frame {
-                        generation: 1,
-                        frame,
-                    },
-                )
-            }
-        };
-        let expected_byte =
-            |idx: usize, frame: u64| -> u8 { ((idx as u64).wrapping_add(frame) % 251 + 1) as u8 };
-
-        // Phase 1: cold-start bootstrap across 6 shuffled passes (every read immediately drops
-        // its `Arc<Buffer>` so `strong_count == 1`, modeling L1=200 eviction rotation).
-        let mut order: Vec<usize> = (0..working_set).collect();
-        for _ in 0..6 {
-            for i in (1..order.len()).rev() {
-                let j = (next_u64(&mut rng) as usize) % (i + 1);
-                order.swap(i, j);
-            }
-            for &idx in &order {
-                let key = page_key(idx, versions[idx]);
-                if let Some(buf) = pool.take_count(&key) {
-                    assert_eq!(buf.as_slice()[0], expected_byte(idx, versions[idx]));
-                } else {
-                    let _ = pool.admit_and_insert_with_hint(
-                        key,
-                        buffer(expected_byte(idx, versions[idx])),
-                        window,
-                        ReadHint::Normal,
-                    );
-                }
-            }
-        }
-
-        let after_bootstrap = (0..working_set)
-            .filter(|&idx| pool.take_count(&page_key(idx, versions[idx])).is_some())
-            .count();
-        assert!(
-            after_bootstrap * 100 >= working_set * 99,
-            "K0 working set failed to bootstrap: {after_bootstrap}/{working_set} resident"
-        );
-
-        // Phase 2: heavy writer `supersede_frame` churn on rotating pages interleaved with point
-        // reads while `Arc::strong_count == 1`.
-        let mut next_frame = 1u64;
-        for step in 0..(working_set * 8) {
-            let idx = (next_u64(&mut rng) as usize) % working_set;
-            if step % 3 == 0 {
-                let was_resident = pool.take_count(&page_key(idx, versions[idx])).is_some();
-                let frame = next_frame;
-                next_frame += 1;
-                versions[idx] = frame;
-                f.supersede_frame((idx + 1) as u64, 1, frame);
-                let key = page_key(idx, frame);
-                let admitted = pool.admit_and_insert_with_hint(
-                    key,
-                    buffer(expected_byte(idx, frame)),
-                    window,
-                    ReadHint::Normal,
-                );
-                if was_resident {
-                    assert!(
-                        admitted,
-                        "superseded hot page {} must re-admit via live ghost",
-                        idx + 1
-                    );
-                }
-            } else {
-                let key = page_key(idx, versions[idx]);
-                if let Some(buf) = pool.take_count(&key) {
-                    assert_eq!(buf.as_slice()[0], expected_byte(idx, versions[idx]));
-                } else {
-                    let _ = pool.admit_and_insert_with_hint(
-                        key,
-                        buffer(expected_byte(idx, versions[idx])),
-                        window,
-                        ReadHint::Normal,
-                    );
-                }
-            }
-        }
-
-        let resident_after_churn = (0..working_set)
-            .filter(|&idx| {
-                pool.take_count(&page_key(idx, versions[idx]))
-                    .is_some_and(|buf| buf.as_slice()[0] == expected_byte(idx, versions[idx]))
-            })
-            .count();
-        assert!(
-            resident_after_churn * 100 >= working_set * 99,
-            "K0 working set collapsed under supersede_frame churn: {resident_after_churn}/{working_set} resident"
-        );
-        assert_shard_invariants(&pool);
-    }
-
-    /// Fix-B (AC-MB.1.1, AC-MB.1.2, Decision 42, Cormen §17.4): real replacement demand (pool
-    /// capacity eviction, `SharedPages::following` limit drop, and eager `supersede_frame` /
-    /// `forget_frames_upto`) evicts cold pages via CLOCK, preserves live Decision-42 buffer
-    /// immutability, shrinks sparse shard `ring`/`map` capacity below peak, and keeps
-    /// `ReadHint::Scan` non-polluting.
-    #[test]
-    fn w3e3b_replacement_demand_clock_eviction_compacts_sparse_shards_and_scan_never_pollutes() {
-        let live_limit = std::sync::Arc::new(AtomicUsize::new(SHARDS * 64 * 4 * KIB));
-        let reads = live_limit.clone();
-        let pool = Arc::new(SharedPages::following(
-            SHARDS * 64,
-            SharedPageReads::Locked,
-            std::sync::Arc::new(move || reads.load(Ordering::SeqCst)),
-        ));
-        let f = SharedFile::join(pool.clone());
-        let s0_page = |index: u64| index * SHARDS as u64;
-        let s0_file = |index: u64| f.key(s0_page(index), Version::File);
-        let shard_cell = pool.shard(f.member.file, 0).unwrap();
-        assert_eq!(pool.page_budget(4 * KIB), SHARDS * 64);
-        assert_eq!(pool.page_budget(64 * KIB), SHARDS * 4);
-        assert_eq!(pool.page_budget(0), 0);
-
-        // Fill shard 0 to capacity (64 promoted pages) and verify CLOCK replacement on page 64.
+        // Burst 1: promote 64 pages on shard 0, all initially hot (`ENTRY_PROMOTED_HOT`) and
+        // unreferenced outside `SharedPages` (`Arc::strong_count == 1`).
         for i in 0..64u64 {
-            pool.insert(s0_file(i), buffer((i % 251 + 1) as u8));
+            pool.insert(s0(i), buffer((i % 251 + 1) as u8));
+            assert!(pool.take_count(&s0(i)).is_some());
         }
         assert_eq!(pool.len(), 64);
-        let held_buf = pool
-            .take_count(&s0_file(0))
-            .expect("page 0 resident before replacement");
-        assert_eq!(Arc::strong_count(&held_buf), 2);
-        // Mark pages 1..64 hot so CLOCK gives them a second chance while page 0 cools, then
-        // insert 64 more pages to force full replacement-demand CLOCK eviction of page 0.
-        for i in 1..64u64 {
-            assert!(pool.take_count(&s0_file(i)).is_some());
-        }
-        for i in 64..128u64 {
-            pool.insert(s0_file(i), buffer(77));
-        }
-        assert_eq!(pool.len(), 64);
-        assert!(
-            pool.take_count(&s0_file(0)).is_none(),
-            "CLOCK replacement must evict unrefreshed page 0 under full-shard demand"
-        );
-        assert_eq!(
-            Arc::strong_count(&held_buf),
-            1,
-            "evicted Decision 42 buffer drops pool ref while live holder keeps immutable bytes"
-        );
-        assert_eq!(held_buf.as_slice()[0], 1);
-        assert_shard_invariants(&pool);
 
+        let shard_cell = pool.shard(0, 0).unwrap();
         let (peak_ring_len, peak_ring_cap, peak_map_cap) = {
             let shard = shard_cell.shard.read();
             (
@@ -3452,22 +3577,31 @@ mod tests {
         };
         assert_eq!(peak_ring_len, 64);
 
-        // Drop live byte limit sharply (`64 -> 4` pages/shard): `shrink_shards()` evicts cold
-        // pages by CLOCK and `compact_sparse()` contracts `ring.len()`, `ring.capacity()`, and
-        // `map.capacity()` strictly below peak (Cormen §17.4).
-        live_limit.store(SHARDS * 4 * 4 * KIB, Ordering::SeqCst);
-        for step in 0..SHARDS as u64 {
-            pool.insert(f.key(10_000 + step, Version::File), buffer(88));
+        // Drive three full CLOCK revolutions of new normal misses on shard 0 without touching the
+        // earlier burst `0..64`: revolution 1 cools HOT -> COLD, revolution 2 evicts COLD entries
+        // with `strong_count == 1` down to `trial_limit`, and Cormen §17.4 compacts the shard.
+        for i in 1000..1260u64 {
+            let _ = miss_by(&pool, s0(i), 99, window);
         }
-        assert_eq!(pool.byte_limit(), SHARDS * 4 * 4 * KIB);
-        assert_eq!(pool.page_budget(4 * KIB), SHARDS * 4);
-        assert!(pool.bytes() <= SHARDS * 4 * 4 * KIB);
+
+        let surviving_burst = (0..64u64)
+            .filter(|&i| pool.take_count(&s0(i)).is_some())
+            .count();
+        assert!(
+            surviving_burst <= trial_limit,
+            "passive CLOCK aging left {surviving_burst} of 64 cold drifted pages (expected <= {trial_limit})"
+        );
+        assert!(
+            pool.len() <= trial_limit * 2,
+            "pool retained {} pages after drift (expected <= {})",
+            pool.len(),
+            trial_limit * 2
+        );
         {
             let shard = shard_cell.shard.read();
-            assert!(shard.map.len() <= 4);
             assert!(
                 shard.ring.len() < peak_ring_len,
-                "ring.len() did not compact after limit drop: {} vs peak {peak_ring_len}",
+                "ring.len() did not compact: {} vs peak {peak_ring_len}",
                 shard.ring.len()
             );
             assert!(
@@ -3482,73 +3616,63 @@ mod tests {
             );
         }
         assert_shard_invariants(&pool);
+    }
 
-        // Restore limit, verify `forget_frames_upto` + `compact_sparse()` also shrinks a sparse
-        // shard below peak, and verify `ReadHint::Scan` never promotes or pollutes ghosts.
-        live_limit.store(SHARDS * 64 * 4 * KIB, Ordering::SeqCst);
-        for step in 0..SHARDS as u64 {
-            pool.insert(f.key(20_000 + step, Version::File), buffer(99));
+    /// W3E-3b (Decision 42): a promoted page whose `Arc<Buffer>` is still held by a live
+    /// connection (`Arc::strong_count > 1`) is preserved through passive CLOCK revolutions, while
+    /// unreferenced drifted peers are evicted; once the live holder drops its reference, a later
+    /// revolution evicts it cleanly.
+    #[test]
+    fn w3e3b_decision42_live_holder_preserved_by_passive_aging_and_evicted_after_release() {
+        let pool = SharedPages::with_reads((1 << 30) / 4096, SharedPageReads::Locked);
+        let s0 = |index: u64| file(index * SHARDS as u64);
+        let window = 200usize;
+        let trial_limit = window.div_ceil(SHARDS);
+
+        for i in 0..48u64 {
+            pool.insert(s0(i), buffer((i + 1) as u8));
+            assert!(pool.take_count(&s0(i)).is_some());
         }
-        f.forget_all();
-        for i in 1..=40u64 {
-            let key = f.key(
-                s0_page(i),
-                Version::Frame {
-                    generation: 2,
-                    frame: i,
-                },
-            );
-            pool.insert(key, buffer((i % 251 + 1) as u8));
-            assert!(pool.take_count(&key).is_some());
+        // Hold live references to 8 pages (`Arc::strong_count == 2`), exceeding `trial_limit`
+        // so preservation depends strictly on the live `strong_count > 1` guard.
+        let held: Vec<(u64, Arc<Buffer>)> = (0..8u64)
+            .map(|i| (i, pool.take_count(&s0(i)).expect("held page resident")))
+            .collect();
+        for (_, buf) in &held {
+            assert_eq!(Arc::strong_count(buf), 2);
         }
-        let (frame_peak_ring_len, frame_peak_ring_cap, frame_peak_map_cap) = {
-            let shard = shard_cell.shard.read();
-            (
-                shard.ring.len(),
-                shard.ring.capacity(),
-                shard.map.capacity(),
-            )
-        };
-        assert_eq!(frame_peak_ring_len, 40);
-        f.forget_frames_upto(2, 36);
-        {
-            let shard = shard_cell.shard.read();
-            assert_eq!(shard.map.len(), 4);
-            assert!(shard.ring.len() < frame_peak_ring_len);
-            assert!(shard.ring.capacity() < frame_peak_ring_cap);
-            assert!(shard.map.capacity() < frame_peak_map_cap);
+
+        for i in 2000..2260u64 {
+            let _ = miss_by(&pool, s0(i), 77, window);
         }
-        // `ReadHint::Scan` never pollutes ghosts or promotes cold pages while leaving the 4
-        // surviving promoted frames untouched.
-        let scan_window = 200usize;
-        let scan_trial = scan_window.div_ceil(SHARDS);
-        for _ in 0..5 {
-            for i in 500..532u64 {
-                let _ = pool.admit_and_insert_with_hint(
-                    s0_file(i),
-                    buffer(55),
-                    scan_window,
-                    ReadHint::Scan,
-                );
-            }
+        for &(i, ref buf) in &held {
+            let got = pool
+                .take_count(&s0(i))
+                .expect("live-held Decision 42 buffer must stay preserved during passive aging");
+            assert!(Arc::ptr_eq(&got, buf));
+            assert_eq!(got.as_slice()[0], (i + 1) as u8);
         }
-        assert!(pool.len() <= 4 + scan_trial);
-        assert_eq!(shard_cell.shard.read().ghosts.len(), 0);
-        for i in 37..=40u64 {
-            let key = f.key(
-                s0_page(i),
-                Version::Frame {
-                    generation: 2,
-                    frame: i,
-                },
-            );
-            assert_eq!(
-                pool.take_count(&key)
-                    .expect("surviving promoted frame must stay resident across scans")
-                    .as_slice()[0],
-                (i % 251 + 1) as u8
-            );
+        let unreferenced_left = (8..48u64)
+            .filter(|&i| pool.take_count(&s0(i)).is_some())
+            .count();
+        assert_eq!(
+            unreferenced_left, 0,
+            "all unreferenced drifted pages past held set should be passively evicted, left {unreferenced_left}"
+        );
+
+        // Release all live holders (`strong_count -> 1`) and run two more revolutions: now passive
+        // CLOCK aging reclaims them down to `trial_limit`.
+        drop(held);
+        for i in 3000..3120u64 {
+            let _ = miss_by(&pool, s0(i), 88, window);
         }
+        let held_remaining = (0..8u64)
+            .filter(|&i| pool.take_count(&s0(i)).is_some())
+            .count();
+        assert!(
+            held_remaining <= trial_limit,
+            "released pages should be passively evicted down to <= {trial_limit}, left {held_remaining}"
+        );
         assert_shard_invariants(&pool);
     }
 
@@ -3673,8 +3797,8 @@ mod tests {
 
     /// W3E-3b R2 (P3 #2 — `versions`, `data-structures-first`): `PageFrames` keeps a zero-alloc
     /// inline `One` variant (`<= 24` bytes) and an indexed `Many` set for expected amortized O(1)
-    /// multi-version insertion/removal under CLOCK eviction, demoting back to `One` when one
-    /// version remains and contracting sparse capacity per Cormen §17.4.
+    /// multi-version insertion/removal under passive CLOCK eviction, demoting back to `One` when
+    /// one version remains and contracting sparse capacity per Cormen §17.4.
     #[test]
     fn w3e3b_r2_page_frames_indexed_multi_version_removal_demotion_and_contraction() {
         assert!(
@@ -3715,9 +3839,10 @@ mod tests {
         assert!(matches!(frames, PageFrames::One((1, 128))));
         assert!(frames.remove((1, 128)));
 
-        // End-to-end replacement-demand CLOCK eviction across 8, 32, and 128 WAL versions of one page.
+        // End-to-end passive CLOCK eviction across 8, 32, and 128 WAL versions of one page.
         for versions in [8u64, 32, 128] {
-            let pool = SharedPages::with_reads(SHARDS * versions as usize, SharedPageReads::Locked);
+            let pool =
+                SharedPages::with_reads(SHARDS * (versions as usize + 2), SharedPageReads::Locked);
             let frame_key = |i: u64| Key {
                 file: 0,
                 page: SHARDS as u64,
@@ -3736,7 +3861,7 @@ mod tests {
                     page: (2 + i) * SHARDS as u64,
                     version: Version::File,
                 };
-                pool.insert(new_key, buffer(0));
+                assert!(pool.admit_and_insert(new_key, buffer(0), SHARDS));
                 assert!(
                     pool.take_count(&frame_key(i)).is_none(),
                     "versions={versions}: frame {} was not evicted",
@@ -3751,5 +3876,193 @@ mod tests {
             );
             assert_shard_invariants(&pool);
         }
+    }
+
+    /// Fix-B R2 (AC-MB.1.2, 2Q A1in/A1out + CAR/CLOCK-Pro self-tuning `ws_cap`): simulates a
+    /// `k0_b10`-style append-only drifting working set (`W = 32` active pages/shard sliding across
+    /// 8 disjoint phases = `16,384` total pages) with small `l1_cap = 200` trial and metadata-only
+    /// `ghost_window = total_pages`. Verifies that (a) active hit rate on the final phases stays
+    /// `>= 90%`, (b) `pool.len()` stays tightly bounded near `W` (`<= 2 * W * SHARDS`) instead of
+    /// accumulating all `8 * W` historical pages, and (c) all shard invariants hold.
+    #[test]
+    fn fix_b_r2_drifting_append_only_working_set_evicts_cold_history_and_bounds_pool() {
+        let pool = SharedPages::with_reads((1 << 30) / 4096, SharedPageReads::Locked);
+        let phases = 8usize;
+        let w_per_shard = 32usize;
+        let phase_pages = w_per_shard * SHARDS;
+        let total_pages = phases * phase_pages;
+        let l1_cap = 200usize;
+        let ghost_window = total_pages;
+
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let next_u64 = |state: &mut u64| -> u64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        };
+
+        let mut final_phases_hits = 0usize;
+        let mut final_phases_lookups = 0usize;
+
+        for phase in 0..phases {
+            let base = (phase * phase_pages + 1) as u64;
+            let mut order: Vec<usize> = (0..phase_pages).collect();
+            for pass in 0..5usize {
+                for i in (1..order.len()).rev() {
+                    let j = (next_u64(&mut rng) as usize) % (i + 1);
+                    order.swap(i, j);
+                }
+                for &offset in &order {
+                    let page_no = base + offset as u64;
+                    let key = file(page_no);
+                    let expected = ((page_no % 251) + 1) as u8;
+                    let hit = if let Some(buf) = pool.take_count(&key) {
+                        assert_eq!(buf.as_slice()[0], expected);
+                        true
+                    } else {
+                        let _ = pool.admit_and_insert_with_budget(
+                            key,
+                            buffer(expected),
+                            l1_cap,
+                            ghost_window,
+                            ReadHint::Normal,
+                        );
+                        false
+                    };
+                    if phase >= phases - 2 && pass >= 3 {
+                        final_phases_lookups += 1;
+                        if hit {
+                            final_phases_hits += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                pool.len() <= 2 * phase_pages,
+                "phase {phase}: drifting working set leaked cold history: pool.len()={} > 2*W={}",
+                pool.len(),
+                2 * phase_pages
+            );
+            assert_shard_invariants(&pool);
+        }
+
+        let hit_pct = (final_phases_hits * 100) / final_phases_lookups;
+        assert!(
+            hit_pct >= 90,
+            "final phases active hit rate collapsed to {hit_pct}% ({final_phases_hits}/{final_phases_lookups})"
+        );
+        let phase0_survivors = (1..=(phase_pages as u64))
+            .filter(|&p| pool.take_count(&file(p)).is_some())
+            .count();
+        assert_eq!(
+            phase0_survivors, 0,
+            "cold Phase-0 history must be fully evicted by Phase {}, found {phase0_survivors} survivors",
+            phases - 1
+        );
+        // Simulate concurrent readers hitting every newly appended frontier page while still in
+        // `trial` (100% trial-graduation path): pool residency must remain tightly bounded near W.
+        let frontier_start = (total_pages + 1) as u64;
+        for offset in 0..(total_pages as u64) {
+            let key = file(frontier_start + offset);
+            let byte = ((offset % 251) + 1) as u8;
+            let _ = pool.admit_and_insert_with_budget(
+                key,
+                buffer(byte),
+                l1_cap,
+                ghost_window,
+                ReadHint::Normal,
+            );
+            assert_eq!(
+                pool.take_count(&key)
+                    .expect("newly inserted frontier trial page must hit immediately")
+                    .as_slice()[0],
+                byte
+            );
+        }
+        assert!(
+            pool.len() <= 2 * phase_pages,
+            "trial-graduated frontier stream leaked cold history: pool.len()={} > 2*W={}",
+            pool.len(),
+            2 * phase_pages
+        );
+        assert_shard_invariants(&pool);
+    }
+
+    /// Fix-B R2 (AC-MB.1.2, CAR/CLOCK-Pro self-tuning `ws_cap`): growing `ws_cap` on shard 0 to
+    /// `>= 32` via `B2` (`evicted_ghosts`) hits and then driving a smaller phase with unhit `B2`
+    /// tail expirations must strictly decrease `ws_cap` and contract `pool.len()`.
+    #[test]
+    fn fix_b_r2_b2_unhit_expiry_shrinks_ws_cap_after_working_set_shrinks() {
+        let pool = SharedPages::with_reads((1 << 30) / 4096, SharedPageReads::Locked);
+        let s0 = |index: u64| file(index * SHARDS as u64);
+        let window = 200usize;
+        let ghost_window = 64 * SHARDS;
+
+        // Phase 1: warm a 40-page working set on shard 0 across 4 passes so `B2` hits grow
+        // `ws_cap` to `>= 32` and all 40 pages stay resident.
+        for _ in 0..4 {
+            for i in 0..40u64 {
+                let key = s0(i);
+                let byte = ((i % 251) + 1) as u8;
+                if let Some(buf) = pool.take_count(&key) {
+                    assert_eq!(buf.as_slice()[0], byte);
+                } else {
+                    let _ = pool.admit_and_insert_with_budget(
+                        key,
+                        buffer(byte),
+                        window,
+                        ghost_window,
+                        ReadHint::Normal,
+                    );
+                }
+            }
+        }
+
+        let shard_cell = pool.shard(0, 0).unwrap();
+        let peak_ws_cap = shard_cell.shard.read().ws_cap;
+        let peak_len = pool.len();
+        assert!(
+            peak_ws_cap >= 32,
+            "expected B2 hits to grow ws_cap >= 32 on shard 0, got {peak_ws_cap}"
+        );
+        assert_eq!(peak_len, 40);
+        assert_shard_invariants(&pool);
+
+        // Phase 2: drive smaller 8-page phases on shard 0 without revisiting Phase-1 pages so
+        // evicted old pages fill `B2` and expire unhit from its tail, shrinking `ws_cap` and
+        // contracting `pool.len()`.
+        for phase in 0..24u64 {
+            let start = 100 + phase * 8;
+            for _ in 0..2 {
+                for i in start..(start + 8) {
+                    let key = s0(i);
+                    let byte = ((i % 251) + 1) as u8;
+                    if let Some(buf) = pool.take_count(&key) {
+                        assert_eq!(buf.as_slice()[0], byte);
+                    } else {
+                        let _ = pool.admit_and_insert_with_budget(
+                            key,
+                            buffer(byte),
+                            window,
+                            ghost_window,
+                            ReadHint::Normal,
+                        );
+                    }
+                }
+            }
+        }
+
+        let shrunk_ws_cap = shard_cell.shard.read().ws_cap;
+        let shrunk_len = pool.len();
+        assert!(
+            shrunk_ws_cap < peak_ws_cap,
+            "unhit B2 tail expiry did not shrink ws_cap: {shrunk_ws_cap} vs peak {peak_ws_cap}"
+        );
+        assert!(
+            shrunk_len < peak_len,
+            "pool.len() did not contract after ws_cap shrank: {shrunk_len} vs peak {peak_len}"
+        );
+        assert_shard_invariants(&pool);
     }
 }

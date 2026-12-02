@@ -163,6 +163,7 @@ pub struct SharedPublish {
     pub shared: Arc<crate::storage::shared_pages::SharedPages>,
     pub key: crate::storage::shared_pages::Key,
     pub window: usize,
+    pub ghost_window: usize,
     pub hint: ReadHint,
     pub wal: Weak<dyn Wal>,
 }
@@ -188,10 +189,11 @@ impl SharedPublish {
         if self.is_superseded(wal.as_ref()) {
             return false;
         }
-        let admitted = self.shared.admit_and_insert_with_hint(
+        let admitted = self.shared.admit_and_insert_with_budget(
             self.key,
             buffer.clone(),
             self.window,
+            self.ghost_window,
             self.hint,
         );
         if admitted && self.is_superseded(wal.as_ref()) {
@@ -1260,22 +1262,9 @@ impl Page {
         self.get().flags.fetch_or(PAGE_SHARED, Ordering::AcqRel);
     }
 
-    /// Amphora: admits and shares the buffer the page's read brings under `key`, once read.
-    pub fn set_publish(
-        &self,
-        shared: Arc<crate::storage::shared_pages::SharedPages>,
-        key: crate::storage::shared_pages::Key,
-        window: usize,
-        hint: ReadHint,
-        wal: Weak<dyn Wal>,
-    ) {
-        self.get().publish = Some(Box::new(SharedPublish {
-            shared,
-            key,
-            window,
-            hint,
-            wal,
-        }));
+    /// Amphora: admits and shares the buffer the page's read brings once read.
+    pub fn set_publish(&self, publish: SharedPublish) {
+        self.get().publish = Some(Box::new(publish));
     }
 
     /// Amphora (W3E): records the WAL `(generation, frame)` this clean page's buffer came from.
@@ -2034,8 +2023,9 @@ pub struct Pager {
     /// once strictly past `page_cache.capacity()`, subsequent misses carry [`ReadHint::Scan`]
     /// (PostgreSQL `BAS_BULKREAD` principle).
     tx_shared_misses: AtomicUsize,
-    /// Amphora (Fix-B): live database page span observed from `header.database_size` or page
-    /// reads, used to size `SharedPages` `ReadHint::Normal` 2Q `A1in` windows without header I/O.
+    /// Amphora (Fix-B R2): live database page span observed from `header.database_size` or page
+    /// reads, used to size `SharedPages` `ReadHint::Normal` metadata-only 2Q `A1out` ghost windows
+    /// without header I/O.
     known_db_pages: AtomicUsize,
     #[cfg(test)]
     spill_yield: SpillYieldHook,
@@ -5440,21 +5430,17 @@ impl Pager {
             } else {
                 ReadHint::Normal
             };
-            let db_pages = self.known_db_pages(page_no);
-            let window = match hint {
-                ReadHint::Scan => l1_cap,
+            let ghost_window = match hint {
+                ReadHint::Scan => 0,
                 ReadHint::Normal => {
+                    let db_pages = self.known_db_pages(page_no);
                     let page_bytes =
                         usize::try_from(self.get_page_size().unwrap_or_default().get())
                             .unwrap_or(crate::storage::shared_pages::PAGE_UNIT);
                     let pool_pages = shared.pages().page_budget(page_bytes);
-                    // Johnson & Shasha 2Q (`A1in = 25%` of cacheable pages, VLDB 1994 §3):
-                    // decouples normal L2 admission from shrunken shared-reader L1 (`CacheSize::MIN`).
-                    db_pages
-                        .min(pool_pages)
-                        .checked_div(4)
-                        .unwrap_or(0)
-                        .max(l1_cap)
+                    // 2Q `A1out` / ARC `|B1|+|B2| <= c`: keep resident `trial` (`A1in`) small at
+                    // `l1_cap` while metadata-only ghost history spans cacheable database pages.
+                    db_pages.min(pool_pages).max(l1_cap)
                 }
             };
             let current = match (frame, version) {
@@ -5469,13 +5455,14 @@ impl Pager {
                 _ => true,
             };
             if current {
-                page.set_publish(
-                    shared.pages().clone(),
+                page.set_publish(SharedPublish {
+                    shared: shared.pages().clone(),
                     key,
-                    window,
+                    window: l1_cap,
+                    ghost_window,
                     hint,
-                    Arc::downgrade(wal),
-                );
+                    wal: Arc::downgrade(wal),
+                });
             }
         }
         let read = match frame {
@@ -9272,17 +9259,11 @@ mod ptrmap_tests {
         for conn in &readers {
             conn.get_pager().end_read_tx();
         }
-        // Only the derived 2Q `A1in` trial slice for that shard (plus at most page 1 from header
-        // reads) may stay resident — the earlier cold pages must NOT have leaked outside `trial`.
-        let trial_bound = (db_pages as usize / 4).max(200).div_ceil(64);
+        // Only the trial slice (4 pages) for that shard (plus at most page 1 from header reads)
+        // may stay resident — the earlier 12 cold pages must NOT have leaked outside `trial`.
         assert!(
-            trial_bound < pages.len(),
-            "test fixture must exceed shard trial_bound ({trial_bound} vs {})",
-            pages.len()
-        );
-        assert!(
-            pool.len() <= trial_bound + 1,
-            "concurrent cold reads leaked {} pages (trial bound = {trial_bound} for target shard)",
+            pool.len() <= 5,
+            "concurrent cold reads leaked {} pages (trial bound = 4 for target shard)",
             pool.len()
         );
         let oldest_key = shared_file.key(pages[0] as u64, Version::File);
@@ -9291,9 +9272,11 @@ mod ptrmap_tests {
             "oldest concurrent cold page leaked past trial eviction"
         );
 
-        // Now verify a failed read never consumes the live ghost of the most recently evicted
-        // trial page (`pages[16 - trial_bound - 1]`), whose ghost is guaranteed live in the shard.
-        let ghosted_page = pages[pages.len() - trial_bound - 1];
+        // Now verify a failed read never consumes the live ghost of `pages[0]`:
+        // `pages[0]` was put out on trial above, so its ghost is live (with 4 images kept and
+        // 12 evicted, pages[11..=8] are the 4 most recent ghosts; take pages[11], whose ghost
+        // is guaranteed live in the shard).
+        let ghosted_page = pages[11];
         let ghosted_key = shared_file.key(ghosted_page as u64, Version::File);
         assert!(pool.take_count(&ghosted_key).is_none());
 
