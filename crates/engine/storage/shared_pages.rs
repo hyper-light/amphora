@@ -1722,8 +1722,37 @@ impl SharedPages {
     /// Snapshot-safe unconditionally because `SharedPages` is a pure read-through cache and WAL
     /// read-marks pin superseded versions on disk for any active older snapshot.
     pub fn supersede_frame(&self, file: u64, page: u64, generation: u32, frame: u64) {
+        let _ = self.supersede_frame_inner(file, page, generation, frame, None);
+    }
+
+    /// Evicts every cached version of `(file, page)` strictly superseded by committed WAL version
+    /// `(generation, frame)` and, when at least one resident non-scan entry was superseded and
+    /// fits live shard limits without eviction, inserts `buffer` in place under the same shard
+    /// write lock (zero cold-page insertion per Decision 27; zero net cache growth).
+    ///
+    /// Returns `true` iff `buffer` itself was retained by the pool (so the caller must mark its
+    /// page `shared` and tag `(generation, frame)`).
+    pub fn supersede_and_refresh_frame(
+        &self,
+        file: u64,
+        page: u64,
+        generation: u32,
+        frame: u64,
+        buffer: &Arc<Buffer>,
+    ) -> bool {
+        self.supersede_frame_inner(file, page, generation, frame, Some(buffer))
+    }
+
+    fn supersede_frame_inner(
+        &self,
+        file: u64,
+        page: u64,
+        generation: u32,
+        frame: u64,
+        refresh: Option<&Arc<Buffer>>,
+    ) -> bool {
         let Some(cell) = self.shard(file, page) else {
-            return;
+            return false;
         };
         let target = (generation, frame);
         let mut evicted_frames: Vec<(u32, u64)> = Vec::new();
@@ -1733,10 +1762,16 @@ impl SharedPages {
             version: Version::File,
         };
         let mut shard = cell.shard.write();
+        if shard.map.is_empty() {
+            shard.compact_sparse();
+            return false;
+        }
         if let Some(frames) = shard.latest_frame.get(&(file, page)) {
             frames.collect_older(target, &mut evicted_frames);
         }
         let mut superseded = false;
+        let mut was_promoted = false;
+        let mut was_normal_trial = false;
         for &(old_gen, old_frame) in &evicted_frames {
             let old_key = Key {
                 file,
@@ -1746,9 +1781,25 @@ impl SharedPages {
                     frame: old_frame,
                 },
             };
-            superseded |= Self::remove(&mut shard, &old_key);
-            if let Some(front) = self.front_made() {
-                front.forget(&old_key);
+            if let Some(entry) = shard.map.get(&old_key) {
+                if !entry.is_on_trial() {
+                    was_promoted = true;
+                } else if entry.leaves_ghost_on_trial_evict() {
+                    was_normal_trial = true;
+                }
+            }
+            if Self::remove(&mut shard, &old_key) {
+                superseded = true;
+                if let Some(front) = self.front_made() {
+                    front.forget(&old_key);
+                }
+            }
+        }
+        if let Some(entry) = shard.map.get(&file_key) {
+            if !entry.is_on_trial() {
+                was_promoted = true;
+            } else if entry.leaves_ghost_on_trial_evict() {
+                was_normal_trial = true;
             }
         }
         if Self::remove(&mut shard, &file_key) {
@@ -1757,15 +1808,65 @@ impl SharedPages {
                 front.forget(&file_key);
             }
         }
+        let (limit, most) = (self.shard_effective_limit(), self.shard_byte_limit());
+        if let Some(buffer) = refresh {
+            let new_key = Key {
+                file,
+                page,
+                version: Version::Frame { generation, frame },
+            };
+            if let Some(entry) = shard.map.get(&new_key) {
+                entry.mark_hit();
+                shard.ghosts.remove(&(file, page));
+                shard.evicted_ghosts.remove(&(file, page));
+                shard.ws_cap = shard.ws_cap.min(limit);
+                shard.trim_ghosts(limit);
+                shard.compact_sparse();
+                return false;
+            }
+            if !superseded {
+                shard.compact_sparse();
+                return false;
+            }
+            shard.ws_cap = shard.ws_cap.min(limit);
+            if !was_promoted && !was_normal_trial {
+                shard.trim_ghosts(limit);
+                shard.compact_sparse();
+                return false;
+            }
+            if !buffer.is_empty() && limit > 0 && shard.has_room(buffer.len(), limit, most) {
+                let placement = if was_promoted {
+                    EntryPlacement::PromotedHot
+                } else {
+                    EntryPlacement::Trial
+                };
+                if shard.insert_entry(new_key, Arc::clone(buffer), self.per_shard, placement) {
+                    if placement == EntryPlacement::Trial {
+                        shard.trial.push_back_unique(new_key);
+                    }
+                    shard.ghosts.remove(&(file, page));
+                    shard.evicted_ghosts.remove(&(file, page));
+                    if let Some(front) = self.front_made() {
+                        front.offer(&new_key, buffer.as_slice());
+                    }
+                    shard.trim_ghosts(limit);
+                    shard.compact_sparse();
+                    return true;
+                }
+            }
+        } else if !superseded {
+            shard.compact_sparse();
+            return false;
+        } else {
+            shard.ws_cap = shard.ws_cap.min(limit);
+        }
         // A page whose kept image a newer version replaced was in use: leave a `B1` ghost (never
         // `B2`) so its new version re-admits on its first miss (`admit_and_insert`).
-        if superseded {
-            let limit = self.shard_effective_limit();
-            let bound = shard.ghost_bound_for(limit);
-            shard.leave_ghost((file, page), bound);
-            shard.trim_ghosts(limit);
-        }
+        let bound = shard.ghost_bound_for(limit);
+        shard.leave_ghost((file, page), bound);
+        shard.trim_ghosts(limit);
         shard.compact_sparse();
+        false
     }
 
     /// Drops every cached WAL frame of `file` at or below `max_frame` in `generation` (plus any
@@ -2093,6 +2194,24 @@ impl SharedFile {
         self.member
             .pages
             .supersede_frame(self.member.file, page, generation, frame);
+    }
+
+    /// Evicts cached versions of `page` superseded by committed WAL version `(generation, frame)`
+    /// and refreshes `buffer` in place when an older non-scan image was resident.
+    pub fn supersede_and_refresh_frame(
+        &self,
+        page: u64,
+        generation: u32,
+        frame: u64,
+        buffer: &Arc<Buffer>,
+    ) -> bool {
+        self.member.pages.supersede_and_refresh_frame(
+            self.member.file,
+            page,
+            generation,
+            frame,
+            buffer,
+        )
     }
 
     /// Drops cached WAL frames of this file backfilled up to `max_frame` in `generation`.
@@ -4526,5 +4645,395 @@ mod tests {
         assert_eq!(shard.ghosts.len(), 1);
         assert_eq!(shard.evicted_ghosts.len(), 3);
         assert_eq!(shard.ws_cap, 2);
+    }
+
+    /// Fix-C: superseding an already-resident promoted page replaces it in place (`+0` entries,
+    /// `+0` bytes, same ring slot, old key evicted from shard & optimistic front, new buffer
+    /// immediately returned by `take_count` and `copy_into`, `latest_frame` exact, `B1`/`B2` clear).
+    #[test]
+    fn fix_c_supersede_and_refresh_replaces_resident_promoted_page_in_place() {
+        for reads in [SharedPageReads::Locked, SharedPageReads::Optimistic] {
+            let pool = Arc::new(SharedPages::with_reads(SHARDS * 4, reads));
+            let f = SharedFile::join(Arc::clone(&pool));
+            let page = 7u64;
+
+            // Admit `Version::File` and hit it so it becomes `PromotedHot` (and primes the
+            // optimistic front when enabled).
+            let file_key = f.key(page, Version::File);
+            assert!(pool.admit_and_insert_with_budget(
+                file_key,
+                buffer(1),
+                SHARDS * 2,
+                SHARDS * 4,
+                ReadHint::Normal,
+            ));
+            let mut dst = vec![0u8; 4096];
+            assert!(pool.copy_into(&file_key, &mut dst));
+            assert_eq!(dst[0], 1);
+
+            let (ring_before, free_before) = {
+                let s = pool.shard(f.member.file, page).unwrap().shard.read();
+                (s.ring.len(), s.free_slots.len())
+            };
+            let len_before = pool.len();
+            let bytes_before = pool.bytes();
+
+            // Replace `Version::File` with `Frame(1, 5)` in place.
+            let buf_v2 = buffer(2);
+            assert!(
+                f.supersede_and_refresh_frame(page, 1, 5, &buf_v2),
+                "resident promoted Version::File must refresh in place (reads={reads:?})"
+            );
+            assert_eq!(pool.len(), len_before);
+            assert_eq!(pool.bytes(), bytes_before);
+            assert!(pool.take_count(&file_key).is_none());
+            assert!(!pool.copy_into(&file_key, &mut dst));
+
+            let k_v2 = f.key(
+                page,
+                Version::Frame {
+                    generation: 1,
+                    frame: 5,
+                },
+            );
+            let got_v2 = pool
+                .take_count(&k_v2)
+                .expect("refreshed Frame(1, 5) must hit immediately");
+            assert!(Arc::ptr_eq(&got_v2, &buf_v2));
+            assert!(pool.copy_into(&k_v2, &mut dst));
+            assert_eq!(dst[0], 2);
+            {
+                let s = pool.shard(f.member.file, page).unwrap().shard.read();
+                assert_eq!(s.ring.len(), ring_before);
+                assert_eq!(s.free_slots.len(), free_before);
+                assert!(!s.map.get(&k_v2).unwrap().is_on_trial());
+                assert!(s.trial.is_empty());
+                assert!(s.ghosts.is_empty());
+                assert!(s.evicted_ghosts.is_empty());
+                assert!(matches!(
+                    s.latest_frame.get(&(f.member.file, page)),
+                    Some(PageFrames::One((1, 5)))
+                ));
+            }
+            assert_shard_invariants(&pool);
+
+            // Replace `Frame(1, 5)` -> `Frame(1, 9)` -> `Frame(2, 1)` across generation advance.
+            let buf_v3 = buffer(3);
+            assert!(f.supersede_and_refresh_frame(page, 1, 9, &buf_v3));
+            assert!(pool.take_count(&k_v2).is_none());
+            let k_v3 = f.key(
+                page,
+                Version::Frame {
+                    generation: 1,
+                    frame: 9,
+                },
+            );
+            assert!(Arc::ptr_eq(&pool.take_count(&k_v3).unwrap(), &buf_v3));
+
+            let buf_v4 = buffer(4);
+            assert!(f.supersede_and_refresh_frame(page, 2, 1, &buf_v4));
+            assert!(pool.take_count(&k_v3).is_none());
+            let k_v4 = f.key(
+                page,
+                Version::Frame {
+                    generation: 2,
+                    frame: 1,
+                },
+            );
+            assert!(Arc::ptr_eq(&pool.take_count(&k_v4).unwrap(), &buf_v4));
+            assert_eq!(pool.len(), len_before);
+            assert_eq!(pool.bytes(), bytes_before);
+
+            // Duplicate refresh of an already-resident key returns `false` and keeps it intact.
+            assert!(!f.supersede_and_refresh_frame(page, 2, 1, &buffer(99)));
+            assert!(Arc::ptr_eq(&pool.take_count(&k_v4).unwrap(), &buf_v4));
+            assert_shard_invariants(&pool);
+
+            // Multi-version supersede: insert an older trial frame + file version alongside,
+            // then supersede all of them with a newer frame (net entry count shrinks back to 1).
+            pool.insert(f.key(page, Version::File), buffer(10));
+            pool.insert(
+                f.key(
+                    page,
+                    Version::Frame {
+                        generation: 2,
+                        frame: 3,
+                    },
+                ),
+                buffer(11),
+            );
+            let buf_v5 = buffer(5);
+            assert!(f.supersede_and_refresh_frame(page, 2, 8, &buf_v5));
+            assert_eq!(pool.len(), 1);
+            assert_eq!(pool.bytes(), 4096);
+            let k_v5 = f.key(
+                page,
+                Version::Frame {
+                    generation: 2,
+                    frame: 8,
+                },
+            );
+            assert!(Arc::ptr_eq(&pool.take_count(&k_v5).unwrap(), &buf_v5));
+            assert_shard_invariants(&pool);
+        }
+    }
+
+    /// Fix-C (Decision 27 & Scan resistance): non-resident cold pages (even if ghosted) and
+    /// unhit `ScanTrial` pages are never admitted or refreshed by `supersede_and_refresh_frame`.
+    #[test]
+    fn fix_c_supersede_and_refresh_skips_cold_non_resident_and_scan_trial_pages() {
+        let pool = Arc::new(SharedPages::new(SHARDS * 4));
+        let f = SharedFile::join(Arc::clone(&pool));
+
+        // Cold non-resident page: does nothing, returns false, zero entries, zero ghosts.
+        assert!(!f.supersede_and_refresh_frame(42, 1, 10, &buffer(1)));
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.bytes(), 0);
+        assert!(pool
+            .take_count(&f.key(
+                42,
+                Version::Frame {
+                    generation: 1,
+                    frame: 10
+                }
+            ))
+            .is_none());
+        {
+            let s = pool.shard(f.member.file, 42).unwrap().shard.read();
+            assert!(s.ghosts.is_empty());
+            assert!(s.evicted_ghosts.is_empty());
+        }
+        assert_shard_invariants(&pool);
+
+        // Even if a page has a `B1` ghost from a prior eviction, a non-resident page is NOT
+        // admitted on commit (strictly in-place replacement of currently resident pages only).
+        {
+            let mut s = pool.shard(f.member.file, 42).unwrap().shard.write();
+            s.leave_ghost((f.member.file, 42), 4);
+        }
+        assert!(!f.supersede_and_refresh_frame(42, 1, 11, &buffer(2)));
+        assert_eq!(pool.len(), 0);
+        assert_shard_invariants(&pool);
+
+        // Unhit `ReadHint::Scan` (`ENTRY_ON_SCAN_TRIAL`) entry: evicted, NOT refreshed, NO ghost.
+        let scan_page = 99u64;
+        let k_scan_old = f.key(
+            scan_page,
+            Version::Frame {
+                generation: 1,
+                frame: 1,
+            },
+        );
+        assert!(pool.admit_and_insert_with_budget(
+            k_scan_old,
+            buffer(3),
+            SHARDS * 2,
+            0,
+            ReadHint::Scan,
+        ));
+        assert_eq!(pool.len(), 1);
+        assert!(!f.supersede_and_refresh_frame(scan_page, 1, 2, &buffer(4)));
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.bytes(), 0);
+        assert!(pool.take_count(&k_scan_old).is_none());
+        assert!(pool
+            .take_count(&f.key(
+                scan_page,
+                Version::Frame {
+                    generation: 1,
+                    frame: 2
+                }
+            ))
+            .is_none());
+        {
+            let s = pool.shard(f.member.file, scan_page).unwrap().shard.read();
+            assert!(
+                s.ghosts.is_empty() && s.evicted_ghosts.is_empty(),
+                "ScanTrial supersede must leave zero ghosts"
+            );
+        }
+        assert_shard_invariants(&pool);
+
+        // Contrast: once a `ScanTrial` page IS hit (proven reused -> `PromotedHot`), commit
+        // refreshes it in place.
+        assert!(pool.admit_and_insert_with_budget(
+            k_scan_old,
+            buffer(5),
+            SHARDS * 2,
+            0,
+            ReadHint::Scan,
+        ));
+        assert!(pool.take_count(&k_scan_old).is_some());
+        let buf_promoted = buffer(6);
+        assert!(f.supersede_and_refresh_frame(scan_page, 1, 3, &buf_promoted));
+        assert_eq!(pool.len(), 1);
+        let k_scan_new = f.key(
+            scan_page,
+            Version::Frame {
+                generation: 1,
+                frame: 3,
+            },
+        );
+        assert!(Arc::ptr_eq(
+            &pool.take_count(&k_scan_new).unwrap(),
+            &buf_promoted
+        ));
+        assert_shard_invariants(&pool);
+    }
+
+    /// Fix-C: replacing an unhit normal `Trial` entry preserves `trial ⊆ map` and `Trial`
+    /// placement, and shrunk byte/page limits (`effective_limit == 0` or `!has_room`) safely fall
+    /// back to eviction without leaking entries, bytes, or ghosts.
+    #[test]
+    fn fix_c_supersede_and_refresh_preserves_trial_invariant_and_shrunk_pool_bounds() {
+        let published =
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(SHARDS * 4 * PAGE_UNIT));
+        let limit_fn: ByteLimit = {
+            let published = std::sync::Arc::clone(&published);
+            std::sync::Arc::new(move || published.load(Ordering::SeqCst))
+        };
+        let pool = Arc::new(SharedPages::following(
+            SHARDS * 4,
+            SharedPageReads::Locked,
+            limit_fn,
+        ));
+        let f = SharedFile::join(Arc::clone(&pool));
+
+        // 1. Normal unhit `Trial` entry replaced in place keeps `trial ⊆ map` and `Trial` state.
+        let p_trial = 5u64;
+        let k1 = f.key(
+            p_trial,
+            Version::Frame {
+                generation: 1,
+                frame: 1,
+            },
+        );
+        assert!(pool.admit_and_insert_with_budget(
+            k1,
+            buffer(1),
+            SHARDS * 2,
+            SHARDS * 4,
+            ReadHint::Normal,
+        ));
+        let buf2 = buffer(2);
+        assert!(f.supersede_and_refresh_frame(p_trial, 1, 2, &buf2));
+        let k2 = f.key(
+            p_trial,
+            Version::Frame {
+                generation: 1,
+                frame: 2,
+            },
+        );
+        {
+            let s = pool.shard(f.member.file, p_trial).unwrap().shard.read();
+            let entry = s.map.get(&k2).expect("refreshed trial key present");
+            assert!(entry.is_on_trial());
+            assert!(entry.leaves_ghost_on_trial_evict());
+            assert_eq!(s.trial.len(), 1);
+            assert_eq!(s.trial.iter().copied().collect::<Vec<_>>(), vec![k2]);
+        }
+        assert_shard_invariants(&pool);
+
+        // 2. Oversized buffer exceeding shard byte limit (`most`) falls back to evict + B1 ghost.
+        let oversized = Arc::new(Buffer::new(vec![7u8; PAGE_UNIT * 8]));
+        assert!(!f.supersede_and_refresh_frame(p_trial, 1, 3, &oversized));
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.bytes(), 0);
+        {
+            let s = pool.shard(f.member.file, p_trial).unwrap().shard.read();
+            assert!(s.trial.is_empty());
+            assert_eq!(
+                s.ghosts.iter().copied().collect::<Vec<_>>(),
+                vec![(f.member.file, p_trial)]
+            );
+        }
+        assert_shard_invariants(&pool);
+
+        // 3. Shrunk pool with `effective_limit == 0` on the same shard (which still holds
+        // `p_trial`'s ghost from step 2): evicts old entry, refuses refresh, trims all ghosts on
+        // the shard to zero, resets `ws_cap`, and leaks zero bytes.
+        let p_shrink = p_trial + SHARDS as u64;
+        let k_s1 = f.key(
+            p_shrink,
+            Version::Frame {
+                generation: 1,
+                frame: 1,
+            },
+        );
+        pool.insert(k_s1, buffer(10));
+        assert_eq!(pool.len(), 1);
+        // Directly lower `limit_bytes` to 0 (simulating a concurrent limit drop before
+        // `shrink_shards` reaches this shard).
+        published.store(0, Ordering::SeqCst);
+        pool.limit_bytes.store(0, Ordering::Release);
+        assert!(!f.supersede_and_refresh_frame(p_shrink, 1, 2, &buffer(11)));
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.bytes(), 0);
+        {
+            let s = pool.shard(f.member.file, p_shrink).unwrap().shard.read();
+            assert!(s.ghosts.is_empty());
+            assert!(s.evicted_ghosts.is_empty());
+            assert_eq!(s.ws_cap, 0);
+        }
+        assert_shard_invariants(&pool);
+
+        // 4. Nonzero shrunk limit (`limit = 1` page/shard) while 3 pages are resident on the same
+        // shard: removing 1 leaves 2 >= limit, so `!has_room` -> refuses refresh, evicts old,
+        // leaves B1 ghost, zero leak.
+        published.store(SHARDS * 4 * PAGE_UNIT, Ordering::SeqCst);
+        pool.limit_bytes
+            .store(SHARDS * 4 * PAGE_UNIT, Ordering::Release);
+        let p0 = 3u64;
+        let p1 = p0 + SHARDS as u64;
+        let p2 = p0 + 2 * SHARDS as u64;
+        for p in [p0, p1, p2] {
+            pool.insert(
+                f.key(
+                    p,
+                    Version::Frame {
+                        generation: 1,
+                        frame: 1,
+                    },
+                ),
+                buffer(20),
+            );
+        }
+        assert_eq!(pool.len(), 3);
+        published.store(SHARDS * PAGE_UNIT, Ordering::SeqCst);
+        pool.limit_bytes
+            .store(SHARDS * PAGE_UNIT, Ordering::Release);
+        assert!(!f.supersede_and_refresh_frame(p0, 1, 2, &buffer(21)));
+        assert_eq!(pool.len(), 2);
+        assert!(pool
+            .take_count(&f.key(
+                p0,
+                Version::Frame {
+                    generation: 1,
+                    frame: 1
+                }
+            ))
+            .is_none());
+        assert!(pool
+            .take_count(&f.key(
+                p0,
+                Version::Frame {
+                    generation: 1,
+                    frame: 2
+                }
+            ))
+            .is_none());
+        {
+            let s = pool.shard(f.member.file, p0).unwrap().shard.read();
+            assert_eq!(s.ghosts.len(), 1);
+            assert_eq!(
+                s.ghosts.iter().copied().collect::<Vec<_>>(),
+                vec![(f.member.file, p0)]
+            );
+        }
+        // Now complete `shrink_shards` to bring the shard back under the lowered limit and check
+        // all shard invariants hold cleanly.
+        pool.shrink_shards();
+        assert!(pool.len() <= 1);
+        assert_shard_invariants(&pool);
     }
 }

@@ -4925,25 +4925,39 @@ impl Pager {
         target_frame: u64,
         seq: u32,
     ) -> Result<Option<PageRef>> {
-        let mut page_cache = self.page_cache.write();
-        let page_key = PageCacheKey::new(page_idx);
-        let page = page_cache.get(&page_key)?.and_then(|page| {
-            if page.is_valid_for_checkpoint(target_frame, seq) {
-                tracing::debug!(
-                    "cache_get_for_checkpoint: page {page_idx} frame {target_frame} is valid",
-                );
-                Some(page)
-            } else {
-                tracing::trace!(
-                    "cache_get_for_checkpoint: page {} has frame/tag {:?}: (dirty={}), need frame {} and seq {seq}",
-                    page_idx,
-                    page.wal_tag_pair(),
-                    page.is_dirty(),
-                    target_frame
-                );
-                None
+        let page = {
+            let mut page_cache = self.page_cache.write();
+            let page_key = PageCacheKey::new(page_idx);
+            page_cache.get(&page_key)?.and_then(|page| {
+                if page.is_valid_for_checkpoint(target_frame, seq) {
+                    tracing::debug!(
+                        "cache_get_for_checkpoint: page {page_idx} frame {target_frame} is valid",
+                    );
+                    Some(page)
+                } else {
+                    tracing::trace!(
+                        "cache_get_for_checkpoint: page {} has frame/tag {:?}: (dirty={}), need frame {} and seq {seq}",
+                        page_idx,
+                        page.wal_tag_pair(),
+                        page.is_dirty(),
+                        target_frame
+                    );
+                    None
+                }
+            })
+        };
+        if let Some(ref page) = page {
+            // `DatabaseFile::write_pages` stamps checksums in place (`checksum_buffer`): give a
+            // shared page its own copy first so concurrent `SharedPages` readers never race on it.
+            if page.is_shared()
+                && matches!(
+                    self.io_ctx.read().page_transform(),
+                    crate::storage::page_transform::PageTransform::Checksum(_)
+                )
+            {
+                self.unshare(page)?;
             }
-        });
+        }
         Ok(page)
     }
 
@@ -6371,10 +6385,82 @@ impl Pager {
                     wal.finish_append_frames_commit()?;
                     if let Some(shared) = self.db_file.shared_pages() {
                         self.try_register_shared_pages();
-                        for batch in &commit_info.prepared_frames {
-                            for (page, frame_id, _) in &batch.metadata {
-                                if let Ok(page_no) = u64::try_from(page.get().id()) {
-                                    shared.supersede_frame(page_no, batch.generation, *frame_id);
+                        let wal_state = wal.live_wal_state();
+                        let page_size = usize::try_from(self.get_page_size_unchecked().get()).ok();
+                        let mut any_refreshed = false;
+                        // Iterate newest-first so if a page appears in multiple batches, its final
+                        // non-superseded frame refreshes any resident older version in place before
+                        // earlier superseded frames run plain `supersede_frame`.
+                        for batch in commit_info.prepared_frames.iter().rev() {
+                            for (page, frame_id, _) in batch.metadata.iter().rev() {
+                                let Ok(page_no) = u64::try_from(page.get().id()) else {
+                                    continue;
+                                };
+                                let refreshed = {
+                                    let can_refresh = !wal.is_version_superseded_in_state(
+                                        &wal_state,
+                                        page_no,
+                                        batch.generation,
+                                        *frame_id,
+                                    ) && page.is_loaded()
+                                        && !page.is_dirty()
+                                        && !page.is_locked()
+                                        && !page.is_spilled()
+                                        && page.has_wal_tag();
+                                    let refresh_buf = if can_refresh {
+                                        page.get().buffer().filter(|buf| {
+                                            page_size.is_some_and(|sz| buf.len() == sz)
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(buf) = refresh_buf {
+                                        shared.supersede_and_refresh_frame(
+                                            page_no,
+                                            batch.generation,
+                                            *frame_id,
+                                            buf,
+                                        )
+                                    } else {
+                                        shared.supersede_frame(
+                                            page_no,
+                                            batch.generation,
+                                            *frame_id,
+                                        );
+                                        false
+                                    }
+                                };
+                                if refreshed {
+                                    page.set_shared();
+                                    page.set_shared_wal_version(batch.generation, *frame_id);
+                                    any_refreshed = true;
+                                }
+                            }
+                        }
+                        if any_refreshed {
+                            let post_state = wal.live_wal_state();
+                            if post_state != wal_state {
+                                for batch in &commit_info.prepared_frames {
+                                    for (page, frame_id, _) in &batch.metadata {
+                                        let Ok(page_no) = u64::try_from(page.get().id()) else {
+                                            continue;
+                                        };
+                                        if wal.is_version_superseded_in_state(
+                                            &post_state,
+                                            page_no,
+                                            batch.generation,
+                                            *frame_id,
+                                        ) {
+                                            let key = shared.key(
+                                                page_no,
+                                                Version::Frame {
+                                                    generation: batch.generation,
+                                                    frame: *frame_id,
+                                                },
+                                            );
+                                            shared.pages().forget_key(&key);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -10369,6 +10455,587 @@ mod ptrmap_tests {
             hits * 100 >= 95 * total,
             "small neighbor DB defeated large DB L2 retention: {hits}/{total} ({}%) < 95%",
             hits * 100 / total
+        );
+    }
+
+    /// Fix-C (Decisions 20, 27, 42): committing an update to already-resident hot pages (including
+    /// Page 1 header updates) refreshes `SharedPages` in place so the next reader hits L2 with
+    /// zero misses, and subsequent checkpointing with checksums unshares the writer's copy without
+    /// mutating any reader's pinned `Arc<Buffer>`.
+    #[test]
+    fn fix_c_commit_refreshes_resident_hot_pages_and_header_for_readers() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fix_c_hot_refresh.db");
+        let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+        let db = crate::Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(4096));
+        db.share_pages_in(&pool).unwrap();
+
+        let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+        writer.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+        writer
+            .execute(
+                "CREATE TABLE hot (id INTEGER PRIMARY KEY, v TEXT NOT NULL); \
+                 INSERT INTO hot VALUES (1, 'initial-v1');",
+            )
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+        let hot_root = match &writer
+            .prepare("SELECT rootpage FROM sqlite_schema WHERE name = 'hot'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()[0][0]
+        {
+            crate::Value::Numeric(crate::numeric::Numeric::Integer(n)) => *n as usize,
+            other => panic!("unexpected rootpage: {other:?}"),
+        };
+
+        // Warm Page 1 and `hot_root` into `SharedPages` (2 readers promote both off trial).
+        for _ in 0..2 {
+            let warm = db.connect(crate::ConnectOpts::new()).unwrap();
+            warm.execute("PRAGMA cache_size = 200").unwrap();
+            warm.get_pager().set_page_path(PagePath::Plain);
+            assert_eq!(
+                warm.prepare("SELECT v FROM hot WHERE id = 1")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap()[0][0]
+                    .to_string(),
+                "initial-v1"
+            );
+        }
+        let len_before = pool.len();
+        let bytes_before = pool.bytes();
+        assert!(len_before >= 2, "expected Page 1 + hot_root resident");
+
+        let reader = db.connect(crate::ConnectOpts::new()).unwrap();
+        reader.execute("PRAGMA cache_size = 200").unwrap();
+        reader.get_pager().set_page_path(PagePath::Plain);
+        assert_eq!(
+            reader
+                .prepare("SELECT v FROM hot WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "initial-v1"
+        );
+
+        // Writer commits both a Page 1 update (`PRAGMA user_version = 42`) and a hot table update.
+        writer.execute("BEGIN").unwrap();
+        writer.execute("PRAGMA user_version = 42").unwrap();
+        writer
+            .execute("UPDATE hot SET v = 'updated-c2' WHERE id = 1")
+            .unwrap();
+        writer.execute("COMMIT").unwrap();
+
+        assert_eq!(
+            pool.len(),
+            len_before,
+            "in-place refresh must cause zero net cache entry growth"
+        );
+        assert_eq!(
+            pool.bytes(),
+            bytes_before,
+            "in-place refresh must cause zero net cache byte growth"
+        );
+        assert!(
+            writer
+                .get_pager()
+                .cache_get(1)
+                .unwrap()
+                .expect("writer keeps Page 1 cached")
+                .is_shared(),
+            "refreshed Page 1 on writer must be marked shared for CoW unshare"
+        );
+        assert!(
+            writer
+                .get_pager()
+                .cache_get(hot_root)
+                .unwrap()
+                .expect("writer keeps hot_root cached")
+                .is_shared(),
+            "refreshed hot_root on writer must be marked shared for CoW unshare"
+        );
+
+        // Reader starts a new read tx (invalidating its L1 for Page 1 and `hot_root`) and must hit
+        // `SharedPages` for BOTH Page 1 and `hot_root` with zero misses.
+        let before = pool.counts();
+        reader.execute("BEGIN").unwrap();
+        let uv = reader
+            .prepare("PRAGMA user_version")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()[0][0]
+            .as_int();
+        let val = reader
+            .prepare("SELECT v FROM hot WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()[0][0]
+            .to_string();
+        let after = pool.counts();
+        assert_eq!(uv, Some(42));
+        assert_eq!(val, "updated-c2");
+        assert_eq!(
+            after.misses - before.misses,
+            0,
+            "reader must hit SharedPages with zero misses on refreshed Page 1 + hot page: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.hits - before.hits >= 2,
+            "expected >= 2 SharedPages hits (Page 1 + hot page), got {}",
+            after.hits - before.hits
+        );
+
+        // While `reader` holds a pinned shared `Arc<Buffer>` for `hot_root`, run a checkpoint
+        // under default `PageTransform::Checksum`: writer's `cache_get_for_checkpoint` must unshare
+        // so `checksum_buffer` never mutates `reader`'s pinned buffer in place.
+        let pinned_page = reader
+            .get_pager()
+            .cache_get(hot_root)
+            .unwrap()
+            .expect("reader caches hot_root");
+        assert!(pinned_page.is_shared());
+        let pinned_buf = pinned_page
+            .get()
+            .buffer()
+            .cloned()
+            .expect("reader hot_root buffer");
+        let pinned_snapshot = pinned_buf.as_slice().to_vec();
+        writer.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+        assert_eq!(
+            pinned_buf.as_slice(),
+            pinned_snapshot.as_slice(),
+            "checkpoint checksum stamping must never mutate a reader's shared Arc<Buffer>"
+        );
+        reader.execute("COMMIT").unwrap();
+    }
+
+    /// Fix-C (Decision 20/42): once commit write-through marks the writer's clean page shared,
+    /// subsequent updates on the same writer must CoW-unshare via `Pager::add_dirty` so a reader
+    /// holding an open snapshot at C1 observes exact C1 bytes while a new reader hits C3 in
+    /// `SharedPages`.
+    #[test]
+    fn fix_c_writer_subsequent_update_unshares_without_corrupting_pinned_reader_snapshot() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fix_c_cow_snapshot.db");
+        let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+        let db = crate::Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(4096));
+        db.share_pages_in(&pool).unwrap();
+
+        let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+        writer.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+        writer
+            .execute(
+                "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT NOT NULL); \
+                 INSERT INTO kv VALUES (1, 'seed-c0');",
+            )
+            .unwrap();
+        let kv_root = match &writer
+            .prepare("SELECT rootpage FROM sqlite_schema WHERE name = 'kv'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()[0][0]
+        {
+            crate::Value::Numeric(crate::numeric::Numeric::Integer(n)) => *n as usize,
+            other => panic!("unexpected rootpage: {other:?}"),
+        };
+
+        // Warm `kv_root` and Page 1 into `SharedPages`.
+        let warmer = db.connect(crate::ConnectOpts::new()).unwrap();
+        warmer.execute("PRAGMA cache_size = 200").unwrap();
+        warmer.get_pager().set_page_path(PagePath::Plain);
+        assert_eq!(
+            warmer
+                .prepare("SELECT v FROM kv WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "seed-c0"
+        );
+
+        // Commit C1 on `writer`: refreshes `kv_root` in `SharedPages` and marks writer page shared.
+        writer
+            .execute("UPDATE kv SET v = 'commit-c1-payload' WHERE id = 1")
+            .unwrap();
+
+        // Reader R1 opens a read tx at C1 and takes the shared `Arc<Buffer>` from `SharedPages`.
+        let reader_c1 = db.connect(crate::ConnectOpts::new()).unwrap();
+        reader_c1.execute("PRAGMA cache_size = 200").unwrap();
+        reader_c1.get_pager().set_page_path(PagePath::Plain);
+        let counts_before_r1 = pool.counts();
+        reader_c1.execute("BEGIN").unwrap();
+        assert_eq!(
+            reader_c1
+                .prepare("SELECT v FROM kv WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "commit-c1-payload"
+        );
+        let counts_after_r1 = pool.counts();
+        assert_eq!(
+            counts_after_r1.misses - counts_before_r1.misses,
+            0,
+            "R1 must hit C1 directly in SharedPages"
+        );
+        let page_c1 = reader_c1
+            .get_pager()
+            .cache_get(kv_root)
+            .unwrap()
+            .expect("R1 cached kv_root");
+        assert!(page_c1.is_shared());
+        let buf_c1 = page_c1.get().buffer().cloned().expect("R1 kv_root buffer");
+        let bytes_c1 = buf_c1.as_slice().to_vec();
+
+        // Writer commits C2 and C3 modifying the same row/page twice in a row.
+        writer
+            .execute("UPDATE kv SET v = 'commit-c2-payload' WHERE id = 1")
+            .unwrap();
+        writer
+            .execute("UPDATE kv SET v = 'commit-c3-payload' WHERE id = 1")
+            .unwrap();
+
+        // R1's pinned C1 buffer and open read transaction must remain completely untouched.
+        assert_eq!(
+            buf_c1.as_slice(),
+            bytes_c1.as_slice(),
+            "subsequent writer commits corrupted pinned C1 reader Arc<Buffer>"
+        );
+        assert_eq!(
+            reader_c1
+                .prepare("SELECT v FROM kv WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "commit-c1-payload"
+        );
+
+        // New reader R2 sees C3 directly via `SharedPages` hit with zero misses.
+        let reader_c3 = db.connect(crate::ConnectOpts::new()).unwrap();
+        reader_c3.execute("PRAGMA cache_size = 200").unwrap();
+        reader_c3.get_pager().set_page_path(PagePath::Plain);
+        let counts_before_r2 = pool.counts();
+        assert_eq!(
+            reader_c3
+                .prepare("SELECT v FROM kv WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "commit-c3-payload"
+        );
+        let counts_after_r2 = pool.counts();
+        assert_eq!(
+            counts_after_r2.misses - counts_before_r2.misses,
+            0,
+            "R2 must hit C3 directly in SharedPages: {counts_before_r2:?} -> {counts_after_r2:?}"
+        );
+        assert!(counts_after_r2.hits > counts_before_r2.hits);
+
+        // Once R1 finishes its C1 snapshot, its next read observes C3.
+        reader_c1.execute("COMMIT").unwrap();
+        assert_eq!(
+            reader_c1
+                .prepare("SELECT v FROM kv WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "commit-c3-payload"
+        );
+    }
+
+    /// Fix-C (Decision 27): cold bulk inserts on pages no reader has loaded must add zero pages
+    /// to `SharedPages`.
+    #[test]
+    fn fix_c_cold_bulk_insert_adds_zero_pages_to_shared_pages() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fix_c_cold_bulk.db");
+        let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+        let db = crate::Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(8192));
+        db.share_pages_in(&pool).unwrap();
+
+        let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+        writer.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+        writer
+            .execute(
+                "CREATE TABLE hot (id INTEGER PRIMARY KEY, v TEXT NOT NULL); \
+                 INSERT INTO hot VALUES (1, 'warm-only'); \
+                 CREATE TABLE cold (id INTEGER PRIMARY KEY, v TEXT NOT NULL);",
+            )
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+        // Start from a clean pool, then warm ONLY `hot` (never `cold`).
+        writer
+            .get_pager()
+            .db_file
+            .shared_pages()
+            .unwrap()
+            .forget_all();
+        let warmer = db.connect(crate::ConnectOpts::new()).unwrap();
+        warmer.execute("PRAGMA cache_size = 200").unwrap();
+        assert_eq!(
+            warmer
+                .prepare("SELECT v FROM hot WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "warm-only"
+        );
+        let len_before = pool.len();
+        let bytes_before = pool.bytes();
+        assert!((2..=4).contains(&len_before), "len_before={len_before}");
+
+        // Bulk-insert 3,000 rows (~250+ new pages) into `cold` across multiple commits.
+        for batch in 0..6i64 {
+            let start = batch * 500 + 1;
+            let end = start + 499;
+            writer
+                .execute(format!(
+                    "INSERT INTO cold SELECT value, hex(zeroblob(150)) FROM generate_series({start}, {end})"
+                ))
+                .unwrap();
+        }
+        assert!(
+            pool.len() <= len_before,
+            "cold bulk insert grew SharedPages from {len_before} to {} entries (violates Decision 27)",
+            pool.len()
+        );
+        assert!(
+            pool.bytes() <= bytes_before,
+            "cold bulk insert grew SharedPages bytes from {bytes_before} to {}",
+            pool.bytes()
+        );
+
+        let verify_reader = db.connect(crate::ConnectOpts::new()).unwrap();
+        let count = verify_reader
+            .prepare("SELECT count(*) FROM cold")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()[0][0]
+            .as_int();
+        assert_eq!(count, Some(3_000));
+    }
+
+    /// Fix-C: a rolled-back write never publishes uncommitted bytes or evicts the prior committed
+    /// hot page, and a spilled multi-batch write never publishes intermediate spill frames,
+    /// refreshing `SharedPages` only with the final committed frame.
+    #[test]
+    fn fix_c_rollback_never_publishes_uncommitted_page_and_spill_publishes_only_final_frame() {
+        if crate::storage::versioned::switch::pager_only(
+            "this test exercises the pager's shared pages; the versioned storage has none",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fix_c_rollback_spill.db");
+        let io: Arc<dyn IO> = Arc::new(crate::io::PlatformIO::new().unwrap());
+        let db = crate::Database::open_file_with_flags(
+            io,
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+            None,
+            Arc::new(crate::SqliteDialect),
+        )
+        .unwrap();
+        let pool = Arc::new(crate::storage::shared_pages::SharedPages::new(8192));
+        db.share_pages_in(&pool).unwrap();
+
+        let writer = db.connect(crate::ConnectOpts::new()).unwrap();
+        writer.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+        writer.execute("PRAGMA cache_size = 200").unwrap();
+        writer
+            .execute(
+                "CREATE TABLE hot (id INTEGER PRIMARY KEY, v TEXT NOT NULL); \
+                 INSERT INTO hot VALUES (1, 'committed-v0'); \
+                 CREATE TABLE hot2 (id INTEGER PRIMARY KEY, v TEXT NOT NULL); \
+                 INSERT INTO hot2 VALUES (1, 'hot2-v0'); \
+                 CREATE TABLE pad (id INTEGER PRIMARY KEY, v TEXT NOT NULL); \
+                 INSERT INTO pad SELECT value, hex(zeroblob(1500)) FROM generate_series(1, 350);",
+            )
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+        // Warm Page 1, `hot`, and `hot2` (promoted in `SharedPages`).
+        for _ in 0..2 {
+            let warm = db.connect(crate::ConnectOpts::new()).unwrap();
+            warm.execute("PRAGMA cache_size = 200").unwrap();
+            warm.get_pager().set_page_path(PagePath::Plain);
+            assert_eq!(
+                warm.prepare("SELECT v FROM hot WHERE id = 1")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap()[0][0]
+                    .to_string(),
+                "committed-v0"
+            );
+            assert_eq!(
+                warm.prepare("SELECT v FROM hot2 WHERE id = 1")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap()[0][0]
+                    .to_string(),
+                "hot2-v0"
+            );
+        }
+
+        // Part A: rolled-back transaction must leave `SharedPages` serving `'committed-v0'` with 0 misses.
+        writer.execute("BEGIN").unwrap();
+        writer
+            .execute("UPDATE hot SET v = 'rolled-back-uncommitted' WHERE id = 1")
+            .unwrap();
+        writer.execute("ROLLBACK").unwrap();
+
+        let reader_a = db.connect(crate::ConnectOpts::new()).unwrap();
+        reader_a.execute("PRAGMA cache_size = 200").unwrap();
+        reader_a.get_pager().set_page_path(PagePath::Plain);
+        let before_rb = pool.counts();
+        assert_eq!(
+            reader_a
+                .prepare("SELECT v FROM hot WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "committed-v0"
+        );
+        let after_rb = pool.counts();
+        assert_eq!(
+            after_rb.misses - before_rb.misses,
+            0,
+            "rollback must not evict or replace committed hot page in SharedPages"
+        );
+
+        // Part B: dirty `hot` and `hot2`, then dirty >300 `pad` pages on a 200-page writer cache
+        // to force WAL spilling mid-transaction.
+        writer.execute("BEGIN").unwrap();
+        writer
+            .execute("UPDATE hot SET v = 'spilled-v1-intermediate' WHERE id = 1")
+            .unwrap();
+        writer
+            .execute("UPDATE hot2 SET v = 'hot2-spilled-final' WHERE id = 1")
+            .unwrap();
+        writer
+            .execute("UPDATE pad SET v = hex(zeroblob(1500)) WHERE id <= 350")
+            .unwrap();
+
+        // Mid-transaction (after spill, before commit): readers must still hit the prior committed
+        // image with zero misses and never observe spilled uncommitted bytes.
+        let reader_mid = db.connect(crate::ConnectOpts::new()).unwrap();
+        reader_mid.execute("PRAGMA cache_size = 200").unwrap();
+        reader_mid.get_pager().set_page_path(PagePath::Plain);
+        let before_mid = pool.counts();
+        assert_eq!(
+            reader_mid
+                .prepare("SELECT v FROM hot WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "committed-v0"
+        );
+        assert_eq!(
+            reader_mid
+                .prepare("SELECT v FROM hot2 WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "hot2-v0"
+        );
+        let after_mid = pool.counts();
+        assert_eq!(
+            after_mid.misses - before_mid.misses,
+            0,
+            "mid-tx spill must not evict or publish uncommitted pages to SharedPages"
+        );
+
+        // Modify `hot` a second time before commit (re-dirtying past the spilled version) and commit.
+        writer
+            .execute("UPDATE hot SET v = 'final-v2-committed' WHERE id = 1")
+            .unwrap();
+        writer.execute("COMMIT").unwrap();
+
+        // Post-commit: fresh reader must hit the refreshed final frame for `hot` with zero misses
+        // and read exact final bytes for both `hot` and `hot2`.
+        let reader_post = db.connect(crate::ConnectOpts::new()).unwrap();
+        reader_post.execute("PRAGMA cache_size = 200").unwrap();
+        reader_post.get_pager().set_page_path(PagePath::Plain);
+        let before_post = pool.counts();
+        assert_eq!(
+            reader_post
+                .prepare("SELECT v FROM hot WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "final-v2-committed"
+        );
+        let after_post = pool.counts();
+        assert_eq!(
+            after_post.misses - before_post.misses,
+            0,
+            "spilled-then-updated hot page must refresh only its final committed frame in SharedPages: {before_post:?} -> {after_post:?}"
+        );
+        assert!(after_post.hits > before_post.hits);
+        assert_eq!(
+            reader_post
+                .prepare("SELECT v FROM hot2 WHERE id = 1")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()[0][0]
+                .to_string(),
+            "hot2-spilled-final"
         );
     }
 
