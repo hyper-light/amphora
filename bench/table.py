@@ -7,54 +7,17 @@ usage: python3 bench/table.py <records.jsonl> [more.jsonl ...]
 """
 import collections
 import json
+import os
 import sys
 
-AMPHORA_BASE_TARGETS = frozenset({"amphora", "amphora-pg", "amphora-serve"})
-AMPHORA_GROUPED_TARGETS = frozenset({"amphora", "amphora-pg"})
-
-
-def is_amphora_target(target):
-    base = target.split(" (", 1)[0]
-    return base in AMPHORA_BASE_TARGETS
-
-
-def memory_readings(r, d):
-    """Return `(footprint_mb, rss_mb, is_container)` for one K0 record.
-
-    Container-measured runs (`server_mem_held_peak_mb` or legacy `server_mem_peak_mb`) report
-    client RSS + container held peak (never macOS `phys_footprint`). Native runs report
-    `total_footprint_peak_mb` / `total_rss_max_mb` when present; an explicit `null` fails closed
-    to `None`. Legacy records predating `total_*` sum client + nested `server_memory` when
-    present, else fall back to client `footprint_peak_mb` / `rss_max_mb` / `rss_anon_max_mb`.
-    """
-    held = r.get("server_mem_held_peak_mb")
-    if held is not None:
-        return None, round((d.get("rss_max_mb") or 0.0) + held, 1), True
-    peak = r.get("server_mem_peak_mb")
-    if peak is not None:
-        return None, round((d.get("rss_max_mb") or 0.0) + peak, 1), True
-    if "total_rss_max_mb" in d or "total_footprint_peak_mb" in d:
-        return d.get("total_footprint_peak_mb"), d.get("total_rss_max_mb"), False
-    srv = d.get("server_memory")
-    if isinstance(srv, dict):
-        c_fp, s_fp = d.get("footprint_peak_mb"), srv.get("server_footprint_peak_mb")
-        c_rss, s_rss = d.get("rss_max_mb"), srv.get("server_rss_max_mb")
-        fp = round(c_fp + s_fp, 1) if (c_fp is not None and s_fp is not None) else None
-        rss = round(c_rss + s_rss, 1) if (c_rss is not None and s_rss is not None) else None
-        return fp, rss, False
-    rss = d.get("rss_max_mb")
-    if rss is None:
-        rss = d.get("rss_anon_max_mb")
-    return d.get("footprint_peak_mb"), rss, False
-
-
-def choose_memory_measure(readings):
-    """Select one consistent OS memory measure across all rows in a table."""
-    any_container = any(is_container for _, _, is_container in readings)
-    with_mem = [(fp, rss) for fp, rss, _ in readings if fp is not None or rss is not None]
-    if not any_container and with_mem and all(fp is not None for fp, _ in with_mem):
-        return "footprint"
-    return "rss"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from memory_metrics import (
+    AMPHORA_BASE_TARGETS,
+    AMPHORA_GROUPED_TARGETS,
+    choose_memory_measure,
+    is_amphora_target,
+    memory_readings,
+)
 
 
 def ms(h, q):

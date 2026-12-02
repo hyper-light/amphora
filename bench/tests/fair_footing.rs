@@ -648,3 +648,451 @@ fn versioned_suite_settle_truncates_redo_logs_without_warnings_for_amphora_and_a
         );
     }
 }
+
+#[test]
+fn k0_defaults_to_amphora_and_enforces_batch_storage_env_and_tree_flag_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("default-k0");
+    let out = run_bench(&[
+        "--dir",
+        db.to_str().unwrap(),
+        "--sessions",
+        "1",
+        "--preload",
+        "0",
+        "--writers",
+        "1",
+        "--readers",
+        "0",
+        "--searches",
+        "0",
+        "--seconds",
+        "0",
+    ]);
+    assert!(
+        out.status.success(),
+        "default K0 run without --target must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep = parse_report(&out.stdout);
+    assert_eq!(rep["target"], "amphora");
+
+    let batch_zero = run_bench(&["--target", "null", "--batch", "0"]);
+    assert!(!batch_zero.status.success());
+    assert!(
+        String::from_utf8_lossy(&batch_zero.stderr).contains("--batch"),
+        "stderr={}",
+        String::from_utf8_lossy(&batch_zero.stderr)
+    );
+
+    let bad_storage_dir = tempfile::tempdir().unwrap();
+    let bad_k0 = run_bench_env(
+        &[
+            "--target",
+            "amphora",
+            "--dir",
+            bad_storage_dir.path().to_str().unwrap(),
+            "--seconds",
+            "0",
+        ],
+        Some("versoined"),
+        None,
+    );
+    assert!(!bad_k0.status.success());
+    let bad_suite = run_bench_env(
+        &[
+            "--suite",
+            "--target",
+            "amphora",
+            "--dir",
+            bad_storage_dir.path().to_str().unwrap(),
+            "--items",
+            "10",
+            "--clients",
+            "1",
+            "--seconds",
+            "0.05",
+            "--only",
+            "table_count$",
+        ],
+        Some("versoined"),
+        None,
+    );
+    assert!(!bad_suite.status.success());
+    assert!(
+        !bad_storage_dir.path().join("suite.db").exists(),
+        "invalid AMPHORA_STORAGE must fail before creating suite.db"
+    );
+
+    let suite_help = run_bench(&["--suite", "--help"]);
+    assert!(suite_help.status.success());
+    let help_text = String::from_utf8_lossy(&suite_help.stdout);
+    assert!(help_text.contains("AMPHORA_EQP_JSON"), "{help_text}");
+    assert!(help_text.contains("duckdb"), "{help_text}");
+
+    let bad_tree = run_bench(&["--suite", "--server-tree", "root"]);
+    assert!(!bad_tree.status.success());
+    let bad_tree_err = String::from_utf8_lossy(&bad_tree.stderr);
+    assert!(
+        bad_tree_err.contains("--server-tree"),
+        "invalid --server-tree must name --server-tree: {bad_tree_err}"
+    );
+}
+
+#[test]
+fn suite_duckdb_runs_end_to_end_with_answers_explain_and_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_str = dir.path().to_str().unwrap();
+
+    let out = run_bench(&[
+        "--suite",
+        "--target",
+        "duckdb",
+        "--dir",
+        dir_str,
+        "--items",
+        "40",
+        "--clients",
+        "1",
+        "--seconds",
+        "0.05",
+        "--warmup",
+        "0",
+        "--only",
+        "table_count$,json_filter$,date_bucket$,upsert$",
+    ]);
+    assert!(
+        out.status.success(),
+        "duckdb suite failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep = parse_report(&out.stdout);
+    assert_eq!(rep["target"], "duckdb");
+    assert_eq!(rep["total_rss_max_mb"], rep["rss_max_mb"]);
+    assert_eq!(rep["total_footprint_peak_mb"], rep["footprint_peak_mb"]);
+    let results = rep["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    for row in results {
+        assert_eq!(row["errors"], 0, "duckdb op errored: {row}");
+    }
+    let answers = rep["answers"].as_array().unwrap();
+    assert_eq!(answers.len(), 3);
+
+    let explain = run_bench(&[
+        "--suite",
+        "--target",
+        "duckdb",
+        "--reuse",
+        "--dir",
+        dir_str,
+        "--items",
+        "40",
+        "--clients",
+        "1",
+        "--explain",
+        "--only",
+        "json_filter$,date_bucket$,upsert$",
+    ]);
+    assert!(
+        explain.status.success(),
+        "duckdb --reuse --explain failed: {}",
+        String::from_utf8_lossy(&explain.stderr)
+    );
+    let exp_rep = parse_report(&explain.stdout);
+    let plans = exp_rep["plans"].as_object().unwrap();
+    assert_eq!(plans.len(), 3, "expected 3 DuckDB plans: {exp_rep}");
+}
+
+#[test]
+fn target_versions_link_sqlite_3541_and_default_postgres_19() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let launcher = std::fs::read_to_string(manifest_dir.join("servers/postgres.sh")).unwrap();
+    let image_line = launcher
+        .lines()
+        .find(|l| l.starts_with("IMAGE="))
+        .expect("postgres.sh must assign IMAGE");
+    assert!(
+        image_line.contains("postgres:19"),
+        "postgres.sh must default to postgres:19, got: {image_line}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_bench(&[
+        "--powercut",
+        "bench",
+        "--engine",
+        "sqlite",
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "--commits",
+        "1",
+        "--writers",
+        "1",
+    ]);
+    assert!(
+        out.status.success(),
+        "powercut bench sqlite failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep = parse_report(&out.stdout);
+    let version = rep["engine"]["version"].as_str().unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(version, "3.54.1");
+    } else {
+        assert!(!version.is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_server_memory_excludes_self_rejects_pre_run_and_churn_and_catches_transient_spike() {
+    use std::process::Stdio;
+
+    // 1. Client self-exclusion via `--server-pids $$` (exact PID = bench process via `exec`).
+    let self_dir = tempfile::tempdir().unwrap();
+    let self_out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"exec "$@" --server-pids "$$""#,
+            "sh",
+            env!("CARGO_BIN_EXE_amphora-bench"),
+            "--suite",
+            "--target",
+            "sqlite",
+            "--dir",
+            self_dir.path().to_str().unwrap(),
+            "--items",
+            "2",
+            "--clients",
+            "1",
+            "--seconds",
+            "0.05",
+            "--warmup",
+            "0",
+            "--only",
+            "table_count$",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        self_out.status.success(),
+        "self-pid suite run failed: {}",
+        String::from_utf8_lossy(&self_out.stderr)
+    );
+    let self_rep = parse_report(&self_out.stdout);
+    assert_eq!(
+        self_rep["total_footprint_peak_mb"], self_rep["footprint_peak_mb"],
+        "passing bench's own PID must not double-count client footprint: {self_rep}"
+    );
+    assert_eq!(
+        self_rep["server_memory"]["server_pids_sampled"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let worker_script = r#"
+import mmap, resource, sys
+size = 64 * 1024 * 1024
+print('ready', flush=True)
+region = None
+for action in sys.stdin:
+    cmd = action.strip()
+    if cmd == 'up':
+        region = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANON)
+        for off in range(0, size, mmap.PAGESIZE):
+            region[off] = 1
+    elif cmd == 'down' and region is not None:
+        region.close()
+        region = None
+    print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, flush=True)
+"#;
+
+    let spawn_worker = || {
+        let mut child = Command::new("python3")
+            .args(["-u", "-c", worker_script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        stdout.read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim(), "ready");
+        (child, stdout)
+    };
+    let ask = |child: &mut std::process::Child,
+               stdout: &mut BufReader<std::process::ChildStdout>,
+               cmd: &str| {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{cmd}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        line.trim().parse::<f64>().unwrap()
+    };
+    let measure_short = |pids: &str| {
+        let d = tempfile::tempdir().unwrap();
+        let out = run_bench(&[
+            "--suite",
+            "--target",
+            "sqlite",
+            "--dir",
+            d.path().to_str().unwrap(),
+            "--items",
+            "2",
+            "--clients",
+            "1",
+            "--seconds",
+            "0.1",
+            "--warmup",
+            "0",
+            "--only",
+            "table_count$",
+            "--server-pids",
+            pids,
+        ]);
+        assert!(
+            out.status.success(),
+            "short server-pids measure failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        parse_report(&out.stdout)["server_memory"].clone()
+    };
+
+    // 2. Disjoint pre-run allocations freed before the timed run must add ~0 MiB, not +128 MiB.
+    {
+        let (mut a, mut a_out) = spawn_worker();
+        let (mut b, mut b_out) = spawn_worker();
+        let pids = format!("{},{}", a.id(), b.id());
+        let base = measure_short(&pids);
+        ask(&mut a, &mut a_out, "up");
+        ask(&mut a, &mut a_out, "down");
+        ask(&mut b, &mut b_out, "up");
+        ask(&mut b, &mut b_out, "down");
+        let after = measure_short(&pids);
+        drop(a.stdin.take());
+        drop(b.stdin.take());
+        let _ = a.wait();
+        let _ = b.wait();
+        let delta = after["server_footprint_peak_mb"].as_f64().unwrap()
+            - base["server_footprint_peak_mb"].as_f64().unwrap();
+        assert!(
+            delta <= 10.0,
+            "pre-run freed mappings must not inflate timed footprint peak: delta={delta} MiB base={base} after={after}"
+        );
+    }
+
+    // 3. Transient 64 MiB spike inside timed op must be captured (>= 60 MiB delta).
+    {
+        let (mut a, mut a_out) = spawn_worker();
+        let (mut b, _b_out) = spawn_worker();
+        let pids = format!("{},{}", a.id(), b.id());
+        let base = measure_short(&pids);
+        let d = tempfile::tempdir().unwrap();
+        let mut proc = Command::new(env!("CARGO_BIN_EXE_amphora-bench"))
+            .args([
+                "--suite",
+                "--target",
+                "sqlite",
+                "--dir",
+                d.path().to_str().unwrap(),
+                "--items",
+                "2",
+                "--clients",
+                "1",
+                "--seconds",
+                "2",
+                "--warmup",
+                "0",
+                "--only",
+                "table_count$",
+                "--server-pids",
+                &pids,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(proc.stderr.take().unwrap());
+        let mut line = String::new();
+        while stderr.read_line(&mut line).unwrap() > 0 {
+            if line.contains("table_count clients=1") {
+                break;
+            }
+            line.clear();
+        }
+        ask(&mut a, &mut a_out, "up");
+        ask(&mut a, &mut a_out, "down");
+        let out = proc.wait_with_output().unwrap();
+        drop(a.stdin.take());
+        drop(b.stdin.take());
+        let _ = a.wait();
+        let _ = b.wait();
+        assert!(out.status.success());
+        let obs = parse_report(&out.stdout)["server_memory"].clone();
+        let delta = obs["server_rss_max_mb"].as_f64().unwrap()
+            - base["server_rss_max_mb"].as_f64().unwrap();
+        assert!(
+            delta >= 60.0,
+            "transient 64 MiB spike during timed op must be observed: delta={delta} MiB base={base} obs={obs}"
+        );
+    }
+
+    // 4. Exited worker + replacement allocation churn must never sum dead and live workers.
+    {
+        let (mut a, mut a_out) = spawn_worker();
+        let (mut b, mut b_out) = spawn_worker();
+        let pids = format!("{},{}", a.id(), b.id());
+        let base = measure_short(&pids);
+        ask(&mut a, &mut a_out, "up");
+        let d = tempfile::tempdir().unwrap();
+        let mut proc = Command::new(env!("CARGO_BIN_EXE_amphora-bench"))
+            .args([
+                "--suite",
+                "--target",
+                "sqlite",
+                "--dir",
+                d.path().to_str().unwrap(),
+                "--items",
+                "2",
+                "--clients",
+                "1",
+                "--seconds",
+                "2",
+                "--warmup",
+                "0",
+                "--only",
+                "table_count$",
+                "--server-pids",
+                &pids,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(proc.stderr.take().unwrap());
+        let mut line = String::new();
+        while stderr.read_line(&mut line).unwrap() > 0 {
+            if line.contains("table_count clients=1") {
+                break;
+            }
+            line.clear();
+        }
+        drop(a.stdin.take());
+        let _ = a.wait();
+        ask(&mut b, &mut b_out, "up");
+        let out = proc.wait_with_output().unwrap();
+        drop(b.stdin.take());
+        let _ = b.wait();
+        assert!(out.status.success());
+        let obs = parse_report(&out.stdout)["server_memory"].clone();
+        let delta = obs["server_rss_max_mb"].as_f64().unwrap()
+            - base["server_rss_max_mb"].as_f64().unwrap();
+        assert!(
+            delta <= 70.0,
+            "dead worker + replacement must not double-count: delta={delta} MiB base={base} obs={obs}"
+        );
+    }
+}

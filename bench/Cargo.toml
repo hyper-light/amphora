@@ -20,7 +20,6 @@ amphora-engine-parser = { path = "../crates/engine-parser" }
 amphora-engine = { path = "../crates/engine", default-features = false, features = ["fs", "json", "pure-rust-crypto", "checksum", "bench"] }
 # Vanilla Turso: upstream at the revision Amphora's engine was taken from, none of Amphora's changes.
 turso_core = { git = "https://github.com/tursodatabase/turso", rev = "3e09a82750d8290ef96e3830896e7205b7c0b9e6", default-features = false, features = ["fs", "json", "pure-rust-crypto"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
 # The oracles' reference (`--oracle`): the system's SQLite, loaded at run time, so it's the release
 # the correctness corpus is checked on, not the bundled one the benchmarks link.
 libloading = "0.8.9"
@@ -29,8 +28,9 @@ mysql = { version = "26", default-features = false, features = ["minimal"] }
 postgres = "0.19"
 # ClickHouse's HTTP interface: a small blocking client, no async runtime, no TLS.
 ureq = { version = "3", default-features = false }
-# The planner bench's DuckDB (`--planner`), compiled in as SQLite is.
-duckdb = { version = "1", features = ["bundled"] }
+# The suite & planner bench's DuckDB (`--suite --target duckdb`, `--planner`, `--colcopy`, `--skipping`),
+# compiled in with its bundled JSON extension so JSON suite ops run offline without autoloading.
+duckdb = { version = "1", features = ["bundled", "json"] }
 anyhow = "1"
 tracing-subscriber = "0.3"
 # float_roundtrip: the planner bench keeps estimates exactly as EXPLAIN QUERY PLAN FORMAT=JSON gives them.
@@ -44,6 +44,15 @@ amphora-engine = { path = "../crates/engine", default-features = false, features
 
 [target.'cfg(unix)'.dependencies]
 pprof = { version = "0.14", default-features = false, features = ["flamegraph"] }
+
+# Non-Windows links the host/Homebrew SQLite 3.54.1 library via `bench/build.rs` using rusqlite's
+# prebuilt bindings (`in_gecko`); Windows builds the bundled amalgamation unless overridden via
+# `SQLITE3_LIB_DIR` + `LIBSQLITE3_SYS_USE_PKG_CONFIG=1`.
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+rusqlite = { version = "0.40.2", features = ["in_gecko", "limits"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rusqlite = { version = "0.40.2", features = ["bundled", "limits"] }
 
 [dev-dependencies]
 # Tests' directories (clippy.toml bans std::env::temp_dir).

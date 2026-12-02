@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PostgreSQL 17, the official image, for the bench's `postgres` target (src/pg.rs), on
+# PostgreSQL 19, the official image, for the bench's `postgres` target (src/pg.rs), on
 # 127.0.0.1:55432.
 #
 # Durable as it ships: fsync = on, synchronous_commit = on, full_page_writes = on, so a commit is
@@ -11,7 +11,7 @@
 #   reset drops the data directory and starts on a new one.
 set -euo pipefail
 NAME=amphora-bench-postgres
-IMAGE=${IMAGE:-postgres:17}
+IMAGE=${IMAGE:-postgres:19}
 PORT=55432
 DATA=${AMPHORA_BENCH_DATA:-$HOME/.cache/amphora-bench-data-nocow}/postgres
 . "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"

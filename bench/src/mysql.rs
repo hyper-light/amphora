@@ -72,12 +72,15 @@ impl MySql {
 impl Blocking for MySql {
     fn write(&self, events: &[Event]) -> anyhow::Result<()> {
         let new: Vec<String> = {
-            let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-            events
-                .iter()
-                .filter(|e| seen.insert(e.session.clone()))
-                .map(|e| e.session.clone())
-                .collect()
+            let seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let mut batch_seen = HashSet::new();
+            let mut unseen = Vec::new();
+            for e in events {
+                if !seen.contains(&e.session) && batch_seen.insert(e.session.as_str()) {
+                    unseen.push(e.session.clone());
+                }
+            }
+            unseen
         };
         let mut conn = self.pool.get_conn()?;
         let mut tx = conn.start_transaction(TxOpts::default())?;
@@ -117,6 +120,12 @@ impl Blocking for MySql {
             tx.exec_drop(EVENT_UPSERT, params)?;
         }
         tx.commit()?;
+        if !new.is_empty() {
+            let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            for s in new {
+                seen.insert(s);
+            }
+        }
         Ok(())
     }
 

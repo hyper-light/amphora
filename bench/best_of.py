@@ -8,15 +8,19 @@ markdown; the same records always print the same table.
 usage: python3 bench/best_of.py --suite runs.jsonl [more.jsonl ...] [--k0 k0.jsonl ...]
 """
 import json
+import os
 import sys
 from collections import defaultdict
 
-AMPHORA_TARGETS = frozenset({"amphora", "amphora-pg", "amphora-serve"})
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from memory_metrics import (
+    AMPHORA_BASE_TARGETS as AMPHORA_TARGETS,
+    choose_memory_measure,
+    is_amphora_target,
+    memory_readings as k0_memory_readings,
+)
+
 ROW_STORES = {"turso", "sqlite", "sqlite-tuned", "postgres", "orioledb", "mysql"}
-
-
-def is_amphora_target(target):
-    return target in AMPHORA_TARGETS
 
 
 def args():
@@ -36,6 +40,8 @@ def runs(paths):
     for p in paths:
         with open(p, encoding="utf-8") as f:
             for line in f:
+                if not line.strip():
+                    continue
                 r = json.loads(line)
                 if not r.get("failed"):
                     out.append(r)
@@ -46,13 +52,40 @@ def fmt(x):
     return f"{x:,.0f}" if x >= 100 else f"{x:,.1f}"
 
 
+def _host_tuple(r):
+    return tuple(
+        "" if r.get(k) is None else str(r.get(k))
+        for k in ("host", "cpu", "cores", "disk", "fs", "kernel")
+    )
+
+
 def header(rs):
-    hosts = sorted({(r.get("host"), r.get("cpu"), r.get("cores"), r.get("disk"), r.get("fs"), r.get("kernel")) for r in rs})
-    dates = sorted(r.get("date", "") for r in rs)
-    loads = sorted(float(str(r.get(k, "0")).split()[0]) for r in rs for k in ("load_before", "load_after") if r.get(k))
-    commits = sorted({f"{r.get('commit', '')[:10]}{' +' + str(r.get('dirty_files')) + ' dirty' if r.get('dirty_files') else ''}" for r in rs})
-    lines = [f"- host: {h[0]}, {h[1]} ({h[2]} threads), disk {h[3]} ({h[4]}), kernel {h[5]}" for h in hosts]
-    lines.append(f"- runs: {len(rs)}, {dates[0]} to {dates[-1]}" if dates else "- runs: 0")
+    hosts = sorted(
+        {
+            _host_tuple(r)
+            for r in rs
+            if any(r.get(k) is not None for k in ("host", "cpu", "cores", "disk", "fs", "kernel"))
+        }
+    )
+    dates = sorted(str(r.get("date")) for r in rs if r.get("date"))
+    loads = sorted(
+        float(str(r.get(k, "0")).split()[0])
+        for r in rs
+        for k in ("load_before", "load_after")
+        if r.get(k)
+    )
+    commits = sorted(
+        {
+            f"{str(r.get('commit') or '')[:10]}{' +' + str(r.get('dirty_files')) + ' dirty' if r.get('dirty_files') else ''}"
+            for r in rs
+            if r.get("commit") or r.get("dirty_files")
+        }
+    )
+    lines = [
+        f"- host: {h[0] or 'unknown'}, {h[1] or 'unknown'} ({h[2] or '?'} threads), disk {h[3] or 'unknown'} ({h[4] or 'unknown'}), kernel {h[5] or 'unknown'}"
+        for h in hosts
+    ]
+    lines.append(f"- runs: {len(rs)}, {dates[0]} to {dates[-1]}" if dates else f"- runs: {len(rs)}")
     if loads:
         lines.append(f"- load average around the runs: {loads[0]:.1f} to {loads[-1]:.1f} (not a quiet machine: CLAUDE.md §7 asks under 2)")
     lines.append(f"- commits: {', '.join(commits)}")
@@ -100,38 +133,13 @@ def suite(rs):
     return out, passes
 
 
-def k0_memory_readings(r, rep):
-    """Return `(footprint_mb, rss_mb, is_container)` for one K0 run record.
-
-    Container-measured runs (`server_mem_held_peak_mb` present) report RSS + cgroup anon/shmem,
-    never macOS `phys_footprint`. Native runs report `total_footprint_peak_mb` / `total_rss_max_mb`
-    when emitted; an explicit `"total_rss_max_mb": null` (external server without `--server-pids`)
-    fails closed to `None` instead of falling back to client-only `rss_max_mb`. Legacy records
-    predating `total_*` fields sum client + nested `server_memory` when present, else fall back to
-    client `footprint_peak_mb` / `rss_max_mb`.
-    """
-    held = r.get("server_mem_held_peak_mb")
-    if held is not None:
-        return None, (rep.get("rss_max_mb") or 0.0) + held, True
-    if "total_rss_max_mb" in rep or "total_footprint_peak_mb" in rep:
-        return rep.get("total_footprint_peak_mb"), rep.get("total_rss_max_mb"), False
-    srv = rep.get("server_memory")
-    if isinstance(srv, dict):
-        c_fp, s_fp = rep.get("footprint_peak_mb"), srv.get("server_footprint_peak_mb")
-        c_rss, s_rss = rep.get("rss_max_mb"), srv.get("server_rss_max_mb")
-        fp = round(c_fp + s_fp, 1) if (c_fp is not None and s_fp is not None) else None
-        rss = round(c_rss + s_rss, 1) if (c_rss is not None and s_rss is not None) else None
-        return fp, rss, False
-    return rep.get("footprint_peak_mb"), rep.get("rss_max_mb"), False
+def _metric(hist, key):
+    val = (hist or {}).get(key)
+    return val if isinstance(val, (int, float)) else None
 
 
-def choose_memory_measure(readings):
-    """Select one consistent memory measure across all rows in a table."""
-    any_container = any(is_container for _, _, is_container in readings)
-    with_mem = [(fp, rss) for fp, rss, _ in readings if fp is not None or rss is not None]
-    if not any_container and with_mem and all(fp is not None for fp, _ in with_mem):
-        return "footprint"
-    return "rss"
+def _fmt_ms(val, decimals):
+    return "-" if val == float("inf") else f"{val:.{decimals}f}"
 
 
 def k0(rs):
@@ -158,12 +166,19 @@ def k0(rs):
             },
         )
         b["n"] += 1
-        b["writes"] = max(b["writes"], rep["write_events_per_s"])
-        b["write_p99"] = min(b["write_p99"], rep["write_ms"]["p99"])
-        b["write_p999"] = min(b["write_p999"], rep["write_ms"]["p999"])
-        b["read_p99"] = min(b["read_p99"], rep["read_ms"]["p99"])
-        b["search_p50"] = min(b["search_p50"], rep["search_ms"]["p50"])
-        b["rss"] = min(b["rss"], rep.get("rss_max_mb") or float("inf"))
+        b["writes"] = max(b["writes"], rep["write_events_per_s"] or 0.0)
+        for field, hist_key, q in (
+            ("write_p99", "write_ms", "p99"),
+            ("write_p999", "write_ms", "p999"),
+            ("read_p99", "read_ms", "p99"),
+            ("search_p50", "search_ms", "p50"),
+        ):
+            val = _metric(rep.get(hist_key), q)
+            if val is not None:
+                b[field] = min(b[field], val)
+        rss_val = rep.get("rss_max_mb")
+        if rss_val is not None:
+            b["rss"] = min(b["rss"], rss_val)
         footprint_mb, rss_mb, is_container = k0_memory_readings(r, rep)
         readings.append((footprint_mb, rss_mb, is_container))
         if footprint_mb is not None:
@@ -183,7 +198,9 @@ def k0(rs):
         mem = b["footprint"] if measure == "footprint" else b["total_rss"]
         b["mem"] = mem
         mem_cell = f"{mem:.0f}" if mem != float("inf") else "-"
-        out.append(f"| {t} | {b['n']} | {fmt(b['writes'])} | {b['write_p99']:.2f} | {b['write_p999']:.2f} | {b['read_p99']:.3f} | {b['search_p50']:.2f} | {mem_cell} |")
+        out.append(
+            f"| {t} | {b['n']} | {fmt(b['writes'])} | {_fmt_ms(b['write_p99'], 2)} | {_fmt_ms(b['write_p999'], 2)} | {_fmt_ms(b['read_p99'], 3)} | {_fmt_ms(b['search_p50'], 2)} | {mem_cell} |"
+        )
     return out, best
 
 

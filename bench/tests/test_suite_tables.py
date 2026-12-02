@@ -830,6 +830,123 @@ class SuiteTableAndBestOfAmphoraPgTest(unittest.TestCase):
         ]
         self.assertEqual(pg_cells[10], "128.0")
 
+    def test_legacy_cgroup_peak_only_is_never_labeled_rss_across_all_three_renderers(self):
+        # Historical records carrying only `server_mem_peak_mb` (cgroup v2 memory.peak including
+        # page cache) and no `server_mem_held_peak_mb` cannot establish combined RSS. None of the
+        # three renderers may add `server_mem_peak_mb` to client RSS or fall back to client-only RSS.
+        k0_legacy = {
+            "date": "2026-10-20T00:00:00Z",
+            "host": "fedora",
+            "server_mem_peak_mb": 909.9,
+            "server_mem_source": "cgroup v2 memory.peak of the container",
+            "report": {
+                "target": "postgres",
+                "writers": 32,
+                "write_events_per_s": 5000.0,
+                "write_ms": {"p50": 1.0, "p99": 2.0, "p999": 4.0, "max": 8.0},
+                "read_ms": {"p50": 0.2, "p99": 0.5},
+                "search_ms": {"p50": 3.0},
+                "rss_max_mb": 18.0,
+            },
+        }
+        k0_path = self.write_jsonl("legacy_cgroup_k0.jsonl", [k0_legacy])
+        table_out = self.run_script(TABLE, [k0_path])
+        table_pg = next(l for l in table_out.splitlines() if l.startswith("| postgres |"))
+        table_cells = [c.strip() for c in table_pg.strip("|").split("|")]
+        self.assertEqual(table_cells[10], "-")
+        self.assertNotIn("927.9", table_pg)
+        self.assertNotIn("18.0", table_pg)
+
+        best_out = self.run_script(BEST_OF, ["--k0", k0_path])
+        best_pg = next(l for l in best_out.splitlines() if l.startswith("| postgres |"))
+        best_cells = [c.strip() for c in best_pg.strip("|").split("|")]
+        self.assertEqual(best_cells[7], "-")
+        self.assertNotIn("928", best_pg)
+        self.assertNotIn("| 18 |", best_pg)
+
+        suite_legacy = suite_record(
+            "postgres",
+            [op_result("point_pk", 100.0)],
+            server_mem_peak_mb=909.9,
+            report_extra={"rss_max_mb": 18.0},
+        )
+        suite_path = self.write_jsonl("legacy_cgroup_suite.jsonl", [suite_legacy])
+        suite_out = self.run_script(SUITE_TABLE, [suite_path])
+        pg_line = next(l for l in suite_out.splitlines() if l.startswith("- postgres:"))
+        self.assertIn("RSS –", pg_line)
+        self.assertNotIn("927.9", pg_line)
+        self.assertNotIn("18.0", pg_line)
+
+    def test_missing_client_rss_with_server_held_peak_leaves_combined_rss_unavailable(self):
+        # Present server held peak with missing client RSS must never substitute 0 for client RSS
+        # and publish 120.0 MB as combined RSS in any of the three renderers.
+        k0_missing_client = {
+            "server_mem_held_peak_mb": 120.0,
+            "report": {
+                "target": "postgres",
+                "writers": 1,
+                "write_events_per_s": 1.0,
+                "write_ms": {"p50": 0.1, "p99": 0.1, "p999": 0.1, "max": 0.1},
+                "read_ms": {"p50": 0.1, "p99": 0.1},
+                "search_ms": {"p50": 0.1},
+                "rss_max_mb": None,
+                "total_rss_max_mb": None,
+                "total_footprint_peak_mb": None,
+            },
+        }
+        suite_missing_client = {
+            "server_mem_held_peak_mb": 120.0,
+            "report": {
+                "suite": 1,
+                "target": "postgres",
+                "items": 1,
+                "load_s": 0.0,
+                "results": [],
+                "rss_max_mb": None,
+                "total_rss_max_mb": None,
+                "total_footprint_peak_mb": None,
+            },
+        }
+        k0_path = self.write_jsonl("missing_client_k0.jsonl", [k0_missing_client])
+        suite_path = self.write_jsonl("missing_client_suite.jsonl", [suite_missing_client])
+
+        table_out = self.run_script(TABLE, [k0_path])
+        table_pg = next(l for l in table_out.splitlines() if l.startswith("| postgres |"))
+        self.assertEqual([c.strip() for c in table_pg.strip("|").split("|")][10], "-")
+        self.assertNotIn("120.0", table_pg)
+
+        best_out = self.run_script(BEST_OF, ["--k0", k0_path])
+        best_pg = next(l for l in best_out.splitlines() if l.startswith("| postgres |"))
+        self.assertEqual([c.strip() for c in best_pg.strip("|").split("|")][7], "-")
+        self.assertNotIn("| 120 |", best_pg)
+
+        suite_out = self.run_script(SUITE_TABLE, [suite_path])
+        suite_pg = next(l for l in suite_out.splitlines() if l.startswith("- postgres:"))
+        self.assertIn("RSS –", suite_pg)
+        self.assertNotIn("120.0", suite_pg)
+
+    def test_best_of_handles_mixed_raw_and_wrapped_records_and_write_only_k0(self):
+        wrapped = k0_record("sqlite", 2500.0, rss_max_mb=22.0, total_rss_max_mb=22.0)
+        raw = dict(wrapped["report"])
+        mixed_path = self.write_jsonl("mixed_raw_wrapped.jsonl", [wrapped, raw])
+        mixed_out = self.run_script(BEST_OF, ["--k0", mixed_path])
+        self.assertIn("| sqlite | 2 | 2,500 |", mixed_out)
+
+        write_only = {
+            "target": "sqlite",
+            "writers": 1,
+            "write_events_per_s": 400.0,
+            "write_ms": {"p50": 1.0, "p99": 2.5, "p999": 5.0, "max": 8.0},
+            "read_ms": None,
+            "search_ms": None,
+            "rss_max_mb": 19.0,
+            "total_rss_max_mb": 19.0,
+            "total_footprint_peak_mb": 11.0,
+        }
+        wo_path = self.write_jsonl("write_only_k0.jsonl", [write_only])
+        wo_out = self.run_script(BEST_OF, ["--k0", wo_path])
+        self.assertIn("| sqlite | 1 | 400 | 2.50 | 5.00 | - | - | 11 |", wo_out)
+
 
 if __name__ == "__main__":
     unittest.main()

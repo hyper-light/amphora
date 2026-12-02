@@ -47,9 +47,34 @@ impl AmphoraStorage {
         }
     }
 
+    /// Parses an `AMPHORA_STORAGE` environment value, failing closed on typos or unknown values.
+    pub fn parse_env(raw: Option<&str>) -> anyhow::Result<Self> {
+        let env = amphora_engine::storage::versioned::switch::ENV;
+        match raw {
+            None | Some("") | Some("row") => Ok(Self::Row),
+            Some("versioned") => Ok(Self::Versioned),
+            Some(other) => anyhow::bail!(
+                "invalid {env}={other:?} (expected unset, \"row\", or \"versioned\"; set {env}=versioned for versioned storage)"
+            ),
+        }
+    }
+
+    /// Reads and validates `AMPHORA_STORAGE` at the CLI/benchmark boundary.
+    pub fn from_env() -> anyhow::Result<Self> {
+        let env = amphora_engine::storage::versioned::switch::ENV;
+        match std::env::var(env) {
+            Ok(v) => Self::parse_env(Some(&v)),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Row),
+            Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!(
+                "{env} must be valid UTF-8 (expected unset, \"row\", or \"versioned\"; set {env}=versioned for versioned storage)"
+            ),
+        }
+    }
+
     /// Reads the active storage backend through the engine's own switch
     /// (`amphora_engine::storage::versioned::switch::asked`), matching `Db::open_sharing` and
     /// `Db::open_postgres_sharing`.
+    #[cfg(test)]
     pub fn active() -> Self {
         if amphora_engine::storage::versioned::switch::asked() {
             Self::Versioned
@@ -166,9 +191,9 @@ pub fn open(
         !reuse
             || matches!(
                 target,
-                "amphora" | "amphora-pg" | "turso" | "sqlite" | "sqlite-tuned"
+                "amphora" | "amphora-pg" | "turso" | "sqlite" | "sqlite-tuned" | "duckdb"
             ),
-        "--reuse opens a file database a run left behind: amphora, amphora-pg, turso, sqlite or sqlite-tuned, not {target}"
+        "--reuse opens a file database a run left behind: amphora, amphora-pg, turso, sqlite, sqlite-tuned or duckdb, not {target}"
     );
     Ok(match target {
         "amphora" => Arc::new(Amphora::open(dir, clients, reuse, Dialect::Sqlite)?),
@@ -182,6 +207,7 @@ pub fn open(
         "mvcc" => Arc::new(mvcc_target::Mvcc::open(dir)?),
         "sqlite" => Arc::new(Sqlite::open(dir, reuse, crate::sqlite::Memory::Defaults)?),
         "sqlite-tuned" => Arc::new(Sqlite::open(dir, reuse, crate::sqlite::Memory::Amphoras)?),
+        "duckdb" => Arc::new(DuckDb::open(dir, reuse)?),
         "postgres" => Arc::new(Pg::open(
             &dsn("postgres://postgres@127.0.0.1:55432/postgres"),
             PgKind::Postgres,
@@ -203,7 +229,7 @@ pub fn open(
             clients + 4,
         )?),
         t => anyhow::bail!(
-            "the suite has no target {t} (amphora, amphora-pg, mvcc, turso, sqlite, sqlite-tuned, postgres, orioledb, cedardb, mysql, clickhouse)"
+            "the suite has no target {t} (amphora, amphora-pg, mvcc, turso, sqlite, sqlite-tuned, duckdb, postgres, orioledb, cedardb, mysql, clickhouse)"
         ),
     })
 }
@@ -494,7 +520,7 @@ mod amphora_target {
                 amphora::db::Sharing::Pool(pool) => Some(pool.clone()),
                 amphora::db::Sharing::Off => None,
             };
-            let storage = AmphoraStorage::active();
+            let storage = AmphoraStorage::from_env()?;
             if reuse {
                 let versioned_dir = PathBuf::from(format!("{}-versioned", path.display()));
                 let env = amphora_engine::storage::versioned::switch::ENV;
@@ -1400,6 +1426,13 @@ impl Target for Sqlite {
     fn session(&self) -> anyhow::Result<Box<dyn Session>> {
         Ok(Box::new(SqliteSession { c: self.connect()? }))
     }
+
+    fn stats(&self) -> serde_json::Value {
+        serde_json::json!({
+            "engine": "sqlite",
+            "version": rusqlite::version(),
+        })
+    }
 }
 
 struct SqliteSession {
@@ -1462,6 +1495,201 @@ impl Session for SqliteSession {
         let mut n = 0;
         for (s, p) in stmts.iter().zip(params) {
             n += sqlite_rows(&self.c, s, p)?;
+        }
+        Ok(n)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DuckDB
+
+struct DuckDb {
+    conn: Mutex<duckdb::Connection>,
+}
+
+impl DuckDb {
+    fn open(dir: &str, reuse: bool) -> anyhow::Result<Self> {
+        let path = suite_db(dir, reuse)?;
+        let conn = duckdb::Connection::open(&path)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn clone_conn(&self) -> anyhow::Result<duckdb::Connection> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("duckdb connection lock poisoned"))?;
+        Ok(guard.try_clone()?)
+    }
+}
+
+fn duckdb_value(p: &P) -> duckdb::types::Value {
+    use duckdb::types::Value;
+    match p {
+        P::I(i) => Value::BigInt(*i),
+        P::F(f) => Value::Double(*f),
+        P::T(s) => Value::Text(s.clone()),
+        P::B(b) => Value::Blob(b.clone()),
+        P::Z(z) => Value::Boolean(*z),
+        P::N => Value::Null,
+    }
+}
+
+fn duckdb_rows(c: &duckdb::Connection, sql: &str, params: &[P]) -> anyhow::Result<usize> {
+    let mut stmt = c.prepare(sql)?;
+    if sql.trim_start().starts_with("SELECT") || sql.trim_start().starts_with("WITH") {
+        let mut rows = stmt.query(duckdb::params_from_iter(params.iter().map(duckdb_value)))?;
+        let mut n = 0;
+        while let Some(r) = rows.next()? {
+            let columns = r.as_ref().column_count();
+            for i in 0..columns {
+                std::hint::black_box(r.get_ref(i)?);
+            }
+            n += 1;
+        }
+        Ok(n)
+    } else {
+        stmt.execute(duckdb::params_from_iter(params.iter().map(duckdb_value)))?;
+        Ok(0)
+    }
+}
+
+fn duckdb_cell(v: duckdb::types::ValueRef<'_>) -> anyhow::Result<Option<String>> {
+    use duckdb::types::ValueRef;
+    Ok(match v {
+        ValueRef::Null => Cell::Null.text(),
+        ValueRef::Boolean(b) => Cell::Int(i64::from(b)).text(),
+        ValueRef::TinyInt(i) => Cell::Int(i64::from(i)).text(),
+        ValueRef::SmallInt(i) => Cell::Int(i64::from(i)).text(),
+        ValueRef::Int(i) => Cell::Int(i64::from(i)).text(),
+        ValueRef::BigInt(i) => Cell::Int(i).text(),
+        ValueRef::HugeInt(i) => Some(i.to_string()),
+        ValueRef::UTinyInt(i) => Cell::Int(i64::from(i)).text(),
+        ValueRef::USmallInt(i) => Cell::Int(i64::from(i)).text(),
+        ValueRef::UInt(i) => Cell::Int(i64::from(i)).text(),
+        ValueRef::UBigInt(i) => Some(i.to_string()),
+        ValueRef::Float(f) => Cell::Real(f64::from(f)).text(),
+        ValueRef::Double(f) => Cell::Real(f).text(),
+        ValueRef::Decimal(d) => Some(d.to_string()),
+        ValueRef::Text(t) => Cell::Text(std::str::from_utf8(t)?).text(),
+        ValueRef::Blob(b) => Cell::Blob(b).text(),
+        other => Some(format!("{other:?}")),
+    })
+}
+
+impl Target for DuckDb {
+    fn dialect(&self) -> Dialect {
+        Dialect::DuckDb
+    }
+
+    fn setup(&self, stmts: &[(String, Vec<P>)]) -> anyhow::Result<()> {
+        let c = self.clone_conn()?;
+        c.execute_batch("BEGIN TRANSACTION")?;
+        let res = (|| -> anyhow::Result<()> {
+            for (s, p) in stmts {
+                duckdb_rows(&c, s, p)?;
+            }
+            c.execute_batch("COMMIT")?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = c.execute_batch("ROLLBACK");
+        }
+        res
+    }
+
+    fn settle(&self) -> anyhow::Result<()> {
+        let c = self.clone_conn()?;
+        c.execute_batch("CHECKPOINT")?;
+        Ok(())
+    }
+
+    fn session(&self) -> anyhow::Result<Box<dyn Session>> {
+        Ok(Box::new(DuckDbSession {
+            c: self.clone_conn()?,
+        }))
+    }
+
+    fn stats(&self) -> serde_json::Value {
+        let Ok(c) = self.clone_conn() else {
+            return serde_json::Value::Null;
+        };
+        let version = c
+            .query_row("SELECT version()", [], |r| r.get::<_, String>(0))
+            .ok();
+        let memory_usage_bytes = c
+            .query_row(
+                "SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory()",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok();
+        serde_json::json!({
+            "engine": "duckdb",
+            "version": version,
+            "memory_usage_bytes": memory_usage_bytes,
+        })
+    }
+}
+
+struct DuckDbSession {
+    c: duckdb::Connection,
+}
+
+impl Session for DuckDbSession {
+    fn answer(
+        &mut self,
+        stmts: &[String],
+        params: &[Vec<P>],
+    ) -> anyhow::Result<Vec<Vec<Option<String>>>> {
+        let mut out = Vec::new();
+        for (sql, ps) in stmts.iter().zip(params) {
+            let mut stmt = self.c.prepare(sql)?;
+            let mut rows = stmt.query(duckdb::params_from_iter(ps.iter().map(duckdb_value)))?;
+            while let Some(r) = rows.next()? {
+                let columns = r.as_ref().column_count();
+                let mut row = Vec::with_capacity(columns);
+                for col in 0..columns {
+                    row.push(duckdb_cell(r.get_ref(col)?)?);
+                }
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    fn explain(&mut self, sql: &str, params: &[P]) -> anyhow::Result<Vec<String>> {
+        let inlined = inline(sql, params);
+        let mut stmt = self.c.prepare(&format!("EXPLAIN {inlined}"))?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let val: String = r.get(1)?;
+            out.extend(val.lines().map(str::to_owned));
+        }
+        Ok(out)
+    }
+
+    fn run(&mut self, kind: Kind, stmts: &[String], params: &[Vec<P>]) -> anyhow::Result<usize> {
+        if kind == Kind::Write && stmts.len() > 1 {
+            self.c.execute_batch("BEGIN TRANSACTION")?;
+            let res = (|| -> anyhow::Result<usize> {
+                for (s, p) in stmts.iter().zip(params) {
+                    duckdb_rows(&self.c, s, p)?;
+                }
+                self.c.execute_batch("COMMIT")?;
+                Ok(0)
+            })();
+            if res.is_err() {
+                let _ = self.c.execute_batch("ROLLBACK");
+            }
+            return res;
+        }
+        let mut n = 0;
+        for (s, p) in stmts.iter().zip(params) {
+            n += duckdb_rows(&self.c, s, p)?;
         }
         Ok(n)
     }
@@ -2307,5 +2535,122 @@ mod tests {
         let raw = [0, 0, 0, 0, 0, 0, 0, 2];
         assert_eq!(numeric_text(&raw).as_deref(), Some("0.00"));
         assert_eq!(numeric_text(&[0, 1, 0, 0]), None);
+    }
+
+    #[test]
+    fn amphora_storage_env_parser_fails_closed_on_typos_and_accepts_documented_values() {
+        assert_eq!(
+            AmphoraStorage::parse_env(None).unwrap(),
+            AmphoraStorage::Row
+        );
+        assert_eq!(
+            AmphoraStorage::parse_env(Some("")).unwrap(),
+            AmphoraStorage::Row
+        );
+        assert_eq!(
+            AmphoraStorage::parse_env(Some("row")).unwrap(),
+            AmphoraStorage::Row
+        );
+        assert_eq!(
+            AmphoraStorage::parse_env(Some("versioned")).unwrap(),
+            AmphoraStorage::Versioned
+        );
+        for typo in ["versoined", "VERSIONED", "pager", "row "] {
+            let err = AmphoraStorage::parse_env(Some(typo))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("AMPHORA_STORAGE=versioned"),
+                "error for {typo:?} must name valid values: {err}"
+            );
+            assert!(err.contains(typo), "error must echo typo {typo:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn duckdb_suite_target_runs_reads_writes_answers_explain_and_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_str().unwrap();
+        {
+            let target = super::open("duckdb", dir_str, None, 2, false).unwrap();
+            assert_eq!(target.dialect(), Dialect::DuckDb);
+            let mut setup_stmts: Vec<(String, Vec<P>)> =
+                crate::suite::tables(Dialect::DuckDb, false)
+                    .into_iter()
+                    .map(|s| (s, vec![]))
+                    .collect();
+            setup_stmts.push((
+                "INSERT INTO regions (id, name) VALUES (?, ?)".to_owned(),
+                vec![P::I(1), P::T("region-1".into())],
+            ));
+            setup_stmts.push((
+                "INSERT INTO owners (id, name, region, score) VALUES (?, ?, ?, ?)".to_owned(),
+                vec![P::I(1), P::T("owner-1".into()), P::I(1), P::F(42.5)],
+            ));
+            setup_stmts.push((
+                "INSERT INTO items (id, k, grp, owner, price, qty, flag, created, name, body, data, doc, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)".to_owned(),
+                crate::suite::item_params(1, 1),
+            ));
+            target.setup(&setup_stmts).unwrap();
+            for idx in crate::suite::indexes(Dialect::DuckDb) {
+                target.setup(&[(idx, vec![])]).unwrap();
+            }
+            target.settle().unwrap();
+            target.ready().unwrap();
+
+            let mut session = target.session().unwrap();
+            let ans = session
+                .answer(&["SELECT COUNT(*) FROM items".to_owned()], &[vec![]])
+                .unwrap();
+            assert_eq!(ans, vec![vec![Some("1".to_owned())]]);
+
+            let json_ans = session
+                .answer(
+                    &[crate::suite::statements("json_field", Dialect::DuckDb).unwrap()[0].clone()],
+                    &[vec![P::I(1)]],
+                )
+                .unwrap();
+            assert_eq!(json_ans.len(), 1);
+            assert!(json_ans[0][0].is_some());
+
+            let plan = session
+                .explain("SELECT price FROM items WHERE id = ?", &[P::I(1)])
+                .unwrap();
+            assert!(!plan.is_empty());
+
+            let upsert = crate::suite::statements("upsert", Dialect::DuckDb).unwrap();
+            let mut updated = crate::suite::item_params(1, 1);
+            updated[4] = P::F(88.5);
+            updated[5] = P::I(55);
+            session.run(Kind::Write, &upsert, &[updated]).unwrap();
+
+            let after = session
+                .answer(
+                    &["SELECT price, qty FROM items WHERE id = ?".to_owned()],
+                    &[vec![P::I(1)]],
+                )
+                .unwrap();
+            assert_eq!(
+                after,
+                vec![vec![Some("88.5".to_owned()), Some("55".to_owned())]]
+            );
+
+            let stats = target.stats();
+            assert_eq!(stats["engine"], "duckdb");
+            assert!(stats["version"].as_str().is_some());
+        }
+
+        let reopened = super::open("duckdb", dir_str, None, 1, true).unwrap();
+        let mut session = reopened.session().unwrap();
+        let persisted = session
+            .answer(
+                &["SELECT price, qty FROM items WHERE id = ?".to_owned()],
+                &[vec![P::I(1)]],
+            )
+            .unwrap();
+        assert_eq!(
+            persisted,
+            vec![vec![Some("88.5".to_owned()), Some("55".to_owned())]]
+        );
     }
 }

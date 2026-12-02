@@ -121,12 +121,15 @@ impl AmphoraServe {
 impl Blocking for AmphoraServe {
     fn write(&self, events: &[Event]) -> anyhow::Result<()> {
         let new: Vec<String> = {
-            let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-            events
-                .iter()
-                .filter(|e| seen.insert(e.session.clone()))
-                .map(|e| e.session.clone())
-                .collect()
+            let seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let mut batch_seen = HashSet::new();
+            let mut unseen = Vec::new();
+            for e in events {
+                if !seen.contains(&e.session) && batch_seen.insert(e.session.as_str()) {
+                    unseen.push(e.session.clone());
+                }
+            }
+            unseen
         };
         let mut statements = Vec::with_capacity(new.len() + events.len());
         for s in &new {
@@ -170,6 +173,12 @@ impl Blocking for AmphoraServe {
         let mut c = self.connection()?;
         let done = c.write(statements).map(|_| ());
         self.give_after(c, &done);
+        if done.is_ok() && !new.is_empty() {
+            let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            for s in new {
+                seen.insert(s);
+            }
+        }
         done
     }
 

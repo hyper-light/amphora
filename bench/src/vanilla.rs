@@ -192,12 +192,15 @@ impl Turso {
 impl Blocking for Turso {
     fn write(&self, events: &[Event]) -> anyhow::Result<()> {
         let new: Vec<String> = {
-            let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
-            events
-                .iter()
-                .filter(|e| seen.insert(e.session.clone()))
-                .map(|e| e.session.clone())
-                .collect()
+            let seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let mut batch_seen = HashSet::new();
+            let mut unseen = Vec::new();
+            for e in events {
+                if !seen.contains(&e.session) && batch_seen.insert(e.session.as_str()) {
+                    unseen.push(e.session.clone());
+                }
+            }
+            unseen
         };
         let c = self.connection()?;
         let done = self.try_write(&c, events, &new);
@@ -205,6 +208,12 @@ impl Blocking for Turso {
             let _ = c.execute("ROLLBACK");
         }
         self.give(c);
+        if done.is_ok() && !new.is_empty() {
+            let mut seen = self.seen.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+            for s in new {
+                seen.insert(s);
+            }
+        }
         done
     }
 
@@ -327,23 +336,27 @@ impl Sqlite {
         Ok(s)
     }
 
-    fn collect_new_sessions(&self, events: &[Event]) -> anyhow::Result<Vec<String>> {
-        let needs_insert = {
-            let seen = self.seen.read().map_err(|_| anyhow::anyhow!("poisoned"))?;
-            events.iter().any(|e| !seen.contains(&e.session))
-        };
-        if !needs_insert {
-            return Ok(Vec::new());
-        }
-        let mut seen = self.seen.write().map_err(|_| anyhow::anyhow!("poisoned"))?;
+    fn unseen_sessions(&self, events: &[Event]) -> anyhow::Result<Vec<String>> {
+        let seen = self.seen.read().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        let mut batch_seen = HashSet::new();
         let mut new = Vec::new();
         for e in events {
-            if !seen.contains(&e.session) {
-                seen.insert(e.session.clone());
+            if !seen.contains(&e.session) && batch_seen.insert(e.session.as_str()) {
                 new.push(e.session.clone());
             }
         }
         Ok(new)
+    }
+
+    fn mark_sessions_seen(&self, sessions: &[String]) -> anyhow::Result<()> {
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        let mut seen = self.seen.write().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        for s in sessions {
+            seen.insert(s.clone());
+        }
+        Ok(())
     }
 
     fn checkout(&self) -> anyhow::Result<SqliteConn> {
@@ -380,7 +393,7 @@ impl Blocking for Sqlite {
         if events.is_empty() {
             return Ok(());
         }
-        let new = self.collect_new_sessions(events)?;
+        let new = self.unseen_sessions(events)?;
         let mut sc = self.checkout()?;
         let done = (|| -> anyhow::Result<()> {
             let SqliteConn {
@@ -426,6 +439,9 @@ impl Blocking for Sqlite {
             Ok(())
         })();
         self.give(sc);
+        if done.is_ok() {
+            self.mark_sessions_seen(&new)?;
+        }
         done
     }
 
@@ -462,6 +478,13 @@ impl Blocking for Sqlite {
         })();
         self.give(sc);
         n
+    }
+
+    fn stats(&self) -> serde_json::Value {
+        serde_json::json!({
+            "engine": "sqlite",
+            "version": rusqlite::version(),
+        })
     }
 }
 
@@ -514,7 +537,14 @@ mod tests {
         let sqlite = Sqlite::open(db.to_str().unwrap(), Memory::Defaults).unwrap();
         let c = sqlite.connection().unwrap();
         // Prove SQLITE_MAX_EVENT_UPSERT_ROWS (2520 * 13 = 32760 <= 32766) is SQLite's exact tight
-        // single-statement maximum: 2520 prepares cleanly while 2521 (32773 > 32766) is refused.
+        // single-statement maximum at the documented SQLite default SQLITE_MAX_VARIABLE_NUMBER
+        // (32,766), regardless of whether the linked SQLite build raises the compile-time ceiling.
+        let prev_limit = c
+            .set_limit(
+                rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER,
+                i32::try_from(crate::schema::SQLITE_MAX_VARIABLE_NUMBER).unwrap(),
+            )
+            .unwrap();
         assert!(
             c.prepare(&crate::schema::event_upsert_rows(
                 super::SQLITE_MAX_EVENT_UPSERT_ROWS
@@ -527,6 +557,11 @@ mod tests {
             ))
             .is_err()
         );
+        c.set_limit(
+            rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER,
+            prev_limit,
+        )
+        .unwrap();
 
         let count_for = |session: &str| -> i64 {
             c.query_row(
@@ -742,5 +777,110 @@ mod tests {
             )
             .unwrap();
         assert_eq!(s0_count, 1 + 1 + 7 + 100);
+    }
+
+    #[test]
+    fn sqlite_rolled_back_and_concurrent_first_writes_never_orphan_events_without_session() {
+        use crate::Event;
+        use crate::pool::Blocking;
+        use std::sync::{Arc, Barrier};
+
+        let mk = |session: &str, id: &str| Event {
+            session: session.to_owned(),
+            id: id.to_owned(),
+            seq: 1,
+            at: 1,
+            kind: "write",
+            text: "x".to_owned(),
+            body: "{}".to_owned(),
+        };
+
+        // 1. Rollback + retry on first write: session must NOT be marked seen after rollback.
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("retry");
+        let sqlite = Sqlite::open(db_dir.to_str().unwrap(), Memory::Defaults).unwrap();
+        let control = rusqlite::Connection::open(db_dir.join("bench.db")).unwrap();
+        control
+            .execute_batch(
+                "CREATE TRIGGER refuse_once BEFORE INSERT ON events WHEN NEW.id = 'refused' \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        assert!(sqlite.write(&[mk("s-retry", "refused")]).is_err());
+        control.execute_batch("DROP TRIGGER refuse_once;").unwrap();
+        sqlite.write(&[mk("s-retry", "refused")]).unwrap();
+        let counts: (i64, i64) = control
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM sessions WHERE id = 's-retry'), \
+                 (SELECT COUNT(*) FROM events WHERE session = 's-retry')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 1));
+
+        // 2. Two concurrent first writers where A aborts and B succeeds: B must still insert the
+        //    parent session atomically in its transaction, never leaving 1 event and 0 sessions.
+        let dir2 = tempfile::tempdir().unwrap();
+        let db_dir2 = dir2.path().join("concurrent");
+        let sqlite2 = Arc::new(Sqlite::open(db_dir2.to_str().unwrap(), Memory::Defaults).unwrap());
+        let a_conn = sqlite2.checkout().unwrap();
+        let b_conn = sqlite2.checkout().unwrap();
+        sqlite2.give(a_conn);
+        sqlite2.give(b_conn);
+
+        let control2 = rusqlite::Connection::open(db_dir2.join("bench.db")).unwrap();
+        control2
+            .execute_batch(
+                "CREATE TRIGGER refuse_a BEFORE INSERT ON events WHEN NEW.id = 'refused' \
+                 BEGIN SELECT RAISE(ABORT, 'first writer refused'); END; \
+                 BEGIN IMMEDIATE;",
+            )
+            .unwrap();
+        let start = Arc::new(Barrier::new(3));
+        let run_writer = |db: Arc<Sqlite>, barrier: Arc<Barrier>, id: &'static str| {
+            std::thread::spawn(move || {
+                barrier.wait();
+                db.write(&[mk("s-race", id)])
+            })
+        };
+        let ta = run_writer(Arc::clone(&sqlite2), Arc::clone(&start), "refused");
+        let tb = run_writer(Arc::clone(&sqlite2), Arc::clone(&start), "accepted");
+        start.wait();
+        // Wait until at least one writer has entered SQLite's write lock wait before releasing.
+        let probe = rusqlite::Connection::open(db_dir2.join("bench.db")).unwrap();
+        let _ = probe.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0));
+        control2.execute_batch("ROLLBACK;").unwrap();
+
+        let ra = ta.join().unwrap();
+        let rb = tb.join().unwrap();
+        assert!(ra.is_err(), "trigger must abort writer A: {ra:?}");
+        assert!(rb.is_ok(), "writer B must succeed: {rb:?}");
+        let actual: (i64, i64) = control2
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM sessions WHERE id = 's-race'), \
+                 (SELECT COUNT(*) FROM events WHERE session = 's-race' AND id = 'accepted')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (1, 1));
+    }
+
+    #[test]
+    fn sqlite_stats_reports_linked_version_matching_target_release() {
+        use crate::pool::Blocking;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite =
+            Sqlite::open(dir.path().join("ver").to_str().unwrap(), Memory::Defaults).unwrap();
+        let stats = sqlite.stats();
+        let ver = stats["version"].as_str().unwrap();
+        assert_eq!(ver, rusqlite::version());
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            ver, "3.54.1",
+            "macOS competitor benchmarks must link SQLite 3.54.1 (RULES.md)"
+        );
     }
 }

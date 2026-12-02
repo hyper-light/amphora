@@ -57,7 +57,7 @@ impl AmphoraConfig {
         cli_groups: Option<NonZeroUsize>,
         cli_storage: Option<AmphoraStorage>,
     ) -> anyhow::Result<Self> {
-        let active_storage = AmphoraStorage::active();
+        let active_storage = AmphoraStorage::from_env()?;
         if let Some(requested) = cli_storage
             && requested != active_storage
         {
@@ -330,7 +330,7 @@ const WAIT: Duration = Duration::from_secs(60);
 pub struct Amphora {
     groups: Groups<Convo>,
     storage: AmphoraStorage,
-    seen: RwLock<HashSet<String>>,
+    seen: Arc<RwLock<HashSet<String>>>,
 }
 
 impl Amphora {
@@ -374,46 +374,48 @@ impl Amphora {
         Ok(Self {
             groups,
             storage: cfg.storage,
-            seen: RwLock::new(HashSet::new()),
+            seen: Arc::new(RwLock::new(HashSet::new())),
         })
     }
 
-    fn collect_new_sessions(&self, events: &[Event]) -> anyhow::Result<Vec<Row>> {
+    fn unseen_sessions(&self, events: &[Event]) -> anyhow::Result<Vec<String>> {
         // Fast steady-state path: shared read lock and zero String clones once sessions exist.
-        let needs_insert = {
-            let seen = self
-                .seen
-                .read()
-                .map_err(|_| anyhow::anyhow!("seen lock poisoned"))?;
-            events.iter().any(|e| !seen.contains(&e.session))
-        };
-        if !needs_insert {
-            return Ok(Vec::new());
-        }
-        let mut seen = self
+        let seen = self
             .seen
-            .write()
+            .read()
             .map_err(|_| anyhow::anyhow!("seen lock poisoned"))?;
-        let mut new_rows = Vec::new();
+        let mut batch_seen = HashSet::new();
+        let mut unseen = Vec::new();
         for e in events {
-            if !seen.contains(&e.session) {
-                seen.insert(e.session.clone());
-                new_rows.push(Row::Session(e.session.clone()));
+            if !seen.contains(&e.session) && batch_seen.insert(e.session.as_str()) {
+                unseen.push(e.session.clone());
             }
         }
-        Ok(new_rows)
+        Ok(unseen)
     }
 }
 
 impl Driver for Amphora {
     fn write(&self, events: Vec<Event>, done: Done) -> anyhow::Result<()> {
-        let mut rows = self.collect_new_sessions(&events)?;
-        rows.reserve(events.len());
+        let new_sessions = self.unseen_sessions(&events)?;
+        let mut rows = Vec::with_capacity(new_sessions.len() + events.len());
+        for s in &new_sessions {
+            rows.push(Row::Session(s.clone()));
+        }
         rows.extend(events.into_iter().map(Row::Event));
-        // Told once durable: committed, then flushed by a flush begun after its commit.
-        // A write is one session's events: one group's batch.
+        // Publish newly created sessions into `seen` only after the group's commit and durable
+        // flush succeed so retries and simultaneous first writers never orphan an event.
+        let seen = Arc::clone(&self.seen);
         self.groups
             .put_then(rows, Instant::now() + WAIT, move |answer| {
+                if answer.is_ok()
+                    && !new_sessions.is_empty()
+                    && let Ok(mut guard) = seen.write()
+                {
+                    for s in new_sessions {
+                        guard.insert(s);
+                    }
+                }
                 done(answer.map_err(anyhow::Error::from))
             })?;
         Ok(())
@@ -648,5 +650,26 @@ mod tests {
             AmphoraStorage::Versioned => AmphoraStorage::Row,
         };
         assert!(AmphoraConfig::resolve(None, Some(opposite)).is_err());
+    }
+
+    #[test]
+    fn amphora_unseen_sessions_does_not_publish_before_durable_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let amphora = Amphora::open(dir.path().join("seen").to_str().unwrap()).unwrap();
+        let evs = vec![mk_event("s-new", "e-1", 1), mk_event("s-new", "e-2", 2)];
+        // Querying unseen_sessions must NOT publish `s-new` into `seen` before durable commit.
+        let first = amphora.unseen_sessions(&evs).unwrap();
+        let second = amphora.unseen_sessions(&evs).unwrap();
+        assert_eq!(first, vec!["s-new".to_owned()]);
+        assert_eq!(second, vec!["s-new".to_owned()]);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        amphora
+            .write(evs.clone(), Box::new(move |r| drop(tx.send(r))))
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+
+        // Only after durable commit does `s-new` become cached as seen.
+        assert!(amphora.unseen_sessions(&evs).unwrap().is_empty());
     }
 }

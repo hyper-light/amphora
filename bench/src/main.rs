@@ -109,7 +109,7 @@ struct Opts {
     sessions: usize,
     preload: usize,
     writers: usize,
-    batch: usize,
+    batch: std::num::NonZeroUsize,
     readers: usize,
     seconds: u64,
     searches: usize,
@@ -154,13 +154,13 @@ Targets:
   amphora-serve, null
 
 Options:
-  --target <name>          Database target (default: local)
+  --target <name>          Database target (default: amphora)
   --dir <path>             Database directory for embedded targets
   --dsn <uri>              Connection URI for external server targets
   --sessions <n>           Number of sessions (default: 1000)
   --preload <n>            Preloaded events per session (default: 200)
   --writers <n>            Concurrent logical writers (default: 32)
-  --batch <n>              Events per write batch (default: 1)
+  --batch <n>              Events per write batch (>=1, default: 1)
   --readers <n>            Concurrent reader threads (default: 4)
   --seconds <n>            Mixed-phase duration in seconds (default: 30)
   --searches <n>           Number of search queries after mixed phase (default: 20)
@@ -201,13 +201,13 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut o = Opts {
-        target: "local".into(),
+        target: "amphora".into(),
         dir: "/tmp/kilndb-bench".into(),
         dsn: "mysql://root@127.0.0.1:33577/convo".into(),
         sessions: 1000,
         preload: 200,
         writers: 32,
-        batch: 1,
+        batch: std::num::NonZeroUsize::MIN,
         readers: 4,
         seconds: 30,
         searches: 20,
@@ -242,7 +242,12 @@ where
             "--sessions" => o.sessions = v()?.parse()?,
             "--preload" => o.preload = v()?.parse()?,
             "--writers" => o.writers = v()?.parse()?,
-            "--batch" => o.batch = v()?.parse()?,
+            "--batch" => {
+                let raw = v()?;
+                o.batch = raw
+                    .parse::<std::num::NonZeroUsize>()
+                    .map_err(|e| anyhow::anyhow!("--batch must be >= 1, got {raw:?}: {e}"))?;
+            }
             "--readers" => o.readers = v()?.parse()?,
             "--seconds" => o.seconds = v()?.parse()?,
             "--searches" => o.searches = v()?.parse()?,
@@ -260,8 +265,12 @@ where
                 })?);
             }
             "--storage" => o.storage = Some(suite_db::AmphoraStorage::parse(&v()?)?),
-            "--server-pids" => server_pids = Some(footprint::ServerPids::parse(&v()?)?),
-            "--server-tree" => server_tree = Some(footprint::ServerPids::parse(&v()?)?),
+            "--server-pids" => {
+                server_pids = Some(footprint::ServerPids::parse_flag("--server-pids", &v()?)?);
+            }
+            "--server-tree" => {
+                server_tree = Some(footprint::ServerPids::parse_flag("--server-tree", &v()?)?);
+            }
             other => anyhow::bail!("unknown argument {other} (pass --help for usage)"),
         }
     }
@@ -1042,7 +1051,7 @@ fn main() -> anyhow::Result<()> {
                     } else {
                         o.sessions
                     });
-                    let batch: Vec<Event> = (0..o.batch.max(1))
+                    let batch: Vec<Event> = (0..o.batch.get())
                         .map(|_| {
                             event(
                                 &mut rng,
@@ -1192,7 +1201,7 @@ fn main() -> anyhow::Result<()> {
         out.flush()?;
     }
 
-    let events_written = writes.n as usize * o.batch.max(1);
+    let events_written = writes.n as usize * o.batch.get();
     // Throughput over the seconds counted (after the warmup, before the stop).
     let counted: u64 = per_second
         .iter()
@@ -1222,12 +1231,12 @@ fn main() -> anyhow::Result<()> {
         "warmup": o.warmup,
         "failures": failures.load(Ordering::Relaxed),
         "unanswered": unanswered,
-        "batch": o.batch,
+        "batch": o.batch.get(),
         "readers": o.readers,
         "seconds": o.seconds,
         "writes": writes.n,
         "events_written": events_written,
-        "write_events_per_s": (counted as usize * o.batch.max(1)) as f64 / counted_s,
+        "write_events_per_s": (counted as usize * o.batch.get()) as f64 / counted_s,
         "write_ms": summary(writes),
         "read_ms": summary(reads),
         "search_ms": summary(searches),

@@ -62,6 +62,8 @@ pub enum Dialect {
     Postgres,
     MySql,
     ClickHouse,
+    /// Bundled DuckDB 1.x.
+    DuckDb,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -239,6 +241,11 @@ pub fn tables(d: Dialect, cedar: bool) -> Vec<String> {
             "CREATE TABLE owners (id Int64, name String, region Int64, score Float64) ENGINE = MergeTree ORDER BY id".into(),
             "CREATE TABLE items (id Int64, k Int64, grp Int64, owner Int64, price Float64, qty Int64, flag Bool, created Int64, name String, body String, data String, doc String, note Nullable(String)) ENGINE = MergeTree ORDER BY id".into(),
         ],
+        Dialect::DuckDb => vec![
+            "CREATE TABLE regions (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL)".into(),
+            "CREATE TABLE owners (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL, region BIGINT NOT NULL, score DOUBLE NOT NULL)".into(),
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, k BIGINT NOT NULL, grp BIGINT NOT NULL, owner BIGINT NOT NULL, price DOUBLE NOT NULL, qty BIGINT NOT NULL, flag BOOLEAN NOT NULL, created BIGINT NOT NULL, name VARCHAR NOT NULL, body VARCHAR NOT NULL, data BLOB NOT NULL, doc VARCHAR NOT NULL, note VARCHAR)".into(),
+        ],
     }
 }
 
@@ -260,7 +267,7 @@ pub fn indexes(d: Dialect) -> Vec<String> {
         ],
     };
     s.extend(match d {
-        Dialect::Sqlite | Dialect::AmphoraPostgres => vec!["ANALYZE".to_owned()],
+        Dialect::Sqlite | Dialect::AmphoraPostgres | Dialect::DuckDb => vec!["ANALYZE".to_owned()],
         Dialect::Postgres => vec!["VACUUM ANALYZE".to_owned()],
         Dialect::MySql => vec!["ANALYZE TABLE items, owners, regions".to_owned()],
         Dialect::ClickHouse => vec![],
@@ -508,6 +515,7 @@ fn json_int(d: Dialect, field: &str) -> String {
         Dialect::Postgres => format!("(doc->>'{field}')::bigint"),
         Dialect::MySql => format!("CAST(JSON_EXTRACT(doc, '$.{field}') AS SIGNED)"),
         Dialect::ClickHouse => format!("JSONExtractInt(doc, '{field}')"),
+        Dialect::DuckDb => format!("CAST(json_extract(doc, '$.{field}') AS BIGINT)"),
     }
 }
 
@@ -517,6 +525,7 @@ fn json_text(d: Dialect, field: &str) -> String {
         Dialect::AmphoraPostgres | Dialect::Postgres => format!("doc->>'{field}'"),
         Dialect::MySql => format!("JSON_UNQUOTE(JSON_EXTRACT(doc, '$.{field}'))"),
         Dialect::ClickHouse => format!("JSONExtractString(doc, '{field}')"),
+        Dialect::DuckDb => format!("json_extract_string(doc, '$.{field}')"),
     }
 }
 
@@ -530,6 +539,7 @@ pub fn statements(op: &str, d: Dialect) -> Option<Vec<String>> {
         Postgres => "to_char(to_timestamp(created / 1000000.0), 'YYYY-MM')",
         MySql => "DATE_FORMAT(FROM_UNIXTIME(created DIV 1000000), '%Y-%m')",
         ClickHouse => "formatDateTime(toDateTime(intDiv(created, 1000000)), '%Y-%m')",
+        DuckDb => "strftime(make_timestamp(created), '%Y-%m')",
     };
     let one = |s: String| Some(vec![s]);
     let s = match op {
@@ -588,7 +598,7 @@ pub fn statements(op: &str, d: Dialect) -> Option<Vec<String>> {
         },
         "update_range" if !ch => "UPDATE items SET flag = NOT flag WHERE id BETWEEN ? AND ?".into(),
         "upsert" => match d {
-            Sqlite | AmphoraPostgres | Postgres => format!("{} ON CONFLICT (id) DO UPDATE SET price = excluded.price, qty = excluded.qty", insert_items(d, 1)),
+            Sqlite | AmphoraPostgres | Postgres | DuckDb => format!("{} ON CONFLICT (id) DO UPDATE SET price = excluded.price, qty = excluded.qty", insert_items(d, 1)),
             MySql => format!("{} AS new ON DUPLICATE KEY UPDATE price = new.price, qty = new.qty", insert_items(d, 1)),
             ClickHouse => return None,
         },
@@ -798,7 +808,7 @@ Usage:
   amphora-bench --suite --target <target> [options]
 
 Targets:
-  amphora, amphora-pg, mvcc, turso, sqlite, sqlite-tuned,
+  amphora, amphora-pg, mvcc, turso, sqlite, sqlite-tuned, duckdb,
   postgres, orioledb, cedardb, mysql, clickhouse
 
 Options:
@@ -810,7 +820,7 @@ Options:
   --seconds <f>            Measured window per op in seconds (default: 5.0)
   --warmup <f>             Warmup per op in seconds (default: 1.0)
   --only <names>           Comma-separated op prefixes (trailing '$' for exact match)
-  --explain                Print EXPLAIN plans instead of timing
+  --explain                Print EXPLAIN plans instead of timing (AMPHORA_EQP_JSON=1 for JSON)
   --reuse                  Reuse an existing loaded database in --dir
   --columnar               Declare Amphora tables COLUMNAR (requires AMPHORA_STORAGE=versioned)
   --storage <row|versioned> Verify active Amphora storage backend (AMPHORA_STORAGE)
@@ -826,6 +836,7 @@ Documented Amphora environment variables:
   AMPHORA_COMMIT_ROWS=<n>     Max statements per group commit
   AMPHORA_PACK_LOG=1          Enable packed WAL format
   AMPHORA_PAGE_LOG=1          Enable page-per-frame WAL format
+  AMPHORA_EQP_JSON=1          Emit EXPLAIN QUERY PLAN FORMAT=JSON with --explain
   AMPHORA_PROFILE=<prefix>    Write pprof flamegraph/profile per statement
   AMPHORA_PERF_CTL=<c,a>      Control perf counting around measured windows
 ";
@@ -884,7 +895,14 @@ fn validate_storage(
 }
 
 fn opts() -> anyhow::Result<Opts> {
-    parse_opts(std::env::args().skip(1), suite_db::AmphoraStorage::active())
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let wants_help = raw.iter().any(|a| a == "-h" || a == "--help");
+    let storage = if wants_help {
+        suite_db::AmphoraStorage::Row
+    } else {
+        suite_db::AmphoraStorage::from_env()?
+    };
+    parse_opts(raw, storage)
 }
 
 fn parse_opts<I>(args: I, storage: suite_db::AmphoraStorage) -> anyhow::Result<Opts>
@@ -934,10 +952,16 @@ where
             "--columnar" => o.columnar = true,
             "--storage" => o.storage = Some(suite_db::AmphoraStorage::parse(&v()?)?),
             "--server-pids" => {
-                server_pids = Some(crate::footprint::ServerPids::parse(&v()?)?);
+                server_pids = Some(crate::footprint::ServerPids::parse_flag(
+                    "--server-pids",
+                    &v()?,
+                )?);
             }
             "--server-tree" => {
-                server_tree = Some(crate::footprint::ServerPids::parse(&v()?)?);
+                server_tree = Some(crate::footprint::ServerPids::parse_flag(
+                    "--server-tree",
+                    &v()?,
+                )?);
             }
             other => anyhow::bail!(
                 "unknown argument {other} (the suite takes --target, --dir, --dsn, --items, --clients, --seconds, --warmup, --only, --explain, --reuse, --columnar, --storage, --server-pids, --server-tree, --help)"
@@ -1295,10 +1319,7 @@ fn load_all(
     }
     let indexed_s = began.elapsed().as_secs_f64() - loaded_s;
     let settling = Instant::now();
-    // A database that refuses its checkpoint is said, not stopped: its runs read what it left.
-    if let Err(e) = target.settle() {
-        eprintln!("settle: {e:#}");
-    }
+    target.settle()?;
     Ok((loaded_s, indexed_s, settling.elapsed().as_secs_f64()))
 }
 
@@ -1552,5 +1573,53 @@ mod tests {
         assert!(json_field[0].contains("doc->>'b'"));
         let json_filter = statements("json_filter", Dialect::AmphoraPostgres).unwrap();
         assert!(json_filter[0].contains("CAST(doc->>'a' AS BIGINT)"));
+    }
+
+    #[test]
+    fn load_all_propagates_settle_refusal_instead_of_swallowing_it() {
+        use super::{Shape, load_all};
+        use crate::suite_db::{Session, Target};
+        use std::sync::Arc;
+
+        struct RefusingSettle;
+        impl Target for RefusingSettle {
+            fn dialect(&self) -> Dialect {
+                Dialect::Sqlite
+            }
+            fn setup(&self, _stmts: &[(String, Vec<super::P>)]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn settle(&self) -> anyhow::Result<()> {
+                anyhow::bail!(
+                    "PRAGMA wal_checkpoint(TRUNCATE) was blocked (busy=1, storage=versioned)"
+                )
+            }
+            fn session(&self) -> anyhow::Result<Box<dyn Session>> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        let target: Arc<dyn Target> = Arc::new(RefusingSettle);
+        let shape = Shape::new(10);
+        let err = load_all(&target, Dialect::Sqlite, &shape, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("busy=1"), "expected settle refusal: {err}");
+    }
+
+    #[test]
+    fn duckdb_dialect_supports_every_suite_op() {
+        let ddl = tables(Dialect::DuckDb, false);
+        assert_eq!(ddl.len(), 3);
+        assert!(ddl[2].contains("BIGINT PRIMARY KEY"));
+        assert!(ddl[2].contains("DOUBLE"));
+        assert!(ddl[2].contains("BOOLEAN"));
+        assert!(ddl[2].contains("BLOB"));
+
+        for op in OPS {
+            let stmts = statements(op.name, Dialect::DuckDb)
+                .unwrap_or_else(|| panic!("missing DuckDB SQL for suite op {}", op.name));
+            assert!(!stmts.is_empty());
+        }
     }
 }

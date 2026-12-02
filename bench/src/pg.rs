@@ -540,23 +540,29 @@ impl Pg {
         Ok(client)
     }
 
-    fn collect_new_sessions(&self, events: &[Event]) -> anyhow::Result<Vec<String>> {
-        let needs_insert = {
-            let seen = self.seen.read().map_err(|_| anyhow::anyhow!("poisoned"))?;
-            events.iter().any(|e| !seen.contains(&e.session))
-        };
-        if !needs_insert {
-            return Ok(Vec::new());
-        }
-        let mut seen = self.seen.write().map_err(|_| anyhow::anyhow!("poisoned"))?;
+    fn unseen_sessions(&self, events: &[Event]) -> anyhow::Result<Vec<String>> {
+        let seen = self.seen.read().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        let mut batch_seen = HashSet::new();
         let mut new = Vec::new();
         for e in events {
-            if !seen.contains(&e.session) {
-                seen.insert(e.session.clone());
+            if !seen.contains(&e.session) && batch_seen.insert(e.session.as_str()) {
                 new.push(e.session.clone());
             }
         }
+        // Sort so simultaneous multi-session first writers acquire row locks in one order.
+        new.sort();
         Ok(new)
+    }
+
+    fn mark_sessions_seen(&self, sessions: &[String]) -> anyhow::Result<()> {
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        let mut seen = self.seen.write().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        for s in sessions {
+            seen.insert(s.clone());
+        }
+        Ok(())
     }
 
     fn prepare(mut client: Client) -> anyhow::Result<Conn> {
@@ -592,7 +598,7 @@ impl Blocking for Pg {
         if events.is_empty() {
             return Ok(());
         }
-        let new = self.collect_new_sessions(events)?;
+        let new = self.unseen_sessions(events)?;
         let kept = dedup_last_event_indices(events);
         let Some(plan) = plan_write(new.len(), kept.len()) else {
             return Ok(());
@@ -676,6 +682,9 @@ impl Blocking for Pg {
             }
         })();
         self.give(c);
+        if done.is_ok() {
+            self.mark_sessions_seen(&new)?;
+        }
         done
     }
 
@@ -1028,5 +1037,33 @@ mod tests {
         assert_eq!(json["server_version_num"], 190000);
         assert_eq!(json["synchronous_commit"], "on");
         assert_eq!(json["wal_sync_method"], "fsync_writethrough");
+    }
+
+    #[test]
+    fn pg_unseen_sessions_does_not_publish_before_commit_and_sorts_deterministically() {
+        let pg = Pg {
+            dsn: String::new(),
+            engine: Engine::Postgres,
+            pool: Mutex::new(Vec::new()),
+            rev: AtomicU64::new(0),
+            seen: RwLock::new(HashSet::new()),
+            info: PgServerInfo::default(),
+        };
+        let events = vec![
+            ev("s-b", "e1", 1, "b"),
+            ev("s-a", "e2", 2, "a"),
+            ev("s-b", "e3", 3, "b2"),
+        ];
+        // Calling unseen_sessions twice without commit must still report both sessions sorted.
+        assert_eq!(
+            pg.unseen_sessions(&events).unwrap(),
+            vec!["s-a".to_owned(), "s-b".to_owned()]
+        );
+        assert_eq!(
+            pg.unseen_sessions(&events).unwrap(),
+            vec!["s-a".to_owned(), "s-b".to_owned()]
+        );
+        pg.mark_sessions_seen(&["s-a".to_owned()]).unwrap();
+        assert_eq!(pg.unseen_sessions(&events).unwrap(), vec!["s-b".to_owned()]);
     }
 }
