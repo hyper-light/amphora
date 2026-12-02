@@ -11,6 +11,9 @@ use std::rc::Rc;
 
 use amphora_engine::dialect::postgres::to_engine;
 use amphora_engine::{LimboError, Statement, StepResult, Value as Stored};
+use amphora_engine_parser::ast::{
+    self as engine_ast, Expr as EngineExpr, Literal as EngineLiteral,
+};
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::{
     ExprKind, Field, Lowered, Query, Value, analyze, binary, fields, input, lower,
@@ -40,9 +43,33 @@ pub(super) struct FusedInsertPlan {
     pub(super) cells: Vec<(u32, FusedCell)>,
     pub(super) insert_sql: String,
     pub(super) schema_version: u32,
+    pub(super) table_col_count: usize,
+    pub(super) index_count: usize,
+    pub(super) tracks_raw_rowids: bool,
+    pub(super) omitted_default_bytes: usize,
 }
 
 impl FusedInsertPlan {
+    /// Transient heap bytes allocated per row inside `Connection::bulk_insert_rows`
+    /// (`DirectRows` flat value copy + materialized full-table-width `values` and omitted defaults
+    /// + optional `raw_rowids` + `rowids` + `table_order` + `index_orders`).
+    pub(super) fn bulk_staging_row_bytes(&self, row_stored_bytes: usize) -> usize {
+        let materialized_values = self
+            .table_col_count
+            .saturating_mul(std::mem::size_of::<Stored>())
+            .saturating_add(self.omitted_default_bytes);
+        let raw_rowid =
+            usize::from(self.tracks_raw_rowids).saturating_mul(std::mem::size_of::<Stored>());
+        let sort_orders = 1usize
+            .saturating_add(self.index_count)
+            .saturating_mul(std::mem::size_of::<usize>());
+        row_stored_bytes
+            .saturating_add(materialized_values)
+            .saturating_add(raw_rowid)
+            .saturating_add(std::mem::size_of::<i64>())
+            .saturating_add(sort_orders)
+    }
+
     pub(super) fn build_row(&self, params: &[Option<Value>]) -> Result<Vec<Stored>, LimboError> {
         let mut row = Vec::with_capacity(self.cells.len());
         for (type_oid, cell) in &self.cells {
@@ -239,6 +266,27 @@ pub(super) fn stored_row_bytes(row: &[Stored]) -> usize {
             std::mem::size_of::<Stored>().saturating_add(text)
         })
         .fold(0, usize::saturating_add)
+}
+
+/// Heap payload bytes cloned per row when `bulk_insert_rows` materializes a pure-constant
+/// omitted-column `DEFAULT` expression.
+fn default_payload_bytes(mut expr: &EngineExpr) -> usize {
+    while let EngineExpr::Parenthesized(items) = expr {
+        let [only] = items.as_slice() else {
+            return 0;
+        };
+        expr = only;
+    }
+    match expr {
+        EngineExpr::Literal(EngineLiteral::String(raw)) => raw
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .map_or(raw.len(), str::len),
+        EngineExpr::Literal(EngineLiteral::Blob(raw)) => {
+            engine_ast::blob_literal_bytes(raw).count()
+        }
+        _ => 0,
+    }
 }
 
 /// Scalar PG types whose bound values convert 1:1 into engine storage values without extra
@@ -467,11 +515,13 @@ impl Executor {
         let conn = self.conn_opt()?;
         conn.maybe_update_schema();
         let schema = conn.current_schema();
-        let _btree = schema.get_btree_table(&relname)?;
+        let btree = schema.get_btree_table(&relname)?;
         if schema.get_triggers_for_table(&relname).next().is_some() {
             return None;
         }
         let schema_version = schema.schema_version;
+        let table_col_count = btree.columns().len();
+        let index_count = schema.get_indices(&relname).count();
 
         let mut columns = Vec::with_capacity(query.targets.len());
         let mut cells = Vec::with_capacity(query.targets.len());
@@ -511,6 +561,26 @@ impl Executor {
             cells.push((col.type_oid, cell));
         }
 
+        let tracks_raw_rowids = btree.get_rowid_alias_column().is_some()
+            || columns.iter().any(|c| {
+                c.eq_ignore_ascii_case("rowid")
+                    || c.eq_ignore_ascii_case("_rowid_")
+                    || c.eq_ignore_ascii_case("oid")
+            });
+        let omitted_default_bytes = btree
+            .columns()
+            .iter()
+            .filter(|col| {
+                !col.is_rowid_alias()
+                    && col
+                        .name
+                        .as_deref()
+                        .is_none_or(|name| !columns.iter().any(|c| c.eq_ignore_ascii_case(name)))
+            })
+            .filter_map(|col| col.default.as_deref())
+            .map(default_payload_bytes)
+            .fold(0usize, usize::saturating_add);
+
         let quote = |ident: &str| format!("\"{}\"", ident.replace('"', "\"\""));
         let col_list: Vec<String> = columns.iter().map(|c| quote(c)).collect();
         let binds: Vec<String> = (1..=columns.len()).map(|n| format!("?{n}")).collect();
@@ -526,6 +596,10 @@ impl Executor {
             cells,
             insert_sql,
             schema_version,
+            table_col_count,
+            index_count,
+            tracks_raw_rowids,
+            omitted_default_bytes,
         })
     }
 

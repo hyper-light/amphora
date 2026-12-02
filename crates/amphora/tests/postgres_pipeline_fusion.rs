@@ -1,5 +1,6 @@
 //! End-to-end PostgreSQL 19 v3 pipeline homogeneous `INSERT` fusion & `Statements::flush` tests
-//! (W4-D1):
+//! (W4-D1; requirements: `AC-T1.1.1`, `AC-T1.3.1`, `AC-T1.4.1`, `AC-MB.1.2`, `T-PG.10.1`,
+//! `T-PG.10.2`, `T-PG.10.3`, `T-PG.11.1`, `T-PG.14.1`, `T-PG.15.1`):
 //! 1. 200× pipelined homogeneous `Bind+Execute` + `Sync` -> exact `200 × (BindComplete +
 //!    CommandComplete("INSERT 0 1")) + ReadyForQuery('I')`, durable reopen, and non-vacuous proof
 //!    that `Connection::bulk_insert_rows` sorted-batch fast path ran (`bulk_insert_fast_path_runs`).
@@ -424,8 +425,11 @@ fn assert_insert_pipeline_reply(msgs: &[(u8, Vec<u8>)], count: usize, rfq: u8) {
     assert_eq!(
         msgs.len(),
         count * 2 + 1,
-        "expected {count} x (2 + C) + Z, got {} messages",
-        msgs.len()
+        "expected {count} x (2 + C) + Z, got {} messages: {:?}",
+        msgs.len(),
+        msgs.iter()
+            .map(|(t, b)| (char::from(*t), String::from_utf8_lossy(b).into_owned()))
+            .collect::<Vec<_>>()
     );
     for i in 0..count {
         assert_eq!(msgs[i * 2].0, b'2', "row {i} BindComplete");
@@ -435,9 +439,9 @@ fn assert_insert_pipeline_reply(msgs: &[(u8, Vec<u8>)], count: usize, rfq: u8) {
     assert_eq!(msgs[count * 2], (b'Z', vec![rfq]));
 }
 
-/// 200× pipelined homogeneous `Bind+Execute` + `Sync` emits exact `200 × (BindComplete +
-/// CommandComplete("INSERT 0 1")) + ReadyForQuery('I')`, survives durable reopen, and proves
-/// `Connection::bulk_insert_rows` sorted-batch fast path executed.
+/// AC-T1.1.1, T-PG.10.1: 200× pipelined homogeneous `Bind+Execute` + `Sync` emits exact `200 ×
+/// (BindComplete + CommandComplete("INSERT 0 1")) + ReadyForQuery('I')`, survives durable reopen,
+/// and proves `Connection::bulk_insert_rows` sorted-batch fast path executed.
 #[test]
 fn pipelined_200_homogeneous_inserts_use_bulk_fast_path_and_survive_reopen() {
     for pace in [Pace::Frames, Pace::Bytes] {
@@ -569,10 +573,10 @@ fn pipelined_200_homogeneous_inserts_use_bulk_fast_path_and_survive_reopen() {
     }
 }
 
-/// Interactive `Bind+Execute+Flush` (`b'H'`) without `Sync` returns `Next::Flush` with
-/// `BindComplete + CommandComplete("INSERT 0 1")` immediately without deadlocking, `Bind+Flush`
-/// returns `BindComplete` immediately before any `Execute`, and a multi-row fused batch flushed
-/// via `Flush` executes the bulk fast path immediately before `Sync`.
+/// AC-T1.1.1, T-PG.10.1, T-PG.10.2: Interactive `Bind+Execute+Flush` (`b'H'`) without `Sync`
+/// returns `Next::Flush` with `BindComplete + CommandComplete("INSERT 0 1")` immediately without
+/// deadlocking, `Bind+Flush` returns `BindComplete` immediately before any `Execute`, and a
+/// multi-row fused batch flushed via `Flush` executes the bulk fast path immediately before `Sync`.
 #[test]
 fn interactive_bind_execute_flush_without_sync_never_deadlocks() {
     let dir = tempfile::tempdir().unwrap();
@@ -677,14 +681,17 @@ fn interactive_bind_execute_flush_without_sync_never_deadlocks() {
     );
 }
 
-/// Mid-pipeline failures (`23505` UNIQUE, `23503` FK with per-Execute FK-vs-UNIQUE order,
-/// `23514` CHECK, `23502` NOT NULL, and malformed `Bind` parameter) in both implicit pipeline
-/// transactions and explicit `BEGIN` (`25P02`) blocks.
+/// AC-T1.1.1, T-PG.10.1: Mid-pipeline failures (`23505` UNIQUE, `23503` FK with per-Execute
+/// FK-vs-UNIQUE order when FKs are enabled, `23514` CHECK, `23502` NOT NULL, and malformed `Bind`
+/// parameter) in both implicit pipeline transactions and explicit `BEGIN` (`25P02`) blocks.
 #[test]
 fn mid_pipeline_errors_implicit_and_explicit_match_pg19() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("errors.db");
     let (_db, conn) = open_pg_engine(&path);
+    // Explicitly enable FKs on this test's connection to prove `FkCheckMode::PerRow` ordering
+    // (`23503` on row 1 beats `23505` on row 3) whenever FKs are enabled on a session.
+    conn.set_foreign_keys_enabled(true);
 
     conn.execute("CREATE TABLE parent (id integer primary key)")
         .unwrap();
@@ -935,9 +942,10 @@ fn mid_pipeline_errors_implicit_and_explicit_match_pg19() {
     assert_only_seed_row(&conn, "earlier_error_skips_trailing_simple_query");
 }
 
-/// Mixed pipeline (`INSERT × 5 + SELECT + INSERT × 5 + Sync`), `Describe`/`Close` barriers,
-/// named-portal reuse / `max_rows > 0` non-fusion, trigger / `char(n)` / `ON CONFLICT` /
-/// `RETURNING` / schema-change fallbacks, and tight `Memory::Budget` wave flushing without error.
+/// AC-T1.1.1, AC-MB.1.2, T-PG.10.1, T-PG.10.3: Mixed pipeline (`INSERT × 5 + SELECT + INSERT × 5 +
+/// Sync`), `Describe`/`Close` barriers, named-portal reuse / `max_rows > 0` non-fusion, trigger /
+/// `char(n)` / `ON CONFLICT` / `RETURNING` / schema-change fallbacks, and tight `Memory::Budget`
+/// wave flushing without error.
 #[test]
 fn mixed_pipeline_barriers_non_fusion_fallbacks_and_tight_budget_waves() {
     let dir = tempfile::tempdir().unwrap();
@@ -1194,10 +1202,11 @@ fn mixed_pipeline_barriers_non_fusion_fallbacks_and_tight_budget_waves() {
     assert_eq!(msgs.last().unwrap(), &(b'Z', b"I".to_vec()));
 }
 
-/// Interaction with `W4-D3a` async commit: `SET lock_timeout = '1ms'` with 200× pipelined inserts
-/// and `Sync` flushes fused rows via `bulk_insert_rows` first, then transitions to
-/// `Next::WaitCommit`, ignores `lock_timed_out()` / `check_deadlock()` while commit runs
-/// off-thread, completes durably on `finish_commit`, and cleanly surfaces off-thread commit errors.
+/// AC-T1.4.1, T-PG.10.1, T-PG.15.1: Interaction with `W4-D3a` async commit: `SET lock_timeout =
+/// '1ms'` with 200× pipelined inserts and `Sync` flushes fused rows via `bulk_insert_rows` first,
+/// then transitions to `Next::WaitCommit`, ignores `lock_timed_out()` / `check_deadlock()` while
+/// commit runs off-thread, completes durably on `finish_commit`, and cleanly surfaces off-thread
+/// commit errors.
 #[test]
 fn pipeline_fusion_preserves_w4d3a_async_commit_under_short_lock_timeout() {
     let dir = tempfile::tempdir().unwrap();
@@ -1390,9 +1399,10 @@ fn pipeline_fusion_preserves_w4d3a_async_commit_under_short_lock_timeout() {
     assert_eq!(msgs[3], (b'Z', b"I".to_vec()));
 }
 
-/// Concurrent `RowTaken` lock wait during fused batch flush suspends cleanly (`Next::Wait`)
-/// without losing buffered rows or duplicating `BindComplete`, and resumes cleanly on holder
-/// rollback, holder commit (`23505`), or `lock_timeout` (`55P03`) with zero leaked budget bytes.
+/// AC-T1.3.1, T-PG.10.2, T-PG.14.1, T-PG.15.1: Concurrent `RowTaken` lock wait during fused batch
+/// flush suspends cleanly (`Next::Wait`) without losing buffered rows or duplicating
+/// `BindComplete`, and resumes cleanly on holder rollback, holder commit (`23505`), or
+/// `lock_timeout` (`55P03`) with zero leaked budget bytes.
 #[test]
 fn fused_flush_suspends_and_resumes_cleanly_on_row_lock_wait() {
     let dir = tempfile::tempdir().unwrap();
@@ -1582,4 +1592,415 @@ fn fused_flush_suspends_and_resumes_cleanly_on_row_lock_wait() {
         query_engine_rows(&conn_a, "SELECT k FROM lock_rows WHERE k >= 40 ORDER BY k"),
         Vec::<Vec<Value>>::new()
     );
+}
+
+/// AC-T1.1.1, T-PG.11.1: `TRUNCATE p, c` (parent listed before child with live FK child rows)
+/// succeeds with `CommandComplete("TRUNCATE TABLE")` and empties both tables on a default
+/// `Executor`, preserving base's FK policy.
+#[test]
+fn truncate_parent_before_child_with_live_fk_rows_succeeds_on_default_executor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("truncate_fk.db");
+    let (_db, conn) = open_pg_engine(&path);
+    conn.execute("CREATE TABLE p (id integer primary key)")
+        .unwrap();
+    conn.execute("CREATE TABLE c (id integer primary key, pid integer references p(id))")
+        .unwrap();
+    conn.execute("INSERT INTO p VALUES (1)").unwrap();
+    conn.execute("INSERT INTO c VALUES (10, 1)").unwrap();
+
+    let mut session = make_session(&conn, None, 3001);
+
+    let msgs = drive(&mut session, &query_msg("TRUNCATE p, c"));
+    assert_eq!(
+        msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+        vec![b'C', b'Z'],
+        "TRUNCATE p, c failed: {msgs:?}"
+    );
+    assert_eq!(command_tag(&msgs[0].1), "TRUNCATE TABLE");
+    assert_eq!(msgs[1], (b'Z', b"I".to_vec()));
+    assert!(
+        !conn.foreign_keys_enabled(),
+        "Executor::new must preserve base's default FK setting"
+    );
+    assert_eq!(
+        query_engine_rows(&conn, "SELECT count(*) FROM p"),
+        vec![vec![Value::from_i64(0)]]
+    );
+    assert_eq!(
+        query_engine_rows(&conn, "SELECT count(*) FROM c"),
+        vec![vec![Value::from_i64(0)]]
+    );
+
+    // Re-seed and verify `TRUNCATE TABLE p, c` form identically.
+    conn.execute("INSERT INTO p VALUES (2)").unwrap();
+    conn.execute("INSERT INTO c VALUES (20, 2)").unwrap();
+    let msgs = drive(&mut session, &query_msg("TRUNCATE TABLE p, c"));
+    assert_eq!(
+        msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+        vec![b'C', b'Z'],
+        "TRUNCATE TABLE p, c failed: {msgs:?}"
+    );
+    assert_eq!(command_tag(&msgs[0].1), "TRUNCATE TABLE");
+    assert_eq!(
+        query_engine_rows(&conn, "SELECT count(*) FROM p"),
+        vec![vec![Value::from_i64(0)]]
+    );
+    assert_eq!(
+        query_engine_rows(&conn, "SELECT count(*) FROM c"),
+        vec![vec![Value::from_i64(0)]]
+    );
+}
+
+/// AC-T1.1.1, AC-MB.1.2, T-PG.10.3: A 40-column table receiving a 2-column pipelined `INSERT`
+/// under a tight `Memory::Budget` charges the full transient `Connection::bulk_insert_rows`
+/// staging footprint per row (including table-width `Value` materialization, omitted `DEFAULT`
+/// payload clones, `rowids`, and index sort vectors) so waves flush within budget and insert all
+/// rows identically with zero leaked charges.
+#[test]
+fn wide_40_col_partial_insert_under_tight_budget_flushes_within_staging_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide40_budget.db");
+    let (_db, conn) = open_pg_engine(&path);
+
+    let default_text = "0123456789abcdef0123456789abcdef";
+    let mut ddl = format!(
+        "CREATE TABLE wide40 (id integer primary key, v integer, c02 text DEFAULT '{default_text}'"
+    );
+    for col in 3..40 {
+        ddl.push_str(&format!(", c{col:02} text"));
+    }
+    ddl.push(')');
+    conn.execute(&ddl).unwrap();
+    conn.execute("CREATE INDEX idx_wide40_v ON wide40 (v)")
+        .unwrap();
+    conn.execute("CREATE INDEX idx_wide40_c02 ON wide40 (c02)")
+        .unwrap();
+
+    let budget_limit: u64 = 48 * 1024;
+    let budget = Budget::new(Box::new(FixedLimit(budget_limit)));
+    let mut session = make_session(&conn, Some(Arc::clone(&budget)), 3002);
+
+    let mut prep = parse_msg("ins_w", "INSERT INTO wide40 (id, v) VALUES ($1, $2)", &[]);
+    prep.extend(sync_msg());
+    let msgs = drive(&mut session, &prep);
+    assert_eq!(
+        msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+        vec![b'1', b'Z']
+    );
+
+    let held_before = budget.held(Use::Sessions);
+    let remaining_budget = usize::try_from(budget_limit - held_before).unwrap();
+    let row_count = 200usize;
+    // Physical lower bound: `OpBulkInsertState::values` alone allocates `40 * size_of::<Value>()`
+    // per row in each wave, so staying within `remaining_budget` requires at least this many waves.
+    let min_materialized_bytes =
+        row_count * (40 * std::mem::size_of::<Value>() + default_text.len());
+    let min_waves = u64::try_from(min_materialized_bytes.div_ceil(remaining_budget)).unwrap();
+    assert!(
+        min_waves >= 3,
+        "test setup must force multiple waves (min_waves={min_waves}, remaining={remaining_budget})"
+    );
+
+    let runs_before = conn.bulk_insert_fast_path_runs();
+    let mut pipe = Vec::new();
+    for i in 1..=row_count {
+        let id = i.to_string();
+        let v = (i * 10).to_string();
+        pipe.extend(bind_text("", "ins_w", &[Some(&id), Some(&v)]));
+        pipe.extend(execute_msg("", 0));
+    }
+    pipe.extend(sync_msg());
+
+    let msgs = drive(&mut session, &pipe);
+    assert_insert_pipeline_reply(&msgs, row_count, b'I');
+
+    let waves = conn.bulk_insert_fast_path_runs() - runs_before;
+    assert!(
+        waves >= min_waves,
+        "wide 40-col partial INSERT must flush across >= {min_waves} waves to stay within {remaining_budget} B budget, got {waves} wave(s)"
+    );
+    assert_eq!(
+        budget.held(Use::Sessions),
+        held_before,
+        "all wide-table wave charges must be refunded cleanly after Sync"
+    );
+
+    let rows = query_engine_rows(&conn, "SELECT id, v, c02, c39 FROM wide40 ORDER BY id");
+    assert_eq!(rows.len(), row_count);
+    assert_eq!(
+        rows[0],
+        vec![
+            Value::from_i64(1),
+            Value::from_i64(10),
+            Value::build_text(default_text.to_owned()),
+            Value::Null,
+        ]
+    );
+    assert_eq!(
+        rows[row_count - 1],
+        vec![
+            Value::from_i64(i64::try_from(row_count).unwrap()),
+            Value::from_i64(i64::try_from(row_count * 10).unwrap()),
+            Value::build_text(default_text.to_owned()),
+            Value::Null,
+        ]
+    );
+}
+
+/// AC-T1.1.1, T-PG.10.1, T-PG.14.1: If another connection runs DDL (adding a trigger, `CHECK`
+/// constraint, or column/index) between deferred pipelined `Execute` and flush (`Sync`),
+/// `flush_fused` re-checks `schema_version`, skips `bulk_insert_rows` against the stale plan,
+/// and replays sequentially against the current schema so every new trigger/constraint is enforced.
+#[test]
+fn flush_rechecks_schema_version_and_enforces_concurrent_ddl_before_bulk_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stale_ddl_flush.db");
+    let (db, conn_a) = open_pg_engine(&path);
+    let conn_b = db
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+
+    // Case A: Concurrent `CREATE TRIGGER` added between deferred `Execute` and `Sync`.
+    conn_a
+        .execute("CREATE TABLE ddl_trig (id integer primary key, val integer)")
+        .unwrap();
+    conn_a
+        .execute("CREATE TABLE ddl_audit (seen integer)")
+        .unwrap();
+
+    let mut session = make_session(&conn_a, None, 3003);
+    let mut prep = parse_msg(
+        "ins_trig",
+        "INSERT INTO ddl_trig (id, val) VALUES ($1, $2)",
+        &[],
+    );
+    prep.extend(sync_msg());
+    assert_eq!(
+        drive(&mut session, &prep)
+            .iter()
+            .map(|m| m.0)
+            .collect::<Vec<_>>(),
+        vec![b'1', b'Z']
+    );
+
+    // Defer 3 pipelined Executes WITHOUT Sync yet.
+    let runs_before = conn_a.bulk_insert_fast_path_runs();
+    let mut deferred = Vec::new();
+    for i in 1..=3 {
+        let s = i.to_string();
+        let v = (i * 10).to_string();
+        deferred.extend(bind_text("", "ins_trig", &[Some(&s), Some(&v)]));
+        deferred.extend(execute_msg("", 0));
+    }
+    let pre_sync = drive(&mut session, &deferred);
+    assert!(
+        pre_sync.is_empty(),
+        "pipelined Executes before Sync should stay deferred, got {pre_sync:?}"
+    );
+
+    // Concurrent connection B installs an AFTER INSERT trigger before Sync arrives!
+    conn_b
+        .execute(
+            "CREATE TRIGGER tr_ddl_after AFTER INSERT ON ddl_trig BEGIN INSERT INTO ddl_audit VALUES (NEW.id); END",
+        )
+        .unwrap();
+
+    let msgs = drive(&mut session, &sync_msg());
+    assert_insert_pipeline_reply(&msgs, 3, b'I');
+    assert_eq!(
+        conn_a.bulk_insert_fast_path_runs(),
+        runs_before,
+        "stale schema_version at flush must bypass bulk_insert_rows and replay sequentially"
+    );
+    assert_eq!(
+        query_engine_rows(&conn_b, "SELECT seen FROM ddl_audit ORDER BY seen"),
+        vec![
+            vec![Value::from_i64(1)],
+            vec![Value::from_i64(2)],
+            vec![Value::from_i64(3)],
+        ],
+        "concurrently added trigger must fire for every deferred row"
+    );
+
+    // Case B: Concurrent `CHECK` constraint added between deferred `Execute` and `Sync`.
+    conn_a
+        .execute("CREATE TABLE ddl_chk (id integer primary key, val integer)")
+        .unwrap();
+    let mut prep = parse_msg(
+        "ins_chk",
+        "INSERT INTO ddl_chk (id, val) VALUES ($1, $2)",
+        &[],
+    );
+    prep.extend(sync_msg());
+    assert_eq!(
+        drive(&mut session, &prep)
+            .iter()
+            .map(|m| m.0)
+            .collect::<Vec<_>>(),
+        vec![b'1', b'Z']
+    );
+
+    let runs_before = conn_a.bulk_insert_fast_path_runs();
+    let mut deferred = Vec::new();
+    deferred.extend(bind_text("", "ins_chk", &[Some("1"), Some("10")]));
+    deferred.extend(execute_msg("", 0));
+    deferred.extend(bind_text("", "ins_chk", &[Some("2"), Some("-5")]));
+    deferred.extend(execute_msg("", 0));
+    assert!(drive(&mut session, &deferred).is_empty());
+
+    // Connection B replaces `ddl_chk` with a CHECK(val > 0) table before Sync arrives!
+    conn_b.execute("DROP TABLE ddl_chk").unwrap();
+    conn_b
+        .execute("CREATE TABLE ddl_chk (id integer primary key, val integer CHECK (val > 0))")
+        .unwrap();
+
+    let msgs = drive(&mut session, &sync_msg());
+    assert_eq!(
+        msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+        vec![b'2', b'C', b'2', b'E', b'Z']
+    );
+    assert_eq!(error_field(&msgs[3].1, b'C').as_deref(), Some("23514"));
+    assert_eq!(msgs[4], (b'Z', b"I".to_vec()));
+    assert_eq!(
+        conn_a.bulk_insert_fast_path_runs(),
+        runs_before,
+        "stale schema_version at flush must bypass bulk_insert_rows"
+    );
+    assert_eq!(
+        query_engine_rows(&conn_b, "SELECT count(*) FROM ddl_chk"),
+        vec![vec![Value::from_i64(0)]],
+        "implicit pipeline transaction must roll back row 0 when row 1 violates new CHECK"
+    );
+
+    // Case C: Concurrent `CREATE INDEX` between deferred `Execute` and `Sync` bumps
+    // `schema_version` (invalidating the stale `FusedInsertPlan`'s `index_count`); `flush_fused`
+    // must bypass `bulk_insert_rows` (zero fast-path runs) and replay sequentially so the new
+    // index is maintained identically.
+    conn_a
+        .execute("CREATE TABLE ddl_col (id integer primary key, val integer)")
+        .unwrap();
+    let mut prep = parse_msg(
+        "ins_col",
+        "INSERT INTO ddl_col (id, val) VALUES ($1, $2)",
+        &[],
+    );
+    prep.extend(sync_msg());
+    assert_eq!(
+        drive(&mut session, &prep)
+            .iter()
+            .map(|m| m.0)
+            .collect::<Vec<_>>(),
+        vec![b'1', b'Z']
+    );
+
+    let runs_before = conn_a.bulk_insert_fast_path_runs();
+    let mut deferred = Vec::new();
+    deferred.extend(bind_text("", "ins_col", &[Some("1"), Some("7")]));
+    deferred.extend(execute_msg("", 0));
+    deferred.extend(bind_text("", "ins_col", &[Some("2"), Some("8")]));
+    deferred.extend(execute_msg("", 0));
+    assert!(drive(&mut session, &deferred).is_empty());
+
+    conn_b
+        .execute("CREATE INDEX idx_ddl_col_val ON ddl_col (val)")
+        .unwrap();
+
+    let msgs = drive(&mut session, &sync_msg());
+    assert_insert_pipeline_reply(&msgs, 2, b'I');
+    assert_eq!(
+        conn_a.bulk_insert_fast_path_runs(),
+        runs_before,
+        "concurrent CREATE INDEX must bypass stale FusedInsertPlan rather than calling bulk_insert_rows"
+    );
+    assert_eq!(
+        query_engine_rows(
+            &conn_b,
+            "SELECT id, val FROM ddl_col WHERE val = 8 ORDER BY id"
+        ),
+        vec![vec![Value::from_i64(2), Value::from_i64(8)]]
+    );
+}
+
+/// AC-T1.1.1, T-PG.10.1: If `start_command()` / `ensure_transaction()` fails while a `FusedBatch`
+/// already holds completed deferred `(Bind + Execute)` rows, neither `extended_bind` nor
+/// `flush_fused` silently swallows the earlier row's `BindComplete` (`2`) before emitting `E`.
+#[test]
+fn start_command_and_flush_transaction_failures_preserve_prior_deferred_replies() {
+    // Case A: `start_command()` fails during `extended_bind` of row 1 after row 0 was deferred.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("start_cmd_fail_bind.db");
+        let (_db, conn) = open_pg_engine(&path);
+        conn.execute("CREATE TABLE t (id integer primary key, val text)")
+            .unwrap();
+        let mut session = make_session(&conn, None, 3004);
+
+        let mut prep = parse_msg("ins", "INSERT INTO t (id, val) VALUES ($1, $2)", &[]);
+        prep.extend(sync_msg());
+        assert_eq!(
+            drive(&mut session, &prep)
+                .iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>(),
+            vec![b'1', b'Z']
+        );
+
+        // Defer row 0 (Bind_0 + Execute_0 -> Block::Started, pipelining == true, auto_commit == true).
+        let mut row0 = bind_text("", "ins", &[Some("1"), Some("a")]);
+        row0.extend(execute_msg("", 0));
+        assert!(drive(&mut session, &row0).is_empty());
+
+        // Close connection so row 1's `start_command()` -> `ensure_transaction()` (`BEGIN`) fails.
+        conn.close().unwrap();
+
+        let mut row1_and_sync = bind_text("", "ins", &[Some("2"), Some("b")]);
+        row1_and_sync.extend(execute_msg("", 0));
+        row1_and_sync.extend(sync_msg());
+        let msgs = drive(&mut session, &row1_and_sync);
+        assert_eq!(
+            msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'2', b'E', b'Z'],
+            "row 0's BindComplete must be emitted before ErrorResponse when start_command fails, got {msgs:?}"
+        );
+        assert_eq!(msgs[2], (b'Z', b"I".to_vec()));
+    }
+
+    // Case B: `ensure_transaction()` fails inside `flush_fused` at `Sync` after row 0 was deferred.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("start_cmd_fail_sync.db");
+        let (_db, conn) = open_pg_engine(&path);
+        conn.execute("CREATE TABLE t (id integer primary key, val text)")
+            .unwrap();
+        let mut session = make_session(&conn, None, 3005);
+
+        let mut prep = parse_msg("ins", "INSERT INTO t (id, val) VALUES ($1, $2)", &[]);
+        prep.extend(sync_msg());
+        assert_eq!(
+            drive(&mut session, &prep)
+                .iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>(),
+            vec![b'1', b'Z']
+        );
+
+        let mut row0 = bind_text("", "ins", &[Some("1"), Some("a")]);
+        row0.extend(execute_msg("", 0));
+        assert!(drive(&mut session, &row0).is_empty());
+
+        conn.close().unwrap();
+
+        let msgs = drive(&mut session, &sync_msg());
+        assert_eq!(
+            msgs.iter().map(|m| m.0).collect::<Vec<_>>(),
+            vec![b'2', b'E', b'Z'],
+            "row 0's BindComplete must be emitted before ErrorResponse when flush_fused transaction start fails, got {msgs:?}"
+        );
+        assert_eq!(msgs[2], (b'Z', b"I".to_vec()));
+    }
 }

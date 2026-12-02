@@ -874,8 +874,11 @@ enum FlushOutcome {
     Fatal,
 }
 
-fn fused_row_bytes(values: &[Value]) -> usize {
-    std::mem::size_of::<FusedRow>().saturating_add(stored_row_bytes(values))
+fn fused_row_bytes(plan: &FusedInsertPlan, values: &[Value]) -> usize {
+    let stored = stored_row_bytes(values);
+    std::mem::size_of::<FusedRow>()
+        .saturating_add(stored)
+        .saturating_add(plan.bulk_staging_row_bytes(stored))
 }
 
 /// A session's statements run on `conn`, in the search path of `role`, under `time_zone`. `clock` gives
@@ -1018,7 +1021,6 @@ impl Executor {
         time_zone: TimeZone,
         clock: Box<dyn Fn() -> i64>,
     ) -> Self {
-        conn.set_foreign_keys_enabled(true);
         let catalog = Catalog {
             conn: Some(Arc::clone(&conn)),
         };
@@ -1144,8 +1146,8 @@ impl Executor {
                 self.began = (self.clock)();
             }
             Block::Started if self.pipelining => {
-                self.block = Block::Implicit;
                 self.ensure_transaction()?;
+                self.block = Block::Implicit;
             }
             Block::Started | Block::Implicit | Block::Explicit | Block::Failed => {}
         }
@@ -2225,30 +2227,43 @@ impl Executor {
             return Ok(FlushOutcome::Done);
         }
 
-        if let Err(error) = self
-            .ensure_transaction()
-            .and_then(|()| self.take_snapshot())
-        {
-            drop(batch);
-            self.refused(&error, out)?;
-            return Ok(FlushOutcome::Refused);
-        }
         let Some(conn) = self.conn.as_ref().map(Arc::clone) else {
             drop(batch);
             wire::error_response(out, &retired_connection_error())?;
             return Ok(FlushOutcome::Fatal);
         };
-        let cols: Vec<&str> = batch.plan.columns.iter().map(String::as_str).collect();
-        let bulk = conn.bulk_insert_rows(
-            &batch.plan.table,
-            Some(&cols),
-            &batch.rows,
-            BulkInsertOpts {
-                fk_check_mode: FkCheckMode::PerRow,
-            },
-        );
+        let ready = self
+            .ensure_transaction()
+            .and_then(|()| self.take_snapshot())
+            .is_ok();
+        let bulk = if ready {
+            conn.maybe_update_schema();
+            if conn.current_schema().schema_version == batch.plan.schema_version {
+                let cols: Vec<&str> = batch.plan.columns.iter().map(String::as_str).collect();
+                Some(conn.bulk_insert_rows(
+                    &batch.plan.table,
+                    Some(&cols),
+                    &batch.rows,
+                    BulkInsertOpts {
+                        fk_check_mode: FkCheckMode::PerRow,
+                    },
+                ))
+            } else {
+                // Before `replay_fused` opens a versioned statement savepoint on an unstarted
+                // transaction, start the pager read so `Txn::schema_seen` reflects the newly
+                // adopted schema cookie rather than a stale `Parse`-time header timestamp.
+                if conn.transaction_id().is_none()
+                    && let Ok(mut refresh) = conn.prepare("SELECT 1 FROM sqlite_schema LIMIT 1")
+                {
+                    let _ = refresh.run_ignore_rows();
+                }
+                None
+            }
+        } else {
+            None
+        };
         match bulk {
-            Ok(_) => {
+            Some(Ok(_)) => {
                 for row in batch.rows.drain(..) {
                     wire::message(out, b'2', |_| {})?;
                     complete(out, "INSERT 0 1")?;
@@ -2275,10 +2290,10 @@ impl Executor {
                 }
                 Ok(FlushOutcome::Done)
             }
-            Err(_) => {
-                // `bulk_insert_rows` rolled back its statement savepoint atomically; replay
-                // sequentially so rows `0..k` emit `2 + C`, row `k` reports its exact error or
-                // lock wait, and trailing rows `k+1..N` are skipped.
+            Some(Err(_)) | None => {
+                // Replays sequentially when `schema_version` changed, transaction/snapshot setup
+                // failed (preserving row 0's `BindComplete`), or `bulk_insert_rows` rolled back its
+                // statement savepoint on error or `RowTaken`.
                 let FusedBatch {
                     plan,
                     rows,
@@ -2664,7 +2679,8 @@ impl Executor {
                 }
             };
 
-        let row_size = fused_row_bytes(&row_values);
+        let pending_bytes = stored_row_bytes(&row_values);
+        let row_size = fused_row_bytes(&plan, &row_values);
         let portal_size = if portal.is_empty() {
             0
         } else {
@@ -2730,23 +2746,55 @@ impl Executor {
                     }
                 }
             }
+            if let Err(error) = self.start_command().and_then(|()| self.take_snapshot()) {
+                drop(row_values);
+                drop(batch_charge);
+                drop(portal_charge);
+                self.refused(&error, out)?;
+                return Ok(Flow::Refused);
+            }
+            if portal.is_empty() {
+                self.portals.remove("");
+            }
             self.fused = Some(FusedBatch {
                 prepared,
                 plan,
                 rows: Vec::new(),
-                bound: None,
+                bound: Some(PendingBound {
+                    portal: portal.to_owned(),
+                    values: row_values,
+                    bytes: pending_bytes,
+                    portal_charge,
+                }),
                 named_portals: BTreeSet::new(),
                 bytes: initial,
                 charged: initial,
                 held: batch_charge.into_iter().collect(),
             });
+            return Ok(Flow::Done);
         }
 
-        if let Err(error) = self.start_command().and_then(|()| self.take_snapshot()) {
+        if self.start_command().is_err() {
+            // Never discard prior deferred rows without emitting their replies: flush first, then
+            // handle this Bind via the standard non-fused path.
             drop(row_values);
             drop(portal_charge);
-            self.refused(&error, out)?;
-            return Ok(Flow::Refused);
+            return match self.flush_fused(out)? {
+                FlushOutcome::Done => {
+                    let done = self.bind(portal, statement, Values::from_bytes(raw), out);
+                    self.finish_extended_unit(done, out)
+                }
+                FlushOutcome::Refused => Ok(Flow::Refused),
+                FlushOutcome::Fatal => Ok(Flow::Fatal),
+                FlushOutcome::Waiting {
+                    holder,
+                    replay,
+                    running,
+                } => {
+                    let barrier = self.defer_bind(portal, statement, raw);
+                    self.suspend_fused(holder, replay, running, barrier, out)
+                }
+            };
         }
         if portal.is_empty() {
             self.portals.remove("");
@@ -2755,7 +2803,7 @@ impl Executor {
             batch.bound = Some(PendingBound {
                 portal: portal.to_owned(),
                 values: row_values,
-                bytes: row_size,
+                bytes: pending_bytes,
                 portal_charge,
             });
         }
@@ -2776,27 +2824,22 @@ impl Executor {
                     .as_ref()
                     .is_some_and(|pending| pending.portal == portal)
             })
+            && self.start_command().is_ok()
+            && let Some(batch) = self.fused.as_mut()
+            && let Some(pending) = batch.bound.take()
         {
-            if let Err(error) = self.start_command() {
-                self.refused(&error, out)?;
-                return Ok(Flow::Refused);
-            }
-            if let Some(batch) = self.fused.as_mut()
-                && let Some(pending) = batch.bound.take()
-            {
-                let row_portal = if pending.portal.is_empty() {
-                    None
-                } else {
-                    batch.named_portals.insert(pending.portal.clone());
-                    Some((pending.portal, pending.portal_charge))
-                };
-                batch.rows.push(FusedRow {
-                    values: pending.values,
-                    portal: row_portal,
-                });
-                self.pipelining = true;
-                return Ok(Flow::Done);
-            }
+            let row_portal = if pending.portal.is_empty() {
+                None
+            } else {
+                batch.named_portals.insert(pending.portal.clone());
+                Some((pending.portal, pending.portal_charge))
+            };
+            batch.rows.push(FusedRow {
+                values: pending.values,
+                portal: row_portal,
+            });
+            self.pipelining = true;
+            return Ok(Flow::Done);
         }
         match self.flush_fused(out)? {
             FlushOutcome::Done => {}
