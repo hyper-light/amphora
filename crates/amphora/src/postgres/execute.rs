@@ -15,7 +15,8 @@ use amphora_engine::dialect::postgres::{from_engine, to_engine};
 use amphora_engine::storage::versioned::memory::Source;
 use amphora_engine::storage::versioned::switch::Level;
 use amphora_engine::{
-    ConnectOpts, Connection, LimboError, PlatformIO, PostgresDialect, Statement, StepResult, Value,
+    BulkInsertOpts, ConnectOpts, Connection, FkCheckMode, LimboError, PlatformIO, PostgresDialect,
+    Statement, StepResult, Value,
 };
 use amphora_pg_analysis::datetime::TimeZone;
 use amphora_pg_analysis::stmt::Command;
@@ -30,8 +31,8 @@ use amphora_pg_parser::gram;
 use amphora_pg_parser::tree::{Node, NodeId, TransactionStmtKind, Tree, Val};
 
 use super::copy::{CopyIn, Then};
-use super::extended::{Formats, Message};
-use super::portal::{Portal, Prepared, collect, setting_field};
+use super::extended::{Formats, Message, Object, Values};
+use super::portal::{FusedInsertPlan, Portal, Prepared, collect, setting_field, stored_row_bytes};
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional};
 use super::wire::{self, PgError, Severity, SqlState};
@@ -764,6 +765,119 @@ struct Committing {
     then: AfterCommit,
 }
 
+/// One completed `(Bind + Execute)` pair buffered in a homogeneous fused `INSERT` pipeline.
+struct FusedRow {
+    values: Vec<Value>,
+    /// `None` for the unnamed portal `""`; `Some((name, charge))` for a single-use named portal.
+    portal: Option<(String, Option<Charge>)>,
+}
+
+impl AsRef<[Value]> for FusedRow {
+    fn as_ref(&self) -> &[Value] {
+        &self.values
+    }
+}
+
+/// A decoded `Bind` for an eligible fused statement awaiting its matching `Execute(max_rows == 0)`.
+/// Neither `BindComplete` nor any `Portal` entry has been emitted yet.
+struct PendingBound {
+    portal: String,
+    values: Vec<Value>,
+    bytes: usize,
+    portal_charge: Option<Charge>,
+}
+
+/// Buffered homogeneous `INSERT` pipeline on one [`Executor`].
+/// `held` is declared LAST so row buffers are freed before refunding `Memory::Budget` on drop.
+struct FusedBatch {
+    prepared: Rc<Prepared>,
+    plan: Rc<FusedInsertPlan>,
+    rows: Vec<FusedRow>,
+    bound: Option<PendingBound>,
+    named_portals: BTreeSet<String>,
+    bytes: usize,
+    charged: usize,
+    held: Vec<Charge>,
+}
+
+enum OwnedObject {
+    Statement(String),
+    Portal(String),
+}
+
+impl OwnedObject {
+    fn as_ref(&self) -> Object<'_> {
+        match self {
+            Self::Statement(name) => Object::Statement(name),
+            Self::Portal(name) => Object::Portal(name),
+        }
+    }
+}
+
+/// Barrier message that triggered flushing a [`FusedBatch`] and must run once the suspended
+/// sequential replay completes with `Flow::Done`.
+/// `_held` fields are declared LAST so owned buffers drop before refunding `Memory::Budget`.
+enum DeferredBarrier {
+    None,
+    Sync,
+    SimpleQuery {
+        sql: String,
+        _held: Option<Charge>,
+    },
+    Parse {
+        statement: String,
+        sql: String,
+        types: Vec<u32>,
+        _held: Option<Charge>,
+    },
+    Bind {
+        portal: String,
+        statement: String,
+        raw_values: Vec<u8>,
+        _held: Option<Charge>,
+    },
+    Execute {
+        portal: String,
+        max_rows: i32,
+        _held: Option<Charge>,
+    },
+    Describe {
+        object: OwnedObject,
+        _held: Option<Charge>,
+    },
+    Close {
+        object: OwnedObject,
+        _held: Option<Charge>,
+    },
+}
+
+/// Remaining rows of a fused batch being replayed sequentially after `bulk_insert_rows` hit an
+/// error or `RowTaken` lock wait.
+/// `held` is declared LAST so row buffers drop before refunding `Memory::Budget`.
+struct FusedReplay {
+    plan: Rc<FusedInsertPlan>,
+    remaining: VecDeque<FusedRow>,
+    front_bind_emitted: bool,
+    bound: Option<PendingBound>,
+    after: DeferredBarrier,
+    held: Vec<Charge>,
+}
+
+enum FlushOutcome {
+    Done,
+    Refused,
+    Waiting {
+        holder: u64,
+        replay: Box<FusedReplay>,
+        running: Option<Box<Running>>,
+    },
+    Fatal,
+}
+
+fn fused_row_bytes(values: &[Value]) -> usize {
+    std::mem::size_of::<FusedRow>().saturating_add(stored_row_bytes(values))
+}
+
 /// A session's statements run on `conn`, in the search path of `role`, under `time_zone`. `clock` gives
 /// the statement's start, in microseconds from 2000-01-01 UTC.
 pub struct Executor {
@@ -796,6 +910,8 @@ pub struct Executor {
     pub(super) portals: BTreeMap<String, Portal>,
     /// Whether an Execute has run since the last Sync (`XACT_FLAGS_PIPELINING`).
     pub(super) pipelining: bool,
+    /// Buffered consecutive homogeneous `Bind+Execute` `INSERT`s awaiting bulk flush.
+    fused: Option<FusedBatch>,
     /// What the statements and portals are charged to: none bounds them by the client's messages alone.
     budget: Option<Arc<Budget>>,
     /// Bounded commit pool that offloads blocking commits off the event loop when attached.
@@ -829,13 +945,24 @@ enum Work {
     Query(Query),
     /// An Execute of the portal of that name.
     Execute(String),
+    /// Sequential replay of a fused `INSERT` batch that hit a row lock.
+    FusedReplay(Box<FusedReplay>),
+}
+
+/// Statement source retained so `RowTaken(None)` retries on a renewed snapshot under READ COMMITTED.
+enum ChangeSource {
+    Lowered(Lowered),
+    Fused {
+        plan: Rc<FusedInsertPlan>,
+        values: Vec<Value>,
+    },
 }
 
 /// A statement that changes rows, under way.
 pub(super) struct Running {
     statement: Statement,
     command: Command,
-    lowered: Lowered,
+    source: ChangeSource,
     /// Whether it has a savepoint of its own in the block's transaction, to be undone to.
     in_block: bool,
 }
@@ -891,6 +1018,7 @@ impl Executor {
         time_zone: TimeZone,
         clock: Box<dyn Fn() -> i64>,
     ) -> Self {
+        conn.set_foreign_keys_enabled(true);
         let catalog = Catalog {
             conn: Some(Arc::clone(&conn)),
         };
@@ -917,6 +1045,7 @@ impl Executor {
             unnamed: None,
             portals: BTreeMap::new(),
             pipelining: false,
+            fused: None,
             budget: None,
             committer: None,
             committing: None,
@@ -930,9 +1059,33 @@ impl Executor {
         self.conn.as_ref().ok_or_else(retired_connection_error)
     }
 
+    pub(super) fn conn_opt(&self) -> Option<&Arc<Connection>> {
+        self.conn.as_ref()
+    }
+
+    /// Returns the unquoted table name if `oid` is a user table in the active `public` schema.
+    pub(super) fn public_table_name(&self, oid: u32) -> Option<String> {
+        let (ns, name) = self.catalog.name(oid)?;
+        if self.catalog.namespace("public") == Some(ns) {
+            Some(name)
+        } else {
+            None
+        }
+    }
+
+    /// Number of sorted-batch bulk-insert fast-path executions completed on this session's engine
+    /// connection.
+    #[must_use]
+    pub fn bulk_insert_fast_path_runs(&self) -> u64 {
+        self.conn
+            .as_ref()
+            .map_or(0, |conn| conn.bulk_insert_fast_path_runs())
+    }
+
     /// Drops the backend engine connection and session state without touching torn connection state
     /// after a commit worker unwind.
     fn retire(&mut self) {
+        self.fused = None;
         self.block = Block::None;
         self.portals.clear();
         self.fresh.clear();
@@ -1286,16 +1439,37 @@ impl Executor {
         command: Command,
         lowered: Lowered,
     ) -> Result<Box<Running>, PgError> {
+        self.begin_change_source(command, ChangeSource::Lowered(lowered))
+    }
+
+    /// A pre-decoded single-row fused `INSERT`, ready to run through [`Self::change`].
+    pub(super) fn begin_fused_change(
+        &self,
+        plan: Rc<FusedInsertPlan>,
+        values: Vec<Value>,
+    ) -> Result<Box<Running>, PgError> {
+        self.begin_change_source(Command::Insert, ChangeSource::Fused { plan, values })
+    }
+
+    fn begin_change_source(
+        &self,
+        command: Command,
+        source: ChangeSource,
+    ) -> Result<Box<Running>, PgError> {
         let conn = self.conn()?;
         let in_block = !conn.get_auto_commit();
         if in_block {
             conn.open_statement().map_err(engine)?;
         }
-        match self.prepared(&lowered) {
+        let prepared = match &source {
+            ChangeSource::Lowered(lowered) => self.prepared(lowered),
+            ChangeSource::Fused { plan, values } => self.prepared_values(&plan.insert_sql, values),
+        };
+        match prepared {
             Ok(statement) => Ok(Box::new(Running {
                 statement,
                 command,
-                lowered,
+                source,
                 in_block,
             })),
             Err(error) => {
@@ -1305,6 +1479,22 @@ impl Executor {
                 Err(engine(error))
             }
         }
+    }
+
+    fn prepared_values(&self, sql: &str, values: &[Value]) -> Result<Statement, LimboError> {
+        let conn = self.conn.as_ref().ok_or_else(|| {
+            LimboError::InternalError(
+                "connection was retired after commit worker failure".to_owned(),
+            )
+        })?;
+        let mut statement = conn.prepare(sql)?;
+        for (at, value) in values.iter().enumerate() {
+            let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
+                LimboError::InternalError("a statement has too many parameters".to_owned())
+            })?;
+            statement.bind_at(index, value.clone())?;
+        }
+        Ok(statement)
     }
 
     /// Runs a statement that changes rows to its end, and completes it. An UPDATE stops at a row that
@@ -1346,7 +1536,7 @@ impl Executor {
                 }
                 Err(error) => error,
             };
-            let (command, lowered) = self.undo(running)?;
+            let (command, source) = self.undo(running)?;
             match error {
                 LimboError::RowTaken(Some(holder)) => {
                     return Err(Stop::Wait {
@@ -1356,7 +1546,7 @@ impl Executor {
                 }
                 LimboError::RowTaken(None) if self.level.statement_snapshots() => {
                     conn.renew_snapshot().map_err(engine)?;
-                    running = self.begin_change(command, lowered)?;
+                    running = self.begin_change_source(command, source)?;
                 }
                 error => return Err(engine(error).into()),
             }
@@ -1364,18 +1554,18 @@ impl Executor {
     }
 
     /// Ends a statement partway, what it changed undone.
-    fn undo(&self, running: Box<Running>) -> Result<(Command, Lowered), PgError> {
+    fn undo(&self, running: Box<Running>) -> Result<(Command, ChangeSource), PgError> {
         let Running {
             statement,
             command,
-            lowered,
+            source,
             in_block,
         } = *running;
         drop(statement);
         if in_block {
             self.conn()?.close_statement(true).map_err(engine)?;
         }
-        Ok((command, lowered))
+        Ok((command, source))
     }
 
     pub(super) fn step(&self, statement: &mut Statement) -> Result<Ran, LimboError> {
@@ -1649,6 +1839,7 @@ impl Executor {
     /// Leaves the block, without the writes of the engine's transaction if one is open: its portals go
     /// with it (`AtCleanup_Portals`, REL_19_0 src/backend/utils/mmgr/portalmem.c).
     pub(super) fn end(&mut self) {
+        self.fused = None;
         self.block = Block::None;
         self.portals.clear();
         self.fresh.clear();
@@ -1674,6 +1865,7 @@ impl Executor {
     /// Answers with `error`, and ends what it ends: the transaction, at once
     /// (`AbortCurrentTransaction`), and the block but for END.
     pub(super) fn refused(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
+        self.fused = None;
         match self.block {
             Block::None | Block::Started | Block::Implicit => self.end(),
             Block::Explicit | Block::Failed => {
@@ -1911,12 +2103,741 @@ impl Executor {
             }
         }
     }
+
+    /// Reserves `Memory::Budget` room inside an active `FusedBatch` using Cormen §17.4 doubling
+    /// grants with exact-deficit fallback (zero picked constants).
+    fn reserve_fused_bytes(
+        &self,
+        batch: &mut FusedBatch,
+        added_bytes: usize,
+    ) -> Result<(), PgError> {
+        let needed = batch.bytes.saturating_add(added_bytes);
+        if needed <= batch.charged {
+            batch.bytes = needed;
+            return Ok(());
+        }
+        let deficit = needed.saturating_sub(batch.charged);
+        let grant = deficit.max(batch.charged);
+        if let Ok(charge) = self.charge(grant) {
+            if let Some(charge) = charge {
+                batch.held.push(charge);
+            }
+            batch.charged = batch.charged.saturating_add(grant);
+            batch.bytes = needed;
+            return Ok(());
+        }
+        if grant > deficit
+            && let Ok(charge) = self.charge(deficit)
+        {
+            if let Some(charge) = charge {
+                batch.held.push(charge);
+            }
+            batch.charged = batch.charged.saturating_add(deficit);
+            batch.bytes = needed;
+            return Ok(());
+        }
+        Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
+            .with_detail(format!("Failed on request of size {deficit}.")))
+    }
+
+    /// Records a completed fused row's portal in `self.portals` when inside an active block so
+    /// subsequent `Describe`/`Close`/duplicate-`Bind` messages match PostgreSQL 19 verbatim.
+    fn record_fused_portal(&mut self, portal: Option<(String, Option<Charge>)>) {
+        if self.block == Block::None {
+            return;
+        }
+        match portal {
+            None => {
+                self.portals.insert(String::new(), Portal::undefined());
+            }
+            Some((name, charge)) => {
+                self.portals.insert(name, Portal::done_with_charge(charge));
+            }
+        }
+    }
+
+    /// Materializes a pending unexecuted `Bind` into `self.portals` and emits its `BindComplete`.
+    fn materialize_pending_bound(
+        &mut self,
+        plan: Rc<FusedInsertPlan>,
+        pending: PendingBound,
+        mut carried_held: Vec<Charge>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), PgError> {
+        let PendingBound {
+            portal,
+            values,
+            bytes,
+            portal_charge,
+        } = pending;
+        if self.block != Block::None {
+            if carried_held.is_empty() {
+                let extra_bytes = if portal_charge.is_some() {
+                    bytes
+                } else {
+                    std::mem::size_of::<Portal>()
+                        .saturating_add(portal.len())
+                        .saturating_add(bytes)
+                };
+                if let Some(charge) = self.charge(extra_bytes)? {
+                    carried_held.push(charge);
+                }
+            }
+            if let Some(charge) = portal_charge {
+                carried_held.push(charge);
+            }
+            self.portals
+                .insert(portal, Portal::fused_insert(plan, values, carried_held));
+        } else {
+            drop(values);
+            drop(portal);
+            drop(portal_charge);
+            drop(carried_held);
+        }
+        wire::message(out, b'2', |_| {})
+    }
+
+    /// Flushes any buffered homogeneous `INSERT` pipeline via `Connection::bulk_insert_rows`
+    /// (`FkCheckMode::PerRow`), falling back cleanly to sequential replay on error or `RowTaken`.
+    fn flush_fused(&mut self, out: &mut Vec<u8>) -> Result<FlushOutcome, PgError> {
+        let Some(mut batch) = self.fused.take() else {
+            return Ok(FlushOutcome::Done);
+        };
+        if batch.rows.is_empty() {
+            let FusedBatch {
+                plan,
+                bound,
+                held,
+                named_portals,
+                rows,
+                ..
+            } = batch;
+            drop(rows);
+            drop(named_portals);
+            if let Some(pending) = bound {
+                if let Err(error) = self.materialize_pending_bound(plan, pending, held, out) {
+                    self.refused(&error, out)?;
+                    return Ok(FlushOutcome::Refused);
+                }
+            } else {
+                drop(held);
+            }
+            return Ok(FlushOutcome::Done);
+        }
+
+        if let Err(error) = self
+            .ensure_transaction()
+            .and_then(|()| self.take_snapshot())
+        {
+            drop(batch);
+            self.refused(&error, out)?;
+            return Ok(FlushOutcome::Refused);
+        }
+        let Some(conn) = self.conn.as_ref().map(Arc::clone) else {
+            drop(batch);
+            wire::error_response(out, &retired_connection_error())?;
+            return Ok(FlushOutcome::Fatal);
+        };
+        let cols: Vec<&str> = batch.plan.columns.iter().map(String::as_str).collect();
+        let bulk = conn.bulk_insert_rows(
+            &batch.plan.table,
+            Some(&cols),
+            &batch.rows,
+            BulkInsertOpts {
+                fk_check_mode: FkCheckMode::PerRow,
+            },
+        );
+        match bulk {
+            Ok(_) => {
+                for row in batch.rows.drain(..) {
+                    wire::message(out, b'2', |_| {})?;
+                    complete(out, "INSERT 0 1")?;
+                    self.record_fused_portal(row.portal);
+                }
+                let FusedBatch {
+                    plan,
+                    rows,
+                    bound,
+                    named_portals,
+                    held,
+                    ..
+                } = batch;
+                // Free-before-refund: release row allocations before dropping `Budget` charges.
+                drop(rows);
+                drop(named_portals);
+                drop(held);
+                if let Some(pending) = bound
+                    && let Err(error) =
+                        self.materialize_pending_bound(plan, pending, Vec::new(), out)
+                {
+                    self.refused(&error, out)?;
+                    return Ok(FlushOutcome::Refused);
+                }
+                Ok(FlushOutcome::Done)
+            }
+            Err(_) => {
+                // `bulk_insert_rows` rolled back its statement savepoint atomically; replay
+                // sequentially so rows `0..k` emit `2 + C`, row `k` reports its exact error or
+                // lock wait, and trailing rows `k+1..N` are skipped.
+                let FusedBatch {
+                    plan,
+                    rows,
+                    bound,
+                    named_portals,
+                    held,
+                    ..
+                } = batch;
+                drop(named_portals);
+                let replay = Box::new(FusedReplay {
+                    plan,
+                    remaining: VecDeque::from(rows),
+                    front_bind_emitted: false,
+                    bound,
+                    after: DeferredBarrier::None,
+                    held,
+                });
+                match self.replay_fused(replay, None, out)? {
+                    ReplayOutcome::Done(_) => Ok(FlushOutcome::Done),
+                    ReplayOutcome::Refused => Ok(FlushOutcome::Refused),
+                    ReplayOutcome::Waiting {
+                        holder,
+                        replay,
+                        running,
+                    } => Ok(FlushOutcome::Waiting {
+                        holder,
+                        replay,
+                        running,
+                    }),
+                }
+            }
+        }
+    }
+
+    fn replay_fused(
+        &mut self,
+        mut replay: Box<FusedReplay>,
+        mut running: Option<Box<Running>>,
+        out: &mut Vec<u8>,
+    ) -> Result<ReplayOutcome, PgError> {
+        while !replay.remaining.is_empty() {
+            if let Some(in_progress) = running.take() {
+                match self.change(in_progress, out) {
+                    Ok(()) => {
+                        replay.remaining.pop_front();
+                        replay.front_bind_emitted = false;
+                        continue;
+                    }
+                    Err(Stop::Wait { holder, running }) => {
+                        return Ok(ReplayOutcome::Waiting {
+                            holder,
+                            replay,
+                            running,
+                        });
+                    }
+                    Err(Stop::Refused(error)) => {
+                        drop(replay);
+                        self.refused(&error, out)?;
+                        return Ok(ReplayOutcome::Refused);
+                    }
+                    Err(Stop::Copy(_) | Stop::Commit { .. } | Stop::CommitEnd) => {
+                        drop(replay);
+                        self.refused(&internal("unexpected stop during fused replay"), out)?;
+                        return Ok(ReplayOutcome::Refused);
+                    }
+                }
+            }
+            if !replay.front_bind_emitted {
+                wire::message(out, b'2', |_| {})?;
+                let portal = replay
+                    .remaining
+                    .front_mut()
+                    .and_then(|row| row.portal.take());
+                self.record_fused_portal(portal);
+                replay.front_bind_emitted = true;
+            }
+            let values = match replay.remaining.front() {
+                Some(row) => row.values.clone(),
+                None => break,
+            };
+            let ran = (|| -> Result<(), Stop> {
+                self.ensure_transaction()?;
+                self.take_snapshot()?;
+                let stmt = self.begin_fused_change(Rc::clone(&replay.plan), values)?;
+                self.change(stmt, out)
+            })();
+            match ran {
+                Ok(()) => {
+                    replay.remaining.pop_front();
+                    replay.front_bind_emitted = false;
+                }
+                Err(Stop::Wait { holder, running }) => {
+                    return Ok(ReplayOutcome::Waiting {
+                        holder,
+                        replay,
+                        running,
+                    });
+                }
+                Err(Stop::Refused(error)) => {
+                    drop(replay);
+                    self.refused(&error, out)?;
+                    return Ok(ReplayOutcome::Refused);
+                }
+                Err(Stop::Copy(_) | Stop::Commit { .. } | Stop::CommitEnd) => {
+                    drop(replay);
+                    self.refused(&internal("unexpected stop during fused replay"), out)?;
+                    return Ok(ReplayOutcome::Refused);
+                }
+            }
+        }
+        let FusedReplay {
+            plan,
+            remaining,
+            bound,
+            after,
+            held,
+            ..
+        } = *replay;
+        drop(remaining);
+        drop(held);
+        if let Some(pending) = bound
+            && let Err(error) = self.materialize_pending_bound(plan, pending, Vec::new(), out)
+        {
+            drop(after);
+            self.refused(&error, out)?;
+            return Ok(ReplayOutcome::Refused);
+        }
+        Ok(ReplayOutcome::Done(after))
+    }
+
+    fn suspend_fused(
+        &mut self,
+        holder: u64,
+        mut replay: Box<FusedReplay>,
+        running: Option<Box<Running>>,
+        barrier: Result<DeferredBarrier, PgError>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        match barrier {
+            Ok(after) => {
+                replay.after = after;
+                self.stopped = Some(Stopped {
+                    work: Work::FusedReplay(replay),
+                    holder,
+                    running,
+                });
+                Ok(Flow::Waiting)
+            }
+            Err(error) => {
+                if let Some(running) = running {
+                    self.undo(running)?;
+                }
+                drop(replay);
+                self.refused(&error, out)?;
+                Ok(Flow::Refused)
+            }
+        }
+    }
+
+    fn defer_bind(
+        &self,
+        portal: &str,
+        statement: &str,
+        raw: &[u8],
+    ) -> Result<DeferredBarrier, PgError> {
+        let bytes = portal
+            .len()
+            .saturating_add(statement.len())
+            .saturating_add(raw.len());
+        let held = self.charge(bytes)?;
+        Ok(DeferredBarrier::Bind {
+            portal: portal.to_owned(),
+            statement: statement.to_owned(),
+            raw_values: raw.to_vec(),
+            _held: held,
+        })
+    }
+
+    fn finish_deferred_barrier(
+        &mut self,
+        after: DeferredBarrier,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        match after {
+            DeferredBarrier::None => Ok(Flow::Done),
+            DeferredBarrier::Sync => self.finish_sync(out),
+            DeferredBarrier::SimpleQuery { sql, _held } => {
+                let flow = self.run_simple_query_body(&sql, out)?;
+                drop(sql);
+                drop(_held);
+                Ok(flow)
+            }
+            DeferredBarrier::Parse {
+                statement,
+                sql,
+                types,
+                _held,
+            } => {
+                let res = self.parse(&statement, &sql, &types, out);
+                drop(statement);
+                drop(sql);
+                drop(types);
+                drop(_held);
+                self.finish_extended_unit(res, out)
+            }
+            DeferredBarrier::Bind {
+                portal,
+                statement,
+                raw_values,
+                _held,
+            } => {
+                let res = self.bind(&portal, &statement, Values::from_bytes(&raw_values), out);
+                drop(portal);
+                drop(statement);
+                drop(raw_values);
+                drop(_held);
+                self.finish_extended_unit(res, out)
+            }
+            DeferredBarrier::Execute {
+                portal,
+                max_rows,
+                _held,
+            } => {
+                let ran = self.execute(&portal, max_rows, out);
+                let flow = self.executed(&portal, ran, out)?;
+                drop(portal);
+                drop(_held);
+                Ok(flow)
+            }
+            DeferredBarrier::Describe { object, _held } => {
+                let res = self.describe(object.as_ref(), out);
+                drop(object);
+                drop(_held);
+                self.finish_extended_unit(res, out)
+            }
+            DeferredBarrier::Close { object, _held } => {
+                let res = self.close(object.as_ref(), out);
+                drop(object);
+                drop(_held);
+                self.finish_extended_unit(res, out)
+            }
+        }
+    }
+
+    fn finish_extended_unit(
+        &mut self,
+        done: Result<(), PgError>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        match done {
+            Ok(()) => Ok(Flow::Done),
+            Err(error) => {
+                self.refused(&error, out)?;
+                Ok(Flow::Refused)
+            }
+        }
+    }
+
+    fn run_simple_query_body(&mut self, sql: &str, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        // drop_unnamed_stmt (postgres.c:1067), and the transaction of messages no Sync has ended.
+        self.unnamed = None;
+        if self.block == Block::Started {
+            self.start_command()?;
+        }
+        let flow = match gram::parse(sql.as_bytes()) {
+            Ok((tree, statements)) => {
+                if statements.is_empty() {
+                    wire::message(out, b'I', |_| {})?;
+                }
+                let query = Query {
+                    sql: sql.to_owned(),
+                    tree,
+                    statements,
+                    at: 0,
+                };
+                self.run_query(query, None, out)?
+            }
+            Err(refused) => {
+                self.refused(&unparsed(refused), out)?;
+                Flow::Done
+            }
+        };
+        Ok(flow)
+    }
+
+    fn finish_sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        if matches!(self.block, Block::Started | Block::Implicit) {
+            if !self.conn()?.get_auto_commit() && self.committer.is_some() {
+                self.committing = Some(Box::new(Committing {
+                    state: CommitState::Queued,
+                    then: AfterCommit::Sync,
+                }));
+                return self.launch_commit(Flow::Committing, out);
+            }
+            if let Err(error) = self.commit_block() {
+                wire::error_response(out, &error)?;
+            }
+        }
+        Ok(Flow::Done)
+    }
+
+    fn extended_bind(
+        &mut self,
+        portal: &str,
+        statement: &str,
+        values: Values<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let raw = values.into_bytes();
+        let candidate = if self.block == Block::Failed {
+            None
+        } else {
+            self.fetched(statement).ok().and_then(|prepared| {
+                let plan = prepared.fused.as_ref().map(Rc::clone)?;
+                let schema_ok = self.conn_opt().is_some_and(|conn| {
+                    conn.maybe_update_schema();
+                    conn.current_schema().schema_version == plan.schema_version
+                });
+                if schema_ok {
+                    Some((prepared, plan))
+                } else {
+                    None
+                }
+            })
+        };
+
+        let must_flush = match (&self.fused, &candidate) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(batch), Some((prepared, _))) => {
+                batch.bound.is_some()
+                    || !Rc::ptr_eq(&batch.prepared, prepared)
+                    || (!portal.is_empty()
+                        && (self.portals.contains_key(portal)
+                            || batch.named_portals.contains(portal)))
+            }
+        };
+        if must_flush {
+            match self.flush_fused(out)? {
+                FlushOutcome::Done => {}
+                FlushOutcome::Refused => return Ok(Flow::Refused),
+                FlushOutcome::Fatal => return Ok(Flow::Fatal),
+                FlushOutcome::Waiting {
+                    holder,
+                    replay,
+                    running,
+                } => {
+                    let barrier = self.defer_bind(portal, statement, raw);
+                    return self.suspend_fused(holder, replay, running, barrier, out);
+                }
+            }
+        }
+
+        let Some((prepared, plan)) =
+            candidate.filter(|_| portal.is_empty() || !self.portals.contains_key(portal))
+        else {
+            let done = self.bind(portal, statement, Values::from_bytes(raw), out);
+            return self.finish_extended_unit(done, out);
+        };
+
+        let row_values =
+            match self.decode_fused_bind(&prepared, &plan, portal, Values::from_bytes(raw)) {
+                Ok(row) => row,
+                Err(_) => {
+                    // Flush any previously buffered rows FIRST so earlier Executes emit their
+                    // `BindComplete + CommandComplete` (or earlier error) before this Bind fails.
+                    match self.flush_fused(out)? {
+                        FlushOutcome::Done => {
+                            let done = self.bind(portal, statement, Values::from_bytes(raw), out);
+                            return self.finish_extended_unit(done, out);
+                        }
+                        FlushOutcome::Refused => return Ok(Flow::Refused),
+                        FlushOutcome::Fatal => return Ok(Flow::Fatal),
+                        FlushOutcome::Waiting {
+                            holder,
+                            replay,
+                            running,
+                        } => {
+                            let barrier = self.defer_bind(portal, statement, raw);
+                            return self.suspend_fused(holder, replay, running, barrier, out);
+                        }
+                    }
+                }
+            };
+
+        let row_size = fused_row_bytes(&row_values);
+        let portal_size = if portal.is_empty() {
+            0
+        } else {
+            std::mem::size_of::<Portal>().saturating_add(portal.len())
+        };
+
+        let mut portal_charge = None;
+        if let Some(mut batch) = self.fused.take() {
+            let reserved = self
+                .reserve_fused_bytes(&mut batch, row_size)
+                .and_then(|()| {
+                    if portal_size > 0 {
+                        self.charge(portal_size)
+                    } else {
+                        Ok(None)
+                    }
+                });
+            match reserved {
+                Ok(p_charge) => {
+                    portal_charge = p_charge;
+                    self.fused = Some(batch);
+                }
+                Err(_) if !batch.rows.is_empty() => {
+                    self.fused = Some(batch);
+                    match self.flush_fused(out)? {
+                        FlushOutcome::Done => {}
+                        FlushOutcome::Refused => return Ok(Flow::Refused),
+                        FlushOutcome::Fatal => return Ok(Flow::Fatal),
+                        FlushOutcome::Waiting {
+                            holder,
+                            replay,
+                            running,
+                        } => {
+                            let barrier = self.defer_bind(portal, statement, raw);
+                            return self.suspend_fused(holder, replay, running, barrier, out);
+                        }
+                    }
+                }
+                Err(_) => {
+                    drop(row_values);
+                    drop(batch);
+                    let done = self.bind(portal, statement, Values::from_bytes(raw), out);
+                    return self.finish_extended_unit(done, out);
+                }
+            }
+        }
+
+        if self.fused.is_none() {
+            let initial = std::mem::size_of::<FusedBatch>().saturating_add(row_size);
+            let Ok(batch_charge) = self.charge(initial) else {
+                drop(row_values);
+                let done = self.bind(portal, statement, Values::from_bytes(raw), out);
+                return self.finish_extended_unit(done, out);
+            };
+            if portal_size > 0 {
+                match self.charge(portal_size) {
+                    Ok(charge) => portal_charge = charge,
+                    Err(_) => {
+                        drop(row_values);
+                        drop(batch_charge);
+                        let done = self.bind(portal, statement, Values::from_bytes(raw), out);
+                        return self.finish_extended_unit(done, out);
+                    }
+                }
+            }
+            self.fused = Some(FusedBatch {
+                prepared,
+                plan,
+                rows: Vec::new(),
+                bound: None,
+                named_portals: BTreeSet::new(),
+                bytes: initial,
+                charged: initial,
+                held: batch_charge.into_iter().collect(),
+            });
+        }
+
+        if let Err(error) = self.start_command().and_then(|()| self.take_snapshot()) {
+            drop(row_values);
+            drop(portal_charge);
+            self.refused(&error, out)?;
+            return Ok(Flow::Refused);
+        }
+        if portal.is_empty() {
+            self.portals.remove("");
+        }
+        if let Some(batch) = self.fused.as_mut() {
+            batch.bound = Some(PendingBound {
+                portal: portal.to_owned(),
+                values: row_values,
+                bytes: row_size,
+                portal_charge,
+            });
+        }
+        Ok(Flow::Done)
+    }
+
+    fn extended_execute(
+        &mut self,
+        portal: &str,
+        max_rows: i32,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        if max_rows == 0
+            && self.block != Block::Failed
+            && self.fused.as_ref().is_some_and(|batch| {
+                batch
+                    .bound
+                    .as_ref()
+                    .is_some_and(|pending| pending.portal == portal)
+            })
+        {
+            if let Err(error) = self.start_command() {
+                self.refused(&error, out)?;
+                return Ok(Flow::Refused);
+            }
+            if let Some(batch) = self.fused.as_mut()
+                && let Some(pending) = batch.bound.take()
+            {
+                let row_portal = if pending.portal.is_empty() {
+                    None
+                } else {
+                    batch.named_portals.insert(pending.portal.clone());
+                    Some((pending.portal, pending.portal_charge))
+                };
+                batch.rows.push(FusedRow {
+                    values: pending.values,
+                    portal: row_portal,
+                });
+                self.pipelining = true;
+                return Ok(Flow::Done);
+            }
+        }
+        match self.flush_fused(out)? {
+            FlushOutcome::Done => {}
+            FlushOutcome::Refused => return Ok(Flow::Refused),
+            FlushOutcome::Fatal => return Ok(Flow::Fatal),
+            FlushOutcome::Waiting {
+                holder,
+                replay,
+                running,
+            } => {
+                let barrier = self
+                    .charge(portal.len())
+                    .map(|_held| DeferredBarrier::Execute {
+                        portal: portal.to_owned(),
+                        max_rows,
+                        _held,
+                    });
+                return self.suspend_fused(holder, replay, running, barrier, out);
+            }
+        }
+        let ran = self.execute(portal, max_rows, out);
+        let flow = self.executed(portal, ran, out)?;
+        self.launch_commit(flow, out)
+    }
+}
+
+enum ReplayOutcome {
+    Done(DeferredBarrier),
+    Refused,
+    Waiting {
+        holder: u64,
+        replay: Box<FusedReplay>,
+        running: Option<Box<Running>>,
+    },
 }
 
 /// A client that goes away mid-transaction leaves none of its writes (`AbortOutOfAnyTransaction` as a
 /// backend exits, REL_19_0 src/backend/access/transam/xact.c).
 impl Drop for Executor {
     fn drop(&mut self) {
+        self.fused = None;
         if let Some(committing) = self.committing.take() {
             // While a commit is in flight on a worker thread, the worker owns `conn` until its
             // commit (and rollback on error) completes; dropping `committing` marks the slot
@@ -1957,29 +2878,25 @@ impl Statements for Executor {
             wire::error_response(out, &retired_connection_error())?;
             return Ok(Flow::Fatal);
         }
-        // drop_unnamed_stmt (postgres.c:1067), and the transaction of messages no Sync has ended.
-        self.unnamed = None;
-        if self.block == Block::Started {
-            self.start_command()?;
+        match self.flush_fused(out)? {
+            FlushOutcome::Done => {}
+            FlushOutcome::Refused => return Ok(Flow::Refused),
+            FlushOutcome::Fatal => return Ok(Flow::Fatal),
+            FlushOutcome::Waiting {
+                holder,
+                replay,
+                running,
+            } => {
+                let barrier = self
+                    .charge(sql.len())
+                    .map(|_held| DeferredBarrier::SimpleQuery {
+                        sql: sql.to_owned(),
+                        _held,
+                    });
+                return self.suspend_fused(holder, replay, running, barrier, out);
+            }
         }
-        let flow = match gram::parse(sql.as_bytes()) {
-            Ok((tree, statements)) => {
-                if statements.is_empty() {
-                    wire::message(out, b'I', |_| {})?;
-                }
-                let query = Query {
-                    sql: sql.to_owned(),
-                    tree,
-                    statements,
-                    at: 0,
-                };
-                self.run_query(query, None, out)?
-            }
-            Err(refused) => {
-                self.refused(&unparsed(refused), out)?;
-                Flow::Done
-            }
-        };
+        let flow = self.run_simple_query_body(sql, out)?;
         self.launch_commit(flow, out)
     }
 
@@ -1988,31 +2905,116 @@ impl Statements for Executor {
             wire::error_response(out, &retired_connection_error())?;
             return Ok(Flow::Fatal);
         }
-        let done = match message {
-            Message::Execute { portal, max_rows } => {
-                let ran = self.execute(portal, max_rows, out);
-                let flow = self.executed(portal, ran, out)?;
-                return self.launch_commit(flow, out);
-            }
-            Message::Parse {
-                statement,
-                sql,
-                types,
-            } => self.parse(statement, sql, &types, out),
+        match message {
             Message::Bind {
                 portal,
                 statement,
                 values,
-            } => self.bind(portal, statement, values, out),
-            Message::Describe(object) => self.describe(object, out),
-            Message::Close(object) => self.close(object, out),
-        };
-        match done {
-            Ok(()) => Ok(Flow::Done),
-            Err(error) => {
-                self.refused(&error, out)?;
-                Ok(Flow::Refused)
+            } => self.extended_bind(portal, statement, values, out),
+            Message::Execute { portal, max_rows } => self.extended_execute(portal, max_rows, out),
+            Message::Parse {
+                statement,
+                sql,
+                types,
+            } => {
+                match self.flush_fused(out)? {
+                    FlushOutcome::Done => {}
+                    FlushOutcome::Refused => return Ok(Flow::Refused),
+                    FlushOutcome::Fatal => return Ok(Flow::Fatal),
+                    FlushOutcome::Waiting {
+                        holder,
+                        replay,
+                        running,
+                    } => {
+                        let bytes = statement
+                            .len()
+                            .saturating_add(sql.len())
+                            .saturating_add(std::mem::size_of_val(types.as_slice()));
+                        let barrier = self.charge(bytes).map(|_held| DeferredBarrier::Parse {
+                            statement: statement.to_owned(),
+                            sql: sql.to_owned(),
+                            types,
+                            _held,
+                        });
+                        return self.suspend_fused(holder, replay, running, barrier, out);
+                    }
+                }
+                let done = self.parse(statement, sql, &types, out);
+                self.finish_extended_unit(done, out)
             }
+            Message::Describe(object) => {
+                match self.flush_fused(out)? {
+                    FlushOutcome::Done => {}
+                    FlushOutcome::Refused => return Ok(Flow::Refused),
+                    FlushOutcome::Fatal => return Ok(Flow::Fatal),
+                    FlushOutcome::Waiting {
+                        holder,
+                        replay,
+                        running,
+                    } => {
+                        let (owned, bytes) = match object {
+                            Object::Statement(name) => {
+                                (OwnedObject::Statement(name.to_owned()), name.len())
+                            }
+                            Object::Portal(name) => {
+                                (OwnedObject::Portal(name.to_owned()), name.len())
+                            }
+                        };
+                        let barrier = self.charge(bytes).map(|_held| DeferredBarrier::Describe {
+                            object: owned,
+                            _held,
+                        });
+                        return self.suspend_fused(holder, replay, running, barrier, out);
+                    }
+                }
+                let done = self.describe(object, out);
+                self.finish_extended_unit(done, out)
+            }
+            Message::Close(object) => {
+                match self.flush_fused(out)? {
+                    FlushOutcome::Done => {}
+                    FlushOutcome::Refused => return Ok(Flow::Refused),
+                    FlushOutcome::Fatal => return Ok(Flow::Fatal),
+                    FlushOutcome::Waiting {
+                        holder,
+                        replay,
+                        running,
+                    } => {
+                        let (owned, bytes) = match object {
+                            Object::Statement(name) => {
+                                (OwnedObject::Statement(name.to_owned()), name.len())
+                            }
+                            Object::Portal(name) => {
+                                (OwnedObject::Portal(name.to_owned()), name.len())
+                            }
+                        };
+                        let barrier = self.charge(bytes).map(|_held| DeferredBarrier::Close {
+                            object: owned,
+                            _held,
+                        });
+                        return self.suspend_fused(holder, replay, running, barrier, out);
+                    }
+                }
+                let done = self.close(object, out);
+                self.finish_extended_unit(done, out)
+            }
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        if self.conn.is_none() {
+            wire::error_response(out, &retired_connection_error())?;
+            return Ok(Flow::Fatal);
+        }
+        match self.flush_fused(out)? {
+            FlushOutcome::Done => Ok(Flow::Done),
+            FlushOutcome::Refused => Ok(Flow::Refused),
+            FlushOutcome::Fatal => Ok(Flow::Fatal),
+            FlushOutcome::Waiting {
+                holder,
+                replay,
+                running,
+            } => self.suspend_fused(holder, replay, running, Ok(DeferredBarrier::None), out),
         }
     }
 
@@ -2021,19 +3023,16 @@ impl Statements for Executor {
             wire::error_response(out, &retired_connection_error())?;
             return Ok(Flow::Fatal);
         }
-        if matches!(self.block, Block::Started | Block::Implicit) {
-            if !self.conn()?.get_auto_commit() && self.committer.is_some() {
-                self.committing = Some(Box::new(Committing {
-                    state: CommitState::Queued,
-                    then: AfterCommit::Sync,
-                }));
-                return self.launch_commit(Flow::Committing, out);
-            }
-            if let Err(error) = self.commit_block() {
-                wire::error_response(out, &error)?;
-            }
+        match self.flush_fused(out)? {
+            FlushOutcome::Done => self.finish_sync(out),
+            FlushOutcome::Refused => Ok(Flow::Done),
+            FlushOutcome::Fatal => Ok(Flow::Fatal),
+            FlushOutcome::Waiting {
+                holder,
+                replay,
+                running,
+            } => self.suspend_fused(holder, replay, running, Ok(DeferredBarrier::Sync), out),
         }
-        Ok(Flow::Done)
     }
 
     fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
@@ -2157,11 +3156,12 @@ impl Statements for Executor {
             if let Some(running) = running {
                 self.undo(running)?;
             }
-            self.refused(&error, out)?;
-            return Ok(match work {
+            let flow = match work {
                 Work::Query(_) => Flow::Done,
-                Work::Execute(_) => Flow::Refused,
-            });
+                Work::Execute(_) | Work::FusedReplay(_) => Flow::Refused,
+            };
+            self.refused(&error, out)?;
+            return Ok(flow);
         }
         let flow = match work {
             Work::Query(query) => self.run_query(query, running, out)?,
@@ -2175,6 +3175,22 @@ impl Statements for Executor {
                 }
                 self.executed(&name, ran, out)?
             }
+            Work::FusedReplay(replay) => match self.replay_fused(replay, running, out)? {
+                ReplayOutcome::Done(after) => self.finish_deferred_barrier(after, out)?,
+                ReplayOutcome::Refused => return Ok(Flow::Refused),
+                ReplayOutcome::Waiting {
+                    holder,
+                    replay,
+                    running,
+                } => {
+                    self.stopped = Some(Stopped {
+                        work: Work::FusedReplay(replay),
+                        holder,
+                        running,
+                    });
+                    return Ok(Flow::Waiting);
+                }
+            },
         };
         self.launch_commit(flow, out)
     }
@@ -2361,7 +3377,7 @@ pub(super) fn engine(error: LimboError) -> PgError {
         }
         LimboError::Constraint(message) => constraint(message),
         LimboError::ForeignKeyConstraint(message) => {
-            PgError::error(SqlState::new("23000"), message)
+            PgError::error(SqlState::new("23503"), message)
         }
         LimboError::Busy
         | LimboError::BusySnapshot
@@ -2395,6 +3411,12 @@ fn constraint(message: String) -> PgError {
             format!(
                 "null value in column \"{column}\" of relation \"{table}\" violates not-null constraint"
             ),
+        );
+    }
+    if let Some(expr) = message.strip_prefix("CHECK constraint failed: ") {
+        return PgError::error(
+            SqlState::new("23514"),
+            format!("new row violates check constraint \"{expr}\""),
         );
     }
     PgError::error(SqlState::new("23000"), message)

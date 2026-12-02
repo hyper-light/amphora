@@ -143,6 +143,8 @@ enum Origin {
     Query,
     /// Extended Execute (`E`): emits no `ReadyForQuery`; refusal skips to `Sync`.
     Execute,
+    /// Extended Flush (`H`): emits no `ReadyForQuery`; flushes wire output once complete.
+    Flush,
     /// Extended Sync (`S`): emits `ReadyForQuery` and clears `skip_to_sync` once complete.
     Sync,
 }
@@ -210,6 +212,9 @@ pub trait Statements {
     fn copy(&mut self, _message: Copy<'_>, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
         Ok(Flow::Done)
     }
+    /// Flush (`H`): flushes any buffered pipelined work before sending output to the client.
+    /// Returns [`Flow::Refused`] or [`Flow::Waiting`] identically to [`Statements::extended`].
+    fn flush(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError>;
     /// Sync: ends the transaction of the messages before it that no BEGIN made the client's.
     /// Returns [`Flow::Committing`] when the commit is running off the event loop.
     fn sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError>;
@@ -925,33 +930,43 @@ impl Session {
             }
             Flow::CopyIn => {
                 *activity = Activity::CopyIn {
-                    extended: origin == Origin::Execute,
+                    extended: origin != Origin::Query,
                 };
                 Ok(Next::Continue)
             }
             Flow::Done => {
                 *activity = Activity::Idle;
                 match origin {
-                    Origin::Query => ready_for_query(out, self.tx_status())?,
-                    Origin::Execute => {}
+                    Origin::Query => {
+                        ready_for_query(out, self.tx_status())?;
+                        Ok(Next::Continue)
+                    }
+                    Origin::Execute => Ok(Next::Continue),
+                    Origin::Flush => Ok(Next::Flush),
                     Origin::Sync => {
                         ready_for_query(out, self.tx_status())?;
                         *skip = false;
+                        Ok(Next::Continue)
                     }
                 }
-                Ok(Next::Continue)
             }
             Flow::Refused => {
                 *activity = Activity::Idle;
                 match origin {
-                    Origin::Query => ready_for_query(out, self.tx_status())?,
-                    Origin::Execute => *skip = true,
+                    Origin::Query | Origin::Execute => {
+                        *skip = true;
+                        Ok(Next::Continue)
+                    }
+                    Origin::Flush => {
+                        *skip = true;
+                        Ok(Next::Flush)
+                    }
                     Origin::Sync => {
                         ready_for_query(out, self.tx_status())?;
                         *skip = false;
+                        Ok(Next::Continue)
                     }
                 }
-                Ok(Next::Continue)
             }
             Flow::Fatal => {
                 *activity = Activity::Idle;
@@ -960,9 +975,37 @@ impl Session {
         }
     }
 
-    fn ready(
+    /// Flushes any buffered pipelined work before answering a malformed frame or legacy
+    /// FunctionCall. Returns `Err(Step { consumed: 0, next })` when flushing fails, suspends, or
+    /// closes the connection, leaving the incoming frame unconsumed for `skip_to_sync` or `resume`.
+    fn flush_before_barrier(
         &mut self,
         startup: Startup,
+        skip: &mut bool,
+        next_activity: &mut Activity,
+        out: &mut Vec<u8>,
+    ) -> Result<Result<Startup, Step>, PgError> {
+        let Some(statements) = &mut self.statements else {
+            return Ok(Ok(startup));
+        };
+        let flow = statements.flush(out)?;
+        if flow == Flow::Done {
+            return Ok(Ok(startup));
+        }
+        let next = self.settle(Origin::Execute, flow, skip, next_activity, out)?;
+        if next != Next::Close {
+            self.phase = Phase::Ready {
+                startup,
+                skip_to_sync: *skip,
+                activity: *next_activity,
+            };
+        }
+        Ok(Err(Step { consumed: 0, next }))
+    }
+
+    fn ready(
+        &mut self,
+        mut startup: Startup,
         skip_to_sync: bool,
         activity: Activity,
         input: &[u8],
@@ -1030,63 +1073,118 @@ impl Session {
                     Ok(sql) => sql,
                     Err(error) => return fatal(out, len, &error),
                 };
-                let flow = match (text(sql), &mut self.statements) {
-                    (Ok(sql), Some(statements)) => statements.simple_query(sql, out)?,
-                    (Err(error), Some(statements)) => {
-                        statements.refuse(&error, out)?;
-                        Flow::Done
-                    }
-                    (Ok(sql), None) => {
-                        match empty_query(sql.as_bytes()) {
-                            Ok(true) => wire::message(out, b'I', |_| {})?,
-                            Ok(false) => wire::error_response(out, &not_yet())?,
-                            Err(error) => wire::error_response(out, &error)?,
+                let flow = match text(sql) {
+                    Ok(sql) => match &mut self.statements {
+                        Some(statements) => statements.simple_query(sql, out)?,
+                        None => {
+                            match empty_query(sql.as_bytes()) {
+                                Ok(true) => wire::message(out, b'I', |_| {})?,
+                                Ok(false) => wire::error_response(out, &not_yet())?,
+                                Err(error) => wire::error_response(out, &error)?,
+                            }
+                            Flow::Done
                         }
-                        Flow::Done
-                    }
-                    (Err(error), None) => {
-                        wire::error_response(out, &error)?;
+                    },
+                    Err(error) => {
+                        startup = match self.flush_before_barrier(
+                            startup,
+                            &mut skip,
+                            &mut next_activity,
+                            out,
+                        )? {
+                            Ok(startup) => startup,
+                            Err(step) => return Ok(step),
+                        };
+                        match &mut self.statements {
+                            Some(statements) => statements.refuse(&error, out)?,
+                            None => wire::error_response(out, &error)?,
+                        }
                         Flow::Done
                     }
                 };
                 next = self.settle(Origin::Query, flow, &mut skip, &mut next_activity, out)?;
             }
             b'F' => {
+                startup =
+                    match self.flush_before_barrier(startup, &mut skip, &mut next_activity, out)? {
+                        Ok(startup) => startup,
+                        Err(step) => return Ok(step),
+                    };
                 wire::error_response(out, &not_yet())?;
                 ready_for_query(out, self.tx_status())?;
             }
             b'P' | b'B' | b'D' | b'E' | b'C' => {
-                let flow = match (Message::read(tag, body), &mut self.statements) {
-                    (Ok(message), Some(statements)) => statements.extended(message, out)?,
-                    (Err(error), Some(statements)) => {
-                        statements.refuse(&error, out)?;
-                        Flow::Refused
-                    }
-                    (_, None) => {
-                        wire::error_response(out, &not_yet())?;
+                let flow = match Message::read(tag, body) {
+                    Ok(message) => match &mut self.statements {
+                        Some(statements) => statements.extended(message, out)?,
+                        None => {
+                            wire::error_response(out, &not_yet())?;
+                            Flow::Refused
+                        }
+                    },
+                    Err(error) => {
+                        startup = match self.flush_before_barrier(
+                            startup,
+                            &mut skip,
+                            &mut next_activity,
+                            out,
+                        )? {
+                            Ok(startup) => startup,
+                            Err(step) => return Ok(step),
+                        };
+                        match &mut self.statements {
+                            Some(statements) => statements.refuse(&error, out)?,
+                            None => wire::error_response(out, &not_yet())?,
+                        }
                         Flow::Refused
                     }
                 };
                 next = self.settle(Origin::Execute, flow, &mut skip, &mut next_activity, out)?;
             }
             b'S' => {
-                let flow = match (Reader::new(body).end(), &mut self.statements) {
-                    (Ok(()), Some(statements)) => statements.sync(out)?,
-                    (Err(error), Some(statements)) => {
-                        statements.refuse(&error.of_statement(), out)?;
-                        Flow::Done
-                    }
-                    (Ok(()), None) => Flow::Done,
-                    (Err(error), None) => {
-                        wire::error_response(out, &error.of_statement())?;
+                let flow = match Reader::new(body).end() {
+                    Ok(()) => match &mut self.statements {
+                        Some(statements) => statements.sync(out)?,
+                        None => Flow::Done,
+                    },
+                    Err(error) => {
+                        startup = match self.flush_before_barrier(
+                            startup,
+                            &mut skip,
+                            &mut next_activity,
+                            out,
+                        )? {
+                            Ok(startup) => startup,
+                            Err(step) => return Ok(step),
+                        };
+                        let error = error.of_statement();
+                        match &mut self.statements {
+                            Some(statements) => statements.refuse(&error, out)?,
+                            None => wire::error_response(out, &error)?,
+                        }
                         Flow::Done
                     }
                 };
                 next = self.settle(Origin::Sync, flow, &mut skip, &mut next_activity, out)?;
             }
             b'H' => match Reader::new(body).end() {
-                Ok(()) => next = Next::Flush,
+                Ok(()) => {
+                    let flow = match &mut self.statements {
+                        Some(statements) => statements.flush(out)?,
+                        None => Flow::Done,
+                    };
+                    next = self.settle(Origin::Flush, flow, &mut skip, &mut next_activity, out)?;
+                }
                 Err(error) => {
+                    startup = match self.flush_before_barrier(
+                        startup,
+                        &mut skip,
+                        &mut next_activity,
+                        out,
+                    )? {
+                        Ok(startup) => startup,
+                        Err(step) => return Ok(step),
+                    };
                     let error = error.of_statement();
                     match &mut self.statements {
                         Some(statements) => statements.refuse(&error, out)?,
@@ -1398,11 +1496,14 @@ mod tests {
         status: TxStatus,
         next_query: Flow,
         next_extended: Flow,
+        next_flush: Flow,
         next_sync: Flow,
         next_copy: Flow,
         next_resume: Flow,
         next_finish_commit: Flow,
         commit_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        flush_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        extended_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         deadlock_calls: usize,
         lock_timeout_calls: usize,
     }
@@ -1413,11 +1514,14 @@ mod tests {
                 status: TxStatus::Idle,
                 next_query: Flow::Done,
                 next_extended: Flow::Done,
+                next_flush: Flow::Done,
                 next_sync: Flow::Done,
                 next_copy: Flow::Done,
                 next_resume: Flow::Done,
                 next_finish_commit: Flow::Done,
                 commit_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                flush_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                extended_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 deadlock_calls: 0,
                 lock_timeout_calls: 0,
             }
@@ -1481,11 +1585,22 @@ mod tests {
         }
 
         fn extended(&mut self, _message: Message<'_>, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
+            self.extended_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.next_extended)
         }
 
         fn copy(&mut self, _message: Copy<'_>, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
             Ok(self.next_copy)
+        }
+
+        fn flush(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+            self.flush_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.next_flush == Flow::Done {
+                wire::message(out, b'C', |buf| wire::put_cstr(buf, b"INSERT 0 1"))?;
+            }
+            Ok(self.next_flush)
         }
 
         fn sync(&mut self, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
@@ -1655,5 +1770,79 @@ mod tests {
         assert_eq!(noop.next, Next::Continue);
         assert!(session.startup().is_some());
         assert!(session.wait_limits().is_some());
+    }
+
+    #[test]
+    fn flush_invokes_statements_flush_and_preserves_waiting_and_skip_to_sync() {
+        let flush_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let extended_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut session = ready_session(StubStatements {
+            next_flush: Flow::Done,
+            flush_calls: std::sync::Arc::clone(&flush_calls),
+            extended_calls: std::sync::Arc::clone(&extended_calls),
+            ..StubStatements::default()
+        });
+        let mut out = Vec::new();
+        let flush = frame(b'H', b"");
+        let step = session.step(&flush, &StubRoles, &mut out).unwrap();
+        assert_eq!(step.consumed, flush.len());
+        assert_eq!(step.next, Next::Flush);
+        assert_eq!(flush_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            out[0], b'C',
+            "Flush must emit flushed frames before returning Next::Flush"
+        );
+
+        // Flush returning Flow::Refused sets skip_to_sync, skips trailing messages (including
+        // another Flush) until Sync, and returns Next::Flush so the client receives the error.
+        let flush_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let extended_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut session = ready_session(StubStatements {
+            next_flush: Flow::Refused,
+            flush_calls: std::sync::Arc::clone(&flush_calls),
+            extended_calls: std::sync::Arc::clone(&extended_calls),
+            ..StubStatements::default()
+        });
+        out.clear();
+        let step = session.step(&flush, &StubRoles, &mut out).unwrap();
+        assert_eq!(step.consumed, flush.len());
+        assert_eq!(step.next, Next::Flush);
+        assert_eq!(flush_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Subsequent Execute and Flush must be skipped while skip_to_sync is active.
+        let exec = frame(b'E', &[0, 0, 0, 0, 0]);
+        assert_eq!(
+            session.step(&exec, &StubRoles, &mut out).unwrap().next,
+            Next::Continue
+        );
+        assert_eq!(
+            session.step(&flush, &StubRoles, &mut out).unwrap().next,
+            Next::Continue
+        );
+        assert_eq!(extended_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(flush_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Sync clears skip_to_sync and emits ReadyForQuery.
+        let sync = frame(b'S', b"");
+        assert_eq!(
+            session.step(&sync, &StubRoles, &mut out).unwrap().next,
+            Next::Continue
+        );
+        assert_eq!(&out[out.len() - 6..], b"Z\x00\x00\x00\x05I");
+
+        // Flush returning Flow::Waiting suspends in Wait and emits Next::Flush upon resume.
+        let mut session = ready_session(StubStatements {
+            next_flush: Flow::Waiting,
+            next_resume: Flow::Done,
+            ..StubStatements::default()
+        });
+        out.clear();
+        let step = session.step(&flush, &StubRoles, &mut out).unwrap();
+        assert_eq!(step.consumed, flush.len());
+        assert_eq!(step.next, Next::Wait);
+        assert!(session.wait_limits().is_some());
+        let resumed = session.resume(&mut out).unwrap();
+        assert_eq!(resumed.consumed, 0);
+        assert_eq!(resumed.next, Next::Flush);
     }
 }

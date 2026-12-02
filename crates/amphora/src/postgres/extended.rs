@@ -112,6 +112,18 @@ impl<'a> Message<'a> {
 pub struct Values<'a>(Reader<'a>);
 
 impl<'a> Values<'a> {
+    /// Creates a `Values` reader over raw Bind parameter and result-format bytes.
+    #[must_use]
+    pub fn from_bytes(bytes: &'a [u8]) -> Self {
+        Self(Reader::new(bytes))
+    }
+
+    /// Consumes and returns the remaining unread bytes of this Bind message.
+    #[must_use]
+    pub fn into_bytes(mut self) -> &'a [u8] {
+        self.0.rest()
+    }
+
     fn string(&mut self) -> Result<&'a str, PgError> {
         text(self.0.cstr().map_err(PgError::of_statement)?)
     }

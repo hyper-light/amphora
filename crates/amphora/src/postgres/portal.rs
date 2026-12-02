@@ -9,9 +9,12 @@
 
 use std::rc::Rc;
 
+use amphora_engine::dialect::postgres::to_engine;
 use amphora_engine::{LimboError, Statement, StepResult, Value as Stored};
 use amphora_pg_analysis::stmt::Command;
-use amphora_pg_analysis::{Field, Lowered, Value, analyze, binary, fields, input, lower};
+use amphora_pg_analysis::{
+    ExprKind, Field, Lowered, Query, Value, analyze, binary, fields, input, lower,
+};
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::gram;
 use amphora_pg_parser::tree::{Node, NodeId, TransactionStmtKind, Tree};
@@ -20,6 +23,72 @@ use super::execute::{Block, Executor, Stop, aborted, complete, engine, refusal, 
 use super::extended::{Formats, Object, Values, text};
 use super::wire::{self, PgError, SqlState};
 use crate::memory::Charge;
+
+/// Value source for one target column inside an eligible homogeneous `INSERT` pipeline.
+pub(super) enum FusedCell {
+    /// Zero-based index into `Prepared::params`.
+    Param(usize),
+    /// Pre-converted constant value (including `Stored::Null`).
+    Const(Stored),
+}
+
+/// Pre-analyzed metadata for a plain single-row `INSERT INTO <table> (<cols>) VALUES (...)`
+/// eligible for PG v3 pipeline fusion onto `Connection::bulk_insert_rows`.
+pub(super) struct FusedInsertPlan {
+    pub(super) table: String,
+    pub(super) columns: Vec<String>,
+    pub(super) cells: Vec<(u32, FusedCell)>,
+    pub(super) insert_sql: String,
+    pub(super) schema_version: u32,
+}
+
+impl FusedInsertPlan {
+    pub(super) fn build_row(&self, params: &[Option<Value>]) -> Result<Vec<Stored>, LimboError> {
+        let mut row = Vec::with_capacity(self.cells.len());
+        for (type_oid, cell) in &self.cells {
+            let stored = match cell {
+                FusedCell::Const(val) => val.clone(),
+                FusedCell::Param(idx) => match params.get(*idx) {
+                    Some(Some(val)) => to_engine(*type_oid, val)?,
+                    Some(None) => Stored::Null,
+                    None => {
+                        return Err(LimboError::InternalError(
+                            "fused insert parameter index out of bounds".to_owned(),
+                        ));
+                    }
+                },
+            };
+            row.push(stored);
+        }
+        Ok(row)
+    }
+
+    fn held_bytes(&self) -> usize {
+        let cols_bytes = self
+            .columns
+            .iter()
+            .map(|c| std::mem::size_of::<String>().saturating_add(c.len()))
+            .fold(0, usize::saturating_add);
+        let cells_bytes = self
+            .cells
+            .iter()
+            .map(|(_, cell)| {
+                let extra = match cell {
+                    FusedCell::Param(_) => 0,
+                    FusedCell::Const(Stored::Text(t)) => t.as_str().len(),
+                    FusedCell::Const(Stored::Blob(b)) => b.len(),
+                    FusedCell::Const(Stored::Null | Stored::Numeric(_)) => 0,
+                };
+                std::mem::size_of::<(u32, FusedCell)>().saturating_add(extra)
+            })
+            .fold(0, usize::saturating_add);
+        std::mem::size_of::<Self>()
+            .saturating_add(self.table.len())
+            .saturating_add(self.insert_sql.len())
+            .saturating_add(cols_bytes)
+            .saturating_add(cells_bytes)
+    }
+}
 
 /// A prepared statement (`CachedPlanSource`).
 pub(super) struct Prepared {
@@ -32,6 +101,8 @@ pub(super) struct Prepared {
     params: Vec<u32>,
     /// Its result's columns: none where it gives no rows.
     fields: Option<Vec<Field>>,
+    /// Eligible plain single-row `INSERT` plan for pipeline fusion, if any.
+    pub(super) fused: Option<Rc<FusedInsertPlan>>,
     _held: Option<Charge>,
 }
 
@@ -52,7 +123,7 @@ pub(super) struct Portal {
     fields: Option<Vec<Field>>,
     formats: Formats,
     run: Run,
-    _held: Option<Charge>,
+    _held: Vec<Charge>,
 }
 
 /// What an Execute of a portal does.
@@ -67,6 +138,11 @@ enum Run {
     },
     Show(String),
     Change(Command, Lowered),
+    /// Materialized single-row fused `INSERT` portal (e.g., bound before a `Flush`/`Describe`).
+    FusedInsert {
+        plan: Rc<FusedInsertPlan>,
+        values: Vec<Stored>,
+    },
     /// Refuses what the planner leaves to the statement's run ([`amphora_pg_analysis::Error::runs`]).
     Refused(PgError),
     Utility(Rc<Prepared>),
@@ -82,12 +158,37 @@ enum Tag {
 
 impl Portal {
     /// One being bound (`PORTAL_NEW`), or whose transaction failed.
-    fn undefined() -> Self {
+    pub(super) fn undefined() -> Self {
         Self {
             fields: None,
             formats: Formats::default(),
             run: Run::Done,
-            _held: None,
+            _held: Vec::new(),
+        }
+    }
+
+    /// A completed fused `INSERT` portal (`PORTAL_DONE`) retaining its name charge until close or
+    /// transaction end.
+    pub(super) fn done_with_charge(charge: Option<Charge>) -> Self {
+        Self {
+            fields: None,
+            formats: Formats::default(),
+            run: Run::Done,
+            _held: charge.into_iter().collect(),
+        }
+    }
+
+    /// A materialized fused `INSERT` portal ready to execute via normal `Execute`.
+    pub(super) fn fused_insert(
+        plan: Rc<FusedInsertPlan>,
+        values: Vec<Stored>,
+        held: Vec<Charge>,
+    ) -> Self {
+        Self {
+            fields: None,
+            formats: Formats::default(),
+            run: Run::FusedInsert { plan, values },
+            _held: held,
         }
     }
 
@@ -99,7 +200,7 @@ impl Portal {
     /// Its transaction failed (`AtAbort_Portals`): its rows go, its columns stay.
     pub(super) fn fail(&mut self) {
         self.run = Run::Done;
-        self._held = None;
+        self._held.clear();
     }
 }
 
@@ -127,7 +228,7 @@ fn change_bytes(lowered: &Lowered) -> usize {
 }
 
 /// A row's bytes as they are held.
-fn row_bytes(row: &[Stored]) -> usize {
+pub(super) fn stored_row_bytes(row: &[Stored]) -> usize {
     row.iter()
         .map(|value| {
             let text = match value {
@@ -138,6 +239,26 @@ fn row_bytes(row: &[Stored]) -> usize {
             std::mem::size_of::<Stored>().saturating_add(text)
         })
         .fold(0, usize::saturating_add)
+}
+
+/// Scalar PG types whose bound values convert 1:1 into engine storage values without extra
+/// coercion functions or typmod truncation.
+fn is_direct_storable_type(oid: u32) -> bool {
+    matches!(
+        oid,
+        type_oid::BOOL
+            | type_oid::CHAR
+            | type_oid::INT4
+            | type_oid::INT8
+            | type_oid::OID
+            | type_oid::REGCLASS
+            | type_oid::TEXT
+            | type_oid::VARCHAR
+            | type_oid::BPCHAR
+            | type_oid::NAME
+            | type_oid::TIMESTAMP
+            | type_oid::TIMESTAMPTZ
+    )
 }
 
 /// A statement's rows to its end, and what refused the next one.
@@ -250,6 +371,7 @@ impl Executor {
         let mut what = What::Empty;
         let mut params = types.to_vec();
         let mut columns = None;
+        let mut fused = None;
         if let Some(id) = statement {
             let node = raw(&tree, id)?;
             what = What::of(node);
@@ -263,6 +385,8 @@ impl Executor {
                         .map_err(|e| refusal(e, sql))?;
                     if query.command == Command::Select {
                         columns = Some(fields(&query).map_err(|e| refusal(e, sql))?);
+                    } else if query.command == Command::Insert {
+                        fused = self.analyze_fused_insert(node, &query).map(Rc::new);
                     }
                     params = query.params;
                 }
@@ -298,6 +422,7 @@ impl Executor {
             tree.bytes(),
             std::mem::size_of_val(params.as_slice()),
             columns.as_deref().map_or(0, field_bytes),
+            fused.as_deref().map_or(0, FusedInsertPlan::held_bytes),
         ];
         let held = self.charge(held.into_iter().fold(0, usize::saturating_add))?;
         Ok(Prepared {
@@ -307,12 +432,105 @@ impl Executor {
             what,
             params,
             fields: columns,
+            fused,
             _held: held,
         })
     }
 
+    /// Fail-closed eligibility analysis at `Parse` time for PG v3 pipeline homogeneous `INSERT`
+    /// fusion onto `Connection::bulk_insert_rows`.
+    fn analyze_fused_insert(&self, node: &Node, query: &Query) -> Option<FusedInsertPlan> {
+        let Node::InsertStmt {
+            on_conflict_clause: None,
+            returning_clause: None,
+            with_clause: None,
+            override_kind: 0,
+            ..
+        } = node
+        else {
+            return None;
+        };
+        if query.command != Command::Insert
+            || query.from.is_some()
+            || query.filter.is_some()
+            || query.targets.is_empty()
+        {
+            return None;
+        }
+        let [table] = query.tables.as_slice() else {
+            return None;
+        };
+        if table.oid == 0 || table.series.is_some() || table.outputs.is_some() {
+            return None;
+        }
+        let relname = self.public_table_name(table.oid)?;
+        let conn = self.conn_opt()?;
+        conn.maybe_update_schema();
+        let schema = conn.current_schema();
+        let _btree = schema.get_btree_table(&relname)?;
+        if schema.get_triggers_for_table(&relname).next().is_some() {
+            return None;
+        }
+        let schema_version = schema.schema_version;
+
+        let mut columns = Vec::with_capacity(query.targets.len());
+        let mut cells = Vec::with_capacity(query.targets.len());
+        for target in &query.targets {
+            if target.junk {
+                return None;
+            }
+            let col = target
+                .attnum
+                .checked_sub(1)
+                .and_then(|i| table.columns.get(i))?;
+            let expr = query.exprs.get(target.expr).ok()?;
+            if expr.type_oid != col.type_oid {
+                return None;
+            }
+            let cell = match &expr.kind {
+                ExprKind::Param(num) => {
+                    if col.typmod >= 0 || !is_direct_storable_type(col.type_oid) {
+                        return None;
+                    }
+                    let idx = usize::try_from(*num).ok()?.checked_sub(1)?;
+                    if query.params.get(idx) != Some(&col.type_oid) {
+                        return None;
+                    }
+                    FusedCell::Param(idx)
+                }
+                ExprKind::Const(opt_val) => {
+                    let stored = match opt_val {
+                        None => Stored::Null,
+                        Some(val) => to_engine(col.type_oid, val).ok()?,
+                    };
+                    FusedCell::Const(stored)
+                }
+                _ => return None,
+            };
+            columns.push(col.name.clone());
+            cells.push((col.type_oid, cell));
+        }
+
+        let quote = |ident: &str| format!("\"{}\"", ident.replace('"', "\"\""));
+        let col_list: Vec<String> = columns.iter().map(|c| quote(c)).collect();
+        let binds: Vec<String> = (1..=columns.len()).map(|n| format!("?{n}")).collect();
+        let insert_sql = format!(
+            "INSERT INTO {} ({}) VALUES ({})",
+            quote(&relname),
+            col_list.join(", "),
+            binds.join(", ")
+        );
+        Some(FusedInsertPlan {
+            table: relname,
+            columns,
+            cells,
+            insert_sql,
+            schema_version,
+        })
+    }
+
     /// `FetchPreparedStatement` (src/backend/commands/prepare.c), and the unnamed statement.
-    fn fetched(&self, name: &str) -> Result<Rc<Prepared>, PgError> {
+    pub(super) fn fetched(&self, name: &str) -> Result<Rc<Prepared>, PgError> {
         let (found, what) = if name.is_empty() {
             let what = "unnamed prepared statement does not exist".to_owned();
             (self.unnamed.as_ref(), what)
@@ -323,6 +541,44 @@ impl Executor {
         found
             .map(Rc::clone)
             .ok_or_else(|| PgError::error(SqlState::UNDEFINED_PREPARED_STATEMENT, what))
+    }
+
+    /// Decodes a `Bind` message's parameters into engine row values without mutating session
+    /// portals or emitting wire output, using the exact same PG 19 decoding as [`Self::bind`].
+    pub(super) fn decode_fused_bind(
+        &self,
+        prepared: &Prepared,
+        plan: &FusedInsertPlan,
+        portal: &str,
+        mut values: Values<'_>,
+    ) -> Result<Vec<Stored>, PgError> {
+        let violation = |text: String| PgError::error(SqlState::PROTOCOL_VIOLATION, text);
+        let formats = values.formats()?;
+        let count = values.count()?;
+        if formats.given() > 1 && formats.given() != count {
+            return Err(violation(format!(
+                "bind message has {} parameter formats but {count} parameters",
+                formats.given()
+            )));
+        }
+        if count != prepared.params.len() {
+            return Err(violation(format!(
+                "bind message supplies {count} parameters, but prepared statement requires {}",
+                prepared.params.len()
+            )));
+        }
+        let mut params = Vec::with_capacity(count);
+        for (at, type_oid) in prepared.params.iter().enumerate() {
+            let number = at.saturating_add(1);
+            let mut shown = None;
+            let value = self
+                .parameter(*type_oid, formats.of(at), number, &mut values, &mut shown)
+                .map_err(|error| error.with_context(parameter_context(portal, number, shown)))?;
+            params.push(value);
+        }
+        let _result_formats = values.formats()?;
+        values.end()?;
+        plan.build_row(&params).map_err(engine)
     }
 
     /// `exec_bind_message`.
@@ -464,7 +720,7 @@ impl Executor {
                         let (rows, refused) = collect(&mut statement);
                         held = rows
                             .iter()
-                            .map(|row| row_bytes(row))
+                            .map(|row| stored_row_bytes(row))
                             .fold(0, usize::saturating_add);
                         Run::Rows {
                             rows: rows.into_iter(),
@@ -490,7 +746,10 @@ impl Executor {
             fields: prepared.fields.clone(),
             formats: Formats::default(),
             run,
-            _held: self.charge(held.into_iter().fold(0, usize::saturating_add))?,
+            _held: self
+                .charge(held.into_iter().fold(0, usize::saturating_add))?
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -604,6 +863,16 @@ impl Executor {
                 if let Err(Stop::Wait { running: None, .. }) = &ran {
                     // Undone: to be run again, whole, once the wait has ended.
                     portal.run = Run::Change(command, lowered);
+                }
+                ran
+            }
+            Run::FusedInsert { plan, values } => {
+                self.ensure_transaction()?;
+                self.take_snapshot()?;
+                let running = self.begin_fused_change(Rc::clone(&plan), values.clone())?;
+                let ran = self.change(running, out);
+                if let Err(Stop::Wait { running: None, .. }) = &ran {
+                    portal.run = Run::FusedInsert { plan, values };
                 }
                 ran
             }
