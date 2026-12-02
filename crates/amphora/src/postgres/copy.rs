@@ -3,11 +3,15 @@
 //! streaming waves, flush through a single wave seam, and finish on CopyDone or CopyFail.
 
 use std::num::NonZero;
+use std::sync::Arc;
 
 use amphora_engine::dialect::postgres::to_engine;
-use amphora_engine::{LimboError, Statement};
+use amphora_engine::schema::{IndexState, allow_user_dml};
+use amphora_engine::{
+    BulkInsertOpts, Connection, FkCheckMode, LimboError, Statement, Value as EngineValue,
+};
+use amphora_engine_parser::ast::ResolveType;
 use amphora_pg_analysis::Value;
-use amphora_pg_analysis::array::Dimension;
 use amphora_pg_analysis::copy::{CopyIn as Spec, Event, Reader, Refused, copy_in};
 use amphora_pg_parser::tree::{NodeId, Tree};
 
@@ -16,12 +20,28 @@ use super::session::{Copy, Flow};
 use super::wire::{self, PgError, SqlState};
 use crate::memory::Charge;
 
+/// One decoded and engine-converted COPY row waiting in the current wave.
+struct BufferedRow {
+    number: u64,
+    values: Vec<EngineValue>,
+}
+
+impl AsRef<[EngineValue]> for BufferedRow {
+    fn as_ref(&self) -> &[EngineValue] {
+        &self.values
+    }
+}
+
 /// A COPY under way.
 pub(super) struct CopyIn {
     spec: Spec,
     reader: Reader,
     insert: Statement,
-    rows: Vec<(u64, Vec<Option<Value>>)>,
+    rows: Vec<BufferedRow>,
+    /// Whether this COPY target is eligible to flush waves through `Connection::bulk_insert_rows`.
+    bulk_eligible: bool,
+    /// Whether the current wave's charges include `bulk_insert_rows`'s transient flat-row copy.
+    wave_bulk_charged: bool,
     wave_bytes: usize,
     wave_charged: usize,
     wave_held: Vec<Charge>,
@@ -39,51 +59,195 @@ pub(super) enum Then {
     Execute,
 }
 
-/// Heap bytes owned by a non-array [`Value`] beyond its enum slot.
-fn scalar_bytes(value: &Value) -> usize {
+/// Heap bytes owned by one [`EngineValue`] beyond its enum slot.
+fn engine_value_bytes(value: &EngineValue) -> usize {
     match value {
-        Value::Text(s) | Value::Numeric(s) | Value::Unknown(s) => s.len(),
-        Value::Bool(_)
-        | Value::Char(_)
-        | Value::Int4(_)
-        | Value::Int8(_)
-        | Value::Oid(_)
-        | Value::Timestamp(_)
-        | Value::Array(_) => 0,
+        EngineValue::Text(text) => text.as_str().len(),
+        EngineValue::Blob(blob) => blob.len(),
+        EngineValue::Null | EngineValue::Numeric(_) => 0,
     }
 }
 
-/// Heap bytes owned by a [`Value`] beyond its enum slot (flat: PostgreSQL array elements are scalars).
-fn value_bytes(value: &Value) -> usize {
-    match value {
-        Value::Array(array) => array
-            .dimensions
-            .len()
-            .saturating_mul(std::mem::size_of::<Dimension>())
-            .saturating_add(
-                array
-                    .elements
-                    .iter()
-                    .map(|el| {
-                        std::mem::size_of::<Option<Value>>()
-                            .saturating_add(el.as_ref().map_or(0, scalar_bytes))
-                    })
-                    .fold(0, usize::saturating_add),
-            ),
-        other => scalar_bytes(other),
+/// Bytes held by one row's cell vector (both in [`BufferedRow::values`] and in
+/// `Connection::bulk_insert_rows`'s transient flat `DirectRows` buffer).
+fn row_cells_bytes(values: &[EngineValue]) -> usize {
+    values
+        .iter()
+        .map(|val| std::mem::size_of::<EngineValue>().saturating_add(engine_value_bytes(val)))
+        .fold(0, usize::saturating_add)
+}
+
+/// Bytes held by one [`BufferedRow`] entry in [`CopyIn::rows`].
+fn buffered_row_bytes(cells_bytes: usize) -> usize {
+    std::mem::size_of::<BufferedRow>().saturating_add(cells_bytes)
+}
+
+fn conflict_is_default_abort(conflict: Option<ResolveType>) -> bool {
+    matches!(conflict, None | Some(ResolveType::Abort))
+}
+
+/// Maps engine execution errors during `COPY FROM STDIN` to exact PostgreSQL 19 SQLSTATEs.
+fn copy_engine_error(relname: &str, error: LimboError) -> PgError {
+    match error {
+        LimboError::Constraint(message) => {
+            if let Some(expr) = message.strip_prefix("CHECK constraint failed: ") {
+                PgError::error(
+                    SqlState::new("23514"),
+                    format!(
+                        "new row for relation \"{relname}\" violates check constraint \"{expr}\""
+                    ),
+                )
+            } else {
+                engine(LimboError::Constraint(message))
+            }
+        }
+        LimboError::ForeignKeyConstraint(_) => PgError::error(
+            SqlState::new("23503"),
+            format!("insert or update on table \"{relname}\" violates foreign key constraint"),
+        ),
+        other => engine(other),
     }
 }
 
-/// Bytes held by one buffered row entry in `CopyIn::rows`.
-fn row_bytes(row: &[Option<Value>]) -> usize {
-    std::mem::size_of::<(u64, Vec<Option<Value>>)>().saturating_add(
-        row.iter()
-            .map(|slot| {
-                std::mem::size_of::<Option<Value>>()
-                    .saturating_add(slot.as_ref().map_or(0, value_bytes))
-            })
-            .fold(0, usize::saturating_add),
-    )
+/// Converts one decoded COPY row in table-column order into engine values in `spec.fields` order.
+fn convert_row(spec: &Spec, row: &[Option<Value>]) -> Result<Vec<EngineValue>, PgError> {
+    let mut converted = Vec::with_capacity(spec.fields.len());
+    for &col_idx in &spec.fields {
+        let column = spec.columns.get(col_idx).ok_or_else(|| {
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "a column of the copied table is missing",
+            )
+        })?;
+        let value = row.get(col_idx).ok_or_else(|| {
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "a column value of the copied row is missing",
+            )
+        })?;
+        let stored = match value {
+            None => EngineValue::Null,
+            Some(value) => to_engine(column.type_oid, value).map_err(engine)?,
+        };
+        converted.push(stored);
+    }
+    Ok(converted)
+}
+
+/// Returns `true` only when `spec` resolves unambiguously to an eligible `public`-schema B-tree
+/// table for `Connection::bulk_insert_rows`'s fast path; otherwise fails closed to `copy_insert`.
+fn is_bulk_eligible(
+    conn: &Arc<Connection>,
+    spec: &Spec,
+    session: &amphora_pg_analysis::Session<'_>,
+) -> bool {
+    if spec.fields.is_empty() || !allow_user_dml(&spec.relname) {
+        return false;
+    }
+    let Some(public_ns) = session.relations.namespace("public") else {
+        return false;
+    };
+    let Some((rel_ns, rel_name)) = session.relations.name(spec.relation) else {
+        return false;
+    };
+    if rel_ns != public_ns || rel_name != spec.relname {
+        return false;
+    }
+
+    let schema = conn.current_schema();
+    if schema.is_materialized_view(&spec.relname) {
+        return false;
+    }
+    let Some(table) = schema.get_table(&spec.relname).and_then(|t| t.btree()) else {
+        return false;
+    };
+    if !table.has_rowid
+        || table.has_autoincrement
+        || table.is_strict
+        || table.has_virtual_columns
+        || !conflict_is_default_abort(table.rowid_alias_conflict_clause)
+        || table
+            .unique_sets
+            .iter()
+            .any(|u| !conflict_is_default_abort(u.conflict_clause))
+        || !schema
+            .get_dependent_materialized_views(&table.name)
+            .is_empty()
+        || schema.get_triggers_for_table(&table.name).next().is_some()
+    {
+        return false;
+    }
+
+    for col in table.columns() {
+        if col.is_generated()
+            || col.dropped()
+            || col.hidden()
+            || col.is_array()
+            || !conflict_is_default_abort(col.notnull_conflict_clause)
+            || schema.get_type_def(&col.ty_str, false).is_some()
+            || schema
+                .resolve_type(&col.ty_str, false)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return false;
+        }
+    }
+
+    let mut supplies_non_null_rowid_alias = false;
+    for &col_idx in &spec.fields {
+        let Some(spec_col) = spec.columns.get(col_idx) else {
+            return false;
+        };
+        let Some((_, table_col)) = table.get_column(&spec_col.name) else {
+            return false;
+        };
+        if table_col.is_rowid_alias()
+            && table.pk_layout.forbids_null_rowid_alias()
+            && table_col.notnull()
+        {
+            supplies_non_null_rowid_alias = true;
+        }
+    }
+
+    let mut has_unique_index = false;
+    for idx in schema.get_indices(&table.name) {
+        if idx.where_clause.is_some()
+            || idx.index_method.is_some()
+            || idx.state != IndexState::Public
+            || !idx.has_rowid
+            || !conflict_is_default_abort(idx.on_conflict)
+            || idx.columns.is_empty()
+            || idx.columns.iter().any(|ic| ic.expr.is_some())
+        {
+            return false;
+        }
+        if idx.unique {
+            has_unique_index = true;
+        }
+    }
+
+    if conn.foreign_keys_enabled() {
+        if schema.any_resolved_fks_referencing(&table.name) {
+            return false;
+        }
+        if table
+            .foreign_keys
+            .iter()
+            .any(|fk| fk.parent_table.eq_ignore_ascii_case(&table.name))
+        {
+            return false;
+        }
+    }
+
+    // Automatic rowids on PostgreSQL versioned storage with a secondary UNIQUE index fail closed
+    // inside `bulk_insert_rows` to multi-row SQL fallback; stay on the prepared `copy.insert`.
+    if !supplies_non_null_rowid_alias && has_unique_index {
+        return false;
+    }
+
+    true
 }
 
 impl Executor {
@@ -200,6 +364,11 @@ impl Executor {
             )
         };
         let insert = self.prepare(&text)?;
+        let bulk_eligible = {
+            let conn = Arc::clone(&insert.get_program().connection);
+            let session = self.analysis(None);
+            is_bulk_eligible(&conn, spec, &session)
+        };
         // ReceiveCopyBegin: overall format byte and per-column format codes (0 = text/csv, 1 = binary).
         let overall = spec.format.wire_format();
         let col_format = i16::from(overall);
@@ -232,6 +401,8 @@ impl Executor {
             reader,
             insert,
             rows: Vec::new(),
+            bulk_eligible,
+            wave_bulk_charged: true,
             wave_bytes: 0,
             wave_charged: 0,
             wave_held: Vec::new(),
@@ -333,10 +504,21 @@ impl Executor {
         }
     }
 
-    /// Reserves `Memory::Budget` room for the next row in the current wave; if full, flushes the
-    /// wave and drops its charges before retrying once.
-    fn reserve_wave(&mut self, copy: &mut CopyIn, row_size: usize) -> Result<(), PgError> {
-        let needed = copy.wave_bytes.saturating_add(row_size);
+    /// Reserves `Memory::Budget` room for the next row in the current wave (including the
+    /// transient flat-row copy `Connection::bulk_insert_rows` allocates when `bulk_eligible`);
+    /// if full, flushes the wave and drops its charges before retrying once.
+    fn reserve_wave(
+        &mut self,
+        copy: &mut CopyIn,
+        buffered_bytes: usize,
+        cells_bytes: usize,
+    ) -> Result<(), PgError> {
+        if !copy.wave_bulk_charged && !copy.rows.is_empty() {
+            self.flush_wave(copy)?;
+        }
+        let bulk_overhead = if copy.bulk_eligible { cells_bytes } else { 0 };
+        let row_total = buffered_bytes.saturating_add(bulk_overhead);
+        let needed = copy.wave_bytes.saturating_add(row_total);
         if needed <= copy.wave_charged {
             copy.wave_bytes = needed;
             return Ok(());
@@ -363,19 +545,31 @@ impl Executor {
         }
         if !copy.rows.is_empty() {
             self.flush_wave(copy)?;
-            if let Some(charge) = self.charge(row_size)? {
-                copy.wave_held.push(charge);
+        }
+        // Re-read `bulk_eligible` after flushing in case the flushed wave fell back permanently.
+        let bulk_overhead = if copy.bulk_eligible { cells_bytes } else { 0 };
+        let row_total = buffered_bytes.saturating_add(bulk_overhead);
+        match self.charge(row_total) {
+            Ok(charge) => {
+                if let Some(charge) = charge {
+                    copy.wave_held.push(charge);
+                }
+                copy.wave_charged = row_total;
+                copy.wave_bytes = row_total;
+                copy.wave_bulk_charged = true;
+                Ok(())
             }
-            copy.wave_charged = row_size;
-            copy.wave_bytes = row_size;
-            return Ok(());
+            Err(_) if bulk_overhead > 0 => {
+                if let Some(charge) = self.charge(buffered_bytes)? {
+                    copy.wave_held.push(charge);
+                }
+                copy.wave_charged = buffered_bytes;
+                copy.wave_bytes = buffered_bytes;
+                copy.wave_bulk_charged = false;
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
-        if let Some(charge) = self.charge(row_size)? {
-            copy.wave_held.push(charge);
-        }
-        copy.wave_charged = row_size;
-        copy.wave_bytes = row_size;
-        Ok(())
     }
 
     /// CopyData: charge input, decode rows into budget-bounded waves, and flush completed waves.
@@ -404,9 +598,24 @@ impl Executor {
                     return self.flush_wave(copy);
                 }
                 Ok(Event::Row { number, values, .. }) => {
-                    let needed = row_bytes(&values);
-                    self.reserve_wave(copy, needed)?;
-                    copy.rows.push((number, values));
+                    let converted = match convert_row(&copy.spec, &values) {
+                        Ok(converted) => converted,
+                        Err(error) => {
+                            drop(values);
+                            if !copy.rows.is_empty() {
+                                self.flush_wave(copy)?;
+                            }
+                            return Err(error.with_context(copy.spec.at_line(number)));
+                        }
+                    };
+                    drop(values);
+                    let cells = row_cells_bytes(&converted);
+                    let buffered = buffered_row_bytes(cells);
+                    self.reserve_wave(copy, buffered, cells)?;
+                    copy.rows.push(BufferedRow {
+                        number,
+                        values: converted,
+                    });
                 }
                 Err(Refused { error, context }) => {
                     if !copy.rows.is_empty() {
@@ -418,74 +627,144 @@ impl Executor {
         }
     }
 
-    /// Single wave-flush seam: inserts the buffered wave and releases its `Memory::Budget` charges
-    /// immediately after dropping the row buffers. Downstream `W4-B2` wires straight into this helper.
+    /// Single wave-flush seam: inserts the buffered wave through `Connection::bulk_insert_rows`
+    /// when eligible (replaying row-by-row via `copy_insert` on row-level constraint failures for
+    /// exact PG 19 `CONTEXT: COPY <table>, line <N>` attribution) and releases `Memory::Budget`
+    /// charges strictly after dropping the row buffers (`free-before-refund`).
     fn flush_wave(&mut self, copy: &mut CopyIn) -> Result<(), PgError> {
         if copy.rows.is_empty() {
             copy.wave_bytes = 0;
             copy.wave_charged = 0;
+            copy.wave_bulk_charged = true;
             copy.wave_held.clear();
             return Ok(());
         }
         let rows = std::mem::take(&mut copy.rows);
-        let result = (|| {
-            for (number, row) in &rows {
-                let context = copy.spec.at_line(*number);
-                self.copy_insert(copy, row)
-                    .map_err(|error| error.with_context(context))?;
-                copy.copied = copy.copied.saturating_add(1);
-            }
-            Ok(())
-        })();
+        let use_bulk = copy.bulk_eligible && copy.wave_bulk_charged;
+        let result = if use_bulk {
+            self.flush_wave_bulk(copy, &rows)
+        } else {
+            self.flush_wave_rows(copy, &rows)
+        };
         drop(rows);
         copy.wave_bytes = 0;
         copy.wave_charged = 0;
+        copy.wave_bulk_charged = true;
         copy.wave_held.clear();
         result
     }
 
-    fn copy_insert(&mut self, copy: &mut CopyIn, row: &[Option<Value>]) -> Result<(), PgError> {
+    fn flush_wave_bulk(&mut self, copy: &mut CopyIn, rows: &[BufferedRow]) -> Result<(), PgError> {
+        let Some(first_number) = rows.first().map(|row| row.number) else {
+            return Ok(());
+        };
+        let col_names: Vec<&str> = copy
+            .spec
+            .fields
+            .iter()
+            .map(|&col_idx| {
+                copy.spec
+                    .columns
+                    .get(col_idx)
+                    .map(|col| col.name.as_str())
+                    .ok_or_else(|| {
+                        PgError::error(
+                            SqlState::INTERNAL_ERROR,
+                            "a column of the copied table is missing",
+                        )
+                    })
+            })
+            .collect::<Result<_, _>>()?;
         copy.insert.reset().map_err(engine)?;
-        for (at, &col_idx) in copy.spec.fields.iter().enumerate() {
-            let column = copy.spec.columns.get(col_idx).ok_or_else(|| {
-                PgError::error(
-                    SqlState::INTERNAL_ERROR,
-                    "a column of the copied table is missing",
-                )
-            })?;
-            let value = row.get(col_idx).ok_or_else(|| {
-                PgError::error(
-                    SqlState::INTERNAL_ERROR,
-                    "a column value of the copied row is missing",
-                )
-            })?;
-            let stored = match value {
-                None => amphora_engine::Value::Null,
-                Some(value) => to_engine(column.type_oid, value).map_err(engine)?,
-            };
+        let conn = Arc::clone(&copy.insert.get_program().connection);
+        // PG 19 `COPY FROM` is a single statement whose immediate FK checks (`RI_FKey_check_ins`)
+        // run as AFTER triggers at statement end (`AfterTriggerEndQuery`), matching `PostBatch`.
+        let outcome = conn.bulk_insert_rows(
+            &copy.spec.relname,
+            Some(&col_names),
+            rows,
+            BulkInsertOpts {
+                fk_check_mode: FkCheckMode::PostBatch,
+            },
+        );
+        drop(conn);
+        match outcome {
+            Ok(outcome) => {
+                let expected = u64::try_from(rows.len()).map_err(|_| {
+                    PgError::error(SqlState::INTERNAL_ERROR, "COPY wave row count overflow")
+                })?;
+                if outcome.used_fast_path {
+                    if outcome.rows_inserted != expected {
+                        return Err(PgError::error(
+                            SqlState::INTERNAL_ERROR,
+                            format!(
+                                "COPY bulk insert count mismatch: inserted {} of {} rows",
+                                outcome.rows_inserted, expected
+                            ),
+                        )
+                        .with_context(copy.spec.at_line(first_number)));
+                    }
+                } else {
+                    copy.bulk_eligible = false;
+                }
+                copy.copied = copy
+                    .copied
+                    .checked_add(outcome.rows_inserted)
+                    .ok_or_else(|| {
+                        PgError::error(SqlState::INTERNAL_ERROR, "COPY row count overflow")
+                    })?;
+                Ok(())
+            }
+            Err(
+                error @ (LimboError::Constraint(_)
+                | LimboError::ForeignKeyConstraint(_)
+                | LimboError::Postgres { .. }),
+            ) => {
+                // `bulk_insert_rows` rolled back its statement savepoint atomically, leaving zero
+                // rows from this wave applied. Replay row-by-row via `copy_insert` so the exact
+                // lowest failing row produces PG 19 `CONTEXT: COPY <table>, line <N>` and SQLSTATE.
+                self.flush_wave_rows(copy, rows)?;
+                Err(copy_engine_error(&copy.spec.relname, error)
+                    .with_context(copy.spec.at_line(first_number)))
+            }
+            Err(error) => Err(copy_engine_error(&copy.spec.relname, error)
+                .with_context(copy.spec.at_line(first_number))),
+        }
+    }
+
+    fn flush_wave_rows(&mut self, copy: &mut CopyIn, rows: &[BufferedRow]) -> Result<(), PgError> {
+        let mut result = Ok(());
+        for row in rows {
+            let context = copy.spec.at_line(row.number);
+            match self.copy_insert(copy, &row.values) {
+                Ok(inserted) => {
+                    copy.copied = copy.copied.checked_add(inserted).ok_or_else(|| {
+                        PgError::error(SqlState::INTERNAL_ERROR, "COPY row count overflow")
+                    })?;
+                }
+                Err(error) => {
+                    result = Err(error.with_context(context));
+                    break;
+                }
+            }
+        }
+        copy.insert.clear_bindings();
+        result
+    }
+
+    fn copy_insert(&mut self, copy: &mut CopyIn, values: &[EngineValue]) -> Result<u64, PgError> {
+        copy.insert.reset().map_err(engine)?;
+        for (at, value) in values.iter().enumerate() {
             let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
                 PgError::error(SqlState::INTERNAL_ERROR, "a COPY has too many columns")
             })?;
-            copy.insert.bind_at(index, stored).map_err(engine)?;
+            copy.insert.bind_at(index, value.clone()).map_err(engine)?;
         }
         match self.step(&mut copy.insert) {
-            Ok(Ran::Done(_)) => Ok(()),
+            Ok(Ran::Done(changed)) => Ok(u64::try_from(changed.max(0)).unwrap_or(0)),
             // COPY doesn't wait for another session's transaction here.
             Ok(Ran::Waits(_)) => Err(engine(LimboError::SerializationFailure)),
-            Err(LimboError::Constraint(message)) => {
-                if let Some(expr) = message.strip_prefix("CHECK constraint failed: ") {
-                    Err(PgError::error(
-                        SqlState::new("23514"),
-                        format!(
-                            "new row for relation \"{}\" violates check constraint \"{expr}\"",
-                            copy.spec.relname
-                        ),
-                    ))
-                } else {
-                    Err(engine(LimboError::Constraint(message)))
-                }
-            }
-            Err(error) => Err(engine(error)),
+            Err(error) => Err(copy_engine_error(&copy.spec.relname, error)),
         }
     }
 
@@ -505,5 +784,141 @@ impl Stop {
     /// A COPY began: its data is to come.
     pub(super) fn copy(copy: Box<CopyIn>) -> Self {
         Self::Copy(copy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amphora_engine::{ConnectOpts, Database, PlatformIO, PostgresDialect};
+    use amphora_pg_analysis::copy::{CopyFormat, HeaderMode};
+    use amphora_pg_analysis::{Column, Relations};
+    use amphora_pg_catalog::SearchPath;
+    use amphora_pg_catalog::data::type_oid;
+
+    struct CustomSchemaRelations {
+        public_oid: u32,
+        rel_ns: u32,
+        rel_name: String,
+    }
+
+    impl Relations for CustomSchemaRelations {
+        fn namespace(&self, name: &str) -> Option<u32> {
+            if name == "public" {
+                Some(self.public_oid)
+            } else {
+                None
+            }
+        }
+
+        fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
+            if namespace == self.rel_ns && name == self.rel_name {
+                Some(16384)
+            } else {
+                None
+            }
+        }
+
+        fn name(&self, oid: u32) -> Option<(u32, String)> {
+            (oid == 16384).then(|| (self.rel_ns, self.rel_name.clone()))
+        }
+
+        fn namespace_name(&self, oid: u32) -> Option<String> {
+            if oid == self.public_oid {
+                Some("public".to_owned())
+            } else {
+                Some("custom".to_owned())
+            }
+        }
+
+        fn columns(&self, _oid: u32) -> Vec<Column> {
+            vec![Column {
+                name: "id".to_owned(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: false,
+            }]
+        }
+
+        fn primary_key(&self, _relation: u32) -> Vec<usize> {
+            Vec::new()
+        }
+
+        fn index(&self, _relation: u32, _name: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn bulk_eligibility_rejects_non_public_schema_and_empty_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy_elig.db");
+        let db = Database::open_file(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            Arc::new(PostgresDialect::new()),
+        )
+        .unwrap();
+        let conn = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(amphora_engine::storage::versioned::memory::machine()),
+            )
+            .unwrap();
+        conn.execute("CREATE TABLE items (id int)").unwrap();
+
+        let tz = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let base_spec = Spec {
+            relation: 16384,
+            relname: "items".to_owned(),
+            columns: vec![Column {
+                name: "id".to_owned(),
+                type_oid: type_oid::INT4,
+                typmod: -1,
+                not_null: false,
+            }],
+            fields: vec![0],
+            format: CopyFormat::Text {
+                delimiter: b'\t',
+                null: "\\N".to_owned(),
+                header: HeaderMode::None,
+            },
+            freeze: false,
+        };
+
+        // Positive control: `public` schema with non-empty fields is eligible.
+        let public_rel = CustomSchemaRelations {
+            public_oid: 2200,
+            rel_ns: 2200,
+            rel_name: "items".to_owned(),
+        };
+        let path_pub = SearchPath::new(&["public"], "ada", None, |n| public_rel.namespace(n));
+        let sess_pub = amphora_pg_analysis::Session {
+            path: &path_pub,
+            relations: &public_rel,
+            time_zone: &tz,
+            now: None,
+        };
+        assert!(is_bulk_eligible(&conn, &base_spec, &sess_pub));
+
+        // Non-public schema fails closed to `copy_insert`.
+        let custom_rel = CustomSchemaRelations {
+            public_oid: 2200,
+            rel_ns: 9999,
+            rel_name: "items".to_owned(),
+        };
+        let sess_custom = amphora_pg_analysis::Session {
+            path: &path_pub,
+            relations: &custom_rel,
+            time_zone: &tz,
+            now: None,
+        };
+        assert!(!is_bulk_eligible(&conn, &base_spec, &sess_custom));
+
+        // Empty column list (`DEFAULT VALUES`) fails closed to `copy_insert`.
+        let mut empty_fields = base_spec;
+        empty_fields.fields.clear();
+        assert!(!is_bulk_eligible(&conn, &empty_fields, &sess_pub));
     }
 }

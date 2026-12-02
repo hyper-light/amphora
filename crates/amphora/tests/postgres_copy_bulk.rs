@@ -17,11 +17,13 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use amphora::memory::{Budget, Reading, Readings, Use};
-use amphora::postgres::execute::{Database, SessionRole};
+use amphora::postgres::execute::{Database, Executor, SessionRole, system_clock};
 use amphora::postgres::scram::{self, ScramSecret};
 use amphora::postgres::session::{Config, Next, Role, Roles, Seed, Session};
 use amphora::postgres::wire;
-use amphora_engine::{ConnectOpts, PlatformIO, PostgresDialect};
+use amphora_engine::{
+    ConnectOpts, Connection, DatabaseOpts, OpenOptions, PlatformIO, PostgresDialect,
+};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
@@ -2254,4 +2256,1073 @@ fn copy_pg19_r4_quote_eol_header_skip_open_quote_short_count_eof_and_binary_defa
         );
         assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
     }
+}
+
+fn open_session_with_conn(
+    path: &std::path::Path,
+    budget: Option<Arc<Budget>>,
+    foreign_keys: bool,
+) -> (Arc<Connection>, Session) {
+    let eng = amphora_engine::Database::open(
+        Arc::new(PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(PostgresDialect::new()))
+            .db_opts(DatabaseOpts::new().with_generated_columns(true)),
+    )
+    .unwrap();
+    let conn = eng
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    if foreign_keys {
+        conn.set_foreign_keys_enabled(true);
+    }
+    let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+    let executor = Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock));
+    let executor = match budget {
+        Some(budget) => executor.charged_to(budget),
+        None => executor,
+    };
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id: 505,
+            cancel_key: [3; 32],
+            scram_nonce: [5; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(executor))));
+    scram_login(&mut session);
+    (conn, session)
+}
+
+#[test]
+fn copy_bulk_fast_path_runs_for_text_csv_binary_and_persists_across_reopen() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bulk_fast_path.db");
+
+    {
+        let (conn, mut session) = open_session_with_conn(&path, None, false);
+
+        // Plain eligible table created via PG wire protocol.
+        let create_msgs = drive(
+            &mut session,
+            &query_msg("CREATE TABLE bulk_plain (id int, note text, n int8)"),
+        );
+        assert_eq!(
+            command_tags(&create_msgs),
+            vec!["CREATE TABLE"],
+            "create_msgs={create_msgs:?}"
+        );
+
+        // Inline PG PRIMARY KEY + secondary UNIQUE + CHECK table (eligible on PostgresDialect).
+        conn.execute(
+            "CREATE TABLE bulk_pk (id int PRIMARY KEY, code text UNIQUE, amount int CHECK (amount > 0))",
+        )
+        .unwrap();
+
+        // 1. TEXT COPY on bulk_plain (reordered columns, custom delimiter, NULL).
+        let before = conn.bulk_insert_fast_path_runs();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY bulk_plain (note, id, n) FROM STDIN WITH (FORMAT text, DELIMITER '|', NULL 'NIL')",
+            b"alpha|1|100\nbeta|2|NIL\ngamma|3|-50\n",
+            4096,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 3"]);
+        assert!(
+            conn.bulk_insert_fast_path_runs() > before,
+            "TEXT COPY must execute Connection::bulk_insert_rows fast path"
+        );
+
+        // 2. CSV COPY on bulk_plain (HEADER match, quoted comma, embedded newline).
+        let before = conn.bulk_insert_fast_path_runs();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY bulk_plain FROM STDIN WITH (FORMAT csv, HEADER match)",
+            b"id,note,n\n4,\"delta, one\",400\n5,\"eps\nilon\",500\n",
+            4096,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+        assert!(
+            conn.bulk_insert_fast_path_runs() > before,
+            "CSV COPY must execute Connection::bulk_insert_rows fast path"
+        );
+
+        // 3. BINARY COPY on bulk_plain.
+        let before = conn.bulk_insert_fast_path_runs();
+        let bin_plain = encode_binary_copy(
+            b"",
+            &[
+                vec![
+                    Some(6i32.to_be_bytes().to_vec()),
+                    Some(b"zeta".to_vec()),
+                    Some(600i64.to_be_bytes().to_vec()),
+                ],
+                vec![Some(7i32.to_be_bytes().to_vec()), None, None],
+            ],
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY bulk_plain FROM STDIN WITH (FORMAT binary)",
+            &bin_plain,
+            4096,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+        assert!(
+            conn.bulk_insert_fast_path_runs() > before,
+            "BINARY COPY must execute Connection::bulk_insert_rows fast path"
+        );
+
+        // 4. TEXT, CSV, BINARY on bulk_pk (rowid-alias PK + secondary UNIQUE + CHECK).
+        let before = conn.bulk_insert_fast_path_runs();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY bulk_pk FROM STDIN WITH (FORMAT text)",
+            b"10\tc10\t100\n20\tc20\t200\n",
+            4096,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+        assert!(
+            conn.bulk_insert_fast_path_runs() > before,
+            "TEXT COPY on PK+UNIQUE+CHECK table must execute fast path"
+        );
+
+        let before = conn.bulk_insert_fast_path_runs();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY bulk_pk FROM STDIN WITH (FORMAT csv)",
+            b"30,c30,300\n40,c40,400\n",
+            4096,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+        assert!(
+            conn.bulk_insert_fast_path_runs() > before,
+            "CSV COPY on PK+UNIQUE+CHECK table must execute fast path"
+        );
+
+        let before = conn.bulk_insert_fast_path_runs();
+        let bin_pk = encode_binary_copy(
+            b"",
+            &[
+                vec![
+                    Some(50i32.to_be_bytes().to_vec()),
+                    Some(b"c50".to_vec()),
+                    Some(500i32.to_be_bytes().to_vec()),
+                ],
+                vec![
+                    Some(60i32.to_be_bytes().to_vec()),
+                    Some(b"c60".to_vec()),
+                    Some(600i32.to_be_bytes().to_vec()),
+                ],
+            ],
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY bulk_pk FROM STDIN WITH (FORMAT binary)",
+            &bin_pk,
+            4096,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+        assert!(
+            conn.bulk_insert_fast_path_runs() > before,
+            "BINARY COPY on PK+UNIQUE+CHECK table must execute fast path"
+        );
+    }
+
+    // Reopen fresh from disk via Database::open to verify full durability across reopen.
+    let reopened = Database::open(
+        path.to_str().unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    let exec = reopened
+        .session(
+            SessionRole {
+                name: "ada",
+                superuser: true,
+            },
+            "UTC",
+            506,
+        )
+        .unwrap();
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id: 506,
+            cancel_key: [3; 32],
+            scram_nonce: [5; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(exec))));
+    scram_login(&mut session);
+
+    let plain_rows = data_rows(&drive(
+        &mut session,
+        &query_msg("SELECT id, note, n FROM bulk_plain ORDER BY id ASC LIMIT 100"),
+    ));
+    assert_eq!(
+        plain_rows,
+        vec![
+            vec![Some("1".into()), Some("alpha".into()), Some("100".into())],
+            vec![Some("2".into()), Some("beta".into()), None],
+            vec![Some("3".into()), Some("gamma".into()), Some("-50".into())],
+            vec![
+                Some("4".into()),
+                Some("delta, one".into()),
+                Some("400".into())
+            ],
+            vec![
+                Some("5".into()),
+                Some("eps\nilon".into()),
+                Some("500".into())
+            ],
+            vec![Some("6".into()), Some("zeta".into()), Some("600".into())],
+            vec![Some("7".into()), None, None],
+        ]
+    );
+
+    let pk_rows = data_rows(&drive(
+        &mut session,
+        &query_msg("SELECT id, code, amount FROM bulk_pk ORDER BY id ASC LIMIT 100"),
+    ));
+    assert_eq!(
+        pk_rows,
+        vec![
+            vec![Some("10".into()), Some("c10".into()), Some("100".into())],
+            vec![Some("20".into()), Some("c20".into()), Some("200".into())],
+            vec![Some("30".into()), Some("c30".into()), Some("300".into())],
+            vec![Some("40".into()), Some("c40".into()), Some("400".into())],
+            vec![Some("50".into()), Some("c50".into()), Some("500".into())],
+            vec![Some("60".into()), Some("c60".into()), Some("600".into())],
+        ]
+    );
+}
+
+#[test]
+fn copy_bulk_mid_wave_errors_exact_context_sqlstate_autocommit_and_explicit_begin() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bulk_errors.db");
+    let budget = Budget::new(Box::new(FixedLimit(64 * 1024)));
+    let (conn, mut session) = open_session_with_conn(&path, Some(Arc::clone(&budget)), true);
+
+    conn.execute("CREATE TABLE parent_t (id int PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO parent_t VALUES (1), (2), (3)")
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE child_fk (id int, pid int REFERENCES parent_t(id), amount int CHECK (amount > 0))",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE TABLE pk_t (id int PRIMARY KEY, u text UNIQUE, amount int CHECK (amount > 0))",
+    )
+    .unwrap();
+    conn.execute("CREATE TABLE nn_def_t (id int, req int NOT NULL DEFAULT NULL)")
+        .unwrap();
+    conn.execute("CREATE TABLE conv_t (id int CHECK (id > 0), amt numeric)")
+        .unwrap();
+    conn.execute("CREATE TABLE arr_conv_t (id int CHECK (id > 0), tags _bpchar)")
+        .unwrap();
+
+    // Positive control: child_fk uses bulk_insert_rows fast path under FkCheckMode::PostBatch.
+    let before_fk = conn.bulk_insert_fast_path_runs();
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY child_fk FROM STDIN WITH (FORMAT csv)",
+        b"1,1,10\n2,2,20\n",
+        4096,
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+    assert!(
+        conn.bulk_insert_fast_path_runs() > before_fk,
+        "child FK table must execute bulk_insert_rows fast path under PostBatch"
+    );
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // 1. Mid-wave 23505 (UNIQUE) on fast-path pk_t: autocommit (wave 1 succeeds on fast path,
+    //    wave 2 collides with wave 1 on line 4).
+    let before = conn.bulk_insert_fast_path_runs();
+    let mut s = query_msg("COPY pk_t FROM STDIN WITH (FORMAT csv)");
+    s.extend(copy_data_msg(b"1,u1,10\n2,u2,20\n"));
+    s.extend(copy_data_msg(b"3,u3,30\n1,u4,40\n4,u5,50\n"));
+    s.extend(copy_done_msg());
+    let msgs = drive(&mut session, &s);
+    assert!(conn.bulk_insert_fast_path_runs() > before);
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23505"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY pk_t, line 4")
+    );
+    assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM pk_t")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 1b. Mid-wave 23505 inside explicit BEGIN colliding with prior INSERT -> exact context,
+    //     25P02 on next command, and full rollback of prior INSERT + wave 1.
+    drive(&mut session, &query_msg("BEGIN"));
+    assert_eq!(
+        command_tags(&drive(
+            &mut session,
+            &query_msg("INSERT INTO pk_t (id, u, amount) VALUES (99, 'prior', 5)"),
+        )),
+        vec!["INSERT 0 1"]
+    );
+    let mut s = query_msg("COPY pk_t FROM STDIN WITH (FORMAT csv)");
+    s.extend(copy_data_msg(b"1,u1,10\n2,u2,20\n"));
+    s.extend(copy_data_msg(b"3,u3,30\n99,u99,40\n"));
+    s.extend(copy_done_msg());
+    let msgs = drive(&mut session, &s);
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23505"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY pk_t, line 4")
+    );
+    assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'E']));
+    let aborted = drive(&mut session, &query_msg("SELECT 1"));
+    let abort_err = aborted.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&abort_err.1, b'C').as_deref(), Some("25P02"));
+    drive(&mut session, &query_msg("ROLLBACK"));
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM pk_t")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 2. Mid-wave 23502 (NOT NULL) caught inside engine bulk_insert_rows (omitted NOT NULL
+    //    DEFAULT NULL) in both autocommit and explicit BEGIN.
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY nn_def_t (id) FROM STDIN WITH (FORMAT csv)",
+        b"1\n2\n",
+        4096,
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23502"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY nn_def_t, line 1")
+    );
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    drive(&mut session, &query_msg("BEGIN"));
+    drive(
+        &mut session,
+        &query_msg("INSERT INTO nn_def_t (id, req) VALUES (10, 100)"),
+    );
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY nn_def_t (id) FROM STDIN WITH (FORMAT csv)",
+        b"1\n2\n",
+        4096,
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23502"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY nn_def_t, line 1")
+    );
+    assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'E']));
+    let aborted = drive(&mut session, &query_msg("SELECT 1"));
+    assert_eq!(
+        error_field(&aborted.iter().find(|(t, _)| *t == b'E').unwrap().1, b'C').as_deref(),
+        Some("25P02")
+    );
+    drive(&mut session, &query_msg("ROLLBACK"));
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM nn_def_t")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 3. Mid-wave 23514 (CHECK) on fast-path pk_t in both autocommit and explicit BEGIN.
+    for explicit in [false, true] {
+        if explicit {
+            drive(&mut session, &query_msg("BEGIN"));
+            drive(
+                &mut session,
+                &query_msg("INSERT INTO pk_t (id, u, amount) VALUES (50, 'seed', 5)"),
+            );
+        }
+        let mut s = query_msg("COPY pk_t FROM STDIN WITH (FORMAT csv)");
+        s.extend(copy_data_msg(b"1,a1,10\n2,a2,20\n"));
+        s.extend(copy_data_msg(b"3,a3,30\n4,a4,-7\n5,a5,50\n"));
+        s.extend(copy_done_msg());
+        let msgs = drive(&mut session, &s);
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23514"));
+        assert_eq!(
+            error_field(&err.1, b'W').as_deref(),
+            Some("COPY pk_t, line 4")
+        );
+        if explicit {
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'E']));
+            let aborted = drive(&mut session, &query_msg("SELECT 1"));
+            assert_eq!(
+                error_field(&aborted.iter().find(|(t, _)| *t == b'E').unwrap().1, b'C').as_deref(),
+                Some("25P02")
+            );
+            drive(&mut session, &query_msg("ROLLBACK"));
+        } else {
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+        }
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT count(*) FROM pk_t")
+            )),
+            vec![vec![Some("0".into())]]
+        );
+    }
+
+    // 4. Mid-wave 23503 (FK) on fast-path child_fk in both autocommit and explicit BEGIN.
+    for explicit in [false, true] {
+        if explicit {
+            drive(&mut session, &query_msg("BEGIN"));
+            drive(
+                &mut session,
+                &query_msg("INSERT INTO child_fk (id, pid, amount) VALUES (90, 1, 5)"),
+            );
+        }
+        let mut s = query_msg("COPY child_fk FROM STDIN WITH (FORMAT csv)");
+        s.extend(copy_data_msg(b"10,1,10\n11,2,20\n"));
+        s.extend(copy_data_msg(b"12,999,30\n13,3,40\n"));
+        s.extend(copy_done_msg());
+        let msgs = drive(&mut session, &s);
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(
+            error_field(&err.1, b'C').as_deref(),
+            Some("23503"),
+            "explicit={explicit}"
+        );
+        assert_eq!(
+            error_field(&err.1, b'W').as_deref(),
+            Some("COPY child_fk, line 3"),
+            "explicit={explicit}"
+        );
+        if explicit {
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'E']));
+            let aborted = drive(&mut session, &query_msg("SELECT 1"));
+            assert_eq!(
+                error_field(&aborted.iter().find(|(t, _)| *t == b'E').unwrap().1, b'C').as_deref(),
+                Some("25P02")
+            );
+            drive(&mut session, &query_msg("ROLLBACK"));
+        } else {
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+        }
+        assert_eq!(budget.held(Use::Sessions), 0);
+        // Only the original 2 committed positive-control rows remain.
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT count(*) FROM child_fk")
+            )),
+            vec![vec![Some("2".into())]]
+        );
+    }
+
+    // 5. Row-1 constraint error BEFORE Row-2 `to_engine` type-conversion error (numeric -> 0A000)
+    //    in one CopyData frame (both autocommit and explicit BEGIN).
+    for explicit in [false, true] {
+        if explicit {
+            drive(&mut session, &query_msg("BEGIN"));
+            assert_eq!(
+                command_tags(&drive(
+                    &mut session,
+                    &query_msg("INSERT INTO conv_t (id) VALUES (1)"),
+                )),
+                vec!["INSERT 0 1"]
+            );
+        }
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY conv_t FROM STDIN WITH (FORMAT text)",
+            b"-5\t\\N\n10\t1.23\n",
+            4096,
+        );
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(
+            error_field(&err.1, b'C').as_deref(),
+            Some("23514"),
+            "row 1 CHECK must fire before row 2 to_engine conversion error (explicit={explicit})"
+        );
+        assert_eq!(
+            error_field(&err.1, b'W').as_deref(),
+            Some("COPY conv_t, line 1")
+        );
+        if explicit {
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'E']));
+            let aborted = drive(&mut session, &query_msg("SELECT 1"));
+            assert_eq!(
+                error_field(&aborted.iter().find(|(t, _)| *t == b'E').unwrap().1, b'C').as_deref(),
+                Some("25P02")
+            );
+            drive(&mut session, &query_msg("ROLLBACK"));
+        }
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(
+            data_rows(&drive(
+                &mut session,
+                &query_msg("SELECT count(*) FROM conv_t")
+            )),
+            vec![vec![Some("0".into())]]
+        );
+    }
+
+    // 5b. Positive control: valid Row 1 + Row 2 input conversion error fails with 0A000 at
+    //     line 2, column amt and rolls back Row 1.
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY conv_t FROM STDIN WITH (FORMAT text)",
+        b"5\t\\N\n10\t1.23\n",
+        4096,
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("0A000"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY conv_t, line 2, column amt: \"1.23\"")
+    );
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM conv_t")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 5c. True `to_engine` conversion error (`bpchar[]` parses cleanly in `pg-analysis::input`
+    //     then fails inside `to_engine`): Row-1 CHECK still beats Row-2 `to_engine` error, and
+    //     valid Row 1 + Row-2 `to_engine` error reports `COPY arr_conv_t, line 2` and rolls back.
+    for explicit in [false, true] {
+        if explicit {
+            drive(&mut session, &query_msg("BEGIN"));
+            assert_eq!(
+                command_tags(&drive(
+                    &mut session,
+                    &query_msg("INSERT INTO arr_conv_t (id) VALUES (1)"),
+                )),
+                vec!["INSERT 0 1"]
+            );
+        }
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY arr_conv_t FROM STDIN WITH (FORMAT text)",
+            b"-5\t\\N\n10\t{ab}\n",
+            4096,
+        );
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(
+            error_field(&err.1, b'C').as_deref(),
+            Some("23514"),
+            "row 1 CHECK must beat row 2 to_engine error (explicit={explicit})"
+        );
+        assert_eq!(
+            error_field(&err.1, b'W').as_deref(),
+            Some("COPY arr_conv_t, line 1")
+        );
+        if explicit {
+            assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'E']));
+            let aborted = drive(&mut session, &query_msg("SELECT 1"));
+            assert_eq!(
+                error_field(&aborted.iter().find(|(t, _)| *t == b'E').unwrap().1, b'C').as_deref(),
+                Some("25P02")
+            );
+            drive(&mut session, &query_msg("ROLLBACK"));
+        }
+        assert_eq!(budget.held(Use::Sessions), 0);
+    }
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY arr_conv_t FROM STDIN WITH (FORMAT text)",
+        b"5\t\\N\n10\t{ab}\n",
+        4096,
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("0A000"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY arr_conv_t, line 2")
+    );
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM arr_conv_t")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+
+    // 5d. Explicit BEGIN: Row-1 UNIQUE dup against prior INSERT beats Row-2 parse error (22P02).
+    drive(&mut session, &query_msg("BEGIN"));
+    drive(
+        &mut session,
+        &query_msg("INSERT INTO pk_t (id, u, amount) VALUES (7, 'orig', 5)"),
+    );
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY pk_t FROM STDIN WITH (FORMAT csv)",
+        b"7,dup,5\nnot_an_int,bad,5\n",
+        4096,
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23505"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY pk_t, line 1")
+    );
+    assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'E']));
+    drive(&mut session, &query_msg("ROLLBACK"));
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // 6. Explicit BEGIN + INSERT + fast-path COPY + SELECT visible in-tx, rolled back cleanly on ROLLBACK.
+    drive(&mut session, &query_msg("BEGIN"));
+    drive(
+        &mut session,
+        &query_msg("INSERT INTO pk_t (id, u, amount) VALUES (1, 'a', 10)"),
+    );
+    let before = conn.bulk_insert_fast_path_runs();
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY pk_t FROM STDIN WITH (FORMAT csv)",
+        b"2,b,20\n3,c,30\n",
+        4096,
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+    assert!(conn.bulk_insert_fast_path_runs() > before);
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM pk_t")
+        )),
+        vec![vec![Some("3".into())]]
+    );
+    drive(&mut session, &query_msg("ROLLBACK"));
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM pk_t")
+        )),
+        vec![vec![Some("0".into())]]
+    );
+}
+
+#[test]
+fn copy_ineligible_tables_fall_back_to_copy_insert_cleanly() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ineligible.db");
+    let (conn, mut session) = open_session_with_conn(&path, None, true);
+
+    // 1. Triggers (AFTER INSERT audit + BEFORE INSERT RAISE(IGNORE)).
+    conn.execute("CREATE TABLE trig_t (id int, val text)")
+        .unwrap();
+    conn.execute("CREATE TABLE trig_audit (copied_id int)")
+        .unwrap();
+    conn.execute(
+        "CREATE TRIGGER skip_neg BEFORE INSERT ON trig_t WHEN NEW.id < 0 BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE TRIGGER log_ins AFTER INSERT ON trig_t BEGIN INSERT INTO trig_audit VALUES (NEW.id); END",
+    )
+    .unwrap();
+
+    let runs_before = conn.bulk_insert_fast_path_runs();
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY trig_t FROM STDIN WITH (FORMAT csv)",
+        b"1,ok1\n-5,skipped\n2,ok2\n",
+        4096,
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+    assert_eq!(
+        conn.bulk_insert_fast_path_runs(),
+        runs_before,
+        "trigger table must fall back to copy_insert"
+    );
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT id, val FROM trig_t ORDER BY id ASC LIMIT 10")
+        )),
+        vec![
+            vec![Some("1".into()), Some("ok1".into())],
+            vec![Some("2".into()), Some("ok2".into())],
+        ]
+    );
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT copied_id FROM trig_audit ORDER BY copied_id ASC LIMIT 10")
+        )),
+        vec![vec![Some("1".into())], vec![Some("2".into())]]
+    );
+
+    // 2. GENERATED ALWAYS AS (...) VIRTUAL column.
+    conn.execute("CREATE TABLE gen_t (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL)")
+        .unwrap();
+    let runs_before = conn.bulk_insert_fast_path_runs();
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY gen_t (a) FROM STDIN WITH (FORMAT csv)",
+        b"1\n2\n3\n",
+        4096,
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 3"]);
+    assert_eq!(
+        conn.bulk_insert_fast_path_runs(),
+        runs_before,
+        "GENERATED column table must fall back to copy_insert"
+    );
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT a, b FROM gen_t ORDER BY a ASC LIMIT 10")
+        )),
+        vec![
+            vec![Some("1".into()), Some("2".into())],
+            vec![Some("2".into()), Some("4".into())],
+            vec![Some("3".into()), Some("6".into())],
+        ]
+    );
+
+    // 3. ON CONFLICT IGNORE clause on PK.
+    conn.execute("CREATE TABLE ign_t (id int PRIMARY KEY ON CONFLICT IGNORE, val text)")
+        .unwrap();
+    let runs_before = conn.bulk_insert_fast_path_runs();
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY ign_t FROM STDIN WITH (FORMAT csv)",
+        b"1,first\n1,ignored\n2,second\n",
+        4096,
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+    assert_eq!(
+        conn.bulk_insert_fast_path_runs(),
+        runs_before,
+        "ON CONFLICT IGNORE table must fall back to copy_insert"
+    );
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT id, val FROM ign_t ORDER BY id ASC LIMIT 10")
+        )),
+        vec![
+            vec![Some("1".into()), Some("first".into())],
+            vec![Some("2".into()), Some("second".into())],
+        ]
+    );
+
+    // 4. Self-referencing FK table falls back cleanly and enforces 23503.
+    conn.execute("CREATE TABLE self_fk (id int PRIMARY KEY, parent_id int REFERENCES self_fk(id))")
+        .unwrap();
+    let runs_before = conn.bulk_insert_fast_path_runs();
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY self_fk FROM STDIN WITH (FORMAT csv)",
+        b"1,\n2,1\n",
+        4096,
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+    assert_eq!(
+        conn.bulk_insert_fast_path_runs(),
+        runs_before,
+        "self-referencing FK table must fall back to copy_insert"
+    );
+    let bad_fk = run_copy_chunked(
+        &mut session,
+        "COPY self_fk FROM STDIN WITH (FORMAT csv)",
+        b"3,999\n",
+        4096,
+    );
+    let err = bad_fk.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23503"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY self_fk, line 1")
+    );
+
+    // 5. Custom schema-qualified COPY is cleanly refused (0A000) without touching bulk fast path.
+    let runs_before = conn.bulk_insert_fast_path_runs();
+    let msgs = drive(
+        &mut session,
+        &query_msg("COPY custom_schema.trig_t FROM STDIN WITH (FORMAT csv)"),
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("0A000"));
+    assert_eq!(msgs.last().unwrap(), &(b'Z', vec![b'I']));
+    assert_eq!(conn.bulk_insert_fast_path_runs(), runs_before);
+}
+
+#[test]
+fn copy_tight_memory_budget_multi_wave_bulk_insert_and_zero_leaks() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tight_bulk_budget.db");
+    // Tight 24 KiB session budget forces multiple mid-chunk waves.
+    let budget = Budget::new(Box::new(FixedLimit(24 * 1024)));
+    let (conn, mut session) = open_session_with_conn(&path, Some(Arc::clone(&budget)), false);
+
+    conn.execute("CREATE TABLE mb_waves (id int, pad text, amount int CHECK (amount > 0))")
+        .unwrap();
+
+    // 1. Single CopyData frame (600 CSV rows, ~14 KiB raw) forces >= 3 bulk_insert_rows waves.
+    let mut csv_chunk = String::new();
+    for i in 1..=600 {
+        csv_chunk.push_str(&format!("{i},row_{i:04}_payload,10\n"));
+    }
+    assert!(csv_chunk.len() < 16 * 1024);
+    let before = conn.bulk_insert_fast_path_runs();
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY mb_waves FROM STDIN WITH (FORMAT csv)",
+        csv_chunk.as_bytes(),
+        csv_chunk.len(),
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 600"]);
+    let runs_after_csv = conn.bulk_insert_fast_path_runs();
+    assert!(
+        runs_after_csv >= before + 3,
+        "tight budget must force multiple bulk_insert_rows waves (before={before}, after={runs_after_csv})"
+    );
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // 2. Single CopyData frame (400 TEXT rows) forces >= 3 bulk_insert_rows waves.
+    let mut text_chunk = String::new();
+    for i in 601..=1000 {
+        text_chunk.push_str(&format!("{i}\ttxt_{i:04}_payload\t20\n"));
+    }
+    assert!(text_chunk.len() < 16 * 1024);
+    let before = conn.bulk_insert_fast_path_runs();
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY mb_waves FROM STDIN WITH (FORMAT text)",
+        text_chunk.as_bytes(),
+        text_chunk.len(),
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 400"]);
+    assert!(
+        conn.bulk_insert_fast_path_runs() >= before + 3,
+        "tight budget must force multiple bulk_insert_rows TEXT waves"
+    );
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // 3. Multi-wave BINARY COPY under tight budget.
+    let bin_tuples: Vec<Vec<Option<Vec<u8>>>> = (1001..=1300)
+        .map(|i: i32| {
+            vec![
+                Some(i.to_be_bytes().to_vec()),
+                Some(format!("bin_{i:04}_payload").into_bytes()),
+                Some(30i32.to_be_bytes().to_vec()),
+            ]
+        })
+        .collect();
+    let bin_payload = encode_binary_copy(b"", &bin_tuples);
+    let before = conn.bulk_insert_fast_path_runs();
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY mb_waves FROM STDIN WITH (FORMAT binary)",
+        &bin_payload,
+        8192,
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 300"]);
+    assert!(
+        conn.bulk_insert_fast_path_runs() >= before + 3,
+        "tight budget must force multiple bulk_insert_rows BINARY waves"
+    );
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // 4. Multi-wave CopyFail releases all charges and rolls back all waves.
+    let mut fail_stream = query_msg("COPY mb_waves FROM STDIN WITH (FORMAT csv)");
+    fail_stream.extend(copy_data_msg(csv_chunk.as_bytes()));
+    fail_stream.extend(copy_fail_msg("abort after bulk waves"));
+    let msgs = drive(&mut session, &fail_stream);
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("57014"));
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // 5. Multi-wave mid-stream CHECK violation rolls back earlier bulk waves & leaks 0 bytes.
+    let mut bad_chunk = String::new();
+    for i in 1..=350 {
+        let amt = if i == 300 { -1 } else { 5 };
+        bad_chunk.push_str(&format!("{i},chk_{i:04}_payload,{amt}\n"));
+    }
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY mb_waves FROM STDIN WITH (FORMAT csv)",
+        bad_chunk.as_bytes(),
+        bad_chunk.len(),
+    );
+    let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23514"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("COPY mb_waves, line 300")
+    );
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // 6. Single huge row whose buffered + direct_flat > remaining budget while buffered <= budget
+    //    succeeds cleanly via single-row copy_insert with zero leaked budget bytes.
+    let huge_pad = "H".repeat(9 * 1024);
+    let huge_row = format!("9999,{huge_pad},1\n");
+    let msgs = run_copy_chunked(
+        &mut session,
+        "COPY mb_waves FROM STDIN WITH (FORMAT csv)",
+        huge_row.as_bytes(),
+        huge_row.len(),
+    );
+    assert_eq!(command_tags(&msgs), vec!["COPY 1"]);
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT count(*) FROM mb_waves")
+        )),
+        vec![vec![Some("1301".into())]]
+    );
+}
+
+#[test]
+fn copy_freeze_executes_bulk_insert_fast_path_and_persists_across_reopen() {
+    let _guard = db_slot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("freeze_bulk.db");
+
+    {
+        let (conn, mut session) = open_session_with_conn(&path, None, false);
+
+        // Create and load with FREEZE in TEXT, CSV, and BINARY in the creating transaction.
+        drive(&mut session, &query_msg("BEGIN"));
+        assert_eq!(
+            command_tags(&drive(
+                &mut session,
+                &query_msg("CREATE TABLE frz_bulk (id int, note text)"),
+            )),
+            vec!["CREATE TABLE"]
+        );
+
+        let before = conn.bulk_insert_fast_path_runs();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY frz_bulk FROM STDIN WITH (FORMAT text, FREEZE on)",
+            b"1\ttext_frz\n2\ttext_frz2\n",
+            4096,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+        assert!(
+            conn.bulk_insert_fast_path_runs() > before,
+            "COPY FREEZE TEXT must execute bulk_insert_rows fast path"
+        );
+
+        let before = conn.bulk_insert_fast_path_runs();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY frz_bulk FROM STDIN WITH (FORMAT csv, FREEZE on)",
+            b"3,csv_frz\n4,csv_frz2\n",
+            4096,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 2"]);
+        assert!(
+            conn.bulk_insert_fast_path_runs() > before,
+            "COPY FREEZE CSV must execute bulk_insert_rows fast path"
+        );
+
+        let before = conn.bulk_insert_fast_path_runs();
+        let bin = encode_binary_copy(
+            b"",
+            &[vec![
+                Some(5i32.to_be_bytes().to_vec()),
+                Some(b"bin_frz".to_vec()),
+            ]],
+        );
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY frz_bulk FROM STDIN WITH (FORMAT binary, FREEZE on)",
+            &bin,
+            4096,
+        );
+        assert_eq!(command_tags(&msgs), vec!["COPY 1"]);
+        assert!(
+            conn.bulk_insert_fast_path_runs() > before,
+            "COPY FREEZE BINARY must execute bulk_insert_rows fast path"
+        );
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("COMMIT"))),
+            vec!["COMMIT"]
+        );
+    }
+
+    // Reopen fresh from disk and verify all frozen rows persisted durably.
+    let reopened = Database::open(
+        path.to_str().unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    let exec = reopened
+        .session(
+            SessionRole {
+                name: "ada",
+                superuser: true,
+            },
+            "UTC",
+            507,
+        )
+        .unwrap();
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id: 507,
+            cancel_key: [3; 32],
+            scram_nonce: [5; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(exec))));
+    scram_login(&mut session);
+
+    assert_eq!(
+        data_rows(&drive(
+            &mut session,
+            &query_msg("SELECT id, note FROM frz_bulk ORDER BY id ASC LIMIT 100"),
+        )),
+        vec![
+            vec![Some("1".into()), Some("text_frz".into())],
+            vec![Some("2".into()), Some("text_frz2".into())],
+            vec![Some("3".into()), Some("csv_frz".into())],
+            vec![Some("4".into()), Some("csv_frz2".into())],
+            vec![Some("5".into()), Some("bin_frz".into())],
+        ]
+    );
 }
