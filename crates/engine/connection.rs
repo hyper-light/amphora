@@ -114,6 +114,17 @@ pub(crate) struct TempDbContext {
     /// end. Mirrors the `schema_did_change` field inside
     /// `TransactionState::Write` for the main DB.
     pub(crate) schema_did_change: AtomicBool,
+    /// Monotonic generation bumped on entry and exit of every main-schema mutation or
+    /// rollback so `ProgramState` can validate dependent-view caches lock-free.
+    pub(crate) main_schema_generation: AtomicU64,
+    /// Active main-schema mutation count; prevents readers from caching torn state.
+    pub(crate) main_schema_mutations_in_flight: AtomicU64,
+    #[cfg(test)]
+    pub(crate) dependent_views_schema_reads: AtomicU64,
+    #[cfg(test)]
+    pub(crate) new_rowid_root_descents: AtomicU64,
+    #[cfg(test)]
+    pub(crate) new_rowid_fast_hits: AtomicU64,
 }
 
 impl TempDbContext {
@@ -122,7 +133,36 @@ impl TempDbContext {
             database: RwLock::new(None),
             committed_schema: RwLock::new(None),
             schema_did_change: AtomicBool::new(false),
+            main_schema_generation: AtomicU64::new(0),
+            main_schema_mutations_in_flight: AtomicU64::new(0),
+            #[cfg(test)]
+            dependent_views_schema_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            new_rowid_root_descents: AtomicU64::new(0),
+            #[cfg(test)]
+            new_rowid_fast_hits: AtomicU64::new(0),
         }
+    }
+}
+
+/// RAII guard bracketing any main-schema mutation or rollback on a [`Connection`].
+/// Bumps `main_schema_generation` both before the write starts (immediately invalidating
+/// lock-free caches) and before exiting (closing any race with concurrent readers), while
+/// holding `main_schema_mutations_in_flight > 0` across the entire critical section.
+pub(crate) struct SchemaMutationGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl Drop for SchemaMutationGuard<'_> {
+    fn drop(&mut self) {
+        self.conn
+            .temp
+            .main_schema_generation
+            .fetch_add(1, Ordering::Release);
+        self.conn
+            .temp
+            .main_schema_mutations_in_flight
+            .fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1319,6 +1359,92 @@ impl Connection {
         self.prepare_context_generation.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub(crate) fn schema_generation(&self) -> u64 {
+        self.temp.main_schema_generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn schema_mutations_in_flight(&self) -> u64 {
+        self.temp
+            .main_schema_mutations_in_flight
+            .load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn begin_schema_mutation(&self) -> SchemaMutationGuard<'_> {
+        self.temp
+            .main_schema_mutations_in_flight
+            .fetch_add(1, Ordering::AcqRel);
+        self.temp
+            .main_schema_generation
+            .fetch_add(1, Ordering::Release);
+        SchemaMutationGuard { conn: self }
+    }
+
+    #[inline]
+    pub(crate) fn replace_main_schema(&self, schema: Arc<Schema>) {
+        let mut schema_ref = self.schema.write();
+        let _mutation_guard = self.begin_schema_mutation();
+        *schema_ref = schema;
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn record_dependent_views_schema_read(&self) {
+        self.temp
+            .dependent_views_schema_reads
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dependent_views_schema_reads(&self) -> u64 {
+        self.temp
+            .dependent_views_schema_reads
+            .load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_dependent_views_schema_reads(&self) {
+        self.temp
+            .dependent_views_schema_reads
+            .store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn record_new_rowid_root_descent(&self) {
+        self.temp
+            .new_rowid_root_descents
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_rowid_root_descents(&self) -> u64 {
+        self.temp.new_rowid_root_descents.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn record_new_rowid_fast_hit(&self) {
+        self.temp
+            .new_rowid_fast_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_rowid_fast_hits(&self) -> u64 {
+        self.temp.new_rowid_fast_hits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_new_rowid_counters(&self) {
+        self.temp
+            .new_rowid_root_descents
+            .store(0, Ordering::Relaxed);
+        self.temp.new_rowid_fast_hits.store(0, Ordering::Relaxed);
+    }
+
     /// Amphora: chooses the join methods newly prepared statements may plan.
     pub fn set_join_methods(&self, methods: JoinMethods) {
         self.join_methods.set(methods);
@@ -2307,6 +2433,7 @@ impl Connection {
         };
         if let Some(mv_store) = self.mv_store().as_ref() {
             if mv_store.is_tx_rollbackable(tx_id) {
+                let _mutation_guard = self.begin_schema_mutation();
                 mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
             } else {
                 self.set_mv_tx(None);
@@ -3537,7 +3664,7 @@ impl Connection {
                     mv_store.resolve_schema_negative_roots(schema);
                 }
             }
-            *self.schema.write() = adopted;
+            self.replace_main_schema(adopted);
             self.bump_prepare_context_generation();
         }
     }
@@ -3604,7 +3731,7 @@ impl Connection {
                 && self
                     .has_mvcc_schema_snapshot_changed_with_same_version(&current_schema, &schema))
         {
-            *self.schema.write() = schema;
+            self.replace_main_schema(schema);
             self.bump_prepare_context_generation();
         }
     }
@@ -3836,6 +3963,7 @@ impl Connection {
 
             if !force_commit {
                 // remove all non-commited changes in case if WAL session left some suffix without commit frame
+                let _mutation_guard = self.begin_schema_mutation();
                 if let Some(mv_store) = self.mv_store().as_ref() {
                     if let Some(tx_id) = self.get_mv_tx_id() {
                         mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
@@ -3953,15 +4081,18 @@ impl Connection {
                 // No active transaction
             }
             _ => {
-                if self.mvcc_enabled() {
-                    if let Some(mv_store) = self.mv_store().as_ref() {
-                        if let Some(tx_id) = self.get_mv_tx_id() {
-                            mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
+                {
+                    let _mutation_guard = self.begin_schema_mutation();
+                    if self.mvcc_enabled() {
+                        if let Some(mv_store) = self.mv_store().as_ref() {
+                            if let Some(tx_id) = self.get_mv_tx_id() {
+                                mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
+                            }
                         }
+                        pager.end_read_tx();
+                    } else {
+                        pager.rollback_tx(self);
                     }
-                    pager.end_read_tx();
-                } else {
-                    pager.rollback_tx(self);
                 }
                 // Roll back all attached DB transactions regardless of main
                 // DB mode — a :memory: attached DB may use WAL even when the
@@ -4067,6 +4198,7 @@ impl Connection {
             return;
         };
         let pager = self.pager.load();
+        let _mutation_guard = self.begin_schema_mutation();
         mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
     }
 
@@ -4544,14 +4676,14 @@ impl Connection {
         T: crate::vtab::InternalVirtualTable + 'static,
     {
         let name = self.db.register_internal_vtab(table)?;
-        *self.schema.write() = self.db.clone_schema();
+        self.replace_main_schema(self.db.clone_schema());
         self.bump_prepare_context_generation();
         Ok(name)
     }
 
     pub fn register_virtual_table(&self, table: Arc<crate::VirtualTable>) -> Result<String> {
         let name = self.db.register_virtual_table(table)?;
-        *self.schema.write() = self.db.clone_schema();
+        self.replace_main_schema(self.db.clone_schema());
         self.bump_prepare_context_generation();
         Ok(name)
     }
@@ -4762,6 +4894,7 @@ impl Connection {
     #[inline]
     pub fn with_schema_mut<T>(&self, f: impl FnOnce(&mut Schema) -> T) -> Result<T> {
         let mut schema_ref = self.schema.write();
+        let _mutation_guard = self.begin_schema_mutation();
         let schema = Schema::try_make_mut(&mut schema_ref)?;
         Ok(f(schema))
     }
@@ -7073,20 +7206,23 @@ impl Connection {
         pager: &Arc<Pager>,
         clear_attached_schemas: bool,
     ) {
-        if let Some(mv_store) = self.mv_store().as_ref() {
-            if let Some(tx_id) = self.get_mv_tx_id() {
-                self.auto_commit.store(true, Ordering::SeqCst);
-                if mv_store.is_tx_rollbackable(tx_id) {
-                    mv_store.rollback_tx(tx_id, pager.clone(), self, crate::MAIN_DB_ID);
-                } else {
-                    self.set_mv_tx(None);
+        {
+            let _mutation_guard = self.begin_schema_mutation();
+            if let Some(mv_store) = self.mv_store().as_ref() {
+                if let Some(tx_id) = self.get_mv_tx_id() {
+                    self.auto_commit.store(true, Ordering::SeqCst);
+                    if mv_store.is_tx_rollbackable(tx_id) {
+                        mv_store.rollback_tx(tx_id, pager.clone(), self, crate::MAIN_DB_ID);
+                    } else {
+                        self.set_mv_tx(None);
+                    }
                 }
+                pager.end_read_tx();
+                self.rollback_attached_mvcc_txs(clear_attached_schemas);
+            } else {
+                pager.rollback_tx(self);
+                self.auto_commit.store(true, Ordering::SeqCst);
             }
-            pager.end_read_tx();
-            self.rollback_attached_mvcc_txs(clear_attached_schemas);
-        } else {
-            pager.rollback_tx(self);
-            self.auto_commit.store(true, Ordering::SeqCst);
         }
         // Amphora (G7 step 2, `AC-NS.2.1`): the versioned storage's transaction rolls back with
         // the pager's, so a statement abandoned or failed mid-write leaves nothing for the next

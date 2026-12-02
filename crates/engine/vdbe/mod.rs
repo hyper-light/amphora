@@ -1108,6 +1108,74 @@ pub struct ProgramState {
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
+    /// Lock-free cache of dependent materialized-view presence for this connection's
+    /// main schema, validated against `(schema_generation, prepare_context_generation)`.
+    pub(crate) dependent_views_cache: DependentViewsCache,
+    /// Per-program analysis of which cursors are eligible for the guarded sequential
+    /// `op_new_rowid` rightmost-leaf fast path.
+    pub(crate) new_rowid_fast_path: NewRowidFastPath,
+}
+
+/// Cached dependent materialized-view check on [`ProgramState`].
+///
+/// Always validated against the connection's monotonic `schema_generation` and
+/// `prepare_context_generation` before returning a cached answer, so any DDL,
+/// in-transaction `CREATE MATERIALIZED VIEW` / `DROP VIEW`, `ROLLBACK`,
+/// `ROLLBACK TO SAVEPOINT`, `VACUUM`, or MVCC checkpoint publish invalidates immediately.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum DependentViewsCache {
+    #[default]
+    Empty,
+    /// At `(schema_gen, prepare_gen)`, the main schema has no materialized views on any table.
+    NoMaterializedViews { schema_gen: u64, prepare_gen: u64 },
+    /// At `(schema_gen, prepare_gen)`, the main schema has materialized views; caches the
+    /// result for the last queried table name (bounded to one `String` per statement).
+    ForTable {
+        schema_gen: u64,
+        prepare_gen: u64,
+        table_name: String,
+        has_dependent_views: bool,
+    },
+}
+
+/// Cached per-program eligibility for the guarded sequential `op_new_rowid` fast path.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum NewRowidFastPath {
+    #[default]
+    Unknown,
+    /// Program contains trigger/FK subprograms or failed analysis allocation; never fast-path.
+    Disabled,
+    /// Program has no subprograms; cursors NOT in `disallowed` may use the rightmost-leaf fast path.
+    Analyzed { disallowed: BitSet<usize> },
+}
+
+fn analyze_new_rowid_fast_path(program: &Program) -> NewRowidFastPath {
+    let mut disallowed = BitSet::default();
+    for (insn, _) in &program.prepared.insns {
+        let disallowed_cursor = match insn {
+            Insn::Program { .. } => return NewRowidFastPath::Disabled,
+            Insn::Insert { cursor, flag, .. }
+                if flag.has(insn::InsertFlags::REQUIRE_SEEK)
+                    || flag.has(insn::InsertFlags::SKIP_LAST_ROWID)
+                    || flag.has(insn::InsertFlags::UPDATE_ROWID_CHANGE) =>
+            {
+                Some(*cursor)
+            }
+            Insn::Delete { cursor_id, .. } => Some(*cursor_id),
+            Insn::NewRowid {
+                cursor,
+                prev_largest_reg,
+                ..
+            } if *prev_largest_reg != 0 => Some(*cursor),
+            _ => None,
+        };
+        if let Some(cursor_id) = disallowed_cursor {
+            if disallowed.set(cursor_id).is_err() {
+                return NewRowidFastPath::Disabled;
+            }
+        }
+    }
+    NewRowidFastPath::Analyzed { disallowed }
 }
 
 /// Lets an `arc_swap::Cache` follow the MvStore slot of a database.
@@ -1225,6 +1293,8 @@ impl ProgramState {
             pending_cdc_info: None,
             subprogram_stmt_cache: HashMap::default(),
             mv_store_cache: None,
+            dependent_views_cache: DependentViewsCache::Empty,
+            new_rowid_fast_path: NewRowidFastPath::Unknown,
         }
     }
 
@@ -1359,6 +1429,8 @@ impl ProgramState {
             self.row_counts.clear();
             self.like_matchers.clear();
             self.func_like_matchers.clear();
+            self.dependent_views_cache = DependentViewsCache::Empty;
+            self.new_rowid_fast_path = NewRowidFastPath::Unknown;
         } else {
             self.row_counts.fill(0);
         }
@@ -1565,6 +1637,24 @@ impl ProgramState {
             "statement state used with a connection on another database"
         );
         cache.load()
+    }
+
+    /// Returns `true` iff `cursor_id` in `program` is free of triggers/subprograms,
+    /// `AUTOINCREMENT`, `ON CONFLICT DO UPDATE`, `REPLACE`, and cursor deletes, making it
+    /// eligible for the guarded sequential `op_new_rowid` rightmost-leaf fast path.
+    #[inline]
+    pub(crate) fn new_rowid_fast_path_eligible(
+        &mut self,
+        program: &Program,
+        cursor_id: CursorID,
+    ) -> bool {
+        if matches!(self.new_rowid_fast_path, NewRowidFastPath::Unknown) {
+            self.new_rowid_fast_path = analyze_new_rowid_fast_path(program);
+        }
+        match &self.new_rowid_fast_path {
+            NewRowidFastPath::Analyzed { disallowed } => !disallowed.get(cursor_id),
+            NewRowidFastPath::Unknown | NewRowidFastPath::Disabled => false,
+        }
     }
 
     #[inline]
@@ -2321,6 +2411,7 @@ impl Program {
         if self.connection.is_closed() {
             let tx_state = self.connection.get_tx_state();
             if let TransactionState::Write { .. } = tx_state {
+                let _mutation_guard = self.connection.begin_schema_mutation();
                 pager.rollback_tx(&self.connection);
             }
             return Err(LimboError::InternalError("Connection closed".to_string()).into());
@@ -2420,6 +2511,7 @@ impl Program {
                 // Connection is closed for whatever reason, rollback the transaction.
                 let state = self.connection.get_tx_state();
                 if let TransactionState::Write { .. } = state {
+                    let _mutation_guard = self.connection.begin_schema_mutation();
                     pager.rollback_tx(&self.connection);
                 }
                 return Err(LimboError::InternalError("Connection closed".to_string()).into());
@@ -2471,6 +2563,7 @@ impl Program {
             // Connection is closed for whatever reason, rollback the transaction.
             let tx_state = self.connection.get_tx_state();
             if let TransactionState::Write { .. } = tx_state {
+                let _mutation_guard = self.connection.begin_schema_mutation();
                 pager.rollback_tx(&self.connection);
             }
             return Err(LimboError::InternalError("Connection closed".to_string()).into());
@@ -2903,6 +2996,7 @@ impl Program {
     fn closed_during_step(&self, pager: &Arc<Pager>) -> Box<LimboError> {
         // Connection is closed for whatever reason, rollback the transaction.
         if let TransactionState::Write { .. } = self.connection.get_tx_state() {
+            let _mutation_guard = self.connection.begin_schema_mutation();
             pager.rollback_tx(&self.connection);
         }
         LimboError::InternalError("Connection closed".to_string()).into()
@@ -3520,6 +3614,7 @@ impl Program {
         let txn_finish_result = if !rollback {
             pager.commit_tx(connection, connection.get_sync_mode(), true)
         } else {
+            let _mutation_guard = connection.begin_schema_mutation();
             pager.rollback_tx(connection);
             Ok(IOResult::Done(()))
         };
@@ -4122,7 +4217,10 @@ impl Program {
                  conflict rollback"
             )));
         }
-        mv_store.rollback_tx(outer_tx_id, pager, &self.connection, db);
+        {
+            let _mutation_guard = self.connection.begin_schema_mutation();
+            mv_store.rollback_tx(outer_tx_id, pager, &self.connection, db);
+        }
         // `rollback_tx` clears the connection's MVCC tx slot for this db. The caller's
         // generic rollback then has no current tx to inspect, so it will not flip
         // autocommit for us.

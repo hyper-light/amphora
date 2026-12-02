@@ -4994,13 +4994,21 @@ pub fn halt(
                 .swap(0, Ordering::AcqRel);
             if deferred_violations > 0 {
                 vtab_rollback_all(&program.connection)?;
-                if let Some(mv_store) = mv_store.as_ref() {
-                    if let Some(tx_id) = program.connection.get_mv_tx_id() {
-                        mv_store.rollback_tx(tx_id, pager.clone(), &program.connection, MAIN_DB_ID);
+                {
+                    let _mutation_guard = program.connection.begin_schema_mutation();
+                    if let Some(mv_store) = mv_store.as_ref() {
+                        if let Some(tx_id) = program.connection.get_mv_tx_id() {
+                            mv_store.rollback_tx(
+                                tx_id,
+                                pager.clone(),
+                                &program.connection,
+                                MAIN_DB_ID,
+                            );
+                        }
+                        pager.end_read_tx();
+                    } else {
+                        pager.rollback_tx(&program.connection);
                     }
-                    pager.end_read_tx();
-                } else {
-                    pager.rollback_tx(&program.connection);
                 }
                 program.connection.set_tx_state(TransactionState::None);
                 return Err(LimboError::ForeignKeyConstraint(
@@ -6471,14 +6479,17 @@ pub fn op_auto_commit(
 
         match tx_op {
             TxOp::Rollback => {
-                if let Some(mv_store) = mv_store.as_ref() {
-                    if let Some(tx_id) = conn.get_mv_tx_id() {
-                        mv_store.rollback_tx(tx_id, pager.clone(), &conn, MAIN_DB_ID);
+                {
+                    let _mutation_guard = conn.begin_schema_mutation();
+                    if let Some(mv_store) = mv_store.as_ref() {
+                        if let Some(tx_id) = conn.get_mv_tx_id() {
+                            mv_store.rollback_tx(tx_id, pager.clone(), &conn, MAIN_DB_ID);
+                        }
+                        pager.end_read_tx();
+                        conn.rollback_attached_mvcc_txs(true);
+                    } else {
+                        pager.rollback_tx(&conn);
                     }
-                    pager.end_read_tx();
-                    conn.rollback_attached_mvcc_txs(true);
-                } else {
-                    pager.rollback_tx(&conn);
                 }
                 conn.rollback_attached_wal_txns();
                 conn.rollback_temp_schema();
@@ -6836,7 +6847,7 @@ pub fn op_savepoint(
             // consistent across tables / indexes / sequences without any
             // I/O.
             if let Some(info) = frame_info {
-                *conn.schema.write() = info.main_schema_snapshot;
+                conn.replace_main_schema(info.main_schema_snapshot);
                 if let Some(temp_db) = conn.temp.database.read().as_ref() {
                     match info.temp_schema_snapshot {
                         Some(snap) => *temp_db.db.schema.lock() = snap,
@@ -14647,6 +14658,83 @@ fn skipping_on_delete(
     skipping_hand(program, root, column, write);
 }
 
+/// Returns whether `table_name` has dependent materialized views on `program.connection`'s
+/// main schema, using `state.dependent_views_cache` validated lock-free against the
+/// connection's monotonic `schema_generation` and `prepare_context_generation`.
+#[inline]
+fn program_has_dependent_views(
+    program: &Program,
+    state: &mut ProgramState,
+    table_name: &str,
+) -> bool {
+    let conn = &program.connection;
+    let schema_gen = conn.schema_generation();
+    let prepare_gen = conn.prepare_context_generation();
+    match &state.dependent_views_cache {
+        crate::vdbe::DependentViewsCache::NoMaterializedViews {
+            schema_gen: cached_schema_gen,
+            prepare_gen: cached_prepare_gen,
+        } if *cached_schema_gen == schema_gen && *cached_prepare_gen == prepare_gen => {
+            return false;
+        }
+        crate::vdbe::DependentViewsCache::ForTable {
+            schema_gen: cached_schema_gen,
+            prepare_gen: cached_prepare_gen,
+            table_name: cached_table,
+            has_dependent_views,
+        } if *cached_schema_gen == schema_gen
+            && *cached_prepare_gen == prepare_gen
+            && cached_table == table_name =>
+        {
+            return *has_dependent_views;
+        }
+        _ => {}
+    }
+
+    #[cfg(test)]
+    conn.record_dependent_views_schema_read();
+    let schema = conn.schema.read();
+    let in_flight_before = conn.schema_mutations_in_flight();
+    let gen_before = conn.schema_generation();
+    let prep_before = conn.prepare_context_generation();
+    let no_materialized_views = schema
+        .table_to_materialized_views
+        .values()
+        .all(Vec::is_empty);
+    let has_dependent_views = if no_materialized_views {
+        false
+    } else {
+        !schema
+            .get_dependent_materialized_views(table_name)
+            .is_empty()
+    };
+    let gen_after = conn.schema_generation();
+    let prep_after = conn.prepare_context_generation();
+    let in_flight_after = conn.schema_mutations_in_flight();
+    drop(schema);
+
+    if in_flight_before == 0
+        && in_flight_after == 0
+        && gen_before == gen_after
+        && prep_before == prep_after
+    {
+        state.dependent_views_cache = if no_materialized_views {
+            crate::vdbe::DependentViewsCache::NoMaterializedViews {
+                schema_gen: gen_before,
+                prepare_gen: prep_before,
+            }
+        } else {
+            crate::vdbe::DependentViewsCache::ForTable {
+                schema_gen: gen_before,
+                prepare_gen: prep_before,
+                table_name: table_name.to_owned(),
+                has_dependent_views,
+            }
+        };
+    }
+    has_dependent_views
+}
+
 pub fn op_insert(
     program: &Program,
     state: &mut ProgramState,
@@ -14667,11 +14755,10 @@ pub fn op_insert(
     loop {
         match state.active_op_state.insert().sub_state {
             OpInsertSubState::MaybeCaptureRecord => {
-                let has_dependent_views = {
-                    let schema = program.connection.schema.read();
-                    !schema
-                        .get_dependent_materialized_views(table_name)
-                        .is_empty()
+                let has_dependent_views = if flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT) {
+                    false
+                } else {
+                    program_has_dependent_views(program, state, table_name)
                 };
                 state.active_op_state.insert().has_dependent_views = has_dependent_views;
                 let skip_installs = program.connection.db.skipping.installs();
@@ -14957,7 +15044,6 @@ pub fn op_insert(
                     let mut new_values = record.get_values_owned()?;
 
                     // Fix rowid alias columns: replace Null with actual rowid value
-                    let schema = program.connection.schema.read();
                     if let Some(table) = schema.get_table(table_name) {
                         for (i, col) in table.columns().iter().enumerate() {
                             if col.is_rowid_alias() && i < new_values.len() {
@@ -15051,9 +15137,8 @@ pub fn op_delete(
         match state.active_op_state.delete().sub_state {
             OpDeleteSubState::MaybeCaptureRecord => {
                 let skip_on = skipping_watched_root(program, state, *cursor_id).is_some();
-                let schema = program.connection.schema.read();
-                let dependent_views = schema.get_dependent_materialized_views(table_name);
-                if dependent_views.is_empty() && !skip_on {
+                let has_dependent_views = program_has_dependent_views(program, state, table_name);
+                if !has_dependent_views && !skip_on {
                     state.active_op_state.delete().sub_state = OpDeleteSubState::Delete;
                     continue;
                 }
@@ -15072,10 +15157,13 @@ pub fn op_delete(
                         let mut values = record.get_values_owned()?;
 
                         // Fix rowid alias columns: replace Null with actual rowid value
+                        let schema = program.connection.schema.read();
                         if let Some(table) = schema.get_table(table_name) {
                             for (i, col) in table.columns().iter().enumerate() {
-                                if col.is_rowid_alias() && i < values.len() {
-                                    values[i] = Value::from_i64(key);
+                                if col.is_rowid_alias() {
+                                    if let Some(slot) = values.get_mut(i) {
+                                        *slot = Value::from_i64(key);
+                                    }
                                 }
                             }
                         }
@@ -15097,9 +15185,7 @@ pub fn op_delete(
                 // Increment metrics for row write (DELETE is a write operation)
                 skipping_on_delete(program, state, *cursor_id);
                 state.record_rows_written(1);
-                let schema = program.connection.schema.read();
-                let dependent_views = schema.get_dependent_materialized_views(table_name);
-                if dependent_views.is_empty() {
+                if !program_has_dependent_views(program, state, table_name) {
                     break;
                 }
                 state.active_op_state.delete().sub_state = OpDeleteSubState::ApplyViewChange;
@@ -15487,6 +15573,74 @@ pub fn op_new_rowid(
     })
 }
 
+/// Guarded sequential `op_new_rowid` fast path for standard `BTreeCursor` inserts.
+///
+/// Uses `BTreeCursor::is_on_valid_rightmost_leaf()` to prove the cursor stands on a
+/// live, non-empty rightmost leaf page with verified rightmost ancestors, reads the
+/// actual last cell's rowid directly from that leaf (never a cached integer), and
+/// positions the cursor on the last cell so `OpNewRowidState::GoNext` advances into
+/// the append slot in O(1) without descending from the root.
+///
+/// Returns `Ok(false)` to fall back cleanly to `SeekingToLast` whenever the cursor is
+/// not a standard table `BTreeCursor`, `AUTOINCREMENT` / triggers / subprograms /
+/// `ON CONFLICT DO UPDATE` / `REPLACE` are active, `last_rowid == i64::MAX`, the leaf
+/// is empty or invalidated, or the cursor cannot advance within the leaf.
+fn try_fast_sequential_new_rowid(
+    program: &Program,
+    state: &mut ProgramState,
+    cursor_id: crate::vdbe::CursorID,
+    rowid_reg: usize,
+    prev_largest_reg: usize,
+) -> crate::Result<bool> {
+    if prev_largest_reg != 0
+        || program.is_trigger_subprogram()
+        || state.program_depth > 0
+        || program.connection.is_nested_stmt()
+        || !state.new_rowid_fast_path_eligible(program, cursor_id)
+    {
+        return Ok(false);
+    }
+
+    let cursor_ref = state.get_cursor(cursor_id).as_btree_mut() as &mut dyn Any;
+    let Some(btree_cursor) = cursor_ref.downcast_mut::<BTreeCursor>() else {
+        return Ok(false);
+    };
+    if !btree_cursor.has_rowid()
+        || btree_cursor.get_skip_advance()
+        || !btree_cursor.is_on_valid_rightmost_leaf()
+    {
+        return Ok(false);
+    }
+
+    let (last_cell, last_rowid) = {
+        let Some(leaf) = btree_cursor.table_leaf_under_cursor() else {
+            return Ok(false);
+        };
+        let Some(last_cell) = leaf.contents.cell_count().checked_sub(1) else {
+            return Ok(false);
+        };
+        let last_rowid = leaf.contents.cell_table_leaf_read_rowid(last_cell)?;
+        (last_cell, last_rowid)
+    };
+
+    let Some(next_rowid) = last_rowid.checked_add(1) else {
+        return Ok(false);
+    };
+
+    if !btree_cursor.advance_within_leaf_to(last_cell) {
+        return Ok(false);
+    }
+
+    let Some(reg) = state.registers.get_mut(rowid_reg) else {
+        return Err(LimboError::InternalError(
+            "NewRowid has no such register".into(),
+        ));
+    };
+    reg.set_int(next_rowid);
+    tracing::trace!("new_rowid(fast)={}", next_rowid);
+    Ok(true)
+}
+
 fn new_rowid_inner(
     program: &Program,
     state: &mut ProgramState,
@@ -15588,7 +15742,20 @@ fn new_rowid_inner(
                             mvcc_already_initialized: false,
                         };
                     }
+                } else if try_fast_sequential_new_rowid(
+                    program,
+                    state,
+                    *cursor,
+                    *rowid_reg,
+                    *prev_largest_reg,
+                )? {
+                    #[cfg(test)]
+                    program.connection.record_new_rowid_fast_hit();
+                    *state.active_op_state.new_rowid() = OpNewRowidState::GoNext;
+                    continue;
                 } else {
+                    #[cfg(test)]
+                    program.connection.record_new_rowid_root_descent();
                     *state.active_op_state.new_rowid() = OpNewRowidState::SeekingToLast {
                         mvcc_already_initialized: false,
                     };
@@ -17773,7 +17940,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                 } else if db != crate::MAIN_DB_ID {
                     conn.database_schemas().write().insert(db, schema_arc);
                 } else {
-                    *conn.schema.write() = schema_arc;
+                    conn.replace_main_schema(schema_arc);
                 }
                 drop(stmt);
                 conn.auto_commit
@@ -23027,7 +23194,11 @@ pub fn op_vacuum(
         .into());
     };
 
-    match vacuum_state.step(&program.connection) {
+    let step_result = {
+        let _mutation_guard = program.connection.begin_schema_mutation();
+        vacuum_state.step(&program.connection)
+    };
+    match step_result {
         Ok(IOResult::Done(())) => {
             state.op_vacuum_state = VacuumOpState::None;
             state.pc = state.pc.checked_add(1).or_overflow()?;
@@ -23055,6 +23226,7 @@ fn cleanup_op_vacuum_in_place(
     connection: &Arc<Connection>,
     vacuum_state: Box<VacuumInPlaceOpContext>,
 ) -> Result<()> {
+    let _mutation_guard = connection.begin_schema_mutation();
     vacuum_state.cleanup(connection)
 }
 
@@ -24709,5 +24881,919 @@ mod tests {
             result.is_ok(),
             "Negating a blob subscript with invalid UTF-8 text should not panic"
         );
+    }
+
+    fn w4a3_open_db(
+        opts: DatabaseOpts,
+        dialect: Arc<dyn crate::Dialect>,
+    ) -> (Arc<Database>, Arc<Connection>) {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db =
+            Database::open_file_with_flags(io, ":memory:", OpenFlags::Create, opts, None, dialect)
+                .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        (db, conn)
+    }
+
+    fn w4a3_query(conn: &Arc<Connection>, sql: &str) -> std::vec::Vec<std::vec::Vec<Value>> {
+        conn.prepare(sql).unwrap().run_collect_rows().unwrap()
+    }
+
+    fn w4a3_assert_integrity_ok(conn: &Arc<Connection>) {
+        let rows = w4a3_query(conn, "PRAGMA integrity_check");
+        assert_eq!(
+            rows.len(),
+            1,
+            "integrity_check returned multiple rows: {rows:?}"
+        );
+        assert_eq!(
+            rows[0].first().and_then(Value::to_text),
+            Some("ok"),
+            "integrity_check failed: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn w4a3_dependent_views_check_is_o1_for_multirow_and_repeated_inserts_and_deletes() {
+        let (_db, conn) = w4a3_open_db(
+            DatabaseOpts::new().with_views(true),
+            Arc::new(SqliteDialect),
+        );
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        conn.execute("CREATE TABLE other(id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+
+        // 1. Multi-row INSERT ... SELECT (500 rows through op_insert): O(1) schema reads.
+        conn.reset_dependent_views_schema_reads();
+        conn.execute(
+            "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 500) \
+             INSERT INTO t(id, v) SELECT n, n * 10 FROM cnt",
+        )
+        .unwrap();
+        assert_eq!(
+            conn.dependent_views_schema_reads(),
+            1,
+            "500-row INSERT ... SELECT must take O(1) dependent-view schema.read() locks"
+        );
+        assert_eq!(
+            w4a3_query(&conn, "SELECT COUNT(*), MIN(id), MAX(id) FROM t"),
+            std::vec![std::vec![
+                Value::from_i64(500),
+                Value::from_i64(1),
+                Value::from_i64(500)
+            ]]
+        );
+
+        // 2. Repeated single-row prepared INSERT (500 executions via stmt.reset()): O(1) schema reads.
+        conn.reset_dependent_views_schema_reads();
+        let mut insert_stmt = conn.prepare("INSERT INTO t(id, v) VALUES (?, ?)").unwrap();
+        for i in 501..=1000i64 {
+            insert_stmt.reset().unwrap();
+            insert_stmt
+                .bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            insert_stmt
+                .bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(i * 10))
+                .unwrap();
+            insert_stmt.run_ignore_rows().unwrap();
+        }
+        assert_eq!(
+            conn.dependent_views_schema_reads(),
+            1,
+            "500 repeated prepared INSERTs must take O(1) dependent-view schema.read() locks"
+        );
+
+        // 3. Multi-row UPDATE (200 rows): O(1) schema reads.
+        conn.reset_dependent_views_schema_reads();
+        conn.execute("UPDATE t SET v = v + 1 WHERE id <= 200")
+            .unwrap();
+        assert_eq!(
+            conn.dependent_views_schema_reads(),
+            1,
+            "200-row UPDATE must take O(1) dependent-view schema.read() locks"
+        );
+
+        // 4. Multi-row DELETE (500 rows): O(1) schema reads.
+        conn.reset_dependent_views_schema_reads();
+        conn.execute("DELETE FROM t WHERE id > 500").unwrap();
+        assert_eq!(
+            conn.dependent_views_schema_reads(),
+            1,
+            "500-row DELETE must take O(1) dependent-view schema.read() locks"
+        );
+        assert_eq!(
+            w4a3_query(&conn, "SELECT COUNT(*) FROM t"),
+            std::vec![std::vec![Value::from_i64(500)]]
+        );
+
+        // 5. Materialized view present on an UNRELATED table `other`: writes to `t` still O(1).
+        conn.execute("CREATE MATERIALIZED VIEW mv_other AS SELECT id, v FROM other")
+            .unwrap();
+        conn.reset_dependent_views_schema_reads();
+        conn.execute(
+            "WITH RECURSIVE cnt(n) AS (SELECT 501 UNION ALL SELECT n + 1 FROM cnt WHERE n < 700) \
+             INSERT INTO t(id, v) SELECT n, n * 10 FROM cnt",
+        )
+        .unwrap();
+        assert_eq!(
+            conn.dependent_views_schema_reads(),
+            1,
+            "200-row INSERT into unwatched table while another table has a materialized view must stay O(1)"
+        );
+        conn.execute("INSERT INTO other(id, v) VALUES (1, 99)")
+            .unwrap();
+        assert_eq!(
+            w4a3_query(&conn, "SELECT id, v FROM mv_other ORDER BY id"),
+            std::vec![std::vec![Value::from_i64(1), Value::from_i64(99)]]
+        );
+    }
+
+    #[test]
+    fn w4a3_in_tx_create_drop_and_savepoint_materialized_view_invalidates_cache_immediately() {
+        let (_db, conn) = w4a3_open_db(
+            DatabaseOpts::new().with_views(true),
+            Arc::new(SqliteDialect),
+        );
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+
+        // 1. In-transaction CREATE MATERIALIZED VIEW invalidates an already-warm prepared INSERT immediately.
+        let mut stmt = conn.prepare("INSERT INTO t(id, v) VALUES (?, ?)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(1))
+            .unwrap();
+        stmt.bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(10))
+            .unwrap();
+        stmt.run_ignore_rows().unwrap();
+
+        // Also keep a warm, non-reprepared ProgramState across the in-tx CREATE MATERIALIZED VIEW
+        // to prove lock-free cache invalidation even mid-statement (without Insn::Transaction reprepare!).
+        let mid_program = stmt.program.clone();
+        let mut mid_state = ProgramState::new(1, 1);
+        conn.reset_dependent_views_schema_reads();
+        assert!(!program_has_dependent_views(
+            &mid_program,
+            &mut mid_state,
+            "t"
+        ));
+        assert!(!program_has_dependent_views(
+            &mid_program,
+            &mut mid_state,
+            "t"
+        ));
+        assert_eq!(conn.dependent_views_schema_reads(), 1);
+
+        conn.execute("CREATE MATERIALIZED VIEW mv AS SELECT id, v FROM t")
+            .unwrap();
+
+        // Still inside the uncommitted transaction: mid_state MUST observe the new view immediately!
+        let reads_after_create = conn.dependent_views_schema_reads();
+        assert!(
+            program_has_dependent_views(&mid_program, &mut mid_state, "t"),
+            "in-tx CREATE MATERIALIZED VIEW before COMMIT must invalidate warm ProgramState cache immediately"
+        );
+        assert_eq!(
+            conn.dependent_views_schema_reads(),
+            reads_after_create + 1,
+            "cache miss must re-read schema once after in-tx CREATE MATERIALIZED VIEW"
+        );
+        assert!(
+            program_has_dependent_views(&mid_program, &mut mid_state, "t"),
+            "subsequent check on same generation stays true and hits cache"
+        );
+        assert_eq!(conn.dependent_views_schema_reads(), reads_after_create + 1);
+
+        for (id, v) in [(2i64, 20i64), (3, 30)] {
+            stmt.reset().unwrap();
+            stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(id))
+                .unwrap();
+            stmt.bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(v))
+                .unwrap();
+            stmt.run_ignore_rows().unwrap();
+        }
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(
+            w4a3_query(&conn, "SELECT id, v FROM mv ORDER BY id"),
+            std::vec![
+                std::vec![Value::from_i64(1), Value::from_i64(10)],
+                std::vec![Value::from_i64(2), Value::from_i64(20)],
+                std::vec![Value::from_i64(3), Value::from_i64(30)],
+            ],
+            "in-tx CREATE MATERIALIZED VIEW must immediately invalidate cached no-views state"
+        );
+
+        // Verify UPDATE and DELETE also propagate to the materialized view with O(1) view checks.
+        conn.reset_dependent_views_schema_reads();
+        conn.execute("UPDATE t SET v = v + 5 WHERE id <= 2")
+            .unwrap();
+        assert_eq!(conn.dependent_views_schema_reads(), 1);
+        conn.reset_dependent_views_schema_reads();
+        conn.execute("DELETE FROM t WHERE id = 2").unwrap();
+        assert_eq!(conn.dependent_views_schema_reads(), 1);
+        assert_eq!(
+            w4a3_query(&conn, "SELECT id, v FROM mv ORDER BY id"),
+            std::vec![
+                std::vec![Value::from_i64(1), Value::from_i64(15)],
+                std::vec![Value::from_i64(3), Value::from_i64(30)],
+            ],
+            "UPDATE and DELETE must maintain materialized view deltas accurately"
+        );
+        // Restore row 2 so downstream assertions remain exact.
+        conn.execute("UPDATE t SET v = 10 WHERE id = 1").unwrap();
+        conn.execute("INSERT INTO t(id, v) VALUES (2, 20)").unwrap();
+
+        // 2. In-transaction DROP VIEW invalidates cached has-views state cleanly.
+        conn.execute("BEGIN").unwrap();
+        conn.execute("DROP VIEW mv").unwrap();
+        assert!(
+            !program_has_dependent_views(&mid_program, &mut mid_state, "t"),
+            "in-tx DROP VIEW before COMMIT must invalidate warm ProgramState cache immediately"
+        );
+        stmt.reset().unwrap();
+        stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(4))
+            .unwrap();
+        stmt.bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(40))
+            .unwrap();
+        stmt.run_ignore_rows().unwrap();
+        conn.execute("COMMIT").unwrap();
+
+        // 3. schema_version ABA across ROLLBACK + CREATE MATERIALIZED VIEW:
+        //    schema_version bumps V -> V+1 (dummy table), prepared statement caches false at V+1,
+        //    ROLLBACK restores V, new tx CREATE MATERIALIZED VIEW bumps V -> V+1 again!
+        //    Monotonic connection schema_generation MUST catch the ABA and invalidate!
+        conn.execute("BEGIN").unwrap();
+        conn.execute("CREATE TABLE dummy_aba(x INTEGER)").unwrap();
+        let mut stmt_aba = conn.prepare("INSERT INTO t(id, v) VALUES (?, ?)").unwrap();
+        stmt_aba
+            .bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(5))
+            .unwrap();
+        stmt_aba
+            .bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(50))
+            .unwrap();
+        stmt_aba.run_ignore_rows().unwrap();
+        conn.execute("ROLLBACK").unwrap();
+
+        conn.execute("BEGIN").unwrap();
+        conn.execute("CREATE MATERIALIZED VIEW mv_aba AS SELECT id, v FROM t")
+            .unwrap();
+        stmt_aba.reset().unwrap();
+        stmt_aba
+            .bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(6))
+            .unwrap();
+        stmt_aba
+            .bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(60))
+            .unwrap();
+        stmt_aba.run_ignore_rows().unwrap();
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(
+            w4a3_query(&conn, "SELECT id, v FROM mv_aba ORDER BY id"),
+            std::vec![
+                std::vec![Value::from_i64(1), Value::from_i64(10)],
+                std::vec![Value::from_i64(2), Value::from_i64(20)],
+                std::vec![Value::from_i64(3), Value::from_i64(30)],
+                std::vec![Value::from_i64(4), Value::from_i64(40)],
+                std::vec![Value::from_i64(6), Value::from_i64(60)],
+            ],
+            "schema_version ABA after ROLLBACK must never serve stale no-views cache"
+        );
+
+        // 4. SAVEPOINT + CREATE MATERIALIZED VIEW + ROLLBACK TO SAVEPOINT invalidates cleanly.
+        conn.execute("DROP VIEW mv_aba").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("SAVEPOINT sp_mv").unwrap();
+        conn.execute("CREATE MATERIALIZED VIEW mv_sp AS SELECT id, v FROM t")
+            .unwrap();
+        stmt.reset().unwrap();
+        stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(7))
+            .unwrap();
+        stmt.bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(70))
+            .unwrap();
+        stmt.run_ignore_rows().unwrap();
+        conn.execute("ROLLBACK TO sp_mv").unwrap();
+        stmt.reset().unwrap();
+        stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(8))
+            .unwrap();
+        stmt.bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(80))
+            .unwrap();
+        stmt.run_ignore_rows().unwrap();
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(
+            w4a3_query(&conn, "SELECT id FROM t ORDER BY id"),
+            std::vec![
+                std::vec![Value::from_i64(1)],
+                std::vec![Value::from_i64(2)],
+                std::vec![Value::from_i64(3)],
+                std::vec![Value::from_i64(4)],
+                std::vec![Value::from_i64(6)],
+                std::vec![Value::from_i64(8)],
+            ]
+        );
+    }
+
+    #[test]
+    fn w4a3_skipping_installs_checked_live_per_row_never_elided() {
+        let (db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER)")
+            .unwrap();
+        let root_page = conn
+            .current_schema()
+            .get_btree_table("t")
+            .unwrap()
+            .root_page;
+
+        // Warm the prepared INSERT so ProgramState caches NoMaterializedViews.
+        conn.reset_dependent_views_schema_reads();
+        let mut stmt = conn.prepare("INSERT INTO t(id, x) VALUES (?, ?)").unwrap();
+        stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(1))
+            .unwrap();
+        stmt.bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(10))
+            .unwrap();
+        stmt.run_ignore_rows().unwrap();
+        assert_eq!(conn.dependent_views_schema_reads(), 1);
+
+        // Install a ZoneMap summary directly on db.skipping WITHOUT touching conn.schema!
+        // Only db.skipping.installs() changes — schema_generation stays identical.
+        let mut zones = crate::skipping::ZoneMapBuilder::new();
+        zones.row(1, Some(10)).unwrap();
+        let installs_before = db.skipping.installs();
+        assert_eq!(
+            db.skipping.set_checked(
+                root_page,
+                1,
+                crate::skipping::Skipping::ZoneMaps(zones.finish()),
+                || None
+            ),
+            None
+        );
+        assert!(
+            db.skipping.installs() > installs_before,
+            "installing a skipping summary must advance db.skipping.installs()"
+        );
+
+        // Execute the SAME prepared statement with an out-of-range x = 999_999.
+        // Dependent-view schema cache stays hot (still 1 schema read), yet skipping MUST see the write!
+        stmt.reset().unwrap();
+        stmt.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(2))
+            .unwrap();
+        stmt.bind_at(std::num::NonZero::new(2).unwrap(), Value::from_i64(999_999))
+            .unwrap();
+        stmt.run_ignore_rows().unwrap();
+        assert_eq!(
+            conn.dependent_views_schema_reads(),
+            1,
+            "schema-view cache stays hot when only skipping installs change"
+        );
+
+        // Verify the skipping summary either reflects the new row (includes rowid 2) or was marked stale,
+        // and NEVER skips rowid 2 on a lookup for x = 999_999!
+        let rows = w4a3_query(&conn, "SELECT id FROM t WHERE x = 999999");
+        assert_eq!(rows, std::vec![std::vec![Value::from_i64(2)]]);
+
+        // Also directly verify `skipping_missed_install` detects an install arriving mid-row
+        // between `MaybeCaptureRecord` (`since`) and `Insert` completion.
+        let mut zones2 = crate::skipping::ZoneMapBuilder::new();
+        zones2.row(1, Some(10)).unwrap();
+        zones2.row(2, Some(999_999)).unwrap();
+        let since = db.skipping.installs();
+        assert_eq!(
+            db.skipping.set_checked(
+                root_page,
+                1,
+                crate::skipping::Skipping::ZoneMaps(zones2.finish()),
+                || None
+            ),
+            None
+        );
+        // Simulate an op_insert that captured `since` before the install: calling skipping_missed_install
+        // must immediately mark the summary stale!
+        let cursor_stmt = conn
+            .prepare("INSERT INTO t(id, x) VALUES (3, 555)")
+            .unwrap();
+        let pager = conn.get_pager();
+        let btree = Box::new(BTreeCursor::new_table(pager, root_page, 2));
+        let mut state = ProgramState::new(1, 1);
+        state.cursors[0] = Some(Cursor::BTree(btree, None));
+        let program = cursor_stmt.program.clone();
+        skipping_missed_install(&program, &mut state, 0, since);
+        assert_eq!(
+            db.skipping.candidates(root_page, 1, (0, 1), (0, 1), 10, 10),
+            Err(crate::skipping::SkipRefusal::Stale),
+            "skipping_missed_install must immediately mark a summary installed mid-row stale"
+        );
+    }
+
+    #[test]
+    fn w4a3_new_rowid_sequential_fast_path_is_o1_across_splits_sqlite_and_pg() {
+        let pad = "P".repeat(512);
+
+        // 1. SQLite 3.54.1 dialect: 500 wide sequential inserts (forces multiple leaf splits, depth >= 2).
+        let (_db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+        conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+        conn.reset_new_rowid_counters();
+        conn.execute(format!(
+            "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 500) \
+             INSERT INTO t(v) SELECT '{pad}' || CAST(n AS TEXT) FROM cnt"
+        ))
+        .unwrap();
+        assert_eq!(
+            w4a3_query(&conn, "SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM t"),
+            std::vec![std::vec![
+                Value::from_i64(500),
+                Value::from_i64(1),
+                Value::from_i64(500),
+            ]]
+        );
+        assert_eq!(
+            conn.new_rowid_root_descents(),
+            1,
+            "SQLite: 500 sequential inserts across leaf splits must do only 1 root descent"
+        );
+        assert_eq!(
+            conn.new_rowid_fast_hits(),
+            499,
+            "SQLite: 499 subsequent sequential inserts must take the rightmost-leaf fast path"
+        );
+        w4a3_assert_integrity_ok(&conn);
+
+        // Starting from an already-populated multi-level table: another 300 sequential inserts.
+        conn.reset_new_rowid_counters();
+        conn.execute(format!(
+            "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 300) \
+             INSERT INTO t(v) SELECT '{pad}' || CAST(n AS TEXT) FROM cnt"
+        ))
+        .unwrap();
+        assert_eq!(
+            w4a3_query(&conn, "SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM t"),
+            std::vec![std::vec![
+                Value::from_i64(800),
+                Value::from_i64(1),
+                Value::from_i64(800),
+            ]]
+        );
+        assert_eq!(conn.new_rowid_root_descents(), 1);
+        assert_eq!(conn.new_rowid_fast_hits(), 299);
+        w4a3_assert_integrity_ok(&conn);
+
+        // 2. PostgreSQL 19 dialect: 500 wide sequential inserts into a non-PK table (hidden B-tree rowid).
+        let (_pg_db, pg_conn) =
+            w4a3_open_db(DatabaseOpts::new(), Arc::new(crate::PostgresDialect::new()));
+        pg_conn
+            .execute("CREATE TABLE t(seq INTEGER, v TEXT)")
+            .unwrap();
+        pg_conn.reset_new_rowid_counters();
+        pg_conn
+            .execute(format!(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 500) \
+                 INSERT INTO t(seq, v) SELECT n, '{pad}' || CAST(n AS TEXT) FROM cnt"
+            ))
+            .unwrap();
+        assert_eq!(
+            w4a3_query(&pg_conn, "SELECT COUNT(*), MIN(seq), MAX(seq) FROM t"),
+            std::vec![std::vec![
+                Value::from_i64(500),
+                Value::from_i64(1),
+                Value::from_i64(500),
+            ]]
+        );
+        assert_eq!(
+            pg_conn.new_rowid_root_descents(),
+            1,
+            "PG19: 500 sequential inserts across leaf splits must do only 1 root descent"
+        );
+        assert_eq!(
+            pg_conn.new_rowid_fast_hits(),
+            499,
+            "PG19: 499 subsequent sequential inserts must take the rightmost-leaf fast path"
+        );
+        w4a3_assert_integrity_ok(&pg_conn);
+    }
+
+    #[test]
+    fn w4a3_new_rowid_autoincrement_semantics_and_sqlite_full_at_max_rowid() {
+        let (_db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+            .unwrap();
+        conn.reset_new_rowid_counters();
+        conn.execute(
+            "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 20) \
+             INSERT INTO t(v) SELECT 'row' || CAST(n AS TEXT) FROM cnt",
+        )
+        .unwrap();
+        assert_eq!(
+            conn.new_rowid_fast_hits(),
+            0,
+            "AUTOINCREMENT must never take the sequential NewRowid fast path"
+        );
+        // Delete max row and verify AUTOINCREMENT never reuses 20.
+        conn.execute("DELETE FROM t WHERE id = 20").unwrap();
+        conn.execute("INSERT INTO t(v) VALUES ('after_del')")
+            .unwrap();
+        assert_eq!(
+            w4a3_query(&conn, "SELECT MAX(id) FROM t"),
+            std::vec![std::vec![Value::from_i64(21)]]
+        );
+        assert_eq!(
+            w4a3_query(&conn, "SELECT seq FROM sqlite_sequence WHERE name = 't'"),
+            std::vec![std::vec![Value::from_i64(21)]]
+        );
+
+        // Insert i64::MAX explicitly, then auto-insert MUST fail with SQLITE_FULL (DatabaseFull).
+        conn.execute("INSERT INTO t(id, v) VALUES (9223372036854775807, 'max')")
+            .unwrap();
+        let err = conn.execute("INSERT INTO t(v) VALUES ('overflow')");
+        assert!(
+            matches!(err, Err(LimboError::DatabaseFull)),
+            "AUTOINCREMENT at i64::MAX must fail with DatabaseFull (SQLITE_FULL), got {err:?}"
+        );
+        w4a3_assert_integrity_ok(&conn);
+    }
+
+    #[test]
+    fn w4a3_new_rowid_max_rowid_saturation_falls_back_to_random_free_rowid() {
+        let (_db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        // Start two rows below i64::MAX so a single INSERT ... SELECT crosses i64::MAX mid-statement!
+        let near_max = i64::MAX - 2;
+        conn.execute(format!("INSERT INTO t(id, v) VALUES ({near_max}, 'seed')"))
+            .unwrap();
+
+        conn.reset_new_rowid_counters();
+        conn.execute(
+            "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 15) \
+             INSERT INTO t(v) SELECT 'r' || CAST(n AS TEXT) FROM cnt",
+        )
+        .unwrap();
+
+        let rows = w4a3_query(&conn, "SELECT id FROM t ORDER BY id");
+        assert_eq!(
+            rows.len(),
+            16,
+            "all 15 auto-rowid inserts + seed must succeed"
+        );
+        let ids: std::vec::Vec<i64> = rows
+            .iter()
+            .map(|r| match r[0] {
+                Value::Numeric(Numeric::Integer(v)) => v,
+                ref other => panic!("expected integer id, got {other:?}"),
+            })
+            .collect();
+        // Strictly unique and sorted, containing near_max, near_max+1, i64::MAX, plus 13 random positive rowids.
+        for pair in ids.windows(2) {
+            assert!(pair[0] < pair[1], "duplicate or unsorted rowids: {ids:?}");
+        }
+        assert!(ids.contains(&near_max));
+        assert!(ids.contains(&(i64::MAX - 1)));
+        assert!(ids.contains(&i64::MAX));
+        assert!(ids.iter().all(|&id| id >= 1));
+        w4a3_assert_integrity_ok(&conn);
+    }
+
+    #[test]
+    fn w4a3_new_rowid_edge_cases_trigger_peer_delete_savepoint_replace_upsert() {
+        let pad = "E".repeat(400);
+
+        // 1. Trigger re-entrant INSERT on the SAME table.
+        {
+            let (_db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            conn.execute(
+                "CREATE TRIGGER tr_reentrant AFTER INSERT ON t WHEN NEW.v > 0 \
+                 BEGIN INSERT INTO t(v) VALUES (0); END",
+            )
+            .unwrap();
+            conn.reset_new_rowid_counters();
+            conn.execute(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 50) \
+                 INSERT INTO t(v) SELECT n FROM cnt",
+            )
+            .unwrap();
+            assert_eq!(
+                conn.new_rowid_fast_hits(),
+                0,
+                "statements with trigger subprograms must not take the NewRowid fast path"
+            );
+            assert_eq!(
+                w4a3_query(&conn, "SELECT COUNT(*), MIN(id), MAX(id) FROM t"),
+                std::vec![std::vec![
+                    Value::from_i64(100),
+                    Value::from_i64(1),
+                    Value::from_i64(100),
+                ]]
+            );
+            w4a3_assert_integrity_ok(&conn);
+        }
+
+        // 2. Peer cursor inserting a higher rowid on the SAME connection mid-stream.
+        {
+            let (_db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+            conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+            conn.execute("INSERT INTO t(rowid, v) VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+            let root_page = conn
+                .current_schema()
+                .get_btree_table("t")
+                .unwrap()
+                .root_page;
+            let pager = conn.get_pager();
+            let mut cur_a = Box::new(BTreeCursor::new_table(pager.clone(), root_page, 1));
+            cur_a.register_with_pager();
+            let mut cur_b = Box::new(BTreeCursor::new_table(pager.clone(), root_page, 1));
+            cur_b.register_with_pager();
+
+            // Position cur_a on the rightmost leaf (rowid 2).
+            loop {
+                match cur_a.seek_to_last().unwrap() {
+                    IOResult::Done(()) => break,
+                    IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+                }
+            }
+            assert!(cur_a.is_on_valid_rightmost_leaf());
+
+            // Peer cur_b inserts a much higher rowid (1000) into the same table!
+            let peer_rec = ImmutableRecord::from_values(&[Value::build_text("peer")], 1).unwrap();
+            loop {
+                match cur_b
+                    .seek(SeekKey::TableRowId(1000), SeekOp::GE { eq_only: true })
+                    .unwrap()
+                {
+                    IOResult::Done(_) => break,
+                    IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+                }
+            }
+            loop {
+                match cur_b
+                    .insert(&BTreeKey::new_table_rowid(1000, Some(&peer_rec)))
+                    .unwrap()
+                {
+                    IOResult::Done(()) => break,
+                    IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+                }
+            }
+            // Drop peer cursor so has_peers returns to false — cur_a's external_balance flag must STILL protect us!
+            drop(cur_b);
+            assert!(
+                !cur_a.is_on_valid_rightmost_leaf(),
+                "peer write must invalidate cur_a's rightmost-leaf fast-path eligibility"
+            );
+
+            // Execute op_new_rowid directly on cur_a: MUST return 1001, never stale 3!
+            let stmt = conn.prepare("INSERT INTO t(v) VALUES ('x')").unwrap();
+            let program = stmt.program.clone();
+            let mut state = ProgramState::new(2, 1);
+            state.cursors[0] = Some(Cursor::BTree(cur_a, None));
+            let insn = Insn::NewRowid {
+                cursor: 0,
+                rowid_reg: 1,
+                prev_largest_reg: 0,
+            };
+            loop {
+                match op_new_rowid(&program, &mut state, &insn, &pager).unwrap() {
+                    InsnFunctionStepResult::Step | InsnFunctionStepResult::Done => break,
+                    InsnFunctionStepResult::IO => {
+                        if let Some(io) = state.io_completions.take() {
+                            io.wait(&*pager.io).unwrap();
+                        }
+                    }
+                    InsnFunctionStepResult::Row => unreachable!(),
+                }
+            }
+            assert_eq!(
+                state.registers[1].get_value(),
+                &Value::from_i64(1001),
+                "op_new_rowid after peer insert(1000) must produce 1001"
+            );
+        }
+
+        // 3. DELETE of max rowids (emptying rightmost leaf) + subsequent sequential inserts.
+        {
+            let (_db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+            conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+            conn.execute(format!(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 200) \
+                 INSERT INTO t(v) SELECT '{pad}' || CAST(n AS TEXT) FROM cnt"
+            ))
+            .unwrap();
+            conn.execute("DELETE FROM t WHERE rowid > 150").unwrap();
+            conn.reset_new_rowid_counters();
+            conn.execute(format!(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 25) \
+                 INSERT INTO t(v) SELECT '{pad}' || CAST(n AS TEXT) FROM cnt"
+            ))
+            .unwrap();
+            assert_eq!(
+                w4a3_query(&conn, "SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM t"),
+                std::vec![std::vec![
+                    Value::from_i64(175),
+                    Value::from_i64(1),
+                    Value::from_i64(175),
+                ]]
+            );
+            assert_eq!(conn.new_rowid_root_descents(), 1);
+            assert_eq!(conn.new_rowid_fast_hits(), 24);
+            w4a3_assert_integrity_ok(&conn);
+        }
+
+        // 4. SAVEPOINT + ROLLBACK TO SAVEPOINT across splits.
+        {
+            let (_db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+            conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+            conn.execute("BEGIN").unwrap();
+            conn.execute(format!(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 50) \
+                 INSERT INTO t(v) SELECT '{pad}' || CAST(n AS TEXT) FROM cnt"
+            ))
+            .unwrap();
+            conn.execute("SAVEPOINT sp1").unwrap();
+            conn.execute(format!(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 120) \
+                 INSERT INTO t(v) SELECT '{pad}' || CAST(n AS TEXT) FROM cnt"
+            ))
+            .unwrap();
+            conn.execute("ROLLBACK TO sp1").unwrap();
+            conn.execute(format!(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 50) \
+                 INSERT INTO t(v) SELECT '{pad}' || CAST(n AS TEXT) FROM cnt"
+            ))
+            .unwrap();
+            conn.execute("COMMIT").unwrap();
+            assert_eq!(
+                w4a3_query(&conn, "SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM t"),
+                std::vec![std::vec![
+                    Value::from_i64(100),
+                    Value::from_i64(1),
+                    Value::from_i64(100),
+                ]]
+            );
+            w4a3_assert_integrity_ok(&conn);
+        }
+
+        // 5. INSERT OR REPLACE and ON CONFLICT DO UPDATE (must never take fast path).
+        {
+            let (_db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+            conn.execute("CREATE TABLE t(k INTEGER UNIQUE, v TEXT)")
+                .unwrap();
+            conn.reset_new_rowid_counters();
+            conn.execute(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 30) \
+                 INSERT OR REPLACE INTO t(k, v) SELECT (n % 10), 'r' || CAST(n AS TEXT) FROM cnt",
+            )
+            .unwrap();
+            assert_eq!(
+                conn.new_rowid_fast_hits(),
+                0,
+                "INSERT OR REPLACE must not take the sequential NewRowid fast path"
+            );
+            assert_eq!(
+                w4a3_query(&conn, "SELECT COUNT(*) FROM t"),
+                std::vec![std::vec![Value::from_i64(10)]]
+            );
+
+            conn.reset_new_rowid_counters();
+            conn.execute(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 20) \
+                 INSERT INTO t(k, v) SELECT (n % 10), 'u' || CAST(n AS TEXT) FROM cnt \
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            )
+            .unwrap();
+            assert_eq!(
+                conn.new_rowid_fast_hits(),
+                0,
+                "ON CONFLICT DO UPDATE must not take the sequential NewRowid fast path"
+            );
+            assert_eq!(
+                w4a3_query(&conn, "SELECT COUNT(*) FROM t"),
+                std::vec![std::vec![Value::from_i64(10)]]
+            );
+            w4a3_assert_integrity_ok(&conn);
+        }
+
+        // 6. Negative rowids match exact existing op_new_rowid semantics.
+        {
+            let (_db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+            conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+            conn.execute("INSERT INTO t(rowid, v) VALUES (-10, 'neg')")
+                .unwrap();
+            conn.execute(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 5) \
+                 INSERT INTO t(v) SELECT 'n' || CAST(n AS TEXT) FROM cnt",
+            )
+            .unwrap();
+            assert_eq!(
+                w4a3_query(&conn, "SELECT rowid FROM t ORDER BY rowid"),
+                std::vec![
+                    std::vec![Value::from_i64(-10)],
+                    std::vec![Value::from_i64(-9)],
+                    std::vec![Value::from_i64(-8)],
+                    std::vec![Value::from_i64(-7)],
+                    std::vec![Value::from_i64(-6)],
+                    std::vec![Value::from_i64(-5)],
+                ]
+            );
+            w4a3_assert_integrity_ok(&conn);
+        }
+
+        // 7. Mixed explicit + NULL rowids and INSERT OR IGNORE unique conflicts.
+        {
+            let (_db, conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT)")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO t(id, k, v) VALUES \
+                 (NULL, 1, 'a'), (100, 2, 'b'), (NULL, 3, 'c'), (5, 4, 'd'), (NULL, 5, 'e')",
+            )
+            .unwrap();
+            assert_eq!(
+                w4a3_query(&conn, "SELECT id, k FROM t ORDER BY id"),
+                std::vec![
+                    std::vec![Value::from_i64(1), Value::from_i64(1)],
+                    std::vec![Value::from_i64(5), Value::from_i64(4)],
+                    std::vec![Value::from_i64(100), Value::from_i64(2)],
+                    std::vec![Value::from_i64(101), Value::from_i64(3)],
+                    std::vec![Value::from_i64(102), Value::from_i64(5)],
+                ]
+            );
+            // INSERT OR IGNORE hitting conflicts after NewRowid leaves has_record=false;
+            // subsequent non-conflicting rows must continue cleanly without corrupting order.
+            conn.execute(
+                "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 20) \
+                 INSERT OR IGNORE INTO t(k, v) SELECT (n % 8), 'ign' || CAST(n AS TEXT) FROM cnt",
+            )
+            .unwrap();
+            assert_eq!(
+                w4a3_query(&conn, "SELECT COUNT(*), MIN(id), MAX(id) FROM t"),
+                std::vec![std::vec![
+                    Value::from_i64(8),
+                    Value::from_i64(1),
+                    Value::from_i64(105),
+                ]]
+            );
+            w4a3_assert_integrity_ok(&conn);
+        }
+
+        // 8. Versioned storage (VersionedCursor) and MVCC (MvCursor) never hit BTreeCursor fast path.
+        {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let db = Database::open_file_with_flags(
+                io,
+                ":memory:",
+                OpenFlags::Create,
+                DatabaseOpts::new(),
+                None,
+                Arc::new(SqliteDialect),
+            )
+            .unwrap();
+            let vconn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            vconn.execute("CREATE TABLE t(v TEXT)").unwrap();
+            vconn.reset_new_rowid_counters();
+            vconn
+                .execute(
+                    "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 30) \
+                     INSERT INTO t(v) SELECT 'v' || CAST(n AS TEXT) FROM cnt",
+                )
+                .unwrap();
+            assert_eq!(
+                vconn.new_rowid_fast_hits(),
+                0,
+                "VersionedCursor must never take the BTreeCursor fast path"
+            );
+            assert_eq!(
+                w4a3_query(&vconn, "SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM t"),
+                std::vec![std::vec![
+                    Value::from_i64(30),
+                    Value::from_i64(1),
+                    Value::from_i64(30),
+                ]]
+            );
+
+            // MVCC (MvCursor): never takes the BTreeCursor fast path.
+            let (_mv_db, mv_conn) = w4a3_open_db(DatabaseOpts::new(), Arc::new(SqliteDialect));
+            let _ = w4a3_query(&mv_conn, "PRAGMA journal_mode = 'mvcc'");
+            mv_conn.execute("CREATE TABLE t(v TEXT)").unwrap();
+            mv_conn.reset_new_rowid_counters();
+            mv_conn
+                .execute(
+                    "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 30) \
+                     INSERT INTO t(v) SELECT 'm' || CAST(n AS TEXT) FROM cnt",
+                )
+                .unwrap();
+            assert_eq!(
+                mv_conn.new_rowid_fast_hits(),
+                0,
+                "MvCursor must never take the BTreeCursor fast path"
+            );
+            assert_eq!(
+                w4a3_query(&mv_conn, "SELECT COUNT(*), MIN(rowid), MAX(rowid) FROM t"),
+                std::vec![std::vec![
+                    Value::from_i64(30),
+                    Value::from_i64(1),
+                    Value::from_i64(30),
+                ]]
+            );
+        }
     }
 }
