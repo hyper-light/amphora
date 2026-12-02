@@ -192,7 +192,7 @@ impl Source for Metered {
     fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
         let taken = match self.inner.take(what, bytes) {
             Ok(()) => Ok(()),
-            Err(LimboError::MemoryBudget(_)) => {
+            Err(LimboError::MemoryBudget(_)) if !self.inner.reclaims_on_refusal() => {
                 super::memory::reclaim_idle_credits();
                 self.inner.take(what, bytes)
             }
@@ -225,6 +225,10 @@ impl Source for Metered {
 
     fn room(&self) -> Result<u64> {
         self.inner.room()
+    }
+
+    fn reclaims_on_refusal(&self) -> bool {
+        true
     }
 }
 
@@ -4836,5 +4840,85 @@ mod tests {
         check_pressure("pressure-64x16x100-half", 64, 16, 100, None);
         check_pressure("pressure-64x16x100-34077", 64, 16, 100, Some(34_077));
         check_pressure("pressure-64x1x100-half", 64, 1, 100, None);
+    }
+
+    /// W4-C3 R3 (P4): `Metered::take` skips redundant global `reclaim_idle_credits()` sweeps when
+    /// its inner `Source` already reclaims on refusal (`reclaims_on_refusal() == true`), while
+    /// still running one global sweep for non-reclaiming sources like raw `Capped`.
+    #[test]
+    fn w4_c3_r3_metered_skips_redundant_global_reclaim_when_inner_reclaims_on_refusal() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct ReclaimingCapped {
+            inner: Capped,
+        }
+
+        impl Source for ReclaimingCapped {
+            fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+                match self.inner.take(what, bytes) {
+                    Ok(()) => Ok(()),
+                    Err(LimboError::MemoryBudget(_)) => {
+                        super::memory::reclaim_idle_credits();
+                        self.inner.take(what, bytes)
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            fn give(&self, bytes: u64) {
+                self.inner.give(bytes);
+            }
+            fn room(&self) -> Result<u64> {
+                self.inner.room()
+            }
+            fn reclaims_on_refusal(&self) -> bool {
+                true
+            }
+        }
+
+        let caller = std::thread::current().id();
+        let sweeps = Arc::new(AtomicU64::new(0));
+        let sweeps_cb = Arc::clone(&sweeps);
+        let _probe = super::memory::register_reclaimer(Arc::new(move || {
+            if std::thread::current().id() == caller {
+                sweeps_cb.fetch_add(1, Ordering::AcqRel);
+            }
+            0
+        }));
+
+        // Inner already reclaims -> Metered runs 1 total sweep (not 3).
+        let reclaiming = Metered {
+            inner: Arc::new(ReclaimingCapped {
+                inner: Capped::new(64),
+            }),
+            meter: Mutex::new(Meter::default()),
+        };
+        assert!(reclaiming.reclaims_on_refusal());
+        sweeps.store(0, Ordering::Release);
+        assert!(matches!(
+            reclaiming.take("a column copy", 128),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert_eq!(
+            sweeps.load(Ordering::Acquire),
+            1,
+            "Metered over reclaiming Source must run exactly 1 global sweep"
+        );
+
+        // Raw Capped does not reclaim -> Metered runs 1 wrapper sweep.
+        let plain = Metered {
+            inner: Arc::new(Capped::new(64)),
+            meter: Mutex::new(Meter::default()),
+        };
+        assert!(!plain.inner.reclaims_on_refusal());
+        sweeps.store(0, Ordering::Release);
+        assert!(matches!(
+            plain.take("a column copy", 128),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert_eq!(
+            sweeps.load(Ordering::Acquire),
+            1,
+            "Metered over raw Capped must run 1 wrapper global sweep"
+        );
     }
 }

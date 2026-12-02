@@ -26,6 +26,12 @@ pub trait Source: Send + Sync {
     /// refused waits on before asking again (lane colcopy-bound, AC-CB.2.2), rather than asking
     /// on a picked schedule.
     fn room(&self) -> Result<u64>;
+    /// Whether [`Source::take`] already sweeps process-wide idle credits
+    /// ([`reclaim_idle_credits`]) before returning [`LimboError::MemoryBudget`]. Callers skip
+    /// redundant wrapper-level global sweeps when this is `true`.
+    fn reclaims_on_refusal(&self) -> bool {
+        false
+    }
 }
 
 /// The source every storage opened without one shares: the machine's memory, read again at every

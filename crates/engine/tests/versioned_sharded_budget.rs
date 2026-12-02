@@ -1177,3 +1177,210 @@ fn w4_c3_r2_retained_pair_trees_keep_reclaimer_registered_past_versioned_drop() 
     drop(b);
     assert_eq!(source.held(), 0);
 }
+
+/// W4-C3 R3 (`restore_leak`, P2): when `VTree::restore` detaches `prior` and/or `Head` inside
+/// `Tree::modify` and `modify` subsequently fails (e.g. `DatabaseFull` on a refused leaf split),
+/// all detached charges MUST still be released after the detached payloads drop and locks release,
+/// leaving zero leaked bytes in `Budget::held()`, `Budget::taken()`, and `Source::held()`.
+#[test]
+fn w4_c3_r3_restore_refused_split_releases_detached_charges_zero_leak() {
+    const BIG: usize = 900;
+
+    fn run_case(fill: bool) -> (u64, u64, Option<LimboError>, u64) {
+        let cap: u64 = 16 << 20;
+        let source = Arc::new(CheckedSource::new(cap));
+        // One-frame pool with no disk so any leaf split is refused with `DatabaseFull`.
+        let mut v = Versioned::new(1, 1, cmp).unwrap();
+        v.clock = Clock::within(VersionBudget::shared(source.clone()));
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+
+        let mut t0 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut t0, b"k", &vec![7u8; BIG])
+            .unwrap();
+        v.commit(t0, &mut d).unwrap();
+        v.collect(&mut d).unwrap();
+        v.commit(v.clock.begin().unwrap(), &mut d).unwrap();
+        assert_eq!(v.budget_held(), 0);
+
+        // T1 shrinks `k` so the 900-byte original value moves into `head.older`.
+        let mut t1 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut t1, b"k", b"s")
+            .unwrap();
+
+        if fill {
+            let mut i = u32::MAX;
+            let mut inserted = 0u32;
+            loop {
+                let mut tn = v.clock.begin().unwrap();
+                let mut key = b"k".to_vec();
+                key.extend_from_slice(&i.to_be_bytes());
+                match t.put(&v.pool, &mut d, &v.clock, &mut tn, &key, &[1u8; 64]) {
+                    Ok(_) => {
+                        v.commit(tn, &mut d).unwrap();
+                        inserted += 1;
+                        i -= 1;
+                    }
+                    Err(LimboError::DatabaseFull) => {
+                        v.abort(tn, &mut d).unwrap();
+                        break;
+                    }
+                    Err(other) => panic!("unexpected fill error: {other:?}"),
+                }
+                assert!(inserted <= 10_000, "leaf never filled");
+            }
+            assert!(inserted > 0, "fill must insert at least one row");
+        }
+
+        let before = v.budget_held();
+        let abort_err = v.abort(t1, &mut d).err();
+        let after = v.budget_held();
+
+        // Keep an empty `Txn` (0 charged bytes) alive past `drop(v)` so `BudgetInner` stays alive
+        // after `Versioned::drop` frees `recent` and `trees`: any leaked charge in `BudgetInner`
+        // remains visible in `source.held()` instead of being masked by `BudgetInner::drop`.
+        let keep_budget_alive = v.clock.begin().unwrap();
+        drop(t);
+        drop(v);
+        let source_after_teardown = source.held();
+        drop(keep_budget_alive);
+        assert_eq!(source.held(), 0);
+        (before, after, abort_err, source_after_teardown)
+    }
+
+    let (cb, ca, ce, c_src) = run_case(false);
+    assert!(ce.is_none(), "control abort must succeed, got {ce:?}");
+    assert_eq!(c_src, 0, "control teardown must leave 0 bytes in Source");
+    let control_freed = cb - ca;
+    assert!(control_freed > BIG as u64);
+
+    let (fb, fa, fe, f_src) = run_case(true);
+    assert!(
+        matches!(fe, Some(LimboError::DatabaseFull)),
+        "fault abort must surface DatabaseFull on refused split, got {fe:?}"
+    );
+    let fault_freed = fb - fa;
+    assert_eq!(
+        fault_freed, control_freed,
+        "failed restore leaked {} budget bytes (control_freed={control_freed}, fault_freed={fault_freed})",
+        control_freed.saturating_sub(fault_freed)
+    );
+    assert_eq!(
+        f_src, 0,
+        "failed restore must leave 0 bytes in Source after teardown while BudgetInner is still alive"
+    );
+}
+
+/// W4-C3 R3 (`frame_run_race`, P3): concurrent misses crossing into the same unmade run (run 8,
+/// 256 frames) under a source with room for exactly ONE run plus the racing pages must all
+/// succeed via single-flight run creation without double-charging or spurious `MemoryBudget`.
+#[test]
+fn w4_c3_r3_pool_concurrent_same_run_miss_single_flights_under_one_run_cap() {
+    struct RunCountSource {
+        limit: AtomicU64,
+        held: AtomicU64,
+        peak: AtomicU64,
+        run_takes: AtomicU64,
+    }
+
+    impl Source for RunCountSource {
+        fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+            if what == "a page pool's run of frames" {
+                self.run_takes.fetch_add(1, Ordering::AcqRel);
+            }
+            let limit = self.limit.load(Ordering::Acquire);
+            self.held
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |h| {
+                    h.checked_add(bytes).filter(|after| *after <= limit)
+                })
+                .map(|prev| {
+                    let after = prev + bytes;
+                    let _ = self
+                        .peak
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |p| Some(p.max(after)));
+                })
+                .map_err(|held| {
+                    LimboError::MemoryBudget(Box::new(BudgetFull {
+                        what,
+                        asked: bytes,
+                        held,
+                        limit,
+                    }))
+                })
+        }
+
+        fn give(&self, bytes: u64) {
+            let res = self
+                .held
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |h| {
+                    h.checked_sub(bytes)
+                });
+            assert!(res.is_ok(), "source.give({bytes}) underflowed");
+        }
+
+        fn room(&self) -> Result<u64> {
+            Ok(self
+                .limit
+                .load(Ordering::Acquire)
+                .saturating_sub(self.held.load(Ordering::Acquire)))
+        }
+    }
+
+    const WORKERS: usize = 8;
+    for round in 0..8u32 {
+        let src = Arc::new(RunCountSource {
+            limit: AtomicU64::new(u64::MAX),
+            held: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            run_takes: AtomicU64::new(0),
+        });
+        let pool = Arc::new(Pool::shared(src.clone()));
+        pool.allocate().unwrap();
+        let state_bytes = src.held.load(Ordering::Acquire) - 4096;
+        for _ in 1..255 {
+            pool.allocate().unwrap();
+        }
+        assert_eq!(pool.frames_made(), 255);
+
+        let run8_bytes = 256 * state_bytes;
+        let held_before = src.held.load(Ordering::Acquire);
+        let cap = held_before + run8_bytes + (WORKERS as u64) * 4096;
+        src.limit.store(cap, Ordering::Release);
+        src.run_takes.store(0, Ordering::Release);
+
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let results: Vec<Result<u64>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    let pool = Arc::clone(&pool);
+                    let barrier = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        pool.allocate()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let mut pages: Vec<u64> = results
+            .into_iter()
+            .map(|r| {
+                r.unwrap_or_else(|e| {
+                    panic!("round {round}: concurrent run-8 allocate must not fail: {e:?}")
+                })
+            })
+            .collect();
+        pages.sort_unstable();
+        let expected: Vec<u64> = (256..256 + WORKERS as u64).collect();
+        assert_eq!(pages, expected, "round {round}: expected pages 256..264");
+        assert_eq!(
+            src.run_takes.load(Ordering::Acquire),
+            1,
+            "round {round}: run 8 must be taken from Source exactly once across {WORKERS} racing misses"
+        );
+        assert!(src.peak.load(Ordering::Acquire) <= cap);
+        drop(pool);
+        assert_eq!(src.held.load(Ordering::Acquire), 0);
+    }
+}

@@ -313,8 +313,12 @@ pub struct Pool {
     /// The bytes taken from `source` and not given back yet: given back as page buffers are let
     /// go, and the rest when the pool drops.
     taken: AtomicU64,
-    /// Held while a run is made: one maker takes its bytes once.
-    growing: Mutex<()>,
+    /// Bitmask of run indices `k` currently being reserved/allocated outside `growing`, paired
+    /// with `run_ready` so concurrent misses for the same unmade run wait once instead of each
+    /// reserving the run from `source`. Never held across `Source::take`, `Source::give`, or
+    /// `reclaim_idle_credits()`.
+    growing: parking_lot::Mutex<u64>,
+    run_ready: parking_lot::Condvar,
     slots: Slots,
     /// Where evicted pages go and pages not resident come from; None: every page stays resident.
     disk: Option<Arc<dyn Disk>>,
@@ -385,6 +389,9 @@ pub struct Pool {
     /// Frames inspected by [`Pool::cold_victim`]'s fallback `while *looked < n` sweep.
     #[cfg(test)]
     cold_victim_fallback_visits: AtomicUsize,
+    /// Tests' event notification right before [`Pool::frame_at`] parks on `run_ready`.
+    #[cfg(test)]
+    run_wait_notify: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 /// A frame's index and its exclusive latch.
@@ -568,7 +575,8 @@ impl Pool {
             made: AtomicUsize::new(0),
             buffers: AtomicU64::new(0),
             taken: AtomicU64::new(0),
-            growing: Mutex::new(()),
+            growing: parking_lot::Mutex::new(0),
+            run_ready: parking_lot::Condvar::new(),
             slots: Slots::new(),
             disk,
             allocated: AtomicU64::new(0),
@@ -602,6 +610,8 @@ impl Pool {
             cold_victim_hand_visits: AtomicUsize::new(0),
             #[cfg(test)]
             cold_victim_fallback_visits: AtomicUsize::new(0),
+            #[cfg(test)]
+            run_wait_notify: Mutex::new(None),
         }
     }
 
@@ -708,14 +718,15 @@ impl Pool {
     }
 
     /// Reserves `bytes` from `self.source` strictly outside `self.growing`, `self.empty`, and all
-    /// frame latches, reclaiming idle version-budget credit once on capacity refusal.
+    /// frame latches, reclaiming idle version-budget credit once on capacity refusal when the
+    /// source itself does not already sweep on refusal.
     fn take_from_source(&self, what: &'static str, bytes: u64) -> Result<bool> {
         let Some(source) = &self.source else {
             return Ok(false);
         };
         match source.take(what, bytes) {
             Ok(()) => Ok(true),
-            Err(LimboError::MemoryBudget(_)) => {
+            Err(LimboError::MemoryBudget(_)) if !source.reclaims_on_refusal() => {
                 super::memory::reclaim_idle_credits();
                 source.take(what, bytes).map(|()| true)
             }
@@ -733,6 +744,32 @@ impl Pool {
     /// run's bytes (`MemoryBudget`), or the allocator's of the room to list its frames
     /// (`OutOfMemory`), is returned, the run unmade.
     fn frame_at(&self, i: usize) -> Result<Option<&Frame>> {
+        struct RunFlight<'a> {
+            growing: &'a parking_lot::Mutex<u64>,
+            run_ready: &'a parking_lot::Condvar,
+            bit: u64,
+            active: bool,
+        }
+
+        impl RunFlight<'_> {
+            fn clear_locked(&mut self, in_flight: &mut u64) {
+                if self.active {
+                    *in_flight &= !self.bit;
+                    self.active = false;
+                    self.run_ready.notify_all();
+                }
+            }
+        }
+
+        impl Drop for RunFlight<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut in_flight = self.growing.lock();
+                    self.clear_locked(&mut in_flight);
+                }
+            }
+        }
+
         if i >= self.capacity {
             return Ok(None);
         }
@@ -748,22 +785,33 @@ impl Pool {
         if let Some(run) = cell.get() {
             return Ok(run.get(at));
         }
+        let bit = 1u64.checked_shl(k).ok_or(LimboError::IntegerOverflow)?;
+        let mut flight = loop {
+            let mut in_flight = self.growing.lock();
+            if let Some(run) = cell.get() {
+                return Ok(run.get(at));
+            }
+            if (*in_flight & bit) == 0 {
+                *in_flight |= bit;
+                break RunFlight {
+                    growing: &self.growing,
+                    run_ready: &self.run_ready,
+                    bit,
+                    active: true,
+                };
+            }
+            #[cfg(test)]
+            if let Some(tx) = self.run_wait_notify.lock().as_ref() {
+                let _ = tx.send(());
+            }
+            self.run_ready.wait(&mut in_flight);
+        };
+
         let end = run_start(k.saturating_add(1)).min(self.capacity);
         let count = end.checked_sub(start).ok_or(LimboError::IntegerOverflow)?;
         let bytes = state_bytes()
             .saturating_mul(u64::try_from(count).map_err(|_| LimboError::IntegerOverflow)?);
-        let reserved = match self.take_from_source("a page pool's run of frames", bytes) {
-            Ok(reserved) => reserved,
-            Err(err) => {
-                if matches!(err, LimboError::MemoryBudget(_)) {
-                    let _making = self.growing.lock();
-                    if let Some(run) = cell.get() {
-                        return Ok(run.get(at));
-                    }
-                }
-                return Err(err);
-            }
-        };
+        let reserved = self.take_from_source("a page pool's run of frames", bytes)?;
         let mut run = Vec::new();
         if run.try_reserve_exact(count).is_err() {
             drop(run);
@@ -780,33 +828,36 @@ impl Pool {
             dirty: AtomicBool::new(false),
         }));
         let boxed = run.into_boxed_slice();
-        let outcome = {
-            let _making = self.growing.lock();
+        let publish_err = {
+            let mut in_flight = self.growing.lock();
             if cell.get().is_some() {
-                Ok(false)
+                flight.clear_locked(&mut in_flight);
+                None
             } else {
                 let empty_ok = {
                     let mut empty = self.empty.lock();
                     let more = end.saturating_sub(empty.len());
                     empty.try_reserve_exact(more).is_ok()
                 };
-                if !empty_ok {
-                    Err(LimboError::OutOfMemory)
-                } else {
+                if empty_ok {
                     if reserved {
                         self.taken.fetch_add(bytes, Ordering::AcqRel);
                     }
                     let _ = cell.set(boxed);
                     self.made.fetch_max(end, Ordering::AcqRel);
+                    flight.clear_locked(&mut in_flight);
                     return Ok(cell.get().and_then(|run| run.get(at)));
                 }
+                Some(LimboError::OutOfMemory)
             }
         };
         drop(boxed);
         if reserved {
             self.give_to_source(bytes);
         }
-        outcome?;
+        if let Some(err) = publish_err {
+            return Err(err);
+        }
         Ok(cell.get().and_then(|run| run.get(at)))
     }
 
@@ -855,6 +906,29 @@ impl Pool {
         }
         self.buffers.fetch_add(1, Ordering::AcqRel);
         None
+    }
+
+    /// Installs `buf` into `fr` under its exclusive latch. If `fr` already held a `PAGE_SIZE`
+    /// buffer, drops the latch, frees `buf`, and refunds its charge strictly outside the latch
+    /// before re-latching `fr`; returns `None` only if `reclaim` emptied `fr` in between (in
+    /// which case `reclaim` already listed `fr` in `self.empty`).
+    fn install_or_refund<'a>(
+        &self,
+        fr: &'a Frame,
+        buf: Box<[u8]>,
+        reserved: bool,
+    ) -> Option<RwLockWriteGuard<'a, Box<[u8]>>> {
+        let mut g = fr.page.write();
+        let Some(unused) = self.install_page_buf(&mut g, buf, reserved) else {
+            return Some(g);
+        };
+        drop(g);
+        drop(unused);
+        if reserved {
+            self.give_to_source(page_bytes());
+        }
+        let g = fr.page.write();
+        (g.len() == PAGE_SIZE).then_some(g)
     }
 
     /// The page buffer of a frame under its exclusive latch, which holds no page, let go: its
@@ -915,14 +989,10 @@ impl Pool {
                 return Err(err);
             }
         };
-        let mut g = fr.page.write();
-        if let Some(unused) = self.install_page_buf(&mut g, buf, reserved) {
-            drop(unused);
-            if reserved {
-                self.give_to_source(page_bytes());
-            }
+        match self.install_or_refund(fr, buf, reserved) {
+            Some(g) => Ok(Empty::Taken((i, g))),
+            None => Ok(Empty::None),
         }
-        Ok(Empty::Taken((i, g)))
     }
 
     /// The next never-used frame, while the room grants its run, under its exclusive latch with
@@ -964,14 +1034,13 @@ impl Pool {
                             return Err(err);
                         }
                     };
-                    let mut g = fr.page.write();
-                    if let Some(unused) = self.install_page_buf(&mut g, buf, reserved) {
-                        drop(unused);
-                        if reserved {
-                            self.give_to_source(page_bytes());
+                    match self.install_or_refund(fr, buf, reserved) {
+                        Some(g) => return Ok(Empty::Taken((u, g))),
+                        None => {
+                            u = self.unused.load(Ordering::Relaxed);
+                            continue;
                         }
                     }
-                    return Ok(Empty::Taken((u, g)));
                 }
                 Err(now) => u = now,
             }
@@ -2904,5 +2973,276 @@ mod tests {
             drop(_hook);
             src.give(pin);
         }
+    }
+
+    /// W4-C3 R3 (`frame_run_race`, P3): two concurrent misses needing the same unmade run (run 8)
+    /// under budget for exactly one run + two pages must single-flight run creation so both return
+    /// `Ok(256)` / `Ok(257)` while holding zero pool locks (`growing`, `empty`) during `Source::take`
+    /// and `reclaim_idle_credits()`.
+    #[test]
+    fn w4_c3_r3_concurrent_same_run_miss_single_flights_without_holding_locks() {
+        use std::sync::{Condvar, Mutex as StdMutex};
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct GateState {
+            a_in_take: bool,
+            release_a: bool,
+        }
+
+        struct PausedRunSource {
+            limit: AtomicU64,
+            held: AtomicU64,
+            run8_takes: AtomicUsize,
+            arm: AtomicBool,
+            gate: Arc<(StdMutex<GateState>, Condvar)>,
+        }
+
+        impl Source for PausedRunSource {
+            fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+                if what == "a page pool's run of frames" && bytes == 256 * state_bytes() {
+                    self.run8_takes.fetch_add(1, Ordering::AcqRel);
+                }
+                let limit = self.limit.load(Ordering::Acquire);
+                match self
+                    .held
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |h| {
+                        h.checked_add(bytes).filter(|after| *after <= limit)
+                    }) {
+                    Ok(_) => {
+                        if what == "a page pool's run of frames"
+                            && self.arm.swap(false, Ordering::AcqRel)
+                        {
+                            // Exercise process-wide reclaim while paused in `Source::take` to verify
+                            // zero pool locks are held.
+                            super::super::memory::reclaim_idle_credits();
+                            let (m, cv) = &*self.gate;
+                            let mut g = m.lock().unwrap();
+                            g.a_in_take = true;
+                            cv.notify_all();
+                            let _ = cv
+                                .wait_timeout_while(g, Duration::from_secs(5), |s| !s.release_a)
+                                .unwrap();
+                        }
+                        Ok(())
+                    }
+                    Err(held) => Err(LimboError::MemoryBudget(Box::new(crate::BudgetFull {
+                        what,
+                        asked: bytes,
+                        held,
+                        limit,
+                    }))),
+                }
+            }
+
+            fn give(&self, bytes: u64) {
+                let res = self
+                    .held
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |h| {
+                        h.checked_sub(bytes)
+                    });
+                assert!(res.is_ok(), "give({bytes}) underflowed");
+            }
+
+            fn room(&self) -> Result<u64> {
+                Ok(self
+                    .limit
+                    .load(Ordering::Acquire)
+                    .saturating_sub(self.held.load(Ordering::Acquire)))
+            }
+        }
+
+        let gate = Arc::new((StdMutex::new(GateState::default()), Condvar::new()));
+        let src = Arc::new(PausedRunSource {
+            limit: AtomicU64::new(u64::MAX),
+            held: AtomicU64::new(0),
+            run8_takes: AtomicUsize::new(0),
+            arm: AtomicBool::new(false),
+            gate: Arc::clone(&gate),
+        });
+        let pool = Arc::new(Pool::shared(src.clone()));
+        for _ in 0..255 {
+            pool.allocate().unwrap();
+        }
+        assert_eq!(pool.frames_made(), 255);
+
+        let run8_bytes = 256 * state_bytes();
+        let held_before = src.held.load(Ordering::Acquire);
+        src.limit.store(
+            held_before + run8_bytes + 2 * page_bytes(),
+            Ordering::Release,
+        );
+
+        let pool_cb = Arc::clone(&pool);
+        let growing_locked = Arc::new(AtomicUsize::new(0));
+        let growing_locked_cb = Arc::clone(&growing_locked);
+        let empty_locked = Arc::new(AtomicUsize::new(0));
+        let empty_locked_cb = Arc::clone(&empty_locked);
+        let _reclaim_hook = super::super::memory::register_reclaimer(Arc::new(move || {
+            if pool_cb.growing.try_lock().is_none() {
+                growing_locked_cb.fetch_add(1, Ordering::AcqRel);
+            }
+            if pool_cb.empty.try_lock().is_none() {
+                empty_locked_cb.fetch_add(1, Ordering::AcqRel);
+            }
+            0
+        }));
+
+        src.arm.store(true, Ordering::Release);
+        let pa = Arc::clone(&pool);
+        let a = std::thread::spawn(move || pa.allocate());
+
+        {
+            let (m, cv) = &*gate;
+            let g = m.lock().unwrap();
+            let (_g, timeout) = cv
+                .wait_timeout_while(g, Duration::from_secs(5), |s| !s.a_in_take)
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "first miss never entered Source::take for run 8"
+            );
+        }
+        assert!(
+            pool.growing.try_lock().is_some(),
+            "Pool::growing must NOT be held during Source::take"
+        );
+        assert!(
+            pool.empty.try_lock().is_some(),
+            "Pool::empty must NOT be held during Source::take"
+        );
+
+        let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+        *pool.run_wait_notify.lock() = Some(wait_tx);
+
+        let pb = Arc::clone(&pool);
+        let gate_b = Arc::clone(&gate);
+        let b = std::thread::spawn(move || {
+            let res = pb.allocate();
+            let (m, cv) = &*gate_b;
+            let mut g = m.lock().unwrap();
+            g.release_a = true;
+            cv.notify_all();
+            res
+        });
+
+        // Wait event-driven until the racing second miss reaches `run_ready.wait`, proving it
+        // entered single-flight coordination instead of taking run 8 a second time, then unblock A.
+        wait_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second miss must wait on run_ready while first miss builds run 8");
+        assert_eq!(
+            src.run8_takes.load(Ordering::Acquire),
+            1,
+            "second miss must NOT ask Source for run 8 while first miss is in flight"
+        );
+        {
+            let (m, cv) = &*gate;
+            let mut g = m.lock().unwrap();
+            g.release_a = true;
+            cv.notify_all();
+        }
+
+        let rb = b.join().unwrap();
+        let ra = a.join().unwrap();
+        *pool.run_wait_notify.lock() = None;
+        drop(_reclaim_hook);
+
+        let mut pages = vec![
+            ra.expect("first miss on run 8 must succeed"),
+            rb.expect("second racing miss on run 8 must succeed without spurious MemoryBudget"),
+        ];
+        pages.sort_unstable();
+        assert_eq!(pages, vec![256, 257]);
+        assert_eq!(
+            src.run8_takes.load(Ordering::Acquire),
+            1,
+            "run 8 must be reserved from Source exactly once"
+        );
+        assert_eq!(growing_locked.load(Ordering::Acquire), 0);
+        assert_eq!(empty_locked.load(Ordering::Acquire), 0);
+        drop(pool);
+        assert_eq!(src.held.load(Ordering::Acquire), 0);
+    }
+
+    /// W4-C3 R3 (P5): when `install_or_refund` finds a frame already holding a `PAGE_SIZE` buffer,
+    /// it drops the page write latch, frees the unused buffer, and calls `Source::give` strictly
+    /// outside the page write latch before re-acquiring and returning the guard.
+    #[test]
+    fn w4_c3_r3_install_or_refund_frees_and_refunds_outside_page_latch() {
+        struct LatchCheckSource {
+            inner: Capped,
+            pool: OnceLock<crate::sync::Weak<Pool>>,
+            give_calls: AtomicUsize,
+            latch_held_during_give: AtomicUsize,
+        }
+
+        impl Source for LatchCheckSource {
+            fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+                self.inner.take(what, bytes)
+            }
+
+            fn give(&self, bytes: u64) {
+                if bytes == page_bytes() {
+                    if let Some(pool) = self.pool.get().and_then(crate::sync::Weak::upgrade) {
+                        self.give_calls.fetch_add(1, Ordering::AcqRel);
+                        if let Some(run) = pool.runs.first().and_then(|c| c.get()) {
+                            if let Some(fr) = run.first() {
+                                if fr.page.try_write().is_none() {
+                                    self.latch_held_during_give.fetch_add(1, Ordering::AcqRel);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.inner.give(bytes);
+            }
+
+            fn room(&self) -> Result<u64> {
+                self.inner.room()
+            }
+        }
+
+        let src = Arc::new(LatchCheckSource {
+            inner: Capped::new(1024 * 1024),
+            pool: OnceLock::new(),
+            give_calls: AtomicUsize::new(0),
+            latch_held_during_give: AtomicUsize::new(0),
+        });
+        let pool = Arc::new(Pool::shared(src.clone()));
+        let _ = src.pool.set(Arc::downgrade(&pool));
+
+        // Allocate frame 0 so it already holds a `PAGE_SIZE` buffer.
+        let p = pool.allocate().unwrap();
+        assert_eq!(p, 1);
+        let held_before = src.inner.held();
+        let taken_before = pool.taken.load(Ordering::Acquire);
+        let buffers_before = pool.buffers.load(Ordering::Acquire);
+
+        let (extra_buf, reserved) = pool.alloc_page_buf().unwrap();
+        assert!(reserved);
+        let fr = pool.frame(0).unwrap();
+        let guard = pool
+            .install_or_refund(fr, extra_buf, reserved)
+            .expect("frame 0 still holds its PAGE_SIZE buffer");
+        assert_eq!(guard.len(), PAGE_SIZE);
+        drop(guard);
+
+        assert_eq!(
+            src.give_calls.load(Ordering::Acquire),
+            1,
+            "unused buffer charge must be refunded via Source::give"
+        );
+        assert_eq!(
+            src.latch_held_during_give.load(Ordering::Acquire),
+            0,
+            "Source::give must NOT be called while frame.page write latch is held"
+        );
+        assert_eq!(src.inner.held(), held_before);
+        assert_eq!(pool.taken.load(Ordering::Acquire), taken_before);
+        assert_eq!(pool.buffers.load(Ordering::Acquire), buffers_before);
+
+        drop(pool);
+        assert_eq!(src.inner.held(), 0);
     }
 }

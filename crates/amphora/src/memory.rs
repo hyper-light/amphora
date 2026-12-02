@@ -600,6 +600,10 @@ impl amphora_engine::storage::versioned::memory::Source for StorageMemory {
             ))
         })
     }
+
+    fn reclaims_on_refusal(&self) -> bool {
+        true
+    }
 }
 
 impl Budget {

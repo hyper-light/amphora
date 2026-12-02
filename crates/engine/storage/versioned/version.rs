@@ -437,6 +437,13 @@ impl BudgetInner {
         matches!(self.backing, Backing::Shared { .. }) && memory::has_waiters()
     }
 
+    fn source_reclaims_on_refusal(&self) -> bool {
+        match &self.backing {
+            Backing::Local { .. } => false,
+            Backing::Shared { source, .. } => source.reclaims_on_refusal(),
+        }
+    }
+
     /// Re-verifies `asked` against `shards[shard_idx]` after acquiring `held_grant` off-lock,
     /// topping up if concurrent reclaim shrunk local slack, re-sampling whenever the positive
     /// remaining deficit strictly decreases (`exact_need = asked - (local_slack + held_grant)`),
@@ -634,19 +641,22 @@ impl BudgetInner {
         };
 
         // Pass 1 (pre-reclaim): speculative doubling with exact-deficit fallback.
-        match self.try_acquire_with_fallback(what, more, need) {
+        let pass1_refusal = match self.try_acquire_with_fallback(what, more, need) {
             Ok(acquired) => match self.try_commit_on_shard(shard_idx, what, asked, acquired) {
                 Ok(()) => return Ok(asked),
-                Err(LimboError::MemoryBudget(_)) => {}
+                Err(LimboError::MemoryBudget(err)) => Some((err, asked)),
                 Err(other) => return Err(other),
             },
-            Err(LimboError::MemoryBudget(_)) => {}
+            Err(LimboError::MemoryBudget(err)) => Some((err, need)),
             Err(other) => return Err(other),
-        }
+        };
 
-        // Pass 2: reclaim idle credits strictly outside all shard locks.
-        self.reclaim_idle();
-        if matches!(self.backing, Backing::Shared { .. }) {
+        // Pass 2: reclaim idle credits strictly outside all shard locks. When `Source::take`
+        // already swept global idle credits on refusal, skip the duplicate process-wide sweep and
+        // still reclaim this budget's own sibling shards.
+        let reclaimed_local = self.reclaim_idle();
+        let source_reclaims = self.source_reclaims_on_refusal();
+        if matches!(self.backing, Backing::Shared { .. }) && !source_reclaims {
             memory::reclaim_idle_credits();
         }
 
@@ -662,6 +672,11 @@ impl BudgetInner {
             let slack = s.credit.saturating_sub(s.held);
             asked.saturating_sub(slack)
         };
+        if let Some((err, tried_need)) = pass1_refusal {
+            if source_reclaims && reclaimed_local == 0 && prev_need >= tried_need {
+                return Err(LimboError::MemoryBudget(err));
+            }
+        }
 
         let pass2_preferred = if self.shared_has_waiters() {
             prev_need
@@ -2387,28 +2402,26 @@ impl VTree {
     ) -> Result<()> {
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
-        // Return freed `(shard, bytes)` from `tree.modify` so `Change::Put(prior.value)` and any
-        // removed `Head` are dropped (and leaf + head locks released) BEFORE refunding `budget`.
-        let charges = self.tree.modify(pool, d, key, |cell| {
+        let mut detached = DetachedCharges::new(&clock.budget);
+        let res = self.tree.modify(pool, d, key, |cell| {
             let mut heads = self.heads(key)?.lock();
             let Some(head) = heads.get_mut(key) else {
-                return Ok((Change::Keep, Vec::new()));
+                return Ok((Change::Keep, ()));
             };
             if head.writer != txn.id || head.older.is_empty() {
-                return Ok((Change::Keep, Vec::new()));
+                return Ok((Change::Keep, ()));
             }
             let prior = head.older.remove(0);
             head.writer = prior.written;
-            let mut charges = Vec::with_capacity(2);
-            charges.push((
+            detached.charges.push((
                 prior.shard,
                 u64::try_from(prior.bytes()).unwrap_or(u64::MAX),
             ));
             let change = if head.older.is_empty() && prior.written == 0 {
                 // No snapshot needs anything older: the row is as it was before any.
-                if let Some(gone) = heads.remove(key) {
-                    gone.push_charges(key.len(), &mut charges);
-                    drop(gone);
+                if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
+                    removed_head.push_charges(removed_key.len(), &mut detached.charges);
+                    detached.detached = Some((removed_key, removed_head));
                 }
                 match (prior.value, cell) {
                     (Some(v), _) => Change::Put(v, Flags::default()),
@@ -2430,10 +2443,35 @@ impl VTree {
                     }),
                 }
             };
-            Ok((change, charges))
-        })?;
-        clock.budget.release_charges(&charges);
-        Ok(())
+            Ok((change, ()))
+        });
+        drop(detached);
+        res
+    }
+}
+
+/// Drops detached head/key payloads and settles detached `(shard, bytes)` charges strictly after
+/// `Tree::modify` returns on both `Ok` and `Err` (outside head-shard locks and leaf latches).
+struct DetachedCharges<'a> {
+    budget: &'a Budget,
+    detached: Option<(Vec<u8>, Head)>,
+    charges: Vec<(usize, u64)>,
+}
+
+impl<'a> DetachedCharges<'a> {
+    fn new(budget: &'a Budget) -> Self {
+        Self {
+            budget,
+            detached: None,
+            charges: Vec::new(),
+        }
+    }
+}
+
+impl Drop for DetachedCharges<'_> {
+    fn drop(&mut self) {
+        drop(self.detached.take());
+        self.budget.release_charges(&self.charges);
     }
 }
 
@@ -3253,7 +3291,8 @@ impl Versioned {
                 self.clock.budget.release_charges(&pruned_charges);
             }
             for key in ripe {
-                let (gone, removed_charges) = t.tree.modify(&self.pool, d, &key, |cell| {
+                let mut detached = DetachedCharges::new(&self.clock.budget);
+                let res = t.tree.modify(&self.pool, d, &key, |cell| {
                     let mut heads = t.heads(&key)?.lock();
                     let ripe = match heads.get(&key) {
                         Some(head) => {
@@ -3262,22 +3301,21 @@ impl Versioned {
                         None => false,
                     };
                     if !ripe {
-                        return Ok((Change::Keep, (false, Vec::new())));
+                        return Ok((Change::Keep, false));
                     }
-                    let mut charges = Vec::new();
-                    if let Some(gone) = heads.remove(&key) {
-                        gone.push_charges(key.len(), &mut charges);
-                        drop(gone);
+                    if let Some((removed_key, removed_head)) = heads.remove_entry(&key) {
+                        removed_head.push_charges(removed_key.len(), &mut detached.charges);
+                        detached.detached = Some((removed_key, removed_head));
                     }
                     let change = match cell {
                         Some(c) if c.flags.removed => Change::Remove,
                         Some(_) => Change::Mark(Flags::default()),
                         None => Change::Keep,
                     };
-                    Ok((change, (true, charges)))
-                })?;
-                self.clock.budget.release_charges(&removed_charges);
-                if gone {
+                    Ok((change, true))
+                });
+                drop(detached);
+                if res? {
                     collected = collected.saturating_add(1);
                 }
             }
@@ -5183,5 +5221,87 @@ mod tests {
             (budget.held(), budget.taken(), hook_src.inner.held()),
             (0, 0, 0)
         );
+    }
+
+    /// W4-C3 R3 (`restore_leak`, P2): when `VTree::restore` detaches `prior` and `Head` inside
+    /// `Tree::modify` and `modify` fails with `DatabaseFull` on a refused leaf split, detached
+    /// charges are released unconditionally after payloads drop so `BudgetInner::held()`,
+    /// `BudgetInner::taken()`, and `Source::held()` all reach exact 0 after teardown (even while
+    /// `BudgetInner` itself is still retained).
+    #[test]
+    fn w4_c3_r3_restore_refused_split_releases_detached_charges_exact_held_and_taken() {
+        const BIG: usize = 900;
+
+        let source = Arc::new(super::super::memory::Capped::new(16 << 20));
+        let mut v = Versioned::new(1, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap();
+        v.clock = Clock::within(Budget::shared(source.clone()));
+        let budget_inner = Arc::clone(&v.clock.budget.inner);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+
+        let mut t0 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut t0, b"k", &vec![7u8; BIG])
+            .unwrap();
+        v.commit(t0, &mut d).unwrap();
+        v.collect(&mut d).unwrap();
+        v.commit(v.clock.begin().unwrap(), &mut d).unwrap();
+        assert_eq!(
+            (budget_inner.held(), budget_inner.taken(), source.held()),
+            (0, 0, 0)
+        );
+
+        let mut t1 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut t1, b"k", b"s")
+            .unwrap();
+
+        let mut i = u32::MAX;
+        let mut filled = 0u32;
+        loop {
+            let mut tn = v.clock.begin().unwrap();
+            let mut key = b"k".to_vec();
+            key.extend_from_slice(&i.to_be_bytes());
+            match t.put(&v.pool, &mut d, &v.clock, &mut tn, &key, &[1u8; 64]) {
+                Ok(_) => {
+                    v.commit(tn, &mut d).unwrap();
+                    filled += 1;
+                    i -= 1;
+                }
+                Err(LimboError::DatabaseFull) => {
+                    v.abort(tn, &mut d).unwrap();
+                    break;
+                }
+                Err(other) => panic!("unexpected fill error: {other:?}"),
+            }
+            assert!(filled <= 10_000);
+        }
+        assert!(filled > 0);
+
+        let abort_res = v.abort(t1, &mut d);
+        assert!(
+            matches!(abort_res, Err(LimboError::DatabaseFull)),
+            "expected DatabaseFull on refused restore split, got {abort_res:?}"
+        );
+
+        // Drop `t` and `v` while keeping `budget_inner` alive so any leaked charge would remain
+        // visible in `held()`, `taken()`, and `source.held()`.
+        drop(t);
+        drop(v);
+        assert_eq!(
+            budget_inner.held(),
+            0,
+            "BudgetInner::held() must be exact 0 after teardown"
+        );
+        assert_eq!(
+            budget_inner.taken(),
+            0,
+            "BudgetInner::taken() must be exact 0 after teardown"
+        );
+        assert_eq!(
+            source.held(),
+            0,
+            "Source::held() must be exact 0 after teardown even before BudgetInner drops"
+        );
+        drop(budget_inner);
+        assert_eq!(source.held(), 0);
     }
 }

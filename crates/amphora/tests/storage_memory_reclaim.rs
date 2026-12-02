@@ -13,7 +13,7 @@
 use amphora::memory::{Budget, Ending, Reading, Readings, StorageMemory, Use};
 use amphora_api::Refusal;
 use amphora_engine::storage::versioned::blink::{Comparator, Descender};
-use amphora_engine::storage::versioned::memory::{Source, has_waiters};
+use amphora_engine::storage::versioned::memory::{Source, has_waiters, register_reclaimer};
 use amphora_engine::storage::versioned::pool::Pool;
 use amphora_engine::storage::versioned::version::Versioned;
 use std::sync::{Arc, Mutex};
@@ -565,4 +565,114 @@ fn w4_c3_r2_concurrent_take_until_and_version_release_dekker_race_zero_lost_wake
         assert_eq!(process.held(used), 0, "leaked bytes in {used:?}");
     }
     assert!(!has_waiters());
+}
+
+/// W4-C3 R3 (P4): `StorageMemory::take` already runs `reclaim_idle_credits()` on capacity refusal,
+/// so `Pool::take_from_source` and `version::Budget::reserve_on` must NOT issue duplicate
+/// process-wide global sweeps on top of `StorageMemory`.
+#[test]
+fn w4_c3_r3_storage_memory_refusal_avoids_redundant_global_reclaim_sweeps() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let _gate = PROCESS_RECLAIM_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let caller = std::thread::current().id();
+    let sweeps = Arc::new(AtomicU64::new(0));
+    let sweeps_cb = Arc::clone(&sweeps);
+    let _probe = register_reclaimer(Arc::new(move || {
+        if std::thread::current().id() == caller {
+            sweeps_cb.fetch_add(1, Ordering::AcqRel);
+        }
+        0
+    }));
+
+    // Part A: refused `Pool::allocate` on full `StorageMemory` runs at most 1 global sweep (not 3).
+    {
+        let cap: u64 = 64 * 1024;
+        let process = Budget::new(Box::new(Fed::new(cap)));
+        let source: Arc<dyn Source> = Arc::new(StorageMemory(Arc::clone(&process)));
+        assert!(source.reclaims_on_refusal());
+        let pool = Pool::shared(source);
+        let pin = process.take(Use::Sessions, cap).unwrap();
+
+        sweeps.store(0, Ordering::Release);
+        assert!(pool.allocate().is_err());
+        assert_eq!(
+            sweeps.load(Ordering::Acquire),
+            1,
+            "refused Pool::allocate on StorageMemory must run exactly 1 global reclaim sweep"
+        );
+        drop(pin);
+        drop(pool);
+        assert_eq!(process.held(Use::Caches), 0);
+    }
+
+    // Part B: refused `version::Budget::reserve_on` (`more == need`, fresh shard) runs exactly 1
+    // global sweep (not 3), and with `more > need` runs at most 2 (zero Pass-2 duplicate sweeps).
+    {
+        let cap: u64 = 64 * 1024;
+        let process = Budget::new(Box::new(Fed::new(cap)));
+        let source: Arc<dyn Source> = Arc::new(StorageMemory(Arc::clone(&process)));
+        let db = Versioned::new_in(Pool::shared(source), 1, cmp).unwrap();
+        let tree = db.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut txn = db.clock.begin().unwrap();
+        // Pin all remaining headroom in `Use::Sessions`.
+        let pin = process
+            .take(Use::Sessions, cap - process.held(Use::Caches))
+            .unwrap();
+
+        sweeps.store(0, Ordering::Release);
+        assert!(
+            tree.put(&db.pool, &mut d, &db.clock, &mut txn, b"k1", b"v1")
+                .is_err()
+        );
+        assert_eq!(
+            sweeps.load(Ordering::Acquire),
+            1,
+            "fresh-shard single reserve_on refusal (tree.put) on StorageMemory must run exactly 1 global sweep"
+        );
+
+        // `tree.read` tries point-read reservation then coarsens to a whole-tree `Span` (2
+        // `reserve_on` calls), so it must run 1 sweep per `reserve_on` (2 total, not 6).
+        sweeps.store(0, Ordering::Release);
+        assert!(
+            tree.read(&db.pool, &mut d, &db.clock, &mut txn, b"k1")
+                .is_err()
+        );
+        assert_eq!(
+            sweeps.load(Ordering::Acquire),
+            2,
+            "tree.read refusal (point + whole-tree coarsen) on StorageMemory must run 1 sweep per reserve_on"
+        );
+        drop(pin);
+
+        // Seed shard credit so the next write past credit has `more > need`.
+        tree.put(&db.pool, &mut d, &db.clock, &mut txn, b"k0", &[b'a'; 512])
+            .unwrap();
+        let pin2 = process
+            .take(Use::Sessions, cap - process.held(Use::Caches))
+            .unwrap();
+        let slack = db.clock.budget().taken().saturating_sub(db.budget_held());
+        let oversized = vec![b'b'; usize::try_from(slack + 64).unwrap().min(1024)];
+
+        sweeps.store(0, Ordering::Release);
+        assert!(
+            tree.put(&db.pool, &mut d, &db.clock, &mut txn, b"k2", &oversized)
+                .is_err()
+        );
+        let count = sweeps.load(Ordering::Acquire);
+        assert!(
+            (1..=2).contains(&count),
+            "doubling reserve_on refusal on StorageMemory must run <= 2 global sweeps (got {count})"
+        );
+
+        drop(pin2);
+        db.abort(txn, &mut d).unwrap();
+        drop(tree);
+        drop(db);
+        assert_eq!(process.held(Use::Caches), 0);
+    }
 }
