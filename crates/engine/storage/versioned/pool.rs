@@ -970,8 +970,10 @@ impl Pool {
     }
 
     /// A frame holding no page buffer ([`Pool::empty`]), under its exclusive latch with its page
-    /// buffer made. Only latches that see it hold no page reach a listed frame, each let go at
-    /// once, so waiting on its latch waits on no one else's.
+    /// buffer made. Only latches that see `fr` hold no page reach a listed frame on the first
+    /// install; if [`Pool::install_or_refund`] drops the latch to refund a duplicate buffer, a
+    /// concurrent loader can claim `fr` during that refund window, in which case the re-latch
+    /// waits for that loader and returns [`Empty::None`] once it sees `fr.tag != 0`.
     fn take_empty(&self) -> Result<Empty<'_>> {
         let Some(i) = self.empty.lock().pop() else {
             return Ok(Empty::None);
@@ -1965,6 +1967,7 @@ mod tests {
     /// source decides).
     #[test]
     fn ns2_a_shared_pools_frames_are_what_its_source_grants() {
+        let _global = super::super::memory::test_global_memory_lock();
         let source = Arc::new(Capped::new(room_for_three_pages()));
         let disk: Arc<dyn Disk> = Arc::new(Simulated::new(5, 1).unwrap());
         let pool = Pool::backed_in(Room::Shared(source.clone()), disk, 0).unwrap();
@@ -2426,6 +2429,7 @@ mod tests {
     /// page held past the three the source grants (a refused page ends a run, never a read).
     #[test]
     fn qs2_read_ahead_takes_only_the_frames_a_shared_source_grants() {
+        let _global = super::super::memory::test_global_memory_lock();
         let source = Arc::new(Capped::new(room_for_three_pages()));
         let pool = Pool::backed_in(Room::Shared(source.clone()), data_disk(40), 40).unwrap();
         pool.set_read_ahead(true);
@@ -2648,6 +2652,7 @@ mod tests {
     /// given no frame; no run of frames made for either.
     #[test]
     fn w3c2a_a_page_refused_to_an_emptied_frame_makes_no_more_frames() {
+        let _global = super::super::memory::test_global_memory_lock();
         let limit = 1 << 20;
         let (pool, made) = starved(limit);
         match pool.read(2) {
@@ -2671,6 +2676,7 @@ mod tests {
     /// source's (neither `DatabaseFull` nor a limit of the pool's own), and no run of frames made.
     #[test]
     fn w3c2c_a_run_of_frames_the_source_refuses_is_refused_for_memory() {
+        let _global = super::super::memory::test_global_memory_lock();
         let limit = state_bytes() + page_bytes();
         let pool = Pool::shared(Arc::new(Capped::new(limit)));
         let first = pool.allocate().unwrap();
@@ -2699,6 +2705,7 @@ mod tests {
     /// cold one, though the listed frame's page was refused, and no run of frames made.
     #[test]
     fn w3c2c_a_read_ahead_refused_a_page_buffer_still_reuses_a_cold_resident_frame() {
+        let _global = super::super::memory::test_global_memory_lock();
         let limit = 1 << 20;
         let source = Arc::new(Capped::new(limit));
         let pool = Pool::backed_in(Room::Shared(source.clone()), data_disk(2), 2).unwrap();
@@ -2775,6 +2782,7 @@ mod tests {
     /// CLOCK then finds cold: three page buffers held, not four.
     #[test]
     fn w3c2c_a_read_ahead_refused_room_keeps_no_miss_from_aging_hot_clean_frames() {
+        let _global = super::super::memory::test_global_memory_lock();
         let limit = 1 << 20;
         let source = Arc::new(Capped::new(limit));
         let pool = Pool::backed_in(Room::Shared(source.clone()), data_disk(4), 4).unwrap();
@@ -2857,6 +2865,7 @@ mod tests {
     /// `reclaim_idle_credits()` directly inside `Source::take`).
     #[test]
     fn w4_c3_r2_frame_at_and_page_alloc_never_hold_pool_locks_during_reclaim() {
+        let _global = super::super::memory::test_global_memory_lock();
         struct ReclaimingSource {
             inner: Capped,
         }
@@ -2988,6 +2997,8 @@ mod tests {
     fn w4_c3_r3_concurrent_same_run_miss_single_flights_without_holding_locks() {
         use std::sync::{Condvar, Mutex as StdMutex};
         use std::time::Duration;
+
+        let _global = super::super::memory::test_global_memory_lock();
 
         #[derive(Default)]
         struct GateState {

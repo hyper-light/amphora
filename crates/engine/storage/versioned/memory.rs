@@ -273,6 +273,16 @@ pub fn has_waiters() -> bool {
     WAITING_COUNT.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
+/// Serializes unit tests that touch process-wide memory statics (`WAITING_COUNT` or the
+/// idle-credit reclaim `REGISTRY`) or assert exact budget/source balances sensitive to concurrent
+/// waiters or global reclaim sweeps.
+#[cfg(test)]
+pub(crate) fn test_global_memory_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The machine's physical memory in bytes: its pages times their size.
 #[cfg(unix)]
 #[expect(
@@ -493,6 +503,8 @@ mod tests {
     /// memory waiters and drop back to `false` once all guards leave scope.
     #[test]
     fn w4_c3_r2_waiter_guard_raii_tracks_nested_waiters() {
+        let _global = test_global_memory_lock();
+        assert!(!has_waiters());
         let g1 = enter_waiter();
         assert!(has_waiters());
         let g2 = enter_waiter();
@@ -500,8 +512,7 @@ mod tests {
         drop(g1);
         assert!(has_waiters());
         drop(g2);
-        // Only assert `false` when no other test thread concurrently holds a waiter guard;
-        // verify our own two increments balanced by checking `WAITING_COUNT` did not underflow.
+        assert!(!has_waiters());
         let before = WAITING_COUNT.load(std::sync::atomic::Ordering::SeqCst);
         let g3 = enter_waiter();
         assert_eq!(
@@ -513,5 +524,6 @@ mod tests {
             WAITING_COUNT.load(std::sync::atomic::Ordering::SeqCst),
             before
         );
+        assert!(!has_waiters());
     }
 }

@@ -2881,6 +2881,7 @@ mod tests {
     /// the snapshot sees the table; after COMMIT the reader sees the writes.
     #[test]
     fn cb4_a_snapshot_no_generation_answers_is_refused_and_the_rows_answer() {
+        let _global = super::memory::test_global_memory_lock();
         let (_db, reader, writer) = reader_and_writer(refusing(super::super::columns::QUEUE));
         reader.execute("BEGIN").unwrap();
         let then = rows(&reader, SNAPSHOT_Q);
@@ -2908,6 +2909,7 @@ mod tests {
     /// rows answer, with the write), then rebuilt and read again, every answer the rows'.
     #[test]
     fn cs5_a_copy_behind_its_snapshot_is_never_read() {
+        let _global = super::memory::test_global_memory_lock();
         let (_a, on) = connect_in(refusing(super::super::columns::QUEUE));
         let (_b, off) = connect();
         let q = "SELECT g, count(*), sum(v), max(s) FROM t GROUP BY g";
@@ -2949,6 +2951,7 @@ mod tests {
     /// one, every answer the rows' (CLAUDE.md §2).
     #[test]
     fn a_statements_rebuild_lets_the_replaced_generation_and_its_granules_go_as_it_ends() {
+        let _global = super::memory::test_global_memory_lock();
         let (_a, on) = connect_in(refusing(super::super::columns::QUEUE));
         let (_b, off) = connect();
         let q = "SELECT g, count(*), sum(v), max(s) FROM t GROUP BY g";
@@ -2990,6 +2993,7 @@ mod tests {
     /// every answer is the rows'.
     #[test]
     fn cs5_a_copy_its_memory_refuses_is_let_go_and_the_rows_answer() {
+        let _global = super::memory::test_global_memory_lock();
         let (_a, on) = connect_in(refusing(BLOCKS));
         let (_b, off) = connect();
         copies(&on).set_rebuy(Rebuy::Rent);
@@ -3148,6 +3152,7 @@ mod tests {
     /// than the room left them, and every answer equals the rows'.
     #[test]
     fn cb1_a_copy_never_holds_bytes_it_was_not_granted() {
+        let _global = super::memory::test_global_memory_lock();
         let need = need(2000);
         for rebuy in [Rebuy::Rent, Rebuy::Room] {
             for free in [need.saturating_mul(2), need / 2] {
@@ -3206,6 +3211,7 @@ mod tests {
     /// answer equals the rows'.
     #[test]
     fn cb2_a_refused_copy_waits_for_room_then_is_bought() {
+        let _global = super::memory::test_global_memory_lock();
         let need = need(2000);
         let (_a, on, room) = pressed(Rebuy::Room, 2000);
         let mut other = 0u64;
@@ -3275,6 +3281,7 @@ mod tests {
     /// again, each buy a whole-table read the source refuses; every answer equals the rows'.
     #[test]
     fn cb2_policy_a_rebuys_under_steady_pressure() {
+        let _global = super::memory::test_global_memory_lock();
         let need = need(2000);
         let (_a, on, room) = pressed(Rebuy::Rent, 2000);
         let mut other = 0u64;
@@ -3616,6 +3623,7 @@ mod tests {
         /// scenario (written to `AMPHORA_AB_OUT` when given).
         #[test]
         fn cb4_ab_both_rebuy_policies_at_the_extremes() {
+            let _global = super::super::memory::test_global_memory_lock();
             let k = scale();
             let mut out = Vec::new();
             for s in scenarios(k).expect("the scenarios at this scale") {
@@ -3943,6 +3951,7 @@ mod tests {
     /// snapshot saw the table.
     #[test]
     fn c3_a_snapshot_no_generation_answers_sums_on_the_rows() {
+        let _global = super::memory::test_global_memory_lock();
         let (db, reader) = connect_in(refusing(super::super::columns::QUEUE));
         let writer = db
             .connect(ConnectOpts::new().with_versioned_storage())
@@ -4848,6 +4857,8 @@ mod tests {
     #[test]
     fn w4_c3_r3_metered_skips_redundant_global_reclaim_when_inner_reclaims_on_refusal() {
         use std::sync::atomic::{AtomicU64, Ordering};
+
+        let _global = super::memory::test_global_memory_lock();
 
         struct ReclaimingCapped {
             inner: Capped,

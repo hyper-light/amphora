@@ -621,7 +621,7 @@ impl BudgetInner {
         }
         let shard = self.shard(shard_idx)?;
 
-        let (need, more) = {
+        let (need, more, held_before, slack_before, waiting_pass1) = {
             let mut s = shard.state.lock();
             let waiting = self.shared_has_waiters();
             if let Some(surplus) = commit_if_fits(&mut s, asked, 0, waiting) {
@@ -637,19 +637,22 @@ impl BudgetInner {
             // When credit == 0, `more == need == asked` (seeded from caller's first request).
             // While a process-budget waiter is parked, request only the exact deficit `need`.
             let more = if waiting { need } else { need.max(s.credit) };
-            (need, more)
+            (need, more, s.held, slack, waiting)
         };
 
         // Pass 1 (pre-reclaim): speculative doubling with exact-deficit fallback.
         let pass1_refusal = match self.try_acquire_with_fallback(what, more, need) {
             Ok(acquired) => match self.try_commit_on_shard(shard_idx, what, asked, acquired) {
                 Ok(()) => return Ok(asked),
-                Err(LimboError::MemoryBudget(err)) => Some((err, asked)),
+                Err(LimboError::MemoryBudget(err)) => Some((err, asked, held_before)),
                 Err(other) => return Err(other),
             },
-            Err(LimboError::MemoryBudget(err)) => Some((err, need)),
+            Err(LimboError::MemoryBudget(err)) => {
+                Some((err, need, held_before.saturating_sub(slack_before)))
+            }
             Err(other) => return Err(other),
         };
+        let taken_after_pass1 = self.taken();
 
         // Pass 2: reclaim idle credits strictly outside all shard locks. When `Source::take`
         // already swept global idle credits on refusal, skip the duplicate process-wide sweep and
@@ -660,9 +663,10 @@ impl BudgetInner {
             memory::reclaim_idle_credits();
         }
 
-        let mut prev_need = {
+        let (mut prev_need, held_after, waiting_pass2) = {
             let mut s = shard.state.lock();
-            if let Some(surplus) = commit_if_fits(&mut s, asked, 0, self.shared_has_waiters()) {
+            let waiting = self.shared_has_waiters();
+            if let Some(surplus) = commit_if_fits(&mut s, asked, 0, waiting) {
                 drop(s);
                 if surplus > 0 {
                     self.return_global(surplus);
@@ -670,10 +674,21 @@ impl BudgetInner {
                 return Ok(asked);
             }
             let slack = s.credit.saturating_sub(s.held);
-            asked.saturating_sub(slack)
+            (asked.saturating_sub(slack), s.held, waiting)
         };
-        if let Some((err, tried_need)) = pass1_refusal {
-            if source_reclaims && reclaimed_local == 0 && prev_need >= tried_need {
+        // Skip Pass-2 short-circuit if a waiter was observed (redirecting releases straight to
+        // `Source`), if this budget returned net bytes to `Source` after Pass 1 failed, or if
+        // shard-local live bytes fell below `min_held` (so `held_after + asked` can now fit even
+        // when a waiter or quarter-contraction returned the freed bytes to `Source`).
+        if let Some((err, tried_need, min_held)) = pass1_refusal {
+            if source_reclaims
+                && reclaimed_local == 0
+                && !waiting_pass1
+                && !waiting_pass2
+                && self.taken() >= taken_after_pass1
+                && held_after >= min_held
+                && prev_need >= tried_need
+            {
                 return Err(LimboError::MemoryBudget(err));
             }
         }
@@ -4495,6 +4510,7 @@ mod tests {
     /// budget drops (`AC-NS.2.1`).
     #[test]
     fn ns2_a_shared_budget_takes_from_its_source_as_a_dynamic_table() {
+        let _global = memory::test_global_memory_lock();
         let machine = Arc::new(super::super::memory::Machine::new());
         let source: Arc<dyn Source> = machine.clone();
         let budget = Budget::shared(source);
@@ -4636,6 +4652,7 @@ mod tests {
     /// W4-C3 (§16.4): Budget shards are 128-byte aligned and derived from `available_parallelism()`.
     #[test]
     fn w4_c3_budget_shard_alignment_and_parallelism_count() {
+        let _global = memory::test_global_memory_lock();
         assert_eq!(std::mem::align_of::<BudgetShard>(), 128);
         assert!(std::mem::size_of::<BudgetShard>() >= 128);
         let expected = std::thread::available_parallelism()
@@ -4652,6 +4669,7 @@ mod tests {
     /// refuses cleanly with `source`'s exact `limit == 10`.
     #[test]
     fn w4_c3_zero_overshoot_refused_doubling_and_fresh_post_reclaim_deficit() {
+        let _global = memory::test_global_memory_lock();
         struct ObservingSource {
             inner: super::super::memory::Capped,
             budget: Mutex<Option<Weak<BudgetInner>>>,
@@ -4732,6 +4750,7 @@ mod tests {
     /// re-sampling loop.
     #[test]
     fn w4_c3_pass_two_exact_deficit_fallback_and_late_release_resampling() {
+        let _global = memory::test_global_memory_lock();
         type TakeHook = Box<dyn Fn(u64) + Send + Sync>;
 
         struct HookSource {
@@ -4914,6 +4933,7 @@ mod tests {
     /// single-lock proof across `S = 2, 8, 32, 128` shards.
     #[test]
     fn w4_c3_cross_thread_zero_live_return_and_o1_single_lock_scaling() {
+        let _global = memory::test_global_memory_lock();
         for shard_count in [2usize, 8, 32, 128] {
             let capped = Arc::new(super::super::memory::Capped::new(1024));
             let src: Arc<dyn Source> = capped.clone();
@@ -5006,6 +5026,7 @@ mod tests {
     /// refusal it must refund the entire accumulated `held_grant` exactly once.
     #[test]
     fn w4_c3_pass_two_partial_top_up_resamples_shrinking_deficit() {
+        let _global = memory::test_global_memory_lock();
         type TakeHook = Box<dyn Fn(u64) + Send + Sync>;
 
         struct HookSource {
@@ -5121,6 +5142,7 @@ mod tests {
     /// and refunds 100% of its charges to that replacement `Source` on `VTree::drop`.
     #[test]
     fn w4_c3_rebound_handle_refunds_replacement_shared_source() {
+        let _global = memory::test_global_memory_lock();
         let initial = Arc::new(super::super::memory::Capped::new(1 << 20));
         let replacement = Arc::new(super::super::memory::Capped::new(1 << 20));
         let mut v = Versioned::new_in(Pool::shared(initial.clone()), 1, |_| {
@@ -5151,6 +5173,7 @@ mod tests {
     /// its leftover idle surplus to `Source::give` (zero hoarded credit!).
     #[test]
     fn w4_c3_r2_refill_never_hoards_surplus_while_waiter_is_parked() {
+        let _global = memory::test_global_memory_lock();
         type OnceTakeHook = Box<dyn FnOnce(u64) + Send + Sync>;
 
         struct HookSource {
@@ -5230,6 +5253,7 @@ mod tests {
     /// `BudgetInner` itself is still retained).
     #[test]
     fn w4_c3_r3_restore_refused_split_releases_detached_charges_exact_held_and_taken() {
+        let _global = memory::test_global_memory_lock();
         const BIG: usize = 900;
 
         let source = Arc::new(super::super::memory::Capped::new(16 << 20));
@@ -5314,6 +5338,8 @@ mod tests {
     #[test]
     fn w4_c3_r4_pass_two_short_circuit_reclaims_on_refusal_late_release() {
         use std::sync::atomic::AtomicUsize;
+
+        let _global = memory::test_global_memory_lock();
 
         type AfterLocalReclaimHook = Box<dyn FnOnce() + Send + Sync>;
 
@@ -5495,5 +5521,200 @@ mod tests {
             "L < S0 short-circuit must not issue any Pass-2 refusal sweep"
         );
         assert_eq!((held_lt, taken_lt, src_lt), (5, 6, 7));
+    }
+
+    /// W4-C3 R5 (P4): when a late release between Pass 1 and Pass 2 returns freed bytes directly
+    /// to `Source` (via a parked `WaiterGuard`, a transient waiter that leaves before Pass 2
+    /// re-locks the shard, or waiter-free Cormen quarter-contraction), Pass 2's short-circuit MUST
+    /// NOT fire with stale Pass-1 `held` numbers even though shard slack stays 0 (`prev_need >=
+    /// tried_need`).
+    #[test]
+    fn w4_c3_r5_pass_two_short_circuit_respects_waiter_and_source_returns() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _global = memory::test_global_memory_lock();
+        assert!(!memory::has_waiters());
+
+        type Hook = Box<dyn FnOnce() + Send + Sync>;
+
+        struct WaiterHookSource {
+            inner: super::super::memory::Capped,
+            budget: Mutex<Option<Weak<BudgetInner>>>,
+            take_calls: AtomicUsize,
+            refusal_sweeps: AtomicUsize,
+            on_after_local_reclaim: Mutex<Option<Hook>>,
+        }
+
+        impl Source for WaiterHookSource {
+            fn take(&self, what: &'static str, bytes: u64) -> Result<()> {
+                self.take_calls.fetch_add(1, Ordering::AcqRel);
+                match self.inner.take(what, bytes) {
+                    Ok(()) => Ok(()),
+                    Err(LimboError::MemoryBudget(_)) => {
+                        self.refusal_sweeps.fetch_add(1, Ordering::AcqRel);
+                        if let Some(b) = self.budget.lock().as_ref().and_then(Weak::upgrade) {
+                            let _ = b.reclaim_idle();
+                        }
+                        self.inner.take(what, bytes)
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+
+            fn give(&self, bytes: u64) {
+                self.inner.give(bytes);
+            }
+
+            fn room(&self) -> Result<u64> {
+                self.inner.room()
+            }
+
+            fn reclaims_on_refusal(&self) -> bool {
+                if let Some(hook) = self.on_after_local_reclaim.lock().take() {
+                    hook();
+                }
+                true
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            ParkedWaiter,
+            TransientWaiter,
+            QuarterContraction,
+        }
+
+        let run_case = |mode: Mode, late_release: u64| {
+            let hook_src = Arc::new(WaiterHookSource {
+                inner: super::super::memory::Capped::new(10),
+                budget: Mutex::new(None),
+                take_calls: AtomicUsize::new(0),
+                refusal_sweeps: AtomicUsize::new(0),
+                on_after_local_reclaim: Mutex::new(None),
+            });
+            let src: Arc<dyn Source> = hook_src.clone();
+            let inner = Arc::new(BudgetInner::new(
+                Backing::Shared {
+                    source: src,
+                    confirmed_taken: AtomicU64::new(0),
+                },
+                1,
+                None,
+            ));
+            *hook_src.budget.lock() = Some(Arc::downgrade(&inner));
+            let budget = Budget { inner };
+
+            // Pre-Pass-1 state: limit=10, pin=1, shard 0=(6, 8) (S0=2), asked=6 (tried_need=4).
+            // Pass 1 fails take(8) (sweeps S0=2 -> shard 0=(6, 6), Source.held=7) and take(4).
+            assert_eq!(budget.reserve_on(0, "seed", 8).unwrap(), 8);
+            budget.release_on(0, 2);
+            hook_src.inner.take("pin", 1).unwrap();
+            assert_eq!(
+                (budget.held(), budget.taken(), hook_src.inner.held()),
+                (6, 8, 9)
+            );
+
+            hook_src.take_calls.store(0, Ordering::Release);
+            hook_src.refusal_sweeps.store(0, Ordering::Release);
+
+            let parked_guard: Arc<Mutex<Option<memory::WaiterGuard>>> = Arc::new(Mutex::new(None));
+            let parked_slot = Arc::clone(&parked_guard);
+            let inner_cb = Arc::clone(&budget.inner);
+            let src_cb = Arc::clone(&hook_src);
+            let takes_at_pass2_entry = Arc::new(AtomicUsize::new(0));
+            let takes_cb = Arc::clone(&takes_at_pass2_entry);
+            let sweeps_at_pass2_entry = Arc::new(AtomicUsize::new(0));
+            let sweeps_cb = Arc::clone(&sweeps_at_pass2_entry);
+
+            *hook_src.on_after_local_reclaim.lock() = Some(Box::new(move || {
+                takes_cb.store(src_cb.take_calls.load(Ordering::Acquire), Ordering::Release);
+                sweeps_cb.store(
+                    src_cb.refusal_sweeps.load(Ordering::Acquire),
+                    Ordering::Release,
+                );
+                match mode {
+                    Mode::ParkedWaiter => {
+                        *parked_slot.lock() = Some(memory::enter_waiter());
+                        inner_cb.release_on(0, late_release);
+                    }
+                    Mode::TransientWaiter => {
+                        let _transient = memory::enter_waiter();
+                        inner_cb.release_on(0, late_release);
+                    }
+                    Mode::QuarterContraction => {
+                        inner_cb.release_on(0, late_release);
+                    }
+                }
+            }));
+
+            let res = budget.reserve_on(0, "ask6", 6);
+            drop(parked_guard.lock().take());
+            assert!(!memory::has_waiters());
+
+            let pass1_takes = takes_at_pass2_entry.load(Ordering::Acquire);
+            let pass1_sweeps = sweeps_at_pass2_entry.load(Ordering::Acquire);
+            assert_eq!(pass1_takes, 2);
+            assert_eq!(pass1_sweeps, 2);
+            let pass2_takes = hook_src.take_calls.load(Ordering::Acquire) - pass1_takes;
+            let pass2_sweeps = hook_src.refusal_sweeps.load(Ordering::Acquire) - pass1_sweeps;
+            let final_triple = (budget.held(), budget.taken(), hook_src.inner.held());
+
+            budget.release_on(0, final_triple.0);
+            hook_src.inner.give(1);
+            assert_eq!(
+                (budget.held(), budget.taken(), hook_src.inner.held()),
+                (0, 0, 0)
+            );
+            (res, pass2_takes, pass2_sweeps, final_triple)
+        };
+
+        // Case 1: parked waiter redirects L=3 straight to Source -> shard slack=0 (prev_need=6 >=
+        // tried_need=4), Source.held=4, room=6 -> Pass 2 MUST run and return Ok(6).
+        let (res1, p2_takes1, p2_sweeps1, triple1) = run_case(Mode::ParkedWaiter, 3);
+        assert_eq!(
+            res1.expect("parked-waiter late release L=3 to Source must bypass short-circuit"),
+            6
+        );
+        assert_eq!(p2_takes1, 1);
+        assert_eq!(p2_sweeps1, 0);
+        assert_eq!(triple1, (9, 9, 10));
+
+        // Case 2: parked waiter redirects L=2 straight to Source -> shard=(4, 4), Source.held=5,
+        // room=5 < prev_need=6 -> Pass 2 MUST run and return FRESH held=5 (not stale Pass-1 held=7).
+        let (res2, p2_takes2, p2_sweeps2, triple2) = run_case(Mode::ParkedWaiter, 2);
+        assert!(
+            matches!(
+                res2,
+                Err(LimboError::MemoryBudget(ref full))
+                    if full.limit == 10 && full.asked == 6 && full.held == 5
+            ),
+            "expected fresh MemoryBudget(asked=6, held=5, limit=10), got {res2:?}"
+        );
+        assert_eq!(p2_takes2, 1);
+        assert_eq!(p2_sweeps2, 1);
+        assert_eq!(triple2, (4, 4, 5));
+
+        // Case 3: transient waiter parks, redirects L=3 to Source, and drops BEFORE Pass 2
+        // re-locks shard 0 -> Pass 2 MUST still run and return Ok(6).
+        let (res3, p2_takes3, p2_sweeps3, triple3) = run_case(Mode::TransientWaiter, 3);
+        assert_eq!(
+            res3.expect("transient-waiter late release L=3 to Source must bypass short-circuit"),
+            6
+        );
+        assert_eq!(p2_takes3, 1);
+        assert_eq!(p2_sweeps3, 0);
+        assert_eq!(triple3, (9, 9, 10));
+
+        // Case 4: waiter-free Cormen quarter-contraction (L=5 on (6, 6) -> (1, 2), freeing 4 to
+        // Source) leaves prev_need=5 >= tried_need=4 with Source.held=3 -> Pass 2 MUST run and
+        // return Ok(6) with exact (held=7, taken=8, source=9).
+        let (res4, p2_takes4, p2_sweeps4, triple4) = run_case(Mode::QuarterContraction, 5);
+        assert_eq!(
+            res4.expect("quarter-contraction late release L=5 to Source must bypass short-circuit"),
+            6
+        );
+        assert_eq!(p2_takes4, 1);
+        assert_eq!(p2_sweeps4, 0);
+        assert_eq!(triple4, (7, 8, 9));
     }
 }
