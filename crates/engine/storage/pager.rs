@@ -298,6 +298,45 @@ mod page_inner {
             }
         }
 
+        /// Creates a loaded, shared plain `PageInner` directly with zero atomic RMWs.
+        pub fn plain_shared(
+            id: usize,
+            buffer: Arc<Buffer>,
+            wal_version: Option<(u32, u64)>,
+        ) -> Self {
+            let (data_ptr, data_len) = Self::buffer_ptr_and_len(&buffer);
+            let (shared_wal_gen, shared_wal_frame) = match wal_version {
+                Some((generation, frame)) if frame != 0 => (generation, frame),
+                _ => (0, 0),
+            };
+            Self {
+                flags: AtomicUsize::new(PAGE_PLAIN | PAGE_LOADED | PAGE_SHARED),
+                id,
+                header_offset: Self::header_offset_of(id),
+                pin_count: AtomicUsize::new(0),
+                wal_tag: AtomicU64::new(TAG_UNSET),
+                logged_frame: AtomicU64::new(0),
+                logged_as: AtomicU64::new(super::LOGGED_NONE),
+                shared_wal_frame: AtomicU64::new(shared_wal_frame),
+                shared_wal_gen: AtomicU32::new(shared_wal_gen),
+                log_base: None,
+                buffer: Some(buffer),
+                data_ptr,
+                data_len,
+                overflow_cells: crate::alloc::vec![],
+                publish: None,
+                key_heads: crate::storage::key_heads::KeyHeadsSlot::default(),
+            }
+        }
+
+        #[inline]
+        fn buffer_ptr_and_len(buffer: &Buffer) -> (std::ptr::NonNull<u8>, usize) {
+            match std::ptr::NonNull::new(buffer.as_mut_ptr()) {
+                Some(ptr) => (ptr, buffer.len()),
+                None => (std::ptr::NonNull::dangling(), 0),
+            }
+        }
+
         /// The page data buffer, if loaded.
         #[inline]
         pub fn buffer(&self) -> Option<&Arc<Buffer>> {
@@ -306,9 +345,9 @@ mod page_inner {
 
         /// Installs the page data buffer: the page's own until shared (Amphora).
         pub fn set_buffer(&mut self, buffer: Arc<Buffer>) {
-            self.data_ptr = std::ptr::NonNull::new(buffer.as_mut_ptr())
-                .expect("a page buffer is never at address zero");
-            self.data_len = buffer.len();
+            let (data_ptr, data_len) = Self::buffer_ptr_and_len(&buffer);
+            self.data_ptr = data_ptr;
+            self.data_len = data_len;
             self.buffer = Some(buffer);
             self.flags.fetch_and(!PAGE_SHARED, Ordering::AcqRel);
             self.key_heads.reset();
@@ -1201,6 +1240,36 @@ impl Page {
         Self {
             inner: UnsafeCell::new(inner),
         }
+    }
+
+    /// Amphora (R4, decision 42): creates a loaded, shared plain page directly from a pooled
+    /// `SharedPages` buffer and optional WAL version, with zero atomic RMWs.
+    pub fn new_plain_shared(
+        id: usize,
+        buffer: Arc<Buffer>,
+        wal_version: Option<(u32, u64)>,
+    ) -> Self {
+        Self {
+            inner: UnsafeCell::new(PageInner::plain_shared(id, buffer, wal_version)),
+        }
+    }
+
+    /// Amphora (R4, decision 42): recycles an exclusively held plain `PageRef` in place into a
+    /// loaded, shared plain page for `id` with `buffer` and `wal_version`, resetting every
+    /// `PageInner` field with zero heap allocations and zero atomic RMWs.
+    ///
+    /// Returns `Err(buffer)` without modifying `page` if another strong reference still exists.
+    pub fn recycle_shared(
+        page: &mut PageRef,
+        id: usize,
+        buffer: Arc<Buffer>,
+        wal_version: Option<(u32, u64)>,
+    ) -> std::result::Result<(), Arc<Buffer>> {
+        let Some(page_mut) = Arc::get_mut(page) else {
+            return Err(buffer);
+        };
+        *page_mut.inner.get_mut() = PageInner::plain_shared(id, buffer, wal_version);
+        Ok(())
     }
 
     /// Amphora (decision 42): `page`, the spare its cache's last eviction left, made page `id`
@@ -2225,6 +2294,15 @@ struct PendingRead {
     disk_read: Option<Completion>,
 }
 
+/// Outcome of `Pager::read_shared` (decision 42): separates a plain-path L2 hit
+/// already inserted directly into `page_cache` under one exclusive lock from reads that still
+/// need `cache_insert` or bypass `SharedPages`.
+enum SharedReadResult {
+    Bypass,
+    Cached(PageRef),
+    NeedsInsert(PageRef, Option<Completion>),
+}
+
 /// Test-only deterministic spill-yield injector for `Pager::read_page`. When
 /// armed, the next matching call (after `skip` ignored matches) returns
 /// `IO(yield)` once, then disarms itself.
@@ -2249,6 +2327,12 @@ impl SpillYieldHook {
         use std::sync::atomic::Ordering::Relaxed;
         self.skip.store(skip, Relaxed);
         self.target.store(page_id, Relaxed);
+    }
+
+    /// Non-consuming check for whether a yield is armed for `page_idx`.
+    fn is_armed_for(&self, page_idx: i64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.target.load(Relaxed) == page_idx
     }
 
     /// Returns true exactly once per arming, when the (`skip + 1`)th call for
@@ -4664,8 +4748,22 @@ impl Pager {
             let (page, c) = match overlaid {
                 Some(page) => (page, None),
                 None => match self.read_shared(page_idx, group.as_deref_mut())? {
-                    Some(read) => read,
-                    None => self.read_page_uncached(page_idx, group)?,
+                    SharedReadResult::Cached(page) => {
+                        if !page.is_loaded() {
+                            io_yield_one!(crate::Completion::new_yield());
+                        }
+                        if let Some((learned, started, reads_before)) = cached_sample {
+                            if self.page_file_reads.load(Ordering::Relaxed) == reads_before {
+                                learned.observe_sampled(
+                                    crate::translate::optimizer::learned_costs::Work::CachedPage,
+                                    started.elapsed().as_nanos() as f64,
+                                );
+                            }
+                        }
+                        return Ok(IOResult::Done((page, None)));
+                    }
+                    SharedReadResult::NeedsInsert(page, c) => (page, c),
+                    SharedReadResult::Bypass => self.read_page_uncached(page_idx, group)?,
                 },
             };
             // Amphora (QT.5): a fetch the shared pages served read no file; one with a read in
@@ -5340,34 +5438,34 @@ impl Pager {
     }
 
     /// Amphora: reads `page_idx` through the pages the database's connections share (decision
-    /// 20): the version this connection sees, as another connection read it in (`(page, None)`:
-    /// no read), or read now (`(page, Some(read))`), shared once read unless this connection
-    /// writes (decision 27). None when this connection doesn't share now: no shared pages,
-    /// outside a read transaction, or a frame its own write transaction wrote.
+    /// 20): on `PagePath::Plain` an L2 hit is inserted directly into `page_cache` under one
+    /// exclusive lock (`SharedReadResult::Cached`), recycling an evicted slab slot and
+    /// `Arc<Page>` in place; otherwise returns `NeedsInsert` (with an optional read completion)
+    /// or `Bypass` when this connection does not share now.
     fn read_shared(
         &self,
         page_idx: i64,
         group: Option<&mut CompletionGroup>,
-    ) -> Result<Option<(PageRef, Option<Completion>)>> {
+    ) -> Result<SharedReadResult> {
         let (Some(shared), Some(wal)) = (self.db_file.shared_pages(), self.wal.as_ref()) else {
-            return Ok(None);
+            return Ok(SharedReadResult::Bypass);
         };
         self.try_register_shared_pages();
         if !wal.holds_read_lock() {
-            return Ok(None);
+            return Ok(SharedReadResult::Bypass);
         }
         // Amphora: a writer reads committed versions through the pages too, keeping none of what it
         // reads (below); a frame its own transaction wrote (a spill) isn't looked up (decision 27).
         let own_after = match (wal.holds_write_lock(), wal.write_base()) {
             (false, _) => None,
             (true, Some(base)) => Some(base),
-            (true, None) => return Ok(None),
+            (true, None) => return Ok(SharedReadResult::Bypass),
         };
         let page_no = u64::try_from(page_idx).map_err(|_| LimboError::IntegerOverflow)?;
         let frame = wal.find_frame(page_no, None)?;
         if let (Some(base), Some(frame)) = (own_after, frame) {
             if written_past(wal.as_ref(), base, frame) {
-                return Ok(None);
+                return Ok(SharedReadResult::Bypass);
             }
         }
         let version = match frame {
@@ -5383,22 +5481,10 @@ impl Pager {
             hook();
         }
         let plain = self.page_path() == PagePath::Plain;
-        let (page, spare) = if plain {
-            self.plain_page(page_idx)?
-        } else {
-            (Arc::new(Page::new(page_idx)), None)
-        };
-        let tag_version = |page: &PageRef| match version {
-            Version::Frame { generation, frame } => {
-                page.set_shared_wal_version(generation, frame);
-                self.has_wal_frames.store(true, Ordering::Release);
-            }
-            Version::File => page.clear_shared_wal_version(),
-        };
-        // Amphora (decision 42): on the plain path the pool's own buffer, its count taken once as
-        // the page enters this connection's cache; the pins after are this connection's
-        // (PostgreSQL's private refcounts). The image was checked as it entered the process and is
-        // trusted while the pool keeps it; a write copies it first (`Pager::add_dirty`).
+        // Amphora (R4, decision 42): on the plain path check `SharedPages` before allocating a
+        // `Page` or taking the cache lock for a spare; on an L2 hit take the pool's buffer once
+        // and insert directly under one exclusive cache lock, recycling the evicted slot and
+        // `Arc<Page>` in place.
         if plain {
             if let Some(buffer) = shared.pages().take_count(&key) {
                 // What the pool keeps may be another generation's since the lookup above, where the
@@ -5406,13 +5492,41 @@ impl Pager {
                 if self.read_ended() {
                     return Err(LimboError::SnapshotTooOld);
                 }
-                page.get().set_buffer(buffer);
-                page.set_loaded();
-                page.set_shared();
-                tag_version(&page);
-                return Ok(Some((page, None)));
+                let wal_version = match version {
+                    Version::Frame { generation, frame } => Some((generation, frame)),
+                    Version::File => None,
+                };
+                if wal_version.is_some() {
+                    self.has_wal_frames.store(true, Ordering::Release);
+                }
+                let id = usize::try_from(page_idx).map_err(|_| LimboError::IntegerOverflow)?;
+                #[cfg(test)]
+                if self.insert_yield.is_armed_for(page_idx) {
+                    let page = Arc::new(Page::new_plain_shared(id, buffer, wal_version));
+                    return Ok(SharedReadResult::NeedsInsert(page, None));
+                }
+                match self.page_cache.write().insert_shared_plain(
+                    PageCacheKey::new(id),
+                    id,
+                    buffer,
+                    wal_version,
+                ) {
+                    Ok(page) => return Ok(SharedReadResult::Cached(page)),
+                    Err((CacheError::Full, buffer)) => {
+                        let page = Arc::new(Page::new_plain_shared(id, buffer, wal_version));
+                        return Ok(SharedReadResult::NeedsInsert(page, None));
+                    }
+                    Err((e, _)) => return Err(e.into()),
+                }
             }
         }
+        let tag_version = |page: &PageRef| match version {
+            Version::Frame { generation, frame } => {
+                page.set_shared_wal_version(generation, frame);
+                self.has_wal_frames.store(true, Ordering::Release);
+            }
+            Version::File => page.clear_shared_wal_version(),
+        };
         // Today's path: a copy of its own, no count on a buffer every reader of the page shares
         // (decision 29). Amphora (AUDIT 2.3): the plain path looks no further once `take_count`
         // has missed the shards, neither in the shards again (their lock again, and a buffer for an
@@ -5424,13 +5538,19 @@ impl Pager {
                 if self.read_ended() {
                     return Err(LimboError::SnapshotTooOld);
                 }
+                let page = Arc::new(Page::new(page_idx));
                 #[allow(clippy::arc_with_non_send_sync)]
                 page.get().set_buffer(Arc::new(copy));
                 page.set_loaded();
                 tag_version(&page);
-                return Ok(Some((page, None)));
+                return Ok(SharedReadResult::NeedsInsert(page, None));
             }
         }
+        let (page, spare) = if plain {
+            self.plain_page(page_idx)?
+        } else {
+            (Arc::new(Page::new(page_idx)), None)
+        };
         tag_version(&page);
         // Amphora: what a writer reads isn't kept: it reads the pages it is about to change, whose
         // committed images its commit supersedes (a 10M-row load kept 8 GiB of them, every one
@@ -5484,14 +5604,14 @@ impl Pager {
             None => {
                 let at = usize::try_from(page_idx).map_err(|_| LimboError::IntegerOverflow)?;
                 if plain && self.read_disk_inline(at, &page, false, spare)? {
-                    return Ok(Some((page, None)));
+                    return Ok(SharedReadResult::NeedsInsert(page, None));
                 }
                 page.set_locked();
                 let io_ctx = self.io_ctx.read();
                 self.begin_read_disk_page(at, page.clone(), false, &io_ctx, group)?
             }
         };
-        Ok(Some((page, Some(read))))
+        Ok(SharedReadResult::NeedsInsert(page, Some(read)))
     }
 
     pub fn wal_state(&self) -> Result<WalState> {

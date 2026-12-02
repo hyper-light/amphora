@@ -1,12 +1,11 @@
 use crate::sync::atomic::{AtomicU8, Ordering};
-use crate::sync::{Arc, Weak};
-use intrusive_collections::{intrusive_adapter, LinkedList, LinkedListLink};
+use crate::sync::Arc;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet};
 use tracing::trace;
 
 use crate::{
     storage::{btree::PinGuard, sqlite3_ondisk::DatabaseHeader},
-    turso_assert,
+    turso_assert, Buffer,
 };
 
 use super::pager::{Page, PageRef};
@@ -34,39 +33,42 @@ pub struct PageCacheKey(usize);
 const CLEAR: u8 = 0;
 const REF_MAX: u8 = 3;
 
-/// An entry in the page cache.
-///
-/// The entry is stored in the intrusive linked list in PageCache::list`.
-struct PageCacheEntry {
-    /// Key identifying this page
+/// Index into `PageCache::entries`, or [`SlotIdx::NONE`] when absent.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[repr(transparent)]
+struct SlotIdx(usize);
+
+impl SlotIdx {
+    const NONE: Self = Self(usize::MAX);
+
+    #[inline]
+    const fn is_null(self) -> bool {
+        self.0 == Self::NONE.0
+    }
+
+    #[inline]
+    const fn is_some(self) -> bool {
+        self.0 != Self::NONE.0
+    }
+
+    #[inline]
+    const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// An occupied entry in `PageCache`'s contiguous SIEVE slab.
+struct CacheEntry {
     key: PageCacheKey,
-    /// The cached page
     page: PageRef,
-    /// Intrusive link for SIEVE queue
-    link: LinkedListLink,
-}
-
-intrusive_adapter!(EntryAdapter = Box<PageCacheEntry>: PageCacheEntry { link: LinkedListLink });
-
-/// What the cache's map holds for a page: its entry in the queue, and what a
-/// hit needs without reaching the entry, so a hit under the shared lock reads
-/// only what the map owns (`get_shared`; docs/design/executor.md, decision 7;
-/// QT.3).
-struct Slot {
-    entry: *mut PageCacheEntry,
-    /// The entry's page. Weak, so `evictable`'s count of holders stays the
-    /// entry's and its readers'; it upgrades while the entry holds the page,
-    /// which is until the entry leaves the map under the exclusive lock.
-    page: Weak<Page>,
-    /// Reference counter (SIEVE/GClock): starts at zero, bumped on access,
-    /// decremented during eviction, only pages at 0 are evicted. Atomic so that
-    /// a hit bumps it under the cache's shared lock; the sweep that decrements
-    /// it holds the exclusive lock, so a bump never races a decrement, and two
-    /// hits at once may count as one.
+    /// Reference counter (SIEVE/GClock): starts at zero, bumped on access under the shared lock,
+    /// decremented during eviction sweeps under the exclusive lock; only pages at 0 are evicted.
     ref_bit: AtomicU8,
+    prev: SlotIdx,
+    next: SlotIdx,
 }
 
-impl Slot {
+impl CacheEntry {
     /// Counts an access, up to `REF_MAX`. A load and a store, not a
     /// read-modify-write: hits that race each other may count once, which a
     /// recency hint allows, and no hit waits or retries.
@@ -94,14 +96,10 @@ impl Slot {
     }
 }
 
-impl PageCacheEntry {
-    fn new(key: PageCacheKey, page: PageRef) -> Box<Self> {
-        Box::new(Self {
-            key,
-            page,
-            link: LinkedListLink::new(),
-        })
-    }
+/// Explicit state of a slot in `PageCache::entries`.
+enum CacheSlot {
+    Occupied(CacheEntry),
+    Vacant { next_free: SlotIdx },
 }
 
 /// Result returned when attempting to spill dirty pages from the cache.
@@ -117,25 +115,26 @@ pub enum SpillResult {
     CacheFull,
 }
 
-/// PageCache implements a variation of the SIEVE algorithm that maintains an intrusive linked list queue of
-/// pages which keep a 'reference_bit' to determine how recently/frequently the page has been accessed.
-/// The bit is set to `Clear` on initial insertion and then bumped on each access and decremented
-/// during eviction scans.
+/// PageCache implements a variation of the SIEVE algorithm backed by a contiguous indexed slab
+/// (`entries`) storing a circular doubly-linked ring of occupied slots and a free list of vacant
+/// slots. Each entry keeps a `ref_bit` to track recent accesses: set to `CLEAR` on insertion,
+/// bumped on access, and decremented during eviction scans.
 ///
-/// The ring is circular. `clock_hand` points at the tail (LRU).
-/// Sweep order follows next: tail (LRU) -> head (MRU) -> .. -> tail
-/// New pages are inserted after the clock hand in the `next` direction,
-/// which places them at head (MRU) (i.e. `tail.next` is the head).
+/// `clock_hand` points at the oldest unexamined slot in the circular ring. Sweep order follows
+/// `next`; new pages are linked immediately before `clock_hand` (`prev` of `clock_hand`) so the
+/// sweep examines them last (decision 19).
 #[cfg_attr(feature = "aristo-instr", derive(aristo::instrument::Inspect))]
 pub struct PageCache {
     /// Capacity in pages
     capacity: usize,
-    /// Map of Key -> pointer to entry in the queue
-    map: HashMap<PageCacheKey, Slot>,
-    /// The eviction queue (intrusive doubly-linked list)
-    queue: LinkedList<EntryAdapter>,
-    /// Clock hand cursor for SIEVE eviction (pointer to an entry in the queue, or null)
-    clock_hand: *mut PageCacheEntry,
+    /// Map of Key -> slab slot index in `entries`
+    map: HashMap<PageCacheKey, SlotIdx>,
+    /// Contiguous indexed slab of SIEVE ring entries and free-list slots (grows lazily).
+    entries: Vec<CacheSlot>,
+    /// Clock hand cursor for SIEVE eviction (`SlotIdx::NONE` when empty).
+    clock_hand: SlotIdx,
+    /// Head of intrusive singly-linked free list of `CacheSlot::Vacant` slots.
+    free_head: SlotIdx,
     /// Threshold number of pages at which we start spilling dirty pages.
     #[cfg_attr(feature = "aristo-instr", inspect)]
     spill_threshold: usize,
@@ -148,7 +147,7 @@ pub struct PageCache {
     /// recycles the page a fetch evicts, `pcache1FetchStage2`). At most one: the page an eviction
     /// frees, taken by the read that follows it.
     spare: Option<PageRef>,
-    /// Amphora: spare pages taken by misses so far.
+    /// Amphora: spare pages taken or recycled in place by misses so far.
     recycled: u64,
     /// Amphora (W3E): clean cached pages loaded from WAL frames, bounded by `map.len()`.
     /// Lets snapshot advance and idle-reader reclamation evict superseded/backfilled WAL-frame
@@ -156,8 +155,6 @@ pub struct PageCache {
     wal_frames: FxHashSet<PageCacheKey>,
 }
 
-unsafe impl Send for PageCache {}
-unsafe impl Sync for PageCache {}
 crate::assert::assert_send_sync!(PageCache);
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -214,12 +211,16 @@ impl PageCache {
 
     /// Create a new PageCache with explicit spill control.
     fn new_with_spill(capacity: usize, spill_enabled: bool) -> Self {
-        let spill_threshold = (capacity * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100;
+        let spill_threshold = capacity
+            .saturating_mul(DEFAULT_SPILL_THRESHOLD_PERCENT)
+            .checked_div(100)
+            .unwrap_or(0);
         Self {
             capacity,
             map: HashMap::default(),
-            queue: LinkedList::new(EntryAdapter::new()),
-            clock_hand: std::ptr::null_mut(),
+            entries: Vec::new(),
+            clock_hand: SlotIdx::NONE,
+            free_head: SlotIdx::NONE,
             spill_threshold: spill_threshold.max(1),
             spill_enabled,
             evictable_count: 0,
@@ -238,35 +239,203 @@ impl PageCache {
         spare
     }
 
-    /// Amphora (decision 42): spare pages misses have taken.
+    /// Amphora (decision 42): spare pages misses have taken or recycled in place.
     pub fn recycled(&self) -> u64 {
         self.recycled
     }
 
-    /// Advances the clock hand to the next entry in the circular queue.
-    /// Follows the "next" direction: from tail/LRU through the list back to tail.
-    /// With our insertion-after-hand strategy, this moves through entries in age order.
+    #[inline]
+    fn entry(&self, idx: SlotIdx) -> Option<&CacheEntry> {
+        match self.entries.get(idx.index()) {
+            Some(CacheSlot::Occupied(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn entry_mut(&mut self, idx: SlotIdx) -> Option<&mut CacheEntry> {
+        match self.entries.get_mut(idx.index()) {
+            Some(CacheSlot::Occupied(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    fn alloc_slot(&mut self, key: PageCacheKey, page: PageRef) -> SlotIdx {
+        if self.free_head.is_some() {
+            let free = self.free_head;
+            if let Some(slot) = self.entries.get_mut(free.index()) {
+                if let CacheSlot::Vacant { next_free } = *slot {
+                    self.free_head = next_free;
+                    *slot = CacheSlot::Occupied(CacheEntry {
+                        key,
+                        page,
+                        ref_bit: AtomicU8::new(CLEAR),
+                        prev: free,
+                        next: free,
+                    });
+                    return free;
+                }
+            }
+        }
+        let idx = SlotIdx(self.entries.len());
+        self.entries.push(CacheSlot::Occupied(CacheEntry {
+            key,
+            page,
+            ref_bit: AtomicU8::new(CLEAR),
+            prev: idx,
+            next: idx,
+        }));
+        idx
+    }
+
+    fn free_slot(&mut self, idx: SlotIdx) -> Option<CacheEntry> {
+        let slot = self.entries.get_mut(idx.index())?;
+        let old = std::mem::replace(
+            slot,
+            CacheSlot::Vacant {
+                next_free: self.free_head,
+            },
+        );
+        match old {
+            CacheSlot::Occupied(entry) => {
+                self.free_head = idx;
+                Some(entry)
+            }
+            CacheSlot::Vacant { next_free } => {
+                *slot = CacheSlot::Vacant { next_free };
+                None
+            }
+        }
+    }
+
+    /// Advances the clock hand to the next entry in the circular ring.
+    #[inline]
     fn advance_clock_hand(&mut self) {
         if self.clock_hand.is_null() {
             return;
         }
+        self.clock_hand = self
+            .entry(self.clock_hand)
+            .map_or(SlotIdx::NONE, |entry| entry.next);
+    }
 
-        unsafe {
-            let mut cursor = self.queue.cursor_mut_from_ptr(self.clock_hand);
-            cursor.move_next();
+    /// Detaches occupied slot `idx` from the circular ring and advances `clock_hand` if it
+    /// pointed at `idx`. Leaves `entries[idx]` occupied for the caller to free or reuse.
+    fn unlink(&mut self, idx: SlotIdx) {
+        let Some((prev, next)) = self.entry(idx).map(|entry| (entry.prev, entry.next)) else {
+            return;
+        };
+        if prev == idx || next == idx {
+            if self.clock_hand == idx {
+                self.clock_hand = SlotIdx::NONE;
+            }
+            return;
+        }
+        if self.clock_hand == idx {
+            self.clock_hand = next;
+        }
+        if let Some(prev_entry) = self.entry_mut(prev) {
+            prev_entry.next = next;
+        }
+        if let Some(next_entry) = self.entry_mut(next) {
+            next_entry.prev = prev;
+        }
+    }
 
-            if cursor.get().is_some() {
-                self.clock_hand =
-                    cursor.as_cursor().get().unwrap() as *const _ as *mut PageCacheEntry;
-            } else {
-                // Reached end, wrap to front
-                let front_cursor = self.queue.front_mut();
-                if front_cursor.get().is_some() {
-                    self.clock_hand =
-                        front_cursor.as_cursor().get().unwrap() as *const _ as *mut PageCacheEntry;
+    /// Links detached occupied slot `idx` immediately before `clock_hand` (decision 19) so the
+    /// SIEVE sweep reaches it last, or initializes `clock_hand` when the ring is empty.
+    fn link_before_hand(&mut self, idx: SlotIdx) {
+        if self.clock_hand.is_null() {
+            if let Some(entry) = self.entry_mut(idx) {
+                entry.prev = idx;
+                entry.next = idx;
+            }
+            self.clock_hand = idx;
+            return;
+        }
+        let hand = self.clock_hand;
+        let Some(hand_prev) = self.entry(hand).map(|entry| entry.prev) else {
+            return;
+        };
+        if let Some(entry) = self.entry_mut(idx) {
+            entry.prev = hand_prev;
+            entry.next = hand;
+        }
+        if let Some(prev_entry) = self.entry_mut(hand_prev) {
+            prev_entry.next = idx;
+        }
+        if let Some(hand_entry) = self.entry_mut(hand) {
+            hand_entry.prev = idx;
+        }
+    }
+
+    /// Compacts all live ring entries densely into `0..self.len()` starting at `clock_hand`,
+    /// preserving exact SIEVE order and `ref_bit` values while dropping vacant slots.
+    fn compact_slab(&mut self) {
+        if self.map.is_empty() {
+            self.entries.clear();
+            self.entries.shrink_to_fit();
+            self.clock_hand = SlotIdx::NONE;
+            self.free_head = SlotIdx::NONE;
+            return;
+        }
+        let expected = self.map.len();
+        let mut compacted: Vec<CacheSlot> = Vec::with_capacity(expected);
+        let mut cur = self.clock_hand;
+        while compacted.len() < expected && cur.is_some() {
+            let Some(slot) = self.entries.get_mut(cur.index()) else {
+                break;
+            };
+            let taken = std::mem::replace(
+                slot,
+                CacheSlot::Vacant {
+                    next_free: SlotIdx::NONE,
+                },
+            );
+            let CacheSlot::Occupied(entry) = taken else {
+                break;
+            };
+            cur = entry.next;
+            compacted.push(CacheSlot::Occupied(entry));
+        }
+        let actual = compacted.len();
+        for (pos, slot) in compacted.iter_mut().enumerate() {
+            if let CacheSlot::Occupied(entry) = slot {
+                let prev = if pos == 0 {
+                    actual.saturating_sub(1)
                 } else {
-                    self.clock_hand = std::ptr::null_mut();
-                }
+                    pos.saturating_sub(1)
+                };
+                let next_pos = pos.saturating_add(1);
+                let next = if next_pos >= actual { 0 } else { next_pos };
+                entry.prev = SlotIdx(prev);
+                entry.next = SlotIdx(next);
+                self.map.insert(entry.key, SlotIdx(pos));
+            }
+        }
+        self.entries = compacted;
+        self.clock_hand = if actual == 0 {
+            SlotIdx::NONE
+        } else {
+            SlotIdx(0)
+        };
+        self.free_head = SlotIdx::NONE;
+    }
+
+    /// Reclaims excess slab slots once temporary `force_insert_page` overflow has drained back
+    /// within `self.capacity`. Steady-state caches never cross `self.capacity`.
+    #[inline]
+    fn maybe_compact_overflow(&mut self) {
+        if self.entries.len() > self.capacity && self.len() <= self.capacity {
+            self.compact_slab();
+            if self.entries.capacity() > self.capacity {
+                self.entries.shrink_to(self.capacity);
+            }
+            if self.map.capacity() > self.capacity {
+                self.map.shrink_to(self.capacity);
+            }
+            if self.wal_frames.capacity() > self.capacity {
+                self.wal_frames.shrink_to(self.capacity);
             }
         }
     }
@@ -299,16 +468,129 @@ impl PageCache {
         match inserted {
             Ok(()) | Err(CacheError::KeyExists) => Ok(None),
             Err(CacheError::KeyHeld) => {
-                let slot = self
+                let idx = *self
                     .map
                     .get(&key)
                     .ok_or_else(|| CacheError::InternalError("a held key has no entry".into()))?;
-                // SAFETY: a slot's entry points into `queue`, which holds it while the map does.
-                let entry = unsafe { &*slot.entry };
+                let entry = self.entry(idx).ok_or_else(|| {
+                    CacheError::InternalError("a held key has a vacant slot".into())
+                })?;
                 Ok(Some(entry.page.clone()))
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Amphora (R4, decision 42): inserts a shared L2-hit buffer on the plain page path under
+    /// one exclusive lock. When the cache is full, detaches one victim slot in place and reuses
+    /// both its slab slot and its `Arc<Page>` via [`Page::recycle_shared`] with zero heap
+    /// allocations. When `key` already exists (QT.6 race), bumps its ref count and returns the
+    /// resident `PageRef`. On [`CacheError::Full`], returns `buffer` intact to the caller.
+    pub fn insert_shared_plain(
+        &mut self,
+        key: PageCacheKey,
+        page_idx: usize,
+        mut buffer: Arc<Buffer>,
+        wal_version: Option<(u32, u64)>,
+    ) -> std::result::Result<PageRef, (CacheError, Arc<Buffer>)> {
+        trace!("insert_shared_plain(key={:?})", key);
+
+        if let Some(&idx) = self.map.get(&key) {
+            let needs_evict = match self.entry(idx) {
+                Some(entry) => !entry.page.is_loaded() && !entry.page.is_locked(),
+                None => {
+                    return Err((
+                        CacheError::InternalError("map points to vacant slot".into()),
+                        buffer,
+                    ));
+                }
+            };
+            if needs_evict {
+                if let Err(err) = self._delete(key, true) {
+                    return Err((err, buffer));
+                }
+            } else {
+                let Some(entry) = self.entry(idx) else {
+                    return Err((
+                        CacheError::InternalError("map points to vacant slot".into()),
+                        buffer,
+                    ));
+                };
+                entry.bump_ref();
+                return Ok(entry.page.clone());
+            }
+        }
+
+        let reused_slot = match self.make_room_for_reusing(1, false) {
+            Ok(slot) => slot,
+            Err(err) => return Err((err, buffer)),
+        };
+
+        let tracks_wal = wal_version.is_some_and(|(_, frame)| frame != 0);
+
+        let (idx, result) = if let Some(victim_idx) = reused_slot {
+            let Some(entry) = self.entry_mut(victim_idx) else {
+                return Err((
+                    CacheError::InternalError("evicted slot is vacant".into()),
+                    buffer,
+                ));
+            };
+            let recycled_in_place = if entry.page.is_plain() {
+                match Page::recycle_shared(&mut entry.page, page_idx, buffer, wal_version) {
+                    Ok(()) => true,
+                    Err(returned_buf) => {
+                        entry.page =
+                            Arc::new(Page::new_plain_shared(page_idx, returned_buf, wal_version));
+                        false
+                    }
+                }
+            } else {
+                entry.page.clear_loaded();
+                let _ = entry.page.get().take_buffer();
+                entry.page = Arc::new(Page::new_plain_shared(page_idx, buffer, wal_version));
+                false
+            };
+            entry.key = key;
+            *entry.ref_bit.get_mut() = CLEAR;
+            entry.prev = victim_idx;
+            entry.next = victim_idx;
+            let result = entry.page.clone();
+            if recycled_in_place {
+                self.recycled = self.recycled.saturating_add(1);
+            }
+            (victim_idx, result)
+        } else {
+            let page = if let Some(mut spare_page) = self.spare.take() {
+                match Page::recycle_shared(&mut spare_page, page_idx, buffer, wal_version) {
+                    Ok(()) => {
+                        self.recycled = self.recycled.saturating_add(1);
+                        spare_page
+                    }
+                    Err(returned_buf) => {
+                        buffer = returned_buf;
+                        Arc::new(Page::new_plain_shared(page_idx, buffer, wal_version))
+                    }
+                }
+            } else {
+                Arc::new(Page::new_plain_shared(page_idx, buffer, wal_version))
+            };
+            let result = page.clone();
+            let idx = self.alloc_slot(key, page);
+            (idx, result)
+        };
+
+        self.link_before_hand(idx);
+        self.map.insert(key, idx);
+
+        if page_idx != DatabaseHeader::PAGE_ID {
+            self.evictable_count = self.evictable_count.saturating_add(1);
+        }
+        if tracks_wal {
+            self.wal_frames.insert(key);
+        }
+        self.maybe_compact_overflow();
+
+        Ok(result)
     }
 
     #[inline]
@@ -365,99 +647,106 @@ impl PageCache {
     ) -> Result<(), CacheError> {
         trace!("insert(key={:?})", key);
 
-        if let Some(slot) = self.map.get_mut(&key) {
-            let entry = unsafe { &mut *slot.entry };
-            let p = &entry.page;
-
-            if !p.is_loaded() && !p.is_locked() {
+        if let Some(&idx) = self.map.get(&key) {
+            let needs_evict = match self.entry(idx) {
+                Some(entry) => !entry.page.is_loaded() && !entry.page.is_locked(),
+                None => {
+                    return Err(CacheError::InternalError(
+                        "map points to vacant slot".into(),
+                    ));
+                }
+            };
+            if needs_evict {
                 // evict, then continue with fresh insert
                 self._delete(key, true)?;
-                // Proceed to insert new entry
             } else {
-                slot.bump_ref();
+                let Some(entry) = self.entry_mut(idx) else {
+                    return Err(CacheError::InternalError(
+                        "map points to vacant slot".into(),
+                    ));
+                };
+                entry.bump_ref();
                 if update_in_place {
-                    // Track evictable count change if page state differs
                     let old_evictable = Self::counted_as_evictable(&entry.page);
                     let new_evictable = Self::counted_as_evictable(&value);
+                    let tracks_wal = value.has_shared_wal_version() && !value.is_dirty();
+                    entry.page = value;
                     if old_evictable && !new_evictable {
                         self.evictable_count = self.evictable_count.saturating_sub(1);
                     } else if !old_evictable && new_evictable {
-                        self.evictable_count += 1;
+                        self.evictable_count = self.evictable_count.saturating_add(1);
                     }
-                    slot.page = Arc::downgrade(&value);
-                    let tracks_wal = value.has_shared_wal_version() && !value.is_dirty();
-                    entry.page = value;
                     if tracks_wal {
                         self.wal_frames.insert(key);
                     } else {
                         self.wal_frames.remove(&key);
                     }
                     return Ok(());
-                } else {
-                    // Amphora (QT.6): a typed refusal, not a panic: the first copy stays.
-                    if !Arc::ptr_eq(&entry.page, &value) {
-                        return Err(CacheError::KeyHeld);
-                    }
-                    return Err(CacheError::KeyExists);
                 }
+                // Amphora (QT.6): a typed refusal, not a panic: the first copy stays.
+                if !Arc::ptr_eq(&entry.page, &value) {
+                    return Err(CacheError::KeyHeld);
+                }
+                return Err(CacheError::KeyExists);
             }
         }
 
-        // Key doesn't exist, proceed with new entry
-        self.make_room_for(1, bypass_capacity)?;
+        // Key doesn't exist, proceed with new entry (reusing evicted slab slot when full).
+        let reused_slot = self.make_room_for_reusing(1, bypass_capacity)?;
 
-        // Track evictable count for the new page
         let is_evictable = Self::counted_as_evictable(&value);
         let tracks_wal = value.has_shared_wal_version() && !value.is_dirty();
 
-        let slot_page = Arc::downgrade(&value);
-        let entry = PageCacheEntry::new(key, value);
+        let idx = if let Some(victim_idx) = reused_slot {
+            let Some(entry) = self.entry_mut(victim_idx) else {
+                return Err(CacheError::InternalError("evicted slot is vacant".into()));
+            };
+            let old_page = std::mem::replace(&mut entry.page, value);
+            entry.key = key;
+            *entry.ref_bit.get_mut() = CLEAR;
+            entry.prev = victim_idx;
+            entry.next = victim_idx;
 
-        // Amphora (decision 19, lane Q2): a new page joins just behind the hand, where the sweep
-        // looks last, so the hand reaches it after every page already cached. Inserted just after
-        // the hand, a page read once was the next one examined. At the queue's back it came after
-        // only the pages between the hand and the back: with the hand 143 pages from the back after
-        // point lookups, a count's 607 pages evicted one another before each was read again.
-        let entry_ptr = if self.clock_hand.is_null() {
-            self.queue.push_back(entry);
-            self.queue.back().get().map(std::ptr::from_ref)
+            old_page.clear_loaded();
+            // Amphora (decision 42): a plain page no one else holds keeps its buffer, to be
+            // the next miss's (`take_spare`); a shared page's buffer is the pool's.
+            let spare = old_page.is_plain() && !old_page.is_shared();
+            if spare {
+                self.spare = Some(old_page);
+            } else {
+                let _ = old_page.get().take_buffer();
+            }
+            victim_idx
         } else {
-            // SAFETY: the hand points into `queue` whenever it is not null.
-            let mut hand = unsafe { self.queue.cursor_mut_from_ptr(self.clock_hand) };
-            hand.insert_before(entry);
-            hand.peek_prev().get().map(std::ptr::from_ref)
-        }
-        .ok_or_else(|| CacheError::InternalError("Failed to get inserted entry pointer".into()))?
-        .cast_mut();
-        self.map.insert(
-            key,
-            Slot {
-                entry: entry_ptr,
-                page: slot_page,
-                ref_bit: AtomicU8::new(CLEAR),
-            },
-        );
-        if self.clock_hand.is_null() {
-            self.clock_hand = entry_ptr;
-        }
+            self.alloc_slot(key, value)
+        };
 
-        // Update evictable count after successful insertion
+        // Amphora (decision 19, lane Q2): link immediately before `clock_hand` so the sweep
+        // examines this entry after every page already cached.
+        self.link_before_hand(idx);
+        self.map.insert(key, idx);
+
         if is_evictable {
-            self.evictable_count += 1;
+            self.evictable_count = self.evictable_count.saturating_add(1);
         }
         if tracks_wal {
             self.wal_frames.insert(key);
         }
+        self.maybe_compact_overflow();
 
         Ok(())
     }
 
     fn _delete(&mut self, key: PageCacheKey, clean_page: bool) -> Result<(), CacheError> {
-        let Some(entry_ptr) = self.map.get(&key).map(|slot| slot.entry) else {
+        let Some(&idx) = self.map.get(&key) else {
             return Ok(());
         };
 
-        let entry = unsafe { &mut *entry_ptr };
+        let Some(entry) = self.entry(idx) else {
+            self.map.remove(&key);
+            self.wal_frames.remove(&key);
+            return Ok(());
+        };
         let page = &entry.page;
 
         if page.is_locked() {
@@ -476,7 +765,6 @@ impl PageCache {
             });
         }
 
-        // Track evictable count before removing
         let was_evictable = Self::counted_as_evictable(page);
 
         if clean_page {
@@ -484,28 +772,22 @@ impl PageCache {
             let _ = page.get().take_buffer();
         }
 
-        // Remove from map first
         self.map.remove(&key);
         self.wal_frames.remove(&key);
+        self.unlink(idx);
+        let _ = self.free_slot(idx);
 
-        // If clock hand points to this entry, advance it before removing
-        if self.clock_hand == entry_ptr {
-            self.advance_clock_hand();
-            // If hand is still pointing to the same entry after advance, we're removing the last entry
-            if self.clock_hand == entry_ptr {
-                self.clock_hand = std::ptr::null_mut();
-            }
-        }
-
-        // Remove the entry from the queue
-        unsafe {
-            let mut cursor = self.queue.cursor_mut_from_ptr(entry_ptr);
-            cursor.remove();
-        }
-
-        // Update evictable count after successful removal
         if was_evictable {
             self.evictable_count = self.evictable_count.saturating_sub(1);
+        }
+        if self.map.is_empty() {
+            self.entries.clear();
+            self.free_head = SlotIdx::NONE;
+            if self.entries.capacity() > self.capacity {
+                self.entries.shrink_to(self.capacity);
+            }
+        } else {
+            self.maybe_compact_overflow();
         }
 
         Ok(())
@@ -531,11 +813,12 @@ impl PageCache {
 
     #[inline]
     pub fn get(&mut self, key: &PageCacheKey) -> crate::Result<Option<PageRef>> {
-        let Some(slot) = self.map.get(key) else {
+        let Some(&idx) = self.map.get(key) else {
             return Ok(None);
         };
-
-        let entry = unsafe { &*slot.entry };
+        let Some(entry) = self.entry(idx) else {
+            return Ok(None);
+        };
         let page = entry.page.clone();
 
         // Because we can abort a read_page completion, this means a page can be in the cache but be unloaded and unlocked.
@@ -547,7 +830,7 @@ impl PageCache {
             return Ok(None);
         }
 
-        slot.bump_ref();
+        entry.bump_ref();
         Ok(Some(page))
     }
 
@@ -557,32 +840,28 @@ impl PageCache {
     /// decision 7; QT.3).
     #[inline]
     pub fn get_shared(&self, key: &PageCacheKey) -> SharedLookup {
-        let Some(slot) = self.map.get(key) else {
+        let Some(&idx) = self.map.get(key) else {
             return SharedLookup::Miss;
         };
-        // The entry holds the page while its slot is in the map, and both
-        // leave only under the exclusive lock, so the upgrade fails only if
-        // that ever stops holding: then the exclusive path decides.
-        let Some(page) = slot.page.upgrade() else {
+        let Some(entry) = self.entry(idx) else {
             return SharedLookup::NeedsExclusive;
         };
         // `get` deletes such a page, which takes the exclusive lock.
-        if !page.is_loaded() && !page.is_locked() {
+        if !entry.page.is_loaded() && !entry.page.is_locked() {
             return SharedLookup::NeedsExclusive;
         }
-        slot.bump_ref();
-        SharedLookup::Hit(page)
+        entry.bump_ref();
+        SharedLookup::Hit(entry.page.clone())
     }
 
     #[inline]
     pub fn peek(&mut self, key: &PageCacheKey, touch: bool) -> Option<PageRef> {
-        let slot = self.map.get(key)?;
-        let entry = unsafe { &*slot.entry };
-        let page = entry.page.clone();
+        let &idx = self.map.get(key)?;
+        let entry = self.entry(idx)?;
         if touch {
-            slot.bump_ref();
+            entry.bump_ref();
         }
-        Some(page)
+        Some(entry.page.clone())
     }
 
     /// Resizes the cache to a new capacity.
@@ -598,7 +877,23 @@ impl PageCache {
             }
         }
         self.capacity = new_cap;
-        self.spill_threshold = ((new_cap * DEFAULT_SPILL_THRESHOLD_PERCENT) / 100).max(1);
+        self.spill_threshold = new_cap
+            .saturating_mul(DEFAULT_SPILL_THRESHOLD_PERCENT)
+            .checked_div(100)
+            .unwrap_or(0)
+            .max(1);
+        if self.entries.len() > new_cap {
+            self.compact_slab();
+        }
+        if self.entries.capacity() > new_cap {
+            self.entries.shrink_to(new_cap);
+        }
+        if self.map.capacity() > new_cap {
+            self.map.shrink_to(new_cap);
+        }
+        if self.wal_frames.capacity() > new_cap {
+            self.wal_frames.shrink_to(new_cap);
+        }
         CacheResizeResult::Done
     }
 
@@ -649,10 +944,7 @@ impl PageCache {
     fn count_evictable_pages(&self) -> usize {
         self.map
             .values()
-            .filter(|slot| {
-                let entry = unsafe { &*slot.entry };
-                Self::evictable(&entry.page)
-            })
+            .filter(|&&idx| self.entry(idx).is_some_and(|e| Self::evictable(&e.page)))
             .count()
     }
 
@@ -696,14 +988,8 @@ impl PageCache {
     /// The page must already be in the cache.
     pub fn notify_page_dirty(&mut self, key: PageCacheKey) {
         self.wal_frames.remove(&key);
-        if let Some(entry_ptr) = self.map.get(&key).map(|slot| slot.entry) {
-            let entry = unsafe { &*entry_ptr };
-            let page = &entry.page;
-            // Page was evictable (clean or spilled) before becoming dirty,
-            // now it's dirty && !spilled, so not evictable
-            if page.get().id() != DatabaseHeader::PAGE_ID {
-                // Only decrement if we were counting it as evictable
-                // (it was clean or spilled before this call)
+        if let Some(entry) = self.map.get(&key).and_then(|&idx| self.entry(idx)) {
+            if entry.page.get().id() != DatabaseHeader::PAGE_ID {
                 self.evictable_count = self.evictable_count.saturating_sub(1);
             }
         }
@@ -713,12 +999,9 @@ impl PageCache {
     /// This should be called when a page transitions from dirty to spilled.
     /// The page must already be in the cache.
     pub fn notify_page_spilled(&mut self, key: PageCacheKey) {
-        if let Some(entry_ptr) = self.map.get(&key).map(|slot| slot.entry) {
-            let entry = unsafe { &*entry_ptr };
-            let page = &entry.page;
-            // Page was dirty && !spilled (not evictable), now it's spilled (evictable)
-            if page.get().id() != DatabaseHeader::PAGE_ID {
-                self.evictable_count += 1;
+        if let Some(entry) = self.map.get(&key).and_then(|&idx| self.entry(idx)) {
+            if entry.page.get().id() != DatabaseHeader::PAGE_ID {
+                self.evictable_count = self.evictable_count.saturating_add(1);
             }
         }
     }
@@ -738,14 +1021,15 @@ impl PageCache {
         const EST_SPILL: usize = 128;
         let mut spillable: Vec<PinGuard> = Vec::with_capacity(EST_SPILL);
 
-        for entry_ptr in self.map.values().map(|slot| slot.entry) {
-            let entry = unsafe { &*entry_ptr };
-            let page = &entry.page;
-            if Self::spillable(page) {
-                spillable.push(PinGuard::new(page.clone()));
-            }
-            if spillable.len() >= max_pages {
-                break;
+        for &idx in self.map.values() {
+            if let Some(entry) = self.entry(idx) {
+                let page = &entry.page;
+                if Self::spillable(page) {
+                    spillable.push(PinGuard::new(page.clone()));
+                }
+                if spillable.len() >= max_pages {
+                    break;
+                }
             }
         }
         spillable.sort_by_key(|pg| pg.get().id());
@@ -767,27 +1051,14 @@ impl PageCache {
         }
     }
 
-    /// Ensures at least `n` free slots are available
-    ///
-    /// Uses the SIEVE algorithm to evict pages if necessary:
-    /// Start at clock hand position
-    /// If page ref_bit > 0, decrement and continue
-    /// If page ref_bit == 0 and evictable, evict it
-    /// If page is unevictable (dirty/locked/pinned), continue sweep
-    /// On sweep, pages with ref_bit > 0 are given a second chance by decrementing
-    /// their ref_bit and leaving them in place; only pages with ref_bit == 0 are evicted.
-    ///
-    /// Returns `CacheError::Full` if not enough pages can be evicted
+    /// Ensures at least `n` free slots are available.
     ///
     /// Verification-only: the `aristo-instr` `expose_pub` raises this to a public
     /// `inspect_make_room_for()` so the aretta-books page-cache conformance harness
     /// can drive the real SIEVE eviction sweep directly (aretta-books accessor A-29).
-    /// This exposes an existing internal eviction primitive; it adds no new
-    /// behaviour. NEVER use in production.
-    #[cfg_attr(
-        feature = "aristo-instr",
-        aristo::instrument::expose_pub(as = "inspect_make_room_for")
-    )]
+    /// NEVER use in production.
+    #[cfg(feature = "aristo-instr")]
+    #[aristo::instrument::expose_pub(as = "inspect_make_room_for")]
     fn make_room_for(&mut self, n: usize, bypass_capacity: bool) -> Result<(), CacheError> {
         if bypass_capacity {
             return Ok(());
@@ -796,11 +1067,37 @@ impl PageCache {
             return Err(CacheError::Full);
         }
 
-        let target_len = self.capacity - n;
+        let target_len = self.capacity.saturating_sub(n);
         while self.len() > target_len {
             self.evict_one()?;
         }
         Ok(())
+    }
+
+    /// Ensures room for `n` new entries, draining any over-capacity excess via full evictions
+    /// and detaching the final victim slot in place (when eviction is required) so the caller
+    /// can reuse the slab slot and its `Arc<Page>` without freeing or reallocating.
+    fn make_room_for_reusing(
+        &mut self,
+        n: usize,
+        bypass_capacity: bool,
+    ) -> Result<Option<SlotIdx>, CacheError> {
+        if bypass_capacity {
+            return Ok(None);
+        }
+        if n > self.capacity {
+            return Err(CacheError::Full);
+        }
+
+        let target_len = self.capacity.saturating_sub(n);
+        if self.len() <= target_len {
+            return Ok(None);
+        }
+        let last_before_target = target_len.saturating_add(1);
+        while self.len() > last_before_target {
+            self.evict_one()?;
+        }
+        self.evict_victim_slot().map(Some)
     }
 
     #[inline]
@@ -812,8 +1109,10 @@ impl PageCache {
             && Arc::strong_count(page) == 1
     }
 
-    /// Evicts a single page using the SIEVE algorithm
-    fn evict_one(&mut self) -> Result<(), CacheError> {
+    /// Sweeps from `clock_hand` using SIEVE, detaching one evictable victim from `map`,
+    /// `wal_frames`, the circular ring, and `evictable_count`, and returning its still-occupied
+    /// slab index for either in-place reuse or slot release.
+    fn evict_victim_slot(&mut self) -> Result<SlotIdx, CacheError> {
         if self.len() == 0 {
             return Err(CacheError::InternalError(
                 "Cannot evict from empty cache".into(),
@@ -821,100 +1120,103 @@ impl PageCache {
         }
 
         let mut examined = 0usize;
-        let max_examinations = self.len().saturating_mul(REF_MAX as usize + 1);
+        let max_examinations = self
+            .len()
+            .saturating_mul(usize::from(REF_MAX).saturating_add(1));
 
         while examined < max_examinations {
-            // Clock hand should never be null here since we checked len() > 0
             turso_assert!(
-                !self.clock_hand.is_null(),
+                self.clock_hand.is_some(),
                 "page_cache: clock hand is null during eviction",
                 { "entries": self.len() }
             );
 
-            let entry_ptr = self.clock_hand;
-            let entry = unsafe { &mut *entry_ptr };
+            let idx = self.clock_hand;
+            let Some(entry) = self.entry(idx) else {
+                return Err(CacheError::InternalError(
+                    "page_cache: clock hand points to vacant slot".into(),
+                ));
+            };
             let key = entry.key;
-            let page = &entry.page;
+            let evictable = Self::evictable(&entry.page);
+            let ref_count = entry.ref_count();
 
-            let evictable = Self::evictable(page);
-
-            let ref_count = self.map.get(&key).map_or(CLEAR, Slot::ref_count);
             if evictable && ref_count == CLEAR {
                 turso_assert!(
-                    Self::counted_as_evictable(page),
+                    Self::counted_as_evictable(&entry.page),
                     "mismatched evictable count state"
                 );
-
-                // Evict this entry
-                self.advance_clock_hand();
-                // Check if clock hand wrapped back to the same entry (meaning this is the only/last entry)
-                if self.clock_hand == entry_ptr {
-                    self.clock_hand = std::ptr::null_mut();
-                }
-
+                self.unlink(idx);
                 self.map.remove(&key);
                 self.wal_frames.remove(&key);
-                // Clean the page
-                page.clear_loaded();
-                // Amphora (decision 42): a plain page no one else holds keeps its buffer, to be
-                // the next miss's (`take_spare`); a shared page's buffer is the pool's.
-                let spare = page.is_plain() && !page.is_shared();
-                if !spare {
-                    let _ = page.get().take_buffer();
-                }
-
-                // Remove from queue
-                let removed = unsafe {
-                    let mut cursor = self.queue.cursor_mut_from_ptr(entry_ptr);
-                    cursor.remove()
-                };
-                if spare {
-                    self.spare = removed.map(|entry| entry.page);
-                }
-
-                // Update evictable count after successful eviction
                 self.evictable_count = self.evictable_count.saturating_sub(1);
-
-                return Ok(());
+                return Ok(idx);
             } else if evictable {
-                // Decrement ref bit and continue
-                if let Some(slot) = self.map.get(&key) {
-                    slot.decrement_ref();
-                }
+                entry.decrement_ref();
                 self.advance_clock_hand();
-                examined += 1;
+                examined = examined.saturating_add(1);
             } else {
-                // Skip unevictable page
                 self.advance_clock_hand();
-                examined += 1;
+                examined = examined.saturating_add(1);
             }
         }
 
         Err(CacheError::Full)
     }
 
+    /// Evicts a single page using the SIEVE algorithm and returns its slot to the free list.
+    fn evict_one(&mut self) -> Result<(), CacheError> {
+        let idx = self.evict_victim_slot()?;
+        if let Some(entry) = self.free_slot(idx) {
+            let page = entry.page;
+            page.clear_loaded();
+            // Amphora (decision 42): a plain page no one else holds keeps its buffer, to be
+            // the next miss's (`take_spare`); a shared page's buffer is the pool's.
+            let spare = page.is_plain() && !page.is_shared();
+            if spare {
+                self.spare = Some(page);
+            } else {
+                let _ = page.get().take_buffer();
+            }
+        }
+        if self.map.is_empty() {
+            self.entries.clear();
+            self.free_head = SlotIdx::NONE;
+            if self.entries.capacity() > self.capacity {
+                self.entries.shrink_to(self.capacity);
+            }
+        } else {
+            self.maybe_compact_overflow();
+        }
+        Ok(())
+    }
+
     pub fn clear(&mut self, clear_dirty: bool) -> Result<(), CacheError> {
-        // Check all pages are clean
-        for entry_ptr in self.map.values().map(|slot| slot.entry) {
-            let entry = unsafe { &*entry_ptr };
-            if entry.page.is_dirty() && !clear_dirty {
-                return Err(CacheError::Dirty {
-                    pgno: entry.page.get().id(),
-                });
+        for &idx in self.map.values() {
+            if let Some(entry) = self.entry(idx) {
+                if entry.page.is_dirty() && !clear_dirty {
+                    return Err(CacheError::Dirty {
+                        pgno: entry.page.get().id(),
+                    });
+                }
             }
         }
 
-        // Clean all pages
-        for entry_ptr in self.map.values().map(|slot| slot.entry) {
-            let entry = unsafe { &*entry_ptr };
-            entry.page.clear_loaded();
-            let _ = entry.page.get().take_buffer();
+        for &idx in self.map.values() {
+            if let Some(entry) = self.entry(idx) {
+                entry.page.clear_loaded();
+                let _ = entry.page.get().take_buffer();
+            }
         }
 
         self.map.clear();
+        self.map.shrink_to_fit();
         self.wal_frames.clear();
-        self.queue.clear();
-        self.clock_hand = std::ptr::null_mut();
+        self.wal_frames.shrink_to_fit();
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.clock_hand = SlotIdx::NONE;
+        self.free_head = SlotIdx::NONE;
         self.evictable_count = 0;
         self.spare = None;
         Ok(())
@@ -927,12 +1229,12 @@ impl PageCache {
     }
 
     /// Amphora (W3E): whether a cached clean page can be dropped safely right now (no active
-    /// cursor, pin, I/O lock, or dirty state). Note: `slot.page.upgrade()` temporarily holds a
-    /// second strong reference beside `entry.page`, so `strong_count == 2` means unreferenced
-    /// outside this cache.
+    /// cursor, pin, I/O lock, or dirty state). Reading `&entry.page` directly from the slab
+    /// adds no temporary strong reference, so `strong_count == 1` means unreferenced outside
+    /// this cache.
     #[inline]
-    fn clean_unheld_upgraded(page: &PageRef) -> bool {
-        !page.is_dirty() && !page.is_locked() && !page.is_pinned() && Arc::strong_count(page) == 2
+    fn clean_unheld(page: &PageRef) -> bool {
+        !page.is_dirty() && !page.is_locked() && !page.is_pinned() && Arc::strong_count(page) == 1
     }
 
     /// Amphora (W3E): evicts clean, unheld WAL-frame pages matching `should_evict(pgno, gen, frame)`
@@ -948,17 +1250,16 @@ impl PageCache {
         let mut stale_tracking: Vec<PageCacheKey> = Vec::new();
         let mut to_evict: Vec<PageCacheKey> = Vec::new();
         for &key in &self.wal_frames {
-            let Some(page) = self.map.get(&key).and_then(|slot| slot.page.upgrade()) else {
+            let Some(entry) = self.map.get(&key).and_then(|&idx| self.entry(idx)) else {
                 stale_tracking.push(key);
                 continue;
             };
+            let page = &entry.page;
             let Some((generation, frame)) = page.shared_wal_version() else {
                 stale_tracking.push(key);
                 continue;
             };
-            if Self::clean_unheld_upgraded(&page)
-                && should_evict(page.get().id(), generation, frame)
-            {
+            if Self::clean_unheld(page) && should_evict(page.get().id(), generation, frame) {
                 to_evict.push(key);
             }
         }
@@ -979,11 +1280,12 @@ impl PageCache {
     /// by idle readers while retaining hot pages still resident in `SharedPages`.
     pub fn evict_orphaned_shared_pages(&mut self) -> usize {
         let mut to_evict: Vec<PageCacheKey> = Vec::new();
-        for (&key, slot) in &self.map {
-            let Some(page) = slot.page.upgrade() else {
+        for (&key, &idx) in &self.map {
+            let Some(entry) = self.entry(idx) else {
                 continue;
             };
-            if !page.is_shared() || !Self::clean_unheld_upgraded(&page) {
+            let page = &entry.page;
+            if !page.is_shared() || !Self::clean_unheld(page) {
                 continue;
             }
             if page
@@ -1025,8 +1327,8 @@ impl PageCache {
         for key in self
             .map
             .iter()
-            .filter_map(|(key, slot)| {
-                let entry = unsafe { &*slot.entry };
+            .filter_map(|(key, &idx)| {
+                let entry = self.entry(idx)?;
                 let page = &entry.page;
                 if !page.is_dirty() && page.has_wal_tag() {
                     let (frame, _) = page.wal_tag_pair();
@@ -1049,9 +1351,14 @@ impl PageCache {
 
         tracing::debug!("page_cache_len={}", self.map.len());
 
-        let mut cursor = self.queue.front();
-        let mut i = 0;
-        while let Some(entry) = cursor.get() {
+        if self.clock_hand.is_null() {
+            return;
+        }
+        let mut cur = self.clock_hand;
+        for i in 0..self.map.len() {
+            let Some(entry) = self.entry(cur) else {
+                break;
+            };
             let page = &entry.page;
             tracing::debug!(
                 "slot={}, page={:?}, flags={}, pin_count={}, ref_bit={:?}",
@@ -1059,10 +1366,12 @@ impl PageCache {
                 entry.key,
                 page.get().flags.load(Ordering::SeqCst),
                 page.get().pin_count.load(Ordering::SeqCst),
-                self.map.get(&entry.key).map_or(CLEAR, Slot::ref_count),
+                entry.ref_count(),
             );
-            cursor.move_next();
-            i += 1;
+            cur = entry.next;
+            if cur == self.clock_hand {
+                break;
+            }
         }
     }
 
@@ -1091,28 +1400,62 @@ impl PageCache {
     }
 
     #[cfg(test)]
+    fn slab_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn slab_capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    #[cfg(test)]
     fn verify_cache_integrity(&self) {
         use rustc_hash::FxHashSet as HashSet;
 
         let map_len = self.map.len();
-
-        // Count entries in queue
-        let mut queue_len = 0;
-        let mut cursor = self.queue.front();
         let mut seen_keys = HashSet::default();
+        let mut seen_occupied = HashSet::default();
 
-        while let Some(entry) = cursor.get() {
-            queue_len += 1;
-            seen_keys.insert(entry.key);
-            cursor.move_next();
+        if self.clock_hand.is_some() {
+            assert!(map_len > 0, "clock hand set but map is empty");
+            let mut cur = self.clock_hand;
+            for _ in 0..map_len {
+                assert!(
+                    seen_occupied.insert(cur),
+                    "cycle or duplicate slot in SIEVE ring"
+                );
+                let entry = self.entry(cur).expect("SIEVE ring slot must be occupied");
+                assert!(
+                    seen_keys.insert(entry.key),
+                    "duplicate key {:?} in SIEVE ring",
+                    entry.key
+                );
+                assert_eq!(
+                    self.map.get(&entry.key),
+                    Some(&cur),
+                    "map slot mismatch for {:?}",
+                    entry.key
+                );
+                let prev_entry = self.entry(entry.prev).expect("prev slot must be occupied");
+                assert_eq!(prev_entry.next, cur, "broken prev->next link");
+                let next_entry = self.entry(entry.next).expect("next slot must be occupied");
+                assert_eq!(next_entry.prev, cur, "broken next->prev link");
+                cur = entry.next;
+            }
+            assert_eq!(
+                cur, self.clock_hand,
+                "SIEVE ring did not close back to clock_hand after map_len steps"
+            );
+        } else {
+            assert_eq!(map_len, 0, "clock hand null but map not empty");
         }
 
-        assert_eq!(map_len, queue_len, "map and queue length mismatch");
-        assert_eq!(map_len, seen_keys.len(), "duplicate keys in queue");
+        assert_eq!(map_len, seen_keys.len(), "map and ring key count mismatch");
 
-        // Verify all map entries are in queue
-        for &key in self.map.keys() {
-            assert!(seen_keys.contains(&key), "map key not in queue");
+        for (&key, &idx) in &self.map {
+            assert!(seen_keys.contains(&key), "map key not in ring");
+            assert!(seen_occupied.contains(&idx), "map slot not in ring");
         }
         for &key in &self.wal_frames {
             assert!(
@@ -1121,17 +1464,25 @@ impl PageCache {
             );
         }
 
-        // Verify clock hand
-        if !self.clock_hand.is_null() {
-            assert!(map_len > 0, "clock hand set but map is empty");
-            let hand_key = unsafe { (*self.clock_hand).key };
+        // Verify free list visits every vacant slot exactly once with no cycles.
+        let mut seen_vacant = HashSet::default();
+        let mut free = self.free_head;
+        while free.is_some() {
+            assert!(seen_vacant.insert(free), "cycle in free list");
             assert!(
-                self.map.contains_key(&hand_key),
-                "clock hand points to non-existent entry"
+                !seen_occupied.contains(&free),
+                "slot in both ring and free list"
             );
-        } else {
-            assert_eq!(map_len, 0, "clock hand null but map not empty");
+            match self.entries.get(free.index()) {
+                Some(CacheSlot::Vacant { next_free }) => free = *next_free,
+                _ => panic!("free list points to non-vacant or OOB slot {free:?}"),
+            }
         }
+        assert_eq!(
+            seen_occupied.len() + seen_vacant.len(),
+            self.entries.len(),
+            "orphaned slots in slab"
+        );
     }
 
     /// Non-panicking twin of `verify_cache_integrity`: returns whether
@@ -1146,51 +1497,82 @@ impl PageCache {
         use rustc_hash::FxHashSet as HashSet;
 
         let map_len = self.map.len();
-
-        // Walk the queue: count entries and collect distinct keys.
-        let mut queue_len = 0;
-        let mut cursor = self.queue.front();
         let mut seen_keys = HashSet::default();
-        while let Some(entry) = cursor.get() {
-            queue_len += 1;
-            seen_keys.insert(entry.key);
-            cursor.move_next();
-        }
+        let mut seen_occupied = HashSet::default();
 
-        // map.len() == queue length.
-        if map_len != queue_len {
-            return false;
-        }
-        // map.len() == count of distinct keys seen in queue (no duplicates).
-        if map_len != seen_keys.len() {
-            return false;
-        }
-        // Every map key present in the queue.
-        for &key in self.map.keys() {
-            if !seen_keys.contains(&key) {
-                return false;
-            }
-        }
-        // clock_hand consistency: non-null => map non-empty AND hand key
-        // in map; null => map empty.
-        if !self.clock_hand.is_null() {
+        if self.clock_hand.is_some() {
             if map_len == 0 {
                 return false;
             }
-            let hand_key = unsafe { (*self.clock_hand).key };
-            if !self.map.contains_key(&hand_key) {
+            let mut cur = self.clock_hand;
+            for _ in 0..map_len {
+                if !seen_occupied.insert(cur) {
+                    return false;
+                }
+                let Some(entry) = self.entry(cur) else {
+                    return false;
+                };
+                if !seen_keys.insert(entry.key) {
+                    return false;
+                }
+                if self.map.get(&entry.key) != Some(&cur) {
+                    return false;
+                }
+                let Some(prev_entry) = self.entry(entry.prev) else {
+                    return false;
+                };
+                if prev_entry.next != cur {
+                    return false;
+                }
+                let Some(next_entry) = self.entry(entry.next) else {
+                    return false;
+                };
+                if next_entry.prev != cur {
+                    return false;
+                }
+                cur = entry.next;
+            }
+            if cur != self.clock_hand {
                 return false;
             }
         } else if map_len != 0 {
             return false;
         }
 
-        true
+        if map_len != seen_keys.len() {
+            return false;
+        }
+        for (&key, &idx) in &self.map {
+            if !seen_keys.contains(&key) || !seen_occupied.contains(&idx) {
+                return false;
+            }
+        }
+        for &key in &self.wal_frames {
+            if !self.map.contains_key(&key) {
+                return false;
+            }
+        }
+
+        let mut seen_vacant = HashSet::default();
+        let mut free = self.free_head;
+        while free.is_some() {
+            if !seen_vacant.insert(free) || seen_occupied.contains(&free) {
+                return false;
+            }
+            match self.entries.get(free.index()) {
+                Some(CacheSlot::Vacant { next_free }) => free = *next_free,
+                _ => return false,
+            }
+        }
+        seen_occupied.len().saturating_add(seen_vacant.len()) == self.entries.len()
     }
 
     #[cfg(test)]
     fn ref_of(&self, key: &PageCacheKey) -> Option<u8> {
-        self.map.get(key).map(Slot::ref_count)
+        self.map
+            .get(key)
+            .and_then(|&idx| self.entry(idx))
+            .map(CacheEntry::ref_count)
     }
 }
 
@@ -2409,6 +2791,286 @@ mod tests {
         assert!(cache.contains_key(&create_key(14)));
         assert_eq!(Arc::strong_count(&shared_live_buf), 2);
         pinned_wal_page.unpin();
+        cache.verify_cache_integrity();
+    }
+
+    #[test]
+    fn r4_insert_shared_plain_recycles_slot_and_page_arc_in_place() {
+        use crate::storage::pager::Logged;
+
+        let mut cache = PageCache::new_with_spill(2, true);
+
+        let buf2 = Arc::new(crate::Buffer::new_temporary(4096));
+        let buf2_weak = Arc::downgrade(&buf2);
+        let page2 = cache
+            .insert_shared_plain(create_key(2), 2, buf2, Some((3, 42)))
+            .unwrap();
+        // Stamp auxiliary PageInner fields that must never leak across in-place reuse.
+        page2.set_wal_tag(77, 5);
+        page2.set_logged(Logged {
+            generation: 3,
+            frame: 42,
+            depth: 2,
+            chain: 512,
+        });
+        let old_ptr2 = Arc::as_ptr(&page2);
+        drop(page2);
+
+        let buf3 = Arc::new(crate::Buffer::new_temporary(4096));
+        let page3 = cache
+            .insert_shared_plain(create_key(3), 3, buf3, None)
+            .unwrap();
+        let old_ptr3 = Arc::as_ptr(&page3);
+        drop(page3);
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.slab_len(), 2);
+        assert_eq!(cache.recycled(), 0);
+        assert!(cache.has_wal_frames());
+        cache.verify_cache_integrity();
+
+        // Full cache: inserting page 4 must evict page 2 and recycle both its slab slot and
+        // its `Arc<Page>` in place, clearing every stale PageInner field and `wal_frames`.
+        let raw4 = crate::Buffer::new_temporary(4096);
+        raw4.as_mut_slice()[0] = 0x5A;
+        let buf4 = Arc::new(raw4);
+        let buf4_probe = buf4.clone();
+        let page4 = cache
+            .insert_shared_plain(create_key(4), 4, buf4, None)
+            .unwrap();
+
+        assert_eq!(Arc::as_ptr(&page4), old_ptr2);
+        assert_eq!(cache.recycled(), 1);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.slab_len(), 2);
+        assert!(buf2_weak.upgrade().is_none(), "evicted buffer must drop");
+        assert!(!cache.contains_key(&create_key(2)));
+        assert!(!cache.has_wal_frames());
+        assert_eq!(page4.get().id(), 4);
+        assert_eq!(page4.get().offset(), 0);
+        assert!(page4.is_plain());
+        assert!(page4.is_loaded());
+        assert!(page4.is_shared());
+        assert!(!page4.is_dirty());
+        assert!(!page4.is_locked());
+        assert!(!page4.is_pinned());
+        assert!(!page4.is_spilled());
+        assert_eq!(page4.shared_wal_version(), None);
+        assert!(!page4.has_wal_tag());
+        assert!(page4.logged().is_none());
+        assert!(page4.get().overflow_cells.is_empty());
+        assert!(page4.get().log_base.is_none());
+        assert!(page4.get().publish.is_none());
+        assert_eq!(page4.get().as_ptr()[0], 0x5A);
+        assert!(page4
+            .get()
+            .buffer()
+            .is_some_and(|b| Arc::ptr_eq(b, &buf4_probe)));
+        drop(page4);
+        cache.verify_cache_integrity();
+
+        // Next insert evicts page 3, recycles page 3's `Arc<Page>`, and tracks WAL version.
+        let buf5 = Arc::new(crate::Buffer::new_temporary(4096));
+        let page5 = cache
+            .insert_shared_plain(create_key(5), 5, buf5, Some((7, 99)))
+            .unwrap();
+        assert_eq!(Arc::as_ptr(&page5), old_ptr3);
+        assert_eq!(cache.recycled(), 2);
+        assert_eq!(page5.shared_wal_version(), Some((7, 99)));
+        assert!(cache.has_wal_frames());
+        drop(page5);
+        assert_eq!(
+            cache.evict_wal_frames_where(|pgno, g, f| pgno == 5 && g == 7 && f == 99),
+            1
+        );
+        assert!(!cache.has_wal_frames());
+        cache.verify_cache_integrity();
+
+        // Page 1 header offset and non-evictable accounting through `insert_shared_plain`.
+        let buf1 = Arc::new(crate::Buffer::new_temporary(4096));
+        let page1 = cache
+            .insert_shared_plain(create_key(1), 1, buf1, None)
+            .unwrap();
+        assert_eq!(page1.get().id(), 1);
+        assert_eq!(page1.get().offset(), DatabaseHeader::SIZE);
+        assert_eq!(cache.evictable_count(), 1);
+        drop(page1);
+        cache.verify_cache_integrity();
+
+        // Non-plain victim in a full cache is replaced (not recycled) while reusing the slab slot,
+        // and when cache has room a saved `self.spare` plain page IS recycled in place.
+        let mut mixed = PageCache::new_with_spill(1, true);
+        let non_plain_buf = Arc::new(crate::Buffer::new_temporary(4096));
+        let non_plain_buf_weak = Arc::downgrade(&non_plain_buf);
+        let non_plain = Arc::new(Page::new(10));
+        non_plain.get().set_buffer(non_plain_buf);
+        non_plain.set_loaded();
+        let non_plain_ptr = Arc::as_ptr(&non_plain);
+        mixed.insert(create_key(10), non_plain).unwrap();
+
+        let shared_buf = Arc::new(crate::Buffer::new_temporary(4096));
+        let replaced = mixed
+            .insert_shared_plain(create_key(11), 11, shared_buf, None)
+            .unwrap();
+        assert_ne!(Arc::as_ptr(&replaced), non_plain_ptr);
+        assert_eq!(mixed.recycled(), 0);
+        assert_eq!(mixed.slab_len(), 1);
+        assert!(non_plain_buf_weak.upgrade().is_none());
+        drop(replaced);
+        mixed.verify_cache_integrity();
+
+        // Cache-has-room branch recycles `self.spare` produced by evicting a non-shared plain page.
+        let mut spare_cache = PageCache::new_with_spill(1, true);
+        let plain_disk = Arc::new(Page::new_plain(20));
+        plain_disk
+            .get()
+            .set_buffer(Arc::new(crate::Buffer::new_temporary(4096)));
+        plain_disk.set_loaded();
+        let spare_ptr = Arc::as_ptr(&plain_disk);
+        spare_cache.insert(create_key(20), plain_disk).unwrap();
+        // Resize to 0 evicts page 20 into `self.spare`, then grow to 2 so cache has room.
+        assert_eq!(spare_cache.resize(0), CacheResizeResult::Done);
+        assert_eq!(spare_cache.resize(2), CacheResizeResult::Done);
+        let buf21 = Arc::new(crate::Buffer::new_temporary(4096));
+        let page21 = spare_cache
+            .insert_shared_plain(create_key(21), 21, buf21, None)
+            .unwrap();
+        assert_eq!(Arc::as_ptr(&page21), spare_ptr);
+        assert_eq!(spare_cache.recycled(), 1);
+        drop(page21);
+        spare_cache.verify_cache_integrity();
+    }
+
+    #[test]
+    fn r4_insert_shared_plain_dedups_existing_and_returns_buffer_on_full() {
+        let mut cache = PageCache::new_with_spill(2, true);
+
+        let buf2 = Arc::new(crate::Buffer::new_temporary(4096));
+        let first = cache
+            .insert_shared_plain(create_key(2), 2, buf2, None)
+            .unwrap();
+        assert_eq!(cache.ref_of(&create_key(2)), Some(CLEAR));
+
+        // QT.6 race: inserting an already-resident key returns the existing PageRef, bumps ref,
+        // and drops the caller's duplicate buffer without allocating.
+        let dup_buf = Arc::new(crate::Buffer::new_temporary(4096));
+        let dup_weak = Arc::downgrade(&dup_buf);
+        let deduped = cache
+            .insert_shared_plain(create_key(2), 2, dup_buf, Some((9, 9)))
+            .unwrap();
+        assert!(Arc::ptr_eq(&deduped, &first));
+        assert!(dup_weak.upgrade().is_none());
+        assert_eq!(cache.ref_of(&create_key(2)), Some(1));
+        assert!(!cache.has_wal_frames());
+        drop(deduped);
+
+        // An unloaded, unlocked (aborted) entry is evicted and replaced cleanly.
+        first.clear_loaded();
+        drop(first);
+        let fresh_buf = Arc::new(crate::Buffer::new_temporary(4096));
+        let fresh_probe = fresh_buf.clone();
+        let replaced = cache
+            .insert_shared_plain(create_key(2), 2, fresh_buf, Some((2, 11)))
+            .unwrap();
+        assert!(replaced.is_loaded());
+        assert!(replaced.is_shared());
+        assert_eq!(replaced.shared_wal_version(), Some((2, 11)));
+        assert!(replaced
+            .get()
+            .buffer()
+            .is_some_and(|b| Arc::ptr_eq(b, &fresh_probe)));
+        assert!(cache.has_wal_frames());
+
+        // Fill cache with two unevictable pages (page 2 held by `replaced`, page 3 dirty).
+        let page3 = page_with_content(3);
+        page3.set_dirty();
+        cache.insert(create_key(3), page3).unwrap();
+        cache.verify_cache_integrity();
+
+        // CacheError::Full must return the caller's exact `Arc<Buffer>` intact.
+        let raw_caller = crate::Buffer::new_temporary(4096);
+        raw_caller.as_mut_slice()[0] = 0xAB;
+        let caller_buf = Arc::new(raw_caller);
+        let expected_ptr = Arc::as_ptr(&caller_buf);
+        let err = cache
+            .insert_shared_plain(create_key(99), 99, caller_buf, Some((1, 5)))
+            .unwrap_err();
+        assert_eq!(err.0, CacheError::Full);
+        assert_eq!(Arc::as_ptr(&err.1), expected_ptr);
+        assert_eq!(err.1.as_slice()[0], 0xAB);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key(&create_key(99)));
+        drop(replaced);
+        cache.verify_cache_integrity();
+    }
+
+    #[test]
+    fn r4_slab_lazy_growth_and_resize_shrink_reclaim_slots() {
+        // Lazy growth: huge configured capacity allocates zero slab slots upfront.
+        let mut cache = PageCache::new_with_spill(10_000, true);
+        assert_eq!(cache.slab_len(), 0);
+        assert_eq!(cache.slab_capacity(), 0);
+
+        for id in 2..12 {
+            let _ = insert_page(&mut cache, id);
+        }
+        assert_eq!(cache.len(), 10);
+        assert_eq!(cache.slab_len(), 10);
+        assert!(
+            cache.slab_capacity() < 10_000,
+            "lazy slab grew unexpectedly to {}",
+            cache.slab_capacity()
+        );
+        cache.verify_cache_integrity();
+
+        // Resize shrink compacts occupied entries and shrinks slab capacity down to new_cap.
+        assert_eq!(cache.resize(4), CacheResizeResult::Done);
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.capacity(), 4);
+        assert_eq!(cache.slab_len(), 4);
+        assert!(
+            cache.slab_capacity() <= 4,
+            "resize shrink retained slab capacity {}",
+            cache.slab_capacity()
+        );
+        cache.verify_cache_integrity();
+
+        // Temporary `force_insert_page` overflow grows slab past capacity, then drains and
+        // reclaims trailing slots back down to `capacity` once pages become evictable again.
+        let existing_keys = cache.keys();
+        for key in &existing_keys {
+            cache.notify_page_dirty(*key);
+            cache.peek(key, false).unwrap().set_dirty();
+        }
+        for id in 50..56 {
+            let p = page_with_content(id);
+            p.set_dirty();
+            cache.force_insert_page(create_key(id), p).unwrap();
+        }
+        assert_eq!(cache.len(), 10);
+        assert_eq!(cache.slab_len(), 10);
+        cache.verify_cache_integrity();
+
+        let all_keys = cache.keys();
+        for key in &all_keys {
+            cache.notify_page_spilled(*key);
+            cache.peek(key, false).unwrap().set_spilled();
+        }
+        let _ = insert_page(&mut cache, 100);
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.slab_len(), 4);
+        assert!(
+            cache.slab_capacity() <= 4,
+            "overflow drain retained slab capacity {}",
+            cache.slab_capacity()
+        );
+        cache.verify_cache_integrity();
+
+        // `clear()` frees the entire slab buffer.
+        assert!(cache.clear(true).is_ok());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.slab_len(), 0);
+        assert_eq!(cache.slab_capacity(), 0);
         cache.verify_cache_integrity();
     }
 }

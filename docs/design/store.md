@@ -2227,10 +2227,16 @@ I/O completion 2.7-3.6%, together 23.0-30.3%; SQLite's page cache and pager are 
 - **Switch.** The process's default since decision 46; `AMPHORA_PAGE_PATH=today` in the
   environment restores today's path for every pager the process opens; `Pager::set_page_path` sets
   one connection's.
-- **Not yet.** A miss with no spare (a cache not yet full) still allocates the page and its
-  buffer's `Arc`; every miss still allocates the cache's entry (`Box<PageCacheEntry>`); a cache hit
-  still clones the page's `Arc` (one read-modify-write). The plan's bars (at most 2 atomic
-  read-modify-writes and 1 allocation per `point_pk` lookup) are measured on what this builds first.
+- **Not yet.** A miss while the cache still has room and no spare allocates the page (and its
+  buffer's `Arc` on a disk miss); a cache hit still clones the page's `Arc` (one atomic increment).
+  Steady-state misses in a full cache no longer allocate a cache entry or `Arc<Page>`: `PageCache`
+  stores its SIEVE ring in a contiguous lazy-growing indexed slab (`Vec<CacheSlot>`, zero `unsafe`,
+  no `Box<PageCacheEntry>` or `Weak<Page>`), and on `PagePath::Plain` an L2 hit in `SharedPages`
+  inserts under a single exclusive cache lock (`PageCache::insert_shared_plain`), recycling the
+  evicted slab slot and its `Arc<Page>` in place via `Page::recycle_shared` with zero cache
+  allocations (`r4_shared_plain_l2_hit_recycles_pages_with_zero_cache_allocs`). The plan's bars
+  (at most 2 atomic read-modify-writes and 1 allocation per `point_pk` lookup) are measured on what
+  this builds first.
 - **Falsified if** the page cache, pager, checksums, atomics and I/O completion together stay above
   15% of a point read's user cycles with the switch on (read-path.md), or the plain path's point
   reads are not faster than today's at one client, or counting the pool's buffer once costs more at

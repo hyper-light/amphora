@@ -119,6 +119,40 @@ fn per_lookup(db: &Arc<Database>, path: PagePath, cache: i64, rows: i64, lookups
     n as f64 / lookups as f64
 }
 
+fn per_lookup_with_recycled(
+    db: &Arc<Database>,
+    path: PagePath,
+    cache: i64,
+    rows: i64,
+    lookups: i64,
+) -> (f64, u64) {
+    let conn = connect(db);
+    conn.execute(format!("PRAGMA cache_size = {cache}"))
+        .unwrap();
+    let pager = conn.get_pager();
+    pager.set_page_path(path);
+    let mut stmt = conn.prepare("SELECT v FROM t WHERE id = ?").unwrap();
+    let mut lookup = |id: i64| {
+        stmt.reset().unwrap();
+        stmt.bind_at(NonZero::new(1).unwrap(), Value::from_i64(id))
+            .unwrap();
+        let got = stmt.run_collect_rows().unwrap();
+        assert_eq!(got.len(), 1, "row {id}");
+    };
+    let key = |i: i64| 1 + (i * 7919) % rows;
+    for i in 0..lookups {
+        lookup(key(i));
+    }
+    let recycled_before = pager.recycled_pages();
+    let n = counted(|| {
+        for i in lookups..lookups * 2 {
+            lookup(key(i));
+        }
+    });
+    let recycled_delta = pager.recycled_pages().saturating_sub(recycled_before);
+    (n as f64 / lookups as f64, recycled_delta)
+}
+
 /// Do: point reads of a table four times a 200-page cache (most miss), and of one the cache holds
 /// (every read hits), on each path, with and without shared pages. Expect: the plain path's misses
 /// allocate less than today's; its hits no more.
@@ -145,4 +179,42 @@ fn g3s3_allocations_per_point_lookup_on_each_page_path() {
             }
         }
     }
+}
+
+/// R4 (decision 42): on `shared = true, cache = 200` (steady-state L1 miss -> L2 hit),
+/// `PagePath::Plain` recycles the evicted slab slot and `Arc<Page>` in place under one cache
+/// lock, allocating strictly less than `PagePath::Today`, matching the `cache = 4000` L1-hit
+/// floor within `<= 0.1` allocs/lookup, and recording `recycled_pages() > 0`.
+#[test]
+fn r4_shared_plain_l2_hit_recycles_pages_with_zero_cache_allocs() {
+    if pager_only() {
+        return;
+    }
+    let rows = 16_000;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), true);
+    table(&db, rows);
+
+    let (today_misses, today_recycled) =
+        per_lookup_with_recycled(&db, PagePath::Today, 200, rows, 2000);
+    let (plain_misses, plain_recycled) =
+        per_lookup_with_recycled(&db, PagePath::Plain, 200, rows, 2000);
+    let (plain_hits, _) = per_lookup_with_recycled(&db, PagePath::Plain, 4000, rows, 2000);
+    println!(
+        "R4 shared=true: today_misses={today_misses:.3}, plain_misses={plain_misses:.3} \
+         (recycled={plain_recycled}), plain_hits={plain_hits:.3}"
+    );
+    assert!(
+        plain_misses < today_misses,
+        "plain L2-hit misses ({plain_misses:.3}) must allocate strictly less than today ({today_misses:.3})"
+    );
+    assert!(
+        (plain_misses - plain_hits).abs() <= 0.1,
+        "plain L2-hit misses ({plain_misses:.3}) must match L1-hit floor ({plain_hits:.3}) within <= 0.1 allocs/lookup"
+    );
+    assert!(
+        plain_recycled > 0,
+        "plain L2-hit misses must recycle evicted pages in place (got {plain_recycled})"
+    );
+    assert_eq!(today_recycled, 0, "today path must not recycle plain pages");
 }
