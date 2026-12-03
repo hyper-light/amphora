@@ -8,8 +8,58 @@ use amphora_engine::{
     ConnectOpts, Connection, Database, DatabaseOpts, Dialect, LimboError, Numeric, OpenOptions,
     PlatformIO, PostgresDialect, SqliteDialect, Value, IO,
 };
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Arc;
 use tempfile::TempDir;
+
+struct CountingAlloc;
+
+thread_local! {
+    static ALLOC_COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<u64> = const { Cell::new(0) };
+    static ALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOC_COUNTING.try_with(|on| {
+            if on.get() {
+                let _ = ALLOC_COUNT.try_with(|n| n.set(n.get() + 1));
+                let _ = ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size() as u64));
+            }
+        });
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let _ = ALLOC_COUNTING.try_with(|on| {
+            if on.get() {
+                let _ = ALLOC_COUNT.try_with(|n| n.set(n.get() + 1));
+                let _ = ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size as u64));
+            }
+        });
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+fn count_thread_allocs<T>(work: impl FnOnce() -> T) -> (T, u64, u64) {
+    ALLOC_COUNT.with(|n| n.set(0));
+    ALLOC_BYTES.with(|b| b.set(0));
+    ALLOC_COUNTING.with(|on| on.set(true));
+    let out = work();
+    ALLOC_COUNTING.with(|on| on.set(false));
+    let count = ALLOC_COUNT.with(Cell::get);
+    let bytes = ALLOC_BYTES.with(Cell::get);
+    (out, count, bytes)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialectKind {
@@ -3141,5 +3191,676 @@ fn pg_single_row_do_update_omits_pg_upsert_rowid_while_multi_row_21000_enforced(
         }
 
         assert_integrity_ok(conn, &ctx);
+    }
+}
+
+/// Deterministic counting-allocator regression guard (`W4-B3` R4, `T-T1.7.1`, `AC-T1.8.6`):
+/// on warmed 100-row 50%-conflict batches across `DO UPDATE`, `DO NOTHING`, and `OR IGNORE`,
+/// `Insn::BulkInsert` must make strictly fewer execution heap allocations and allocate strictly
+/// fewer bytes than the ordinary VDBE fallback (`+?` on first placeholder) on the exact same
+/// binary, while producing identical row count, `SUM(v)`, secondary-index tag histogram, and
+/// `PRAGMA integrity_check = ok`.
+#[test]
+fn w4b3_r4_bulk_upsert_allocates_strictly_less_than_vdbe_across_all_three_modes() {
+    if amphora_engine::storage::versioned::switch::asked() {
+        return;
+    }
+    const SEED_ROWS: i64 = 2_000;
+    const BATCH_SIZE: i64 = 100;
+    const WARMUP_BATCHES: usize = 2;
+    const TOTAL_BATCHES: usize = (SEED_ROWS / (BATCH_SIZE / 2)) as usize; // 40 batches: each seed key hit once
+    const MEASURED_BATCHES: usize = TOTAL_BATCHES - WARMUP_BATCHES;
+
+    #[derive(Debug)]
+    struct ArmOutcome {
+        measured_allocs: u64,
+        measured_bytes: u64,
+        rows: i64,
+        sum_v: i64,
+        tag_hist: Vec<Vec<Value>>,
+    }
+
+    let run_arm = |mode: &str, force_vdbe_fallback: bool| -> ArmOutcome {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join(format!("{mode}.db"));
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let dialect: Arc<dyn Dialect> = Arc::new(SqliteDialect);
+        let opts = OpenOptions::new(dialect).db_opts(DatabaseOpts::new());
+        let db = Database::open(io, db_path.to_str().unwrap(), opts).unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+
+        conn.execute("PRAGMA journal_mode = WAL").unwrap();
+        conn.execute("PRAGMA synchronous = FULL").unwrap();
+        conn.execute(
+            "CREATE TABLE items (
+                id INTEGER PRIMARY KEY,
+                k INTEGER NOT NULL UNIQUE,
+                v INTEGER NOT NULL,
+                tag TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+        conn.execute("CREATE INDEX idx_items_tag ON items(tag)")
+            .unwrap();
+
+        conn.execute("BEGIN").unwrap();
+        for base in (0..SEED_ROWS).step_by(500) {
+            let mut sql = String::from("INSERT INTO items(id, k, v, tag) VALUES ");
+            for i in base..(base + 500).min(SEED_ROWS) {
+                if i > base {
+                    sql.push(',');
+                }
+                let tag_bucket = i % 64;
+                sql.push_str(&format!("({i}, {}, {}, 't{tag_bucket:02}')", i * 2, i));
+            }
+            conn.execute(&sql).unwrap();
+        }
+        conn.execute("COMMIT").unwrap();
+
+        let mut placeholders = String::with_capacity(BATCH_SIZE as usize * 10);
+        for r in 0..BATCH_SIZE {
+            if r > 0 {
+                placeholders.push(',');
+            }
+            placeholders.push_str("(?,?,?,?)");
+        }
+        let mut sql = match mode {
+            "do_update" => format!(
+                "INSERT INTO items(id, k, v, tag) VALUES {placeholders} \
+                 ON CONFLICT(id) DO UPDATE SET v = excluded.v, tag = excluded.tag"
+            ),
+            "do_nothing" => format!(
+                "INSERT INTO items(id, k, v, tag) VALUES {placeholders} ON CONFLICT DO NOTHING"
+            ),
+            "or_ignore" => {
+                format!("INSERT OR IGNORE INTO items(id, k, v, tag) VALUES {placeholders}")
+            }
+            other => panic!("unknown mode {other}"),
+        };
+        if force_vdbe_fallback {
+            sql = sql.replacen("(?,?,?,?)", "(+?,?,?,?)", 1);
+            assert!(
+                !explain_has_bulk_insert(&conn, &sql),
+                "{mode}: fallback control must not select BulkInsert"
+            );
+        } else {
+            assert!(
+                explain_has_bulk_insert(&conn, &sql),
+                "{mode}: bulk arm must select BulkInsert"
+            );
+        }
+
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let fast_before = conn.bulk_insert_fast_path_runs();
+        let mut conflict_cursor: i64 = 0;
+        let mut next_new_id: i64 = SEED_ROWS;
+        let mut measured_allocs: u64 = 0;
+        let mut measured_bytes: u64 = 0;
+
+        for batch in 0..TOTAL_BATCHES {
+            stmt.reset().unwrap();
+            let mut param_idx = 1usize;
+            for j in 0..BATCH_SIZE {
+                let (id, k, v, tag) = if j % 2 == 0 {
+                    let cid = (conflict_cursor * 7919) % SEED_ROWS;
+                    conflict_cursor += 1;
+                    (
+                        cid,
+                        cid * 2,
+                        cid + 100 + (conflict_cursor % 1000),
+                        format!("u{:02}", conflict_cursor % 64),
+                    )
+                } else {
+                    let nid = next_new_id;
+                    next_new_id += 1;
+                    (nid, nid * 2, nid, format!("n{:02}", nid % 64))
+                };
+                stmt.bind_at(std::num::NonZero::new(param_idx).unwrap(), int(id))
+                    .unwrap();
+                stmt.bind_at(std::num::NonZero::new(param_idx + 1).unwrap(), int(k))
+                    .unwrap();
+                stmt.bind_at(std::num::NonZero::new(param_idx + 2).unwrap(), int(v))
+                    .unwrap();
+                stmt.bind_at(std::num::NonZero::new(param_idx + 3).unwrap(), text(&tag))
+                    .unwrap();
+                param_idx += 4;
+            }
+            let (res, allocs, bytes) = count_thread_allocs(|| stmt.run_ignore_rows());
+            res.unwrap();
+            if batch >= WARMUP_BATCHES {
+                measured_allocs += allocs;
+                measured_bytes += bytes;
+            }
+        }
+
+        let fast_runs = conn.bulk_insert_fast_path_runs() - fast_before;
+        let expected_fast = if force_vdbe_fallback {
+            0
+        } else {
+            TOTAL_BATCHES as u64
+        };
+        assert_eq!(
+            fast_runs, expected_fast,
+            "{mode} fallback={force_vdbe_fallback}: fast_path_runs mismatch"
+        );
+        drop(stmt);
+
+        let expected_rows = SEED_ROWS + (TOTAL_BATCHES as i64) * (BATCH_SIZE / 2);
+        let expected_sum = expected_rows * (expected_rows - 1) / 2
+            + if mode == "do_update" {
+                (0..SEED_ROWS).map(|k| 100 + ((k + 1) % 1000)).sum::<i64>()
+            } else {
+                0
+            };
+
+        let check_rows = query(&conn, "SELECT COUNT(*), SUM(v) FROM items");
+        let rows = match &check_rows[0][0] {
+            Value::Numeric(Numeric::Integer(n)) => *n,
+            other => panic!("unexpected row count {other:?}"),
+        };
+        let sum_v = match &check_rows[0][1] {
+            Value::Numeric(Numeric::Integer(n)) => *n,
+            other => panic!("unexpected sum(v) {other:?}"),
+        };
+        assert_eq!(rows, expected_rows, "{mode}: row count mismatch");
+        assert_eq!(sum_v, expected_sum, "{mode}: analytical SUM(v) mismatch");
+        assert_integrity_ok(&conn, &format!("{mode} fallback={force_vdbe_fallback}"));
+
+        let tag_hist = query(
+            &conn,
+            "SELECT tag, COUNT(*) FROM items GROUP BY tag ORDER BY tag",
+        );
+
+        ArmOutcome {
+            measured_allocs,
+            measured_bytes,
+            rows,
+            sum_v,
+            tag_hist,
+        }
+    };
+
+    let mut failures = Vec::new();
+    for mode in ["do_update", "do_nothing", "or_ignore"] {
+        let bulk = run_arm(mode, false);
+        let vdbe = run_arm(mode, true);
+        assert_eq!(bulk.rows, vdbe.rows, "{mode}: bulk vs vdbe row parity");
+        assert_eq!(bulk.sum_v, vdbe.sum_v, "{mode}: bulk vs vdbe SUM(v) parity");
+        assert_rows_typed(
+            &bulk.tag_hist,
+            &vdbe.tag_hist,
+            &format!("{mode}: bulk vs vdbe secondary index tag histogram parity"),
+        );
+
+        let bulk_per_batch = bulk.measured_allocs as f64 / MEASURED_BATCHES as f64;
+        let vdbe_per_batch = vdbe.measured_allocs as f64 / MEASURED_BATCHES as f64;
+        let bulk_bytes_per_batch = bulk.measured_bytes as f64 / MEASURED_BATCHES as f64;
+        let vdbe_bytes_per_batch = vdbe.measured_bytes as f64 / MEASURED_BATCHES as f64;
+        eprintln!(
+            "w4b3_r4_alloc {mode}: bulk={:.1} allocs/batch ({:.0} B/batch) vs vdbe={:.1} allocs/batch ({:.0} B/batch) | total {} vs {} allocs, {} vs {} B",
+            bulk_per_batch,
+            bulk_bytes_per_batch,
+            vdbe_per_batch,
+            vdbe_bytes_per_batch,
+            bulk.measured_allocs,
+            vdbe.measured_allocs,
+            bulk.measured_bytes,
+            vdbe.measured_bytes,
+        );
+        if bulk.measured_allocs >= vdbe.measured_allocs {
+            failures.push(format!(
+                "{mode}: alloc count regression bulk={} [{:.1}/batch] >= vdbe={} [{:.1}/batch]",
+                bulk.measured_allocs, bulk_per_batch, vdbe.measured_allocs, vdbe_per_batch
+            ));
+        }
+        if bulk.measured_bytes >= vdbe.measured_bytes {
+            failures.push(format!(
+                "{mode}: alloc bytes regression bulk={} B [{:.0}/batch] >= vdbe={} B [{:.0}/batch]",
+                bulk.measured_bytes,
+                bulk_bytes_per_batch,
+                vdbe.measured_bytes,
+                vdbe_bytes_per_batch
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "BulkInsert must allocate strictly less than VDBE fallback across all three modes:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Edge-case conformance for R4 fixes (`W4-B3` R4, `T-T1.7.1`, `AC-T1.8.6`, `T-PG.9.3`):
+/// 1. Simultaneous RHS evaluation (`SET a = b, b = a`), untouched TEXT/BLOB column retention,
+///    unsettled-affinity coercion in single-op `SET`, `ALTER TABLE ADD COLUMN ... DEFAULT` short
+///    disk rows, repeated same-PK runs (`SQLite` fold vs `PG 21000`), post-error prepared reuse,
+///    immediate child FKs on updated disk rows, and `OR REPLACE` with secondary indexes.
+/// 2. Unpacked `seek_unpacked_values` over composite `COLLATE NOCASE` / `DESC` keys and wide
+///    `> 16`-column indexes spilling `UnpackedKeyBuf` past `STACK_ALLOC_KEY_VALS_MAX`, across
+///    `WAL`, `PagerMvcc`, and `Versioned`.
+/// 3. Strictly-increasing UNIQUE fast path vs adjacent ties, disordered non-adjacent duplicates,
+///    NULLs, and `COLLATE NOCASE` arrival-order suppression.
+#[test]
+fn w4b3_r4_conflict_scratch_unpacked_probe_and_monotonic_unique_edge_cases() {
+    for &dialect in &DIALECTS {
+        for &mode in &STORAGE_MODES {
+            let db = open_db(dialect, mode);
+            let conn = &db.conn;
+            let ctx = format!("{dialect:?}/{mode:?}");
+
+            // 1a. Simultaneous RHS swap (`SET a = b, b = a`) + untouched BLOB/TEXT + short disk row
+            //     after ALTER TABLE ADD COLUMN DEFAULT (SQLite) + prepared reuse across batches/errors.
+            match dialect {
+                DialectKind::Sqlite => {
+                    conn.execute(
+                        "CREATE TABLE swap_t (
+                            id INTEGER PRIMARY KEY,
+                            a TEXT NOT NULL,
+                            b TEXT NOT NULL,
+                            keep_txt TEXT NOT NULL,
+                            keep_blob BLOB NOT NULL,
+                            chk INTEGER NOT NULL CHECK (chk >= 0)
+                        )",
+                    )
+                    .unwrap();
+                }
+                DialectKind::Postgres => {
+                    conn.execute(
+                        "CREATE TABLE swap_t (
+                            id INTEGER PRIMARY KEY,
+                            a TEXT NOT NULL,
+                            b TEXT NOT NULL,
+                            keep_txt TEXT NOT NULL,
+                            keep_blob BYTEA NOT NULL,
+                            chk INTEGER NOT NULL CHECK (chk >= 0),
+                            extra TEXT NOT NULL DEFAULT 'def_extra'
+                        )",
+                    )
+                    .unwrap();
+                }
+            }
+            let swap_idx_sql = match dialect {
+                DialectKind::Sqlite => {
+                    "CREATE INDEX idx_swap_ab ON swap_t(a COLLATE NOCASE, b DESC)"
+                }
+                DialectKind::Postgres => "CREATE INDEX idx_swap_ab ON swap_t(a, b DESC)",
+            };
+            conn.execute(swap_idx_sql).unwrap();
+            let mut seed_swap = conn
+                .prepare(
+                    "INSERT INTO swap_t(id, a, b, keep_txt, keep_blob, chk) \
+                     VALUES (?,?,?,?,?,?), (?,?,?,?,?,?)",
+                )
+                .unwrap();
+            for (row_off, (id, a, b, kt, kb, chk)) in [
+                (
+                    1i64,
+                    "alpha",
+                    "beta",
+                    "keep1",
+                    &b"\xDE\xAD\xBE\xEF"[..],
+                    10i64,
+                ),
+                (
+                    2i64,
+                    "gamma",
+                    "delta",
+                    "keep2",
+                    &b"\xCA\xFE\xBA\xBE"[..],
+                    20i64,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let base = row_off * 6;
+                seed_swap
+                    .bind_at(std::num::NonZero::new(base + 1).unwrap(), int(id))
+                    .unwrap();
+                seed_swap
+                    .bind_at(std::num::NonZero::new(base + 2).unwrap(), text(a))
+                    .unwrap();
+                seed_swap
+                    .bind_at(std::num::NonZero::new(base + 3).unwrap(), text(b))
+                    .unwrap();
+                seed_swap
+                    .bind_at(std::num::NonZero::new(base + 4).unwrap(), text(kt))
+                    .unwrap();
+                seed_swap
+                    .bind_at(
+                        std::num::NonZero::new(base + 5).unwrap(),
+                        Value::from_blob(kb.to_vec()),
+                    )
+                    .unwrap();
+                seed_swap
+                    .bind_at(std::num::NonZero::new(base + 6).unwrap(), int(chk))
+                    .unwrap();
+            }
+            seed_swap.run_ignore_rows().unwrap();
+            drop(seed_swap);
+            if dialect == DialectKind::Sqlite {
+                conn.execute(
+                    "ALTER TABLE swap_t ADD COLUMN extra TEXT NOT NULL DEFAULT 'def_extra'",
+                )
+                .unwrap();
+            }
+            conn.execute("CREATE INDEX idx_swap_extra ON swap_t(extra)")
+                .unwrap();
+
+            let swap_sql = "INSERT INTO swap_t(id, a, b, keep_txt, keep_blob, chk, extra) \
+                            VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?) \
+                            ON CONFLICT(id) DO UPDATE SET \
+                                a = swap_t.b, \
+                                b = swap_t.a, \
+                                chk = excluded.chk, \
+                                extra = excluded.extra";
+            // Bound `?` in a nullable SQLite rowid slot intentionally fails closed on PagerMvcc
+            // (non-transactional rowid allocator); all other dialect/mode pairs execute BulkInsert.
+            let expect_param_rowid_bulk =
+                !(dialect == DialectKind::Sqlite && mode == StorageMode::PagerMvcc);
+            assert_eq!(
+                explain_has_bulk_insert(conn, swap_sql),
+                expect_param_rowid_bulk,
+                "{ctx}: swap_sql BulkInsert eligibility"
+            );
+            let mut stmt = conn.prepare(swap_sql).unwrap();
+
+            // Batch 1: hit short disk row 1 (swaps a<->b, updates extra), insert fresh row 3.
+            let bind_two =
+                |s: &mut amphora_engine::Statement,
+                 r1: (i64, &str, &str, &str, &[u8], i64, &str),
+                 r2: (i64, &str, &str, &str, &[u8], i64, &str)| {
+                    s.reset().unwrap();
+                    for (row_off, r) in [r1, r2].iter().enumerate() {
+                        let base = row_off * 7;
+                        s.bind_at(std::num::NonZero::new(base + 1).unwrap(), int(r.0))
+                            .unwrap();
+                        s.bind_at(std::num::NonZero::new(base + 2).unwrap(), text(r.1))
+                            .unwrap();
+                        s.bind_at(std::num::NonZero::new(base + 3).unwrap(), text(r.2))
+                            .unwrap();
+                        s.bind_at(std::num::NonZero::new(base + 4).unwrap(), text(r.3))
+                            .unwrap();
+                        s.bind_at(
+                            std::num::NonZero::new(base + 5).unwrap(),
+                            Value::from_blob(r.4.to_vec()),
+                        )
+                        .unwrap();
+                        s.bind_at(std::num::NonZero::new(base + 6).unwrap(), int(r.5))
+                            .unwrap();
+                        s.bind_at(std::num::NonZero::new(base + 7).unwrap(), text(r.6))
+                            .unwrap();
+                    }
+                };
+
+            bind_two(
+                &mut stmt,
+                (1, "ignored_a", "ignored_b", "x", b"\x00", 11, "e1"),
+                (3, "eps", "zeta", "keep3", b"\x11\x22", 30, "e3"),
+            );
+            stmt.run_ignore_rows().unwrap();
+
+            // Batch 2: fail CHECK constraint on row 2 -> must rollback cleanly and leave statement reusable.
+            bind_two(
+                &mut stmt,
+                (2, "x", "y", "z", b"\x00", -5, "bad"),
+                (4, "eta", "theta", "keep4", b"\x33", 40, "e4"),
+            );
+            let err = stmt.run_ignore_rows().unwrap_err();
+            assert!(
+                matches!(err, LimboError::Constraint(_)),
+                "{ctx}: expected CHECK constraint failure, got {err:?}"
+            );
+
+            // Batch 3: reuse prepared statement after error; swap row 1 back and swap row 2 once.
+            bind_two(
+                &mut stmt,
+                (1, "x", "y", "z", b"\x00", 12, "e1b"),
+                (2, "x", "y", "z", b"\x00", 22, "e2"),
+            );
+            stmt.run_ignore_rows().unwrap();
+            drop(stmt);
+
+            assert_rows_typed(
+                &query(
+                    conn,
+                    "SELECT id, a, b, keep_txt, keep_blob, chk, extra FROM swap_t ORDER BY id",
+                ),
+                &[
+                    vec![
+                        int(1),
+                        text("alpha"),
+                        text("beta"),
+                        text("keep1"),
+                        Value::from_blob(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+                        int(12),
+                        text("e1b"),
+                    ],
+                    vec![
+                        int(2),
+                        text("delta"),
+                        text("gamma"),
+                        text("keep2"),
+                        Value::from_blob(vec![0xCA, 0xFE, 0xBA, 0xBE]),
+                        int(22),
+                        text("e2"),
+                    ],
+                    vec![
+                        int(3),
+                        text("eps"),
+                        text("zeta"),
+                        text("keep3"),
+                        Value::from_blob(vec![0x11, 0x22]),
+                        int(30),
+                        text("e3"),
+                    ],
+                ],
+                &format!("{ctx}: swap_t final rows"),
+            );
+            // Verify secondary index lookups find updated keys and no ghost old keys remain.
+            assert_rows_typed(
+                &query(
+                    conn,
+                    "SELECT id FROM swap_t WHERE extra = 'def_extra' ORDER BY id",
+                ),
+                &[],
+                &format!("{ctx}: old default extra index entry deleted"),
+            );
+            assert_rows_typed(
+                &query(conn, "SELECT id FROM swap_t WHERE extra = 'e1b'"),
+                &[vec![int(1)]],
+                &format!("{ctx}: updated extra index entry visible"),
+            );
+            let swapped_lookup = match dialect {
+                DialectKind::Sqlite => "SELECT id FROM swap_t WHERE a = 'DELTA' COLLATE NOCASE",
+                DialectKind::Postgres => "SELECT id FROM swap_t WHERE a = 'delta'",
+            };
+            assert_rows_typed(
+                &query(conn, swapped_lookup),
+                &[vec![int(2)]],
+                &format!("{ctx}: swapped index key visible"),
+            );
+
+            // 1b. Immediate child FK on updated disk row (tracked projection must retain FK column).
+            conn.execute("PRAGMA foreign_keys = ON").unwrap();
+            conn.execute("CREATE TABLE fk_p (pid TEXT PRIMARY KEY)")
+                .unwrap();
+            conn.execute("INSERT INTO fk_p VALUES ('p1'), ('p2')")
+                .unwrap();
+            conn.execute(
+                "CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid TEXT REFERENCES fk_p(pid), v INT)",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO fk_c VALUES (1, 'p1', 10)")
+                .unwrap();
+            let fk_ok = "INSERT INTO fk_c(id, pid, v) VALUES (1, 'p2', 11), (2, 'p1', 20) \
+                         ON CONFLICT(id) DO UPDATE SET pid = excluded.pid, v = excluded.v";
+            assert!(explain_has_bulk_insert(conn, fk_ok), "{ctx}: fk_ok bulk");
+            conn.execute(fk_ok).unwrap();
+            let fk_bad = "INSERT INTO fk_c(id, pid, v) VALUES (1, 'missing', 12), (3, 'p1', 30) \
+                          ON CONFLICT(id) DO UPDATE SET pid = excluded.pid, v = excluded.v";
+            assert!(explain_has_bulk_insert(conn, fk_bad), "{ctx}: fk_bad bulk");
+            let fk_err = conn.execute(fk_bad).unwrap_err();
+            assert!(
+                matches!(fk_err, LimboError::ForeignKeyConstraint(_)),
+                "{ctx}: expected immediate FK failure on updated disk row, got {fk_err:?}"
+            );
+            assert_rows_typed(
+                &query(conn, "SELECT id, pid, v FROM fk_c ORDER BY id"),
+                &[
+                    vec![int(1), text("p2"), int(11)],
+                    vec![int(2), text("p1"), int(20)],
+                ],
+                &format!("{ctx}: fk_c rolled back cleanly"),
+            );
+            conn.execute("PRAGMA foreign_keys = OFF").unwrap();
+
+            // 2. Wide 18-column UNIQUE index (> STACK_ALLOC_KEY_VALS_MAX = 16) exercising
+            //    UnpackedKeyBuf heap-spill path for UNIQUE probes and old-key deletes.
+            let col_defs = (0..18)
+                .map(|i| format!("c{i} INTEGER NOT NULL"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let col_names = (0..18)
+                .map(|i| format!("c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conn.execute(format!(
+                "CREATE TABLE wide_u (id INTEGER PRIMARY KEY, {col_defs}, tag TEXT NOT NULL)"
+            ))
+            .unwrap();
+            conn.execute(format!(
+                "CREATE UNIQUE INDEX idx_wide_u ON wide_u({col_names})"
+            ))
+            .unwrap();
+            conn.execute(format!(
+                "CREATE INDEX idx_wide_nonu ON wide_u({col_names}, tag)"
+            ))
+            .unwrap();
+            let wide_vals = |id: i64, seed: i64, tag: &str| {
+                let cols = (0..18)
+                    .map(|i| (seed + i).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({id}, {cols}, '{tag}')")
+            };
+            conn.execute(format!(
+                "INSERT INTO wide_u(id, {col_names}, tag) VALUES {}, {}",
+                wide_vals(1, 100, "old1"),
+                wide_vals(2, 200, "old2"),
+            ))
+            .unwrap();
+            let wide_upsert = format!(
+                "INSERT INTO wide_u(id, {col_names}, tag) VALUES {}, {}, {} \
+                 ON CONFLICT(id) DO UPDATE SET tag = excluded.tag",
+                wide_vals(1, 100, "new1"),
+                wide_vals(3, 300, "new3"),
+                wide_vals(4, 400, "new4"),
+            );
+            assert!(
+                explain_has_bulk_insert(conn, &wide_upsert),
+                "{ctx}: wide_upsert must use BulkInsert"
+            );
+            conn.execute(&wide_upsert).unwrap();
+            // Duplicate on 18-column UNIQUE key must be caught by unpacked spill probe!
+            let wide_dup = format!(
+                "INSERT INTO wide_u(id, {col_names}, tag) VALUES {}, {} \
+                 ON CONFLICT DO NOTHING",
+                wide_vals(5, 300, "dup_of_3"),
+                wide_vals(6, 500, "fresh_6"),
+            );
+            assert!(
+                explain_has_bulk_insert(conn, &wide_dup),
+                "{ctx}: wide_dup must use BulkInsert"
+            );
+            conn.execute(&wide_dup).unwrap();
+            assert_rows_typed(
+                &query(conn, "SELECT id, tag FROM wide_u ORDER BY id"),
+                &[
+                    vec![int(1), text("new1")],
+                    vec![int(2), text("old2")],
+                    vec![int(3), text("new3")],
+                    vec![int(4), text("new4")],
+                    vec![int(6), text("fresh_6")],
+                ],
+                &format!("{ctx}: wide 18-column index upsert & probe"),
+            );
+
+            // 3. Monotonic UNIQUE fast path vs adjacent ties, disordered duplicates, NULLs, and
+            //    collation-aware arrival-order suppression under DO NOTHING / OR IGNORE.
+            let mono_ddl = match dialect {
+                DialectKind::Sqlite => {
+                    "CREATE TABLE mono_u (
+                        id INTEGER PRIMARY KEY,
+                        k TEXT UNIQUE COLLATE NOCASE,
+                        v INTEGER NOT NULL
+                    )"
+                }
+                DialectKind::Postgres => {
+                    "CREATE TABLE mono_u (
+                        id INTEGER PRIMARY KEY,
+                        k TEXT UNIQUE,
+                        v INTEGER NOT NULL
+                    )"
+                }
+            };
+            conn.execute(mono_ddl).unwrap();
+            // 3a. Strictly increasing PK and strictly increasing k (with NULL mixed in):
+            let mono_inc = "INSERT INTO mono_u(id, k, v) VALUES \
+                            (1, 'a', 1), (2, NULL, 2), (3, 'b', 3), (4, 'c', 4) \
+                            ON CONFLICT DO NOTHING";
+            assert!(explain_has_bulk_insert(conn, mono_inc), "{ctx}: mono_inc");
+            conn.execute(mono_inc).unwrap();
+
+            // 3b. Disordered non-adjacent duplicate (row 0 vs row 2): arrival order MUST keep
+            //     row 0 (id=20, v=200) and suppress row 2 (id=10, v=100) even though id=10 < id=20!
+            let (k_first, k_dup) = match dialect {
+                DialectKind::Sqlite => ("D", "d"),
+                DialectKind::Postgres => ("d", "d"),
+            };
+            let mono_disordered_tie = format!(
+                "INSERT INTO mono_u(id, k, v) VALUES \
+                 (20, '{k_first}', 200), (15, 'e', 150), (10, '{k_dup}', 100), (5, NULL, 50) \
+                 ON CONFLICT DO NOTHING"
+            );
+            assert!(
+                explain_has_bulk_insert(conn, &mono_disordered_tie),
+                "{ctx}: mono_disordered_tie"
+            );
+            conn.execute(&mono_disordered_tie).unwrap();
+
+            // 3c. Adjacent tie after PK sort ('f' vs 'F') under OR IGNORE: arrival order MUST keep
+            //     first arriving row (id=30, v=300) and suppress id=25.
+            if dialect == DialectKind::Sqlite {
+                let mono_adj_tie = "INSERT OR IGNORE INTO mono_u(id, k, v) VALUES \
+                                    (30, 'f', 300), (25, 'F', 250), (28, 'g', 280)";
+                assert!(
+                    explain_has_bulk_insert(conn, mono_adj_tie),
+                    "{ctx}: mono_adj_tie"
+                );
+                conn.execute(mono_adj_tie).unwrap();
+            }
+
+            let mut expected_mono = vec![
+                vec![int(1), text("a"), int(1)],
+                vec![int(2), Value::Null, int(2)],
+                vec![int(3), text("b"), int(3)],
+                vec![int(4), text("c"), int(4)],
+                vec![int(5), Value::Null, int(50)],
+                vec![int(15), text("e"), int(150)],
+                vec![int(20), text(k_first), int(200)],
+            ];
+            if dialect == DialectKind::Sqlite {
+                expected_mono.push(vec![int(28), text("g"), int(280)]);
+                expected_mono.push(vec![int(30), text("f"), int(300)]);
+            }
+            assert_rows_typed(
+                &query(conn, "SELECT id, k, v FROM mono_u ORDER BY id"),
+                &expected_mono,
+                &format!("{ctx}: monotonic vs disordered/tie UNIQUE suppression"),
+            );
+
+            assert_integrity_ok(conn, &ctx);
+        }
     }
 }

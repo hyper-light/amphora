@@ -71,6 +71,9 @@ use std::{
 /// this threshold.
 const STACK_ALLOC_KEY_VALS_MAX: usize = 16;
 
+/// Stack-backed unpacked index seek key buffer; spills to heap only beyond [`STACK_ALLOC_KEY_VALS_MAX`].
+pub(crate) type UnpackedKeyBuf<'a> = SmallVec<[ValueRef<'a>; STACK_ALLOC_KEY_VALS_MAX]>;
+
 #[inline(always)]
 fn write_varint_to_vec(value: u64, payload: &mut crate::alloc::Vec<u8>) -> Result<()> {
     if value <= 0x7f {
@@ -814,6 +817,16 @@ pub trait CursorTrait: Any + Send + Sync {
     /// Seek using registers directly without serializing them into an ImmutableRecord first.
     /// This avoids heap allocation and serialization overhead in hot paths like index lookups.
     fn seek_unpacked(&mut self, registers: &[Register], op: SeekOp) -> IOResultOr<SeekResult>;
+    /// Seek using borrowed unpacked `ValueRef` key columns without serializing into an
+    /// `ImmutableRecord` or wrapping values in `Register`s.
+    fn seek_unpacked_values(
+        &mut self,
+        key_values: &[ValueRef<'_>],
+        op: SeekOp,
+    ) -> IOResultOr<SeekResult> {
+        let record = ImmutableRecord::from_values(key_values.iter().copied(), key_values.len())?;
+        self.seek(SeekKey::IndexKey(record.as_record_ref()), op)
+    }
     /// Insert a record in the position the cursor is at.
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()>;
     /// Delete a record in the position the cursor is at.
@@ -2206,6 +2219,16 @@ impl BTreeCursor {
         Ok(IOResult::Done(ret))
     }
 
+    fn do_seek_unpacked_values(
+        &mut self,
+        key_values: &[ValueRef<'_>],
+        op: SeekOp,
+    ) -> IOResultOr<SeekResult> {
+        let ret = return_if_io!(self.indexbtree_seek_unpacked_values(key_values, op));
+        self.valid_state = CursorValidState::Valid;
+        Ok(IOResult::Done(ret))
+    }
+
     /// Pop the stack and mark that we are going upwards in the B-tree.
     /// This is the only place where `going_upwards` should be set to `true`.
     fn pop_upwards(&mut self) {
@@ -3181,22 +3204,30 @@ impl BTreeCursor {
         registers: &[Register],
         seek_op: SeekOp,
     ) -> IOResultOr<SeekResult> {
-        let index_info = self
-            .index_info
-            .as_ref()
-            .expect("indexbtree_seek_unpacked: index_info required");
-
-        // SmallVec stores up to MAX_STACK_KEY_VALUES on the stack, spilling to heap only if exceeded
-        let key_values: SmallVec<[ValueRef<'_>; STACK_ALLOC_KEY_VALS_MAX]> = registers
+        let key_values: UnpackedKeyBuf<'_> = registers
             .iter()
             .map(|r| r.get_value().as_value_ref())
             .collect();
+        self.indexbtree_seek_unpacked_values(&key_values, seek_op)
+    }
+
+    #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
+    fn indexbtree_seek_unpacked_values(
+        &mut self,
+        key_values: &[ValueRef<'_>],
+        seek_op: SeekOp,
+    ) -> IOResultOr<SeekResult> {
+        let index_info = self.index_info.as_ref().ok_or_else(|| {
+            Box::new(LimboError::InternalError(
+                "indexbtree_seek_unpacked_values: index_info required".into(),
+            ))
+        })?;
         let record_comparer = find_compare(key_values.iter().peekable(), index_info);
         tracing::debug!(
             "Using record comparison strategy for seek: {:?}",
             record_comparer
         );
-        self.indexbtree_seek_internal(seek_op, record_comparer, &key_values)
+        self.indexbtree_seek_internal(seek_op, record_comparer, key_values)
     }
 
     fn indexbtree_seek_internal(
@@ -7664,6 +7695,23 @@ impl CursorTrait for BTreeCursor {
         let seek_result = return_if_io!(self.do_seek_unpacked(registers, op));
         self.invalidate_record();
         // Reset seek state
+        self.seek_state = CursorSeekState::Start;
+        self.valid_state = CursorValidState::Valid;
+        self.read_overflow_state = None;
+        Ok(IOResult::Done(seek_result))
+    }
+
+    #[cfg_attr(debug_assertions, instrument(skip(self, key_values), level = Level::DEBUG))]
+    fn seek_unpacked_values(
+        &mut self,
+        key_values: &[ValueRef<'_>],
+        op: SeekOp,
+    ) -> IOResultOr<SeekResult> {
+        self.skip_advance = false;
+        tracing::trace!("");
+        self.set_null_flag(false);
+        let seek_result = return_if_io!(self.do_seek_unpacked_values(key_values, op));
+        self.invalidate_record();
         self.seek_state = CursorSeekState::Start;
         self.valid_state = CursorValidState::Valid;
         self.read_overflow_state = None;
