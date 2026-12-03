@@ -6522,17 +6522,234 @@ fn w4b3_r9_detach_folds_names_and_database_list_keeps_the_declared_one() {
         conn.execute("DETACH 'AuxData'")
             .unwrap_or_else(|e| panic!("{ctx}: DETACH 'AuxData': {e:?}"));
         assert_eq!(names(&conn), vec![text("main")], "{ctx}");
-        conn.execute(format!("ATTACH '{}' AS \"AuxData\"", aux.display()))
-            .unwrap();
-        conn.execute("DETACH 'auxdata'")
-            .unwrap_or_else(|e| panic!("{ctx}: DETACH 'auxdata': {e:?}"));
-        assert_eq!(names(&conn), vec![text("main")], "{ctx}");
+        let spellings = ["\"AuxData\"", "AuxData", "[AuxData]", "`AuxData`"];
+        for (index, spelling) in spellings.into_iter().enumerate() {
+            let fresh = dir.path().join(format!("aux-{index}.db"));
+            conn.execute(format!("ATTACH '{}' AS {spelling}", fresh.display()))
+                .unwrap();
+            assert_eq!(
+                names(&conn),
+                vec![text("main"), text("AuxData")],
+                "{ctx}: ATTACH AS {spelling}"
+            );
+            conn.execute("CREATE TABLE auxdata.x(a INT)").unwrap();
+            assert_eq!(
+                query(
+                    &conn,
+                    "SELECT schema, name FROM pragma_table_list WHERE name = 'x'"
+                ),
+                vec![vec![text("AuxData"), text("x")]],
+                "{ctx}: PRAGMA table_list after ATTACH AS {spelling}"
+            );
+            conn.execute("DETACH 'auxdata'")
+                .unwrap_or_else(|e| panic!("{ctx}: DETACH 'auxdata': {e:?}"));
+            assert_eq!(names(&conn), vec![text("main")], "{ctx}");
+        }
         assert!(
             matches!(
                 conn.execute("DETACH 'MAIN'"),
                 Err(LimboError::InvalidArgument(_))
             ),
             "{ctx}: DETACH 'MAIN'"
+        );
+        // SQLite 3.54.1 (`detachFunc`): `temp` before anything opens it is no database at all.
+        match conn.execute("DETACH 'Temp'") {
+            Err(LimboError::InvalidArgument(message)) => {
+                assert!(message.starts_with("no such database"), "{ctx}: {message}")
+            }
+            got => panic!("{ctx}: DETACH 'Temp' before temp opens: {got:?}"),
+        }
+    }
+}
+
+/// Blockers B1-B6 (`W4-B3` R10, `T-T1.7.1`, `T-PG.9.3`): a DO UPDATE's subquery reads its FROM as
+/// the planner does. Parentheses with no alias around the leading table are dropped, keeping the
+/// alias within; a table-valued function lives in `main` under SQLite; an alias of a
+/// parenthesized join hides its tables under PostgreSQL, whose ON sees only the join it ends,
+/// whose LIMIT and OFFSET read the row to insert, and whose CTE sees only the CTEs before it.
+/// Do: on `t(id, v)` seeded `(1, 10)` beside `aux(v)` and `other(w)` seeded `100`, DO UPDATE with
+/// each subquery below, one row and several, in every storage mode.
+/// Expect: SQLite 3.54.1's results (live `sqlite3` 3.54.1, `paren-leading-alias.sh`,
+/// `verify.py`) and PostgreSQL 19's (`verify_pg.py`: `join-alias` 20, `limit-excluded` and
+/// `limit-nested` 77 on `src`; live PostgreSQL 19.0, `pg-on-scope.py`: an ON before a later
+/// `excluded` or past a comma reads the row to insert, 1, and the R9 oracle's B4 100). Refused,
+/// never written from the wrong row: an ON naming a table to its right, which the planner binds
+/// before that table joins, and `public.t` read under a CTE `t` defined after it, which the
+/// planner's binding can't name.
+#[test]
+fn w4b3_r10_leading_groups_table_functions_and_pg_join_limit_and_cte_scopes() {
+    use R7Outcome::{NoSuchColumn, Updated};
+    let setup: &[&str] = &[
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO t VALUES (1, 10)",
+        "CREATE TABLE aux(v INTEGER)",
+        "INSERT INTO aux VALUES (100)",
+        "CREATE TABLE other(w INTEGER)",
+        "INSERT INTO other VALUES (100)",
+    ];
+    let sqlite = DialectKind::Sqlite;
+    let pg = DialectKind::Postgres;
+    let cases: &[(DialectKind, &str, R7Outcome)] = &[
+        (
+            sqlite,
+            "(SELECT excluded.v FROM (aux AS excluded))",
+            Updated(100),
+        ),
+        (
+            sqlite,
+            "(SELECT excluded.v FROM ((aux AS excluded)))",
+            Updated(100),
+        ),
+        (
+            sqlite,
+            "(SELECT excluded.v FROM (aux AS excluded) JOIN other ON 1)",
+            Updated(100),
+        ),
+        (sqlite, "(SELECT t.v FROM (aux AS t))", Updated(100)),
+        (
+            sqlite,
+            "(SELECT excluded.value FROM (json_each('[7]') AS excluded))",
+            Updated(7),
+        ),
+        (
+            sqlite,
+            "(SELECT excluded.v FROM ((SELECT 5 AS v) AS excluded))",
+            Updated(5),
+        ),
+        (
+            sqlite,
+            "(SELECT excluded.v FROM other JOIN (aux AS excluded))",
+            Updated(20),
+        ),
+        (
+            sqlite,
+            "(SELECT count(*) FROM (aux JOIN other ON excluded.v = 77) CROSS JOIN aux AS excluded)",
+            NoSuchColumn,
+        ),
+        (
+            sqlite,
+            "(SELECT main.t.value FROM json_each('[81]') AS t)",
+            Updated(81),
+        ),
+        (
+            sqlite,
+            "(SELECT main.t.value FROM generate_series(81, 81) AS t)",
+            Updated(81),
+        ),
+        (
+            sqlite,
+            "(SELECT temp.t.value FROM json_each('[81]') AS t)",
+            NoSuchColumn,
+        ),
+        (
+            pg,
+            "(SELECT excluded.v FROM (aux AS excluded JOIN other ON true) AS j)",
+            Updated(20),
+        ),
+        (pg, "(SELECT v FROM aux LIMIT excluded.v)", Updated(100)),
+        (
+            pg,
+            "(SELECT v FROM aux LIMIT (SELECT excluded.v))",
+            Updated(100),
+        ),
+        (
+            pg,
+            "(SELECT v FROM aux LIMIT 1 OFFSET (excluded.v - 20))",
+            Updated(100),
+        ),
+        (
+            pg,
+            "(SELECT a.v FROM aux AS a JOIN other ON other.w = excluded.v + 80 \
+             JOIN aux AS excluded ON excluded.v = a.v)",
+            Updated(100),
+        ),
+        (
+            pg,
+            "(SELECT count(*) FROM aux AS excluded, other JOIN aux AS a ON excluded.v = 20)",
+            Updated(1),
+        ),
+        (
+            pg,
+            "(SELECT count(*) FROM (aux JOIN other ON excluded.v = 20) \
+             CROSS JOIN aux AS excluded)",
+            Updated(1),
+        ),
+        (
+            pg,
+            "(WITH c AS (SELECT public.t.v FROM t WHERE id = 1), t(id, v) AS (VALUES (1, 81)) \
+             SELECT v FROM c)",
+            NoSuchColumn,
+        ),
+    ];
+    for &mode in &STORAGE_MODES {
+        for &(dialect, set, want) in cases {
+            let case = R7Case {
+                setup,
+                table: "t",
+                target: "t",
+                set,
+                want,
+            };
+            r7_check_upsert(dialect, mode, case, "r10 subquery scopes");
+        }
+    }
+}
+
+/// Blockers B3 and B5 (`W4-B3` R10, `T-T1.7.1`, `T-PG.9.3`): the statement's own WITH names a
+/// FROM's table before any stored one, and a target named in a PostgreSQL LIMIT, which the
+/// planner binds with no table in scope, is refused by the name the statement wrote.
+/// Do: on `t(id, v)` seeded `(1, 10)`, `WITH t(id,v) AS (VALUES(1,81)) INSERT ... SET v = (SELECT
+/// main.t.v FROM t)` and `WITH c(v) AS (VALUES(7)) INSERT INTO t AS c ... SET v = (SELECT
+/// main.c.v FROM c)` under SQLite, and `SET v = (SELECT v FROM aux LIMIT t.v)` under PostgreSQL,
+/// in every storage mode.
+/// Expect: SQLite 3.54.1's 10 for both (`verify.py statement-cte`, the R9 oracle's B2-case2);
+/// the LIMIT refused with a ParseError naming `t.v`, `t` unchanged.
+#[test]
+fn w4b3_r10_statement_ctes_and_pg_limit_target_refusal() {
+    for &mode in &STORAGE_MODES {
+        for statement in [
+            "WITH t(id, v) AS (VALUES (1, 81)) INSERT INTO t VALUES (1, 20) \
+             ON CONFLICT(id) DO UPDATE SET v = (SELECT main.t.v FROM t)",
+            "WITH c(v) AS (VALUES (7)) INSERT INTO t AS c VALUES (1, 20) \
+             ON CONFLICT(id) DO UPDATE SET v = (SELECT main.c.v FROM c)",
+        ] {
+            let db = open_db(DialectKind::Sqlite, mode);
+            db.conn
+                .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            db.conn.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+            let ctx = format!("[{mode:?}] {statement}");
+            db.conn
+                .execute(statement)
+                .unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
+            assert_rows_typed(
+                &query(&db.conn, "SELECT id, v FROM main.t"),
+                &[vec![int(1), int(10)]],
+                &ctx,
+            );
+        }
+        let db = open_db(DialectKind::Postgres, mode);
+        for s in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)",
+            "INSERT INTO t VALUES (1, 10)",
+            "CREATE TABLE aux(v INTEGER)",
+            "INSERT INTO aux VALUES (100)",
+        ] {
+            db.conn.execute(s).unwrap();
+        }
+        let statement =
+            "INSERT INTO t VALUES (1, 20) ON CONFLICT(id) DO UPDATE SET v = (SELECT v FROM aux LIMIT t.v)";
+        match db.conn.execute(statement) {
+            Err(LimboError::ParseError(message)) => {
+                assert!(message.contains("t.v"), "[{mode:?}] {message}");
+                assert!(!message.contains('\u{1}'), "[{mode:?}] {message:?}");
+            }
+            got => panic!("[{mode:?}] {statement}: {got:?}"),
+        }
+        assert_rows_typed(
+            &query(&db.conn, "SELECT id, v FROM t"),
+            &[vec![int(1), int(10)]],
+            &format!("[{mode:?}] LIMIT t.v"),
         );
     }
 }

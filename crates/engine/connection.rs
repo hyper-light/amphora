@@ -5450,6 +5450,13 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
 
+        // SQLite 3.54.1 (`detachFunc`) looks only among the open databases, which an unused
+        // `temp` is not.
+        if alias.eq_ignore_ascii_case("temp") && self.temp.database.read().is_none() {
+            return Err(LimboError::InvalidArgument(format!(
+                "no such database: {alias}"
+            )));
+        }
         if alias.eq_ignore_ascii_case("main") || alias.eq_ignore_ascii_case("temp") {
             return Err(LimboError::InvalidArgument(format!(
                 "cannot detach database: {alias}"
