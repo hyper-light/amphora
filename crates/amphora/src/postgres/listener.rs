@@ -21,6 +21,7 @@ use hyper_rt::machine::calibration::{Calibration, Policy};
 use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
 use hyper_rt::tcp::{TcpListener, TcpStream};
 
+use super::coalesce::{Coalescer, has_non_default_startup_gucs};
 use super::execute::{Committer, Database, Executor, SessionRole};
 use super::scram::{self, ScramSecret};
 use super::session::{Config, Next, Role, Roles, Seed, Session};
@@ -87,6 +88,7 @@ pub struct Listener {
     database: Rc<Database>,
     budget: Arc<Budget>,
     commits: Committer,
+    coalescer: Coalescer,
     max_connections: usize,
     live: Cell<usize>,
 }
@@ -124,6 +126,13 @@ impl Listener {
     ) -> Result<Self, getrandom::Error> {
         let mut mock_nonce = [0; 32];
         getrandom::fill(&mut mock_nonce)?;
+        let commits = Committer::new(max_connections);
+        let coalescer = Coalescer::new(
+            &database,
+            commits.clone(),
+            Arc::clone(&budget),
+            max_connections,
+        );
         Ok(Self {
             config: Config {
                 tls: None,
@@ -133,17 +142,31 @@ impl Listener {
             roles: Rc::new(roles),
             database: Rc::new(database),
             budget,
-            commits: Committer::new(max_connections),
+            commits,
+            coalescer,
             max_connections,
             live: Cell::new(0),
         })
     }
 
-    /// Replaces the commit pool used to execute blocking commits off the event loop.
+    /// Replaces the commit pool used to execute blocking commits off the event loop and rebinds
+    /// the shared autocommit `INSERT` coalescer onto it.
     #[must_use]
     pub fn with_committer(mut self, commits: Committer) -> Self {
+        self.coalescer = Coalescer::new(
+            &self.database,
+            commits.clone(),
+            Arc::clone(&self.budget),
+            self.max_connections,
+        );
         self.commits = commits;
         self
+    }
+
+    /// Returns the shared event-driven autocommit `INSERT` coalescer for diagnostics and tests.
+    #[must_use]
+    pub fn coalescer(&self) -> &Coalescer {
+        &self.coalescer
     }
 
     /// Accepts connections until accepting fails, each session a task of its own.
@@ -198,6 +221,7 @@ impl Listener {
         let superusers = Rc::clone(&self.roles);
         let budget = Arc::clone(&self.budget);
         let commits = self.commits.clone();
+        let coalescer = self.coalescer.clone();
         let mut session =
             Session::new(self.config.clone(), seed).with_database(Box::new(move |startup| {
                 let role = SessionRole {
@@ -206,10 +230,15 @@ impl Listener {
                         .role(&startup.user)
                         .is_some_and(|role| role.superuser),
                 };
-                let executor = database.session(role, &time_zone, process_id)?;
-                Ok(Box::new(
-                    executor.charged_to(budget).with_committer(commits),
-                ))
+                let mut executor = database
+                    .session(role, &time_zone, process_id)?
+                    .charged_to(budget)
+                    .with_committer(commits)
+                    .with_coalescer(coalescer);
+                if has_non_default_startup_gucs(startup.client_encoding, &startup.options) {
+                    executor = executor.with_non_default_gucs();
+                }
+                Ok(Box::new(executor))
             }));
         let live = self.live.get();
         let admitted = if live < self.max_connections {

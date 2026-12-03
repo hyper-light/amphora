@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZero;
-use std::rc::Rc;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::rc::{Rc, Weak as RcWeak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
@@ -30,6 +30,11 @@ use amphora_pg_catalog::{Datum, PG_CATALOG_NAMESPACE, SearchPath, catalog_by_oid
 use amphora_pg_parser::gram;
 use amphora_pg_parser::tree::{Node, NodeId, TransactionStmtKind, Tree, Val};
 
+use super::coalesce::{
+    CoalesceOutcome, CoalesceTicket, Coalescer, CoalescerInner, TableStaging, WaveKey, WaveSession,
+    build_wave_key, check_table_eligibility, eligible_simple_insert_target, is_guc_sensitive_type,
+    is_plain_single_row_insert_ast,
+};
 use super::copy::{CopyIn, Then};
 use super::extended::{Formats, Message, Object, Values};
 use super::portal::{FusedInsertPlan, Portal, Prepared, collect, setting_field, stored_row_bytes};
@@ -68,6 +73,24 @@ pub struct SessionRole<'a> {
     pub superuser: bool,
 }
 
+/// Send + Sync connection opener shared with [`Coalescer`] so worker threads lazily open/reopen
+/// a dedicated engine connection without holding `!Send` session state.
+#[derive(Clone)]
+pub(super) struct DbOpener {
+    engine: Arc<amphora_engine::Database>,
+    memory: Arc<dyn Source>,
+}
+
+impl DbOpener {
+    pub(super) fn connect(&self) -> Result<Arc<Connection>, LimboError> {
+        self.engine.connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(Arc::clone(&self.memory)),
+        )
+    }
+}
+
 impl Database {
     /// The database at `path`, made as needed, its storage's memory taken from `memory`.
     pub fn open(path: &str, memory: Arc<dyn Source>) -> Result<Self, LimboError> {
@@ -86,7 +109,14 @@ impl Database {
         Ok(database)
     }
 
-    fn connect(&self) -> Result<Arc<Connection>, LimboError> {
+    pub(super) fn clone_opener(&self) -> DbOpener {
+        DbOpener {
+            engine: Arc::clone(&self.engine),
+            memory: Arc::clone(&self.memory),
+        }
+    }
+
+    pub(super) fn connect(&self) -> Result<Arc<Connection>, LimboError> {
         self.engine.connect(
             ConnectOpts::new()
                 .with_versioned_storage()
@@ -294,7 +324,8 @@ pub(super) enum Block {
 }
 
 /// Function executed on a worker thread to commit a connection's open transaction.
-type CommitRunner = Arc<dyn Fn(&Arc<Connection>) -> Result<(), LimboError> + Send + Sync>;
+pub(super) type CommitRunner =
+    Arc<dyn Fn(&Arc<Connection>) -> Result<(), LimboError> + Send + Sync>;
 
 enum CommitOutcome {
     /// Worker finished the commit (and rolled back on clean error if still open).
@@ -320,14 +351,22 @@ struct CommitJob {
     slot: Arc<Mutex<SlotState>>,
 }
 
+/// Fair FIFO unit of work on the shared commit worker pool: either a non-coalesced session
+/// commit or one drained coalescer wave turn (yielding back to queued commits after each wave).
+enum PoolJob {
+    Commit(CommitJob),
+    CoalesceWave(Weak<CoalescerInner>),
+}
+
 struct PoolState {
-    queue: VecDeque<CommitJob>,
+    queue: VecDeque<PoolJob>,
+    commit_jobs: usize,
     idle: usize,
     spawned: usize,
     closed: bool,
 }
 
-struct PoolShared {
+pub(super) struct PoolShared {
     state: Mutex<PoolState>,
     condvar: Condvar,
     handles: Mutex<Vec<thread::JoinHandle<()>>>,
@@ -395,6 +434,7 @@ impl Committer {
         let shared = Arc::new(PoolShared {
             state: Mutex::new(PoolState {
                 queue: VecDeque::new(),
+                commit_jobs: 0,
                 idle: 0,
                 spawned: 0,
                 closed: false,
@@ -406,6 +446,10 @@ impl Committer {
             max_workers,
         });
         Self(Arc::new(CommitPoolInner { shared }))
+    }
+
+    pub(super) fn pool_shared(&self) -> Arc<PoolShared> {
+        Arc::clone(&self.0.shared)
     }
 
     fn submit(&self, conn: Arc<Connection>) -> Result<PendingCommit, PgError> {
@@ -423,31 +467,83 @@ impl Committer {
                     "commit pool is shutting down",
                 ));
             }
-            if guard.queue.len() >= self.0.shared.capacity {
+            if guard.commit_jobs >= self.0.shared.capacity {
                 return Err(PgError::error(
                     SqlState::TOO_MANY_CONNECTIONS,
                     "commit queue is full",
                 ));
             }
-            guard.queue.push_back(CommitJob {
+            guard.queue.push_back(PoolJob::Commit(CommitJob {
                 conn,
                 slot: Arc::clone(&slot),
-            });
+            }));
+            guard.commit_jobs = guard.commit_jobs.saturating_add(1);
         }
-        self.0.shared.spawn_worker_if_needed(Some(&slot))?;
+        self.0
+            .shared
+            .spawn_worker_if_needed(SpawnCaller::CommitSlot(&slot))?;
         self.0.shared.condvar.notify_one();
         Ok(PendingCommit { slot })
     }
 }
 
+enum SpawnCaller<'a> {
+    Background,
+    CommitSlot(&'a Arc<Mutex<SlotState>>),
+    CoalesceSubmit,
+}
+
+fn fail_orphaned_jobs(orphaned: VecDeque<PoolJob>, reason: &str) {
+    for job in orphaned {
+        match job {
+            PoolJob::Commit(commit_job) => {
+                drop(commit_job.conn);
+                publish_outcome(&commit_job.slot, CommitOutcome::NoWorker(reason.to_owned()));
+            }
+            PoolJob::CoalesceWave(weak) => {
+                if let Some(coalescer) = weak.upgrade() {
+                    coalescer.fail_all_no_worker(reason);
+                }
+            }
+        }
+    }
+}
+
 impl PoolShared {
-    /// Reserves a worker slot under `state` if queued work needs another worker and spawns
-    /// outside the lock. If spawning fails while zero workers remain alive, removes `caller_slot`
-    /// (returning an error to the caller) and fails all other queued slots with `NoWorker`.
-    fn spawn_worker_if_needed(
+    /// Enqueues one coalesced wave turn at the back of the FIFO queue so queued non-coalesced
+    /// session commits always run fairly ahead of subsequent coalesced waves.
+    pub(super) fn submit_coalesce_wave(
         self: &Arc<Self>,
-        caller_slot: Option<&Arc<Mutex<SlotState>>>,
+        inner: Weak<CoalescerInner>,
+        fail_caller: bool,
     ) -> Result<(), PgError> {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| internal("commit pool lock was poisoned"))?;
+            if guard.closed {
+                return Err(PgError::error(
+                    SqlState::new("57P01"),
+                    "commit pool is shutting down",
+                ));
+            }
+            guard.queue.push_back(PoolJob::CoalesceWave(inner));
+        }
+        let caller = if fail_caller {
+            SpawnCaller::CoalesceSubmit
+        } else {
+            SpawnCaller::Background
+        };
+        self.spawn_worker_if_needed(caller)?;
+        self.condvar.notify_one();
+        Ok(())
+    }
+
+    /// Reserves a worker slot under `state` if queued work needs another worker and spawns
+    /// outside the lock. If spawning fails while zero workers remain alive, removes the caller's
+    /// job (returning an error to the caller) and fails all other queued jobs with `NoWorker`.
+    fn spawn_worker_if_needed(self: &Arc<Self>, caller: SpawnCaller<'_>) -> Result<(), PgError> {
         let should_spawn = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if !guard.closed && guard.queue.len() > guard.idle && guard.spawned < self.max_workers {
@@ -475,26 +571,24 @@ impl PoolShared {
                     let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                     guard.spawned = guard.spawned.saturating_sub(1);
                     if guard.spawned == 0 {
-                        if let Some(slot) = caller_slot
-                            && let Some(pos) = guard
-                                .queue
-                                .iter()
-                                .position(|job| Arc::ptr_eq(&job.slot, slot))
+                        if let SpawnCaller::CommitSlot(slot) = caller
+                            && let Some(pos) = guard.queue.iter().position(|job| {
+                                matches!(job, PoolJob::Commit(c) if Arc::ptr_eq(&c.slot, slot))
+                            })
                         {
                             guard.queue.remove(pos);
+                            guard.commit_jobs = guard.commit_jobs.saturating_sub(1);
                         }
+                        guard.commit_jobs = 0;
                         (0, std::mem::take(&mut guard.queue))
                     } else {
                         (guard.spawned, VecDeque::new())
                     }
                 };
                 let reason = format!("could not spawn commit worker: {error}");
-                for job in orphaned {
-                    drop(job.conn);
-                    publish_outcome(&job.slot, CommitOutcome::NoWorker(reason.clone()));
-                }
+                fail_orphaned_jobs(orphaned, &reason);
                 if remaining == 0 {
-                    if caller_slot.is_some() {
+                    if !matches!(caller, SpawnCaller::Background) {
                         return Err(PgError::error(SqlState::OUT_OF_MEMORY, reason));
                     }
                     tracing::error!(
@@ -556,19 +650,14 @@ impl Drop for WorkerGuard {
                 .unwrap_or_else(PoisonError::into_inner);
             guard.spawned = guard.spawned.saturating_sub(1);
             if guard.closed && guard.spawned == 0 {
+                guard.commit_jobs = 0;
                 std::mem::take(&mut guard.queue)
             } else {
                 VecDeque::new()
             }
         };
-        for job in orphaned {
-            drop(job.conn);
-            publish_outcome(
-                &job.slot,
-                CommitOutcome::NoWorker("commit pool is shutting down".to_owned()),
-            );
-        }
-        let _ = self.shared.spawn_worker_if_needed(None);
+        fail_orphaned_jobs(orphaned, "commit pool is shutting down");
+        let _ = self.shared.spawn_worker_if_needed(SpawnCaller::Background);
     }
 }
 
@@ -602,6 +691,9 @@ fn commit_worker_loop(shared: Arc<PoolShared>) {
             let mut guard = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if let Some(job) = guard.queue.pop_front() {
+                    if matches!(job, PoolJob::Commit(_)) {
+                        guard.commit_jobs = guard.commit_jobs.saturating_sub(1);
+                    }
                     break job;
                 }
                 if guard.closed {
@@ -615,7 +707,14 @@ fn commit_worker_loop(shared: Arc<PoolShared>) {
                 guard.idle = guard.idle.saturating_sub(1);
             }
         };
-        run_commit_job(&shared.runner, job);
+        match job {
+            PoolJob::Commit(commit_job) => run_commit_job(&shared.runner, commit_job),
+            PoolJob::CoalesceWave(weak) => {
+                if let Some(inner) = weak.upgrade() {
+                    inner.run_wave(&shared.runner);
+                }
+            }
+        }
     }
 }
 
@@ -739,6 +838,8 @@ enum CommitState {
     Queued,
     /// Running on a commit worker thread.
     InFlight(PendingCommit),
+    /// Queued or running inside the shared autocommit `INSERT` coalescer (zero `Arc` per request).
+    Coalesced(CoalesceTicket),
 }
 
 enum AfterCommit {
@@ -758,6 +859,13 @@ enum AfterCommit {
     },
     /// Extended Query `Sync` implicit block commit.
     Sync,
+    /// Coalesced single-statement Simple Query autocommit `INSERT`.
+    CoalesceQuery { query: Query },
+    /// Coalesced single-statement Extended Query autocommit `INSERT` + `Sync`.
+    CoalesceSync {
+        batch: Box<FusedBatch>,
+        row_portal: Option<(String, Option<Charge>)>,
+    },
 }
 
 struct Committing {
@@ -881,13 +989,30 @@ fn fused_row_bytes(plan: &FusedInsertPlan, values: &[Value]) -> usize {
         .saturating_add(plan.bulk_staging_row_bytes(stored))
 }
 
+/// Per-session schema-version-keyed cache avoiding repeat SQL catalog queries on Extended `Sync`
+/// coalescing; invalidated automatically whenever `conn.current_schema().schema_version` changes.
+struct CachedExtendedCoalesce {
+    plan: RcWeak<FusedInsertPlan>,
+    key: WaveKey,
+    staging: TableStaging,
+}
+
+#[derive(Default)]
+struct CoalesceSessionCache {
+    schema_version: Option<u32>,
+    public_ns: Option<u32>,
+    extended: Option<CachedExtendedCoalesce>,
+}
+
 /// A session's statements run on `conn`, in the search path of `role`, under `time_zone`. `clock` gives
 /// the statement's start, in microseconds from 2000-01-01 UTC.
 pub struct Executor {
     conn: Option<Arc<Connection>>,
     catalog: Catalog,
+    role: String,
     path: SearchPath,
     time_zone: TimeZone,
+    default_gucs: bool,
     clock: Box<dyn Fn() -> i64>,
     pub(super) block: Block,
     /// The open transaction's start (`GetCurrentTransactionStartTimestamp`).
@@ -919,6 +1044,10 @@ pub struct Executor {
     budget: Option<Arc<Budget>>,
     /// Bounded commit pool that offloads blocking commits off the event loop when attached.
     committer: Option<Committer>,
+    /// Shared event-driven autocommit `INSERT` coalescer when attached.
+    coalescer: Option<Coalescer>,
+    /// Schema-version-invalidated coalescer lookup cache for this session.
+    coalesce_cache: CoalesceSessionCache,
     /// In-flight off-thread commit and what resumes once it settles.
     committing: Option<Box<Committing>>,
     /// The COPY under way, and what goes on once it ended.
@@ -1030,8 +1159,10 @@ impl Executor {
         Self {
             conn: Some(conn),
             catalog,
+            role: role.to_owned(),
             path,
             time_zone,
+            default_gucs: true,
             clock,
             block: Block::None,
             began: 0,
@@ -1050,6 +1181,8 @@ impl Executor {
             fused: None,
             budget: None,
             committer: None,
+            coalescer: None,
+            coalesce_cache: CoalesceSessionCache::default(),
             committing: None,
             copying: None,
             fresh: BTreeSet::new(),
@@ -1095,6 +1228,7 @@ impl Executor {
         self.stopped = None;
         self.copying = None;
         self.committing = None;
+        self.coalesce_cache = CoalesceSessionCache::default();
         self.catalog.conn = None;
         self.conn = None;
     }
@@ -1111,6 +1245,28 @@ impl Executor {
     pub fn with_committer(mut self, committer: Committer) -> Self {
         self.committer = Some(committer);
         self
+    }
+
+    /// Attaches the shared event-driven autocommit `INSERT` coalescer.
+    #[must_use]
+    pub fn with_coalescer(mut self, coalescer: Coalescer) -> Self {
+        self.coalescer = Some(coalescer);
+        self
+    }
+
+    /// Marks this session as carrying non-default GUC-sensitive settings so the autocommit
+    /// coalescer fails closed to per-session execution.
+    #[must_use]
+    pub fn with_non_default_gucs(mut self) -> Self {
+        self.default_gucs = false;
+        self
+    }
+
+    /// Enables or disables engine foreign-key enforcement on this session's connection.
+    pub fn set_foreign_keys_enabled(&self, enabled: bool) {
+        if let Some(conn) = &self.conn {
+            conn.set_foreign_keys_enabled(enabled);
+        }
     }
 
     /// `bytes` of the session's, refused `53200` when there is no room for them.
@@ -2014,7 +2170,10 @@ impl Executor {
         let Some(mut committing) = self.committing.take() else {
             return Ok(Flow::Done);
         };
-        if matches!(committing.state, CommitState::InFlight(_)) {
+        if matches!(
+            committing.state,
+            CommitState::InFlight(_) | CommitState::Coalesced(_)
+        ) {
             self.committing = Some(committing);
             return Ok(Flow::Committing);
         }
@@ -2067,6 +2226,17 @@ impl Executor {
                 wire::error_response(out, &error)?;
                 Ok(Flow::Done)
             }
+            AfterCommit::CoalesceQuery { .. } => {
+                self.refused(&error, out)?;
+                Ok(Flow::Done)
+            }
+            AfterCommit::CoalesceSync { batch, row_portal } => {
+                drop(row_portal);
+                drop(batch);
+                wire::message(out, b'2', |_| {})?;
+                wire::error_response(out, &error)?;
+                Ok(Flow::Done)
+            }
         }
     }
 
@@ -2101,6 +2271,17 @@ impl Executor {
             AfterCommit::Execute { tag, .. } => {
                 complete(out, &tag)?;
                 self.pipelining = true;
+                Ok(Flow::Done)
+            }
+            AfterCommit::CoalesceQuery { .. } => {
+                complete(out, "INSERT 0 1")?;
+                Ok(Flow::Done)
+            }
+            AfterCommit::CoalesceSync { batch, row_portal } => {
+                drop(row_portal);
+                drop(batch);
+                wire::message(out, b'2', |_| {})?;
+                complete(out, "INSERT 0 1")?;
                 Ok(Flow::Done)
             }
         }
@@ -2569,7 +2750,10 @@ impl Executor {
                     statements,
                     at: 0,
                 };
-                self.run_query(query, None, out)?
+                match self.try_coalesce_simple_query(query, out)? {
+                    Ok(flow) => flow,
+                    Err(query) => self.run_query(query, None, out)?,
+                }
             }
             Err(refused) => {
                 self.refused(&unparsed(refused), out)?;
@@ -2577,6 +2761,390 @@ impl Executor {
             }
         };
         Ok(flow)
+    }
+
+    fn sync_coalesce_cache(&mut self, conn: &Arc<Connection>) -> u32 {
+        conn.maybe_update_schema();
+        let schema_version = conn.current_schema().schema_version;
+        if self.coalesce_cache.schema_version != Some(schema_version) {
+            self.coalesce_cache = CoalesceSessionCache {
+                schema_version: Some(schema_version),
+                public_ns: self.catalog.namespace("public"),
+                extended: None,
+            };
+        }
+        schema_version
+    }
+
+    /// Strict fail-closed eligibility gate and submission for single-statement Simple Query
+    /// autocommit `INSERT`s. Returns `Err(query)` whenever any exclusion triggers so the caller
+    /// runs the normal per-session path unchanged.
+    fn try_coalesce_simple_query(
+        &mut self,
+        query: Query,
+        out: &mut Vec<u8>,
+    ) -> Result<Result<Flow, Query>, PgError> {
+        if self.coalescer.is_none()
+            || !self.default_gucs
+            || self.block != Block::None
+            || self.level != Level::ReadCommitted
+            || query.statements.len() != 1
+            || self.stopped.is_some()
+            || self.copying.is_some()
+            || self.committing.is_some()
+        {
+            return Ok(Err(query));
+        }
+        let Some(conn) = self.conn.as_ref().map(Arc::clone) else {
+            return Ok(Err(query));
+        };
+        if !conn.get_auto_commit() {
+            return Ok(Err(query));
+        }
+        let Some(&stmt_id) = query.statements.first() else {
+            return Ok(Err(query));
+        };
+        if !is_plain_single_row_insert_ast(&query.tree, stmt_id) {
+            return Ok(Err(query));
+        }
+
+        let _schema_version = self.sync_coalesce_cache(&conn);
+        let Some(public_ns) = self.coalesce_cache.public_ns else {
+            return Ok(Err(query));
+        };
+
+        let now = (self.clock)();
+        let prepared_row = {
+            let session = self.analysis(Some(now));
+            let Ok(analyzed) = analyze(&query.tree, stmt_id, &session, &[]) else {
+                return Ok(Err(query));
+            };
+            let Some((relation_oid, target_columns)) = eligible_simple_insert_target(&analyzed)
+            else {
+                return Ok(Err(query));
+            };
+            let Some((ns_oid, relname)) = self.catalog.name(relation_oid) else {
+                return Ok(Err(query));
+            };
+            if ns_oid != public_ns {
+                return Ok(Err(query));
+            }
+            let Some(staging) = check_table_eligibility(&conn, &relname, &target_columns) else {
+                return Ok(Err(query));
+            };
+            let Some(table) = analyzed.tables.first() else {
+                return Ok(Err(query));
+            };
+            let mut row = Vec::with_capacity(analyzed.targets.len());
+            for target in &analyzed.targets {
+                let Some(col) = target
+                    .attnum
+                    .checked_sub(1)
+                    .and_then(|i| table.columns.get(i))
+                else {
+                    return Ok(Err(query));
+                };
+                let Ok(value) =
+                    amphora_pg_analysis::func::eval(&analyzed.exprs, target.expr, &session, &[])
+                else {
+                    return Ok(Err(query));
+                };
+                let stored = match value {
+                    None => Value::Null,
+                    Some(val) => match to_engine(col.type_oid, &val) {
+                        Ok(stored) => stored,
+                        Err(_) => return Ok(Err(query)),
+                    },
+                };
+                row.push(stored);
+            }
+            (ns_oid, relation_oid, relname, target_columns, staging, row)
+        };
+
+        let (ns_oid, relation_oid, relname, target_columns, staging, row) = prepared_row;
+        let key = build_wave_key(
+            ns_oid,
+            relation_oid,
+            relname,
+            target_columns,
+            staging.schema_version,
+            WaveSession {
+                effective_role: &self.role,
+                search_path: self.path.fetch(true),
+                foreign_keys_enabled: conn.foreign_keys_enabled(),
+            },
+        );
+        self.portals.remove("");
+        let Some(coalescer) = self.coalescer.as_ref() else {
+            return Ok(Err(query));
+        };
+        match coalescer.submit(&key, row, staging) {
+            Ok(ticket) => {
+                self.committing = Some(Box::new(Committing {
+                    state: CommitState::Coalesced(ticket),
+                    then: AfterCommit::CoalesceQuery { query },
+                }));
+                Ok(Ok(Flow::Committing))
+            }
+            Err(error) => {
+                self.refused(&error, out)?;
+                Ok(Ok(Flow::Done))
+            }
+        }
+    }
+
+    /// Strict fail-closed eligibility gate and submission for single-statement Extended Query
+    /// autocommit `INSERT` (`[Parse] + Bind + Execute + Sync`).
+    fn try_coalesce_extended_sync(&mut self, out: &mut Vec<u8>) -> Result<Option<Flow>, PgError> {
+        if self.coalescer.is_none()
+            || !self.default_gucs
+            || self.block != Block::Started
+            || self.level != Level::ReadCommitted
+            || !self.portals.is_empty()
+            || !self.fresh.is_empty()
+            || self.stopped.is_some()
+            || self.copying.is_some()
+            || self.committing.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(conn) = self.conn.as_ref().map(Arc::clone) else {
+            return Ok(None);
+        };
+        if !conn.get_auto_commit() {
+            return Ok(None);
+        }
+        let cur_schema_version = self.sync_coalesce_cache(&conn);
+
+        let plan = {
+            let Some(batch) = self.fused.as_ref() else {
+                return Ok(None);
+            };
+            if batch.rows.len() != 1
+                || batch.bound.is_some()
+                || batch.plan.schema_version != cur_schema_version
+            {
+                return Ok(None);
+            }
+            Rc::clone(&batch.plan)
+        };
+
+        let fk_enabled = conn.foreign_keys_enabled();
+        let cache_hit = self.coalesce_cache.extended.as_ref().is_some_and(|cached| {
+            cached.staging.schema_version == cur_schema_version
+                && cached.key.foreign_keys_enabled == fk_enabled
+                && cached.plan.upgrade().is_some_and(|p| Rc::ptr_eq(&p, &plan))
+        });
+
+        if !cache_hit {
+            if plan
+                .cells
+                .iter()
+                .any(|(type_oid, _)| is_guc_sensitive_type(*type_oid))
+            {
+                return Ok(None);
+            }
+            let Some(public_ns) = self.coalesce_cache.public_ns else {
+                return Ok(None);
+            };
+            let resolved = self
+                .path
+                .namespaces(amphora_pg_catalog::Kind::Relation)
+                .find_map(|ns| self.catalog.relation(ns, &plan.table).map(|oid| (ns, oid)));
+            let Some((ns_oid, relation_oid)) = resolved else {
+                return Ok(None);
+            };
+            if ns_oid != public_ns {
+                return Ok(None);
+            }
+            let Some(staging) = check_table_eligibility(&conn, &plan.table, &plan.columns) else {
+                return Ok(None);
+            };
+            if staging.schema_version != cur_schema_version {
+                return Ok(None);
+            }
+            let key = build_wave_key(
+                ns_oid,
+                relation_oid,
+                plan.table.clone(),
+                plan.columns.clone(),
+                staging.schema_version,
+                WaveSession {
+                    effective_role: &self.role,
+                    search_path: self.path.fetch(true),
+                    foreign_keys_enabled: fk_enabled,
+                },
+            );
+            self.coalesce_cache.extended = Some(CachedExtendedCoalesce {
+                plan: Rc::downgrade(&plan),
+                key,
+                staging,
+            });
+        }
+
+        let Some(mut batch) = self.fused.take() else {
+            return Ok(None);
+        };
+        let Some(FusedRow { values, portal }) = batch.rows.pop() else {
+            self.fused = Some(batch);
+            return Ok(None);
+        };
+        // Release the session-side `Use::Sessions` staging charge before taking `Use::Queues` so
+        // tight memory budgets never double-charge a queued row.
+        batch.held.clear();
+        batch.bytes = 0;
+        batch.charged = 0;
+
+        let submitted = match (&self.coalescer, &self.coalesce_cache.extended) {
+            (Some(coalescer), Some(cached)) => {
+                coalescer.submit(&cached.key, values, cached.staging)
+            }
+            _ => {
+                batch.rows.push(FusedRow { values, portal });
+                self.fused = Some(batch);
+                return Ok(None);
+            }
+        };
+        match submitted {
+            Ok(ticket) => {
+                self.committing = Some(Box::new(Committing {
+                    state: CommitState::Coalesced(ticket),
+                    then: AfterCommit::CoalesceSync {
+                        batch: Box::new(batch),
+                        row_portal: portal,
+                    },
+                }));
+                Ok(Some(Flow::Committing))
+            }
+            Err(error) => {
+                drop(portal);
+                drop(batch);
+                wire::message(out, b'2', |_| {})?;
+                self.refused(&error, out)?;
+                Ok(Some(Flow::Done))
+            }
+        }
+    }
+
+    fn finish_coalesced_outcome(
+        &mut self,
+        then: AfterCommit,
+        outcome: CoalesceOutcome,
+        charge: Option<Charge>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        match outcome {
+            CoalesceOutcome::Committed(rows) => {
+                drop(charge);
+                self.settings.commit();
+                self.end();
+                match then {
+                    AfterCommit::CoalesceQuery { .. } => {
+                        complete(out, &format!("INSERT 0 {rows}"))?;
+                        Ok(Flow::Done)
+                    }
+                    AfterCommit::CoalesceSync { batch, row_portal } => {
+                        drop(row_portal);
+                        drop(batch);
+                        wire::message(out, b'2', |_| {})?;
+                        complete(out, &format!("INSERT 0 {rows}"))?;
+                        Ok(Flow::Done)
+                    }
+                    other => self.succeed_commit(other, out),
+                }
+            }
+            CoalesceOutcome::RowError(error) => {
+                drop(charge);
+                self.end();
+                match then {
+                    AfterCommit::CoalesceQuery { .. } => {
+                        wire::error_response(out, &error)?;
+                        Ok(Flow::Done)
+                    }
+                    AfterCommit::CoalesceSync { batch, row_portal } => {
+                        drop(row_portal);
+                        drop(batch);
+                        wire::message(out, b'2', |_| {})?;
+                        wire::error_response(out, &error)?;
+                        Ok(Flow::Done)
+                    }
+                    other => self.fail_commit(other, error, out),
+                }
+            }
+            CoalesceOutcome::CommitError(error) => {
+                drop(charge);
+                self.end();
+                match then {
+                    AfterCommit::CoalesceQuery { .. } => {
+                        wire::error_response(out, &error)?;
+                        Ok(Flow::Done)
+                    }
+                    AfterCommit::CoalesceSync { batch, row_portal } => {
+                        drop(row_portal);
+                        drop(batch);
+                        wire::message(out, b'2', |_| {})?;
+                        complete(out, "INSERT 0 1")?;
+                        wire::error_response(out, &error)?;
+                        Ok(Flow::Done)
+                    }
+                    other => self.fail_commit(other, error, out),
+                }
+            }
+            CoalesceOutcome::Fallback(values) => match then {
+                AfterCommit::CoalesceQuery { query } => {
+                    drop(values);
+                    drop(charge);
+                    let flow = self.run_query(query, None, out)?;
+                    self.launch_commit(flow, out)
+                }
+                AfterCommit::CoalesceSync {
+                    mut batch,
+                    row_portal,
+                } => {
+                    batch.rows.push(FusedRow {
+                        values,
+                        portal: row_portal,
+                    });
+                    if let Some(charge) = charge {
+                        batch.held.push(charge);
+                    }
+                    self.fused = Some(*batch);
+                    let flow = match self.flush_fused(out)? {
+                        FlushOutcome::Done => self.finish_sync(out)?,
+                        FlushOutcome::Refused => Flow::Done,
+                        FlushOutcome::Fatal => Flow::Fatal,
+                        FlushOutcome::Waiting {
+                            holder,
+                            replay,
+                            running,
+                        } => self.suspend_fused(
+                            holder,
+                            replay,
+                            running,
+                            Ok(DeferredBarrier::Sync),
+                            out,
+                        )?,
+                    };
+                    self.launch_commit(flow, out)
+                }
+                other => {
+                    drop(values);
+                    drop(charge);
+                    self.fail_commit(other, internal("unexpected coalesced fallback"), out)
+                }
+            },
+            CoalesceOutcome::WorkerUnwound => {
+                drop(charge);
+                self.retire();
+                wire::error_response(out, &retired_connection_error())?;
+                Ok(Flow::Fatal)
+            }
+            CoalesceOutcome::NoWorker(reason) => {
+                drop(charge);
+                let error = PgError::error(SqlState::OUT_OF_MEMORY, reason);
+                self.fail_commit(then, error, out)
+            }
+        }
     }
 
     fn finish_sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
@@ -2885,14 +3453,24 @@ impl Drop for Executor {
             // While a commit is in flight on a worker thread, the worker owns `conn` until its
             // commit (and rollback on error) completes; dropping `committing` marks the slot
             // `Abandoned` so the worker drops its `Arc<Connection>` cleanly without waking.
-            let was_in_flight = matches!(committing.state, CommitState::InFlight(_));
-            drop(committing);
-            if was_in_flight {
-                self.block = Block::None;
-                self.portals.clear();
-                self.fresh.clear();
-                self.settings.rollback();
-                return;
+            match committing.state {
+                CommitState::InFlight(_) => {
+                    drop(committing);
+                    self.block = Block::None;
+                    self.portals.clear();
+                    self.fresh.clear();
+                    self.settings.rollback();
+                    return;
+                }
+                CommitState::Coalesced(ticket) => {
+                    if let Some(coalescer) = &self.coalescer {
+                        coalescer.abandon(ticket);
+                    }
+                    drop(committing);
+                }
+                CommitState::Queued => {
+                    drop(committing);
+                }
             }
         }
         self.stop_waiting();
@@ -3065,6 +3643,9 @@ impl Statements for Executor {
         if self.conn.is_none() {
             wire::error_response(out, &retired_connection_error())?;
             return Ok(Flow::Fatal);
+        }
+        if let Some(flow) = self.try_coalesce_extended_sync(out)? {
+            return Ok(flow);
         }
         match self.flush_fused(out)? {
             FlushOutcome::Done => self.finish_sync(out),
@@ -3244,6 +3825,10 @@ impl Statements for Executor {
         };
         match &mut committing.state {
             CommitState::InFlight(pending) => pending.poll(cx),
+            CommitState::Coalesced(ticket) => match &self.coalescer {
+                Some(coalescer) => coalescer.poll(*ticket, cx),
+                None => Poll::Ready(()),
+            },
             CommitState::Queued => Poll::Ready(()),
         }
     }
@@ -3256,6 +3841,28 @@ impl Statements for Executor {
         let Some(mut committing) = self.committing.take() else {
             return Ok(Flow::Done);
         };
+        if let CommitState::Coalesced(ticket) = committing.state {
+            let polled = match &self.coalescer {
+                Some(coalescer) => coalescer.try_take(ticket),
+                None => {
+                    return self.fail_commit(
+                        committing.then,
+                        internal("coalesced commit finished without coalescer"),
+                        out,
+                    );
+                }
+            };
+            return match polled {
+                Poll::Pending => {
+                    self.committing = Some(committing);
+                    Ok(Flow::Committing)
+                }
+                Poll::Ready(Ok((outcome, charge))) => {
+                    self.finish_coalesced_outcome(committing.then, outcome, charge, out)
+                }
+                Poll::Ready(Err(error)) => self.fail_commit(committing.then, error, out),
+            };
+        }
         let outcome = match &mut committing.state {
             CommitState::InFlight(pending) => match pending.try_take() {
                 Poll::Pending => {
@@ -3271,6 +3878,13 @@ impl Statements for Executor {
                     Err(error) => return self.fail_commit(committing.then, error, out),
                 };
                 Ok(CommitOutcome::Completed(result))
+            }
+            CommitState::Coalesced(_) => {
+                return self.fail_commit(
+                    committing.then,
+                    internal("coalesced commit state handled earlier"),
+                    out,
+                );
             }
         };
         let flow = match outcome {
