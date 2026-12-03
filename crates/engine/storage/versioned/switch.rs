@@ -126,6 +126,9 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
     // Tree 1 is `sqlite_schema`: a writer begun before its newest change is refused at commit
     // (lane g7s2-17, `AC-NS.2.1`).
     db.v.keep_catalog(1);
+    // Online demand-driven redo lane adaptation: starts at `active_lanes = 1` with zero open-time
+    // probes (`docs/design/engine.md §16.2`).
+    db.enable_adaptive_lanes();
     Ok(Arc::new(Storage {
         db,
         orders: Mutex::new(recovered.into_inner()),
@@ -178,6 +181,21 @@ impl Storage {
     /// The versioned database under it.
     pub(crate) fn db(&self) -> &Arc<VDatabase> {
         &self.db
+    }
+
+    /// Current steady-state active redo lane width (`docs/design/engine.md §16.2`).
+    pub fn active_lanes(&self) -> usize {
+        self.db.active_lanes()
+    }
+
+    /// Current active redo routing width (`1..=lane_count()`).
+    pub fn routing_lanes(&self) -> usize {
+        self.db.routing_lanes()
+    }
+
+    /// Snapshot of online redo lane-adaptation state and counters.
+    pub fn adaptation_stats(&self) -> super::redo::AdaptationStats {
+        self.db.adaptation_stats()
     }
 
     /// What it holds in memory now, by use.

@@ -30,14 +30,15 @@
 use super::blink::{Comparator, Descender};
 use super::columns::Feed;
 use super::disk::{Disk, File};
+use super::memory::{self, ReclaimGuard, Source};
 use super::overflow;
 use super::page::PAGE_SIZE;
 use super::pool::{Pool, Room};
-use super::redo::{self, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
-use super::version::{Locked, RedoBuf, Savepoint, Snapshot, Ts, Txn, Versioned};
+use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
+use super::version::{Budget, Locked, RedoBuf, Savepoint, Snapshot, Ts, Txn, Versioned};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::sync::{Arc, Mutex, RwLock};
+use crate::sync::{Arc, Mutex, RwLock, Weak};
 use crate::Result;
 use std::collections::HashMap;
 
@@ -413,11 +414,276 @@ impl Journal {
     }
 }
 
+/// Backing budget for off-lock `MAGIC_V2` LZ4 compression scratch buffers
+/// (`docs/design/engine.md §16.1`).
+enum ScratchBudget {
+    Shared(Arc<dyn Source>),
+    Local,
+}
+
+/// Budget-charged, reclaim-registered reusable pool of LZ4 compression scratch buffers
+/// (`docs/design/engine.md §16.1`, `CLAUDE.md §2`). Borrowed by lifetime on the hot commit path
+/// (`Lz4ScratchGuard<'a>`): zero `Arc` refcount churn and zero steady-state reallocations.
+struct Lz4ScratchInner {
+    budget: ScratchBudget,
+    max_cached: usize,
+    charged: AtomicU64,
+    cached: Mutex<Vec<Vec<u8>>>,
+    _reclaim: Option<ReclaimGuard>,
+}
+
+impl Lz4ScratchInner {
+    fn new(source: Option<Arc<dyn Source>>, max_cached: usize) -> Arc<Self> {
+        match source {
+            Some(source) => Arc::new_cyclic(|weak: &Weak<Self>| {
+                let weak = weak.clone();
+                let guard = memory::register_reclaimer(Arc::new(move || {
+                    weak.upgrade().map_or(0, |pool| pool.reclaim_idle())
+                }));
+                Self {
+                    budget: ScratchBudget::Shared(source),
+                    max_cached,
+                    charged: AtomicU64::new(0),
+                    cached: Mutex::new(Vec::new()),
+                    _reclaim: Some(guard),
+                }
+            }),
+            None => Arc::new(Self {
+                budget: ScratchBudget::Local,
+                max_cached,
+                charged: AtomicU64::new(0),
+                cached: Mutex::new(Vec::new()),
+                _reclaim: None,
+            }),
+        }
+    }
+
+    fn charged_bytes(&self) -> u64 {
+        self.charged.load(Ordering::Acquire)
+    }
+
+    fn try_reserve(&self, bytes: u64, local_budget: &Budget) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        match &self.budget {
+            ScratchBudget::Shared(source) => {
+                match source.take("a redo record's compression buffer", bytes) {
+                    Ok(()) => {
+                        self.charged.fetch_add(bytes, Ordering::AcqRel);
+                        true
+                    }
+                    Err(LimboError::MemoryBudget(_)) => {
+                        if !source.reclaims_on_refusal()
+                            && memory::reclaim_idle_credits() > 0
+                            && source
+                                .take("a redo record's compression buffer", bytes)
+                                .is_ok()
+                        {
+                            self.charged.fetch_add(bytes, Ordering::AcqRel);
+                            return true;
+                        }
+                        false
+                    }
+                    Err(_) => false,
+                }
+            }
+            ScratchBudget::Local => {
+                let try_take = || {
+                    let avail = local_budget.limit().saturating_sub(local_budget.held());
+                    self.charged
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                            cur.checked_add(bytes).filter(|&after| after <= avail)
+                        })
+                        .is_ok()
+                };
+                if try_take() {
+                    return true;
+                }
+                if self.reclaim_idle() > 0 {
+                    return try_take();
+                }
+                false
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self
+            .charged
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
+        if let ScratchBudget::Shared(source) = &self.budget {
+            source.give(bytes);
+        }
+    }
+
+    /// Frees every cached idle buffer BEFORE refunding its exact capacity (`engine.md §16.4`).
+    fn reclaim_idle(&self) -> u64 {
+        let bufs = std::mem::take(&mut *self.cached.lock());
+        if bufs.is_empty() {
+            return 0;
+        }
+        let freed = bufs.iter().fold(0u64, |acc, b| {
+            acc.saturating_add(u64::try_from(b.capacity()).unwrap_or(u64::MAX))
+        });
+        drop(bufs);
+        self.release(freed);
+        freed
+    }
+
+    fn return_or_drop(&self, mut buf: Vec<u8>, charged: u64, needed_cap: usize) {
+        buf.clear();
+        let cap = buf.capacity();
+        if cap > 0
+            && cap <= needed_cap.saturating_mul(4)
+            && !memory::has_waiters()
+            && self.max_cached > 0
+        {
+            let mut cached = self.cached.lock();
+            if cached.len() < self.max_cached {
+                cached.push(buf);
+                return;
+            }
+        }
+        drop(buf);
+        self.release(charged);
+    }
+
+    /// Compresses `raw` off-lock with `lz4_flex::block::compress_into` strictly inside the memory
+    /// budget, emitting `FLAG_LZ4` iff `compressed_len < raw.len()`, and falling back cleanly to
+    /// `FLAG_RAW` with zero commit refusal on `MemoryBudget` (`docs/design/engine.md §16.1`).
+    fn prepare_frame<'a>(
+        &'a self,
+        raw: &[u8],
+        op_count: u32,
+        local_budget: &Budget,
+    ) -> Result<(PreparedFrame, Option<Lz4ScratchGuard<'a>>)> {
+        if raw.is_empty() || op_count == 0 {
+            return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
+        }
+        let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
+        let table_bytes = redo::lz4_table_bytes(raw.len());
+        let Ok(table_u64) = u64::try_from(table_bytes) else {
+            return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
+        };
+
+        let mut buf = self.cached.lock().pop().unwrap_or_default();
+        let old_cap = buf.capacity();
+        let old_cap_u64 = u64::try_from(old_cap).unwrap_or(u64::MAX);
+        let grow_delta = max_out.saturating_sub(old_cap);
+        let Some(need) = u64::try_from(grow_delta)
+            .ok()
+            .and_then(|g| g.checked_add(table_u64))
+        else {
+            drop(buf);
+            self.release(old_cap_u64);
+            return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
+        };
+
+        if !self.try_reserve(need, local_budget) {
+            drop(buf);
+            self.release(old_cap_u64);
+            return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
+        }
+
+        let buf_charged = if max_out > old_cap {
+            buf.clear();
+            let expected_cap = old_cap.saturating_add(grow_delta);
+            let expected_u64 = u64::try_from(expected_cap).unwrap_or(u64::MAX);
+            if buf.try_reserve_exact(max_out).is_err() {
+                drop(buf);
+                self.release(expected_u64.saturating_add(table_u64));
+                return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
+            }
+            let actual_cap = buf.capacity();
+            if actual_cap > expected_cap {
+                let surplus_u64 =
+                    u64::try_from(actual_cap.saturating_sub(expected_cap)).unwrap_or(u64::MAX);
+                if !self.try_reserve(surplus_u64, local_budget) {
+                    drop(buf);
+                    self.release(expected_u64.saturating_add(table_u64));
+                    return Ok((PreparedFrame::prepare_raw(raw, op_count)?, None));
+                }
+                u64::try_from(actual_cap).unwrap_or(u64::MAX)
+            } else {
+                expected_u64
+            }
+        } else {
+            old_cap_u64
+        };
+
+        buf.resize(max_out, 0);
+        let compressed = lz4_flex::block::compress_into(raw, &mut buf);
+        // `compress_into` has dropped its internal hash table; refund it immediately.
+        self.release(table_u64);
+
+        match compressed {
+            Ok(n) if n > 0 && n < raw.len() => {
+                buf.truncate(n);
+                match PreparedFrame::prepare_lz4(raw.len(), &buf, op_count) {
+                    Ok(frame) => Ok((
+                        frame,
+                        Some(Lz4ScratchGuard {
+                            pool: self,
+                            buf,
+                            charged: buf_charged,
+                            needed_cap: max_out,
+                        }),
+                    )),
+                    Err(_) => {
+                        self.return_or_drop(buf, buf_charged, max_out);
+                        Ok((PreparedFrame::prepare_raw(raw, op_count)?, None))
+                    }
+                }
+            }
+            _ => {
+                self.return_or_drop(buf, buf_charged, max_out);
+                Ok((PreparedFrame::prepare_raw(raw, op_count)?, None))
+            }
+        }
+    }
+}
+
+impl Drop for Lz4ScratchInner {
+    fn drop(&mut self) {
+        self.reclaim_idle();
+    }
+}
+
+/// Lifetime-borrowed RAII guard owning one compressed `MAGIC_V2` payload buffer (`engine.md §16.1`).
+/// Frees/returns `buf` BEFORE refunding its exact capacity on drop.
+struct Lz4ScratchGuard<'a> {
+    pool: &'a Lz4ScratchInner,
+    buf: Vec<u8>,
+    charged: u64,
+    needed_cap: usize,
+}
+
+impl Lz4ScratchGuard<'_> {
+    fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for Lz4ScratchGuard<'_> {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        self.pool.return_or_drop(buf, self.charged, self.needed_cap);
+    }
+}
+
 /// A versioned database on a disk.
 pub struct Database {
     disk: Arc<dyn Disk>,
     pub v: Versioned,
     redo: Redo,
+    /// Budget-charged reusable LZ4 scratch pool (`docs/design/engine.md §16.1`).
+    lz4_scratch: Arc<Lz4ScratchInner>,
     /// Row changes hold it shared for their page changes; a checkpoint holds it exclusive to take
     /// its timestamp and copy.
     gate: RwLock<()>,
@@ -619,10 +885,13 @@ impl Database {
         // and [`Redo::new`] counts what each holds, for the next checkpoints to cut
         // ([`Redo::switch`]).
         let turn = usize::from(!stamp.seq.is_multiple_of(2));
+        let redo = Redo::new(replay.ends, turn, stamp.ts, replay.newest)?;
+        let lz4_scratch = Lz4ScratchInner::new(v.pool.source(), redo.lane_count());
         Ok(Self {
             disk,
             v,
-            redo: Redo::new(replay.ends, turn, stamp.ts, replay.newest)?,
+            redo,
+            lz4_scratch,
             gate: RwLock::new(()),
             last: Mutex::new(stamp.seq),
             columns: RwLock::new(Vec::new()),
@@ -746,10 +1015,13 @@ impl Database {
         })?;
         Journal::apply(&*disk, &stamp, &pages)?;
         v.pool.settle(epoch, allocated)?;
+        let redo = Redo::new(ends, 0, 0, 0)?;
+        let lz4_scratch = Lz4ScratchInner::new(v.pool.source(), redo.lane_count());
         Ok(Self {
             disk,
             v,
-            redo: Redo::new(ends, 0, 0, 0)?,
+            redo,
+            lz4_scratch,
             gate: RwLock::new(()),
             last: Mutex::new(0),
             columns: RwLock::new(Vec::new()),
@@ -830,7 +1102,12 @@ impl Database {
             .try_reserve_exact(op_len)
             .map_err(|_| LimboError::OutOfMemory)?;
         redo::encode_op_into(&mut ops_stream, &op)?;
-        let frame = PreparedFrame::prepare_raw(&ops_stream, 1)?;
+        let (frame, compressed) =
+            self.lz4_scratch
+                .prepare_frame(&ops_stream, 1, self.v.clock.budget())?;
+        let payload = compressed
+            .as_ref()
+            .map_or(ops_stream.as_slice(), Lz4ScratchGuard::as_slice);
         let txn = self.v.clock.begin()?;
         let mut lane = self.redo.route_lane(0);
         let ts = self.v.commit_logged(
@@ -840,10 +1117,11 @@ impl Database {
             |ts, _, ()| {
                 let routed = self.redo.route_lane(ts);
                 lane = routed;
-                let ready = self.redo.ready_framed(routed, ts, &frame, &ops_stream)?;
+                let ready = self.redo.ready_framed(routed, ts, &frame, payload)?;
                 self.redo.push_framed(ready)
             },
         )?;
+        drop(compressed);
         self.redo.sync(&*self.disk, lane, ts)
     }
 
@@ -1121,6 +1399,42 @@ impl Database {
         self.redo.set_routing_lanes(width)
     }
 
+    /// Enables zero-constant online demand-driven redo lane adaptation starting at
+    /// `active_lanes = 1` with zero open-time probes (`docs/design/engine.md §16.2`).
+    pub fn enable_adaptive_lanes(&self) {
+        self.redo.enable_adaptive_lanes();
+    }
+
+    /// Deterministic seeded variant of [`Database::enable_adaptive_lanes`].
+    pub fn enable_adaptive_lanes_with_seed(&self, seed: u64) {
+        self.redo.enable_adaptive_lanes_with_seed(seed);
+    }
+
+    /// Deterministic seeded + virtual-clock variant of [`Database::enable_adaptive_lanes`].
+    pub fn enable_adaptive_lanes_with_clock(
+        &self,
+        seed: u64,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) {
+        self.redo.enable_adaptive_lanes_with_clock(seed, clock);
+    }
+
+    /// Current steady-state active lane width (`active_lanes` when adaptation is enabled, else
+    /// [`Database::routing_lanes`]).
+    pub fn active_lanes(&self) -> usize {
+        self.redo.active_lanes()
+    }
+
+    /// Snapshot of online lane-adaptation state and counters.
+    pub fn adaptation_stats(&self) -> AdaptationStats {
+        self.redo.adaptation_stats()
+    }
+
+    /// Bytes currently charged for LZ4 compression scratch buffers.
+    pub fn lz4_scratch_charged(&self) -> u64 {
+        self.lz4_scratch.charged_bytes()
+    }
+
     /// Exact gap-free durable commit prefix across data checkpoints and redo lanes.
     pub fn durable(&self) -> u64 {
         self.redo.durable()
@@ -1196,19 +1510,26 @@ impl Database {
                 txn,
                 d,
                 |redo| {
-                    let frame = PreparedFrame::prepare_raw(redo.as_bytes(), redo.op_count())?;
+                    let (frame, compressed) = self.lz4_scratch.prepare_frame(
+                        redo.as_bytes(),
+                        redo.op_count(),
+                        self.v.clock.budget(),
+                    )?;
                     let whole = if self.columns.read().is_empty() {
                         None
                     } else {
                         Some(self.whole_from_redo(redo)?)
                     };
-                    Ok((frame, whole))
+                    Ok((frame, compressed, whole))
                 },
-                |ts, redo, (frame, whole)| {
+                |ts, redo, (frame, compressed, whole)| {
                     let lane = fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
                     chosen_lane = lane;
                     changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
-                    let ready = self.redo.ready_framed(lane, ts, &frame, redo.as_bytes())?;
+                    let payload = compressed
+                        .as_ref()
+                        .map_or_else(|| redo.as_bytes(), Lz4ScratchGuard::as_slice);
+                    let ready = self.redo.ready_framed(lane, ts, &frame, payload)?;
                     let feeds = self.columns.read();
                     let whole = if feeds.is_empty() {
                         None
@@ -1219,6 +1540,7 @@ impl Database {
                     };
                     with()?;
                     self.redo.push_framed(ready)?;
+                    drop(compressed);
                     if let Some(whole) = whole {
                         for feed in feeds.iter() {
                             feed.offer(ts, &whole);
@@ -4030,6 +4352,21 @@ mod tests {
         assert_eq!(rows(&db), want);
     }
 
+    /// Deterministic incompressible 40-byte payload derived from `(k, fill)` so 200 rows exceed the
+    /// `8,192 B` checkpoint threshold even under `MAGIC_V2` LZ4 compression.
+    fn incompressible_row_val(k: u16, fill: u8) -> [u8; 40] {
+        let mut val = [0u8; 40];
+        for (i, chunk) in val.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let mut seed = [0u8; 4];
+            seed[0..2].copy_from_slice(&k.to_le_bytes());
+            seed[2] = fill;
+            seed[3] = u8::try_from(i).unwrap();
+            let h = twox_hash::XxHash3_64::oneshot(&seed);
+            *chunk = h.to_le_bytes();
+        }
+        val
+    }
+
     /// W3C-2a r8, `AC-NS.2.1`, CLAUDE.md §3: a commit makes a checkpoint due whose copy of a page
     /// is refused for memory, as a pool churning past its tries refuses one. Expect: the commit
     /// acknowledged; the database still taking commits; a checkpoint after them copying what the
@@ -4044,9 +4381,9 @@ mod tests {
             db.v.pool.refuse_next_copy();
             let mut t = db.begin().unwrap();
             for k in 0..200u16 {
-                db.put(&mut d, &mut t, 0, &k.to_be_bytes(), &[7; 40])
-                    .unwrap();
-                want.insert(k.to_be_bytes().to_vec(), vec![7; 40]);
+                let val = incompressible_row_val(k, 7);
+                db.put(&mut d, &mut t, 0, &k.to_be_bytes(), &val).unwrap();
+                want.insert(k.to_be_bytes().to_vec(), val.to_vec());
             }
             db.commit(t, &mut d, db.lane(), true).unwrap();
             assert!(!db.v.pool.copy_refusal_pending(), "its checkpoint ran");
@@ -4061,8 +4398,8 @@ mod tests {
         assert_eq!(rows(&db), want);
     }
 
-    /// Commits keys `keys` (big-endian), 40 bytes of `fill` each, in one durable commit, and
-    /// records them in `want`.
+    /// Commits keys `keys` (big-endian), 40 incompressible bytes derived from `(k, fill)` each, in
+    /// one durable commit, and records them in `want`.
     fn commit_rows(
         db: &Database,
         d: &mut Descender,
@@ -4072,8 +4409,9 @@ mod tests {
     ) {
         let mut t = db.begin().unwrap();
         for k in keys {
-            db.put(d, &mut t, 0, &k.to_be_bytes(), &[fill; 40]).unwrap();
-            want.insert(k.to_be_bytes().to_vec(), vec![fill; 40]);
+            let val = incompressible_row_val(k, fill);
+            db.put(d, &mut t, 0, &k.to_be_bytes(), &val).unwrap();
+            want.insert(k.to_be_bytes().to_vec(), val.to_vec());
         }
         db.commit(t, d, db.lane(), true).unwrap();
     }

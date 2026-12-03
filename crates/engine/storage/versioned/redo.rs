@@ -32,8 +32,10 @@
 use super::disk::{Disk, File};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use crate::sync::Mutex;
+use crate::sync::{Arc, Mutex, OnceLock};
 use crate::Result;
+use smallvec::SmallVec;
+use std::time::Instant;
 
 /// Native `MAGIC_V2` redo record magic (`b"ARD2"` LE; `docs/design/engine.md §16.1`).
 pub const MAGIC_V2: u32 = 0x3244_5241;
@@ -448,21 +450,121 @@ fn decode_ops_stream(ops_stream: &[u8], op_count: usize) -> Result<Vec<Op>> {
     Ok(ops)
 }
 
-/// Decodes a payload whose `header_hash`, structural invariants, and `body_hash` have ALL passed.
-fn decode_verified_payload(hdr: &HeaderV2, payload: &[u8]) -> Result<Record> {
+/// Maximum mathematically possible LZ4 block expansion ratio (`lz4_Block_format.md`: every
+/// `0xFF` match-length extension byte adds at most 255 output bytes, and every literal or match
+/// sequence produces strictly fewer than `255 * input_bytes` output bytes).
+const LZ4_MAX_EXPANSION_RATIO: usize = 255;
+
+/// Internal hash-table heap workspace allocated transiently by `lz4_flex::block::compress_into`
+/// (`lz4_flex 0.13.1`: `HashTable4KU16` = `4096 * size_of::<u16>()` when `raw_len < u16::MAX`,
+/// else `HashTable4K` = `4096 * size_of::<u32>()`; `docs/design/engine.md §16.1`).
+pub fn lz4_table_bytes(raw_len: usize) -> usize {
+    const HASHTABLE_ENTRIES: usize = 4096;
+    if raw_len < usize::from(u16::MAX) {
+        HASHTABLE_ENTRIES.saturating_mul(size_of::<u16>())
+    } else {
+        HASHTABLE_ENTRIES.saturating_mul(size_of::<u32>())
+    }
+}
+
+/// Zero-allocation structural pre-validation of an LZ4 raw block against `expected_raw_len`
+/// (`lz4_Block_format.md`). Fails closed with `LimboError::Corrupt` before allocating
+/// `expected_raw_len` bytes on truncated, malformed, or decompression-bomb payloads.
+fn validate_lz4_block_len(payload: &[u8], expected_raw_len: usize) -> Result<()> {
+    let bad = || corrupt("redo record LZ4 payload invalid or length mismatch");
+    if payload.is_empty()
+        || expected_raw_len > payload.len().saturating_mul(LZ4_MAX_EXPANSION_RATIO)
+    {
+        return Err(bad());
+    }
+    let mut pos = 0usize;
+    let mut out_len = 0usize;
+    loop {
+        let token = *payload.get(pos).ok_or_else(bad)?;
+        pos = pos.checked_add(1).ok_or_else(bad)?;
+
+        let mut lit_len = usize::from(token.checked_shr(4).unwrap_or(0));
+        if lit_len == 15 {
+            loop {
+                let ext = *payload.get(pos).ok_or_else(bad)?;
+                pos = pos.checked_add(1).ok_or_else(bad)?;
+                lit_len = lit_len.checked_add(usize::from(ext)).ok_or_else(bad)?;
+                if ext != 255 {
+                    break;
+                }
+            }
+        }
+        let lit_end = pos.checked_add(lit_len).ok_or_else(bad)?;
+        if lit_end > payload.len() {
+            return Err(bad());
+        }
+        pos = lit_end;
+        out_len = out_len.checked_add(lit_len).ok_or_else(bad)?;
+        if out_len > expected_raw_len {
+            return Err(bad());
+        }
+        if pos == payload.len() {
+            break;
+        }
+
+        let off_end = pos.checked_add(2).ok_or_else(bad)?;
+        let off_bytes: [u8; 2] = payload
+            .get(pos..off_end)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(bad)?;
+        pos = off_end;
+        let offset = usize::from(u16::from_le_bytes(off_bytes));
+        if offset == 0 || offset > out_len {
+            return Err(bad());
+        }
+
+        let ml_nibble = token & 0x0f;
+        let mut match_len = usize::from(ml_nibble).checked_add(4).ok_or_else(bad)?;
+        if ml_nibble == 15 {
+            loop {
+                let ext = *payload.get(pos).ok_or_else(bad)?;
+                pos = pos.checked_add(1).ok_or_else(bad)?;
+                match_len = match_len.checked_add(usize::from(ext)).ok_or_else(bad)?;
+                if ext != 255 {
+                    break;
+                }
+            }
+        }
+        out_len = out_len.checked_add(match_len).ok_or_else(bad)?;
+        if out_len > expected_raw_len {
+            return Err(bad());
+        }
+    }
+    if out_len != expected_raw_len {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// Decodes a payload whose `header_hash`, structural invariants, and `body_hash` have ALL passed,
+/// reusing `scratch` across LZ4 records in a scan.
+fn decode_verified_payload(
+    hdr: &HeaderV2,
+    payload: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Result<Record> {
     let ops = match hdr.flags {
         FLAG_RAW => decode_ops_stream(payload, hdr.op_count)?,
         FLAG_LZ4 => {
-            let mut raw = Vec::new();
-            raw.try_reserve_exact(hdr.raw_len)
-                .map_err(|_| LimboError::OutOfMemory)?;
-            raw.resize(hdr.raw_len, 0);
-            let written = lz4_flex::block::decompress_into(payload, &mut raw)
+            validate_lz4_block_len(payload, hdr.raw_len)?;
+            scratch.clear();
+            if scratch.capacity() < hdr.raw_len {
+                scratch
+                    .try_reserve_exact(hdr.raw_len)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+            }
+            scratch.resize(hdr.raw_len, 0);
+            let written = lz4_flex::block::decompress_into(payload, scratch)
                 .map_err(|_| corrupt("redo record LZ4 decompression failed"))?;
             if written != hdr.raw_len {
                 return Err(corrupt("redo record LZ4 decompressed length mismatch"));
             }
-            decode_ops_stream(&raw, hdr.op_count)?
+            decode_ops_stream(scratch, hdr.op_count)?
         }
         _ => return Err(corrupt("redo header has nonzero reserved flags")),
     };
@@ -520,7 +622,8 @@ pub fn decode_sealed(bytes: &[u8]) -> Result<Record> {
     if twox_hash::XxHash3_64::oneshot(payload) != hdr.body_hash {
         return Err(corrupt("sealed redo record body checksum mismatch"));
     }
-    decode_verified_payload(&hdr, payload)
+    let mut lz4_scratch = Vec::new();
+    decode_verified_payload(&hdr, payload, &mut lz4_scratch)
 }
 
 /// The `MAGIC_V2` records of an unframed redo turn file, in order, up to the first torn tail,
@@ -531,6 +634,7 @@ pub fn decode_sealed(bytes: &[u8]) -> Result<Record> {
 /// payload decode errors after both checksums pass.
 pub fn decode_spans(bytes: &[u8]) -> Result<Vec<(Record, usize)>> {
     let mut out = Vec::new();
+    let mut lz4_scratch = Vec::new();
     let mut offset = 0usize;
 
     while let Some(rest) = bytes.get(offset..) {
@@ -600,7 +704,7 @@ pub fn decode_spans(bytes: &[u8]) -> Result<Vec<(Record, usize)>> {
         if twox_hash::XxHash3_64::oneshot(payload) != hdr.body_hash {
             break;
         }
-        let record = decode_verified_payload(&hdr, payload)?;
+        let record = decode_verified_payload(&hdr, payload, &mut lz4_scratch)?;
         out.push((record, end));
         offset = end;
     }
@@ -657,6 +761,36 @@ impl PreparedFrame {
         })
     }
 
+    /// Validates lengths and computes `body_hash` off-lock for an LZ4-compressed (`FLAG_LZ4`)
+    /// `MAGIC_V2` record (`compressed.len() < raw_len`, `docs/design/engine.md §16.1`).
+    pub fn prepare_lz4(raw_len: usize, compressed: &[u8], op_count: u32) -> Result<Self> {
+        if op_count == 0 || compressed.is_empty() || compressed.len() >= raw_len {
+            return Err(LimboError::InternalError(
+                "versioned storage: invalid LZ4 redo payload bounds".into(),
+            ));
+        }
+        let raw_len_u32 = u32::try_from(raw_len).map_err(|_| LimboError::TooBig)?;
+        let body_len_u32 = u32::try_from(compressed.len()).map_err(|_| LimboError::TooBig)?;
+        let max_ops = raw_len.checked_div(MIN_OP_BYTES).unwrap_or(0);
+        if usize::try_from(op_count).ok().is_none_or(|c| c > max_ops) {
+            return Err(LimboError::InternalError(
+                "versioned storage: redo op_count exceeds stream bytes".into(),
+            ));
+        }
+        let total = HEAD_V2
+            .checked_add(compressed.len())
+            .ok_or(LimboError::TooBig)?;
+        let _ = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
+        let body_hash = twox_hash::XxHash3_64::oneshot(compressed);
+        Ok(Self {
+            flags: FLAG_LZ4,
+            op_count,
+            raw_len: raw_len_u32,
+            body_len: body_len_u32,
+            body_hash,
+        })
+    }
+
     /// Stamps `ts` and computes the O(1) 33-byte `header_hash` under `Clock::publish`.
     pub fn stamp(&self, ts: u64) -> [u8; HEAD_V2] {
         build_header(
@@ -667,6 +801,18 @@ impl PreparedFrame {
             ts,
             self.body_hash,
         )
+    }
+
+    pub fn flags(&self) -> u8 {
+        self.flags
+    }
+
+    pub fn raw_len(&self) -> u32 {
+        self.raw_len
+    }
+
+    pub fn body_len(&self) -> u32 {
+        self.body_len
     }
 
     pub fn op_count(&self) -> u32 {
@@ -742,12 +888,959 @@ pub struct Counters {
     pub records: u64,
 }
 
+/// One-sided Bonferroni denominator for `alpha = 0.05` (`alpha / (2 * K) = 1 / (40 * K)`,
+/// matching `learned_costs.rs:221-265` and `docs/design/engine.md §16.2`).
+const ALPHA_ONE_SIDED_DENOM: u128 = 40;
+/// Maximum exact power-of-two exponent representable in `u128` (`2^127`).
+const MAX_BINOMIAL_N: u32 = u128::BITS.saturating_sub(1);
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a.checked_rem(b).unwrap_or(0);
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn ceil_log2_u128(x: u128) -> u32 {
+    match x.checked_sub(1) {
+        None | Some(0) => 0,
+        Some(m) => u128::BITS.saturating_sub(m.leading_zeros()),
+    }
+}
+
+/// Number of upward geometric doubling steps `K = max(1, ceil(log2(max_lanes)))` along the exact
+/// lane ladder `{1, 2, 4, ..., 2^(K-1), max_lanes}` (`docs/design/engine.md §16.2`).
+pub fn adaptive_doubling_steps(max_lanes: usize) -> usize {
+    if max_lanes <= 1 {
+        return 1;
+    }
+    let m = max_lanes.saturating_sub(1);
+    let bits = usize::BITS.saturating_sub(m.leading_zeros());
+    usize::try_from(bits).unwrap_or(1).max(1)
+}
+
+/// Next upward doubling step on `{1, 2, 4, ..., 2^(K-1), max_lanes}`.
+pub fn adaptive_next_step(width: usize, max_lanes: usize) -> usize {
+    width.max(1).saturating_mul(2).min(max_lanes.max(1))
+}
+
+/// Exact downward inverse along `{1, 2, 4, ..., 2^(K-1), max_lanes}` (`6 -> 4 -> 2 -> 1`,
+/// `docs/design/engine.md §16.2`).
+pub fn adaptive_prev_step(width: usize) -> usize {
+    if width <= 1 {
+        return 1;
+    }
+    let shift = usize::BITS
+        .saturating_sub(1)
+        .saturating_sub(width.saturating_sub(1).leading_zeros());
+    1usize.checked_shl(shift).unwrap_or(1)
+}
+
+/// Base combinatorial minimum horizon `N_min(K) = ceil(log2(40 * K))` (`docs/design/engine.md §16.2`).
+pub fn adaptive_min_horizon(max_lanes: usize) -> u32 {
+    let k = u128::try_from(adaptive_doubling_steps(max_lanes)).unwrap_or(1);
+    let denom = ALPHA_ONE_SIDED_DENOM.saturating_mul(k);
+    ceil_log2_u128(denom)
+}
+
+/// Upward probe fixed horizon `N = min(N_r * (r + 1), 127)` and funding gate
+/// `required_pairs = N_r * 2^r` for retry index `r = up_rejections[step]`, or `None` once
+/// saturated past `127` / `u64` precision (`docs/design/engine.md §16.2`).
+pub fn adaptive_up_horizon(max_lanes: usize, retry_index: u32) -> Option<(u32, u64)> {
+    let n_min = adaptive_min_horizon(max_lanes);
+    let n_r = n_min.checked_add(retry_index)?.checked_add(1)?;
+    if n_r > MAX_BINOMIAL_N {
+        return None;
+    }
+    let scale = 1u64.checked_shl(retry_index)?;
+    let required_pairs = u64::from(n_r).checked_mul(scale)?;
+    let horizon = n_r
+        .saturating_mul(retry_index.saturating_add(1))
+        .min(MAX_BINOMIAL_N);
+    Some((horizon, required_pairs))
+}
+
+/// Exact overflow-free `u128` one-sided conditional binomial sign test deciding
+/// `2^(-n) * sum_{k=successes}^{n} C(n, k) <= 1 / (40 * k_steps * 2^retry_shift)`
+/// (`docs/design/engine.md §16.2`).
+pub fn binomial_tail_le_alpha(n: u32, successes: u32, k_steps: usize, retry_shift: u32) -> bool {
+    if n == 0 || n > MAX_BINOMIAL_N || successes > n || n <= retry_shift || k_steps == 0 {
+        return false;
+    }
+    let exp = n.saturating_sub(retry_shift);
+    let Some(power) = 1u128.checked_shl(exp) else {
+        return false;
+    };
+    let Ok(k_u128) = u128::try_from(k_steps) else {
+        return false;
+    };
+    let Some(denom) = ALPHA_ONE_SIDED_DENOM.checked_mul(k_u128) else {
+        return false;
+    };
+    let Some(limit) = power.checked_div(denom) else {
+        return false;
+    };
+    if limit == 0 {
+        return false;
+    }
+    let mut term = 1u128;
+    let mut sum = 1u128;
+    if sum > limit {
+        return false;
+    }
+    let mut j = n;
+    while j > successes {
+        let num = u128::from(j);
+        let den = u128::from(n.saturating_sub(j).saturating_add(1));
+        let g = gcd_u128(num, den);
+        let Some(den_red) = den.checked_div(g) else {
+            return false;
+        };
+        let Some(num_red) = num.checked_div(g) else {
+            return false;
+        };
+        let Some(q) = term.checked_div(den_red) else {
+            return false;
+        };
+        let Some(next_term) = q.checked_mul(num_red) else {
+            return false;
+        };
+        term = next_term;
+        let Some(next_sum) = sum.checked_add(term) else {
+            return false;
+        };
+        sum = next_sum;
+        if sum > limit {
+            return false;
+        }
+        j = j.saturating_sub(1);
+    }
+    true
+}
+
+/// Snapshot of online lane-adaptation state (`Redo::adaptation_stats`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AdaptationStats {
+    pub enabled: bool,
+    pub active_lanes: usize,
+    pub routing_lanes: usize,
+    pub prior_epoch_waves: u64,
+    pub probes_completed: u64,
+    pub probes_aborted: u64,
+    pub promotions: u64,
+    pub collapses: u64,
+    pub up_rejections_at_current_step: u32,
+    pub in_probe: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProbeDirection {
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ArmKind {
+    Control,
+    Candidate,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ArmMetrics {
+    records: u64,
+    nanos: u128,
+}
+
+/// Exact integer rate comparison for `d_i = ln(r_cand) - ln(r_ctrl)` (zero FP rounding/NaN).
+fn compare_arm_rates(cand: ArmMetrics, ctrl: ArmMetrics) -> std::cmp::Ordering {
+    match (cand.nanos, ctrl.nanos) {
+        (0, 0) => cand.records.cmp(&ctrl.records),
+        (0, _) => {
+            if cand.records > 0 {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }
+        (_, 0) => {
+            if ctrl.records > 0 {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }
+        (c_ns, t_ns) => {
+            let lhs = u128::from(cand.records).saturating_mul(t_ns);
+            let rhs = u128::from(ctrl.records).saturating_mul(c_ns);
+            lhs.cmp(&rhs)
+        }
+    }
+}
+
+enum ProbeClock {
+    Real,
+    Virtual(Arc<dyn Fn() -> u64 + Send + Sync>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ArmStart {
+    Real(Instant),
+    Virtual(u64),
+}
+
+impl ProbeClock {
+    fn now(&self) -> ArmStart {
+        match self {
+            Self::Real => ArmStart::Real(Instant::now()),
+            Self::Virtual(f) => ArmStart::Virtual(f()),
+        }
+    }
+}
+
+impl ArmStart {
+    fn elapsed_nanos(self, clock: &ProbeClock) -> u128 {
+        match (self, clock) {
+            (Self::Real(t), ProbeClock::Real) => t.elapsed().as_nanos(),
+            (Self::Virtual(t0), ProbeClock::Virtual(f)) => u128::from(f().saturating_sub(t0)),
+            _ => 0,
+        }
+    }
+}
+
+fn random_coin_seed() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(0x5734_4332_425f_4c41);
+    h.finish()
+}
+
+fn draw_fair_coin(seed: u64, counter: &mut u64) -> bool {
+    let mut input = [0u8; 16];
+    if let Some(lo) = input.get_mut(..8) {
+        lo.copy_from_slice(&seed.to_le_bytes());
+    }
+    if let Some(hi) = input.get_mut(8..16) {
+        hi.copy_from_slice(&counter.to_le_bytes());
+    }
+    *counter = counter.wrapping_add(1);
+    (twox_hash::XxHash3_64::oneshot(&input) & 1) == 0
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveArm {
+    kind: ArmKind,
+    arm_seq: u64,
+    reserved: u64,
+    in_flight: u64,
+    done: u64,
+    records: u64,
+    start: Option<ArmStart>,
+    peak_concurrency: usize,
+}
+
+impl ActiveArm {
+    fn new(kind: ArmKind, arm_seq: u64, initial_concurrency: usize) -> Self {
+        Self {
+            kind,
+            arm_seq,
+            reserved: 0,
+            in_flight: 0,
+            done: 0,
+            records: 0,
+            start: None,
+            peak_concurrency: initial_concurrency,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProbeSpec {
+    direction: ProbeDirection,
+    w_ctrl: usize,
+    w_cand: usize,
+    w_arm: u64,
+    horizon: u32,
+    retry_index: u32,
+}
+
+struct ActiveProbe {
+    probe_id: u64,
+    spec: ProbeSpec,
+    completed_pairs: u32,
+    pos: u32,
+    neg: u32,
+    first_arm: Option<(ArmKind, ArmMetrics)>,
+    arm: ActiveArm,
+    next_pair_control_first: Option<bool>,
+}
+
+impl ActiveProbe {
+    fn start(
+        probe_id: u64,
+        spec: ProbeSpec,
+        first_control_first: bool,
+        initial_concurrency: usize,
+    ) -> Self {
+        let first_kind = if first_control_first {
+            ArmKind::Control
+        } else {
+            ArmKind::Candidate
+        };
+        Self {
+            probe_id,
+            spec,
+            completed_pairs: 0,
+            pos: 0,
+            neg: 0,
+            first_arm: None,
+            arm: ActiveArm::new(first_kind, 0, initial_concurrency),
+            next_pair_control_first: None,
+        }
+    }
+}
+
+enum Phase {
+    Steady,
+    DrainingToProbe {
+        spec: ProbeSpec,
+        first_control_first: bool,
+        last_obs: usize,
+    },
+    Probing(ActiveProbe),
+}
+
+struct ProbeState {
+    active_lanes: usize,
+    up_rejections: Vec<u32>,
+    prior_epoch_waves: u64,
+    total_in_flight: u64,
+    transition_gen: u64,
+    next_probe_id: u64,
+    coin_seed: u64,
+    coin_counter: u64,
+    phase: Phase,
+    probes_completed: u64,
+    probes_aborted: u64,
+    promotions: u64,
+    collapses: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SyncTicketKind {
+    Steady,
+    ProbeArm { probe_id: u64, arm_seq: u64 },
+}
+
+enum TicketAttempt<'a> {
+    Acquired(SyncTicket<'a>),
+    Wait(u64),
+}
+
+struct SyncTicket<'a> {
+    adaptive: &'a Adaptive,
+    routing_lanes: &'a AtomicUsize,
+    kind: SyncTicketKind,
+    completed: bool,
+}
+
+impl<'a> SyncTicket<'a> {
+    fn new(adaptive: &'a Adaptive, routing_lanes: &'a AtomicUsize, kind: SyncTicketKind) -> Self {
+        Self {
+            adaptive,
+            routing_lanes,
+            kind,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self, records: u64) {
+        self.completed = true;
+        self.adaptive
+            .on_ticket_complete(self.kind, records, self.routing_lanes);
+    }
+}
+
+impl Drop for SyncTicket<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.adaptive
+                .on_ticket_failed(self.kind, self.routing_lanes);
+        }
+    }
+}
+
+struct SyncDemandGuard<'a> {
+    adaptive: &'a Adaptive,
+}
+
+impl<'a> SyncDemandGuard<'a> {
+    fn enter(adaptive: &'a Adaptive) -> Self {
+        let now = adaptive
+            .concurrent_syncs
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        adaptive.window_peak_syncs.fetch_max(now, Ordering::AcqRel);
+        Self { adaptive }
+    }
+}
+
+impl Drop for SyncDemandGuard<'_> {
+    fn drop(&mut self) {
+        let _ =
+            self.adaptive
+                .concurrent_syncs
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    Some(n.saturating_sub(1))
+                });
+    }
+}
+
+/// Online demand-driven lane-adaptation controller (`docs/design/engine.md §16.2`).
+/// Lock order: `lane.ends -> probe` (leaf lock; `probe_cv.wait` runs strictly outside lane locks).
+#[repr(align(128))]
+struct Adaptive {
+    max_lanes: usize,
+    k_steps: usize,
+    concurrent_syncs: AtomicUsize,
+    window_peak_syncs: AtomicUsize,
+    clock: ProbeClock,
+    probe: parking_lot::Mutex<ProbeState>,
+    probe_cv: parking_lot::Condvar,
+}
+
+impl Adaptive {
+    fn new(max_lanes: usize, seed: u64, clock: ProbeClock) -> Self {
+        let k_steps = adaptive_doubling_steps(max_lanes);
+        Self {
+            max_lanes,
+            k_steps,
+            concurrent_syncs: AtomicUsize::new(0),
+            window_peak_syncs: AtomicUsize::new(0),
+            clock,
+            probe: parking_lot::Mutex::new(ProbeState {
+                active_lanes: 1,
+                up_rejections: vec![0u32; k_steps],
+                prior_epoch_waves: 0,
+                total_in_flight: 0,
+                transition_gen: 0,
+                next_probe_id: 1,
+                coin_seed: seed,
+                coin_counter: 0,
+                phase: Phase::Steady,
+                probes_completed: 0,
+                probes_aborted: 0,
+                promotions: 0,
+                collapses: 0,
+            }),
+            probe_cv: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn stats(&self, routing_lanes: usize) -> AdaptationStats {
+        let state = self.probe.lock();
+        let step = usize::try_from(state.active_lanes.trailing_zeros()).unwrap_or(0);
+        let up_rejections_at_current_step = state.up_rejections.get(step).copied().unwrap_or(0);
+        AdaptationStats {
+            enabled: true,
+            active_lanes: state.active_lanes,
+            routing_lanes,
+            prior_epoch_waves: state.prior_epoch_waves,
+            probes_completed: state.probes_completed,
+            probes_aborted: state.probes_aborted,
+            promotions: state.promotions,
+            collapses: state.collapses,
+            up_rejections_at_current_step,
+            in_probe: !matches!(state.phase, Phase::Steady),
+        }
+    }
+
+    fn active_lanes(&self) -> usize {
+        self.probe.lock().active_lanes
+    }
+
+    fn notify_poisoned(&self) {
+        let mut state = self.probe.lock();
+        state.transition_gen = state.transition_gen.wrapping_add(1);
+        self.probe_cv.notify_all();
+    }
+
+    fn wait_transition(&self, wait_gen: u64, failed: &AtomicBool) {
+        let mut state = self.probe.lock();
+        while state.transition_gen == wait_gen && !failed.load(Ordering::Acquire) {
+            self.probe_cv.wait(&mut state);
+        }
+    }
+
+    fn try_acquire_ticket<'a>(&'a self, routing_lanes: &'a AtomicUsize) -> TicketAttempt<'a> {
+        let mut state = self.probe.lock();
+        let cur = self.concurrent_syncs.load(Ordering::Acquire);
+        let peak = self.window_peak_syncs.load(Ordering::Acquire).max(cur);
+        let coin_seed = state.coin_seed;
+        let mut coin_counter = state.coin_counter;
+        let result = match &mut state.phase {
+            Phase::Steady => {
+                state.total_in_flight = state.total_in_flight.saturating_add(1);
+                TicketAttempt::Acquired(SyncTicket::new(
+                    self,
+                    routing_lanes,
+                    SyncTicketKind::Steady,
+                ))
+            }
+            Phase::DrainingToProbe { .. } => TicketAttempt::Wait(state.transition_gen),
+            Phase::Probing(probe) => {
+                if probe.arm.reserved >= probe.spec.w_arm {
+                    TicketAttempt::Wait(state.transition_gen)
+                } else {
+                    probe.arm.reserved = probe.arm.reserved.saturating_add(1);
+                    probe.arm.in_flight = probe.arm.in_flight.saturating_add(1);
+                    probe.arm.peak_concurrency = probe.arm.peak_concurrency.max(peak);
+                    if probe.arm.reserved == 1 {
+                        probe.arm.start = Some(self.clock.now());
+                    }
+                    if probe.arm.reserved == probe.spec.w_arm {
+                        let next_width = if probe.first_arm.is_none() {
+                            match probe.arm.kind {
+                                ArmKind::Control => probe.spec.w_cand,
+                                ArmKind::Candidate => probe.spec.w_ctrl,
+                            }
+                        } else if probe.completed_pairs.saturating_add(1) < probe.spec.horizon {
+                            let next_ctrl_first = draw_fair_coin(coin_seed, &mut coin_counter);
+                            probe.next_pair_control_first = Some(next_ctrl_first);
+                            if next_ctrl_first {
+                                probe.spec.w_ctrl
+                            } else {
+                                probe.spec.w_cand
+                            }
+                        } else {
+                            probe.spec.w_ctrl.min(probe.spec.w_cand)
+                        };
+                        routing_lanes.store(next_width, Ordering::Release);
+                    }
+                    let kind = SyncTicketKind::ProbeArm {
+                        probe_id: probe.probe_id,
+                        arm_seq: probe.arm.arm_seq,
+                    };
+                    state.total_in_flight = state.total_in_flight.saturating_add(1);
+                    TicketAttempt::Acquired(SyncTicket::new(self, routing_lanes, kind))
+                }
+            }
+        };
+        state.coin_counter = coin_counter;
+        result
+    }
+
+    fn finish_drain_if_ready(
+        &self,
+        state: &mut ProbeState,
+        cur: usize,
+        routing_lanes: &AtomicUsize,
+    ) {
+        if state.total_in_flight != 0 {
+            return;
+        }
+        let Phase::DrainingToProbe {
+            spec,
+            first_control_first,
+            last_obs,
+        } = state.phase
+        else {
+            return;
+        };
+        let demand_now = last_obs.max(cur);
+        match spec.direction {
+            ProbeDirection::Up if demand_now > spec.w_ctrl => {
+                let probe_id = state.next_probe_id;
+                state.next_probe_id = state.next_probe_id.wrapping_add(1);
+                let arm1_width = if first_control_first {
+                    spec.w_ctrl
+                } else {
+                    spec.w_cand
+                };
+                routing_lanes.store(arm1_width, Ordering::Release);
+                self.window_peak_syncs.store(cur, Ordering::Release);
+                state.phase =
+                    Phase::Probing(ActiveProbe::start(probe_id, spec, first_control_first, cur));
+            }
+            ProbeDirection::Down if demand_now <= 1 => {
+                state.active_lanes = 1;
+                state.prior_epoch_waves = 0;
+                state.collapses = state.collapses.saturating_add(1);
+                state.phase = Phase::Steady;
+                routing_lanes.store(1, Ordering::Release);
+            }
+            ProbeDirection::Down if demand_now <= spec.w_cand => {
+                let probe_id = state.next_probe_id;
+                state.next_probe_id = state.next_probe_id.wrapping_add(1);
+                let arm1_width = if first_control_first {
+                    spec.w_ctrl
+                } else {
+                    spec.w_cand
+                };
+                routing_lanes.store(arm1_width, Ordering::Release);
+                self.window_peak_syncs.store(cur, Ordering::Release);
+                state.phase =
+                    Phase::Probing(ActiveProbe::start(probe_id, spec, first_control_first, cur));
+            }
+            _ => {
+                // Demand vanished/returned before pair 1 began: keep `prior_epoch_waves` and
+                // `up_rejections` intact (`docs/design/engine.md §16.2`).
+                state.phase = Phase::Steady;
+                routing_lanes.store(state.active_lanes, Ordering::Release);
+            }
+        }
+        state.transition_gen = state.transition_gen.wrapping_add(1);
+        self.probe_cv.notify_all();
+    }
+
+    fn begin_probe_or_drain(
+        &self,
+        state: &mut ProbeState,
+        spec: ProbeSpec,
+        obs: usize,
+        cur: usize,
+        routing_lanes: &AtomicUsize,
+    ) {
+        let first_control_first = draw_fair_coin(state.coin_seed, &mut state.coin_counter);
+        let arm1_width = if first_control_first {
+            spec.w_ctrl
+        } else {
+            spec.w_cand
+        };
+        routing_lanes.store(arm1_width, Ordering::Release);
+        if state.total_in_flight == 0 {
+            let probe_id = state.next_probe_id;
+            state.next_probe_id = state.next_probe_id.wrapping_add(1);
+            self.window_peak_syncs.store(cur, Ordering::Release);
+            state.phase =
+                Phase::Probing(ActiveProbe::start(probe_id, spec, first_control_first, cur));
+        } else {
+            state.phase = Phase::DrainingToProbe {
+                spec,
+                first_control_first,
+                last_obs: obs,
+            };
+        }
+        state.transition_gen = state.transition_gen.wrapping_add(1);
+        self.probe_cv.notify_all();
+    }
+
+    fn funded_pairs(prior_epoch_waves: u64, w_arm: u64) -> u64 {
+        w_arm
+            .checked_mul(2)
+            .and_then(|pair_syncs| prior_epoch_waves.checked_div(pair_syncs))
+            .unwrap_or(0)
+    }
+
+    fn on_ticket_complete(&self, kind: SyncTicketKind, records: u64, routing_lanes: &AtomicUsize) {
+        let mut state = self.probe.lock();
+        state.total_in_flight = state.total_in_flight.saturating_sub(1);
+        let cur = self.concurrent_syncs.load(Ordering::Acquire);
+
+        match kind {
+            SyncTicketKind::Steady => {
+                let obs = self.window_peak_syncs.swap(cur, Ordering::AcqRel).max(cur);
+                match &mut state.phase {
+                    Phase::Steady => {
+                        if records > 0 {
+                            state.prior_epoch_waves = state.prior_epoch_waves.saturating_add(1);
+                        }
+                        let w_ctrl = state.active_lanes;
+                        if w_ctrl > 1 && obs <= 1 {
+                            state.active_lanes = 1;
+                            state.prior_epoch_waves = 0;
+                            state.collapses = state.collapses.saturating_add(1);
+                            state.transition_gen = state.transition_gen.wrapping_add(1);
+                            routing_lanes.store(1, Ordering::Release);
+                            self.probe_cv.notify_all();
+                        } else if w_ctrl < self.max_lanes && obs > w_ctrl {
+                            let w_cand = adaptive_next_step(w_ctrl, self.max_lanes);
+                            let step = usize::try_from(w_ctrl.trailing_zeros()).unwrap_or(0);
+                            let retry_index = state.up_rejections.get(step).copied().unwrap_or(0);
+                            if let (Ok(w_arm), Some((horizon, required_pairs))) = (
+                                u64::try_from(w_ctrl.max(w_cand)),
+                                adaptive_up_horizon(self.max_lanes, retry_index),
+                            ) {
+                                if Self::funded_pairs(state.prior_epoch_waves, w_arm)
+                                    >= required_pairs
+                                {
+                                    let spec = ProbeSpec {
+                                        direction: ProbeDirection::Up,
+                                        w_ctrl,
+                                        w_cand,
+                                        w_arm,
+                                        horizon,
+                                        retry_index,
+                                    };
+                                    self.begin_probe_or_drain(
+                                        &mut state,
+                                        spec,
+                                        obs,
+                                        cur,
+                                        routing_lanes,
+                                    );
+                                }
+                            }
+                        } else if w_ctrl > 1 {
+                            let w_cand = adaptive_prev_step(w_ctrl);
+                            let n_min = adaptive_min_horizon(self.max_lanes);
+                            if obs <= w_cand && n_min <= MAX_BINOMIAL_N {
+                                if let Ok(w_arm) = u64::try_from(w_ctrl.max(w_cand)) {
+                                    if Self::funded_pairs(state.prior_epoch_waves, w_arm)
+                                        >= u64::from(n_min)
+                                    {
+                                        let spec = ProbeSpec {
+                                            direction: ProbeDirection::Down,
+                                            w_ctrl,
+                                            w_cand,
+                                            w_arm,
+                                            horizon: n_min,
+                                            retry_index: 0,
+                                        };
+                                        self.begin_probe_or_drain(
+                                            &mut state,
+                                            spec,
+                                            obs,
+                                            cur,
+                                            routing_lanes,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Phase::DrainingToProbe { last_obs, .. } => {
+                        *last_obs = obs;
+                        self.finish_drain_if_ready(&mut state, cur, routing_lanes);
+                    }
+                    Phase::Probing(_) => {}
+                }
+            }
+            SyncTicketKind::ProbeArm { probe_id, arm_seq } => {
+                let peak = self.window_peak_syncs.load(Ordering::Acquire).max(cur);
+                enum ArmCloseAction {
+                    None,
+                    Abort,
+                    ImmediateCollapseToOne,
+                    AdvanceArm { next_width: usize },
+                    Finish { spec: ProbeSpec, pos: u32, neg: u32 },
+                }
+                let coin_seed = state.coin_seed;
+                let mut coin_counter = state.coin_counter;
+                let action = match &mut state.phase {
+                    Phase::Probing(probe)
+                        if probe.probe_id == probe_id && probe.arm.arm_seq == arm_seq =>
+                    {
+                        probe.arm.in_flight = probe.arm.in_flight.saturating_sub(1);
+                        probe.arm.done = probe.arm.done.saturating_add(1);
+                        probe.arm.records = probe.arm.records.saturating_add(records);
+                        probe.arm.peak_concurrency = probe.arm.peak_concurrency.max(peak);
+
+                        if probe.arm.done == probe.spec.w_arm && probe.arm.in_flight == 0 {
+                            let elapsed_nanos = probe
+                                .arm
+                                .start
+                                .map_or(0, |start| start.elapsed_nanos(&self.clock));
+                            let arm_peak = probe.arm.peak_concurrency;
+                            match probe.spec.direction {
+                                ProbeDirection::Up if arm_peak <= probe.spec.w_ctrl => {
+                                    ArmCloseAction::Abort
+                                }
+                                ProbeDirection::Down if arm_peak <= 1 => {
+                                    ArmCloseAction::ImmediateCollapseToOne
+                                }
+                                ProbeDirection::Down if arm_peak > probe.spec.w_cand => {
+                                    ArmCloseAction::Abort
+                                }
+                                _ => {
+                                    let metrics = ArmMetrics {
+                                        records: probe.arm.records,
+                                        nanos: elapsed_nanos,
+                                    };
+                                    if probe.first_arm.is_none() {
+                                        probe.first_arm = Some((probe.arm.kind, metrics));
+                                        let next_kind = match probe.arm.kind {
+                                            ArmKind::Control => ArmKind::Candidate,
+                                            ArmKind::Candidate => ArmKind::Control,
+                                        };
+                                        let next_width = match next_kind {
+                                            ArmKind::Control => probe.spec.w_ctrl,
+                                            ArmKind::Candidate => probe.spec.w_cand,
+                                        };
+                                        probe.arm = ActiveArm::new(
+                                            next_kind,
+                                            probe.arm.arm_seq.wrapping_add(1),
+                                            cur,
+                                        );
+                                        ArmCloseAction::AdvanceArm { next_width }
+                                    } else {
+                                        if let Some((first_kind, first_metrics)) =
+                                            probe.first_arm.take()
+                                        {
+                                            let (ctrl_m, cand_m) = match first_kind {
+                                                ArmKind::Control => (first_metrics, metrics),
+                                                ArmKind::Candidate => (metrics, first_metrics),
+                                            };
+                                            match compare_arm_rates(cand_m, ctrl_m) {
+                                                std::cmp::Ordering::Greater => {
+                                                    probe.pos = probe.pos.saturating_add(1);
+                                                }
+                                                std::cmp::Ordering::Less => {
+                                                    probe.neg = probe.neg.saturating_add(1);
+                                                }
+                                                std::cmp::Ordering::Equal => {}
+                                            }
+                                        }
+                                        probe.completed_pairs =
+                                            probe.completed_pairs.saturating_add(1);
+                                        if probe.completed_pairs < probe.spec.horizon {
+                                            let ctrl_first = probe
+                                                .next_pair_control_first
+                                                .take()
+                                                .unwrap_or_else(|| {
+                                                    draw_fair_coin(coin_seed, &mut coin_counter)
+                                                });
+                                            let next_kind = if ctrl_first {
+                                                ArmKind::Control
+                                            } else {
+                                                ArmKind::Candidate
+                                            };
+                                            let next_width = if ctrl_first {
+                                                probe.spec.w_ctrl
+                                            } else {
+                                                probe.spec.w_cand
+                                            };
+                                            probe.arm = ActiveArm::new(
+                                                next_kind,
+                                                probe.arm.arm_seq.wrapping_add(1),
+                                                cur,
+                                            );
+                                            ArmCloseAction::AdvanceArm { next_width }
+                                        } else {
+                                            ArmCloseAction::Finish {
+                                                spec: probe.spec,
+                                                pos: probe.pos,
+                                                neg: probe.neg,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            ArmCloseAction::None
+                        }
+                    }
+                    Phase::DrainingToProbe { .. } => {
+                        self.finish_drain_if_ready(&mut state, cur, routing_lanes);
+                        ArmCloseAction::None
+                    }
+                    _ => ArmCloseAction::None,
+                };
+                state.coin_counter = coin_counter;
+
+                match action {
+                    ArmCloseAction::None => {}
+                    ArmCloseAction::Abort => {
+                        state.probes_aborted = state.probes_aborted.saturating_add(1);
+                        state.prior_epoch_waves = 0;
+                        state.phase = Phase::Steady;
+                        routing_lanes.store(state.active_lanes, Ordering::Release);
+                        self.window_peak_syncs.store(cur, Ordering::Release);
+                        state.transition_gen = state.transition_gen.wrapping_add(1);
+                        self.probe_cv.notify_all();
+                    }
+                    ArmCloseAction::ImmediateCollapseToOne => {
+                        state.probes_aborted = state.probes_aborted.saturating_add(1);
+                        state.active_lanes = 1;
+                        state.collapses = state.collapses.saturating_add(1);
+                        state.prior_epoch_waves = 0;
+                        state.phase = Phase::Steady;
+                        routing_lanes.store(1, Ordering::Release);
+                        self.window_peak_syncs.store(cur, Ordering::Release);
+                        state.transition_gen = state.transition_gen.wrapping_add(1);
+                        self.probe_cv.notify_all();
+                    }
+                    ArmCloseAction::AdvanceArm { next_width } => {
+                        routing_lanes.store(next_width, Ordering::Release);
+                        self.window_peak_syncs.store(cur, Ordering::Release);
+                        state.transition_gen = state.transition_gen.wrapping_add(1);
+                        self.probe_cv.notify_all();
+                    }
+                    ArmCloseAction::Finish { spec, pos, neg } => {
+                        let n = pos.saturating_add(neg);
+                        match spec.direction {
+                            ProbeDirection::Up => {
+                                let retry_shift = spec.retry_index.saturating_add(1);
+                                if binomial_tail_le_alpha(n, pos, self.k_steps, retry_shift) {
+                                    state.active_lanes = spec.w_cand;
+                                    state.promotions = state.promotions.saturating_add(1);
+                                } else {
+                                    let step =
+                                        usize::try_from(spec.w_ctrl.trailing_zeros()).unwrap_or(0);
+                                    if let Some(rej) = state.up_rejections.get_mut(step) {
+                                        *rej = rej.saturating_add(1);
+                                    }
+                                }
+                            }
+                            ProbeDirection::Down => {
+                                if !binomial_tail_le_alpha(n, neg, self.k_steps, 0) {
+                                    state.active_lanes = spec.w_cand;
+                                    state.collapses = state.collapses.saturating_add(1);
+                                }
+                            }
+                        }
+                        state.probes_completed = state.probes_completed.saturating_add(1);
+                        state.prior_epoch_waves = 0;
+                        state.phase = Phase::Steady;
+                        routing_lanes.store(state.active_lanes, Ordering::Release);
+                        self.window_peak_syncs.store(cur, Ordering::Release);
+                        state.transition_gen = state.transition_gen.wrapping_add(1);
+                        self.probe_cv.notify_all();
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_ticket_failed(&self, kind: SyncTicketKind, routing_lanes: &AtomicUsize) {
+        let mut state = self.probe.lock();
+        state.total_in_flight = state.total_in_flight.saturating_sub(1);
+        if let SyncTicketKind::ProbeArm { probe_id, arm_seq } = kind {
+            if let Phase::Probing(probe) = &mut state.phase {
+                if probe.probe_id == probe_id && probe.arm.arm_seq == arm_seq {
+                    probe.arm.in_flight = probe.arm.in_flight.saturating_sub(1);
+                }
+            }
+        }
+        state.phase = Phase::Steady;
+        routing_lanes.store(state.active_lanes, Ordering::Release);
+        state.transition_gen = state.transition_gen.wrapping_add(1);
+        self.probe_cv.notify_all();
+    }
+}
+
+/// Oldest non-empty pending turn on a lane (`other` switched-from turn first, then active `turn`).
+fn oldest_non_empty_turn(pending: &Pending, current_turn: usize) -> Option<usize> {
+    let other = 1usize.saturating_sub(current_turn);
+    [other, current_turn]
+        .into_iter()
+        .find(|&t| pending.records.get(t).copied().unwrap_or(0) > 0)
+}
+
+/// Per-lane on-disk offsets and reusable flush buffer swapped O(1) with `Pending::bytes`.
+struct LaneEnds {
+    offsets: [u64; 2],
+    scratch: Vec<u8>,
+}
+
 /// A 128-byte-aligned redo lane (preventing false sharing across adjacent lane atomics on both
 /// `aarch64` and `x86_64`, `docs/design/engine.md §16.2, §16.4`).
 #[repr(align(128))]
 struct Lane {
     pending: Mutex<Pending>,
-    ends: Mutex<[u64; 2]>,
+    ends: Mutex<LaneEnds>,
     durable: AtomicU64,
     last_pushed_ts: AtomicU64,
     dirty_since_ts: AtomicU64,
@@ -785,6 +1878,8 @@ pub struct Redo {
     appended: AtomicU64,
     /// Active routing width for balanced `ts % routing_lanes` commit assignment (`1..=lanes.len()`).
     routing_lanes: AtomicUsize,
+    /// Optional online demand-driven lane-adaptation controller (`W4-C2b`, zero overhead when unset).
+    adaptive: OnceLock<Adaptive>,
     /// Lanes handed to fixed-lane writers so far, round the lanes.
     handed: AtomicUsize,
     flushes: AtomicU64,
@@ -851,7 +1946,10 @@ impl Redo {
                         first_ts: [0, 0],
                         last_ts: [0, 0],
                     }),
-                    ends: Mutex::new(e),
+                    ends: Mutex::new(LaneEnds {
+                        offsets: e,
+                        scratch: Vec::new(),
+                    }),
                     durable: AtomicU64::new(redo_durable),
                     last_pushed_ts: AtomicU64::new(redo_durable),
                     dirty_since_ts: AtomicU64::new(u64::MAX),
@@ -861,12 +1959,71 @@ impl Redo {
             checkpoint_durable: AtomicU64::new(checkpoint_durable),
             appended: AtomicU64::new(redo_durable),
             routing_lanes: AtomicUsize::new(lane_count),
+            adaptive: OnceLock::new(),
             handed: AtomicUsize::new(0),
             flushes: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
             logged: logged.map(AtomicU64::new),
             failed: AtomicBool::new(false),
         })
+    }
+
+    /// Enables zero-constant online demand-driven lane adaptation starting at `active_lanes = 1`
+    /// with zero open-time probes (`docs/design/engine.md §16.2`).
+    pub fn enable_adaptive_lanes(&self) {
+        self.enable_adaptive_inner(random_coin_seed(), ProbeClock::Real);
+    }
+
+    /// Deterministic seeded variant of [`Redo::enable_adaptive_lanes`] for repeatable testing.
+    pub fn enable_adaptive_lanes_with_seed(&self, seed: u64) {
+        self.enable_adaptive_inner(seed, ProbeClock::Real);
+    }
+
+    /// Deterministic seeded + virtual-clock variant of [`Redo::enable_adaptive_lanes`].
+    pub fn enable_adaptive_lanes_with_clock(
+        &self,
+        seed: u64,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) {
+        self.enable_adaptive_inner(seed, ProbeClock::Virtual(clock));
+    }
+
+    fn enable_adaptive_inner(&self, seed: u64, clock: ProbeClock) {
+        self.routing_lanes.store(1, Ordering::Release);
+        if self.lanes.len() > 1 {
+            let _ = self
+                .adaptive
+                .set(Adaptive::new(self.lanes.len(), seed, clock));
+        }
+    }
+
+    /// Current steady-state active lane width (`active_lanes` when adaptation is enabled, else
+    /// [`Redo::routing_lanes`]).
+    pub fn active_lanes(&self) -> usize {
+        match self.adaptive.get() {
+            Some(adaptive) => adaptive.active_lanes(),
+            None => self.routing_lanes(),
+        }
+    }
+
+    /// Snapshot of online lane-adaptation state and counters.
+    pub fn adaptation_stats(&self) -> AdaptationStats {
+        let routing = self.routing_lanes();
+        match self.adaptive.get() {
+            Some(adaptive) => adaptive.stats(routing),
+            None => AdaptationStats {
+                enabled: false,
+                active_lanes: routing,
+                routing_lanes: routing,
+                prior_epoch_waves: 0,
+                probes_completed: 0,
+                probes_aborted: 0,
+                promotions: 0,
+                collapses: 0,
+                up_rejections_at_current_step: 0,
+                in_probe: false,
+            },
+        }
     }
 
     /// Total lane slot capacity allocated for this redo log.
@@ -1052,6 +2209,7 @@ impl Redo {
     /// Makes every commit through `ts` durable, skipping clean lanes lock-free and flushing all
     /// dirty lanes holding any commit `<= ts` in parallel (`own_lane` inline when dirty).
     pub fn sync(&self, disk: &dyn Disk, lane: LaneId, ts: u64) -> Result<()> {
+        let _demand = self.adaptive.get().map(SyncDemandGuard::enter);
         self.sync_lanes(disk, Some(lane.0), ts)
     }
 
@@ -1068,7 +2226,7 @@ impl Redo {
         }
         let mut own_is_dirty = false;
         let mut first_dirty: Option<usize> = None;
-        let mut extra_dirty: Vec<usize> = Vec::new();
+        let mut extra_dirty: SmallVec<[usize; 16]> = SmallVec::new();
         for (i, lane) in self.lanes.iter().enumerate() {
             if self.is_clean_for(lane, ts) {
                 continue;
@@ -1092,10 +2250,9 @@ impl Redo {
             }
             (false, Some(only), true) => self.flush_through(disk, only, ts),
             _ => {
-                let (inline_lane, parallel_lanes): (usize, Vec<usize>) = if own_is_dirty {
-                    let mut others = Vec::with_capacity(
-                        usize::from(first_dirty.is_some()).saturating_add(extra_dirty.len()),
-                    );
+                let (inline_lane, parallel_lanes): (usize, SmallVec<[usize; 16]>) = if own_is_dirty
+                {
+                    let mut others: SmallVec<[usize; 16]> = SmallVec::new();
                     if let Some(first) = first_dirty {
                         others.push(first);
                     }
@@ -1105,8 +2262,8 @@ impl Redo {
                     (first_dirty.ok_or_else(missing)?, extra_dirty)
                 };
                 std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(parallel_lanes.len());
-                    let mut fallback = Vec::new();
+                    let mut handles: SmallVec<[_; 16]> = SmallVec::new();
+                    let mut fallback: SmallVec<[usize; 16]> = SmallVec::new();
                     for lane_idx in parallel_lanes {
                         match std::thread::Builder::new()
                             .spawn_scoped(scope, move || self.flush_through(disk, lane_idx, ts))
@@ -1148,71 +2305,116 @@ impl Redo {
     }
 
     /// Makes lane `i` durable through `ts`: nothing to do if a flush did already; else, under its
-    /// flush lock, writes and syncs what it holds pending and updates `durable` and
-    /// `dirty_since_ts`.
+    /// flush lock, writes and syncs at most one non-empty turn per `SyncTicket` using the lane's
+    /// reusable flush scratch buffer and updates `durable` and `dirty_since_ts`
+    /// (`docs/design/engine.md §16.2`).
     fn flush_through(&self, disk: &dyn Disk, i: usize, ts: u64) -> Result<()> {
         let lane = self.get(i)?;
-        if self.is_clean_for(lane, ts) {
-            return Ok(());
-        }
-        let mut ends = lane.ends.lock();
-        self.usable()?;
-        if self.is_clean_for(lane, ts) {
-            return Ok(());
-        }
-        let (bytes, records, through, turn) = {
-            let mut p = lane.pending.lock();
-            // Read under `lane.pending`: every commit of this lane through `through` is drained.
-            let drained_last = std::mem::take(&mut p.last_ts);
-            p.first_ts = [0, 0];
-            let max_drained = drained_last.iter().copied().max().unwrap_or(0);
-            let through = self.appended.load(Ordering::Acquire).max(max_drained);
-            (
-                std::mem::take(&mut p.bytes),
-                std::mem::take(&mut p.records)
-                    .iter()
-                    .fold(0u64, |a, n| a.saturating_add(*n)),
-                through,
-                self.turn.load(Ordering::Acquire),
-            )
-        };
-        // The turn switched from first: its commits are older than the other's.
-        for t in [1usize.saturating_sub(turn), turn] {
-            let chunk = bytes.get(t).map(Vec::as_slice).unwrap_or_default();
-            if chunk.is_empty() {
-                continue;
+        loop {
+            if self.is_clean_for(lane, ts) {
+                return Ok(());
             }
-            let end = ends.get(t).copied().unwrap_or(0);
-            if let Err(e) = disk.write_sync(File::Redo { lane: i, turn: t }, end, chunk) {
-                self.poison();
-                return Err(e);
+            let mut ends = lane.ends.lock();
+            self.usable()?;
+            if self.is_clean_for(lane, ts) {
+                return Ok(());
             }
-            let Ok(n) = u64::try_from(chunk.len()) else {
-                self.poison();
-                return Err(LimboError::IntegerOverflow);
+            let current_turn = self.turn.load(Ordering::Acquire);
+            let chosen_turn = {
+                let p = lane.pending.lock();
+                oldest_non_empty_turn(&p, current_turn)
             };
-            let Some(next_end) = end.checked_add(n) else {
-                self.poison();
-                return Err(LimboError::IntegerOverflow);
+            let Some(t) = chosen_turn else {
+                let d = lane.durable.load(Ordering::Acquire);
+                let mut p = lane.pending.lock();
+                let next_dirty = earliest_undurable(&mut p, d);
+                lane.dirty_since_ts.store(next_dirty, Ordering::Release);
+                return Ok(());
             };
-            if let Some(e) = ends.get_mut(t) {
-                *e = next_end;
+
+            let ticket = if let Some(adaptive) = self.adaptive.get() {
+                match adaptive.try_acquire_ticket(&self.routing_lanes) {
+                    TicketAttempt::Acquired(ticket) => Some(ticket),
+                    TicketAttempt::Wait(wait_gen) => {
+                        drop(ends);
+                        adaptive.wait_transition(wait_gen, &self.failed);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let (records, through_t) = {
+                let mut p = lane.pending.lock();
+                ends.scratch.clear();
+                if let Some(buf) = p.bytes.get_mut(t) {
+                    std::mem::swap(buf, &mut ends.scratch);
+                }
+                let records = p.records.get_mut(t).map_or(0, std::mem::take);
+                let drained_last = p.last_ts.get_mut(t).map_or(0, std::mem::take);
+                if let Some(first) = p.first_ts.get_mut(t) {
+                    *first = 0;
+                }
+                let other_t = 1usize.saturating_sub(t);
+                let other_has_records = p.records.get(other_t).copied().unwrap_or(0) > 0;
+                let through_t = if other_has_records {
+                    drained_last
+                } else {
+                    self.appended.load(Ordering::Acquire).max(drained_last)
+                };
+                (records, through_t)
+            };
+
+            let write_len = ends.scratch.len();
+            if write_len > 0 {
+                let end = ends.offsets.get(t).copied().unwrap_or(0);
+                if let Err(e) = disk.write_sync(File::Redo { lane: i, turn: t }, end, &ends.scratch)
+                {
+                    self.poison();
+                    drop(ends);
+                    drop(ticket);
+                    return Err(e);
+                }
+                let Ok(n) = u64::try_from(write_len) else {
+                    self.poison();
+                    drop(ends);
+                    drop(ticket);
+                    return Err(LimboError::IntegerOverflow);
+                };
+                let Some(next_end) = end.checked_add(n) else {
+                    self.poison();
+                    drop(ends);
+                    drop(ticket);
+                    return Err(LimboError::IntegerOverflow);
+                };
+                if let Some(e) = ends.offsets.get_mut(t) {
+                    *e = next_end;
+                }
+            }
+            if ends.scratch.capacity() > write_len.saturating_mul(4) {
+                ends.scratch = Vec::new();
+            } else {
+                ends.scratch.clear();
+            }
+            if records > 0 {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                self.flushed.fetch_add(records, Ordering::Relaxed);
+            }
+            let d = lane
+                .durable
+                .fetch_max(through_t, Ordering::AcqRel)
+                .max(through_t);
+            {
+                let mut p = lane.pending.lock();
+                let next_dirty = earliest_undurable(&mut p, d);
+                lane.dirty_since_ts.store(next_dirty, Ordering::Release);
+            }
+            drop(ends);
+            if let Some(ticket) = ticket {
+                ticket.complete(records);
             }
         }
-        if records > 0 {
-            self.flushes.fetch_add(1, Ordering::Relaxed);
-            self.flushed.fetch_add(records, Ordering::Relaxed);
-        }
-        let d = lane
-            .durable
-            .fetch_max(through, Ordering::AcqRel)
-            .max(through);
-        {
-            let mut p = lane.pending.lock();
-            let next_dirty = earliest_undurable(&mut p, d);
-            lane.dirty_since_ts.store(next_dirty, Ordering::Release);
-        }
-        Ok(())
     }
 
     /// The flushes so far and the records they carried.
@@ -1260,6 +2462,9 @@ impl Redo {
     /// Stops logging and flushing until reopened: a flush something durable depends on failed.
     pub fn poison(&self) {
         self.failed.store(true, Ordering::Release);
+        if let Some(adaptive) = self.adaptive.get() {
+            adaptive.notify_poisoned();
+        }
     }
 
     /// Cuts every lane's file of turn `turn` to nothing, with its records not yet flushed: a
@@ -1292,9 +2497,10 @@ impl Redo {
                 self.poison();
                 return Err(e);
             }
-            if let Some(e) = ends.get_mut(turn) {
+            if let Some(e) = ends.offsets.get_mut(turn) {
                 *e = 0;
             }
+            ends.scratch = Vec::new();
             let d = lane
                 .durable
                 .fetch_max(covered, Ordering::AcqRel)
