@@ -358,18 +358,20 @@ pub fn bind_and_rewrite_expr<'a>(
                     //   2. a=table,    b=column, c=struct field  (fallback)
                     //
                     // Same principle as Qualified: schema-level references always win.
+                    let reaches_aliases = resolver.qualifier_reaches_aliases(&db_name_clone);
                     let qualified_name = ast::QualifiedName {
                         db_name: Some(db_name_clone),
                         name: tbl_name_clone,
                         alias: None,
                     };
-                    let db_resolution = resolver.resolve_database_id(&qualified_name);
-
-                    if let Ok(database_id) = db_resolution.as_ref() {
+                    if let Ok(database_id) = resolver.resolve_database_id(&qualified_name) {
                         match resolve_qualified_name(
                             referenced_tables,
                             resolver,
-                            Some(*database_id),
+                            Some(SchemaQualifier {
+                                database_id,
+                                reaches_aliases,
+                            }),
                             &tbl_name_str,
                             &normalized_col_name,
                         )? {
@@ -377,7 +379,7 @@ pub fn bind_and_rewrite_expr<'a>(
                                 bind_qualified_name(
                                     expr,
                                     referenced_tables,
-                                    Some(*database_id),
+                                    Some(database_id),
                                     table_id,
                                     column,
                                 );
@@ -399,111 +401,61 @@ pub fn bind_and_rewrite_expr<'a>(
                         }
                     }
 
-                    // Try db.table.column interpretation first. If database resolves AND
-                    // the table+column exist, use that. Otherwise fall through to
-                    // table.column.field for struct/union field access.
-                    let mut resolved_as_db_table_col = false;
-                    if let Ok(database_id) = db_resolution {
-                        let table = resolver
-                            .with_schema(database_id, |schema| schema.get_table(&tbl_name_str));
-
-                        if let Some(table) = table {
-                            let col_idx = table.columns().iter().position(|c| {
-                                !c.dropped()
-                                    && c.name.as_ref().is_some_and(|name| {
-                                        name.eq_ignore_ascii_case(&normalized_col_name)
-                                    })
-                            });
-
-                            if let Some(col_idx) = col_idx {
-                                let col = table.columns().get(col_idx).unwrap();
-                                let is_rowid_alias = col.is_rowid_alias();
-                                let normalized_tbl_name = normalize_ident(&tbl_name_str);
-                                let matching_tbl = referenced_tables
-                                    .find_table_and_internal_id_by_identifier(&normalized_tbl_name);
-
-                                if let Some((tbl_id, _)) = matching_tbl {
-                                    *expr = Expr::Column {
-                                        database: Some(database_id),
-                                        table: tbl_id,
-                                        column: col_idx,
-                                        is_rowid_alias,
-                                    };
-                                    referenced_tables.mark_column_used(tbl_id, col_idx);
-                                    resolved_as_db_table_col = true;
-                                } else {
-                                    // Table exists in database but not in FROM clause
-                                    return Err(LimboError::ParseError(format!(
-                                        "table {normalized_tbl_name} is not in FROM clause — \
-                                         cross-database column references require the table to be explicitly joined"
-                                    )));
-                                }
-                            }
+                    // db.table.column failed — try table.column.field for struct/union
+                    let normalized_tbl_name = normalize_ident(&db_name_str);
+                    let normalized_col = normalize_ident(&tbl_name_str);
+                    let field_name = normalize_ident(&col_name_str);
+                    let matching_tbl = referenced_tables
+                        .find_table_and_internal_id_by_identifier(&normalized_tbl_name);
+                    if let Some((tbl_id, tbl)) = matching_tbl {
+                        let column = tbl.columns().iter().enumerate().find(|(_, c)| {
+                            !c.dropped()
+                                && c.name
+                                    .as_ref()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(&normalized_col))
+                        });
+                        if let Some((col_idx, col)) = column {
+                            let Some(type_def) = resolver
+                                .schema()
+                                .get_type_def_unchecked(&col.ty_str)
+                                .filter(|td| td.is_struct() || td.is_union())
+                            else {
+                                return Err(LimboError::ParseError(format!(
+                                    "column '{normalized_col}' is not a STRUCT or UNION type; \
+                                     cannot access field '{field_name}'"
+                                )));
+                            };
+                            *expr = make_field_access_expr(
+                                tbl_id,
+                                col_idx,
+                                col.is_rowid_alias(),
+                                &field_name,
+                                type_def,
+                            );
+                            referenced_tables.mark_column_used(tbl_id, col_idx);
+                            return Ok(WalkControl::Continue);
                         }
                     }
-                    if !resolved_as_db_table_col {
-                        // db.table.column failed — try table.column.field for struct/union
-                        let normalized_tbl_name = normalize_ident(&db_name_str);
-                        let normalized_col = normalize_ident(&tbl_name_str);
-                        let field_name = normalize_ident(&col_name_str);
-                        let matching_tbl = referenced_tables
-                            .find_table_and_internal_id_by_identifier(&normalized_tbl_name);
-                        if let Some((tbl_id, tbl)) = matching_tbl {
-                            let col_idx = tbl.columns().iter().position(|c| {
-                                !c.dropped()
-                                    && c.name
-                                        .as_ref()
-                                        .is_some_and(|n| n.eq_ignore_ascii_case(&normalized_col))
-                            });
-                            if let Some(col_idx) = col_idx {
-                                let col = &tbl.columns()[col_idx];
-                                let type_def =
-                                    resolver.schema().get_type_def_unchecked(&col.ty_str);
-                                let is_struct_or_union = type_def
-                                    .map(|td| td.is_struct() || td.is_union())
-                                    .unwrap_or(false);
-                                if is_struct_or_union {
-                                    *expr = make_field_access_expr(
-                                        tbl_id,
-                                        col_idx,
-                                        col.is_rowid_alias(),
-                                        &field_name,
-                                        type_def.unwrap(),
-                                    );
-                                    referenced_tables.mark_column_used(tbl_id, col_idx);
-                                    return Ok(WalkControl::Continue);
-                                } else {
-                                    // Column exists but is not a struct/union type
-                                    return Err(LimboError::ParseError(format!(
-                                        "column '{normalized_col}' is not a STRUCT or UNION type; \
-                                         cannot access field '{field_name}'"
-                                    )));
-                                }
-                            }
-                        }
-                        // Fallback (3): column.field.subfield for nested struct/union access
-                        // Handles:
-                        //   data.telegram.chat_id — UNION column, variant with struct type
-                        //   data.sub.a            — STRUCT column, struct-typed field, sub-field
-                        let col_name_norm = normalize_ident(&db_name_str);
-                        let mid_name = normalize_ident(&tbl_name_str);
-                        let leaf_field = normalize_ident(&col_name_str);
-                        if let Some((nested_expr, tbl_id, col_idx)) =
-                            try_resolve_nested_field_access(
-                                referenced_tables,
-                                &col_name_norm,
-                                &mid_name,
-                                &leaf_field,
-                                resolver,
-                            )?
-                        {
-                            *expr = nested_expr;
-                            referenced_tables.mark_column_used(tbl_id, col_idx);
-                        } else {
-                            return Err(LimboError::ParseError(format!(
-                                "no such column: {db_name_str}.{tbl_name_str}.{col_name_str}"
-                            )));
-                        }
+                    // Fallback (3): column.field.subfield for nested struct/union access
+                    // Handles:
+                    //   data.telegram.chat_id — UNION column, variant with struct type
+                    //   data.sub.a            — STRUCT column, struct-typed field, sub-field
+                    let col_name_norm = normalize_ident(&db_name_str);
+                    let mid_name = normalize_ident(&tbl_name_str);
+                    let leaf_field = normalize_ident(&col_name_str);
+                    if let Some((nested_expr, tbl_id, col_idx)) = try_resolve_nested_field_access(
+                        referenced_tables,
+                        &col_name_norm,
+                        &mid_name,
+                        &leaf_field,
+                        resolver,
+                    )? {
+                        *expr = nested_expr;
+                        referenced_tables.mark_column_used(tbl_id, col_idx);
+                    } else {
+                        return Err(LimboError::ParseError(format!(
+                            "no such column: {db_name_str}.{tbl_name_str}.{col_name_str}"
+                        )));
                     }
                 }
                 Expr::FunctionCallStar { name, filter_over } => {
@@ -727,11 +679,19 @@ pub(in crate::translate) fn lookup_unqualified_column(
     }
 }
 
+/// The schema qualifier of `schema.table.column`: the database it names, and whether it reaches
+/// a table through its alias ([Resolver::qualifier_reaches_aliases]).
+#[derive(Clone, Copy)]
+struct SchemaQualifier {
+    database_id: usize,
+    reaches_aliases: bool,
+}
+
 /// Search the current query first, then search the nearest outer query.
 fn resolve_qualified_name(
     table_references: &TableReferences,
     resolver: &Resolver<'_>,
-    database_id: Option<usize>,
+    qualifier: Option<SchemaQualifier>,
     table_name: &str,
     column_name: &str,
 ) -> Result<QualifiedNameMatch> {
@@ -743,13 +703,13 @@ fn resolve_qualified_name(
             &joined_table.table,
             joined_table.internal_id,
             &joined_table.identifier,
-            if database_id == Some(joined_table.database_id)
-                && matches!(joined_table.table, Table::BTree(_) | Table::Virtual(_))
-            {
-                None
-            } else {
-                database_id
-            },
+            qualifier_left(
+                resolver,
+                qualifier,
+                &joined_table.table,
+                &joined_table.identifier,
+                Some(joined_table.database_id),
+            )?,
             table_name,
             column_name,
         )?;
@@ -794,7 +754,13 @@ fn resolve_qualified_name(
             &outer_ref.table,
             outer_ref.internal_id,
             &outer_ref.identifier,
-            database_id,
+            qualifier_left(
+                resolver,
+                qualifier,
+                &outer_ref.table,
+                &outer_ref.identifier,
+                None,
+            )?,
             table_name,
             column_name,
         )?;
@@ -836,6 +802,35 @@ fn resolve_qualified_name(
     } else {
         Ok(QualifiedNameMatch::NoTable)
     }
+}
+
+/// The database qualifier still to match once one table reference is weighed against
+/// `qualifier`: none where the reference is its database's own table under a name the qualifier
+/// reaches, so its name decides; the qualifier's database otherwise, which only a parenthesized
+/// join's columns can match. `table_database_id` is the reference's database where the plan
+/// records it; an outer query's reference is the database's if the database holds its table.
+fn qualifier_left(
+    resolver: &Resolver<'_>,
+    qualifier: Option<SchemaQualifier>,
+    table: &Table,
+    identifier: &str,
+    table_database_id: Option<usize>,
+) -> Result<Option<usize>> {
+    let Some(SchemaQualifier {
+        database_id,
+        reaches_aliases,
+    }) = qualifier
+    else {
+        return Ok(None);
+    };
+    let reachable = matches!(table, Table::BTree(_) | Table::Virtual(_))
+        && (reaches_aliases || identifier.eq_ignore_ascii_case(table.get_name()));
+    let stored_there = reachable
+        && match table_database_id {
+            Some(table_database_id) => table_database_id == database_id,
+            None => resolver.holds_table(database_id, table)?,
+        };
+    Ok((!stored_there).then_some(database_id))
 }
 
 /// Whether the join that added this outer table merged the column with USING.

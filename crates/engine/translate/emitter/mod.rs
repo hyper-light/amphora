@@ -1222,23 +1222,12 @@ impl<'a> Resolver<'a> {
     pub(crate) fn resolve_database_id(&self, qualified_name: &ast::QualifiedName) -> Result<usize> {
         // Check if this is a qualified name (database.table) or unqualified
         let resolved_id = if let Some(db_name) = &qualified_name.db_name {
-            let db_name_normalized = normalize_ident(db_name.as_str());
-            match db_name_normalized.as_str() {
-                "main" => Ok(crate::MAIN_DB_ID),
-                "temp" => Ok(crate::TEMP_DB_ID),
-                _ => {
-                    // Look up attached database
-                    if let Some((idx, _attached_db)) =
-                        self.get_attached_database(&db_name_normalized)
-                    {
-                        Ok(idx)
-                    } else {
-                        Err(LimboError::InvalidArgument(format!(
-                            "no such database: {db_name_normalized}"
-                        )))
-                    }
-                }
-            }
+            self.qualifier_database_id(db_name).ok_or_else(|| {
+                LimboError::InvalidArgument(format!(
+                    "no such database: {}",
+                    normalize_ident(db_name.as_str())
+                ))
+            })
         } else {
             // Unqualified table name — when compiling a trigger subprogram,
             // resolve to the trigger's database (matching SQLite behavior).
@@ -1275,6 +1264,89 @@ impl<'a> Resolver<'a> {
         }
 
         Ok(resolved_id)
+    }
+
+    /// The database a schema qualifier names: `main`, `temp` or an attached database's name,
+    /// case-insensitively, or a PostgreSQL schema name ([Self::postgres_schema_database_id]).
+    fn qualifier_database_id(&self, db_name: &ast::Name) -> Option<usize> {
+        self.postgres_schema_database_id(db_name).or_else(|| {
+            let db_name = normalize_ident(db_name.as_str());
+            match db_name.as_str() {
+                "main" => Some(crate::MAIN_DB_ID),
+                "temp" => Some(crate::TEMP_DB_ID),
+                _ => self.get_attached_database(&db_name).map(|(idx, _)| idx),
+            }
+        })
+    }
+
+    /// The database a PostgreSQL schema name names in PostgreSQL's SQL: `public` the main one,
+    /// `pg_temp` the session's temporary one. The qualifier folds as PostgreSQL folds every
+    /// identifier, an unquoted one to lower case and a quoted one as written
+    /// (`downcase_identifier`, scansup.c), so `"PUBLIC"` is neither.
+    fn postgres_schema_database_id(&self, db_name: &ast::Name) -> Option<usize> {
+        if self.dialect.name() != "postgres" {
+            return None;
+        }
+        let spells = |schema: &str| {
+            if db_name.quoted() {
+                db_name.as_str() == schema
+            } else {
+                db_name.as_str().eq_ignore_ascii_case(schema)
+            }
+        };
+        if spells("public") {
+            Some(crate::MAIN_DB_ID)
+        } else if spells("pg_temp") {
+            Some(crate::TEMP_DB_ID)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a column qualified by `db_name` reaches a table through its alias.
+    ///
+    /// The engine's database names do, as in SQLite (`main.u.c` over `FROM t AS u`), which is
+    /// how a partial index's `main.t.c` binds through a statement's alias for `t`. A PostgreSQL
+    /// schema name qualifies only a table's own name: `refnameNamespaceItem` (parse_relation.c)
+    /// looks the relation up and `scanNameSpaceForRelid` passes over entries with an alias.
+    pub(crate) fn qualifier_reaches_aliases(&self, db_name: &ast::Name) -> bool {
+        self.postgres_schema_database_id(db_name).is_none()
+    }
+
+    /// Whether `table`, a plan's reference to a stored table, is the one `database_id` keeps
+    /// under its name.
+    ///
+    /// A reference shares its schema's table, so where a temporary table shadows a main one of
+    /// the same name and root page, only the database holding that very table answers. A
+    /// reference built from a copy, as DROP COLUMN builds one to re-read a partial index's
+    /// WHERE, is held by no database: it is `database_id`'s table if that one has its root page.
+    pub(crate) fn holds_table(&self, database_id: usize, table: &Table) -> Result<bool> {
+        let stored = |id: usize| {
+            (id != crate::TEMP_DB_ID || self.has_temp_schema)
+                .then(|| self.with_schema(id, |schema| schema.get_table(table.get_name())))
+                .flatten()
+        };
+        let is_this_table = |stored: &Table| match (stored, table) {
+            (Table::BTree(stored), Table::BTree(table)) => Arc::ptr_eq(stored, table),
+            (Table::Virtual(stored), Table::Virtual(table)) => Arc::ptr_eq(stored, table),
+            _ => false,
+        };
+        let Some(named) = stored(database_id) else {
+            return Ok(false);
+        };
+        if is_this_table(&named) {
+            return Ok(true);
+        }
+        let held_elsewhere = [crate::MAIN_DB_ID, crate::TEMP_DB_ID]
+            .into_iter()
+            .chain(self.attached_database_ids_in_search_order()?)
+            .filter(|&id| id != database_id)
+            .any(|id| stored(id).is_some_and(|other| is_this_table(&other)));
+        Ok(!held_elsewhere
+            && matches!(
+                (named.as_ref(), table),
+                (Table::BTree(named), Table::BTree(table)) if named.root_page == table.root_page
+            ))
     }
 
     // Get an attached database by alias name
