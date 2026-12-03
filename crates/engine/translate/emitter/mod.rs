@@ -1101,7 +1101,14 @@ impl<'a> Resolver<'a> {
             return Ok(crate::MAIN_DB_ID);
         }
 
-        for database_id in self.attached_database_ids_in_search_order()? {
+        let attached_in_order: Vec<usize> = self
+            .attached_databases
+            .read()
+            .indexes_in_attach_order()
+            .iter()
+            .copied()
+            .try_collect()?;
+        for database_id in attached_in_order {
             if holds(database_id) {
                 return Ok(database_id);
             }

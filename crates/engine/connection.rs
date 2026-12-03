@@ -6620,8 +6620,8 @@ impl Connection {
         }
     }
 
-    /// List all databases (main + attached) with their sequence numbers, names, and file paths
-    /// Returns a vector of tuples: (seq_number, name, file_path)
+    /// Every database (main, temp once it exists, then attached ones in the order they were
+    /// attached) as `(database index, name, file path)`.
     pub fn list_all_databases(&self) -> Vec<(usize, String, String)> {
         let mut databases = Vec::new();
 
@@ -6636,18 +6636,19 @@ impl Connection {
             databases.push((crate::TEMP_DB_ID, "temp".to_string(), String::new()));
         }
 
-        // Attached databases, each under the name ATTACH gave it, as SQLite 3.54.1 lists them.
+        // Attached databases in attachment order, each under the name ATTACH gave it, as SQLite
+        // 3.54.1 lists them.
         let attached_dbs = self.attached_databases.read();
-        for (&seq_number, entry) in attached_dbs.index_to_data.iter() {
+        for &index in attached_dbs.indexes_in_attach_order() {
+            let Some(entry) = attached_dbs.index_to_data.get(&index) else {
+                continue;
+            };
             databases.push((
-                seq_number,
+                index,
                 entry.name.clone(),
                 Self::get_canonical_path_for_database(&entry.db),
             ));
         }
-
-        // Sort by sequence number to ensure consistent ordering
-        databases.sort_by_key(|&(seq, _, _)| seq);
         databases
     }
 

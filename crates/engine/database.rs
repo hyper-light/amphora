@@ -4579,6 +4579,10 @@ pub(crate) struct DatabaseCatalog {
     pub(crate) name_to_index: HashMap<String, usize>,
     allocated: Vec<u64>,
     pub(crate) index_to_data: HashMap<usize, AttachedDatabase>,
+    /// Indexes in the order their databases were attached. An index freed by `DETACH` is
+    /// reused, so index order is not attachment order; SQLite compacts `aDb[]` on `DETACH`,
+    /// so its unqualified name search and `PRAGMA database_list` follow attachment order.
+    attach_order: Vec<usize>,
 }
 
 #[allow(unused)]
@@ -4588,7 +4592,13 @@ impl DatabaseCatalog {
             name_to_index: HashMap::default(),
             index_to_data: HashMap::default(),
             allocated: vec![3], // 0 | 1, as those are reserved for main and temp
+            attach_order: Vec::new(),
         }
+    }
+
+    /// Attached database indexes in the order the databases were attached.
+    pub(crate) fn indexes_in_attach_order(&self) -> &[usize] {
+        &self.attach_order
     }
 
     pub(crate) fn get_database_by_index(&self, index: usize) -> Option<Arc<Database>> {
@@ -4626,6 +4636,7 @@ impl DatabaseCatalog {
 
         let index = self.allocate_index();
         self.name_to_index.insert(s.to_string(), index);
+        self.attach_order.push(index);
         index
     }
 
@@ -4658,6 +4669,7 @@ impl DatabaseCatalog {
             turso_assert_greater_than_or_equal!(index, 2);
             self.deallocate_index(index);
             self.index_to_data.remove(&index);
+            self.attach_order.retain(|&attached| attached != index);
             Some(index)
         } else {
             None
