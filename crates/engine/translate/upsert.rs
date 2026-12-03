@@ -543,10 +543,19 @@ impl DoUpdateSubqueries {
                 column.clone(),
             ))
         };
+        // A name no database holds is no stored table: the planner refuses it, or reads it as a
+        // CTE of the statement around.
+        let database = |table: &ast::QualifiedName| -> Option<String> {
+            let id = resolver
+                .resolve_existing_table_database_id_qualified(table)
+                .ok()?;
+            connection.get_declared_database_name_by_index(id)
+        };
         let rows = DoUpdateRows {
             allow_excluded: !namespaces.shadows_excluded(),
             excluded: &excluded,
             target: &target,
+            database: &database,
         };
         let mut tables =
             TableReferences::new(vec![target_table], scope.outer_query_refs().to_vec());
@@ -562,11 +571,17 @@ impl DoUpdateSubqueries {
         ] {
             for expr in exprs {
                 walk_expr_mut(expr, &mut |node| {
-                    let Some(select) = subquery_of(node) else {
+                    if subquery_of(node).is_none() {
                         return Ok(WalkControl::Continue);
-                    };
+                    }
                     let mut reads_excluded = false;
-                    namespaces.rewrite_subquery(select, &rows, &mut reads_excluded)?;
+                    // The subquery, and those on the left of its IN, which are planned with it.
+                    walk_expr_mut(node, &mut |inner| {
+                        if let Some(select) = subquery_of(inner) {
+                            namespaces.rewrite_subquery(select, &rows, &mut reads_excluded)?;
+                        }
+                        Ok(WalkControl::Continue)
+                    })?;
                     let mut found = Vec::new();
                     plan_subqueries_from_row_writes(
                         program,
@@ -780,13 +795,7 @@ impl UpsertNamespaceMode {
         schema: &ast::Name,
         ns: &ast::Name,
     ) -> UpsertNamespace {
-        let pg_schema = match self.database.as_str() {
-            "main" => Some("public"),
-            "temp" => Some("pg_temp"),
-            _ => None,
-        };
-        let in_database = self.names(schema, &self.database)
-            || (self.is_postgres && pg_schema.is_some_and(|pg| self.names(schema, pg)));
+        let in_database = self.names_database(schema, &self.database);
         let names_target = if self.is_postgres {
             self.alias.is_none() && self.names(ns, &self.table)
         } else {
@@ -797,6 +806,18 @@ impl UpsertNamespaceMode {
         } else {
             UpsertNamespace::Other
         }
+    }
+
+    /// Whether `schema` names `database` (`main`, `temp` or an attached database's name), as
+    /// PostgreSQL's `public` names `main` and its `pg_temp` names `temp`.
+    fn names_database(&self, schema: &ast::Name, database: &str) -> bool {
+        let pg_schema = match database {
+            "main" => Some("public"),
+            "temp" => Some("pg_temp"),
+            _ => None,
+        };
+        self.names(schema, database)
+            || (self.is_postgres && pg_schema.is_some_and(|pg| self.names(schema, pg)))
     }
 
     /// What a column reference names, when it is qualified.
@@ -841,46 +862,128 @@ impl UpsertNamespaceMode {
             .any(|name| ns.as_str().eq_ignore_ascii_case(name))
     }
 
-    /// Whether a FROM at `scope`, or at a SELECT around it, names `ns` (in `schema`, where both
-    /// name one).
+    /// Whether a FROM at `scope`, or at a SELECT around it, names `ns` (as a table of `schema`,
+    /// where the reference gives one).
     fn in_from(
         &self,
-        scopes: &[FromScope],
+        scopes: &[Scope],
         scope: usize,
         schema: Option<&ast::Name>,
         ns: &ast::Name,
     ) -> bool {
         let mut at = Some(scope);
-        while let Some(from) = at.and_then(|index| scopes.get(index)) {
-            let names_ns = |(db, name): &(Option<ast::Name>, ast::Name)| {
-                self.same(name, ns)
-                    && match (schema, db) {
-                        (Some(schema), Some(db)) => self.same(schema, db),
-                        _ => true,
-                    }
-            };
-            if from.names.iter().any(names_ns) {
-                return true;
+        while let Some(found) = at.and_then(|index| scopes.get(index)) {
+            if let ScopeNames::From(names) = &found.names {
+                let names_ns = |table: &FromName| {
+                    self.same(&table.name, ns)
+                        && match (schema, &table.source) {
+                            (None, _) => true,
+                            (Some(schema), FromSource::Stored(database)) => {
+                                self.names_database(schema, database)
+                            }
+                            (Some(_), FromSource::SchemaLess) => false,
+                        }
+                };
+                if names.iter().any(names_ns) {
+                    return true;
+                }
             }
-            at = from.parent;
+            at = found.parent;
         }
         false
+    }
+
+    /// Whether a WITH at `scope`, or around it, defines a CTE named `name`.
+    fn names_cte(&self, scopes: &[Scope], scope: usize, name: &ast::Name) -> bool {
+        let mut at = Some(scope);
+        while let Some(found) = at.and_then(|index| scopes.get(index)) {
+            if let ScopeNames::With(ctes) = &found.names {
+                if ctes.iter().any(|cte| self.same(cte, name)) {
+                    return true;
+                }
+            }
+            at = found.parent;
+        }
+        false
+    }
+
+    /// The names `tables`, of one FROM at `around`, give what they read. A parenthesized join
+    /// gives its alias and its own tables' names; parentheses around one table give it their
+    /// alias, or none (as the planner's `replace_select_table_alias` does).
+    fn names_in_from<'t>(
+        &self,
+        tables: impl Iterator<Item = &'t ast::SelectTable>,
+        scopes: &[Scope],
+        around: usize,
+        rows: &DoUpdateRows<'_>,
+    ) -> Vec<FromName> {
+        let schema_less = |alias: &ast::As| FromName {
+            source: FromSource::SchemaLess,
+            name: alias.name().clone(),
+        };
+        let mut names = Vec::new();
+        // Each table beside the alias parentheses around it give it, where they do.
+        let mut pending: Vec<(&ast::SelectTable, Option<Option<&ast::As>>)> =
+            tables.map(|table| (table, None)).collect();
+        while let Some((table, parenthesized)) = pending.pop() {
+            match table {
+                ast::SelectTable::Table(name, alias, _) => {
+                    let alias = parenthesized.unwrap_or(alias.as_ref());
+                    let source = match alias {
+                        // PostgreSQL 19 (`refnameNamespaceItem`): an alias takes no schema.
+                        Some(_) if self.is_postgres => FromSource::SchemaLess,
+                        _ if name.db_name.is_none()
+                            && self.names_cte(scopes, around, &name.name) =>
+                        {
+                            FromSource::SchemaLess
+                        }
+                        _ => {
+                            (rows.database)(name).map_or(FromSource::SchemaLess, FromSource::Stored)
+                        }
+                    };
+                    let name = alias.map_or(&name.name, ast::As::name).clone();
+                    names.push(FromName { source, name });
+                }
+                ast::SelectTable::TableCall(name, _, alias) => {
+                    let alias = parenthesized.unwrap_or(alias.as_ref());
+                    names.push(FromName {
+                        source: FromSource::SchemaLess,
+                        name: alias.map_or(&name.name, ast::As::name).clone(),
+                    });
+                }
+                ast::SelectTable::Select { alias, .. } => {
+                    names.extend(parenthesized.unwrap_or(alias.as_ref()).map(schema_less));
+                }
+                ast::SelectTable::Sub(inner, alias) => {
+                    let alias = parenthesized.unwrap_or(alias.as_ref());
+                    if inner.joins.is_empty() {
+                        pending.push((&inner.select, Some(alias)));
+                    } else {
+                        names.extend(alias.map(schema_less));
+                        pending.extend(from_tables(inner).map(|table| (table, None)));
+                    }
+                }
+            }
+        }
+        names
     }
 
     /// Puts `excluded`'s registers in the place of `excluded.*` within a DO UPDATE's subquery,
     /// and [`TARGET_IN_SUBQUERY`] in the place of the target's name, but where a FROM in scope
     /// names a table so. As SQLite 3.54.1 and PostgreSQL 19 do, a qualifier names the table of
-    /// the innermost SELECT whose own FROM names it; a CTE's body and a derived table that is not
-    /// LATERAL see the SELECTs around theirs, never their siblings' FROM.
+    /// the innermost SELECT whose own FROM names it; a CTE's body, a parenthesized join and a
+    /// derived table see the SELECTs around theirs, never their siblings' FROM, but a LATERAL
+    /// derived table, which sees the tables before it. LIMIT and OFFSET are left as written:
+    /// SQLite 3.54.1 resolves them with no name in scope, not even within their subqueries.
     fn rewrite_subquery(
         &self,
         select: &mut ast::Select,
         rows: &DoUpdateRows<'_>,
         found: &mut bool,
     ) -> crate::Result<()> {
-        let mut scopes = vec![FromScope {
+        let mut scopes = vec![Scope {
             parent: None,
-            names: Vec::new(),
+            names: ScopeNames::From(Vec::new()),
         }];
         let mut stack = vec![(ScopeNode::Select(select), 0)];
         while let Some((node, scope)) = stack.pop() {
@@ -889,46 +992,64 @@ impl UpsertNamespaceMode {
                     with,
                     body,
                     order_by,
-                    limit,
+                    limit: _,
                 }) => {
-                    for cte in with.iter_mut().flat_map(|with| with.ctes.iter_mut()) {
-                        stack.push((ScopeNode::Select(&mut cte.select), scope));
-                    }
+                    let scope = match with {
+                        Some(with) => {
+                            let with_scope = scopes.len();
+                            scopes.push(Scope {
+                                parent: Some(scope),
+                                names: ScopeNames::With(
+                                    with.ctes.iter().map(|cte| cte.tbl_name.clone()).collect(),
+                                ),
+                            });
+                            for cte in &mut with.ctes {
+                                stack.push((ScopeNode::Select(&mut cte.select), with_scope));
+                            }
+                            with_scope
+                        }
+                        None => scope,
+                    };
                     let ast::SelectBody {
                         select: first,
                         compounds,
                     } = body;
                     let compound = !compounds.is_empty();
-                    let first = push_arm(first, scope, &mut scopes, &mut stack);
+                    let first = self.push_arm(first, scope, &mut scopes, &mut stack, rows);
                     for arm in compounds {
-                        push_arm(&mut arm.select, scope, &mut scopes, &mut stack);
+                        self.push_arm(&mut arm.select, scope, &mut scopes, &mut stack, rows);
                     }
                     let order_scope = if compound { scope } else { first };
                     for term in order_by {
                         stack.push((ScopeNode::Expr(&mut term.expr), order_scope));
                     }
-                    if let Some(ast::Limit { expr, offset }) = limit {
-                        stack.push((ScopeNode::Expr(expr), scope));
-                        if let Some(offset) = offset {
-                            stack.push((ScopeNode::Expr(offset), scope));
-                        }
-                    }
                 }
-                ScopeNode::From(ast::FromClause { select, joins }) => {
+                ScopeNode::From(from) => {
                     let around = scopes
                         .get(scope)
-                        .and_then(|from| from.parent)
+                        .and_then(|found| found.parent)
                         .unwrap_or(scope);
-                    let tables = std::iter::once((select, None)).chain(
+                    let lateral = from_tables(from).any(|table| {
+                        matches!(table, ast::SelectTable::Select { lateral: true, .. })
+                    });
+                    let ast::FromClause { select, joins } = from;
+                    let tables = std::iter::once((&mut **select, None)).chain(
                         joins
                             .iter_mut()
-                            .map(|join| (&mut join.table, join.constraint.as_mut())),
+                            .map(|join| (&mut *join.table, join.constraint.as_mut())),
                     );
+                    // What a LATERAL derived table sees of this FROM: the tables before it.
+                    let mut before = Vec::new();
                     for (table, constraint) in tables {
                         if let Some(ast::JoinConstraint::On(on)) = constraint {
                             stack.push((ScopeNode::Expr(on), scope));
                         }
-                        match &mut **table {
+                        let names = if lateral {
+                            self.names_in_from(std::iter::once(&*table), &scopes, around, rows)
+                        } else {
+                            Vec::new()
+                        };
+                        match table {
                             ast::SelectTable::Table(..) => {}
                             ast::SelectTable::TableCall(_, args, _) => {
                                 stack.extend(
@@ -936,15 +1057,46 @@ impl UpsertNamespaceMode {
                                 );
                             }
                             ast::SelectTable::Select {
-                                select, lateral, ..
+                                select,
+                                lateral: true,
+                                ..
                             } => {
-                                let sees = if *lateral { scope } else { around };
+                                let sees = scopes.len();
+                                scopes.push(Scope {
+                                    parent: Some(around),
+                                    names: ScopeNames::From(before.clone()),
+                                });
                                 stack.push((ScopeNode::Select(select), sees));
                             }
+                            ast::SelectTable::Select {
+                                select,
+                                lateral: false,
+                                ..
+                            } => stack.push((ScopeNode::Select(select), around)),
                             ast::SelectTable::Sub(inner, _) => {
-                                stack.push((ScopeNode::From(inner), scope));
+                                // A parenthesized join is a SELECT of its own, as the planner
+                                // makes it: its ON clauses see its own tables and the SELECTs
+                                // around, never its siblings.
+                                let at = if inner.joins.is_empty() {
+                                    scope
+                                } else {
+                                    let names = self.names_in_from(
+                                        from_tables(inner),
+                                        &scopes,
+                                        around,
+                                        rows,
+                                    );
+                                    let join = scopes.len();
+                                    scopes.push(Scope {
+                                        parent: Some(around),
+                                        names: ScopeNames::From(names),
+                                    });
+                                    join
+                                };
+                                stack.push((ScopeNode::From(inner), at));
                             }
                         }
+                        before.extend(names);
                     }
                 }
                 ScopeNode::Window(ast::Window {
@@ -976,9 +1128,89 @@ impl UpsertNamespaceMode {
                     self.rewrite_subquery_ref(expr, &scopes, scope, rows, found)?;
                     push_expr_children(expr, scope, &mut stack);
                 }
+                ScopeNode::Column(expr, alias) => {
+                    // SQLite 3.54.1 names the column of `SELECT excluded.v` `v`, where the parser
+                    // names an unaliased column by its text and a register has no name.
+                    let column = match (&*expr, &*alias) {
+                        (
+                            ast::Expr::Qualified(_, column),
+                            None | Some(ast::As::ImplicitColumnName(_)),
+                        ) => Some(column.clone()),
+                        _ => None,
+                    };
+                    self.rewrite_subquery_ref(expr, &scopes, scope, rows, found)?;
+                    if let (Some(column), ast::Expr::Register(_)) = (column, &*expr) {
+                        *alias = Some(ast::As::ImplicitColumnName(column));
+                    }
+                    push_expr_children(expr, scope, &mut stack);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Pushes what `arm` reads, at the scope of its own FROM, which it returns.
+    fn push_arm<'a>(
+        &self,
+        arm: &'a mut ast::OneSelect,
+        around: usize,
+        scopes: &mut Vec<Scope>,
+        stack: &mut Vec<(ScopeNode<'a>, usize)>,
+        rows: &DoUpdateRows<'_>,
+    ) -> usize {
+        match arm {
+            ast::OneSelect::Values(values) => {
+                stack.extend(
+                    values
+                        .iter_mut()
+                        .flatten()
+                        .map(|e| (ScopeNode::Expr(e), around)),
+                );
+                around
+            }
+            ast::OneSelect::Select {
+                columns,
+                from,
+                where_clause,
+                group_by,
+                window_clause,
+                ..
+            } => {
+                let names = match from {
+                    Some(from) => self.names_in_from(from_tables(from), scopes, around, rows),
+                    None => Vec::new(),
+                };
+                let scope = scopes.len();
+                scopes.push(Scope {
+                    parent: Some(around),
+                    names: ScopeNames::From(names),
+                });
+                for column in columns {
+                    match column {
+                        ast::ResultColumn::Expr(e, alias) => {
+                            stack.push((ScopeNode::Column(e, alias), scope));
+                        }
+                        ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => {}
+                    }
+                }
+                if let Some(from) = from {
+                    stack.push((ScopeNode::From(from), scope));
+                }
+                if let Some(e) = where_clause {
+                    stack.push((ScopeNode::Expr(e), scope));
+                }
+                if let Some(ast::GroupBy { exprs, having }) = group_by {
+                    stack.extend(exprs.iter_mut().map(|e| (ScopeNode::Expr(e), scope)));
+                    if let Some(e) = having {
+                        stack.push((ScopeNode::Expr(e), scope));
+                    }
+                }
+                for def in window_clause {
+                    stack.push((ScopeNode::Window(&mut def.window), scope));
+                }
+                scope
+            }
+        }
     }
 
     /// Rewrites `expr` where it is `ns.col` or `schema.ns.col` naming a row of the DO UPDATE from
@@ -986,7 +1218,7 @@ impl UpsertNamespaceMode {
     fn rewrite_subquery_ref(
         &self,
         expr: &mut ast::Expr,
-        scopes: &[FromScope],
+        scopes: &[Scope],
         scope: usize,
         rows: &DoUpdateRows<'_>,
         found: &mut bool,
@@ -1051,13 +1283,39 @@ struct DoUpdateRows<'r> {
     /// `qualifier.col` naming the target: `col` of the conflicting row, refused by `qualifier`
     /// where the target has no such column.
     target: &'r dyn Fn(&str, &ast::Name) -> crate::Result<ast::Expr>,
+    /// The database a FROM's table is read from, as the planner resolves it: `main`, `temp` or
+    /// an attached database's name; none where no database holds it.
+    database: &'r dyn Fn(&ast::QualifiedName) -> Option<String>,
 }
 
-/// The names one SELECT's FROM gives its tables, and the SELECT around it.
-struct FromScope {
+/// What one SELECT's FROM, or one WITH, names, and the scope around it.
+struct Scope {
     parent: Option<usize>,
-    /// Each table's schema, where the FROM names one, beside the name the SELECT reads it by.
-    names: Vec<(Option<ast::Name>, ast::Name)>,
+    names: ScopeNames,
+}
+
+enum ScopeNames {
+    /// The tables a SELECT's FROM names.
+    From(Vec<FromName>),
+    /// The CTEs a WITH defines.
+    With(Vec<ast::Name>),
+}
+
+/// A name a FROM reads one of its tables by.
+#[derive(Clone)]
+struct FromName {
+    source: FromSource,
+    name: ast::Name,
+}
+
+/// Whether `schema.name.col` may read a FROM's table.
+#[derive(Clone)]
+enum FromSource {
+    /// A table or view of this database: `main`, `temp` or an attached database's name.
+    Stored(String),
+    /// A CTE, a derived table, a parenthesized join's alias, a table-valued function, or under
+    /// PostgreSQL 19 an aliased table: no schema names it.
+    SchemaLess,
 }
 
 /// What is left to walk of a DO UPDATE's subquery.
@@ -1066,90 +1324,13 @@ enum ScopeNode<'a> {
     From(&'a mut ast::FromClause),
     Window(&'a mut ast::Window),
     Expr(&'a mut ast::Expr),
+    /// A result column, beside its alias.
+    Column(&'a mut ast::Expr, &'a mut Option<ast::As>),
 }
 
-/// Pushes what `arm` reads, at the scope of its own FROM, which it returns.
-fn push_arm<'a>(
-    arm: &'a mut ast::OneSelect,
-    around: usize,
-    scopes: &mut Vec<FromScope>,
-    stack: &mut Vec<(ScopeNode<'a>, usize)>,
-) -> usize {
-    match arm {
-        ast::OneSelect::Values(rows) => {
-            stack.extend(
-                rows.iter_mut()
-                    .flatten()
-                    .map(|e| (ScopeNode::Expr(e), around)),
-            );
-            around
-        }
-        ast::OneSelect::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            window_clause,
-            ..
-        } => {
-            let scope = scopes.len();
-            scopes.push(FromScope {
-                parent: Some(around),
-                names: from.as_ref().map(from_names).unwrap_or_default(),
-            });
-            for column in columns {
-                match column {
-                    ast::ResultColumn::Expr(e, _) => stack.push((ScopeNode::Expr(e), scope)),
-                    ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => {}
-                }
-            }
-            if let Some(from) = from {
-                stack.push((ScopeNode::From(from), scope));
-            }
-            if let Some(e) = where_clause {
-                stack.push((ScopeNode::Expr(e), scope));
-            }
-            if let Some(ast::GroupBy { exprs, having }) = group_by {
-                stack.extend(exprs.iter_mut().map(|e| (ScopeNode::Expr(e), scope)));
-                if let Some(e) = having {
-                    stack.push((ScopeNode::Expr(e), scope));
-                }
-            }
-            for def in window_clause {
-                stack.push((ScopeNode::Window(&mut def.window), scope));
-            }
-            scope
-        }
-    }
-}
-
-/// The names a FROM gives its tables, through its parenthesized joins that take no alias.
-fn from_names(from: &ast::FromClause) -> Vec<(Option<ast::Name>, ast::Name)> {
-    let mut names = Vec::new();
-    let mut froms = vec![from];
-    while let Some(from) = froms.pop() {
-        let tables =
-            std::iter::once(&*from.select).chain(from.joins.iter().map(|join| &*join.table));
-        for table in tables {
-            match table {
-                ast::SelectTable::Table(name, alias, _)
-                | ast::SelectTable::TableCall(name, _, alias) => names.push((
-                    name.db_name.clone(),
-                    alias
-                        .as_ref()
-                        .map_or(&name.name, |alias| alias.name())
-                        .clone(),
-                )),
-                ast::SelectTable::Select {
-                    alias: Some(alias), ..
-                }
-                | ast::SelectTable::Sub(_, Some(alias)) => names.push((None, alias.name().clone())),
-                ast::SelectTable::Select { alias: None, .. } => {}
-                ast::SelectTable::Sub(inner, None) => froms.push(inner),
-            }
-        }
-    }
-    names
+/// The tables of `from`, left to right.
+fn from_tables(from: &ast::FromClause) -> impl Iterator<Item = &ast::SelectTable> {
+    std::iter::once(&*from.select).chain(from.joins.iter().map(|join| &*join.table))
 }
 
 /// Pushes the expressions and subqueries directly within `expr`.
@@ -2662,13 +2843,18 @@ fn rewrite_expr_to_registers_with_mode(
         &mut |expr: &mut ast::Expr| -> crate::Result<WalkControl> {
             let namespace = namespaces.classify_expr(expr, allow_excluded);
             match expr {
-                Expr::Qualified(ns, c) | Expr::DoublyQualified(_, ns, c) => {
+                Expr::Qualified(_, c) | Expr::DoublyQualified(_, _, c) => {
                     let c_norm = normalize_ident(c.as_str());
-                    let qualifier = |expr: &Expr, ns: &ast::Name| match expr {
-                        Expr::DoublyQualified(schema, ..) => {
-                            format!("{}.{}", schema.as_str(), normalize_ident(ns.as_str()))
+                    // The column a row lacks, as SQLite 3.54.1 reports it: a schema-qualified
+                    // reference as written.
+                    let missing = |expr: &Expr, c_norm: &str| match expr {
+                        Expr::DoublyQualified(schema, ns, column) => {
+                            format!("{}.{}.{}", schema.as_str(), ns.as_str(), column.as_str())
                         }
-                        _ => normalize_ident(ns.as_str()),
+                        Expr::Qualified(ns, _) => {
+                            format!("{}.{}", normalize_ident(ns.as_str()), c_norm)
+                        }
+                        _ => c_norm.to_owned(),
                     };
                     match namespace {
                         Some(UpsertNamespace::AmbiguousExcluded) => {
@@ -2716,12 +2902,7 @@ fn rewrite_expr_to_registers_with_mode(
                             if let Some(r) = col_reg_from_row_image(&c_norm) {
                                 *expr = Expr::Register(r);
                             } else {
-                                let ns = ns.clone();
-                                bail_parse_error!(
-                                    "no such column: {}.{}",
-                                    qualifier(expr, &ns),
-                                    c_norm
-                                );
+                                bail_parse_error!("no such column: {}", missing(expr, &c_norm));
                             }
                             return Ok(WalkControl::Continue);
                         }
@@ -2731,12 +2912,7 @@ fn rewrite_expr_to_registers_with_mode(
                             // invalid. Return a graceful error instead of leaving it
                             // unresolved (which would panic later in translate_expr).
                             if allow_excluded {
-                                let ns = ns.clone();
-                                bail_parse_error!(
-                                    "no such column: {}.{}",
-                                    qualifier(expr, &ns),
-                                    c_norm
-                                );
+                                bail_parse_error!("no such column: {}", missing(expr, &c_norm));
                             }
                         }
                     }

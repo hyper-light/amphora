@@ -5450,7 +5450,7 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
 
-        if alias == "main" || alias == "temp" {
+        if alias.eq_ignore_ascii_case("main") || alias.eq_ignore_ascii_case("temp") {
             return Err(LimboError::InvalidArgument(format!(
                 "cannot detach database: {alias}"
             )));
@@ -5462,8 +5462,8 @@ impl Connection {
         // must not hold the write lock during the rollback.
         let database_id = {
             let attached_dbs = self.attached_databases.read();
-            match attached_dbs.name_to_index.get(alias).copied() {
-                Some(id) => id,
+            match attached_dbs.get_database_by_name(alias) {
+                Some((id, _)) => id,
                 None => {
                     return Err(LimboError::InvalidArgument(format!(
                         "no such database: {alias}"
@@ -5684,15 +5684,14 @@ impl Connection {
             databases.push((crate::TEMP_DB_ID, "temp".to_string(), String::new()));
         }
 
-        // Add attached databases
+        // Attached databases, each under the name ATTACH gave it, as SQLite 3.54.1 lists them.
         let attached_dbs = self.attached_databases.read();
-        for (alias, &seq_number) in attached_dbs.name_to_index.iter() {
-            let file_path = if let Some(entry) = attached_dbs.index_to_data.get(&seq_number) {
-                Self::get_canonical_path_for_database(&entry.db)
-            } else {
-                String::new()
-            };
-            databases.push((seq_number, alias.clone(), file_path));
+        for (&seq_number, entry) in attached_dbs.index_to_data.iter() {
+            databases.push((
+                seq_number,
+                entry.name.clone(),
+                Self::get_canonical_path_for_database(&entry.db),
+            ));
         }
 
         // Sort by sequence number to ensure consistent ordering

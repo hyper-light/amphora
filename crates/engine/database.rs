@@ -4584,8 +4584,9 @@ impl DatabaseCatalog {
             .map(|(name, _)| name.clone())
     }
 
+    /// The database attached under `s`, in any case.
     pub(crate) fn get_database_by_name(&self, s: &str) -> Option<(usize, Arc<Database>)> {
-        match self.name_to_index.get(s) {
+        match self.name_to_index.get(&crate::util::normalize_ident(s)) {
             None => None,
             Some(idx) => self
                 .index_to_data
@@ -4632,8 +4633,9 @@ impl DatabaseCatalog {
             .map(|entry| entry.name.clone())
     }
 
+    /// Detaches the database attached under `s`, in any case.
     pub(crate) fn remove(&mut self, s: &str) -> Option<usize> {
-        if let Some(index) = self.name_to_index.remove(s) {
+        if let Some(index) = self.name_to_index.remove(&crate::util::normalize_ident(s)) {
             // Should be impossible to remove main or temp.
             turso_assert_greater_than_or_equal!(index, 2);
             self.deallocate_index(index);

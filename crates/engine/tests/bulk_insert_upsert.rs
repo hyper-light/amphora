@@ -6187,3 +6187,352 @@ fn w4b3_r8_pg_attached_schema_names_keep_their_declared_case() {
         }
     }
 }
+
+/// Blockers B1, B3 and B5 and the column-name polish (`W4-B3` R9, `T-T1.7.1`, `T-PG.9.3`): a
+/// parenthesized join is a FROM of its own, an IN's left side holds subqueries of its own, a
+/// LATERAL derived table sees only the tables before it, and LIMIT and OFFSET see no name.
+/// Do: on `t(id, v)` seeded `(1, 10)` beside `aux(v)` and `other(w)` seeded `100`, DO UPDATE with
+/// each subquery below, one row and several, in every storage mode.
+/// Expect: SQLite 3.54.1's results (live `sqlite3` 3.54.1, `scope.py`, `repro-inselect-lhs.sh`)
+/// and PostgreSQL 19's (`criteria.py`, LATERAL scope): an aliased join's ON reads its own
+/// `excluded` (100), `(SELECT excluded.v) IN (SELECT 20)` is 1, `SELECT d.v FROM (SELECT
+/// excluded.v) AS d` reads 20, `LIMIT excluded.v` and `LIMIT (SELECT excluded.v)` name nothing.
+#[test]
+fn w4b3_r9_subquery_from_sources_in_operands_lateral_and_limit_scopes() {
+    use R7Outcome::{NoSuchColumn, Updated};
+    let named = |name: &str| {
+        [
+            format!("CREATE TABLE {name}(id INTEGER PRIMARY KEY, v INTEGER)"),
+            format!("INSERT INTO {name} VALUES (1, 10)"),
+            "CREATE TABLE aux(v INTEGER)".to_string(),
+            "INSERT INTO aux VALUES (100)".to_string(),
+            "CREATE TABLE other(w INTEGER)".to_string(),
+            "INSERT INTO other VALUES (100)".to_string(),
+        ]
+    };
+    let sqlite = DialectKind::Sqlite;
+    let pg = DialectKind::Postgres;
+    let cases: &[(DialectKind, &str, &str, R7Outcome)] = &[
+        (
+            sqlite,
+            "t",
+            "(SELECT sub.v FROM (aux AS excluded JOIN other ON excluded.v = other.w) AS sub)",
+            Updated(100),
+        ),
+        (
+            sqlite,
+            "t",
+            "(SELECT excluded.v FROM (aux AS excluded JOIN other ON other.w = 100) AS sub)",
+            Updated(100),
+        ),
+        (
+            sqlite,
+            "t",
+            "(SELECT j.v FROM (aux AS a JOIN other ON other.w = a.v) AS j)",
+            Updated(100),
+        ),
+        (
+            sqlite,
+            "t",
+            "(SELECT main.t.v FROM (SELECT 99 AS a, 88 AS b) AS t)",
+            Updated(10),
+        ),
+        (
+            sqlite,
+            "t",
+            "(WITH t(v) AS (VALUES(7)) SELECT main.t.v FROM t)",
+            Updated(10),
+        ),
+        (sqlite, "t", "(SELECT main.t.v FROM aux AS t)", Updated(100)),
+        (
+            sqlite,
+            "t",
+            "(SELECT d.v FROM (SELECT excluded.v) AS d)",
+            Updated(20),
+        ),
+        (
+            sqlite,
+            "t",
+            "(WITH c AS (SELECT excluded.v) SELECT c.v FROM c)",
+            Updated(20),
+        ),
+        (
+            sqlite,
+            "t",
+            "((SELECT excluded.v) IN (SELECT 20))",
+            Updated(1),
+        ),
+        (sqlite, "t", "((SELECT t.v) IN (SELECT 10))", Updated(1)),
+        (
+            sqlite,
+            "t",
+            "((SELECT main.t.v) NOT IN (SELECT 0))",
+            Updated(1),
+        ),
+        (
+            sqlite,
+            "t",
+            "((SELECT excluded.v + t.v) IN (SELECT excluded.v + t.v))",
+            Updated(1),
+        ),
+        (
+            sqlite,
+            "t",
+            "5 WHERE (SELECT excluded.v) IN (SELECT 20)",
+            Updated(5),
+        ),
+        (
+            sqlite,
+            "t",
+            "(SELECT v FROM aux LIMIT excluded.v)",
+            NoSuchColumn,
+        ),
+        (
+            sqlite,
+            "t",
+            "(SELECT v FROM aux LIMIT 1 OFFSET (excluded.v - 20))",
+            NoSuchColumn,
+        ),
+        (
+            sqlite,
+            "t",
+            "(SELECT v FROM aux LIMIT (SELECT excluded.v))",
+            NoSuchColumn,
+        ),
+        (
+            pg,
+            "\"Camel\"",
+            "(SELECT public.\"Camel\".v FROM aux AS \"Camel\")",
+            Updated(10),
+        ),
+        (
+            pg,
+            "\"Camel\"",
+            "(SELECT public.\"Camel\".v FROM (SELECT 7 AS v) AS \"Camel\")",
+            Updated(10),
+        ),
+        (
+            pg,
+            "t",
+            "(SELECT x FROM aux AS a, LATERAL (SELECT excluded.v AS x) AS excluded)",
+            Updated(20),
+        ),
+        (
+            pg,
+            "t",
+            "(SELECT x FROM aux AS a, LATERAL (SELECT excluded.v AS x) AS d, aux AS excluded)",
+            Updated(20),
+        ),
+        (
+            pg,
+            "t",
+            "(SELECT x FROM aux AS a, LATERAL (SELECT a.v AS x) AS d)",
+            Updated(100),
+        ),
+    ];
+    for &mode in &STORAGE_MODES {
+        for &(dialect, table, set, want) in cases {
+            let setup = named(table);
+            let setup: Vec<&str> = setup.iter().map(String::as_str).collect();
+            let case = R7Case {
+                setup: &setup,
+                table,
+                target: table,
+                set,
+                want,
+            };
+            r7_check_upsert(dialect, mode, case, "r9 subquery scopes");
+        }
+    }
+}
+
+/// Blocker B2 (`W4-B3` R9, `T-T1.7.1`): `schema.t.col` in a DO UPDATE's subquery reads a FROM's
+/// `t` only where that table lives in `schema`; a temporary `t` hides `main.t` from `FROM t`.
+/// Do: `main.t(id, a, v)` beside `temp.t`, DO UPDATE on each by a schema-qualified reference
+/// whose FROM names a same-named table of the other database, one row and several, in every
+/// storage mode.
+/// Expect: SQLite 3.54.1's results (live `sqlite3` 3.54.1, `qualification.py`): `main.t.v FROM t`
+/// reads the target (10), `main.t.v + t.v FROM t` is 17, `temp.t.v FROM t` reads `temp.t` (7);
+/// on `temp.t`, `temp.t.v FROM aux AS t` and `temp.t.v FROM main.t` read the target (10).
+#[test]
+fn w4b3_r9_schema_qualified_subquery_refs_follow_the_database_of_the_from_table() {
+    use R7Outcome::Updated;
+    let main_target: &[&str] = &[
+        "CREATE TABLE main.t(id INTEGER PRIMARY KEY, a INTEGER, v INTEGER)",
+        "INSERT INTO main.t VALUES (1, 900, 10)",
+        "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v INTEGER, a INTEGER)",
+        "INSERT INTO temp.t VALUES (1, 7, 500)",
+    ];
+    let temp_target: &[&str] = &[
+        "CREATE TABLE main.t(id INTEGER PRIMARY KEY, a INTEGER, v INTEGER)",
+        "INSERT INTO main.t VALUES (1, 900, 88)",
+        "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO temp.t VALUES (1, 10)",
+        "CREATE TABLE aux(v INTEGER)",
+        "INSERT INTO aux VALUES (88)",
+    ];
+    let cases: &[(&[&str], &str, &str, &str, R7Outcome)] = &[
+        (
+            main_target,
+            "main.t",
+            "main.t(id, v)",
+            "(SELECT main.t.v FROM t)",
+            Updated(10),
+        ),
+        (
+            main_target,
+            "main.t",
+            "main.t(id, v)",
+            "(SELECT main.t.v + t.v FROM t)",
+            Updated(17),
+        ),
+        (
+            main_target,
+            "main.t",
+            "main.t(id, v)",
+            "(SELECT temp.t.v FROM t)",
+            Updated(7),
+        ),
+        (
+            temp_target,
+            "temp.t",
+            "temp.t",
+            "(SELECT temp.t.v FROM aux AS t)",
+            Updated(10),
+        ),
+        (
+            temp_target,
+            "temp.t",
+            "temp.t",
+            "(SELECT temp.t.v FROM main.t)",
+            Updated(10),
+        ),
+    ];
+    for &mode in &STORAGE_MODES {
+        for &(setup, table, target, set, want) in cases {
+            let case = R7Case {
+                setup,
+                table,
+                target,
+                set,
+                want,
+            };
+            r7_check_upsert(DialectKind::Sqlite, mode, case, "r9 schema of a FROM table");
+        }
+    }
+}
+
+/// Blocker B5 and the error-text polish (`W4-B3` R9, `T-T1.7.1`): a refusal names what the
+/// statement wrote, never the name a DO UPDATE's subqueries read the target by.
+/// Do: DO UPDATE with `(SELECT v FROM aux LIMIT t.v)`, and with a schema-qualified column the
+/// target lacks, under SQLite and PostgreSQL, in every storage mode.
+/// Expect: SQLite 3.54.1's `no such column: t.v` and `no such column: main.Camel.NoSuch` (live
+/// `sqlite3` 3.54.1); PostgreSQL's refusal names `public.Camel.NoSuch`; nothing changed.
+#[test]
+fn w4b3_r9_refusals_name_what_the_statement_wrote() {
+    for &mode in &STORAGE_MODES {
+        let cases: &[(DialectKind, &str, &str, &str)] = &[
+            (
+                DialectKind::Sqlite,
+                "t",
+                "(SELECT v FROM aux LIMIT t.v)",
+                "no such column: t.v",
+            ),
+            (
+                DialectKind::Sqlite,
+                "\"Camel\"",
+                "main.\"Camel\".\"NoSuch\"",
+                "no such column: main.Camel.NoSuch",
+            ),
+            (
+                DialectKind::Postgres,
+                "\"Camel\"",
+                "public.\"Camel\".\"NoSuch\"",
+                "public.Camel.NoSuch",
+            ),
+        ];
+        for &(dialect, table, set, want) in cases {
+            let db = open_db(dialect, mode);
+            for s in [
+                format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY, v INTEGER)"),
+                format!("INSERT INTO {table} VALUES (1, 10)"),
+                "CREATE TABLE aux(v INTEGER)".to_string(),
+                "INSERT INTO aux VALUES (7)".to_string(),
+            ] {
+                db.conn.execute(&s).unwrap();
+            }
+            let sql = format!(
+                "INSERT INTO {table} VALUES (1, 20) ON CONFLICT(id) DO UPDATE SET v = {set}"
+            );
+            let ctx = format!("[{dialect:?}/{mode:?}] {sql}");
+            match (dialect, db.conn.execute(&sql)) {
+                (DialectKind::Sqlite, Err(LimboError::ParseError(msg))) => {
+                    assert_eq!(msg, want, "{ctx}")
+                }
+                (DialectKind::Postgres, Err(err)) => {
+                    let msg = err.to_string();
+                    assert!(msg.contains(want), "{ctx}: {msg}");
+                    assert!(!msg.contains("upsert target"), "{ctx}: {msg}");
+                }
+                (_, other) => panic!("{ctx}: expected a refusal, got {other:?}"),
+            }
+            assert_rows_typed(
+                &query(&db.conn, &format!("SELECT id, v FROM {table}")),
+                &[vec![int(1), int(10)]],
+                &ctx,
+            );
+        }
+    }
+}
+
+/// Blocker B4 (`W4-B3` R9, `T-T1.7.1`): a database attached under a name in any case detaches by
+/// that name in any case, and `PRAGMA database_list` lists it as ATTACH named it.
+/// Do: ATTACH a file `AS 'AuxData'`, list databases, DETACH `'AuxData'`; ATTACH it `AS "AuxData"`
+/// and DETACH `'auxdata'`; DETACH `'MAIN'`, in every storage mode.
+/// Expect: SQLite 3.54.1's results (live `sqlite3` 3.54.1, `repro-detach-literal.sh`): the list
+/// shows `AuxData`, both DETACHes succeed and leave only `main`, and `MAIN` is refused.
+#[test]
+fn w4b3_r9_detach_folds_names_and_database_list_keeps_the_declared_one() {
+    for &mode in &STORAGE_MODES {
+        let dir = TempDir::new().unwrap();
+        let main_path = dir.path().join("main.db");
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let open_opts =
+            OpenOptions::new(Arc::new(SqliteDialect)).db_opts(default_db_opts().with_attach(true));
+        let db = Database::open(io, main_path.to_str().unwrap(), open_opts).unwrap();
+        let connect_opts = match mode {
+            StorageMode::Wal | StorageMode::PagerMvcc => ConnectOpts::new(),
+            StorageMode::Versioned => ConnectOpts::new().with_versioned_storage(),
+        };
+        let conn = db.connect(connect_opts).unwrap();
+        if matches!(mode, StorageMode::PagerMvcc) {
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        let aux = dir.path().join("aux.db");
+        let names = |conn: &Arc<Connection>| -> Vec<Value> {
+            query(conn, "PRAGMA database_list")
+                .into_iter()
+                .filter_map(|row| row.into_iter().nth(1))
+                .collect()
+        };
+        let ctx = format!("[{mode:?}]");
+        conn.execute(format!("ATTACH '{}' AS 'AuxData'", aux.display()))
+            .unwrap();
+        assert_eq!(names(&conn), vec![text("main"), text("AuxData")], "{ctx}");
+        conn.execute("DETACH 'AuxData'")
+            .unwrap_or_else(|e| panic!("{ctx}: DETACH 'AuxData': {e:?}"));
+        assert_eq!(names(&conn), vec![text("main")], "{ctx}");
+        conn.execute(format!("ATTACH '{}' AS \"AuxData\"", aux.display()))
+            .unwrap();
+        conn.execute("DETACH 'auxdata'")
+            .unwrap_or_else(|e| panic!("{ctx}: DETACH 'auxdata': {e:?}"));
+        assert_eq!(names(&conn), vec![text("main")], "{ctx}");
+        assert!(
+            matches!(
+                conn.execute("DETACH 'MAIN'"),
+                Err(LimboError::InvalidArgument(_))
+            ),
+            "{ctx}: DETACH 'MAIN'"
+        );
+    }
+}
