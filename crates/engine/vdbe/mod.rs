@@ -55,7 +55,7 @@ pub use crate::translate::collate::CollationSeq;
 use crate::{
     alloc::{DynAllocator, TryClone},
     error::LimboError,
-    function::FuncCtx,
+    function::{Func, FuncCtx, ScalarFunc},
     mvcc::{database::CommitStateMachine, MvccClock},
     numeric::Numeric,
     return_if_io,
@@ -4377,6 +4377,15 @@ impl Program {
                         "RaiseIgnore should be caught by op_program, not reach abort"
                     );
                 }
+                // DETACH refuses `main`, `temp`, a name not attached and a database a transaction
+                // holds before it changes anything (`Connection::detach_database`), as SQLite
+                // 3.54.1's `detachFunc` does; `sqlite3VdbeHalt` rolls back only the statement of
+                // such an `OE_Abort` error, so an explicit transaction stays open.
+                Some(LimboError::InvalidArgument(_)) if self.stopped_at_detach(state) => {
+                    if can_autocommit_now {
+                        self.rollback_current_txn(pager);
+                    }
+                }
                 _ => {
                     match state.auto_txn_cleanup {
                         TxnCleanup::RollbackTxn => {
@@ -4441,6 +4450,18 @@ impl Program {
     fn rollback_current_txn(&self, pager: &Arc<Pager>) {
         self.connection.rollback_current_txn_state(pager, true);
         self.connection.set_cdc_transaction_id(-1);
+    }
+
+    /// Whether the statement stopped at DETACH's call (`translate_detach`).
+    fn stopped_at_detach(&self, state: &ProgramState) -> bool {
+        let insn = usize::try_from(state.pc)
+            .ok()
+            .and_then(|pc| self.insns.get(pc));
+        matches!(
+            insn,
+            Some((Insn::Function { func, .. }, _))
+                if matches!(func.func, Func::Scalar(ScalarFunc::Detach))
+        )
     }
 
     /// MVCC sequence operations run in a separate inner tx, which temporarily
