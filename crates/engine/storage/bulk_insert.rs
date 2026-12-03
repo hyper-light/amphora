@@ -1155,8 +1155,8 @@ enum UpsertCompileTask<'a> {
 
 fn upsert_is_target_namespace(ns: &str, table: &BTreeTable, table_alias: Option<&str>) -> bool {
     match table_alias {
-        Some(alias) => ns.eq_ignore_ascii_case(alias),
-        None => ns.eq_ignore_ascii_case(&table.name),
+        Some(alias) => ns.eq_ignore_ascii_case(&normalize_ident(alias)),
+        None => ns.eq_ignore_ascii_case(&normalize_ident(&table.name)),
     }
 }
 
@@ -1326,14 +1326,14 @@ fn compile_upsert_set_expr(
                     }
                     Expr::Qualified(ns, col_name) | Expr::DoublyQualified(_, ns, col_name) => {
                         let ns_norm = normalize_ident(ns.as_str());
-                        if ns_norm.eq_ignore_ascii_case("excluded") {
+                        if upsert_is_target_namespace(&ns_norm, table, table_alias) {
+                            ops.push(resolve_upsert_current_ref(col_name.as_str(), table)?);
+                        } else if ns_norm.eq_ignore_ascii_case("excluded") {
                             let op = resolve_upsert_excluded_ref(col_name.as_str(), table)?;
                             if matches!(op, UpsertExprOp::PushExcludedRowId) {
                                 reads_excluded_rowid = true;
                             }
                             ops.push(op);
-                        } else if upsert_is_target_namespace(&ns_norm, table, table_alias) {
-                            ops.push(resolve_upsert_current_ref(col_name.as_str(), table)?);
                         } else {
                             return None;
                         }
@@ -2078,7 +2078,7 @@ pub(crate) fn analyze_eligibility<'u>(
             sets,
             table_alias,
         } => {
-            if table_alias.is_some_and(|a| normalize_ident(a).eq_ignore_ascii_case("excluded")) {
+            if upsert_is_target_namespace("excluded", table, *table_alias) {
                 return Ok(BulkEligibility::Ineligible);
             }
             let Some(resolved_target) = resolve_bulk_conflict_target(target, table, &indices)
@@ -2142,10 +2142,22 @@ pub(crate) fn analyze_eligibility<'u>(
                 .iter()
                 .enumerate()
                 .filter(|(_, chk)| {
-                    chk.ops.iter().any(|op| match op {
-                        CheckOp::PushCol(c) => updated_cols.contains(c),
-                        _ => false,
-                    })
+                    let mut has_col_or_rowid = false;
+                    for op in &chk.ops {
+                        match op {
+                            CheckOp::PushCol(c) => {
+                                has_col_or_rowid = true;
+                                if updated_cols.contains(c) {
+                                    return true;
+                                }
+                            }
+                            CheckOp::PushRowId => {
+                                has_col_or_rowid = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    !has_col_or_rowid
                 })
                 .map(|(pos, _)| pos)
                 .collect();
@@ -2749,12 +2761,30 @@ enum SlabValue {
     },
 }
 
+#[inline]
+fn scratch_retain_limit_bytes() -> usize {
+    // OS virtual-memory page size: release oversized multi-page scratch across resets while
+    // keeping small hot-path buffers warm with zero picked constants.
+    crate::storage::versioned::memory::os_page_size().unwrap_or(0)
+}
+
+#[inline]
+fn clear_vec_bounded<T>(v: &mut Vec<T>, limit_bytes: usize) {
+    v.clear();
+    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > limit_bytes {
+        v.shrink_to_fit();
+    }
+}
+
 /// Reusable contiguous byte arena backing [`SlabValue`] text and blob slices whose capacity
-/// survives `clear_for_reuse()` across prepared-statement runs.
+/// survives `clear_for_reuse()` up to one OS VM page across prepared-statement runs, and compacts
+/// when dead overwritten bytes exceed live referenced bytes (`2x` amortized bound).
 #[derive(Debug, Default)]
 struct SlabBytes {
     text: String,
     blobs: Vec<u8>,
+    live_text_bytes: usize,
+    live_blob_bytes: usize,
 }
 
 impl SlabBytes {
@@ -2762,6 +2792,173 @@ impl SlabBytes {
     fn clear(&mut self) {
         self.text.clear();
         self.blobs.clear();
+        self.live_text_bytes = 0;
+        self.live_blob_bytes = 0;
+    }
+
+    #[inline]
+    fn clear_and_shrink(&mut self, limit_bytes: usize) {
+        self.clear();
+        if self.text.capacity() > limit_bytes {
+            self.text.shrink_to_fit();
+        }
+        if self.blobs.capacity() > limit_bytes {
+            self.blobs.shrink_to_fit();
+        }
+    }
+
+    #[inline]
+    fn retire(&mut self, old: SlabValue) {
+        match old {
+            SlabValue::Text { len, .. } => {
+                self.live_text_bytes = self.live_text_bytes.saturating_sub(len);
+                if self.live_text_bytes == 0 && !self.text.is_empty() {
+                    self.text.clear();
+                }
+            }
+            SlabValue::Blob { len, .. } => {
+                self.live_blob_bytes = self.live_blob_bytes.saturating_sub(len);
+                if self.live_blob_bytes == 0 && !self.blobs.is_empty() {
+                    self.blobs.clear();
+                }
+            }
+            SlabValue::Null | SlabValue::Numeric(_) => {}
+        }
+    }
+
+    #[inline]
+    fn equals_ref(&self, slot: SlabValue, val: ValueRef<'_>) -> bool {
+        match (self.resolve(slot), val) {
+            (ValueRef::Null, ValueRef::Null) => true,
+            (
+                ValueRef::Numeric(crate::numeric::Numeric::Integer(a)),
+                ValueRef::Numeric(crate::numeric::Numeric::Integer(b)),
+            ) => a == b,
+            (
+                ValueRef::Numeric(crate::numeric::Numeric::Float(a)),
+                ValueRef::Numeric(crate::numeric::Numeric::Float(b)),
+            ) => f64::from(a).to_bits() == f64::from(b).to_bits(),
+            (ValueRef::Text(a), ValueRef::Text(b)) => {
+                a.subtype == b.subtype && a.as_str() == b.as_str()
+            }
+            (ValueRef::Blob(a), ValueRef::Blob(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn maybe_compact_before_intern(
+        &mut self,
+        val: ValueRef<'_>,
+        groups: &mut [&mut [SlabValue]],
+    ) -> Result<()> {
+        match val {
+            ValueRef::Text(t) => {
+                let incoming = t.as_str().len();
+                let next_live = self.live_text_bytes.saturating_add(incoming);
+                if self.text.len().saturating_add(incoming) > next_live.saturating_mul(2) {
+                    self.compact_text(groups, incoming)?;
+                }
+            }
+            ValueRef::Blob(b) => {
+                let incoming = b.len();
+                let next_live = self.live_blob_bytes.saturating_add(incoming);
+                if self.blobs.len().saturating_add(incoming) > next_live.saturating_mul(2) {
+                    self.compact_blobs(groups, incoming)?;
+                }
+            }
+            ValueRef::Null | ValueRef::Numeric(_) => {}
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn compact_text(
+        &mut self,
+        groups: &mut [&mut [SlabValue]],
+        extra_reserve: usize,
+    ) -> Result<()> {
+        if self.live_text_bytes == 0 {
+            self.text.clear();
+            return Ok(());
+        }
+        let target_cap = self
+            .live_text_bytes
+            .checked_add(extra_reserve)
+            .ok_or(LimboError::OutOfMemory)?;
+        let mut compacted = String::new();
+        compacted
+            .try_reserve_exact(target_cap)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let mut new_live = 0usize;
+        for group in groups.iter_mut() {
+            for slot in group.iter_mut() {
+                if let SlabValue::Text {
+                    start,
+                    len,
+                    subtype,
+                } = *slot
+                {
+                    let slice = start
+                        .checked_add(len)
+                        .and_then(|end| self.text.get(start..end))
+                        .unwrap_or("");
+                    let new_start = compacted.len();
+                    compacted.push_str(slice);
+                    let new_len = slice.len();
+                    new_live = new_live.saturating_add(new_len);
+                    *slot = SlabValue::Text {
+                        start: new_start,
+                        len: new_len,
+                        subtype,
+                    };
+                }
+            }
+        }
+        self.text = compacted;
+        self.live_text_bytes = new_live;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn compact_blobs(
+        &mut self,
+        groups: &mut [&mut [SlabValue]],
+        extra_reserve: usize,
+    ) -> Result<()> {
+        if self.live_blob_bytes == 0 {
+            self.blobs.clear();
+            return Ok(());
+        }
+        let target_cap = self
+            .live_blob_bytes
+            .checked_add(extra_reserve)
+            .ok_or(LimboError::OutOfMemory)?;
+        let mut compacted = Vec::new();
+        compacted
+            .try_reserve_exact(target_cap)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        let mut new_live = 0usize;
+        for group in groups.iter_mut() {
+            for slot in group.iter_mut() {
+                if let SlabValue::Blob { start, len } = *slot {
+                    let slice = start
+                        .checked_add(len)
+                        .and_then(|end| self.blobs.get(start..end))
+                        .unwrap_or(&[]);
+                    let new_start = compacted.len();
+                    compacted.extend_from_slice(slice);
+                    let new_len = slice.len();
+                    new_live = new_live.saturating_add(new_len);
+                    *slot = SlabValue::Blob {
+                        start: new_start,
+                        len: new_len,
+                    };
+                }
+            }
+        }
+        self.blobs = compacted;
+        self.live_blob_bytes = new_live;
+        Ok(())
     }
 
     fn intern(&mut self, val: ValueRef<'_>) -> Result<SlabValue> {
@@ -2775,6 +2972,7 @@ impl SlabBytes {
                     .try_reserve(s.len())
                     .map_err(|_| LimboError::OutOfMemory)?;
                 self.text.push_str(s);
+                self.live_text_bytes = self.live_text_bytes.saturating_add(s.len());
                 Ok(SlabValue::Text {
                     start,
                     len: s.len(),
@@ -2787,6 +2985,7 @@ impl SlabBytes {
                     .try_reserve(b.len())
                     .map_err(|_| LimboError::OutOfMemory)?;
                 self.blobs.extend_from_slice(b);
+                self.live_blob_bytes = self.live_blob_bytes.saturating_add(b.len());
                 Ok(SlabValue::Blob {
                     start,
                     len: b.len(),
@@ -2833,6 +3032,12 @@ impl SlabRow {
     }
 
     #[inline]
+    fn clear_and_shrink(&mut self, limit_bytes: usize) {
+        clear_vec_bounded(&mut self.vals, limit_bytes);
+        self.bytes.clear_and_shrink(limit_bytes);
+    }
+
+    #[inline]
     fn len(&self) -> usize {
         self.vals.len()
     }
@@ -2857,6 +3062,18 @@ impl SlabRow {
     }
 
     fn set_ref(&mut self, idx: usize, val: ValueRef<'_>) -> Result<()> {
+        let Some(&existing) = self.vals.get(idx) else {
+            return Ok(());
+        };
+        if self.bytes.equals_ref(existing, val) {
+            return Ok(());
+        }
+        if let Some(slot) = self.vals.get_mut(idx) {
+            let old = std::mem::replace(slot, SlabValue::Null);
+            self.bytes.retire(old);
+        }
+        self.bytes
+            .maybe_compact_before_intern(val, &mut [&mut self.vals])?;
         let sv = self.bytes.intern(val)?;
         if let Some(slot) = self.vals.get_mut(idx) {
             *slot = sv;
@@ -2908,11 +3125,31 @@ struct ConflictTrackedSlab {
 
 impl ConflictTrackedSlab {
     #[inline]
-    fn clear(&mut self) {
-        self.rowids.clear();
-        self.old_vals.clear();
-        self.live_vals.clear();
-        self.bytes.clear();
+    fn clear_and_shrink(&mut self, limit_bytes: usize) {
+        clear_vec_bounded(&mut self.rowids, limit_bytes);
+        clear_vec_bounded(&mut self.old_vals, limit_bytes);
+        clear_vec_bounded(&mut self.live_vals, limit_bytes);
+        self.bytes.clear_and_shrink(limit_bytes);
+    }
+
+    fn update_live_slot(&mut self, pos: usize, val: ValueRef<'_>) -> Result<()> {
+        let Some(&existing) = self.live_vals.get(pos) else {
+            return Ok(());
+        };
+        if self.bytes.equals_ref(existing, val) {
+            return Ok(());
+        }
+        if let Some(dst) = self.live_vals.get_mut(pos) {
+            let old = std::mem::replace(dst, SlabValue::Null);
+            self.bytes.retire(old);
+        }
+        self.bytes
+            .maybe_compact_before_intern(val, &mut [&mut self.old_vals, &mut self.live_vals])?;
+        let sv = self.bytes.intern(val)?;
+        if let Some(dst) = self.live_vals.get_mut(pos) {
+            *dst = sv;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -3005,11 +3242,8 @@ impl ConflictTrackedSlab {
             .ok_or_else(|| LimboError::InternalError("tracked slab offset overflow".into()))?;
         for (slot, &col_pos) in tracked_cols.iter().enumerate() {
             let live_ref = live_row.get_ref(col_pos).unwrap_or(ValueRef::Null);
-            let sv = self.bytes.intern(live_ref)?;
             if let Some(pos) = base.checked_add(slot) {
-                if let Some(dst) = self.live_vals.get_mut(pos) {
-                    *dst = sv;
-                }
+                self.update_live_slot(pos, live_ref)?;
             }
         }
         Ok(())
@@ -3030,11 +3264,8 @@ impl ConflictTrackedSlab {
                 .get(col_pos)
                 .map(Value::as_value_ref)
                 .unwrap_or(ValueRef::Null);
-            let sv = self.bytes.intern(live_ref)?;
             if let Some(pos) = base.checked_add(slot) {
-                if let Some(dst) = self.live_vals.get_mut(pos) {
-                    *dst = sv;
-                }
+                self.update_live_slot(pos, live_ref)?;
             }
         }
         Ok(())
@@ -3186,22 +3417,23 @@ impl Default for ConflictBatchState {
 impl ConflictBatchState {
     #[inline(never)]
     fn clear_for_reuse(&mut self) {
+        let limit = scratch_retain_limit_bytes();
         self.phase = ConflictExecPhase::PrepareStage1;
-        self.explicit_rowids.clear();
-        self.stage1_suppressed.clear();
+        clear_vec_bounded(&mut self.explicit_rowids, limit);
+        clear_vec_bounded(&mut self.stage1_suppressed, limit);
         self.any_auto_rowid = false;
-        self.table_order.clear();
-        self.target_order.clear();
-        self.unique_work_order.clear();
-        self.fresh_rows.clear();
-        self.tracked.clear();
+        clear_vec_bounded(&mut self.table_order, limit);
+        clear_vec_bounded(&mut self.target_order, limit);
+        clear_vec_bounded(&mut self.unique_work_order, limit);
+        clear_vec_bounded(&mut self.fresh_rows, limit);
+        self.tracked.clear_and_shrink(limit);
         self.k0_base_max = 0;
         self.k0_hit_count = 0;
         self.k0_optimistic_prefix = 0;
-        self.k0_row_disk_hit.clear();
-        self.k0_fixup_deletes.clear();
-        self.k0_fixup_inserts.clear();
-        self.table_ops.clear();
+        clear_vec_bounded(&mut self.k0_row_disk_hit, limit);
+        clear_vec_bounded(&mut self.k0_fixup_deletes, limit);
+        clear_vec_bounded(&mut self.k0_fixup_inserts, limit);
+        clear_vec_bounded(&mut self.table_ops, limit);
         self.prev_fresh_table_rowid = None;
         self.rbr_explicit_rid = None;
         self.rbr_final_rid = 0;
@@ -3209,19 +3441,43 @@ impl ConflictBatchState {
         self.rbr_target_idx_positioned = None;
         self.rbr_is_disk_replace = false;
         self.affected_rowids.clear();
+        if self
+            .affected_rowids
+            .capacity()
+            .saturating_mul(std::mem::size_of::<i64>())
+            > limit
+        {
+            self.affected_rowids.shrink_to_fit();
+        }
         self.fresh_rowid_to_row_idx.clear();
+        if self
+            .fresh_rowid_to_row_idx
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(i64, usize)>())
+            > limit
+        {
+            self.fresh_rowid_to_row_idx.shrink_to_fit();
+        }
         self.disk_updated_map.clear();
-        self.cur_row.clear();
-        self.set_results.clear();
-        self.scratch_orig_tracked.clear();
+        if self
+            .disk_updated_map
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(i64, usize)>())
+            > limit
+        {
+            self.disk_updated_map.shrink_to_fit();
+        }
+        self.cur_row.clear_and_shrink(limit);
+        self.set_results.clear_and_shrink(limit);
+        self.scratch_orig_tracked.clear_and_shrink(limit);
         for v in &mut self.deferred_unique_null_inserts {
-            v.clear();
+            clear_vec_bounded(v, limit);
         }
         for v in &mut self.write_index_deletes {
-            v.clear();
+            clear_vec_bounded(v, limit);
         }
         for v in &mut self.write_index_inserts {
-            v.clear();
+            clear_vec_bounded(v, limit);
         }
         self.total_changes = 0;
         self.last_fresh_arrival = None;
@@ -3375,9 +3631,10 @@ impl OpBulkInsertState {
     }
 
     /// Drops all per-run row values, serialized record bytes, and error states while keeping
-    /// the statement-owned spine and scratch capacities warm for the next execution.
+    /// the statement-owned spine warm and releasing oversized (`> os_page_size()`) scratch buffers.
     #[inline(never)]
     pub(crate) fn clear_for_reuse(&mut self) {
+        let limit = scratch_retain_limit_bytes();
         self.phase = BulkExecPhase::Init;
         self.index_seek_step = IndexSeekStep::Seek;
         self.num_rows = 0;
@@ -3393,15 +3650,19 @@ impl OpBulkInsertState {
             v.clear();
         }
         self.earliest = None;
-        if matches!(self.record_reg, Register::Record(_)) {
-            let buf = self.record_reg.take_buf();
-            self.record_reg
-                .put_record_into_null_register(ImmutableRecord::from_buf(buf));
+        if let Register::Record(ref rec) = self.record_reg {
+            if rec.as_blob().capacity() > limit {
+                self.record_reg.set_null();
+            } else {
+                let buf = self.record_reg.take_buf();
+                self.record_reg
+                    .put_record_into_null_register(ImmutableRecord::from_buf(buf));
+            }
         } else {
             self.record_reg.set_null();
         }
-        self.check_stack.clear();
-        self.scratch_vals.clear();
+        clear_vec_bounded(&mut self.check_stack, limit);
+        clear_vec_bounded(&mut self.scratch_vals, limit);
         self.stage1_resume_row = 0;
         self.holding_mvcc_rowid_lock = false;
         if let Some(c) = self.conflict.as_deref_mut() {
@@ -6682,6 +6943,9 @@ impl OpBulkInsertState {
                             advance_run(self);
                         }
                         BulkConflictPolicy::OrReplacePk => {
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.record_fresh_arrival(last_row, rowid);
+                            }
                             if self.earliest.is_some() {
                                 advance_run(self);
                             } else if !data.indices.is_empty() {
@@ -6695,7 +6959,6 @@ impl OpBulkInsertState {
                             } else {
                                 self.build_table_record(last_row)?;
                                 if let Some(c) = self.conflict.as_mut() {
-                                    c.record_fresh_arrival(last_row, rowid);
                                     let delta = i64::try_from(run_len).map_err(|_| {
                                         LimboError::InternalError(
                                             "bulk replace changes overflow".into(),
@@ -8249,11 +8512,11 @@ impl OpBulkInsertState {
                             advance_op(self);
                             return Ok(IOResult::Done(()));
                         }
-                        if let Some(c) = self.conflict.as_mut() {
-                            c.prev_fresh_table_rowid = Some(rowid);
-                        }
                         if let Some(ref e) = self.earliest {
                             if (row_idx, ViolationPhase::Unique(0)) >= e.key() {
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.prev_fresh_table_rowid = Some(rowid);
+                                }
                                 advance_op(self);
                                 return Ok(IOResult::Done(()));
                             }
@@ -8283,15 +8546,20 @@ impl OpBulkInsertState {
                     };
                     Self::record_table_seek(state);
 
-                    if !skip_pk_conflict_check && matches!(seek_res, SeekResult::Found) {
-                        EarliestViolation::record(
-                            &mut self.earliest,
-                            row_idx,
-                            ViolationPhase::Unique(0),
-                            Self::pk_unique_err(data),
-                        );
-                        advance_op(self);
-                        return Ok(IOResult::Done(()));
+                    if !skip_pk_conflict_check {
+                        if let Some(c) = self.conflict.as_mut() {
+                            c.prev_fresh_table_rowid = Some(rowid);
+                        }
+                        if matches!(seek_res, SeekResult::Found) {
+                            EarliestViolation::record(
+                                &mut self.earliest,
+                                row_idx,
+                                ViolationPhase::Unique(0),
+                                Self::pk_unique_err(data),
+                            );
+                            advance_op(self);
+                            return Ok(IOResult::Done(()));
+                        }
                     }
                     if self.earliest.is_none() {
                         self.build_table_record(row_idx)?;
@@ -9270,6 +9538,7 @@ impl OpBulkInsertState {
                 Ok(IOResult::Done(()))
             }
             RowByRowStep::ProbeUnique { mut u_pos } => {
+                let start_u_pos = u_pos;
                 let positioned_target = self
                     .conflict
                     .as_ref()
@@ -9338,6 +9607,15 @@ impl OpBulkInsertState {
                     }
                     return Ok(IOResult::Done(()));
                 };
+
+                if u_pos != start_u_pos {
+                    if let Some(c) = self.conflict.as_mut() {
+                        c.phase = ConflictExecPhase::RowByRow {
+                            order_pos,
+                            step: RowByRowStep::ProbeUnique { u_pos },
+                        };
+                    }
+                }
 
                 let Some(spec) = data.indices.get(idx_pos) else {
                     return Err(LimboError::InternalError(
@@ -9495,6 +9773,7 @@ impl OpBulkInsertState {
                 Ok(IOResult::Done(()))
             }
             RowByRowStep::InsertUnique { mut u_pos } => {
+                let start_u_pos = u_pos;
                 while let Some(&idx_pos) = data.unique_indices.get(u_pos) {
                     let Some(spec) = data.indices.get(idx_pos) else {
                         return Err(LimboError::InternalError(
@@ -9519,6 +9798,14 @@ impl OpBulkInsertState {
                     advance_row(self);
                     return Ok(IOResult::Done(()));
                 };
+                if u_pos != start_u_pos {
+                    if let Some(c) = self.conflict.as_mut() {
+                        c.phase = ConflictExecPhase::RowByRow {
+                            order_pos,
+                            step: RowByRowStep::InsertUnique { u_pos },
+                        };
+                    }
+                }
                 let Some(spec) = data.indices.get(idx_pos) else {
                     return Err(LimboError::InternalError(
                         "row-by-row insert unique out of bounds".into(),
@@ -9980,11 +10267,9 @@ impl OpBulkInsertState {
                         }
                     }
                 }
-                if last_ok.is_none() {
-                    if let Some((r, rid)) = c.last_fresh_arrival {
-                        if r < violation.row_idx {
-                            last_ok = Some((r, rid));
-                        }
+                if let Some((r, rid)) = c.last_fresh_arrival {
+                    if r < violation.row_idx && last_ok.is_none_or(|(prev_r, _)| r > prev_r) {
+                        last_ok = Some((r, rid));
                     }
                 }
             }

@@ -1754,8 +1754,13 @@ impl ProgramState {
         if max_cursors.is_some() {
             self.pg_upsert_seen = None;
             self.bulk_insert_scratch = None;
-        } else if let Some(seen) = self.pg_upsert_seen.as_mut() {
-            seen.clear();
+        } else {
+            if let Some(seen) = self.pg_upsert_seen.as_mut() {
+                seen.clear();
+            }
+            if let Some(scratch) = self.bulk_insert_scratch.as_mut() {
+                scratch.clear_for_reuse();
+            }
         }
     }
 

@@ -4,13 +4,16 @@
 //! (`cardinality_violation`) enforcement across both `Insn::BulkInsert` and standard VDBE
 //! (`W4-B3`, `T-T1.7.1`, `AC-T1.8.6`, `T-PG.9.3`).
 
+use amphora_engine::io::{FileId, FileSyncType};
 use amphora_engine::{
-    ConnectOpts, Connection, Database, DatabaseOpts, Dialect, LimboError, Numeric, OpenOptions,
-    PlatformIO, PostgresDialect, SqliteDialect, Value, IO,
+    Buffer, Clock, Completion, ConnectOpts, Connection, Database, DatabaseOpts, Dialect, File,
+    LimboError, MemoryIO, MonotonicInstant, Numeric, OpenFlags, OpenOptions, PlatformIO,
+    PostgresDialect, SqliteDialect, StepResult, Value, WallClockInstant, IO,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 struct CountingAlloc;
@@ -19,6 +22,7 @@ thread_local! {
     static ALLOC_COUNTING: Cell<bool> = const { Cell::new(false) };
     static ALLOC_COUNT: Cell<u64> = const { Cell::new(0) };
     static ALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
+    static DEALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAlloc {
@@ -33,6 +37,11 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = ALLOC_COUNTING.try_with(|on| {
+            if on.get() {
+                let _ = DEALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size() as u64));
+            }
+        });
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -53,12 +62,24 @@ static ALLOC: CountingAlloc = CountingAlloc;
 fn count_thread_allocs<T>(work: impl FnOnce() -> T) -> (T, u64, u64) {
     ALLOC_COUNT.with(|n| n.set(0));
     ALLOC_BYTES.with(|b| b.set(0));
+    DEALLOC_BYTES.with(|b| b.set(0));
     ALLOC_COUNTING.with(|on| on.set(true));
     let out = work();
     ALLOC_COUNTING.with(|on| on.set(false));
     let count = ALLOC_COUNT.with(Cell::get);
     let bytes = ALLOC_BYTES.with(Cell::get);
     (out, count, bytes)
+}
+
+fn count_thread_dealloc_bytes<T>(work: impl FnOnce() -> T) -> (T, u64) {
+    ALLOC_COUNT.with(|n| n.set(0));
+    ALLOC_BYTES.with(|b| b.set(0));
+    DEALLOC_BYTES.with(|b| b.set(0));
+    ALLOC_COUNTING.with(|on| on.set(true));
+    let out = work();
+    ALLOC_COUNTING.with(|on| on.set(false));
+    let dealloc = DEALLOC_BYTES.with(Cell::get);
+    (out, dealloc)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1067,8 +1088,7 @@ fn pg_21000_cardinality_violation_fast_path_and_standard_vdbe_all_modes() {
             .unwrap();
 
         // A1. Fresh duplicate on PK (fast path).
-        let sql_pk_dup =
-            "INSERT INTO fp VALUES (1, 'a', 1), (1, 'b', 2) ON CONFLICT(id) DO UPDATE SET n = excluded.n";
+        let sql_pk_dup = "INSERT INTO fp VALUES (1, 'a', 1), (1, 'b', 2) ON CONFLICT(id) DO UPDATE SET n = excluded.n";
         assert!(explain_has_bulk_insert(conn, sql_pk_dup), "{ctx}: A1");
         let err = conn.execute(sql_pk_dup).unwrap_err();
         assert_pg_21000(err, &format!("{ctx} A1 fresh PK dup"));
@@ -1076,8 +1096,7 @@ fn pg_21000_cardinality_violation_fast_path_and_standard_vdbe_all_modes() {
         assert_rows_typed(&query(conn, "SELECT * FROM fp"), &[], &format!("{ctx} A1"));
 
         // A2. Fresh duplicate on secondary UNIQUE (fast path).
-        let sql_u_dup =
-            "INSERT INTO fp VALUES (1, 'dup', 1), (2, 'dup', 2) ON CONFLICT(u) DO UPDATE SET n = excluded.n";
+        let sql_u_dup = "INSERT INTO fp VALUES (1, 'dup', 1), (2, 'dup', 2) ON CONFLICT(u) DO UPDATE SET n = excluded.n";
         assert!(explain_has_bulk_insert(conn, sql_u_dup), "{ctx}: A2");
         let err = conn.execute(sql_u_dup).unwrap_err();
         assert_pg_21000(err, &format!("{ctx} A2 fresh secondary UNIQUE dup"));
@@ -3863,4 +3882,931 @@ fn w4b3_r4_conflict_scratch_unpacked_probe_and_monotonic_unique_edge_cases() {
             assert_integrity_ok(conn, &ctx);
         }
     }
+}
+
+/// Deterministic in-memory `IO` that defers every read/write/sync/truncate completion until the
+/// next `IO::step()`, forcing `StepResult::IO` yields on every storage I/O without requiring an
+/// optional cargo feature.
+struct DeferredMemoryIO {
+    clock: MemoryIO,
+    files: Mutex<HashMap<String, (FileId, Arc<DeferredMemoryFile>)>>,
+    pending: Arc<Mutex<VecDeque<(Completion, i32)>>>,
+}
+
+struct DeferredMemoryFile {
+    data: Mutex<Vec<u8>>,
+    pending: Arc<Mutex<VecDeque<(Completion, i32)>>>,
+}
+
+impl DeferredMemoryIO {
+    fn new() -> Self {
+        Self {
+            clock: MemoryIO::new(),
+            files: Mutex::new(HashMap::new()),
+            pending: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+}
+
+impl Clock for DeferredMemoryIO {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        self.clock.current_time_monotonic()
+    }
+
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        self.clock.current_time_wall_clock()
+    }
+}
+
+impl IO for DeferredMemoryIO {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        _direct: bool,
+    ) -> amphora_engine::Result<Arc<dyn File>> {
+        let mut files = self.files.lock().unwrap();
+        if let Some((_, f)) = files.get(path) {
+            return Ok(f.clone());
+        }
+        if !flags.contains(OpenFlags::Create) {
+            return Err(amphora_engine::CompletionError::IOError(
+                std::io::ErrorKind::NotFound,
+                "open",
+            )
+            .into());
+        }
+        let id = FileId::from_path_hash(path);
+        let file = Arc::new(DeferredMemoryFile {
+            data: Mutex::new(Vec::new()),
+            pending: self.pending.clone(),
+        });
+        files.insert(path.to_string(), (id, file.clone()));
+        Ok(file)
+    }
+
+    fn remove_file(&self, path: &str) -> amphora_engine::Result<()> {
+        self.files.lock().unwrap().remove(path);
+        Ok(())
+    }
+
+    fn file_id(&self, path: &str) -> amphora_engine::Result<FileId> {
+        self.files
+            .lock()
+            .unwrap()
+            .get(path)
+            .map(|(id, _)| *id)
+            .ok_or_else(|| {
+                amphora_engine::CompletionError::IOError(std::io::ErrorKind::NotFound, "file_id")
+                    .into()
+            })
+    }
+
+    fn supports_shared_wal_coordination(&self) -> bool {
+        false
+    }
+
+    fn step(&self) -> amphora_engine::Result<()> {
+        let drained = {
+            let mut q = self.pending.lock().unwrap();
+            std::mem::take(&mut *q)
+        };
+        for (c, res) in drained {
+            c.complete(res);
+        }
+        Ok(())
+    }
+}
+
+impl File for DeferredMemoryFile {
+    fn lock_file(&self, _exclusive: bool) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+
+    fn unlock_file(&self) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+
+    fn pread(&self, pos: u64, c: Completion) -> amphora_engine::Result<Completion> {
+        let data = self.data.lock().unwrap();
+        let buf = c.as_read().buf();
+        let slice = buf.as_mut_slice();
+        let start = pos as usize;
+        let n = if start >= data.len() {
+            0
+        } else {
+            let avail = (data.len() - start).min(slice.len());
+            slice[..avail].copy_from_slice(&data[start..start + avail]);
+            avail
+        };
+        self.pending
+            .lock()
+            .unwrap()
+            .push_back((c.clone(), n as i32));
+        Ok(c)
+    }
+
+    fn pwrite(
+        &self,
+        pos: u64,
+        buffer: Arc<Buffer>,
+        c: Completion,
+    ) -> amphora_engine::Result<Completion> {
+        let mut data = self.data.lock().unwrap();
+        let start = pos as usize;
+        let src = buffer.as_slice();
+        let end = start + src.len();
+        if data.len() < end {
+            data.resize(end, 0);
+        }
+        data[start..end].copy_from_slice(src);
+        self.pending
+            .lock()
+            .unwrap()
+            .push_back((c.clone(), src.len() as i32));
+        Ok(c)
+    }
+
+    fn pwritev(
+        &self,
+        pos: u64,
+        buffers: Vec<Arc<Buffer>>,
+        c: Completion,
+    ) -> amphora_engine::Result<Completion> {
+        let mut data = self.data.lock().unwrap();
+        let mut offset = pos as usize;
+        let mut total = 0usize;
+        for b in &buffers {
+            let src = b.as_slice();
+            let end = offset + src.len();
+            if data.len() < end {
+                data.resize(end, 0);
+            }
+            data[offset..end].copy_from_slice(src);
+            offset = end;
+            total += src.len();
+        }
+        self.pending
+            .lock()
+            .unwrap()
+            .push_back((c.clone(), total as i32));
+        Ok(c)
+    }
+
+    fn sync(&self, c: Completion, _sync_type: FileSyncType) -> amphora_engine::Result<Completion> {
+        self.pending.lock().unwrap().push_back((c.clone(), 0));
+        Ok(c)
+    }
+
+    fn size(&self) -> amphora_engine::Result<u64> {
+        Ok(self.data.lock().unwrap().len() as u64)
+    }
+
+    fn truncate(&self, len: u64, c: Completion) -> amphora_engine::Result<Completion> {
+        self.data.lock().unwrap().resize(len as usize, 0);
+        self.pending.lock().unwrap().push_back((c.clone(), 0));
+        Ok(c)
+    }
+}
+
+/// Blocker #1 regression (`W4-B3` R5, `T-T1.7.1`, `AC-T1.8.6`):
+/// Path 2b (`run_sorted_merged_table`) must not record `prev_fresh_table_rowid` before
+/// `table_cursor.seek()` finishes yielding `StepResult::IO`, so cold-cache deferred I/O yields
+/// on `ON CONFLICT(u) DO UPDATE` / `DO NOTHING` never abort valid batches with spurious
+/// `UNIQUE constraint failed: t.id`, while genuine duplicate explicit PKs still fail.
+#[test]
+fn w4b3_r5_path2b_sorted_merged_table_survives_deferred_io_yields() {
+    struct CaseOutcome {
+        res: Result<u64, LimboError>,
+        yields: usize,
+        table_rows: Vec<Vec<Value>>,
+        idx_rows: Vec<Vec<Value>>,
+    }
+
+    let run_case = |defer: bool, mode: &str, with_dup_pk: bool| -> CaseOutcome {
+        let io: Arc<dyn IO> = if defer {
+            Arc::new(DeferredMemoryIO::new())
+        } else {
+            Arc::new(MemoryIO::new())
+        };
+        let db_name = format!("path2b_{defer}_{mode}_{with_dup_pk}.db");
+        let db = Database::open(
+            io.clone(),
+            &db_name,
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        conn.execute("PRAGMA cache_size = 2").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT UNIQUE, v TEXT NOT NULL)")
+            .unwrap();
+        // Seed enough wide rows across multiple B-tree leaves so cold seeks yield `StepResult::IO`.
+        let seed_vals = (0..80)
+            .map(|n| {
+                format!(
+                    "({}, 'u-{:04}', '{:04}{}')",
+                    n * 4 + 1,
+                    n,
+                    n,
+                    "x".repeat(220)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute(format!("INSERT INTO t(id, u, v) VALUES {seed_vals}"))
+            .unwrap();
+        drop(conn);
+        drop(db);
+
+        // Reopen on the same `IO`: warm cache (`yields == 0`) for the reference oracle vs cold
+        // 2-page cache + deferred I/O for the yield-resumption arm.
+        let db = Database::open(
+            io.clone(),
+            &db_name,
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        if defer {
+            conn.execute("PRAGMA cache_size = 2").unwrap();
+        }
+
+        let mut rows = Vec::new();
+        for n in 0..40 {
+            if n % 2 == 0 {
+                // Fresh explicit PK + fresh `u` interleaved across the whole keyspace.
+                rows.push(format!(
+                    "({}, 'new-{:04}', 'fresh-{:04}{}')",
+                    n * 8 + 2,
+                    n,
+                    n,
+                    "y".repeat(180)
+                ));
+            } else {
+                // Existing `u` hitting disk row (exercises Path 2b merged fresh + disk update).
+                rows.push(format!(
+                    "({}, 'u-{:04}', 'upd-{:04}{}')",
+                    n * 8 + 3,
+                    n,
+                    n,
+                    "z".repeat(180)
+                ));
+            }
+        }
+        if with_dup_pk {
+            // Genuine duplicate explicit PK (`id = 2`) in the same batch must still abort.
+            rows.push(format!("(2, 'dup-pk-u', 'dup{}')", "w".repeat(120)));
+        }
+        let sql = match mode {
+            "do_update" => format!(
+                "INSERT INTO t(id, u, v) VALUES {} ON CONFLICT(u) DO UPDATE SET v = excluded.v",
+                rows.join(", ")
+            ),
+            "do_nothing" => format!(
+                "INSERT INTO t(id, u, v) VALUES {} ON CONFLICT(u) DO NOTHING",
+                rows.join(", ")
+            ),
+            other => panic!("unexpected mode {other}"),
+        };
+        assert!(
+            explain_has_bulk_insert(&conn, &sql),
+            "Path 2b {mode} must select BulkInsert"
+        );
+
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let mut yields = 0usize;
+        let step_res = loop {
+            match stmt.step() {
+                Ok(StepResult::Done) => break Ok(stmt.metrics().rows_written),
+                Ok(StepResult::IO) => {
+                    yields += 1;
+                    io.step().unwrap();
+                }
+                Ok(StepResult::Yield) => io.step().unwrap(),
+                Ok(other) => panic!("unexpected step result {other:?}"),
+                Err(e) => break Err(e),
+            }
+        };
+        drop(stmt);
+        let table_rows = query(&conn, "SELECT id, u, v FROM t ORDER BY id");
+        let idx_rows = query(
+            &conn,
+            "SELECT u, id FROM t INDEXED BY sqlite_autoindex_t_1 ORDER BY u",
+        );
+        assert_integrity_ok(
+            &conn,
+            &format!("path2b defer={defer} mode={mode} dup={with_dup_pk}"),
+        );
+        CaseOutcome {
+            res: step_res,
+            yields,
+            table_rows,
+            idx_rows,
+        }
+    };
+
+    for mode in ["do_update", "do_nothing"] {
+        let reference = run_case(false, mode, false);
+        let deferred = run_case(true, mode, false);
+        assert!(
+            deferred.yields > 0,
+            "path2b {mode}: MemoryYieldIO must actually yield I/O"
+        );
+        let ref_writes = reference.res.unwrap();
+        let def_writes = deferred.res.unwrap_or_else(|e| {
+            panic!(
+                "path2b {mode} spuriously failed under deferred I/O ({} yields): {e:?}",
+                deferred.yields
+            )
+        });
+        assert_eq!(def_writes, ref_writes, "path2b {mode}: rows_written parity");
+        assert_rows_typed(
+            &deferred.table_rows,
+            &reference.table_rows,
+            &format!("path2b {mode}: table parity"),
+        );
+        assert_rows_typed(
+            &deferred.idx_rows,
+            &reference.idx_rows,
+            &format!("path2b {mode}: unique index parity"),
+        );
+
+        // Negative control: genuine duplicate explicit PK still fails with `t.id` UNIQUE error.
+        let ref_dup = run_case(false, mode, true);
+        let def_dup = run_case(true, mode, true);
+        assert!(def_dup.yields > 0, "path2b {mode} dup: must yield I/O");
+        assert_unique_err(
+            ref_dup.res.unwrap_err(),
+            "t.id",
+            &format!("path2b {mode} ref dup"),
+        );
+        assert_unique_err(
+            def_dup.res.unwrap_err(),
+            "t.id",
+            &format!("path2b {mode} def dup"),
+        );
+        assert_rows_typed(
+            &def_dup.table_rows,
+            &ref_dup.table_rows,
+            &format!("path2b {mode}: dup rollback parity"),
+        );
+    }
+}
+
+/// Blocker #2 regression (`W4-B3` R5, `T-T1.7.1`, `AC-T1.8.6`):
+/// Path 3 (`RowByRowStep::InsertUnique`) must persist `u_pos` after queuing NULL-keyed UNIQUE
+/// index entries before `cursor.insert()` yields `StepResult::IO`, preventing duplicate
+/// `(NULL, rowid)` writes into the earlier UNIQUE index on resume.
+#[test]
+fn w4b3_r5_path3_insert_unique_null_resume_no_duplicate_index_writes() {
+    struct NullResumeOutcome {
+        writes: u64,
+        yields: usize,
+        null_scan: Vec<Vec<Value>>,
+        rows: Vec<Vec<Value>>,
+        check: Vec<Vec<Value>>,
+    }
+
+    let run_case = |defer: bool, reverse: bool, policy: &str| -> NullResumeOutcome {
+        let io: Arc<dyn IO> = if defer {
+            Arc::new(DeferredMemoryIO::new())
+        } else {
+            Arc::new(MemoryIO::new())
+        };
+        let db_name = format!("null_resume_{defer}_{reverse}_{policy}.db");
+        let db = Database::open(
+            io.clone(),
+            &db_name,
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        conn.execute("PRAGMA cache_size = 2").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)")
+            .unwrap();
+        let mut defs = [
+            "CREATE UNIQUE INDEX ia ON t(a)",
+            "CREATE UNIQUE INDEX ib ON t(b)",
+        ];
+        if reverse {
+            defs.reverse();
+        }
+        for ddl in defs {
+            conn.execute(ddl).unwrap();
+        }
+        let count = 80usize;
+        let width = 300usize;
+        let seed = (0..count)
+            .map(|n| {
+                format!(
+                    "({}, 'seed-{n}', '{:04}{}')",
+                    2 * n + 1,
+                    2 * n,
+                    "v".repeat(width)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute(format!("INSERT INTO t VALUES {seed}"))
+            .unwrap();
+        drop(conn);
+        drop(db);
+
+        let db = Database::open(
+            io.clone(),
+            &db_name,
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        if defer {
+            conn.execute("PRAGMA cache_size = 2").unwrap();
+        }
+        let vals = (0..count)
+            .map(|n| {
+                format!(
+                    "({}, NULL, '{:04}{}')",
+                    2 * n + 2,
+                    2 * n + 1,
+                    "v".repeat(width)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = match policy {
+            "or_ignore" => format!("INSERT OR IGNORE INTO t VALUES {vals}"),
+            "do_nothing" => format!("INSERT INTO t VALUES {vals} ON CONFLICT DO NOTHING"),
+            other => panic!("unexpected policy {other}"),
+        };
+        assert!(
+            explain_has_bulk_insert(&conn, &sql),
+            "null_resume {policy} reverse={reverse} must select BulkInsert"
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let mut yields = 0usize;
+        loop {
+            match stmt.step().unwrap() {
+                StepResult::Done => break,
+                StepResult::IO => {
+                    yields += 1;
+                    io.step().unwrap();
+                }
+                StepResult::Yield => io.step().unwrap(),
+                other => panic!("unexpected step result {other:?}"),
+            }
+        }
+        let writes = stmt.metrics().rows_written;
+        drop(stmt);
+        let null_scan = query(
+            &conn,
+            "SELECT count(*) FROM t INDEXED BY ia WHERE a IS NULL",
+        );
+        let rows = query(&conn, "SELECT id, a, length(b) FROM t ORDER BY id");
+        let check = query(&conn, "PRAGMA integrity_check");
+        NullResumeOutcome {
+            writes,
+            yields,
+            null_scan,
+            rows,
+            check,
+        }
+    };
+
+    for policy in ["or_ignore", "do_nothing"] {
+        for reverse in [false, true] {
+            let reference = run_case(false, reverse, policy);
+            let deferred = run_case(true, reverse, policy);
+            assert!(
+                deferred.yields > 0,
+                "null_resume {policy} reverse={reverse}: must yield I/O"
+            );
+            assert_eq!(
+                deferred.writes, reference.writes,
+                "null_resume {policy} reverse={reverse}: rows_written diverged under {} I/O yields",
+                deferred.yields
+            );
+            assert_rows_typed(
+                &deferred.null_scan,
+                &reference.null_scan,
+                &format!("null_resume {policy} reverse={reverse}: NULL index count parity"),
+            );
+            assert_rows_typed(
+                &deferred.rows,
+                &reference.rows,
+                &format!("null_resume {policy} reverse={reverse}: table row parity"),
+            );
+            assert_rows_typed(
+                &deferred.check,
+                &reference.check,
+                &format!("null_resume {policy} reverse={reverse}: integrity_check"),
+            );
+            assert_eq!(deferred.check, vec![vec![text("ok")]]);
+        }
+    }
+}
+
+/// Blocker #3 regression (`W4-B3` R5, `T-T1.7.1`, `AC-T1.8.6`):
+/// An unaliased target table literally named `excluded` (any case/quoting) shadows the special
+/// `excluded` pseudo-table in `ON CONFLICT ... DO UPDATE SET`, matching `translate/upsert.rs`
+/// and SQLite (`excluded.v` reads the existing target row `10`, yielding `11`, NOT `21`).
+#[test]
+fn w4b3_r5_table_named_excluded_do_update_matches_standard_vdbe() {
+    for &dialect in &DIALECTS {
+        for &mode in &STORAGE_MODES {
+            let ctx = format!("{dialect:?}/{mode:?}");
+
+            let run_parity = |setup: &[&str],
+                              sql: &str,
+                              verify_sql: &str,
+                              expect_bulk: bool,
+                              expected_rows: &[Vec<Value>],
+                              label: &str| {
+                let db_fast = open_db(dialect, mode);
+                let db_ref = open_db(dialect, mode);
+                for s in setup {
+                    db_fast.conn.execute(*s).unwrap();
+                    db_ref.conn.execute(*s).unwrap();
+                }
+                assert_eq!(
+                    explain_has_bulk_insert(&db_fast.conn, sql),
+                    expect_bulk,
+                    "{ctx}/{label}: BulkInsert eligibility mismatch"
+                );
+                // Non-constant function call disables BulkInsert so `db_ref` runs standard VDBE.
+                let ref_sql = sql.replacen("(1, 20)", "(1, coalesce(20, 20))", 1);
+                assert!(
+                    !explain_has_bulk_insert(&db_ref.conn, &ref_sql),
+                    "{ctx}/{label}: reference SQL must stay on standard VDBE"
+                );
+                db_fast.conn.execute(sql).unwrap();
+                db_ref.conn.execute(&ref_sql).unwrap();
+                let fast_rows = query(&db_fast.conn, verify_sql);
+                let ref_rows = query(&db_ref.conn, verify_sql);
+                assert_rows_typed(
+                    &fast_rows,
+                    &ref_rows,
+                    &format!("{ctx}/{label}: fast vs vdbe"),
+                );
+                assert_rows_typed(
+                    &fast_rows,
+                    expected_rows,
+                    &format!("{ctx}/{label}: expected rows"),
+                );
+                assert_integrity_ok(&db_fast.conn, &format!("{ctx}/{label}"));
+            };
+
+            // Case A: unaliased table literally named `excluded` (`excluded.v` reads existing 10 -> 11).
+            run_parity(
+                &[
+                    "CREATE TABLE excluded(id INTEGER PRIMARY KEY, v INTEGER)",
+                    "INSERT INTO excluded VALUES (1, 10)",
+                ],
+                "INSERT INTO excluded VALUES (1, 20), (2, 30) \
+                 ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1",
+                "SELECT id, v FROM excluded ORDER BY id",
+                false,
+                &[vec![int(1), int(11)], vec![int(2), int(30)]],
+                "unaliased_excluded",
+            );
+
+            // Case B: mixed-case quoted `"Excluded"` unaliased target table.
+            run_parity(
+                &[
+                    "CREATE TABLE \"Excluded\"(id INTEGER PRIMARY KEY, v INTEGER)",
+                    "INSERT INTO \"Excluded\" VALUES (1, 10)",
+                ],
+                "INSERT INTO \"Excluded\" VALUES (1, 20), (2, 30) \
+                 ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1",
+                "SELECT id, v FROM \"Excluded\" ORDER BY id",
+                false,
+                &[vec![int(1), int(11)], vec![int(2), int(30)]],
+                "quoted_mixed_case_Excluded",
+            );
+
+            // Case C: table named `excluded` WITH explicit alias `AS tgt` -> alias replaces table
+            // name in DO UPDATE scope, so `excluded.v` reads incoming (20) and `tgt.v` reads existing (10).
+            run_parity(
+                &[
+                    "CREATE TABLE excluded(id INTEGER PRIMARY KEY, v INTEGER)",
+                    "INSERT INTO excluded VALUES (1, 10)",
+                ],
+                "INSERT INTO excluded AS tgt VALUES (1, 20), (2, 30) \
+                 ON CONFLICT(id) DO UPDATE SET v = tgt.v + excluded.v",
+                "SELECT id, v FROM excluded ORDER BY id",
+                true,
+                &[vec![int(1), int(30)], vec![int(2), int(30)]],
+                "aliased_excluded_as_tgt",
+            );
+
+            // Case D: ordinary table aliased `AS excluded` -> fails closed and reads target row (10+1=11).
+            run_parity(
+                &[
+                    "CREATE TABLE normal_t(id INTEGER PRIMARY KEY, v INTEGER)",
+                    "INSERT INTO normal_t VALUES (1, 10)",
+                ],
+                "INSERT INTO normal_t AS excluded VALUES (1, 20), (2, 30) \
+                 ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1",
+                "SELECT id, v FROM normal_t ORDER BY id",
+                false,
+                &[vec![int(1), int(11)], vec![int(2), int(30)]],
+                "normal_t_as_excluded",
+            );
+        }
+    }
+}
+
+/// Blocker #4 regression (`W4-B3` R5, `T-T1.7.1`, `AC-T1.8.6`):
+/// `INSERT OR REPLACE` must update `last_insert_rowid()` when an earlier row in the batch replaces
+/// an existing disk row and a later row aborts (CHECK/NOT NULL), both with and without earlier
+/// fresh inserts, with and without secondary indexes, and across Path 1 (sorted PK) and Path 3
+/// (auto-rowid `RowByRow`).
+#[test]
+fn w4b3_r5_or_replace_partial_abort_updates_last_insert_rowid() {
+    for &mode in &STORAGE_MODES {
+        for with_index in [true, false] {
+            let ctx = format!("Sqlite/{mode:?}/idx={with_index}");
+            let setup = |conn: &Arc<Connection>| {
+                conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT CHECK(v > 0))")
+                    .unwrap();
+                if with_index {
+                    conn.execute("CREATE INDEX iv ON t(v)").unwrap();
+                }
+                conn.execute("INSERT INTO t VALUES (5, 1), (8, 1)").unwrap();
+                assert_eq!(scalar_i64(conn, "SELECT last_insert_rowid()"), 8);
+            };
+
+            let cases = [
+                // Case A: disk-replace row 0 (`id=5`), then abort row 1 (`v=0`).
+                (
+                    "disk_replace_then_abort",
+                    "INSERT OR REPLACE INTO t VALUES (5, 2), (15, 0)",
+                    5i64,
+                ),
+                // Case B: fresh insert row 0 (`id=2`), disk-replace row 1 (`id=5`), then abort row 2.
+                (
+                    "fresh_then_disk_replace_then_abort",
+                    "INSERT OR REPLACE INTO t VALUES (2, 1), (5, 2), (15, 0)",
+                    5i64,
+                ),
+                // Case C: Path 3 auto-rowid fresh insert row 0 (`id=9`), disk-replace row 1 (`id=5`), then abort.
+                (
+                    "auto_fresh_then_disk_replace_then_abort",
+                    "INSERT OR REPLACE INTO t VALUES (NULL, 1), (5, 2), (15, 0)",
+                    5i64,
+                ),
+            ];
+
+            for (label, sql, expected_last_rowid) in cases {
+                let db_bulk = open_db(DialectKind::Sqlite, mode);
+                setup(&db_bulk.conn);
+                let expect_bulk = !(label.starts_with("auto_") && mode == StorageMode::PagerMvcc);
+                if expect_bulk {
+                    assert!(
+                        explain_has_bulk_insert(&db_bulk.conn, sql),
+                        "{ctx}/{label}: expected BulkInsert"
+                    );
+                }
+                let err_bulk = db_bulk.conn.execute(sql).unwrap_err();
+                assert_check_err(err_bulk, "v > 0", &format!("{ctx}/{label} bulk"));
+
+                let bulk_meta = query(&db_bulk.conn, "SELECT changes(), last_insert_rowid()");
+                let bulk_rows = query(&db_bulk.conn, "SELECT id, v FROM t ORDER BY id");
+                assert_rows_typed(
+                    &bulk_meta,
+                    &[vec![int(0), int(expected_last_rowid)]],
+                    &format!("{ctx}/{label}: bulk changes()/last_insert_rowid()"),
+                );
+                assert_rows_typed(
+                    &bulk_rows,
+                    &[vec![int(5), int(1)], vec![int(8), int(1)]],
+                    &format!("{ctx}/{label}: bulk rollback rows"),
+                );
+                assert_integrity_ok(&db_bulk.conn, &format!("{ctx}/{label} bulk"));
+
+                // Differential parity against standard VDBE (`coalesce` disables BulkInsert).
+                let fallback_sql = sql.replacen("(5, 2)", "(5, coalesce(2, 2))", 1);
+                let db_vdbe = open_db(DialectKind::Sqlite, mode);
+                setup(&db_vdbe.conn);
+                assert!(
+                    !explain_has_bulk_insert(&db_vdbe.conn, &fallback_sql),
+                    "{ctx}/{label}: fallback must not use BulkInsert"
+                );
+                let err_vdbe = db_vdbe.conn.execute(&fallback_sql).unwrap_err();
+                assert_check_err(err_vdbe, "v > 0", &format!("{ctx}/{label} vdbe"));
+                let vdbe_meta = query(&db_vdbe.conn, "SELECT changes(), last_insert_rowid()");
+                assert_rows_typed(
+                    &bulk_meta,
+                    &vdbe_meta,
+                    &format!("{ctx}/{label}: bulk vs vdbe last_insert_rowid parity"),
+                );
+            }
+        }
+    }
+}
+
+/// Blocker #5 regression (`W4-B3` R5, `T-T1.7.1`, `AC-T1.8.6`):
+/// 1. Repeated intra-batch `DO UPDATE` folding on the same row must compact `SlabBytes` in
+///    `O(live_bytes)` instead of appending `O(N * payload)` copies (both `SET v = t.v` self-copy
+///    and distinct large `TEXT`/`BLOB` overwrites across Path 1 and Path 3).
+/// 2. Calling `Statement::reset()` must release oversized (`> os_page_size()`) scratch buffers so
+///    an idle prepared statement retains `O(1)` bytes relative to empty payloads (matching Lens B's
+///    `retention.py` oracle) and remains cleanly reusable afterwards.
+#[test]
+fn w4b3_r5_slab_compaction_and_reset_bounds_memory_retention() {
+    const PAYLOAD: usize = 32_768;
+
+    #[derive(Clone, Copy)]
+    enum Variant {
+        SelfCopyDisk,
+        Path1Distinct,
+        Path3Distinct,
+    }
+
+    let measure = |count: usize, size: usize, variant: Variant| -> (u64, u64) {
+        let db = open_db(DialectKind::Sqlite, StorageMode::Wal);
+        let conn = &db.conn;
+        conn.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, keep_b BLOB NOT NULL, v TEXT NOT NULL, tag TEXT NOT NULL)",
+        )
+        .unwrap();
+        conn.execute("CREATE INDEX idx_t_tag ON t(tag)").unwrap();
+        let mut seed = conn
+            .prepare("INSERT INTO t(id, keep_b, v, tag) VALUES (1, ?, ?, ?)")
+            .unwrap();
+        seed.bind_at(
+            std::num::NonZero::new(1).unwrap(),
+            Value::from_blob(vec![b'K'; size]),
+        )
+        .unwrap();
+        seed.bind_at(std::num::NonZero::new(2).unwrap(), text("s".repeat(size)))
+            .unwrap();
+        seed.bind_at(std::num::NonZero::new(3).unwrap(), text("t".repeat(size)))
+            .unwrap();
+        seed.run_ignore_rows().unwrap();
+        drop(seed);
+
+        let path3 = matches!(variant, Variant::Path3Distinct);
+        let mut row_tuples = Vec::with_capacity(count + usize::from(path3));
+        if path3 {
+            // Leading NULL rowid triggers Path 3 (`RowByRow`) so `ConflictTrackedSlab::update_live_*`
+            // is also exercised across `count` updates to disk row 1.
+            row_tuples.push("(NULL, X'', '', 'auto')".to_string());
+        }
+        for i in 0..count {
+            match variant {
+                Variant::SelfCopyDisk => {
+                    // Use `?1` bound to `""` so the statement uses `BulkBatchSource::Template`
+                    // (reusable scratch across `Statement::reset()`), matching `retention.py`.
+                    row_tuples.push(format!("(1, X'', ?1, 'tag{i}')"));
+                }
+                Variant::Path1Distinct | Variant::Path3Distinct => {
+                    // Alternate 4 reusable bound parameters (`?1..?4`) across all `count` rows so
+                    // every update overwrites with a DISTINCT `size`-byte payload while bound
+                    // parameter storage remains O(1) across `count = 2` vs `count = 64`.
+                    if i % 2 == 0 {
+                        row_tuples.push("(1, X'', ?1, ?2)".to_string());
+                    } else {
+                        row_tuples.push("(1, X'', ?3, ?4)".to_string());
+                    }
+                }
+            }
+        }
+        let values_clause = row_tuples.join(", ");
+        let sql = match variant {
+            Variant::SelfCopyDisk => format!(
+                "INSERT INTO t(id, keep_b, v, tag) VALUES {values_clause} \
+                 ON CONFLICT(id) DO UPDATE SET v = t.v, tag = excluded.tag"
+            ),
+            Variant::Path1Distinct | Variant::Path3Distinct => format!(
+                "INSERT INTO t(id, keep_b, v, tag) VALUES {values_clause} \
+                 ON CONFLICT(id) DO UPDATE SET v = excluded.v, tag = excluded.tag"
+            ),
+        };
+        assert!(
+            explain_has_bulk_insert(conn, &sql),
+            "retention count={count} size={size}: must use BulkInsert"
+        );
+
+        let mut stmt = conn.prepare(&sql).unwrap();
+        match variant {
+            Variant::SelfCopyDisk => {
+                stmt.bind_at(std::num::NonZero::new(1).unwrap(), text(""))
+                    .unwrap();
+            }
+            Variant::Path1Distinct | Variant::Path3Distinct => {
+                stmt.bind_at(std::num::NonZero::new(1).unwrap(), text("a".repeat(size)))
+                    .unwrap();
+                stmt.bind_at(std::num::NonZero::new(2).unwrap(), text("A".repeat(size)))
+                    .unwrap();
+                stmt.bind_at(std::num::NonZero::new(3).unwrap(), text("b".repeat(size)))
+                    .unwrap();
+                stmt.bind_at(std::num::NonZero::new(4).unwrap(), text("B".repeat(size)))
+                    .unwrap();
+            }
+        }
+
+        let (run_res, _allocs, run_bytes) = count_thread_allocs(|| stmt.run_ignore_rows());
+        run_res.unwrap();
+        stmt.reset().unwrap();
+        stmt.clear_bindings();
+        let ((), drop_releases) = count_thread_dealloc_bytes(|| drop(stmt));
+
+        let (expected_v, expected_tag) = match variant {
+            Variant::SelfCopyDisk => ("s".repeat(size), format!("tag{}", count - 1)),
+            Variant::Path1Distinct | Variant::Path3Distinct => {
+                if (count - 1).is_multiple_of(2) {
+                    ("a".repeat(size), "A".repeat(size))
+                } else {
+                    ("b".repeat(size), "B".repeat(size))
+                }
+            }
+        };
+        assert_rows_typed(
+            &query(conn, "SELECT keep_b, v, tag FROM t WHERE id = 1"),
+            &[vec![
+                Value::from_blob(vec![b'K'; size]),
+                text(&expected_v),
+                text(&expected_tag),
+            ]],
+            &format!("retention final row count={count} size={size}"),
+        );
+        assert_integrity_ok(conn, &format!("retention count={count}"));
+        (drop_releases, run_bytes)
+    };
+
+    for (label, variant) in [
+        ("self_copy_disk", Variant::SelfCopyDisk),
+        ("path1_distinct", Variant::Path1Distinct),
+        ("path3_distinct", Variant::Path3Distinct),
+    ] {
+        let (rel2_big, run2_big) = measure(2, PAYLOAD, variant);
+        let (rel2_zero, run2_zero) = measure(2, 0, variant);
+        let (rel64_big, run64_big) = measure(64, PAYLOAD, variant);
+        let (rel64_zero, run64_zero) = measure(64, 0, variant);
+        let cost2 = rel2_big.saturating_sub(rel2_zero);
+        let cost64 = rel64_big.saturating_sub(rel64_zero);
+        let growth = cost64.saturating_sub(cost2);
+        // After Statement::reset(), retained scratch bytes must stay O(1) relative to empty rows.
+        assert!(
+            growth < PAYLOAD as u64,
+            "{label}: retained bytes grew by {growth} B (cost2={cost2}, cost64={cost64}) across 64 vs 2 updates"
+        );
+        // For SelfCopyDisk (`SET v = t.v`), input rows carry 0 bytes of `v`; total allocations
+        // during execution must also stay far below 64 * PAYLOAD (no O(N) disk-payload copy loop).
+        if matches!(variant, Variant::SelfCopyDisk) {
+            let run_extra_64 = run64_big.saturating_sub(run64_zero);
+            let run_extra_2 = run2_big.saturating_sub(run2_zero);
+            assert!(
+                run_extra_64.saturating_sub(run_extra_2) < (16 * PAYLOAD) as u64,
+                "{label}: in-batch allocations scaled with repeat count ({run_extra_2} B -> {run_extra_64} B)"
+            );
+        }
+    }
+}
+
+/// P3 item 6a regression (`W4-B3` R5):
+/// Columnless constant `CHECK (0)` is included in `affected_checks` on `DO UPDATE`, while a
+/// rowid-only `CHECK (id > 0)` on an untouched rowid is skipped during `DO UPDATE` on another
+/// column, matching SQLite 3.54.1 and standard VDBE.
+#[test]
+fn w4b3_r5_do_update_columnless_check_and_rowid_check_parity() {
+    let db = open_db(DialectKind::Sqlite, StorageMode::Wal);
+    let conn = &db.conn;
+    conn.execute("CREATE TABLE t_const(id INTEGER PRIMARY KEY, a INT, CHECK(0))")
+        .unwrap();
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+        .unwrap();
+    conn.execute("INSERT INTO t_const VALUES (1, 10)").unwrap();
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+        .unwrap();
+    let err = conn
+        .execute(
+            "INSERT INTO t_const VALUES (1, 20), (2, 30) ON CONFLICT(id) DO UPDATE SET a = excluded.a",
+        )
+        .unwrap_err();
+    assert_check_err(err, "0", "columnless CHECK(0) on DO UPDATE");
+
+    conn.execute("CREATE TABLE t_rid(id INTEGER PRIMARY KEY, u INT UNIQUE, a INT, CHECK(id > 0))")
+        .unwrap();
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+        .unwrap();
+    conn.execute("INSERT INTO t_rid VALUES (-1, 42, 10)")
+        .unwrap();
+    conn.execute("PRAGMA ignore_check_constraints = OFF")
+        .unwrap();
+    let sql = "INSERT INTO t_rid VALUES (1, 42, 20), (2, 43, 30) \
+               ON CONFLICT(u) DO UPDATE SET a = excluded.a";
+    assert!(
+        explain_has_bulk_insert(conn, sql),
+        "t_rid must use BulkInsert"
+    );
+    conn.execute(sql).unwrap();
+    assert_rows_typed(
+        &query(conn, "SELECT id, u, a FROM t_rid ORDER BY id"),
+        &[
+            vec![int(-1), int(42), int(20)],
+            vec![int(2), int(43), int(30)],
+        ],
+        "rowid-only CHECK(id > 0) skipped when DO UPDATE does not change id",
+    );
 }
