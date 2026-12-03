@@ -5406,10 +5406,11 @@ impl Connection {
                 AttachDatabaseState::Publish { alias, db, pager } => {
                     // Amphora (G7 step 2, `AC-NS.2.1`): with the main database's trees on the
                     // versioned storage, the attached database's go on its own (made, or
-                    // recovered from beside its file), before any statement reads them.
+                    // recovered from beside its file with the schema it holds), before any
+                    // statement reads them.
                     let switch = match self.versioned {
                         Some(_) => db
-                            .versioned_storage(true, None)?
+                            .attached_versioned_storage(pager.clone())?
                             .map(|s| Arc::new(crate::storage::versioned::switch::Switch::new(s))),
                         None => None,
                     };

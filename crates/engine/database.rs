@@ -3199,6 +3199,24 @@ impl Database {
         Ok(slot.clone())
     }
 
+    /// Amphora (G7 step 2, `AC-NS.2.1`): the versioned storage of this database attached on
+    /// `pager` to a connection on the versioned storage, made now (or recovered from beside its
+    /// file) if the database has none yet. The database was opened on its pager's page 1, which
+    /// holds none of the tables a recovered storage keeps in its `sqlite_schema` (tree 1), so the
+    /// schema is read from there, as [`Self::connect`] reads a main database's.
+    pub(crate) fn attached_versioned_storage(
+        self: &Arc<Database>,
+        pager: Arc<Pager>,
+    ) -> Result<Option<Arc<crate::storage::versioned::switch::Storage>>> {
+        let made = self.versioned.lock().is_none();
+        let storage = self.versioned_storage(true, None)?;
+        if made {
+            self._connect(false, Some(pager), None, None, None, StatsRefresh::Deferred)?
+                .load_versioned_schema()?;
+        }
+        Ok(storage)
+    }
+
     pub fn is_readonly(&self) -> bool {
         self.open_flags.contains(OpenFlags::ReadOnly)
     }
