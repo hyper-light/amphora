@@ -1105,6 +1105,694 @@ impl BulkFallbackTxnScope {
     }
 }
 
+struct StreamingInsertOptimization {
+    direct_regs: Option<Vec<usize>>,
+    dead_before_make_record: Option<(usize, Vec<usize>)>,
+    dead_before_insert: Option<(usize, Vec<usize>)>,
+    releases_before_make_record: bool,
+}
+
+fn mark_reg_range(flags: &mut [bool], start: usize, count: usize) -> Option<()> {
+    let end = start.checked_add(count)?;
+    if end > flags.len() {
+        return None;
+    }
+    let slice = flags.get_mut(start..end)?;
+    slice.fill(true);
+    Some(())
+}
+
+fn resolve_branch_pc(offset: crate::vdbe::BranchOffset, insns_len: usize) -> Option<usize> {
+    match offset {
+        crate::vdbe::BranchOffset::Offset(target) => {
+            let pc = usize::try_from(target).ok()?;
+            (pc < insns_len).then_some(pc)
+        }
+        crate::vdbe::BranchOffset::Label(_) | crate::vdbe::BranchOffset::Placeholder => None,
+    }
+}
+
+/// Fail-closed register read/write and branch-target extraction for straight-line single-row
+/// `INSERT` bytecode. Returns `None` for any instruction outside the audited subset (such as
+/// `Program` triggers, coroutines, or loops) so callers fail closed without rewriting.
+fn streaming_insn_effects(
+    insn: &crate::vdbe::insn::Insn,
+    insns_len: usize,
+    mut on_read: impl FnMut(usize, usize) -> Option<()>,
+    mut on_write: impl FnMut(usize, usize) -> Option<()>,
+    mut on_branch: impl FnMut(usize) -> Option<()>,
+) -> Option<bool> {
+    use crate::vdbe::insn::{Insn, RegisterOrLiteral};
+
+    match insn {
+        Insn::Noop
+        | Insn::Close { .. }
+        | Insn::Transaction { .. }
+        | Insn::FkCounter { .. }
+        | Insn::FkCheck { .. }
+        | Insn::CountRows { .. }
+        | Insn::SeekEnd { .. }
+        | Insn::OpenRead { .. } => Some(true),
+        Insn::Init { target_pc } | Insn::Goto { target_pc } => {
+            on_branch(resolve_branch_pc(*target_pc, insns_len)?)?;
+            Some(false)
+        }
+        Insn::Halt {
+            description_reg, ..
+        } => {
+            if let Some(reg) = *description_reg {
+                on_read(reg, 1)?;
+            }
+            Some(false)
+        }
+        Insn::HaltIfNull { target_reg, .. } => {
+            on_read(*target_reg, 1)?;
+            Some(true)
+        }
+        Insn::OpenWrite { root_page, .. } => {
+            if let RegisterOrLiteral::Register(reg) = *root_page {
+                on_read(reg, 1)?;
+            }
+            Some(true)
+        }
+        Insn::NewRowid {
+            rowid_reg,
+            prev_largest_reg,
+            ..
+        } => {
+            if *prev_largest_reg > 0 {
+                on_read(*prev_largest_reg, 1)?;
+            }
+            on_write(*rowid_reg, 1)?;
+            Some(true)
+        }
+        Insn::Null { dest, dest_end } => {
+            let end_incl = dest_end.unwrap_or(*dest);
+            let count = end_incl.checked_sub(*dest)?.checked_add(1)?;
+            on_write(*dest, count)?;
+            Some(true)
+        }
+        Insn::SoftNull { reg } => {
+            on_write(*reg, 1)?;
+            Some(true)
+        }
+        Insn::Integer { dest, .. }
+        | Insn::Real { dest, .. }
+        | Insn::String8 { dest, .. }
+        | Insn::Blob { dest, .. }
+        | Insn::RowId { dest, .. }
+        | Insn::IdxRowId { dest, .. }
+        | Insn::Column { dest, .. }
+        | Insn::Variable { dest, .. } => {
+            on_write(*dest, 1)?;
+            Some(true)
+        }
+        Insn::Int64 { out_reg, .. } => {
+            on_write(*out_reg, 1)?;
+            Some(true)
+        }
+        Insn::Copy {
+            src_reg,
+            dst_reg,
+            extra_amount,
+        } => {
+            let count = extra_amount.checked_add(1)?;
+            on_read(*src_reg, count)?;
+            on_write(*dst_reg, count)?;
+            Some(true)
+        }
+        Insn::Move {
+            source_reg,
+            dest_reg,
+            count,
+        } => {
+            on_read(*source_reg, *count)?;
+            on_write(*source_reg, *count)?;
+            on_write(*dest_reg, *count)?;
+            Some(true)
+        }
+        Insn::Affinity {
+            start_reg, count, ..
+        } => {
+            on_read(*start_reg, count.get())?;
+            on_write(*start_reg, count.get())?;
+            Some(true)
+        }
+        Insn::TypeCheck {
+            start_reg, count, ..
+        } => {
+            on_read(*start_reg, *count)?;
+            on_write(*start_reg, *count)?;
+            Some(true)
+        }
+        Insn::Cast { reg, .. }
+        | Insn::RealAffinity { register: reg }
+        | Insn::AddImm { register: reg, .. } => {
+            on_read(*reg, 1)?;
+            on_write(*reg, 1)?;
+            Some(true)
+        }
+        Insn::MustBeInt { reg, target_pc } => {
+            on_read(*reg, 1)?;
+            on_write(*reg, 1)?;
+            if let Some(target) = *target_pc {
+                on_branch(resolve_branch_pc(target, insns_len)?)?;
+            }
+            Some(true)
+        }
+        Insn::MemMax { dest_reg, src_reg } => {
+            on_read(*dest_reg, 1)?;
+            on_read(*src_reg, 1)?;
+            on_write(*dest_reg, 1)?;
+            Some(true)
+        }
+        Insn::MakeRecord {
+            start_reg,
+            count,
+            dest_reg,
+            affinity_str,
+            ..
+        } => {
+            let start = usize::try_from(*start_reg).ok()?;
+            let len = usize::try_from(*count).ok()?;
+            let dest = usize::try_from(*dest_reg).ok()?;
+            on_read(start, len)?;
+            if affinity_str.is_some() {
+                on_write(start, len)?;
+            }
+            on_write(dest, 1)?;
+            Some(true)
+        }
+        Insn::Insert {
+            key_reg,
+            record_reg,
+            ..
+        } => {
+            on_read(*key_reg, 1)?;
+            on_read(*record_reg, 1)?;
+            Some(true)
+        }
+        Insn::IdxInsert {
+            record_reg,
+            unpacked_start,
+            unpacked_count,
+            ..
+        } => {
+            on_read(*record_reg, 1)?;
+            if let (Some(start), Some(count)) = (*unpacked_start, *unpacked_count) {
+                let len = usize::try_from(count).ok()?;
+                on_read(start, len)?;
+            }
+            Some(true)
+        }
+        Insn::NoConflict {
+            target_pc,
+            record_reg,
+            num_regs,
+            ..
+        }
+        | Insn::Found {
+            target_pc,
+            record_reg,
+            num_regs,
+            ..
+        }
+        | Insn::NotFound {
+            target_pc,
+            record_reg,
+            num_regs,
+            ..
+        } => {
+            let count = if *num_regs == 0 { 1 } else { *num_regs };
+            on_read(*record_reg, count)?;
+            on_branch(resolve_branch_pc(*target_pc, insns_len)?)?;
+            Some(true)
+        }
+        Insn::NotExists {
+            rowid_reg,
+            target_pc,
+            ..
+        }
+        | Insn::SeekRowid {
+            src_reg: rowid_reg,
+            target_pc,
+            ..
+        } => {
+            on_read(*rowid_reg, 1)?;
+            on_branch(resolve_branch_pc(*target_pc, insns_len)?)?;
+            Some(true)
+        }
+        Insn::SeekGE {
+            start_reg,
+            num_regs,
+            target_pc,
+            ..
+        }
+        | Insn::IdxGE {
+            start_reg,
+            num_regs,
+            target_pc,
+            ..
+        } => {
+            let count = if *num_regs == 0 { 1 } else { *num_regs };
+            on_read(*start_reg, count)?;
+            on_branch(resolve_branch_pc(*target_pc, insns_len)?)?;
+            Some(true)
+        }
+        Insn::IsNull { reg, target_pc }
+        | Insn::NotNull { reg, target_pc }
+        | Insn::If { reg, target_pc, .. }
+        | Insn::IfNot { reg, target_pc, .. } => {
+            on_read(*reg, 1)?;
+            on_branch(resolve_branch_pc(*target_pc, insns_len)?)?;
+            Some(true)
+        }
+        Insn::IfPos { reg, target_pc, .. } => {
+            on_read(*reg, 1)?;
+            on_write(*reg, 1)?;
+            on_branch(resolve_branch_pc(*target_pc, insns_len)?)?;
+            Some(true)
+        }
+        Insn::Eq {
+            lhs,
+            rhs,
+            target_pc,
+            ..
+        }
+        | Insn::Ne {
+            lhs,
+            rhs,
+            target_pc,
+            ..
+        }
+        | Insn::Lt {
+            lhs,
+            rhs,
+            target_pc,
+            ..
+        }
+        | Insn::Le {
+            lhs,
+            rhs,
+            target_pc,
+            ..
+        }
+        | Insn::Gt {
+            lhs,
+            rhs,
+            target_pc,
+            ..
+        }
+        | Insn::Ge {
+            lhs,
+            rhs,
+            target_pc,
+            ..
+        } => {
+            on_read(*lhs, 1)?;
+            on_read(*rhs, 1)?;
+            on_branch(resolve_branch_pc(*target_pc, insns_len)?)?;
+            Some(true)
+        }
+        Insn::FkIfZero { target_pc, .. } => {
+            on_branch(resolve_branch_pc(*target_pc, insns_len)?)?;
+            Some(true)
+        }
+        Insn::Once {
+            target_pc_when_reentered,
+        } => {
+            on_branch(resolve_branch_pc(*target_pc_when_reentered, insns_len)?)?;
+            Some(true)
+        }
+        Insn::Function {
+            start_reg,
+            dest,
+            func,
+            ..
+        } => {
+            on_read(*start_reg, func.arg_count)?;
+            on_write(*dest, 1)?;
+            Some(true)
+        }
+        Insn::Add { lhs, rhs, dest }
+        | Insn::Subtract { lhs, rhs, dest }
+        | Insn::Multiply { lhs, rhs, dest }
+        | Insn::Divide { lhs, rhs, dest }
+        | Insn::Remainder { lhs, rhs, dest }
+        | Insn::Concat { lhs, rhs, dest }
+        | Insn::And { lhs, rhs, dest }
+        | Insn::Or { lhs, rhs, dest } => {
+            on_read(*lhs, 1)?;
+            on_read(*rhs, 1)?;
+            on_write(*dest, 1)?;
+            Some(true)
+        }
+        Insn::ZeroOrNull { rg1, rg2, dest } => {
+            on_read(*rg1, 1)?;
+            on_read(*rg2, 1)?;
+            on_write(*dest, 1)?;
+            Some(true)
+        }
+        Insn::Not { reg, dest } | Insn::IsTrue { reg, dest, .. } => {
+            on_read(*reg, 1)?;
+            on_write(*dest, 1)?;
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// Iterative forward-reachability over-approximation of every register that may be read on any
+/// path starting at `start_pc`. Returns `None` if any reachable instruction is unrecognized.
+fn reachable_reg_reads(
+    insns: &[(crate::vdbe::insn::Insn, usize)],
+    max_registers: usize,
+    start_pc: usize,
+) -> Option<Vec<bool>> {
+    if start_pc >= insns.len() {
+        return None;
+    }
+    let mut visited = vec![false; insns.len()];
+    let mut may_read = vec![false; max_registers];
+    let mut worklist = Vec::new();
+    worklist.push(start_pc);
+
+    while let Some(pc) = worklist.pop() {
+        let seen = visited.get_mut(pc)?;
+        if *seen {
+            continue;
+        }
+        *seen = true;
+        let (insn, _) = insns.get(pc)?;
+        let falls_through = streaming_insn_effects(
+            insn,
+            insns.len(),
+            |start, count| mark_reg_range(&mut may_read, start, count),
+            |_start, _count| Some(()),
+            |target| {
+                worklist.push(target);
+                Some(())
+            },
+        )?;
+        if falls_through {
+            if let Some(next) = pc.checked_add(1).filter(|&n| n < insns.len()) {
+                worklist.push(next);
+            }
+        }
+    }
+    Some(may_read)
+}
+
+/// Over-approximation of registers written before `limit_pc`; falls back to all registers if any
+/// preceding instruction is outside the audited subset (always sound for nulling dead regs).
+fn regs_written_before(
+    insns: &[(crate::vdbe::insn::Insn, usize)],
+    max_registers: usize,
+    limit_pc: usize,
+) -> Vec<bool> {
+    let mut written = vec![false; max_registers];
+    let prefix = insns.get(..limit_pc).unwrap_or(insns);
+    for (insn, _) in prefix {
+        if streaming_insn_effects(
+            insn,
+            insns.len(),
+            |_start, _count| Some(()),
+            |start, count| mark_reg_range(&mut written, start, count),
+            |_target| Some(()),
+        )
+        .is_none()
+        {
+            written.fill(true);
+            return written;
+        }
+    }
+    written
+}
+
+fn dead_regs_for_point(
+    insns: &[(crate::vdbe::insn::Insn, usize)],
+    max_registers: usize,
+    target_pc: usize,
+) -> Option<Vec<usize>> {
+    let may_read = reachable_reg_reads(insns, max_registers, target_pc)?;
+    let written = regs_written_before(insns, max_registers, target_pc);
+    let mut dead = Vec::new();
+    for (reg, (&is_written, &is_read)) in written.iter().zip(may_read.iter()).enumerate() {
+        if is_written && !is_read {
+            dead.push(reg);
+        }
+    }
+    Some(dead)
+}
+
+fn analyze_direct_register_binding(
+    insns: &[(crate::vdbe::insn::Insn, usize)],
+    max_registers: usize,
+    expected_params: usize,
+) -> Option<Vec<usize>> {
+    use crate::vdbe::insn::Insn;
+
+    if expected_params == 0 || max_registers == 0 {
+        return None;
+    }
+    let init_pc = match insns.first() {
+        Some((Insn::Init { target_pc }, _)) => {
+            let pc = resolve_branch_pc(*target_pc, insns.len())?;
+            (pc > 0).then_some(pc)?
+        }
+        _ => return None,
+    };
+
+    // Verify `init_pc..` prologue touches zero registers before jumping to `pc = 1`.
+    let mut init_goto_pc = None;
+    for pc in init_pc..insns.len() {
+        let (insn, _) = insns.get(pc)?;
+        match insn {
+            Insn::Transaction { .. } | Insn::Noop => {}
+            Insn::Goto { target_pc } if resolve_branch_pc(*target_pc, insns.len()) == Some(1) => {
+                init_goto_pc = Some(pc);
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let init_goto_pc = init_goto_pc?;
+
+    let mut param_regs: Vec<Option<usize>> = vec![None; expected_params];
+    let mut reg_var_pc: Vec<Option<usize>> = vec![None; max_registers];
+    let mut max_var_pc: usize = 0;
+
+    for (pc, (insn, _)) in insns.iter().enumerate() {
+        if let Insn::Variable { index, dest } = insn {
+            let slot = index.get().checked_sub(1)?;
+            let reg_slot = param_regs.get_mut(slot)?;
+            if reg_slot.is_some() || *dest >= max_registers {
+                return None;
+            }
+            let dest_owner = reg_var_pc.get_mut(*dest)?;
+            if dest_owner.is_some() {
+                return None;
+            }
+            *reg_slot = Some(*dest);
+            *dest_owner = Some(pc);
+            max_var_pc = max_var_pc.max(pc);
+        }
+    }
+
+    if max_var_pc == 0 || max_var_pc >= init_pc {
+        return None;
+    }
+    let mut resolved_regs = Vec::new();
+    resolved_regs.try_reserve_exact(expected_params).ok()?;
+    for reg in param_regs {
+        resolved_regs.push(reg?);
+    }
+
+    // Verify every instruction in the program has known branch targets and no branch other than
+    // the Init prologue jumps into `0..=max_var_pc`, and that `1..=max_var_pc` is straight-line
+    // with zero reads/writes to any direct-bound destination register prior to its `Variable`.
+    for (pc, (insn, _)) in insns.iter().enumerate() {
+        let in_prefix = pc >= 1 && pc <= max_var_pc;
+        let is_var = matches!(insn, Insn::Variable { .. });
+        let mut branch_count: usize = 0;
+        let mut read_dest_early = false;
+        let mut write_dest_early = false;
+        let mut bad_branch = false;
+        let falls_through = streaming_insn_effects(
+            insn,
+            insns.len(),
+            |start, count| {
+                if in_prefix && !is_var {
+                    let end = start.checked_add(count)?;
+                    for r in start..end {
+                        if let Some(Some(vp)) = reg_var_pc.get(r) {
+                            if pc < *vp {
+                                read_dest_early = true;
+                            }
+                        }
+                    }
+                }
+                Some(())
+            },
+            |start, count| {
+                if in_prefix && !is_var {
+                    let end = start.checked_add(count)?;
+                    for r in start..end {
+                        if let Some(Some(vp)) = reg_var_pc.get(r) {
+                            if pc < *vp {
+                                write_dest_early = true;
+                            }
+                        }
+                    }
+                }
+                Some(())
+            },
+            |target| {
+                branch_count = branch_count.saturating_add(1);
+                if target <= max_var_pc && !(pc == init_goto_pc && target == 1) {
+                    bad_branch = true;
+                }
+                Some(())
+            },
+        )?;
+        if read_dest_early || write_dest_early || bad_branch {
+            return None;
+        }
+        if in_prefix && (!falls_through || branch_count > 0) {
+            return None;
+        }
+    }
+
+    Some(resolved_regs)
+}
+
+fn analyze_streaming_insert_program(
+    insns: &[(crate::vdbe::insn::Insn, usize)],
+    max_registers: usize,
+    expected_params: usize,
+) -> StreamingInsertOptimization {
+    use crate::vdbe::insn::{InsertFlags, Insn};
+
+    let direct_regs = analyze_direct_register_binding(insns, max_registers, expected_params);
+
+    // Locate the unique non-ephemeral table `Insn::Insert` and the unique preceding table
+    // `Insn::MakeRecord { index_name: None, .. }`.
+    let mut table_insert_pc: Option<usize> = None;
+    let mut insert_count: usize = 0;
+    for (pc, (insn, _)) in insns.iter().enumerate() {
+        if let Insn::Insert { flag, .. } = insn {
+            if !flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT) {
+                table_insert_pc = Some(pc);
+                insert_count = insert_count.saturating_add(1);
+            }
+        }
+    }
+    let Some(pc_insert) = table_insert_pc.filter(|_| insert_count == 1) else {
+        return StreamingInsertOptimization {
+            direct_regs,
+            dead_before_make_record: None,
+            dead_before_insert: None,
+            releases_before_make_record: false,
+        };
+    };
+
+    let mut table_mr_pc: Option<usize> = None;
+    let mut mr_count: usize = 0;
+    if let Some(prefix) = insns.get(..pc_insert) {
+        for (pc, (insn, _)) in prefix.iter().enumerate() {
+            if let Insn::MakeRecord {
+                index_name: None, ..
+            } = insn
+            {
+                table_mr_pc = Some(pc);
+                mr_count = mr_count.saturating_add(1);
+            }
+        }
+    }
+
+    let dead_before_make_record = table_mr_pc
+        .filter(|_| mr_count == 1)
+        .and_then(|pc_mr| dead_regs_for_point(insns, max_registers, pc_mr).map(|d| (pc_mr, d)));
+    let releases_before_make_record = dead_before_make_record.is_some();
+    let dead_before_insert =
+        dead_regs_for_point(insns, max_registers, pc_insert).map(|d| (pc_insert, d));
+
+    StreamingInsertOptimization {
+        direct_regs,
+        dead_before_make_record,
+        dead_before_insert,
+        releases_before_make_record,
+    }
+}
+
+/// Redirects `insns[target_pc]` to an end-of-program trampoline that nulls every register in
+/// `dead_regs` (coalesced into contiguous ranges), executes the original fall-through instruction,
+/// and jumps back to `target_pc + 1`. Leaves every original PC in `0..old_len` invariant.
+fn install_dead_reg_null_trampoline(
+    insns: &mut Vec<(crate::vdbe::insn::Insn, usize)>,
+    target_pc: usize,
+    dead_regs: &[usize],
+) -> bool {
+    use crate::vdbe::insn::Insn;
+    use crate::vdbe::BranchOffset;
+
+    let Some(ret_pc_usize) = target_pc.checked_add(1) else {
+        return false;
+    };
+    let (Ok(tramp_pc), Ok(ret_pc)) = (u32::try_from(insns.len()), u32::try_from(ret_pc_usize))
+    else {
+        return false;
+    };
+    let Some(slot) = insns.get_mut(target_pc) else {
+        return false;
+    };
+    let orig_idx = slot.1;
+    let orig_insn = std::mem::replace(
+        slot,
+        (
+            Insn::Goto {
+                target_pc: BranchOffset::Offset(tramp_pc),
+            },
+            orig_idx,
+        ),
+    );
+
+    let mut iter = dead_regs.iter().copied();
+    if let Some(mut run_start) = iter.next() {
+        let mut run_end = run_start;
+        for reg in iter {
+            if reg == run_end.saturating_add(1) {
+                run_end = reg;
+            } else {
+                insns.push((
+                    Insn::Null {
+                        dest: run_start,
+                        dest_end: (run_end > run_start).then_some(run_end),
+                    },
+                    orig_idx,
+                ));
+                run_start = reg;
+                run_end = reg;
+            }
+        }
+        insns.push((
+            Insn::Null {
+                dest: run_start,
+                dest_end: (run_end > run_start).then_some(run_end),
+            },
+            orig_idx,
+        ));
+    }
+    insns.push(orig_insn);
+    insns.push((
+        Insn::Goto {
+            target_pc: BranchOffset::Offset(ret_pc),
+        },
+        orig_idx,
+    ));
+    true
+}
+
 impl Connection {
     pub fn context<C: Any>(&self) -> Option<&C> {
         self.context.as_deref()?.downcast_ref()
@@ -3163,7 +3851,7 @@ impl Connection {
         &self,
         target: &ResolvedBulkTarget,
         col_slice: &[&str],
-    ) -> Result<crate::storage::bulk_insert::BulkEligibility> {
+    ) -> Result<crate::storage::bulk_insert::BulkEligibility<'_>> {
         use crate::storage::bulk_insert::{
             analyze_eligibility, BulkConflictIntent, BulkEligibility, BulkEligibilityContext,
         };
@@ -3547,6 +4235,153 @@ impl Connection {
                 Err(err)
             }
         }
+    }
+
+    /// Prepares a single-row parameterized `INSERT` statement for low-copy streaming execution.
+    ///
+    /// Returns `(stmt, direct_regs, releases_before_make_record)`:
+    /// - When `direct_regs` is `Some`, each `Insn::Variable` is replaced with `Insn::Noop` and
+    ///   [`Self::load_streaming_insert_row`] moves owned `Value`s directly into `ProgramState::registers`
+    ///   without cloning through `ProgramState::parameters`.
+    /// - End-of-program trampolines release dead payload-bearing registers (`Insn::Null`) before
+    ///   table `Insn::MakeRecord` and `Insn::Insert` whenever forward reachability proves zero
+    ///   subsequent reads; `releases_before_make_record` reports whether pre-`MakeRecord` dead
+    ///   temporaries (such as `CHECK` function-argument copies) are released before record build.
+    pub fn prepare_streaming_insert(
+        self: &Arc<Connection>,
+        sql: &str,
+        expected_params: usize,
+    ) -> Result<(Statement, Option<Vec<usize>>, bool)> {
+        let stmt = self.prepare(sql)?;
+        self.optimize_streaming_insert(stmt, expected_params)
+    }
+
+    /// Optimizes an already-prepared single-row parameterized `INSERT` statement for low-copy
+    /// streaming execution without re-parsing or re-planning its SQL.
+    pub fn optimize_streaming_insert(
+        self: &Arc<Connection>,
+        stmt: Statement,
+        expected_params: usize,
+    ) -> Result<(Statement, Option<Vec<usize>>, bool)> {
+        self.optimize_streaming_insert_stmt(stmt, expected_params)
+    }
+
+    /// Moves `values` into a statement prepared by [`Self::prepare_streaming_insert`], refreshing
+    /// from `sql` only if the connection schema/context generation moved.
+    pub fn load_streaming_insert_row(
+        stmt: &mut Statement,
+        direct_regs: &mut Option<Vec<usize>>,
+        releases_before_make_record: &mut bool,
+        sql: &str,
+        values: Vec<Value>,
+    ) -> Result<()> {
+        if stmt.program.connection.mv_store().is_some() {
+            stmt.program.connection.maybe_update_schema();
+        }
+        if !stmt.program.is_compatible_with(&stmt.program.connection) {
+            let conn = Arc::clone(&stmt.program.connection);
+            let (new_stmt, new_regs, new_releases) =
+                conn.prepare_streaming_insert(sql, values.len())?;
+            *stmt = new_stmt;
+            *direct_regs = new_regs;
+            *releases_before_make_record = new_releases;
+        }
+        stmt.reset()?;
+        if let Some(param_regs) = direct_regs.as_deref() {
+            if param_regs.len() == values.len() {
+                let state = stmt.subprogram_state();
+                for (&dest_reg, val) in param_regs.iter().zip(values) {
+                    state.set_register(dest_reg, crate::vdbe::Register::Value(val));
+                }
+                return Ok(());
+            }
+        }
+        for (idx, val) in values.into_iter().enumerate() {
+            let nz = idx
+                .checked_add(1)
+                .and_then(std::num::NonZero::new)
+                .ok_or(LimboError::OutOfMemory)?;
+            stmt.bind_at(nz, val)?;
+        }
+        Ok(())
+    }
+
+    fn optimize_streaming_insert_stmt(
+        self: &Arc<Connection>,
+        stmt: Statement,
+        expected_params: usize,
+    ) -> Result<(Statement, Option<Vec<usize>>, bool)> {
+        use crate::vdbe::insn::Insn;
+
+        let prepared = stmt.program.prepared();
+        if prepared.is_subprogram
+            || !prepared.planned_tables.is_empty()
+            || !prepared.planned_filters.is_empty()
+            || !prepared.planned_subqueries.is_empty()
+            || prepared.reads_parameter_values
+        {
+            return Ok((stmt, None, false));
+        }
+
+        let opt = analyze_streaming_insert_program(
+            &prepared.insns,
+            prepared.max_registers,
+            expected_params,
+        );
+        let has_rewrite = opt.direct_regs.is_some()
+            || opt
+                .dead_before_make_record
+                .as_ref()
+                .is_some_and(|(_, regs)| !regs.is_empty())
+            || opt
+                .dead_before_insert
+                .as_ref()
+                .is_some_and(|(_, regs)| !regs.is_empty());
+        if !has_rewrite {
+            return Ok((stmt, None, opt.releases_before_make_record));
+        }
+
+        let mut new_prepared = (**prepared).clone();
+        if opt.direct_regs.is_some() {
+            for (insn, _) in &mut new_prepared.insns {
+                if matches!(insn, Insn::Variable { .. }) {
+                    *insn = Insn::Noop;
+                }
+            }
+            // Prevent Statement::reprepare from silently recompiling without bound parameters.
+            new_prepared.sql.clear();
+        }
+
+        let mut releases_before_make_record = opt.releases_before_make_record;
+        if let Some((pc_make_record, dead_regs)) = opt.dead_before_make_record {
+            if !dead_regs.is_empty()
+                && !install_dead_reg_null_trampoline(
+                    &mut new_prepared.insns,
+                    pc_make_record,
+                    &dead_regs,
+                )
+            {
+                releases_before_make_record = false;
+            }
+        }
+        if let Some((pc_insert, dead_regs)) = opt.dead_before_insert {
+            if !dead_regs.is_empty() {
+                let _ = install_dead_reg_null_trampoline(
+                    &mut new_prepared.insns,
+                    pc_insert,
+                    &dead_regs,
+                );
+            }
+        }
+
+        let new_program = Arc::new(new_prepared).bind(Arc::clone(self));
+        let new_stmt = Statement::new(
+            new_program,
+            Arc::clone(stmt.get_pager()),
+            QueryMode::Normal,
+            0,
+        );
+        Ok((new_stmt, opt.direct_regs, releases_before_make_record))
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]

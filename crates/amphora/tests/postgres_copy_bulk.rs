@@ -4080,3 +4080,275 @@ fn bulk_insert_rows_fallback_chunks_over_variable_cap_and_rolls_back_atomically(
         vec![vec![EngineValue::from_i64(40_002)]]
     );
 }
+
+/// Regression for R3 P2 (`AC-T1.1.1`, `AC-MB.1.2`, `T-PG.11.1`):
+/// Do: stream wide (`1.2 MB`) rows through bulk-ineligible COPY paths (`UNIQUE` with auto rowid
+/// and `CHECK (length(a) >= 0)`) under a `4 MiB` session `Memory::Budget` (single-row and
+/// multi-row 256 KiB chunks), plus oversized rows (`2.5 MB` and indexed `1.2 MB` text) and
+/// mid-stream CHECK / `CopyFail` aborts.
+/// Expect: fitting wide rows complete within `<= 1.0x` session budget with exact data integrity
+/// and zero leaked charges; unbudgetable rows fail closed with typed SQLSTATE `53200` and zero
+/// leaked budget charge; mid-stream CHECK (`23514`) and `CopyFail` (`57014`) report exact line
+/// context and roll back cleanly with zero leaked charges.
+#[test]
+fn copy_streaming_wide_row_stays_within_budget_and_rejects_oversized_rows() {
+    let _guard = db_slot();
+    let limit: u64 = 4 * 1024 * 1024;
+    let wide_len: usize = 1_200_000;
+
+    // 1. Single 1.2 MB wide row on both `UNIQUE` and `CHECK (length(a) >= 0)` streaming tables,
+    //    measured end-to-end through `run_copy_chunked` (matching `repro_streaming_wide_row_budget.sh`).
+    for (name, ddl) in [
+        ("stream_uniq", "CREATE TABLE w (k int UNIQUE, a text)"),
+        (
+            "stream_chk",
+            "CREATE TABLE w (k int, a text, CHECK (length(a) >= 0))",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(Box::new(FixedLimit(limit)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join(format!("{name}.db")),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        conn.execute(ddl).unwrap();
+
+        let mut payload = Vec::with_capacity(wide_len + 8);
+        payload.extend_from_slice(b"7\t");
+        payload.extend(std::iter::repeat_n(b'x', wide_len));
+        payload.push(b'\n');
+
+        let before_runs = conn.bulk_insert_fast_path_runs();
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        let base = counting_alloc::reset_peak();
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY w (k, a) FROM STDIN",
+            &payload,
+            256 * 1024,
+        );
+        let peak_growth = counting_alloc::peak().saturating_sub(base);
+        let retained_after = counting_alloc::cur().saturating_sub(base);
+        let transient = peak_growth.saturating_sub(retained_after);
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("COMMIT"))),
+            vec!["COMMIT"]
+        );
+
+        assert_eq!(command_tags(&msgs), vec!["COPY 1"], "case {name}");
+        assert_eq!(
+            conn.bulk_insert_fast_path_runs() - before_runs,
+            0,
+            "case {name} must execute on streaming single-row path"
+        );
+        assert!(
+            u64::try_from(transient).unwrap() <= limit,
+            "case {name}: transient heap ({transient} B) exceeded session budget ({limit} B)"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0, "case {name}");
+        assert_eq!(
+            conn.prepare("SELECT k, length(a), substr(a, 1, 4), substr(a, -4, 4) FROM w")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![
+                amphora_engine::Value::from_i64(7),
+                amphora_engine::Value::from_i64(i64::try_from(wide_len).unwrap()),
+                amphora_engine::Value::build_text("xxxx"),
+                amphora_engine::Value::build_text("xxxx"),
+            ]],
+            "case {name}"
+        );
+    }
+
+    // 2. Multi-row (3 x 1.2 MB) streaming COPY across 256 KiB CopyData chunks (where rows end
+    //    mid-chunk) stays strictly within budget with pre-built wire stream and preserves all rows.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(Box::new(FixedLimit(limit)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join("stream_multi_wide.db"),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        conn.execute("CREATE TABLE w (k int UNIQUE, a text)")
+            .unwrap();
+
+        let mut payload = Vec::with_capacity(3 * (wide_len + 8));
+        for r in 0..3usize {
+            payload.extend_from_slice(format!("{r}\t").as_bytes());
+            payload.extend(std::iter::repeat_n(
+                b'a' + u8::try_from(r).unwrap(),
+                wide_len,
+            ));
+            payload.push(b'\n');
+        }
+        let wire_stream = build_copy_stream("COPY w (k, a) FROM STDIN", &payload, 256 * 1024);
+
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("BEGIN"))),
+            vec!["BEGIN"]
+        );
+        let base = counting_alloc::reset_peak();
+        let msgs = drive(&mut session, &wire_stream);
+        let peak_growth = counting_alloc::peak().saturating_sub(base);
+        let retained_after = counting_alloc::cur().saturating_sub(base);
+        let transient = peak_growth.saturating_sub(retained_after);
+        assert_eq!(
+            command_tags(&drive(&mut session, &query_msg("COMMIT"))),
+            vec!["COMMIT"]
+        );
+
+        assert_eq!(command_tags(&msgs), vec!["COPY 3"]);
+        assert!(
+            u64::try_from(transient).unwrap() <= limit,
+            "3-row streaming wide-row server transient heap ({transient} B) exceeded budget ({limit} B)"
+        );
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(
+            conn.prepare("SELECT k, length(a), substr(a, 1, 2) FROM w ORDER BY k ASC")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![
+                vec![
+                    amphora_engine::Value::from_i64(0),
+                    amphora_engine::Value::from_i64(i64::try_from(wide_len).unwrap()),
+                    amphora_engine::Value::build_text("aa"),
+                ],
+                vec![
+                    amphora_engine::Value::from_i64(1),
+                    amphora_engine::Value::from_i64(i64::try_from(wide_len).unwrap()),
+                    amphora_engine::Value::build_text("bb"),
+                ],
+                vec![
+                    amphora_engine::Value::from_i64(2),
+                    amphora_engine::Value::from_i64(i64::try_from(wide_len).unwrap()),
+                    amphora_engine::Value::build_text("cc"),
+                ],
+            ]
+        );
+    }
+
+    // 3. Oversized wide rows whose live staging exceeds `Memory::Budget` fail closed with typed
+    //    SQLSTATE `53200` and zero leaked budget charge across streaming, indexed-text streaming,
+    //    and bulk-eligible fallback tables.
+    for (name, ddl, row_len) in [
+        (
+            "oversize_stream",
+            "CREATE TABLE w (k int UNIQUE, a text)",
+            2_500_000usize,
+        ),
+        (
+            "oversize_idx_text",
+            "CREATE TABLE w (k int, a text UNIQUE)",
+            1_200_000usize,
+        ),
+        (
+            "oversize_bulk_fallback",
+            "CREATE TABLE w (k int, a text)",
+            2_500_000usize,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(Box::new(FixedLimit(limit)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join(format!("{name}.db")),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        conn.execute(ddl).unwrap();
+
+        let mut payload = Vec::with_capacity(row_len + 8);
+        payload.extend_from_slice(b"1\t");
+        payload.extend(std::iter::repeat_n(b'z', row_len));
+        payload.push(b'\n');
+
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY w (k, a) FROM STDIN",
+            &payload,
+            256 * 1024,
+        );
+        assert!(
+            command_tags(&msgs).is_empty(),
+            "case {name} must refuse oversized row"
+        );
+        let err = msgs
+            .iter()
+            .find(|(t, _)| *t == b'E')
+            .expect("expected ErrorResponse");
+        assert_eq!(
+            error_field(&err.1, b'C').as_deref(),
+            Some("53200"),
+            "case {name} must return SQLSTATE 53200"
+        );
+        assert_eq!(
+            budget.held(Use::Sessions),
+            0,
+            "case {name} must leak zero budget charges on 53200"
+        );
+        assert_eq!(
+            data_rows(&drive(&mut session, &query_msg("SELECT count(*) FROM w"))),
+            vec![vec![Some("0".into())]],
+            "case {name} must leave table empty after refusal"
+        );
+    }
+
+    // 4. Mid-stream CHECK failure (`23514`) and `CopyFail` (`57014`) on streaming wide rows
+    //    preserve exact PG 19 line attribution, roll back atomically, and leak zero budget charge.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(Box::new(FixedLimit(limit)));
+        let (conn, mut session) = open_session_with_conn(
+            &dir.path().join("stream_wide_errors.db"),
+            Some(Arc::clone(&budget)),
+            false,
+        );
+        conn.execute("CREATE TABLE w (k int, a text, CHECK (length(a) > 10))")
+            .unwrap();
+
+        let mut bad_payload = Vec::with_capacity(wide_len + 32);
+        bad_payload.extend_from_slice(b"1\t");
+        bad_payload.extend(std::iter::repeat_n(b'q', wide_len));
+        bad_payload.push(b'\n');
+        bad_payload.extend_from_slice(b"2\tshort\n");
+        let msgs = run_copy_chunked(
+            &mut session,
+            "COPY w (k, a) FROM STDIN",
+            &bad_payload,
+            256 * 1024,
+        );
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("23514"));
+        assert_eq!(error_field(&err.1, b'W').as_deref(), Some("COPY w, line 2"));
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(
+            data_rows(&drive(&mut session, &query_msg("SELECT count(*) FROM w"))),
+            vec![vec![Some("0".into())]]
+        );
+
+        let mut fail_stream = query_msg("COPY w (k, a) FROM STDIN");
+        let mut row1 = Vec::with_capacity(wide_len + 8);
+        row1.extend_from_slice(b"1\t");
+        row1.extend(std::iter::repeat_n(b'p', wide_len));
+        row1.push(b'\n');
+        for chunk in row1.chunks(256 * 1024) {
+            fail_stream.extend(copy_data_msg(chunk));
+        }
+        fail_stream.extend(copy_fail_msg("wide abort"));
+        let msgs = drive(&mut session, &fail_stream);
+        let err = msgs.iter().find(|(t, _)| *t == b'E').unwrap();
+        assert_eq!(error_field(&err.1, b'C').as_deref(), Some("57014"));
+        assert_eq!(error_field(&err.1, b'W').as_deref(), Some("COPY w, line 2"));
+        assert_eq!(budget.held(Use::Sessions), 0);
+        assert_eq!(
+            data_rows(&drive(&mut session, &query_msg("SELECT count(*) FROM w"))),
+            vec![vec![Some("0".into())]]
+        );
+    }
+}

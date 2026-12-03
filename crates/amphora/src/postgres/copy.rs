@@ -16,7 +16,8 @@ use amphora_engine::{
 };
 use amphora_engine_parser::ast::{self, Expr, Literal, UnaryOperator};
 use amphora_pg_analysis::Value;
-use amphora_pg_analysis::copy::{CopyIn as Spec, Event, Reader, Refused, copy_in};
+use amphora_pg_analysis::copy::{CopyFormat, CopyIn as Spec, Event, Reader, Refused, copy_in};
+use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::tree::{NodeId, Tree};
 
 use super::execute::{Block, Executor, Ran, Stop, complete, engine, refusal};
@@ -164,22 +165,102 @@ struct DefaultFootprint {
     record_body_bytes: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaveMode {
-    Normal,
-    SingleRowFallback,
+/// Schema-derived transient heap layout for single-row streaming execution via `copy.insert`.
+///
+/// Mirrors the simultaneously live owned buffers inside [`Executor::insert_single_row`] and the
+/// single-row `INSERT` VDBE program:
+/// - owned row cells moved into `copy.insert` registers (or parameters when direct loading is
+///   unavailable, in which case `Op::Variable` clones payloads into registers),
+/// - any un-released pre-`MakeRecord` register copies (when dead-register release before
+///   `MakeRecord` cannot be proved),
+/// - the table row's serialized SQLite 3 record (`Op::MakeRecord`),
+/// - secondary-index key copies and serialized index records (`emit_commit_phase`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SingleRowLayout {
+    rowid_alias_input_idx: Option<usize>,
+    omitted_record_header_bytes: usize,
+    omitted_record_body_bytes: usize,
+    /// For each secondary index on the table, the supplied `spec.fields` input positions copied
+    /// into that index's key record (all supplied input positions for expression indexes).
+    indexed_input_cols: Vec<Vec<usize>>,
+}
+
+impl SingleRowLayout {
+    fn peak_bytes(
+        &self,
+        values: &[EngineValue],
+        capacity: usize,
+        direct_regs: bool,
+        releases_before_make_record: bool,
+    ) -> Option<usize> {
+        let input_cells = buffered_cells_bytes(values, capacity)?;
+        let mut cloned_payload: usize = 0;
+        let mut table_hdr = self.omitted_record_header_bytes;
+        let mut table_body = self.omitted_record_body_bytes;
+
+        for (idx, val) in values.iter().enumerate() {
+            cloned_payload = cloned_payload.checked_add(cloned_value_heap_bytes(val))?;
+            if self.rowid_alias_input_idx != Some(idx) {
+                let st = SerialType::from(val.as_value_ref());
+                table_hdr = table_hdr.checked_add(varint_len(st.into()))?;
+                table_body = table_body.checked_add(st.size())?;
+            }
+        }
+        let table_record_bytes = Record::calc_header_size(table_hdr).checked_add(table_body)?;
+
+        let param_clone_bytes = if direct_regs { 0 } else { cloned_payload };
+        let pre_record_copy_bytes = if releases_before_make_record {
+            0
+        } else {
+            cloned_payload
+        };
+
+        let mut index_extra_bytes: usize = 0;
+        let rid_st = SerialType::i64();
+        let rid_hdr = varint_len(rid_st.into());
+        let rid_body = rid_st.size();
+        for idx_cols in &self.indexed_input_cols {
+            let mut idx_hdr = rid_hdr;
+            let mut idx_body = rid_body;
+            let mut idx_copy: usize = 0;
+            for &input_idx in idx_cols {
+                if let Some(val) = values.get(input_idx) {
+                    idx_copy = idx_copy.checked_add(cloned_value_heap_bytes(val))?;
+                    let st = SerialType::from(val.as_value_ref());
+                    idx_hdr = idx_hdr.checked_add(varint_len(st.into()))?;
+                    idx_body = idx_body.checked_add(st.size())?;
+                }
+            }
+            let idx_record = Record::calc_header_size(idx_hdr).checked_add(idx_body)?;
+            index_extra_bytes = index_extra_bytes
+                .checked_add(idx_copy)?
+                .checked_add(idx_record)?;
+        }
+
+        input_cells
+            .checked_add(param_clone_bytes)?
+            .checked_add(pre_record_copy_bytes)?
+            .checked_add(table_record_bytes)?
+            .checked_add(index_extra_bytes)
+    }
 }
 
 /// A COPY under way.
+///
+/// `wave_held` and `input_held` are declared after `reader`, `insert`, and `rows` so Drop frees
+/// all owned row/input/statement buffers before refunding `Memory::Budget` (`free-before-refund`).
 pub(super) struct CopyIn {
     spec: Spec,
     reader: Reader,
     insert: Statement,
+    insert_sql: String,
+    direct_regs: Option<Vec<usize>>,
+    releases_before_make_record: bool,
+    single_layout: SingleRowLayout,
     rows: Vec<BufferedRow>,
     /// Schema-derived transient staging layout for `Connection::bulk_insert_rows`, or `None` when
-    /// this COPY flushes via the prepared row-by-row `copy.insert` path.
+    /// this COPY streams row-by-row through `copy.insert`.
     bulk_layout: Option<BulkStagingLayout>,
-    wave_mode: WaveMode,
     wave_fixed_bytes: usize,
     wave_var_bytes: usize,
     wave_peak_scratch: usize,
@@ -469,8 +550,22 @@ fn copy_engine_error(relname: &str, error: LimboError) -> PgError {
     }
 }
 
-/// Converts one decoded COPY row in table-column order into engine values in `spec.fields` order.
-fn convert_row(spec: &Spec, row: &[Option<Value>]) -> Result<Vec<EngineValue>, PgError> {
+/// Converts one decoded COPY value into an engine value without cloning owned text payloads.
+fn to_engine_owned(oid: u32, value: Value) -> Result<EngineValue, LimboError> {
+    match value {
+        Value::Text(mut s) if oid == type_oid::BPCHAR => {
+            let trimmed_len = s.trim_end_matches(' ').len();
+            s.truncate(trimmed_len);
+            Ok(EngineValue::build_text(s))
+        }
+        Value::Text(s) | Value::Unknown(s) => Ok(EngineValue::build_text(s)),
+        other => to_engine(oid, &other),
+    }
+}
+
+/// Converts one decoded COPY row in table-column order into engine values in `spec.fields` order,
+/// consuming `row` so owned text payloads move directly without copying.
+fn convert_row(spec: &Spec, mut row: Vec<Option<Value>>) -> Result<Vec<EngineValue>, PgError> {
     let mut converted = Vec::with_capacity(spec.fields.len());
     for &col_idx in &spec.fields {
         let column = spec.columns.get(col_idx).ok_or_else(|| {
@@ -479,19 +574,113 @@ fn convert_row(spec: &Spec, row: &[Option<Value>]) -> Result<Vec<EngineValue>, P
                 "a column of the copied table is missing",
             )
         })?;
-        let value = row.get(col_idx).ok_or_else(|| {
-            PgError::error(
-                SqlState::INTERNAL_ERROR,
-                "a column value of the copied row is missing",
-            )
-        })?;
+        let value = row
+            .get_mut(col_idx)
+            .ok_or_else(|| {
+                PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "a column value of the copied row is missing",
+                )
+            })?
+            .take();
         let stored = match value {
             None => EngineValue::Null,
-            Some(value) => to_engine(column.type_oid, value).map_err(engine)?,
+            Some(value) => to_engine_owned(column.type_oid, value).map_err(engine)?,
         };
         converted.push(stored);
     }
     Ok(converted)
+}
+
+/// Extracts exact schema-derived byte-accounting metadata for single-row streaming execution via
+/// `copy.insert` (table record overhead for omitted columns and secondary-index column coverage).
+fn extract_single_row_layout(conn: &Arc<Connection>, spec: &Spec) -> SingleRowLayout {
+    let schema = conn.current_schema();
+    let Some(table) = schema.get_table(&spec.relname).and_then(|t| t.btree()) else {
+        return SingleRowLayout::default();
+    };
+
+    let table_cols = table.columns();
+    let mut table_col_to_input: Vec<Option<usize>> = vec![None; table_cols.len()];
+    let mut rowid_alias_input_idx = None;
+    for (input_idx, &col_idx) in spec.fields.iter().enumerate() {
+        let Some(spec_col) = spec.columns.get(col_idx) else {
+            continue;
+        };
+        let Some((table_col_idx, table_col)) = table.get_column(&spec_col.name) else {
+            continue;
+        };
+        if table_col.is_rowid_alias() {
+            rowid_alias_input_idx = Some(input_idx);
+        }
+        if let Some(slot) = table_col_to_input.get_mut(table_col_idx) {
+            *slot = Some(input_idx);
+        }
+    }
+
+    let null_header_bytes = varint_len(SerialType::null().into());
+    let mut omitted_record_header_bytes: usize = 0;
+    let mut omitted_record_body_bytes: usize = 0;
+    for (table_col_idx, col) in table_cols.iter().enumerate() {
+        if col.is_rowid_alias() {
+            omitted_record_header_bytes =
+                omitted_record_header_bytes.saturating_add(null_header_bytes);
+            continue;
+        }
+        if table_col_to_input
+            .get(table_col_idx)
+            .copied()
+            .flatten()
+            .is_some()
+        {
+            continue;
+        }
+        if let Some(default_expr) = col.default.as_deref()
+            && let Some(fp) =
+                constant_default_footprint(default_expr, column_has_text_affinity(&col.ty_str))
+        {
+            omitted_record_header_bytes =
+                omitted_record_header_bytes.saturating_add(fp.record_header_bytes);
+            omitted_record_body_bytes =
+                omitted_record_body_bytes.saturating_add(fp.record_body_bytes);
+        } else {
+            omitted_record_header_bytes =
+                omitted_record_header_bytes.saturating_add(null_header_bytes);
+        }
+    }
+
+    let mut indexed_input_cols = Vec::new();
+    for idx in schema.get_indices(&table.name) {
+        let mut cols = Vec::new();
+        if idx.columns.iter().any(|c| c.expr.is_some()) {
+            cols.extend(0..spec.fields.len());
+        } else {
+            for idx_col in &idx.columns {
+                if let Some(Some(input_idx)) = table_col_to_input.get(idx_col.pos_in_table) {
+                    cols.push(*input_idx);
+                }
+            }
+        }
+        indexed_input_cols.push(cols);
+    }
+
+    SingleRowLayout {
+        rowid_alias_input_idx,
+        omitted_record_header_bytes,
+        omitted_record_body_bytes,
+        indexed_input_cols,
+    }
+}
+
+/// Returns the byte offset immediately after the first line ending (`\r\n`, `\n`, or `\r`) in
+/// `bytes`, keeping CRLF pairs intact.
+fn first_eol_end(bytes: &[u8]) -> Option<usize> {
+    let pos = bytes.iter().position(|&b| b == b'\n' || b == b'\r')?;
+    if bytes.get(pos) == Some(&b'\r') && bytes.get(pos.saturating_add(1)) == Some(&b'\n') {
+        pos.checked_add(2)
+    } else {
+        pos.checked_add(1)
+    }
 }
 
 /// Returns `Ok(Some(BulkStagingLayout))` only when `spec` resolves unambiguously to a `public`
@@ -820,11 +1009,22 @@ impl Executor {
                 binds.join(", ")
             )
         };
-        let insert = self.prepare(&text)?;
-        let bulk_layout = {
-            let conn = Arc::clone(&insert.get_program().connection);
+        let raw_insert = self.prepare(&text)?;
+        let (insert, direct_regs, releases_before_make_record, single_layout, bulk_layout) = {
+            let conn = Arc::clone(&raw_insert.get_program().connection);
+            let (insert, direct_regs, releases_before_make_record) = conn
+                .optimize_streaming_insert(raw_insert, spec.fields.len())
+                .map_err(engine)?;
+            let single_layout = extract_single_row_layout(&conn, spec);
             let session = self.analysis(None);
-            bulk_plan_layout(&conn, spec, &session).map_err(engine)?
+            let bulk_layout = bulk_plan_layout(&conn, spec, &session).map_err(engine)?;
+            (
+                insert,
+                direct_regs,
+                releases_before_make_record,
+                single_layout,
+                bulk_layout,
+            )
         };
         // ReceiveCopyBegin: overall format byte and per-column format codes (0 = text/csv, 1 = binary).
         let overall = spec.format.wire_format();
@@ -857,9 +1057,12 @@ impl Executor {
             spec: spec.clone(),
             reader,
             insert,
+            insert_sql: text,
+            direct_regs,
+            releases_before_make_record,
+            single_layout,
             rows: Vec::new(),
             bulk_layout,
-            wave_mode: WaveMode::Normal,
             wave_fixed_bytes: 0,
             wave_var_bytes: 0,
             wave_peak_scratch: 0,
@@ -998,14 +1201,20 @@ impl Executor {
         }
     }
 
+    /// Releases held wave budget charges once row/statement buffers have been dropped.
+    fn release_wave_charges(copy: &mut CopyIn) {
+        copy.wave_fixed_bytes = 0;
+        copy.wave_var_bytes = 0;
+        copy.wave_peak_scratch = 0;
+        copy.wave_charged = 0;
+        copy.wave_held.clear();
+    }
+
     /// Reserves `Memory::Budget` room for `row` (including the per-row and primary per-wave
     /// staging buffers of `Connection::bulk_insert_rows` when `bulk_layout` is `Some`, plus
     /// `copy.rows` capacity growth); if full, flushes the wave and drops its charges before
-    /// starting a fresh wave.
+    /// starting a fresh wave or streaming the single row via [`Self::insert_single_row`].
     fn reserve_wave(&mut self, copy: &mut CopyIn, row: BufferedRow) -> Result<(), PgError> {
-        if copy.wave_mode == WaveMode::SingleRowFallback && !copy.rows.is_empty() {
-            self.flush_wave(copy)?;
-        }
         let fp = row_footprint(&row, copy.bulk_layout.as_ref()).ok_or_else(Self::oom_overflow)?;
 
         if !copy.rows.is_empty() {
@@ -1091,6 +1300,11 @@ impl Executor {
             }
         }
 
+        // Release any lingering single-row charge before attempting a fresh bulk wave.
+        if copy.wave_charged > 0 {
+            Self::release_wave_charges(copy);
+        }
+
         // Start a fresh wave (`copy.rows` is empty); re-read `bulk_layout` after any flush above.
         let Some(layout) = copy.bulk_layout else {
             return self.insert_single_row(copy, row.number, row.values);
@@ -1124,39 +1338,38 @@ impl Executor {
                 copy.wave_fixed_bytes = fresh_fixed;
                 copy.wave_var_bytes = fresh_var;
                 copy.wave_peak_scratch = fresh_peak_scratch;
-                copy.wave_mode = WaveMode::Normal;
                 copy.rows.push(row);
                 Ok(())
             }
             Err(err) if err.code == SqlState::OUT_OF_MEMORY => {
-                let charge = self.charge(fresh_buffered)?;
-                Self::reserve_rows_slots(&mut copy.rows, 1)?;
-                if let Some(charge) = charge {
-                    copy.wave_held.push(charge);
-                }
-                copy.wave_charged = fresh_buffered;
-                copy.wave_fixed_bytes = 0;
-                copy.wave_var_bytes = fresh_buffered;
-                copy.wave_peak_scratch = 0;
-                copy.wave_mode = WaveMode::SingleRowFallback;
-                copy.rows.push(row);
-                Ok(())
+                // Bulk staging exceeded the remaining budget: stream this row directly through the
+                // single-row path under its exact single-row peak footprint.
+                self.insert_single_row(copy, row.number, row.values)
             }
             Err(error) => Err(error),
         }
     }
 
-    /// Streams one decoded row directly through `copy_insert` when the table is ineligible for
-    /// bulk waves, charging the single-row high-water mark against `Memory::Budget` so peak
-    /// transient heap stays O(1 row) while `wave_held` stays O(log(max_row_bytes)).
+    /// Streams one decoded row directly through `copy_insert`, charging its exact schema-derived
+    /// peak live transient footprint (`SingleRowLayout::peak_bytes`: owned cells moved into
+    /// `copy.insert`, any fallback parameter/pre-record copies, serialized table record, and
+    /// secondary-index staging) against `Memory::Budget` while keeping `wave_held` at
+    /// O(log(max_row_bytes)).
     fn insert_single_row(
         &mut self,
         copy: &mut CopyIn,
         number: u64,
         values: Vec<EngineValue>,
     ) -> Result<(), PgError> {
-        let row_bytes =
-            buffered_cells_bytes(&values, values.capacity()).ok_or_else(Self::oom_overflow)?;
+        let row_bytes = copy
+            .single_layout
+            .peak_bytes(
+                &values,
+                values.capacity(),
+                copy.direct_regs.is_some(),
+                copy.releases_before_make_record,
+            )
+            .ok_or_else(Self::oom_overflow)?;
         if row_bytes > copy.wave_charged {
             let deficit = row_bytes
                 .checked_sub(copy.wave_charged)
@@ -1185,7 +1398,7 @@ impl Executor {
             }
         }
         let context = copy.spec.at_line(number);
-        let result = match self.copy_insert(copy, &values) {
+        match self.copy_insert(copy, values) {
             Ok(inserted) => {
                 copy.copied = copy.copied.checked_add(inserted).ok_or_else(|| {
                     PgError::error(SqlState::INTERNAL_ERROR, "COPY row count overflow")
@@ -1193,18 +1406,45 @@ impl Executor {
                 Ok(())
             }
             Err(error) => Err(error.with_context(context)),
-        };
-        copy.insert.clear_bindings();
-        drop(values);
-        result
+        }
     }
 
-    /// CopyData: charge input, decode rows into budget-bounded waves, and flush completed waves.
+    /// CopyData: charge input, decode rows into budget-bounded waves or single-row streaming,
+    /// compacting drained input buffers at row boundaries, and flush completed waves.
     fn copy_data(&mut self, copy: &mut CopyIn, data: &[u8]) -> Result<(), PgError> {
-        self.reserve_input(copy, data.len())?;
-        copy.reader.push(data);
-        self.copy_drain(copy, false)?;
-        Self::release_drained_input(copy);
+        let mut remaining = data;
+        let line_oriented = matches!(
+            copy.spec.format,
+            CopyFormat::Text { .. } | CopyFormat::Csv { .. }
+        );
+        while !remaining.is_empty() {
+            // When a row already spans an earlier CopyData frame, close it at the first EOL so
+            // `copy.reader` compacts its buffer and refunds `input_held` before row execution.
+            let mut split_at = if line_oriented && copy.reader.buffered_bytes() > 0 {
+                first_eol_end(remaining).unwrap_or(remaining.len())
+            } else {
+                remaining.len()
+            };
+            match self.reserve_input(copy, split_at) {
+                Ok(()) => {}
+                Err(err) if err.code == SqlState::OUT_OF_MEMORY && line_oriented => {
+                    let Some(eol_end) = first_eol_end(remaining).filter(|&end| end < split_at)
+                    else {
+                        return Err(err);
+                    };
+                    split_at = eol_end;
+                    self.reserve_input(copy, split_at)?;
+                }
+                Err(err) => return Err(err),
+            }
+            let (piece, rest) = remaining.split_at_checked(split_at).ok_or_else(|| {
+                PgError::error(SqlState::INTERNAL_ERROR, "COPY chunk split out of bounds")
+            })?;
+            copy.reader.push(piece);
+            self.copy_drain(copy, false)?;
+            Self::release_drained_input(copy);
+            remaining = rest;
+        }
         if !copy.rows.is_empty() || copy.wave_charged > 0 {
             self.flush_wave(copy)?;
         }
@@ -1225,17 +1465,18 @@ impl Executor {
                     return self.flush_wave(copy);
                 }
                 Ok(Event::Row { number, values, .. }) => {
-                    let converted = match convert_row(&copy.spec, &values) {
+                    // Release/compact the reader's input buffer immediately whenever this row
+                    // drained all buffered bytes so input capacity never overlaps row execution.
+                    Self::release_drained_input(copy);
+                    let converted = match convert_row(&copy.spec, values) {
                         Ok(converted) => converted,
                         Err(error) => {
-                            drop(values);
                             if !copy.rows.is_empty() || copy.wave_charged > 0 {
                                 self.flush_wave(copy)?;
                             }
                             return Err(error.with_context(copy.spec.at_line(number)));
                         }
                     };
-                    drop(values);
                     if copy.bulk_layout.is_none() {
                         self.insert_single_row(copy, number, converted)?;
                     } else {
@@ -1265,32 +1506,24 @@ impl Executor {
     fn flush_wave(&mut self, copy: &mut CopyIn) -> Result<(), PgError> {
         if copy.rows.is_empty() {
             copy.insert.clear_bindings();
-            copy.wave_fixed_bytes = 0;
-            copy.wave_var_bytes = 0;
-            copy.wave_peak_scratch = 0;
-            copy.wave_charged = 0;
-            copy.wave_mode = WaveMode::Normal;
-            copy.wave_held.clear();
+            Self::release_wave_charges(copy);
             return Ok(());
         }
         let rows = std::mem::take(&mut copy.rows);
-        let use_bulk = copy.bulk_layout.is_some() && copy.wave_mode == WaveMode::Normal;
-        let result = if use_bulk {
-            self.flush_wave_bulk(copy, &rows)
+        let result = if copy.bulk_layout.is_some() {
+            self.flush_wave_bulk(copy, rows)
         } else {
-            self.flush_wave_rows(copy, &rows)
+            self.flush_wave_rows(copy, rows)
         };
-        drop(rows);
-        copy.wave_fixed_bytes = 0;
-        copy.wave_var_bytes = 0;
-        copy.wave_peak_scratch = 0;
-        copy.wave_charged = 0;
-        copy.wave_mode = WaveMode::Normal;
-        copy.wave_held.clear();
+        Self::release_wave_charges(copy);
         result
     }
 
-    fn flush_wave_bulk(&mut self, copy: &mut CopyIn, rows: &[BufferedRow]) -> Result<(), PgError> {
+    fn flush_wave_bulk(
+        &mut self,
+        copy: &mut CopyIn,
+        rows: Vec<BufferedRow>,
+    ) -> Result<(), PgError> {
         let Some(first_number) = rows.first().map(|row| row.number) else {
             return Ok(());
         };
@@ -1318,7 +1551,7 @@ impl Executor {
         let outcome = conn.bulk_insert_rows(
             &copy.spec.relname,
             Some(&col_names),
-            rows,
+            &rows,
             BulkInsertOpts {
                 fk_check_mode: FkCheckMode::PostBatch,
             },
@@ -1368,11 +1601,15 @@ impl Executor {
         }
     }
 
-    fn flush_wave_rows(&mut self, copy: &mut CopyIn, rows: &[BufferedRow]) -> Result<(), PgError> {
+    fn flush_wave_rows(
+        &mut self,
+        copy: &mut CopyIn,
+        rows: Vec<BufferedRow>,
+    ) -> Result<(), PgError> {
         let mut result = Ok(());
         for row in rows {
             let context = copy.spec.at_line(row.number);
-            match self.copy_insert(copy, &row.values) {
+            match self.copy_insert(copy, row.values) {
                 Ok(inserted) => {
                     copy.copied = copy.copied.checked_add(inserted).ok_or_else(|| {
                         PgError::error(SqlState::INTERNAL_ERROR, "COPY row count overflow")
@@ -1384,19 +1621,19 @@ impl Executor {
                 }
             }
         }
-        copy.insert.clear_bindings();
         result
     }
 
-    fn copy_insert(&mut self, copy: &mut CopyIn, values: &[EngineValue]) -> Result<u64, PgError> {
-        copy.insert.reset().map_err(engine)?;
-        for (at, value) in values.iter().enumerate() {
-            let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
-                PgError::error(SqlState::INTERNAL_ERROR, "a COPY has too many columns")
-            })?;
-            copy.insert.bind_at(index, value.clone()).map_err(engine)?;
-        }
-        match self.step(&mut copy.insert) {
+    fn copy_insert(&mut self, copy: &mut CopyIn, values: Vec<EngineValue>) -> Result<u64, PgError> {
+        Connection::load_streaming_insert_row(
+            &mut copy.insert,
+            &mut copy.direct_regs,
+            &mut copy.releases_before_make_record,
+            &copy.insert_sql,
+            values,
+        )
+        .map_err(engine)?;
+        let result = match self.step(&mut copy.insert) {
             Ok(Ran::Done(changed)) => u64::try_from(changed).map_err(|_| {
                 PgError::error(
                     SqlState::INTERNAL_ERROR,
@@ -1406,6 +1643,19 @@ impl Executor {
             // COPY doesn't wait for another session's transaction here.
             Ok(Ran::Waits(_)) => Err(engine(LimboError::SerializationFailure)),
             Err(error) => Err(copy_engine_error(&copy.spec.relname, error)),
+        };
+        // Release statement register and parameter buffers immediately so wide-row payloads never
+        // linger inside `copy.insert` while subsequent rows are parsed or converted.
+        copy.insert.clear_bindings();
+        match result {
+            Ok(inserted) => {
+                copy.insert.reset().map_err(engine)?;
+                Ok(inserted)
+            }
+            Err(error) => {
+                let _ = copy.insert.reset();
+                Err(error)
+            }
         }
     }
 
@@ -1711,5 +1961,94 @@ mod tests {
                 "engine-ineligible table `{ineligible}` must fail closed to copy_insert"
             );
         }
+    }
+
+    #[test]
+    fn single_row_layout_peak_bytes_and_eol_splitting_derive_exact_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("single_row_layout.db");
+        let db = Database::open_file(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            Arc::new(PostgresDialect::new()),
+        )
+        .unwrap();
+        let conn = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(amphora_engine::storage::versioned::memory::machine()),
+            )
+            .unwrap();
+        conn.execute("CREATE TABLE int_uniq (k int UNIQUE, a text)")
+            .unwrap();
+        conn.execute("CREATE TABLE text_uniq (k int, a text UNIQUE)")
+            .unwrap();
+
+        let make_spec = |name: &str| Spec {
+            relation: 16384,
+            relname: name.to_owned(),
+            columns: vec![
+                Column {
+                    name: "k".to_owned(),
+                    type_oid: type_oid::INT4,
+                    typmod: -1,
+                    not_null: false,
+                },
+                Column {
+                    name: "a".to_owned(),
+                    type_oid: type_oid::TEXT,
+                    typmod: -1,
+                    not_null: false,
+                },
+            ],
+            fields: vec![0, 1],
+            format: CopyFormat::Text {
+                delimiter: b'\t',
+                null: "\\N".to_owned(),
+                header: HeaderMode::None,
+            },
+            freeze: false,
+        };
+
+        let payload_len = 100_000usize;
+        let row = vec![
+            EngineValue::from_i64(7),
+            EngineValue::build_text("x".repeat(payload_len)),
+        ];
+
+        // Non-indexed text column: direct-register + pre-MakeRecord release charges ~2x payload
+        // (owned cells + table record), while fallback bind_at + unreleased pre-record copy adds
+        // +2x cloned payload.
+        let int_layout = extract_single_row_layout(&conn, &make_spec("int_uniq"));
+        assert_eq!(int_layout.indexed_input_cols, vec![vec![0]]);
+        let direct_peak = int_layout
+            .peak_bytes(&row, row.capacity(), true, true)
+            .unwrap();
+        let fallback_peak = int_layout
+            .peak_bytes(&row, row.capacity(), false, false)
+            .unwrap();
+        assert!(
+            direct_peak >= 2 * payload_len && direct_peak < 2 * payload_len + 1024,
+            "expected ~2x payload for direct streaming int_uniq, got {direct_peak}"
+        );
+        assert_eq!(fallback_peak - direct_peak, 2 * payload_len);
+
+        // Indexed text column: secondary index adds cloned key + index record (~2x payload more).
+        let text_layout = extract_single_row_layout(&conn, &make_spec("text_uniq"));
+        assert_eq!(text_layout.indexed_input_cols, vec![vec![1]]);
+        let text_idx_peak = text_layout
+            .peak_bytes(&row, row.capacity(), true, true)
+            .unwrap();
+        assert!(
+            text_idx_peak >= 4 * payload_len && text_idx_peak < 4 * payload_len + 1024,
+            "expected ~4x payload for direct streaming text_uniq, got {text_idx_peak}"
+        );
+
+        assert_eq!(first_eol_end(b"abc\ndef"), Some(4));
+        assert_eq!(first_eol_end(b"abc\r\ndef"), Some(5));
+        assert_eq!(first_eol_end(b"abc\rdef"), Some(4));
+        assert_eq!(first_eol_end(b"abc\r"), Some(4));
+        assert_eq!(first_eol_end(b"abcdef"), None);
     }
 }
