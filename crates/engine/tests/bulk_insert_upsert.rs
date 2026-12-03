@@ -4582,11 +4582,13 @@ fn w4b3_r5_table_named_excluded_do_update_matches_standard_vdbe() {
                 DialectKind::Sqlite => &[vec![int(1), int(11)], vec![int(2), int(30)]],
                 DialectKind::Postgres => &[vec![int(1), int(21)], vec![int(2), int(30)]],
             };
+            // PostgreSQL 19 reads `"Excluded"` apart from `excluded`, so `Insn::BulkInsert` takes
+            // it (`W4-B3` R8); SQLite 3.54.1 reads them as one, so it stays on standard VDBE.
             run_ok_parity(
                 case_b_setup,
                 case_b_sql,
                 case_b_verify,
-                false,
+                dialect == DialectKind::Postgres,
                 case_b_expected,
                 "quoted_mixed_case_Excluded",
             );
@@ -4601,7 +4603,7 @@ fn w4b3_r5_table_named_excluded_do_update_matches_standard_vdbe() {
                     "INSERT INTO \"Excluded\" VALUES (1, 20), (2, 30) \
                      ON CONFLICT(id) DO UPDATE SET v = \"Excluded\".v + excluded.v",
                     case_b_verify,
-                    false,
+                    true,
                     &[vec![int(1), int(30)], vec![int(2), int(30)]],
                     "quoted_Excluded_plus_excluded",
                 );
@@ -5787,6 +5789,401 @@ fn w4b3_r7_do_update_subqueries_resolve_names_like_the_dialect() {
                 want,
             };
             r7_check_upsert(dialect, mode, case, "r7 subqueries");
+        }
+    }
+}
+
+/// Blockers B1-B3 (`W4-B3` R8, `T-T1.7.1`, `T-PG.9.3`): a qualifier in a DO UPDATE's subquery
+/// names the table of the innermost SELECT whose own FROM names it, and else a row of the DO
+/// UPDATE, schema-qualified or not.
+/// Do: DO UPDATE whose SET reads, from a subquery, the target by `schema.name`, a FROM alias that
+/// differs from the target only in case, derived tables, CTEs, compound arms and parenthesized
+/// joins, one row and several, in every storage mode.
+/// Expect: SQLite 3.54.1's results (live `sqlite3` 3.54.1, `local-from.py`, `dq-diff.py`) and
+/// PostgreSQL 19's (live `REL_19_0`, `pg-scope.py`, `edges.py subquery`): `main.dst.v` and
+/// `public."Camel".v` read the target; `main.camel.v` and `main.excluded.v` name nothing;
+/// `"Camel".v` beside `FROM aux AS camel` reads the target under PostgreSQL; a FROM's own
+/// `excluded` hides the row to insert only in its own arm or CTE.
+#[test]
+fn w4b3_r8_subquery_qualifiers_resolve_at_the_innermost_from_that_names_them() {
+    use R7Outcome::{NoSuchColumn, Updated};
+    let named = |name: &str| {
+        [
+            format!("CREATE TABLE {name}(id INTEGER PRIMARY KEY, v INTEGER)"),
+            format!("INSERT INTO {name} VALUES (1, 10)"),
+            "CREATE TABLE aux(v INTEGER)".to_string(),
+            "INSERT INTO aux VALUES (7)".to_string(),
+            "CREATE TABLE other(w INTEGER)".to_string(),
+            "INSERT INTO other VALUES (1)".to_string(),
+        ]
+    };
+    let sqlite = DialectKind::Sqlite;
+    let pg = DialectKind::Postgres;
+    let cases: &[(DialectKind, &str, &str, &str, R7Outcome)] = &[
+        (
+            sqlite,
+            "t",
+            "t AS dst",
+            "(SELECT main.dst.v + excluded.v)",
+            Updated(30),
+        ),
+        (sqlite, "t", "t", "(SELECT main.excluded.v)", NoSuchColumn),
+        (
+            sqlite,
+            "t",
+            "t",
+            "(SELECT excluded.v FROM (aux AS excluded JOIN other))",
+            Updated(7),
+        ),
+        (
+            sqlite,
+            "t",
+            "t",
+            "(SELECT max(x) FROM (SELECT excluded.v AS x UNION ALL SELECT v FROM aux AS excluded))",
+            Updated(20),
+        ),
+        (
+            sqlite,
+            "t",
+            "t",
+            "(WITH c AS (SELECT excluded.v AS x) SELECT x FROM c AS excluded)",
+            Updated(20),
+        ),
+        (
+            sqlite,
+            "t",
+            "t",
+            "(WITH c AS (SELECT excluded.v FROM aux AS excluded) SELECT v FROM c)",
+            Updated(7),
+        ),
+        (
+            pg,
+            "\"Camel\"",
+            "\"Camel\"",
+            "(SELECT public.\"Camel\".v + excluded.v)",
+            Updated(30),
+        ),
+        (
+            pg,
+            "\"Camel\"",
+            "\"Camel\"",
+            "(SELECT main.camel.v)",
+            NoSuchColumn,
+        ),
+        (
+            pg,
+            "\"Camel\"",
+            "\"Camel\"",
+            "(SELECT \"Camel\".v FROM aux AS camel)",
+            Updated(10),
+        ),
+        (
+            pg,
+            "t",
+            "t AS \"Tgt\"",
+            "(SELECT \"Tgt\".v FROM aux AS tgt)",
+            Updated(10),
+        ),
+        (
+            pg,
+            "\"Camel\"",
+            "\"Camel\"",
+            "(SELECT x FROM (SELECT camel.v AS x FROM aux AS camel) AS d)",
+            Updated(7),
+        ),
+        (
+            pg,
+            "\"Camel\"",
+            "\"Camel\"",
+            "(WITH data AS (SELECT camel.v AS x FROM aux AS camel) SELECT x FROM data)",
+            Updated(7),
+        ),
+        (
+            pg,
+            "\"Camel\"",
+            "\"Camel\"",
+            "(SELECT camel.v + excluded.v FROM aux AS excluded)",
+            NoSuchColumn,
+        ),
+        (
+            pg,
+            "\"Camel\"",
+            "\"Camel\"",
+            "(SELECT camel.v FROM (aux AS camel JOIN other))",
+            Updated(7),
+        ),
+    ];
+    for &mode in &STORAGE_MODES {
+        for &(dialect, table, target, set, want) in cases {
+            let setup = named(table);
+            let setup: Vec<&str> = setup.iter().map(String::as_str).collect();
+            let case = R7Case {
+                setup: &setup,
+                table,
+                target,
+                set,
+                want,
+            };
+            r7_check_upsert(dialect, mode, case, "r8 subquery scopes");
+        }
+    }
+}
+
+/// Blocker B1 (`W4-B3` R8, `T-T1.7.1`): a subquery's `main.t.v` never reads a temporary `t`
+/// that is the target.
+/// Do: `main.t(id, a, v)` beside `temp.t(id, v, a)` seeded `(1, 10, 999)`; DO UPDATE on `temp.t`
+/// with `SET v = (SELECT main.t.v)`, and with the top-level `SET v = main.t.v`, in every mode.
+/// Expect: SQLite 3.54.1's `no such column: main.t.v` both times, `temp.t` still `(1, 10, 999)`.
+#[test]
+fn w4b3_r8_subquery_schema_qualifier_never_reads_a_same_named_target_elsewhere() {
+    for &mode in &STORAGE_MODES {
+        let db = open_db(DialectKind::Sqlite, mode);
+        for s in [
+            "CREATE TABLE main.t(id INTEGER PRIMARY KEY, a INTEGER, v INTEGER)",
+            "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v INTEGER, a INTEGER)",
+            "INSERT INTO temp.t VALUES (1, 10, 999)",
+        ] {
+            db.conn.execute(s).unwrap();
+        }
+        for set in ["(SELECT main.t.v)", "main.t.v"] {
+            let sql = format!(
+                "INSERT INTO temp.t VALUES (1, 20, 0) ON CONFLICT(id) DO UPDATE SET v = {set}"
+            );
+            let ctx = format!("[{mode:?}] {sql}");
+            match db.conn.execute(&sql) {
+                Err(LimboError::ParseError(msg)) => {
+                    assert_eq!(msg, "no such column: main.t.v", "{ctx}")
+                }
+                other => panic!("{ctx}: expected no such column, got {other:?}"),
+            }
+            assert_rows_typed(
+                &query(&db.conn, "SELECT id, v, a FROM temp.t"),
+                &[vec![int(1), int(10), int(999)]],
+                &ctx,
+            );
+        }
+    }
+}
+
+/// Blocker B5 and the polish items (`W4-B3` R8, `T-T1.7.1`, `T-PG.9.3`): PostgreSQL 19 names a
+/// temporary target's schema `pg_temp`, and a table whose own name is `"Excluded"` does not
+/// collide with `excluded`.
+/// Do: DO UPDATE on a temporary `t` by `pg_temp.t.v` and `public.t.v`, at the top and in a
+/// subquery; EXPLAIN a multi-row DO UPDATE on an unaliased `"Excluded"`; refuse a wrong schema
+/// under SQLite.
+/// Expect: `pg_temp.t.v` reads the target (on `Insn::BulkInsert` at the top), `public.t.v` names
+/// nothing; `"Excluded"` keeps `Insn::BulkInsert`; SQLite 3.54.1's refusals name what was
+/// written, schema and all (`no such column: temp.t.v`, `main.t.nope`, `t.nope` from a subquery).
+#[test]
+fn w4b3_r8_pg_temp_schema_unaliased_excluded_table_and_schema_in_refusals() {
+    use R7Outcome::{NoSuchColumn, Updated};
+    let temp: &[&str] = &[
+        "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO t VALUES (1, 10)",
+    ];
+    let cases: &[(&[&str], &str, R7Outcome)] = &[
+        (temp, "pg_temp.t.v + excluded.v", Updated(30)),
+        (temp, "(SELECT pg_temp.t.v) + excluded.v", Updated(30)),
+        (temp, "public.t.v + excluded.v", NoSuchColumn),
+        (temp, "(SELECT public.t.v) + excluded.v", NoSuchColumn),
+        (R7_T, "pg_temp.t.v + excluded.v", NoSuchColumn),
+    ];
+    for &mode in &STORAGE_MODES {
+        for &(setup, set, want) in cases {
+            let case = R7Case {
+                setup,
+                table: "t",
+                target: "t",
+                set,
+                want,
+            };
+            r7_check_upsert(DialectKind::Postgres, mode, case, "r8 pg_temp");
+        }
+    }
+    let db = open_db(DialectKind::Postgres, StorageMode::Wal);
+    for s in temp {
+        db.conn.execute(*s).unwrap();
+    }
+    assert!(
+        explain_has_bulk_insert(
+            &db.conn,
+            "INSERT INTO t VALUES (1, 20), (2, 30) \
+             ON CONFLICT(id) DO UPDATE SET v = pg_temp.t.v + excluded.v",
+        ),
+        "pg_temp.t.v keeps the multi-row DO UPDATE on Insn::BulkInsert"
+    );
+    for s in [
+        "CREATE TABLE \"Excluded\"(id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO \"Excluded\" VALUES (1, 10)",
+    ] {
+        db.conn.execute(s).unwrap();
+    }
+    let excluded_table = "INSERT INTO \"Excluded\" VALUES (1, 20), (2, 30) \
+                          ON CONFLICT(id) DO UPDATE SET v = \"Excluded\".v + excluded.v";
+    assert!(
+        explain_has_bulk_insert(&db.conn, excluded_table),
+        "an unaliased \"Excluded\" keeps the multi-row DO UPDATE on Insn::BulkInsert"
+    );
+    db.conn.execute(excluded_table).unwrap();
+    assert_rows_typed(
+        &query(&db.conn, "SELECT id, v FROM \"Excluded\" ORDER BY id"),
+        &[vec![int(1), int(30)], vec![int(2), int(30)]],
+        "unaliased \"Excluded\"",
+    );
+    let db = open_db(DialectKind::Sqlite, StorageMode::Wal);
+    for s in R7_T {
+        db.conn.execute(*s).unwrap();
+    }
+    for (set, message) in [
+        ("temp.t.v + 1", "no such column: temp.t.v"),
+        ("(SELECT t.nope)", "no such column: t.nope"),
+        ("(SELECT main.t.nope)", "no such column: main.t.nope"),
+    ] {
+        let sql = format!("INSERT INTO t VALUES (1, 20) ON CONFLICT(id) DO UPDATE SET v = {set}");
+        match db.conn.execute(&sql) {
+            Err(LimboError::ParseError(msg)) => assert_eq!(msg, message, "{sql}"),
+            other => panic!("{sql}: expected no such column, got {other:?}"),
+        }
+    }
+    assert_rows_typed(
+        &query(&db.conn, "SELECT id, v FROM t"),
+        &[vec![int(1), int(10)]],
+        "refusals change nothing",
+    );
+}
+
+/// Blocker B4 (`W4-B3` R8, `T-T1.7.1`, `T-PG.9.3`): PostgreSQL 19 folds an unquoted table name
+/// before anything quotes it, and keeps a quoted one's case.
+/// Do: under PostgreSQL, create tables named `KEY`, `Camel$line`, `Café` unquoted and quoted,
+/// rowid and WITHOUT ROWID, then DO UPDATE each by its folded and its quoted spelling, before
+/// and after reopening the database, in every storage mode.
+/// Expect: an unquoted name is read as `"key"`, `"camel$line"`, `"café"` (PostgreSQL 19
+/// `downcase_identifier` folds ASCII only); a quoted one only as written.
+#[test]
+fn w4b3_r8_pg_unquoted_table_names_fold_before_quoting_across_reopen() {
+    let names: &[(&str, &str, &str)] = &[
+        ("KEY", "\"key\"", "\"KEY\""),
+        ("Camel$line", "\"camel$line\"", "\"Camel$line\""),
+        ("Café", "\"café\"", "\"Café\""),
+        ("\"KEY\"", "\"KEY\"", "\"key\""),
+        ("\"Camel$line\"", "\"Camel$line\"", "\"camel$line\""),
+        ("\"Café\"", "\"Café\"", "\"café\""),
+    ];
+    for &mode in &STORAGE_MODES {
+        // MVCC refuses WITHOUT ROWID tables (`WITHOUT ROWID tables are not supported in MVCC mode`).
+        let layouts: &[&str] = match mode {
+            StorageMode::PagerMvcc => &[""],
+            StorageMode::Wal | StorageMode::Versioned => &["", " WITHOUT ROWID"],
+        };
+        for &without in layouts {
+            for &(declared, reads, misreads) in names {
+                let mut db = open_db(DialectKind::Postgres, mode);
+                db.conn
+                    .execute(format!(
+                        "CREATE TABLE {declared}(id INTEGER PRIMARY KEY, v INTEGER){without}"
+                    ))
+                    .unwrap();
+                db.conn
+                    .execute(format!("INSERT INTO {declared} VALUES (1, 10)"))
+                    .unwrap();
+                for (round, want) in [("fresh", 30), ("reopened", 50)] {
+                    let ctx = format!("[{mode:?}{without}] {declared} {round}");
+                    let ok = format!(
+                        "INSERT INTO {reads} VALUES (1, 20) \
+                         ON CONFLICT(id) DO UPDATE SET v = {reads}.v + excluded.v"
+                    );
+                    db.conn
+                        .execute(&ok)
+                        .unwrap_or_else(|e| panic!("{ctx}: {ok}: {e:?}"));
+                    let verify = format!("SELECT id, v FROM {reads} ORDER BY id");
+                    assert_rows_typed(&query(&db.conn, &verify), &[vec![int(1), int(want)]], &ctx);
+                    let bad = format!(
+                        "INSERT INTO {reads} VALUES (1, 20) \
+                         ON CONFLICT(id) DO UPDATE SET v = {misreads}.v + excluded.v"
+                    );
+                    match db.conn.execute(&bad) {
+                        Err(LimboError::ParseError(_)) => {}
+                        got => panic!("{ctx}: {bad}: expected no such column, got {got:?}"),
+                    }
+                    assert_integrity_ok(&db.conn, &ctx);
+                    db = db.reopen();
+                }
+            }
+        }
+    }
+}
+
+/// Blocker B6 (`W4-B3` R8, `T-T1.7.1`, `T-PG.9.3`): PostgreSQL 19 reads an attached database by
+/// the name ATTACH gave it, folded or quoted.
+/// Do: under PostgreSQL, attach a database `AS "AuxData"` and another `AS Aux`, create `"Camel"`
+/// in each, and DO UPDATE each by its schema spelled every way, in every storage mode.
+/// Expect: `"AuxData"."Camel".v` reads the target (on `Insn::BulkInsert`) and `auxdata."Camel".v`
+/// names nothing; `aux.t.v` and `Aux.t.v` read the target and `"Aux".t.v` names nothing.
+#[test]
+fn w4b3_r8_pg_attached_schema_names_keep_their_declared_case() {
+    for &mode in &STORAGE_MODES {
+        let dir = TempDir::new().unwrap();
+        let main_path = dir.path().join("main.db");
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let open_opts = OpenOptions::new(Arc::new(PostgresDialect::new()))
+            .db_opts(default_db_opts().with_attach(true));
+        let db = Database::open(io, main_path.to_str().unwrap(), open_opts).unwrap();
+        let connect_opts = match mode {
+            StorageMode::Wal | StorageMode::PagerMvcc => ConnectOpts::new(),
+            StorageMode::Versioned => ConnectOpts::new().with_versioned_storage(),
+        };
+        let conn = db.connect(connect_opts).unwrap();
+        if matches!(mode, StorageMode::PagerMvcc) {
+            conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+        }
+        let mixed = dir.path().join("mixed.db");
+        let plain = dir.path().join("plain.db");
+        for s in [
+            format!("ATTACH DATABASE '{}' AS \"AuxData\"", mixed.display()),
+            format!("ATTACH DATABASE '{}' AS Aux", plain.display()),
+        ] {
+            conn.execute(&s).unwrap();
+        }
+        let cases: &[(&str, &str, bool)] = &[
+            ("\"AuxData\".\"Camel\"", "\"AuxData\".\"Camel\".v", true),
+            ("\"AuxData\".\"Camel\"", "auxdata.\"Camel\".v", false),
+            ("aux.t", "aux.t.v", true),
+            ("aux.t", "Aux.t.v", true),
+            ("aux.t", "\"Aux\".t.v", false),
+        ];
+        for &(target, read, valid) in cases {
+            let ctx = format!("[{mode:?}] {target} by {read}");
+            for s in [
+                format!("DROP TABLE IF EXISTS {target}"),
+                format!("CREATE TABLE {target}(id INTEGER PRIMARY KEY, v INTEGER)"),
+                format!("INSERT INTO {target} VALUES (1, 10)"),
+            ] {
+                conn.execute(&s)
+                    .unwrap_or_else(|e| panic!("{ctx}: {s}: {e:?}"));
+            }
+            let sql = format!(
+                "INSERT INTO {target} VALUES (1, 20), (2, 30) \
+                 ON CONFLICT(id) DO UPDATE SET v = {read} + excluded.v"
+            );
+            if valid {
+                assert!(
+                    explain_has_bulk_insert(&conn, &sql),
+                    "{ctx}: Insn::BulkInsert"
+                );
+            }
+            let got = conn.execute(&sql);
+            let verify = format!("SELECT id, v FROM {target} ORDER BY id");
+            match (valid, got) {
+                (true, Ok(_)) => assert_rows_typed(
+                    &query(&conn, &verify),
+                    &[vec![int(1), int(30)], vec![int(2), int(30)]],
+                    &ctx,
+                ),
+                (false, Err(LimboError::ParseError(_))) => {
+                    assert_rows_typed(&query(&conn, &verify), &[vec![int(1), int(10)]], &ctx)
+                }
+                (valid, got) => panic!("{ctx}: expected valid={valid}, got {got:?}"),
+            }
         }
     }
 }

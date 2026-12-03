@@ -2075,7 +2075,7 @@ pub(crate) fn analyze_eligibility<'u>(
             sets,
             table_alias,
         } => {
-            let Some(database) = connection.get_database_name_by_index(database_id) else {
+            let Some(database) = connection.get_declared_database_name_by_index(database_id) else {
                 return Ok(BulkEligibility::Ineligible);
             };
             let namespaces = UpsertNamespaceMode::new(

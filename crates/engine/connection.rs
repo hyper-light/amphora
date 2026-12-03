@@ -4987,6 +4987,18 @@ impl Connection {
         }
     }
 
+    /// The name of the database at `index` as its dialect declares it: an attached database's
+    /// as ATTACH gave it (PostgreSQL 19 keeping a quoted name's case), else `main` or `temp`.
+    pub(crate) fn get_declared_database_name_by_index(&self, index: usize) -> Option<String> {
+        match index {
+            MAIN_DB_ID | TEMP_DB_ID => self.get_database_name_by_index(index),
+            _ => self
+                .attached_databases
+                .read()
+                .get_declared_name_by_index(index),
+        }
+    }
+
     /// Get the database id for a schema name ("main", "temp", or an attached db alias).
     pub(crate) fn get_database_id_by_name(&self, name: &str) -> Result<usize> {
         let normalized: String = crate::util::normalize_ident(name);
@@ -5025,7 +5037,7 @@ impl Connection {
         self.attached_databases
             .read()
             .name_to_index
-            .contains_key(alias)
+            .contains_key(&crate::util::normalize_ident(alias))
     }
 
     /// Returns the reserved-space value inherited from the main connection's pager.
@@ -5412,7 +5424,7 @@ impl Connection {
                             .attached_databases
                             .read()
                             .name_to_index
-                            .get(alias.as_str())
+                            .get(&crate::util::normalize_ident(alias))
                             .copied();
                         if let Some(index) = index {
                             self.versioned_attached.write().insert(index, switch);

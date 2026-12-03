@@ -229,11 +229,14 @@ fn definition_sql(
         amphora_pg_catalog::column_type(name, &modifiers)
             .map_err(|e| LimboError::SqlError(e.to_string()))?;
     }
-    Ok(format!(
-        "CREATE TABLE {} {}",
-        tbl_name.name.as_ident(),
-        body
-    ))
+    // PostgreSQL 19 folds an unquoted name (`downcase_identifier`) before anything quotes it, so
+    // the canonical text quotes `KEY`, `Camel$line` or `Café` as `"key"`, `"camel$line"`, `"café"`.
+    let name = if tbl_name.name.quoted_with('"') {
+        tbl_name.name.as_ident()
+    } else {
+        ast::Name::exact(crate::schema::pg_canonical_ident(&tbl_name.name).into_owned()).as_ident()
+    };
+    Ok(format!("CREATE TABLE {name} {body}"))
 }
 
 /// A type modifier: an integer constant, as `ArrayGetIntegerTypmods` takes it.

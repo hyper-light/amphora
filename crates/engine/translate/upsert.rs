@@ -23,8 +23,7 @@ use crate::translate::plan::{ColumnMask, NonFromClauseSubquery};
 use crate::translate::planner::ROWID_STRS;
 use crate::translate::subquery::plan_subqueries_from_row_writes;
 use crate::translate::trigger_exec::{
-    fire_trigger, get_triggers_including_temp, has_triggers_including_temp,
-    rewrite_select_expressions, TriggerContext,
+    fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
 };
 use crate::translate::update::split_update_set_values;
 use crate::vdbe::insn::{to_u32, CmpInsFlags};
@@ -511,13 +510,13 @@ impl DoUpdateSubqueries {
         if encoded || !exprs.into_iter().any(|expr| expr_contains_subquery(expr)) {
             return Ok(subqueries);
         }
-        let mut target = scope.joined_tables().first().cloned().ok_or_else(|| {
+        let mut target_table = scope.joined_tables().first().cloned().ok_or_else(|| {
             crate::LimboError::InternalError("an UPSERT without its target table".into())
         })?;
-        target.internal_id = program.table_reference_counter.next();
-        target.identifier = normalize_ident(namespaces.target());
-        target.col_used_mask = Default::default();
-        subqueries.target = Some(target.internal_id);
+        target_table.internal_id = program.table_reference_counter.next();
+        TARGET_IN_SUBQUERY.clone_into(&mut target_table.identifier);
+        target_table.col_used_mask = Default::default();
+        subqueries.target = Some(target_table.internal_id);
         let excluded = |name: &str| -> crate::Result<ast::Expr> {
             let name = normalize_ident(name);
             let register = match insertion.get_col_mapping_by_name(&name) {
@@ -531,8 +530,26 @@ impl DoUpdateSubqueries {
             };
             Ok(ast::Expr::Register(register))
         };
-        let shadowed = namespaces.shadows_excluded();
-        let mut tables = TableReferences::new(vec![target], scope.outer_query_refs().to_vec());
+        let target = |qualifier: &str, column: &ast::Name| -> crate::Result<ast::Expr> {
+            let name = normalize_ident(column.as_str());
+            if ctx.table.get_column(&name).is_none()
+                && !(ctx.table.has_rowid
+                    && ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&name)))
+            {
+                bail_parse_error!("no such column: {}.{}", qualifier, column.as_str());
+            }
+            Ok(ast::Expr::Qualified(
+                ast::Name::exact(TARGET_IN_SUBQUERY.to_owned()),
+                column.clone(),
+            ))
+        };
+        let rows = DoUpdateRows {
+            allow_excluded: !namespaces.shadows_excluded(),
+            excluded: &excluded,
+            target: &target,
+        };
+        let mut tables =
+            TableReferences::new(vec![target_table], scope.outer_query_refs().to_vec());
         for (exprs, RowSubqueries { planned }) in [
             (
                 predicate.iter_mut().collect::<Vec<_>>(),
@@ -545,24 +562,11 @@ impl DoUpdateSubqueries {
         ] {
             for expr in exprs {
                 walk_expr_mut(expr, &mut |node| {
-                    if subquery_of(node).is_none() {
+                    let Some(select) = subquery_of(node) else {
                         return Ok(WalkControl::Continue);
-                    }
+                    };
                     let mut reads_excluded = false;
-                    if !shadowed {
-                        walk_expr_mut(node, &mut |node| {
-                            if let Some(select) = subquery_of(node) {
-                                rewrite_excluded(
-                                    select,
-                                    namespaces,
-                                    &[],
-                                    &excluded,
-                                    &mut reads_excluded,
-                                )?;
-                            }
-                            Ok(WalkControl::Continue)
-                        })?;
-                    }
+                    namespaces.rewrite_subquery(select, &rows, &mut reads_excluded)?;
                     let mut found = Vec::new();
                     plan_subqueries_from_row_writes(
                         program,
@@ -748,9 +752,10 @@ impl UpsertNamespaceMode {
     /// Whether the target's name or alias may be read as `excluded`; `Insn::BulkInsert` leaves
     /// such a statement to this module.
     pub(crate) fn target_may_collide_excluded(&self) -> bool {
-        match (self.is_postgres, self.alias.as_deref()) {
-            (true, Some(alias)) => alias == EXCLUDED,
-            _ => self.target().eq_ignore_ascii_case(EXCLUDED),
+        if self.is_postgres {
+            self.target() == EXCLUDED
+        } else {
+            self.target().eq_ignore_ascii_case(EXCLUDED)
         }
     }
 
@@ -767,15 +772,21 @@ impl UpsertNamespaceMode {
     }
 
     /// What `schema.ns.col` names: only the target in its own schema (PostgreSQL's `public`
-    /// being `main`). SQLite 3.54.1 reads it there by its alias, or by its name when it has none;
-    /// PostgreSQL 19 only by its own name, as an alias takes no schema there.
+    /// being `main`, and `pg_temp` being `temp`). SQLite 3.54.1 reads it there by its alias, or by
+    /// its name when it has none; PostgreSQL 19 only by its own name, as an alias takes no schema
+    /// there.
     pub(crate) fn classify_doubly_qualified(
         &self,
         schema: &ast::Name,
         ns: &ast::Name,
     ) -> UpsertNamespace {
+        let pg_schema = match self.database.as_str() {
+            "main" => Some("public"),
+            "temp" => Some("pg_temp"),
+            _ => None,
+        };
         let in_database = self.names(schema, &self.database)
-            || (self.is_postgres && self.database == "main" && self.names(schema, "public"));
+            || (self.is_postgres && pg_schema.is_some_and(|pg| self.names(schema, pg)));
         let names_target = if self.is_postgres {
             self.alias.is_none() && self.names(ns, &self.table)
         } else {
@@ -820,6 +831,436 @@ impl UpsertNamespaceMode {
             a.as_str().eq_ignore_ascii_case(b.as_str())
         }
     }
+
+    /// Whether `ns`, in any case, spells the target's name, its alias or `excluded`: a schema
+    /// before it names no row of the DO UPDATE there but where [`Self::classify_doubly_qualified`]
+    /// says so.
+    fn spells_a_row(&self, ns: &ast::Name) -> bool {
+        [self.table.as_str(), self.target(), EXCLUDED]
+            .iter()
+            .any(|name| ns.as_str().eq_ignore_ascii_case(name))
+    }
+
+    /// Whether a FROM at `scope`, or at a SELECT around it, names `ns` (in `schema`, where both
+    /// name one).
+    fn in_from(
+        &self,
+        scopes: &[FromScope],
+        scope: usize,
+        schema: Option<&ast::Name>,
+        ns: &ast::Name,
+    ) -> bool {
+        let mut at = Some(scope);
+        while let Some(from) = at.and_then(|index| scopes.get(index)) {
+            let names_ns = |(db, name): &(Option<ast::Name>, ast::Name)| {
+                self.same(name, ns)
+                    && match (schema, db) {
+                        (Some(schema), Some(db)) => self.same(schema, db),
+                        _ => true,
+                    }
+            };
+            if from.names.iter().any(names_ns) {
+                return true;
+            }
+            at = from.parent;
+        }
+        false
+    }
+
+    /// Puts `excluded`'s registers in the place of `excluded.*` within a DO UPDATE's subquery,
+    /// and [`TARGET_IN_SUBQUERY`] in the place of the target's name, but where a FROM in scope
+    /// names a table so. As SQLite 3.54.1 and PostgreSQL 19 do, a qualifier names the table of
+    /// the innermost SELECT whose own FROM names it; a CTE's body and a derived table that is not
+    /// LATERAL see the SELECTs around theirs, never their siblings' FROM.
+    fn rewrite_subquery(
+        &self,
+        select: &mut ast::Select,
+        rows: &DoUpdateRows<'_>,
+        found: &mut bool,
+    ) -> crate::Result<()> {
+        let mut scopes = vec![FromScope {
+            parent: None,
+            names: Vec::new(),
+        }];
+        let mut stack = vec![(ScopeNode::Select(select), 0)];
+        while let Some((node, scope)) = stack.pop() {
+            match node {
+                ScopeNode::Select(ast::Select {
+                    with,
+                    body,
+                    order_by,
+                    limit,
+                }) => {
+                    for cte in with.iter_mut().flat_map(|with| with.ctes.iter_mut()) {
+                        stack.push((ScopeNode::Select(&mut cte.select), scope));
+                    }
+                    let ast::SelectBody {
+                        select: first,
+                        compounds,
+                    } = body;
+                    let compound = !compounds.is_empty();
+                    let first = push_arm(first, scope, &mut scopes, &mut stack);
+                    for arm in compounds {
+                        push_arm(&mut arm.select, scope, &mut scopes, &mut stack);
+                    }
+                    let order_scope = if compound { scope } else { first };
+                    for term in order_by {
+                        stack.push((ScopeNode::Expr(&mut term.expr), order_scope));
+                    }
+                    if let Some(ast::Limit { expr, offset }) = limit {
+                        stack.push((ScopeNode::Expr(expr), scope));
+                        if let Some(offset) = offset {
+                            stack.push((ScopeNode::Expr(offset), scope));
+                        }
+                    }
+                }
+                ScopeNode::From(ast::FromClause { select, joins }) => {
+                    let around = scopes
+                        .get(scope)
+                        .and_then(|from| from.parent)
+                        .unwrap_or(scope);
+                    let tables = std::iter::once((select, None)).chain(
+                        joins
+                            .iter_mut()
+                            .map(|join| (&mut join.table, join.constraint.as_mut())),
+                    );
+                    for (table, constraint) in tables {
+                        if let Some(ast::JoinConstraint::On(on)) = constraint {
+                            stack.push((ScopeNode::Expr(on), scope));
+                        }
+                        match &mut **table {
+                            ast::SelectTable::Table(..) => {}
+                            ast::SelectTable::TableCall(_, args, _) => {
+                                stack.extend(
+                                    args.iter_mut().map(|arg| (ScopeNode::Expr(arg), scope)),
+                                );
+                            }
+                            ast::SelectTable::Select {
+                                select, lateral, ..
+                            } => {
+                                let sees = if *lateral { scope } else { around };
+                                stack.push((ScopeNode::Select(select), sees));
+                            }
+                            ast::SelectTable::Sub(inner, _) => {
+                                stack.push((ScopeNode::From(inner), scope));
+                            }
+                        }
+                    }
+                }
+                ScopeNode::Window(ast::Window {
+                    partition_by,
+                    order_by,
+                    frame_clause,
+                    ..
+                }) => {
+                    stack.extend(partition_by.iter_mut().map(|e| (ScopeNode::Expr(e), scope)));
+                    stack.extend(
+                        order_by
+                            .iter_mut()
+                            .map(|term| (ScopeNode::Expr(&mut term.expr), scope)),
+                    );
+                    if let Some(ast::FrameClause { start, end, .. }) = frame_clause {
+                        for bound in std::iter::once(start).chain(end.as_mut()) {
+                            match bound {
+                                ast::FrameBound::Following(e) | ast::FrameBound::Preceding(e) => {
+                                    stack.push((ScopeNode::Expr(e), scope));
+                                }
+                                ast::FrameBound::CurrentRow
+                                | ast::FrameBound::UnboundedFollowing
+                                | ast::FrameBound::UnboundedPreceding => {}
+                            }
+                        }
+                    }
+                }
+                ScopeNode::Expr(expr) => {
+                    self.rewrite_subquery_ref(expr, &scopes, scope, rows, found)?;
+                    push_expr_children(expr, scope, &mut stack);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rewrites `expr` where it is `ns.col` or `schema.ns.col` naming a row of the DO UPDATE from
+    /// within its subquery at `scope`.
+    fn rewrite_subquery_ref(
+        &self,
+        expr: &mut ast::Expr,
+        scopes: &[FromScope],
+        scope: usize,
+        rows: &DoUpdateRows<'_>,
+        found: &mut bool,
+    ) -> crate::Result<()> {
+        match expr {
+            ast::Expr::Qualified(ns, column) => {
+                if self.in_from(scopes, scope, None, ns) {
+                    return Ok(());
+                }
+                if self.misspells_target(ns) {
+                    bail_parse_error!("no such column: {}.{}", ns.as_str(), column.as_str());
+                }
+                match self.classify(ns, rows.allow_excluded) {
+                    UpsertNamespace::AmbiguousExcluded => return Err(pg_ambiguous_excluded_err()),
+                    UpsertNamespace::Excluded => {
+                        *expr = (rows.excluded)(column.as_str())?;
+                        *found = true;
+                    }
+                    UpsertNamespace::Target => *expr = (rows.target)(ns.as_str(), column)?,
+                    UpsertNamespace::Other => {}
+                }
+            }
+            ast::Expr::DoublyQualified(schema, ns, column) => {
+                if self.in_from(scopes, scope, Some(schema), ns) {
+                    return Ok(());
+                }
+                match self.classify_doubly_qualified(schema, ns) {
+                    UpsertNamespace::Target => {
+                        let qualifier = format!("{}.{}", schema.as_str(), ns.as_str());
+                        *expr = (rows.target)(&qualifier, column)?;
+                    }
+                    UpsertNamespace::Excluded
+                    | UpsertNamespace::AmbiguousExcluded
+                    | UpsertNamespace::Other => {
+                        if self.spells_a_row(ns) {
+                            bail_parse_error!(
+                                "no such column: {}.{}.{}",
+                                schema.as_str(),
+                                ns.as_str(),
+                                column.as_str()
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The name a DO UPDATE's subqueries read the conflicting row by. No SQL identifier spells it, so
+/// no table of a subquery's own FROM is taken for the target, nor the target for one of them.
+const TARGET_IN_SUBQUERY: &str = "\u{1}upsert target";
+
+/// How a DO UPDATE's subquery reads its two rows.
+struct DoUpdateRows<'r> {
+    /// Whether `excluded` names the row to insert: not where SQLite 3.54.1 lets the target hide it.
+    allow_excluded: bool,
+    /// `excluded.col`: the register holding `col` of the row to insert.
+    excluded: &'r dyn Fn(&str) -> crate::Result<ast::Expr>,
+    /// `qualifier.col` naming the target: `col` of the conflicting row, refused by `qualifier`
+    /// where the target has no such column.
+    target: &'r dyn Fn(&str, &ast::Name) -> crate::Result<ast::Expr>,
+}
+
+/// The names one SELECT's FROM gives its tables, and the SELECT around it.
+struct FromScope {
+    parent: Option<usize>,
+    /// Each table's schema, where the FROM names one, beside the name the SELECT reads it by.
+    names: Vec<(Option<ast::Name>, ast::Name)>,
+}
+
+/// What is left to walk of a DO UPDATE's subquery.
+enum ScopeNode<'a> {
+    Select(&'a mut ast::Select),
+    From(&'a mut ast::FromClause),
+    Window(&'a mut ast::Window),
+    Expr(&'a mut ast::Expr),
+}
+
+/// Pushes what `arm` reads, at the scope of its own FROM, which it returns.
+fn push_arm<'a>(
+    arm: &'a mut ast::OneSelect,
+    around: usize,
+    scopes: &mut Vec<FromScope>,
+    stack: &mut Vec<(ScopeNode<'a>, usize)>,
+) -> usize {
+    match arm {
+        ast::OneSelect::Values(rows) => {
+            stack.extend(
+                rows.iter_mut()
+                    .flatten()
+                    .map(|e| (ScopeNode::Expr(e), around)),
+            );
+            around
+        }
+        ast::OneSelect::Select {
+            columns,
+            from,
+            where_clause,
+            group_by,
+            window_clause,
+            ..
+        } => {
+            let scope = scopes.len();
+            scopes.push(FromScope {
+                parent: Some(around),
+                names: from.as_ref().map(from_names).unwrap_or_default(),
+            });
+            for column in columns {
+                match column {
+                    ast::ResultColumn::Expr(e, _) => stack.push((ScopeNode::Expr(e), scope)),
+                    ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => {}
+                }
+            }
+            if let Some(from) = from {
+                stack.push((ScopeNode::From(from), scope));
+            }
+            if let Some(e) = where_clause {
+                stack.push((ScopeNode::Expr(e), scope));
+            }
+            if let Some(ast::GroupBy { exprs, having }) = group_by {
+                stack.extend(exprs.iter_mut().map(|e| (ScopeNode::Expr(e), scope)));
+                if let Some(e) = having {
+                    stack.push((ScopeNode::Expr(e), scope));
+                }
+            }
+            for def in window_clause {
+                stack.push((ScopeNode::Window(&mut def.window), scope));
+            }
+            scope
+        }
+    }
+}
+
+/// The names a FROM gives its tables, through its parenthesized joins that take no alias.
+fn from_names(from: &ast::FromClause) -> Vec<(Option<ast::Name>, ast::Name)> {
+    let mut names = Vec::new();
+    let mut froms = vec![from];
+    while let Some(from) = froms.pop() {
+        let tables =
+            std::iter::once(&*from.select).chain(from.joins.iter().map(|join| &*join.table));
+        for table in tables {
+            match table {
+                ast::SelectTable::Table(name, alias, _)
+                | ast::SelectTable::TableCall(name, _, alias) => names.push((
+                    name.db_name.clone(),
+                    alias
+                        .as_ref()
+                        .map_or(&name.name, |alias| alias.name())
+                        .clone(),
+                )),
+                ast::SelectTable::Select {
+                    alias: Some(alias), ..
+                }
+                | ast::SelectTable::Sub(_, Some(alias)) => names.push((None, alias.name().clone())),
+                ast::SelectTable::Select { alias: None, .. } => {}
+                ast::SelectTable::Sub(inner, None) => froms.push(inner),
+            }
+        }
+    }
+    names
+}
+
+/// Pushes the expressions and subqueries directly within `expr`.
+fn push_expr_children<'a>(
+    expr: &'a mut ast::Expr,
+    scope: usize,
+    stack: &mut Vec<(ScopeNode<'a>, usize)>,
+) {
+    use ast::Expr;
+    let mut exprs: smallvec::SmallVec<[&'a mut Expr; 4]> = smallvec::SmallVec::new();
+    match expr {
+        Expr::Between {
+            lhs, start, end, ..
+        } => exprs.extend([lhs, start, end].map(|e| &mut **e)),
+        Expr::Binary(lhs, _, rhs) => exprs.extend([lhs, rhs].map(|e| &mut **e)),
+        Expr::Case {
+            base,
+            when_then_pairs,
+            else_expr,
+        } => {
+            exprs.extend(base.as_deref_mut());
+            for (when, then) in when_then_pairs {
+                exprs.push(when);
+                exprs.push(then);
+            }
+            exprs.extend(else_expr.as_deref_mut());
+        }
+        Expr::Cast { expr: e, .. }
+        | Expr::Collate(e, _)
+        | Expr::IsNull(e)
+        | Expr::NotNull(e)
+        | Expr::Unary(_, e)
+        | Expr::FieldAccess { base: e, .. } => exprs.push(e),
+        Expr::Exists(select) | Expr::Subquery(select) => {
+            stack.push((ScopeNode::Select(select), scope));
+        }
+        Expr::InSelect { lhs, rhs, .. } => {
+            exprs.push(lhs);
+            stack.push((ScopeNode::Select(rhs), scope));
+        }
+        Expr::FunctionCall {
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            ..
+        } => {
+            exprs.extend(args.iter_mut().map(|e| &mut **e));
+            exprs.extend(
+                order_by
+                    .iter_mut()
+                    .chain(within_group.iter_mut())
+                    .map(|term| &mut *term.expr),
+            );
+            push_function_tail(filter_over, scope, &mut exprs, stack);
+        }
+        Expr::FunctionCallStar { filter_over, .. } => {
+            push_function_tail(filter_over, scope, &mut exprs, stack);
+        }
+        Expr::MergedColumn(list) | Expr::Parenthesized(list) | Expr::Array { elements: list } => {
+            exprs.extend(list.iter_mut().map(|e| &mut **e));
+        }
+        Expr::InList { lhs, rhs, .. } => {
+            exprs.push(lhs);
+            exprs.extend(rhs.iter_mut().map(|e| &mut **e));
+        }
+        Expr::InTable { lhs, args, .. } => {
+            exprs.push(lhs);
+            exprs.extend(args.iter_mut().map(|e| &mut **e));
+        }
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            exprs.extend([lhs, rhs].map(|e| &mut **e));
+            exprs.extend(escape.as_deref_mut());
+        }
+        Expr::Raise(_, e) | Expr::SubqueryResult { lhs: e, .. } => exprs.extend(e.as_deref_mut()),
+        Expr::Subscript { base, index } => exprs.extend([base, index].map(|e| &mut **e)),
+        Expr::Register(_)
+        | Expr::TriggerRegister(..)
+        | Expr::DoublyQualified(..)
+        | Expr::Id(_)
+        | Expr::Column { .. }
+        | Expr::RowId { .. }
+        | Expr::Literal(_)
+        | Expr::Name(_)
+        | Expr::Qualified(..)
+        | Expr::Variable(_)
+        | Expr::Default => {}
+    }
+    stack.extend(exprs.into_iter().map(|e| (ScopeNode::Expr(e), scope)));
+}
+
+/// Pushes a function's FILTER and its OVER's window.
+fn push_function_tail<'a>(
+    tail: &'a mut ast::FunctionTail,
+    scope: usize,
+    exprs: &mut smallvec::SmallVec<[&'a mut ast::Expr; 4]>,
+    stack: &mut Vec<(ScopeNode<'a>, usize)>,
+) {
+    let ast::FunctionTail {
+        filter_clause,
+        over_clause,
+    } = tail;
+    exprs.extend(filter_clause.as_deref_mut());
+    if let Some(over) = over_clause {
+        match &mut **over {
+            ast::Over::Window(window) => stack.push((ScopeNode::Window(window), scope)),
+            ast::Over::Name(_) => {}
+        }
+    }
 }
 
 fn subquery_of(expr: &mut ast::Expr) -> Option<&mut ast::Select> {
@@ -829,76 +1270,6 @@ fn subquery_of(expr: &mut ast::Expr) -> Option<&mut ast::Select> {
         | ast::Expr::InSelect { rhs: select, .. } => Some(select),
         _ => None,
     }
-}
-
-/// The names a SELECT's FROM clauses give their tables, over every arm.
-fn from_names(select: &ast::Select) -> Vec<&ast::Name> {
-    let arms = std::iter::once(&select.body.select)
-        .chain(select.body.compounds.iter().map(|arm| &arm.select));
-    let mut names = Vec::new();
-    for arm in arms {
-        let ast::OneSelect::Select {
-            from: Some(from), ..
-        } = arm
-        else {
-            continue;
-        };
-        let tables = std::iter::once(&*from.select).chain(from.joins.iter().map(|j| &*j.table));
-        for table in tables {
-            let name = match table {
-                ast::SelectTable::Table(name, alias, _)
-                | ast::SelectTable::TableCall(name, _, alias) => {
-                    Some(alias.as_ref().map_or(&name.name, |alias| alias.name()))
-                }
-                ast::SelectTable::Select { alias, .. } | ast::SelectTable::Sub(_, alias) => {
-                    alias.as_ref().map(|alias| alias.name())
-                }
-            };
-            names.extend(name);
-        }
-    }
-    names
-}
-
-/// Puts `excluded`'s registers in the place of `excluded.*` in a DO UPDATE's subquery, but where
-/// its own FROM names a table so, and refuses under PostgreSQL a misspelled target that no FROM in
-/// `scope` names.
-fn rewrite_excluded(
-    select: &mut ast::Select,
-    namespaces: &UpsertNamespaceMode,
-    scope: &[ast::Name],
-    excluded: &impl Fn(&str) -> crate::Result<ast::Expr>,
-    found: &mut bool,
-) -> crate::Result<()> {
-    let local = from_names(select);
-    if local.iter().any(|name| namespaces.names(name, EXCLUDED)) {
-        return Ok(());
-    }
-    let mut scope = scope.to_vec();
-    scope.extend(local.into_iter().cloned());
-    rewrite_select_expressions(select, &mut |expr| {
-        if let Some(inner) = subquery_of(expr) {
-            return rewrite_excluded(inner, namespaces, &scope, excluded, found);
-        }
-        let ast::Expr::Qualified(table, column) = expr else {
-            return Ok(());
-        };
-        if scope.iter().any(|name| namespaces.same(name, table)) {
-            return Ok(());
-        }
-        if namespaces.misspells_target(table) {
-            bail_parse_error!("no such column: {}.{}", table.as_str(), column.as_str());
-        }
-        match namespaces.classify(table, true) {
-            UpsertNamespace::AmbiguousExcluded => Err(pg_ambiguous_excluded_err()),
-            UpsertNamespace::Excluded => {
-                *expr = excluded(column.as_str())?;
-                *found = true;
-                Ok(())
-            }
-            UpsertNamespace::Target | UpsertNamespace::Other => Ok(()),
-        }
-    })
 }
 
 /// Emit the bytecode to implement the `DO UPDATE` arm of an UPSERT.
@@ -2293,6 +2664,12 @@ fn rewrite_expr_to_registers_with_mode(
             match expr {
                 Expr::Qualified(ns, c) | Expr::DoublyQualified(_, ns, c) => {
                     let c_norm = normalize_ident(c.as_str());
+                    let qualifier = |expr: &Expr, ns: &ast::Name| match expr {
+                        Expr::DoublyQualified(schema, ..) => {
+                            format!("{}.{}", schema.as_str(), normalize_ident(ns.as_str()))
+                        }
+                        _ => normalize_ident(ns.as_str()),
+                    };
                     match namespace {
                         Some(UpsertNamespace::AmbiguousExcluded) => {
                             return Err(pg_ambiguous_excluded_err());
@@ -2339,9 +2716,10 @@ fn rewrite_expr_to_registers_with_mode(
                             if let Some(r) = col_reg_from_row_image(&c_norm) {
                                 *expr = Expr::Register(r);
                             } else {
+                                let ns = ns.clone();
                                 bail_parse_error!(
                                     "no such column: {}.{}",
-                                    normalize_ident(ns.as_str()),
+                                    qualifier(expr, &ns),
                                     c_norm
                                 );
                             }
@@ -2353,9 +2731,10 @@ fn rewrite_expr_to_registers_with_mode(
                             // invalid. Return a graceful error instead of leaving it
                             // unresolved (which would panic later in translate_expr).
                             if allow_excluded {
+                                let ns = ns.clone();
                                 bail_parse_error!(
                                     "no such column: {}.{}",
-                                    normalize_ident(ns.as_str()),
+                                    qualifier(expr, &ns),
                                     c_norm
                                 );
                             }

@@ -4551,6 +4551,9 @@ pub(crate) struct AttachedDatabase {
     pub(crate) db: Arc<Database>,
     pub(crate) pager: Arc<Pager>,
     pub(crate) sync_mode: SyncMode,
+    /// The name ATTACH gave it as its dialect declares it: PostgreSQL 19 keeps a quoted name's
+    /// case (`AS "AuxData"`), which the catalog's key folds.
+    pub(crate) name: String,
 }
 
 // Optimized for fast get() operations and supports unlimited attached databases.
@@ -4607,17 +4610,26 @@ impl DatabaseCatalog {
         index
     }
 
-    pub(crate) fn insert(&mut self, s: &str, db: Arc<Database>, pager: Arc<Pager>) -> usize {
-        let idx = self.add(s);
+    /// Attaches `db` under `name`, keyed by its folded form, as every lookup by name folds it.
+    pub(crate) fn insert(&mut self, name: &str, db: Arc<Database>, pager: Arc<Pager>) -> usize {
+        let idx = self.add(&crate::util::normalize_ident(name));
         self.index_to_data.insert(
             idx,
             AttachedDatabase {
                 db,
                 pager,
                 sync_mode: SyncMode::Full,
+                name: name.to_owned(),
             },
         );
         idx
+    }
+
+    /// The name the database at `index` was attached under, as its dialect declares it.
+    pub(crate) fn get_declared_name_by_index(&self, index: usize) -> Option<String> {
+        self.index_to_data
+            .get(&index)
+            .map(|entry| entry.name.clone())
     }
 
     pub(crate) fn remove(&mut self, s: &str) -> Option<usize> {

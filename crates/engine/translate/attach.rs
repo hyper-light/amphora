@@ -79,10 +79,15 @@ pub fn translate_attach(
             });
         }
         Expr::Id(id) => {
-            // For ATTACH, identifiers should be treated as name strings
-            // Use normalize_ident to strip quotes from double-quoted identifiers
+            // For ATTACH, identifiers should be treated as name strings. PostgreSQL 19 folds an
+            // unquoted one and keeps a quoted one's case (`downcase_identifier`).
+            let value = if connection.dialect().name() == "postgres" {
+                crate::schema::pg_canonical_ident(id).into_owned()
+            } else {
+                normalize_ident(id.as_str())
+            };
             program.emit_insn(Insn::String8 {
-                value: normalize_ident(id.as_str()),
+                value,
                 dest: arg_reg + 1,
             });
         }

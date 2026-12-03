@@ -1821,7 +1821,7 @@ fn resolve_upserts(
             "an UPSERT whose target is no B-tree table".into(),
         ));
     };
-    let Some(database) = resolver.get_database_name_by_index(ctx.database_id) else {
+    let Some(database) = connection.get_declared_database_name_by_index(ctx.database_id) else {
         return Err(crate::LimboError::InternalError(
             "an UPSERT whose target is in no database".into(),
         ));
