@@ -2201,6 +2201,7 @@ impl Schema {
                 BTreeTable::build_logical_to_physical_map(&cols, &[], true);
             let table = Arc::new(Table::BTree(Arc::new(BTreeTable {
                 name: view_name.clone(),
+                pg_name: view_name.clone(),
                 root_page: main_root,
                 columns: cols,
                 primary_key_columns: vec![],
@@ -2969,6 +2970,7 @@ impl TryClone for BTreeTable {
         Ok(Self {
             root_page: self.root_page,
             name: self.name.clone(),
+            pg_name: self.pg_name.clone(),
             primary_key_columns: self.primary_key_columns.try_clone()?,
             columns: self.columns.try_clone()?,
             has_rowid: self.has_rowid,
@@ -3582,6 +3584,10 @@ impl GeneratedColGraph {
 pub struct BTreeTable {
     pub root_page: i64,
     pub name: String,
+    /// The name PostgreSQL 19 resolves this table by (`downcase_identifier`): as declared when
+    /// double-quoted, ASCII-lowercased otherwise. [`BTreeTable::name`] is always lowercased, so
+    /// only this tells `"Camel"` from `camel`. Read under the PostgreSQL dialect only.
+    pub pg_name: String,
     pub primary_key_columns: Vec<(String, SortOrder)>,
     columns: Vec<Column>,
     pub has_rowid: bool,
@@ -3654,6 +3660,7 @@ impl BTreeTable {
             Self::build_logical_to_physical_map(&columns, &primary_key_columns, has_rowid);
         Self {
             root_page,
+            pg_name: name.clone(),
             name,
             primary_key_columns,
             columns,
@@ -3870,7 +3877,10 @@ impl BTreeTable {
         root_page: i64,
         pk_layout: PrimaryKeyLayout,
     ) -> Result<BTreeTable> {
-        create_table_with_layout(tbl_name.name.as_str(), body, root_page, pk_layout)
+        let mut table =
+            create_table_with_layout(tbl_name.name.as_str(), body, root_page, pk_layout)?;
+        table.pg_name = pg_canonical_ident(&tbl_name.name).into_owned();
+        Ok(table)
     }
 
     /// Reconstruct the SQL for the table.
@@ -5107,6 +5117,16 @@ pub(crate) fn merge_altered_column_definition(
     Ok(merged)
 }
 
+/// PostgreSQL 19's canonical form of an identifier (`downcase_identifier`): a double-quoted one is
+/// kept as written, any other folds to ASCII lowercase.
+pub(crate) fn pg_canonical_ident(name: &ast::Name) -> std::borrow::Cow<'_, str> {
+    if name.quoted_with('"') || !name.as_str().bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(name.as_str())
+    } else {
+        std::borrow::Cow::Owned(name.as_str().to_ascii_lowercase())
+    }
+}
+
 pub fn create_table(tbl_name: &str, body: &CreateTableBody, root_page: i64) -> Result<BTreeTable> {
     create_table_with_layout(tbl_name, body, root_page, PrimaryKeyLayout::Sqlite)
 }
@@ -5665,6 +5685,7 @@ pub fn create_table_with_layout(
     check_constraints.try_extend(table_check_constraints)?;
     let mut table = BTreeTable {
         root_page,
+        pg_name: table_name.clone(),
         name: table_name,
         has_rowid,
         primary_key_columns,
@@ -6432,6 +6453,7 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
     Ok(BTreeTable {
         root_page: 1,
         name: "sqlite_schema".to_string(),
+        pg_name: "sqlite_schema".to_string(),
         has_rowid: true,
         is_strict: false,
         columnar: false,
@@ -7826,6 +7848,7 @@ mod tests {
         let table = BTreeTable {
             root_page: 0,
             name: "t1".to_string(),
+            pg_name: "t1".to_string(),
             has_rowid: true,
             is_strict: false,
             columnar: false,

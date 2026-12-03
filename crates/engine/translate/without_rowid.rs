@@ -1433,7 +1433,7 @@ pub(crate) fn emit_upsert(
     returning: &mut [ResultSetColumn],
     connection: &Arc<Connection>,
     refs: &mut TableReferences,
-    alias: Option<&str>,
+    namespaces: &crate::translate::upsert::UpsertNamespaceMode,
     subqueries: &mut crate::translate::upsert::DoUpdateSubqueries,
 ) -> Result<()> {
     let statement_conflict = program.flags.has_statement_conflict();
@@ -1460,8 +1460,7 @@ pub(crate) fn emit_upsert(
             table,
             old,
             old_pk,
-            Some(table.get_name()),
-            alias,
+            namespaces,
             Some(insertion),
             true,
             None,
@@ -1484,8 +1483,7 @@ pub(crate) fn emit_upsert(
             table,
             old,
             old_pk,
-            Some(table.get_name()),
-            alias,
+            namespaces,
             Some(insertion),
             true,
             None,

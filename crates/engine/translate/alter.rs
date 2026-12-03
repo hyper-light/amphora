@@ -1603,8 +1603,12 @@ pub fn translate_alter_table(
                 },
             )?
         }
-        ast::AlterTableBody::RenameTo(new_name) => {
-            let new_name = new_name.as_str();
+        ast::AlterTableBody::RenameTo(renamed) => {
+            let new_name: &str = &if connection.dialect().name() == "postgres" {
+                crate::schema::pg_canonical_ident(&renamed)
+            } else {
+                std::borrow::Cow::Borrowed(renamed.as_str())
+            };
             let normalized_old_name = normalize_ident(table_name);
             let normalized_new_name = normalize_ident(new_name);
             let mut temp_triggers_to_rewrite: Vec<(String, String, bool)> = Vec::new();

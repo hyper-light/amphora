@@ -44,7 +44,7 @@ use crate::{
         },
         upsert::{
             collect_set_clauses_for_upsert, emit_upsert, resolve_upsert_target, DoUpdateSubqueries,
-            ResolvedUpsertTarget,
+            ResolvedUpsertTarget, UpsertNamespaceMode,
         },
     },
     util::normalize_ident,
@@ -350,7 +350,7 @@ pub fn translate_insert(
             &BulkInsertEmitContext {
                 resolver,
                 table: &btree_table,
-                table_alias: tbl_name.alias.as_ref().map(ast::Name::as_str),
+                table_alias: tbl_name.alias.as_ref(),
                 columns: &columns,
                 body: &body,
                 on_conflict,
@@ -1348,7 +1348,7 @@ pub fn translate_insert(
             &mut result_columns,
             connection,
             &mut table_references,
-            tbl_name.alias.as_ref().map(|alias| alias.as_str()),
+            tbl_name.alias.as_ref(),
         )?;
     }
 
@@ -1814,8 +1814,24 @@ fn resolve_upserts(
     result_columns: &mut [ResultSetColumn],
     connection: &Arc<crate::Connection>,
     table_references: &mut TableReferences,
-    table_alias: Option<&str>,
+    table_alias: Option<&ast::Name>,
 ) -> Result<()> {
+    let Some(btree) = table.btree() else {
+        return Err(crate::LimboError::InternalError(
+            "an UPSERT whose target is no B-tree table".into(),
+        ));
+    };
+    let Some(database) = resolver.get_database_name_by_index(ctx.database_id) else {
+        return Err(crate::LimboError::InternalError(
+            "an UPSERT whose target is in no database".into(),
+        ));
+    };
+    let namespaces = UpsertNamespaceMode::new(
+        connection.dialect().name() == "postgres",
+        &btree,
+        table_alias,
+        database,
+    );
     for (_, label, upsert) in upsert_actions {
         program.preassign_label_to_next_insn(*label);
 
@@ -1831,7 +1847,7 @@ fn resolve_upserts(
                 ctx,
                 insertion,
                 table_references,
-                table_alias,
+                &namespaces,
                 sets,
                 where_clause,
             )?;
@@ -1849,7 +1865,7 @@ fn resolve_upserts(
                 result_columns,
                 connection,
                 table_references,
-                table_alias,
+                &namespaces,
                 &mut subqueries,
             )?;
         } else {
@@ -4567,7 +4583,7 @@ fn without_rowid_preflight(
 struct BulkInsertEmitContext<'a> {
     resolver: &'a Resolver<'a>,
     table: &'a Arc<BTreeTable>,
-    table_alias: Option<&'a str>,
+    table_alias: Option<&'a ast::Name>,
     columns: &'a [ast::Name],
     body: &'a InsertBody,
     on_conflict: Option<ResolveType>,
@@ -4579,7 +4595,7 @@ struct BulkInsertEmitContext<'a> {
 fn classify_bulk_conflict_intent<'a>(
     on_conflict: Option<ResolveType>,
     upsert_actions: &'a [(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
-    table_alias: Option<&'a str>,
+    table_alias: Option<&'a ast::Name>,
 ) -> Option<crate::storage::bulk_insert::BulkConflictIntent<'a>> {
     use crate::storage::bulk_insert::BulkConflictIntent;
 

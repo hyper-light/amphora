@@ -36,7 +36,7 @@ use crate::sync::{Arc, Mutex};
 use crate::translate::collate::CollationSeq;
 use crate::translate::expr::{comparison_affinity, sanitize_string};
 use crate::translate::planner::ROWID_STRS;
-use crate::translate::upsert::ResolvedUpsertTarget;
+use crate::translate::upsert::{ResolvedUpsertTarget, UpsertNamespace, UpsertNamespaceMode};
 use crate::types::{
     cmp_in_column, compare_immutable_single, AsValueRef, IOResult, ImmutableRecord, IndexInfo,
     SeekKey, SeekOp, SeekResult, TextRef, TextSubtype, Value, ValueRef,
@@ -159,7 +159,7 @@ pub(crate) enum BulkConflictIntent<'a> {
     DoUpdate {
         target: &'a ResolvedUpsertTarget,
         sets: &'a [ast::Set],
-        table_alias: Option<&'a str>,
+        table_alias: Option<&'a ast::Name>,
     },
 }
 
@@ -201,8 +201,7 @@ pub(crate) enum PlannedConflictPolicy<'a> {
     DoUpdate {
         target: BulkConflictTarget,
         set_pairs: Vec<(usize, &'a Expr)>,
-        table_alias: Option<String>,
-        is_postgres: bool,
+        namespaces: Box<UpsertNamespaceMode>,
         affected_notnull_cols: Vec<usize>,
         affected_non_unique_indices: Vec<usize>,
         affected_checks: Vec<usize>,
@@ -1154,38 +1153,12 @@ enum UpsertCompileTask<'a> {
     Emit(UpsertExprOp),
 }
 
-fn upsert_is_target_namespace(
-    ns: &ast::Name,
-    table: &BTreeTable,
-    table_alias: Option<&str>,
-    is_postgres: bool,
-) -> bool {
-    let target = table_alias.unwrap_or(&table.name);
-    if !is_postgres {
-        return ns.as_str().eq_ignore_ascii_case(target);
-    }
-    if ns.quoted_with('"') {
-        ns.as_str() == target
-    } else {
-        target.bytes().all(|b| !b.is_ascii_uppercase()) && ns.as_str().eq_ignore_ascii_case(target)
-    }
-}
-
-fn upsert_is_excluded_namespace(ns: &ast::Name, is_postgres: bool) -> bool {
-    if is_postgres && ns.quoted_with('"') {
-        ns.as_str() == "excluded"
-    } else {
-        ns.as_str().eq_ignore_ascii_case("excluded")
-    }
-}
-
 /// Resolves column affinity for `DO UPDATE` comparisons. Per SQLite (`translate/upsert.rs`),
 /// target-table column references carry column affinity whereas `excluded.*` carries `None`.
 fn upsert_expr_affinity(
     expr: &Expr,
     table: &BTreeTable,
-    table_alias: Option<&str>,
-    is_postgres: bool,
+    namespaces: &UpsertNamespaceMode,
 ) -> Affinity {
     let mut cur = expr;
     loop {
@@ -1208,8 +1181,8 @@ fn upsert_expr_affinity(
                 }
                 return Affinity::None;
             }
-            Expr::Qualified(ns, col_name) | Expr::DoublyQualified(_, ns, col_name) => {
-                if !upsert_is_target_namespace(ns, table, table_alias, is_postgres) {
+            Expr::Qualified(_, col_name) | Expr::DoublyQualified(_, _, col_name) => {
+                if namespaces.classify_expr(cur, true) != Some(UpsertNamespace::Target) {
                     return Affinity::None;
                 }
                 let norm = normalize_ident(col_name.as_str());
@@ -1235,8 +1208,7 @@ fn upsert_expr_affinity(
 fn upsert_expr_collation(
     expr: &Expr,
     table: &BTreeTable,
-    table_alias: Option<&str>,
-    is_postgres: bool,
+    namespaces: &UpsertNamespaceMode,
 ) -> Option<CollationSeq> {
     let mut cur = expr;
     loop {
@@ -1258,8 +1230,8 @@ fn upsert_expr_collation(
                 }
                 return None;
             }
-            Expr::Qualified(ns, col_name) | Expr::DoublyQualified(_, ns, col_name) => {
-                if !upsert_is_target_namespace(ns, table, table_alias, is_postgres) {
+            Expr::Qualified(_, col_name) | Expr::DoublyQualified(_, _, col_name) => {
+                if namespaces.classify_expr(cur, true) != Some(UpsertNamespace::Target) {
                     return None;
                 }
                 let norm = normalize_ident(col_name.as_str());
@@ -1312,8 +1284,7 @@ type VarRegistrar<'a> = &'a mut dyn FnMut(&ast::Variable) -> NonZero<usize>;
 fn compile_upsert_set_expr(
     expr: &Expr,
     table: &BTreeTable,
-    table_alias: Option<&str>,
-    is_postgres: bool,
+    namespaces: &UpsertNamespaceMode,
     mut register_var: Option<VarRegistrar<'_>>,
 ) -> Option<(Vec<UpsertExprOp>, bool)> {
     let mut ops = Vec::new();
@@ -1348,25 +1319,22 @@ fn compile_upsert_set_expr(
                     Expr::Id(name) => {
                         ops.push(resolve_upsert_current_ref(name.as_str(), table)?);
                     }
-                    Expr::Qualified(ns, col_name) | Expr::DoublyQualified(_, ns, col_name) => {
-                        let is_target =
-                            upsert_is_target_namespace(ns, table, table_alias, is_postgres);
-                        let is_excluded = upsert_is_excluded_namespace(ns, is_postgres);
-                        if is_target && is_excluded {
-                            // `analyze_eligibility` already fails closed when target collides
-                            // with `excluded`; keep fail-closed here as a defense-in-depth guard.
-                            return None;
-                        }
-                        if is_target {
-                            ops.push(resolve_upsert_current_ref(col_name.as_str(), table)?);
-                        } else if is_excluded {
-                            let op = resolve_upsert_excluded_ref(col_name.as_str(), table)?;
-                            if matches!(op, UpsertExprOp::PushExcludedRowId) {
-                                reads_excluded_rowid = true;
+                    Expr::Qualified(_, col_name) | Expr::DoublyQualified(_, _, col_name) => {
+                        match namespaces.classify_expr(cur, true)? {
+                            UpsertNamespace::Target => {
+                                ops.push(resolve_upsert_current_ref(col_name.as_str(), table)?);
                             }
-                            ops.push(op);
-                        } else {
-                            return None;
+                            UpsertNamespace::Excluded => {
+                                let op = resolve_upsert_excluded_ref(col_name.as_str(), table)?;
+                                if matches!(op, UpsertExprOp::PushExcludedRowId) {
+                                    reads_excluded_rowid = true;
+                                }
+                                ops.push(op);
+                            }
+                            // The ambiguous or unknown name is `translate/upsert.rs`'s to refuse.
+                            UpsertNamespace::AmbiguousExcluded | UpsertNamespace::Other => {
+                                return None;
+                            }
                         }
                     }
                     Expr::IsNull(inner) => {
@@ -1438,34 +1406,15 @@ fn compile_upsert_set_expr(
                                     Operator::IsNot => CheckCmpOp::IsNot,
                                     _ => return None,
                                 };
-                                let lhs_aff = upsert_expr_affinity(
-                                    lhs.as_ref(),
-                                    table,
-                                    table_alias,
-                                    is_postgres,
-                                );
-                                let rhs_aff = upsert_expr_affinity(
-                                    rhs.as_ref(),
-                                    table,
-                                    table_alias,
-                                    is_postgres,
-                                );
+                                let lhs_aff = upsert_expr_affinity(lhs.as_ref(), table, namespaces);
+                                let rhs_aff = upsert_expr_affinity(rhs.as_ref(), table, namespaces);
                                 let affinity = comparison_affinity(lhs_aff, rhs_aff, None, None);
-                                let collation = upsert_expr_collation(
-                                    lhs.as_ref(),
-                                    table,
-                                    table_alias,
-                                    is_postgres,
-                                )
-                                .or_else(|| {
-                                    upsert_expr_collation(
-                                        rhs.as_ref(),
-                                        table,
-                                        table_alias,
-                                        is_postgres,
-                                    )
-                                })
-                                .unwrap_or(CollationSeq::Binary);
+                                let collation =
+                                    upsert_expr_collation(lhs.as_ref(), table, namespaces)
+                                        .or_else(|| {
+                                            upsert_expr_collation(rhs.as_ref(), table, namespaces)
+                                        })
+                                        .unwrap_or(CollationSeq::Binary);
                                 if matches!(collation, CollationSeq::Custom(_)) {
                                     return None;
                                 }
@@ -2126,22 +2075,16 @@ pub(crate) fn analyze_eligibility<'u>(
             sets,
             table_alias,
         } => {
-            let is_postgres = connection.dialect().name() == "postgres";
-            // Fail closed to `translate/upsert.rs` whenever the target namespace can collide
-            // with `excluded` (or, in PostgreSQL, when an unaliased table has lowercased schema
-            // key `excluded`, so `translate/upsert.rs` can distinguish quoted `"Excluded"` from
-            // ambiguous lowercase `excluded` -> SQLSTATE 42P09).
-            let target_may_collide_excluded = if is_postgres {
-                match *table_alias {
-                    Some(alias) => alias == "excluded",
-                    None => table.name.eq_ignore_ascii_case("excluded"),
-                }
-            } else {
-                table_alias
-                    .unwrap_or(&table.name)
-                    .eq_ignore_ascii_case("excluded")
+            let Some(database) = connection.get_database_name_by_index(database_id) else {
+                return Ok(BulkEligibility::Ineligible);
             };
-            if target_may_collide_excluded {
+            let namespaces = UpsertNamespaceMode::new(
+                connection.dialect().name() == "postgres",
+                table,
+                *table_alias,
+                database,
+            );
+            if namespaces.target_may_collide_excluded() {
                 return Ok(BulkEligibility::Ineligible);
             }
             let Some(resolved_target) = resolve_bulk_conflict_target(target, table, &indices)
@@ -2172,7 +2115,7 @@ pub(crate) fn analyze_eligibility<'u>(
                     return Ok(BulkEligibility::Ineligible);
                 }
                 let Some((_, reads_excl_rid)) =
-                    compile_upsert_set_expr(expr, table, *table_alias, is_postgres, None)
+                    compile_upsert_set_expr(expr, table, &namespaces, None)
                 else {
                     return Ok(BulkEligibility::Ineligible);
                 };
@@ -2239,8 +2182,7 @@ pub(crate) fn analyze_eligibility<'u>(
             PlannedConflictPolicy::DoUpdate {
                 target: resolved_target,
                 set_pairs,
-                table_alias: table_alias.map(ToOwned::to_owned),
-                is_postgres,
+                namespaces: Box::new(namespaces),
                 affected_notnull_cols,
                 affected_non_unique_indices,
                 affected_checks,
@@ -2297,8 +2239,7 @@ pub(crate) fn emit_bulk_insert_program_body(
         PlannedConflictPolicy::DoUpdate {
             target,
             set_pairs,
-            table_alias,
-            is_postgres,
+            namespaces,
             affected_notnull_cols,
             affected_non_unique_indices,
             affected_checks,
@@ -2311,13 +2252,9 @@ pub(crate) fn emit_bulk_insert_program_body(
                 .map_err(|_| LimboError::OutOfMemory)?;
             let mut reg_var = |var: &ast::Variable| program.register_variable(var);
             for (col_idx, expr) in set_pairs {
-                let Some((ops, _)) = compile_upsert_set_expr(
-                    expr,
-                    &plan.table,
-                    table_alias.as_deref(),
-                    is_postgres,
-                    Some(&mut reg_var),
-                ) else {
+                let Some((ops, _)) =
+                    compile_upsert_set_expr(expr, &plan.table, &namespaces, Some(&mut reg_var))
+                else {
                     return Err(LimboError::InternalError(
                         "pre-validated DO UPDATE SET expression failed compilation".into(),
                     ));

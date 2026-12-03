@@ -498,7 +498,7 @@ impl DoUpdateSubqueries {
         ctx: &InsertEmitCtx,
         insertion: &Insertion,
         scope: &TableReferences,
-        alias: Option<&str>,
+        namespaces: &UpsertNamespaceMode,
         sets: &mut [ast::Set],
         predicate: &mut Option<Box<ast::Expr>>,
     ) -> crate::Result<Self> {
@@ -511,23 +511,11 @@ impl DoUpdateSubqueries {
         if encoded || !exprs.into_iter().any(|expr| expr_contains_subquery(expr)) {
             return Ok(subqueries);
         }
-        let is_postgres = connection.dialect().name() == "postgres";
-        let pg_target =
-            if is_postgres && alias.is_none() && ctx.table.name.eq_ignore_ascii_case(EXCLUDED) {
-                Some(resolve_pg_target_table_name(
-                    connection,
-                    ctx.database_id,
-                    &ctx.table.name,
-                )?)
-            } else {
-                None
-            };
-        let target_refname = alias.or(pg_target.as_deref()).unwrap_or(&ctx.table.name);
         let mut target = scope.joined_tables().first().cloned().ok_or_else(|| {
             crate::LimboError::InternalError("an UPSERT without its target table".into())
         })?;
         target.internal_id = program.table_reference_counter.next();
-        target.identifier = normalize_ident(target_refname);
+        target.identifier = normalize_ident(namespaces.target());
         target.col_used_mask = Default::default();
         subqueries.target = Some(target.internal_id);
         let excluded = |name: &str| -> crate::Result<ast::Expr> {
@@ -543,11 +531,7 @@ impl DoUpdateSubqueries {
             };
             Ok(ast::Expr::Register(register))
         };
-        // In SQLite the target's name/alias shadows `excluded` case-insensitively; in PostgreSQL 19
-        // exact lowercase `"excluded"` collides with the `excluded` pseudo-table (SQLSTATE 42P09)
-        // while quoted `"Excluded"` remains distinct from `excluded`.
-        let shadowed = !is_postgres && target_refname.eq_ignore_ascii_case(EXCLUDED);
-        let pg_ambiguous_excluded = is_postgres && target_refname == EXCLUDED;
+        let shadowed = namespaces.shadows_excluded();
         let mut tables = TableReferences::new(vec![target], scope.outer_query_refs().to_vec());
         for (exprs, RowSubqueries { planned }) in [
             (
@@ -570,8 +554,8 @@ impl DoUpdateSubqueries {
                             if let Some(select) = subquery_of(node) {
                                 rewrite_excluded(
                                     select,
-                                    is_postgres,
-                                    pg_ambiguous_excluded,
+                                    namespaces,
+                                    &[],
                                     &excluded,
                                     &mut reads_excluded,
                                 )?;
@@ -681,26 +665,6 @@ impl RowSubqueries {
 /// The name by which a DO UPDATE reads the row that was to be inserted.
 const EXCLUDED: &str = "excluded";
 
-/// PostgreSQL 19 (`downcase_identifier`) canonical identifier form: double-quoted identifiers
-/// preserve exact case while unquoted identifiers fold to ASCII lowercase.
-fn pg_canonical_ident(name: &ast::Name) -> std::borrow::Cow<'_, str> {
-    if name.quoted_with('"') {
-        std::borrow::Cow::Borrowed(name.as_str())
-    } else if name.as_str().bytes().any(|b| b.is_ascii_uppercase()) {
-        std::borrow::Cow::Owned(name.as_str().to_ascii_lowercase())
-    } else {
-        std::borrow::Cow::Borrowed(name.as_str())
-    }
-}
-
-fn pg_is_excluded_ident(name: &ast::Name) -> bool {
-    if name.quoted_with('"') {
-        name.as_str() == EXCLUDED
-    } else {
-        name.as_str().eq_ignore_ascii_case(EXCLUDED)
-    }
-}
-
 fn pg_ambiguous_excluded_err() -> crate::LimboError {
     crate::LimboError::Postgres {
         sqlstate: "42P09",
@@ -708,112 +672,152 @@ fn pg_ambiguous_excluded_err() -> crate::LimboError {
     }
 }
 
-/// Recovers the PostgreSQL 19 canonical table name from the stored `CREATE TABLE` DDL so that a
-/// quoted mixed-case table such as `"Excluded"` stays distinct from the lowercase `excluded`
-/// pseudo-table even though [`BTreeTable::name`] is stored lowercased.
-fn resolve_pg_target_table_name(
-    connection: &Arc<Connection>,
-    database_id: usize,
-    table_name: &str,
-) -> crate::Result<String> {
-    let query = match database_id {
-        crate::MAIN_DB_ID => {
-            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1".to_string()
-        }
-        crate::TEMP_DB_ID => {
-            "SELECT sql FROM sqlite_temp_schema WHERE type = 'table' AND name = ?1".to_string()
-        }
-        other => match connection.get_database_name_by_index(other) {
-            Some(db_name) => format!(
-                "SELECT sql FROM {}.sqlite_schema WHERE type = 'table' AND name = ?1",
-                crate::util::quote_identifier(&db_name)
-            ),
-            None => return Ok(table_name.to_string()),
-        },
-    };
-    let mut stmt = if connection.is_nested_stmt() {
-        connection.prepare_internal(&query)?
-    } else {
-        connection.prepare(&query)?
-    };
-    let Some(param) = NonZeroUsize::new(1) else {
-        return Ok(table_name.to_string());
-    };
-    stmt.bind_at(param, crate::Value::from_text(table_name.to_string()))?;
-    let rows = stmt.run_collect_rows()?;
-    let Some(crate::Value::Text(sql)) = rows.first().and_then(|r| r.first()) else {
-        return Ok(table_name.to_string());
-    };
-    if let Ok(ast::Stmt::CreateTable { tbl_name, .. }) =
-        connection.dialect().parse_table_sql_ast(sql.as_str())
-    {
-        return Ok(pg_canonical_ident(&tbl_name.name).into_owned());
-    }
-    Ok(table_name.to_string())
-}
-
-fn expr_has_quoted_upper_qualifier(expr: &ast::Expr) -> bool {
-    let mut found = false;
-    let _ = walk_expr(expr, &mut |node| {
-        if let ast::Expr::Qualified(ns, _) | ast::Expr::DoublyQualified(_, ns, _) = node {
-            if ns.quoted_with('"') && ns.as_str().bytes().any(|b| b.is_ascii_uppercase()) {
-                found = true;
-                return Ok(WalkControl::SkipChildren);
-            }
-        }
-        Ok(WalkControl::Continue)
-    });
-    found
-}
-
+/// Which row a qualifier in a DO UPDATE names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UpsertNamespaceMode<'a> {
-    /// SQLite 3.54.1: ASCII case-insensitive; target namespace shadows `excluded`.
-    Sqlite { target: Option<&'a str> },
-    /// PostgreSQL 19 (`REL_19_0` `scanNameSpaceForRefname`): quoted identifiers preserve case,
-    /// unquoted identifiers fold to ASCII lowercase; target `"excluded"` + reference `"excluded"`
-    /// raises SQLSTATE `42P09`.
-    Postgres { target: Option<&'a str> },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QualifiedTarget {
+pub(crate) enum UpsertNamespace {
+    /// The conflicting row.
     Target,
+    /// The row that was to be inserted.
     Excluded,
+    /// PostgreSQL 19: the target is itself named `excluded` (SQLSTATE 42P09).
     AmbiguousExcluded,
-    Unknown,
+    /// Neither row.
+    Other,
 }
 
-impl UpsertNamespaceMode<'_> {
-    fn classify(self, ns: &ast::Name, allow_excluded: bool) -> QualifiedTarget {
-        match self {
-            Self::Sqlite { target } => {
-                let is_target = target.is_some_and(|t| ns.as_str().eq_ignore_ascii_case(t));
-                if is_target {
-                    QualifiedTarget::Target
-                } else if allow_excluded && ns.as_str().eq_ignore_ascii_case(EXCLUDED) {
-                    QualifiedTarget::Excluded
-                } else {
-                    QualifiedTarget::Unknown
-                }
+/// The names by which a DO UPDATE reads its two rows, shared by every UPSERT path (rowid, WITHOUT
+/// ROWID, their subqueries, and `Insn::BulkInsert`). SQLite 3.54.1 matches ASCII
+/// case-insensitively and lets the target shadow `excluded`; PostgreSQL 19
+/// (`scanNameSpaceForRefname`) matches canonical identifiers exactly and refuses a target named
+/// `excluded` with SQLSTATE 42P09. Neither lets `excluded` take a schema.
+#[derive(Debug)]
+pub(crate) struct UpsertNamespaceMode {
+    is_postgres: bool,
+    /// The target's alias, canonical under PostgreSQL.
+    alias: Option<String>,
+    /// The target's own name: [`BTreeTable::pg_name`] under PostgreSQL, else [`BTreeTable::name`].
+    table: String,
+    /// The schema the target lives in: `main`, `temp` or an attached database's name.
+    database: String,
+}
+
+impl UpsertNamespaceMode {
+    pub(crate) fn new(
+        is_postgres: bool,
+        table: &BTreeTable,
+        alias: Option<&ast::Name>,
+        database: String,
+    ) -> Self {
+        let canonical = |name: &ast::Name| {
+            if is_postgres {
+                crate::schema::pg_canonical_ident(name).into_owned()
+            } else {
+                name.as_str().to_owned()
             }
-            Self::Postgres { target } => {
-                let is_target = target.is_some_and(|t| {
-                    if ns.quoted_with('"') {
-                        ns.as_str() == t
-                    } else {
-                        t.bytes().all(|b| !b.is_ascii_uppercase())
-                            && ns.as_str().eq_ignore_ascii_case(t)
-                    }
-                });
-                let is_excluded = allow_excluded && pg_is_excluded_ident(ns);
-                match (is_target, is_excluded) {
-                    (true, true) => QualifiedTarget::AmbiguousExcluded,
-                    (false, true) => QualifiedTarget::Excluded,
-                    (true, false) => QualifiedTarget::Target,
-                    (false, false) => QualifiedTarget::Unknown,
-                }
+        };
+        Self {
+            is_postgres,
+            alias: alias.map(canonical),
+            table: if is_postgres {
+                table.pg_name.clone()
+            } else {
+                table.name.clone()
+            },
+            database,
+        }
+    }
+
+    fn names(&self, name: &ast::Name, canonical: &str) -> bool {
+        if self.is_postgres {
+            crate::schema::pg_canonical_ident(name) == canonical
+        } else {
+            name.as_str().eq_ignore_ascii_case(canonical)
+        }
+    }
+
+    /// The name the target is read by: its alias, or its own name when it has none.
+    fn target(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.table)
+    }
+
+    /// SQLite 3.54.1: a target read by the name `excluded` hides the row to insert.
+    fn shadows_excluded(&self) -> bool {
+        !self.is_postgres && self.target().eq_ignore_ascii_case(EXCLUDED)
+    }
+
+    /// Whether the target's name or alias may be read as `excluded`; `Insn::BulkInsert` leaves
+    /// such a statement to this module.
+    pub(crate) fn target_may_collide_excluded(&self) -> bool {
+        match (self.is_postgres, self.alias.as_deref()) {
+            (true, Some(alias)) => alias == EXCLUDED,
+            _ => self.target().eq_ignore_ascii_case(EXCLUDED),
+        }
+    }
+
+    /// What `ns.col` names; `excluded` only where the DO UPDATE can read it.
+    pub(crate) fn classify(&self, ns: &ast::Name, allow_excluded: bool) -> UpsertNamespace {
+        let is_target = self.names(ns, self.target());
+        let is_excluded = allow_excluded && self.names(ns, EXCLUDED);
+        match (is_target, is_excluded) {
+            (true, true) if self.is_postgres => UpsertNamespace::AmbiguousExcluded,
+            (true, _) => UpsertNamespace::Target,
+            (false, true) => UpsertNamespace::Excluded,
+            (false, false) => UpsertNamespace::Other,
+        }
+    }
+
+    /// What `schema.ns.col` names: only the target in its own schema (PostgreSQL's `public`
+    /// being `main`). SQLite 3.54.1 reads it there by its alias, or by its name when it has none;
+    /// PostgreSQL 19 only by its own name, as an alias takes no schema there.
+    pub(crate) fn classify_doubly_qualified(
+        &self,
+        schema: &ast::Name,
+        ns: &ast::Name,
+    ) -> UpsertNamespace {
+        let in_database = self.names(schema, &self.database)
+            || (self.is_postgres && self.database == "main" && self.names(schema, "public"));
+        let names_target = if self.is_postgres {
+            self.alias.is_none() && self.names(ns, &self.table)
+        } else {
+            self.names(ns, self.target())
+        };
+        if in_database && names_target {
+            UpsertNamespace::Target
+        } else {
+            UpsertNamespace::Other
+        }
+    }
+
+    /// What a column reference names, when it is qualified.
+    pub(crate) fn classify_expr(
+        &self,
+        expr: &ast::Expr,
+        allow_excluded: bool,
+    ) -> Option<UpsertNamespace> {
+        match expr {
+            ast::Expr::Qualified(ns, _) => Some(self.classify(ns, allow_excluded)),
+            ast::Expr::DoublyQualified(schema, ns, _) => {
+                Some(self.classify_doubly_qualified(schema, ns))
             }
+            _ => None,
+        }
+    }
+
+    /// PostgreSQL 19: `ns` spells the target's name in another case and is not `excluded`, so it
+    /// names no table unless something in scope is called so.
+    fn misspells_target(&self, ns: &ast::Name) -> bool {
+        self.is_postgres
+            && !self.names(ns, self.target())
+            && !self.names(ns, EXCLUDED)
+            && ns.as_str().eq_ignore_ascii_case(self.target())
+    }
+
+    /// Whether `a` and `b` are one identifier under the dialect.
+    fn same(&self, a: &ast::Name, b: &ast::Name) -> bool {
+        if self.is_postgres {
+            crate::schema::pg_canonical_ident(a) == crate::schema::pg_canonical_ident(b)
+        } else {
+            a.as_str().eq_ignore_ascii_case(b.as_str())
         }
     }
 }
@@ -827,17 +831,11 @@ fn subquery_of(expr: &mut ast::Expr) -> Option<&mut ast::Select> {
     }
 }
 
-/// Puts `excluded`'s registers in the place of `excluded.*` in a DO UPDATE's subquery, but where
-/// its own FROM names a table so.
-fn rewrite_excluded(
-    select: &mut ast::Select,
-    is_postgres: bool,
-    pg_ambiguous_excluded: bool,
-    excluded: &impl Fn(&str) -> crate::Result<ast::Expr>,
-    found: &mut bool,
-) -> crate::Result<()> {
+/// The names a SELECT's FROM clauses give their tables, over every arm.
+fn from_names(select: &ast::Select) -> Vec<&ast::Name> {
     let arms = std::iter::once(&select.body.select)
         .chain(select.body.compounds.iter().map(|arm| &arm.select));
+    let mut names = Vec::new();
     for arm in arms {
         let ast::OneSelect::Select {
             from: Some(from), ..
@@ -856,35 +854,50 @@ fn rewrite_excluded(
                     alias.as_ref().map(|alias| alias.name())
                 }
             };
-            let shadows = if is_postgres {
-                name.is_some_and(pg_is_excluded_ident)
-            } else {
-                name.is_some_and(|name| name.as_str().eq_ignore_ascii_case(EXCLUDED))
-            };
-            if shadows {
-                return Ok(());
-            }
+            names.extend(name);
         }
     }
+    names
+}
+
+/// Puts `excluded`'s registers in the place of `excluded.*` in a DO UPDATE's subquery, but where
+/// its own FROM names a table so, and refuses under PostgreSQL a misspelled target that no FROM in
+/// `scope` names.
+fn rewrite_excluded(
+    select: &mut ast::Select,
+    namespaces: &UpsertNamespaceMode,
+    scope: &[ast::Name],
+    excluded: &impl Fn(&str) -> crate::Result<ast::Expr>,
+    found: &mut bool,
+) -> crate::Result<()> {
+    let local = from_names(select);
+    if local.iter().any(|name| namespaces.names(name, EXCLUDED)) {
+        return Ok(());
+    }
+    let mut scope = scope.to_vec();
+    scope.extend(local.into_iter().cloned());
     rewrite_select_expressions(select, &mut |expr| {
         if let Some(inner) = subquery_of(expr) {
-            return rewrite_excluded(inner, is_postgres, pg_ambiguous_excluded, excluded, found);
+            return rewrite_excluded(inner, namespaces, &scope, excluded, found);
         }
-        if let ast::Expr::Qualified(table, column) = expr {
-            let matches_excluded = if is_postgres {
-                pg_is_excluded_ident(table)
-            } else {
-                table.as_str().eq_ignore_ascii_case(EXCLUDED)
-            };
-            if matches_excluded {
-                if pg_ambiguous_excluded {
-                    return Err(pg_ambiguous_excluded_err());
-                }
+        let ast::Expr::Qualified(table, column) = expr else {
+            return Ok(());
+        };
+        if scope.iter().any(|name| namespaces.same(name, table)) {
+            return Ok(());
+        }
+        if namespaces.misspells_target(table) {
+            bail_parse_error!("no such column: {}.{}", table.as_str(), column.as_str());
+        }
+        match namespaces.classify(table, true) {
+            UpsertNamespace::AmbiguousExcluded => Err(pg_ambiguous_excluded_err()),
+            UpsertNamespace::Excluded => {
                 *expr = excluded(column.as_str())?;
                 *found = true;
+                Ok(())
             }
+            UpsertNamespace::Target | UpsertNamespace::Other => Ok(()),
         }
-        Ok(())
     })
 }
 
@@ -924,7 +937,7 @@ pub fn emit_upsert(
     returning: &mut [ResultSetColumn],
     connection: &Arc<Connection>,
     table_references: &mut TableReferences,
-    table_alias: Option<&str>,
+    namespaces: &UpsertNamespaceMode,
     subqueries: &mut DoUpdateSubqueries,
 ) -> crate::Result<()> {
     if !ctx.table.has_rowid {
@@ -945,7 +958,7 @@ pub fn emit_upsert(
             returning,
             connection,
             table_references,
-            table_alias,
+            namespaces,
             subqueries,
         );
     }
@@ -1091,44 +1104,11 @@ pub fn emit_upsert(
         .register_affinities
         .insert(ctx.conflict_rowid_reg, Affinity::Integer);
 
-    let is_postgres = connection.dialect().name() == "postgres";
-    let resolved_pg_target = if is_postgres
-        && table_alias.is_none()
-        && (table.get_name().eq_ignore_ascii_case(EXCLUDED)
-            || where_clause
-                .as_deref()
-                .is_some_and(expr_has_quoted_upper_qualifier)
-            || set_pairs
-                .iter()
-                .any(|(_, expr)| expr_has_quoted_upper_qualifier(expr)))
-    {
-        Some(resolve_pg_target_table_name(
-            connection,
-            ctx.database_id,
-            table.get_name(),
-        )?)
-    } else {
-        None
-    };
-    let ns_mode = if is_postgres {
-        UpsertNamespaceMode::Postgres {
-            target: Some(
-                table_alias
-                    .or(resolved_pg_target.as_deref())
-                    .unwrap_or_else(|| table.get_name()),
-            ),
-        }
-    } else {
-        UpsertNamespaceMode::Sqlite {
-            target: Some(table_alias.unwrap_or_else(|| table.get_name())),
-        }
-    };
-
     let rewrite_ctx = UpsertRewriteCtx {
         table,
         base_start: expr_current_start,
         rowid_reg: ctx.conflict_rowid_reg,
-        ns_mode,
+        namespaces,
         insertion: Some(insertion),
         allow_excluded: true,
         excluded_decoded_start,
@@ -2244,7 +2224,7 @@ struct UpsertRewriteCtx<'a, 'ins> {
     table: &'a Table,
     base_start: usize,
     rowid_reg: usize,
-    ns_mode: UpsertNamespaceMode<'a>,
+    namespaces: &'a UpsertNamespaceMode,
     insertion: Option<&'a Insertion<'ins>>,
     allow_excluded: bool,
     excluded_decoded_start: Option<usize>,
@@ -2257,8 +2237,7 @@ pub(crate) fn rewrite_expr_to_registers(
     table: &Table,
     base_start: usize,
     rowid_reg: usize,
-    table_name: Option<&str>,
-    table_alias: Option<&str>,
+    namespaces: &UpsertNamespaceMode,
     insertion: Option<&Insertion>,
     allow_excluded: bool,
     excluded_decoded_start: Option<usize>,
@@ -2268,9 +2247,7 @@ pub(crate) fn rewrite_expr_to_registers(
         table,
         base_start,
         rowid_reg,
-        ns_mode: UpsertNamespaceMode::Sqlite {
-            target: table_alias.or(table_name),
-        },
+        namespaces,
         insertion,
         allow_excluded,
         excluded_decoded_start,
@@ -2287,7 +2264,7 @@ fn rewrite_expr_to_registers_with_mode(
     let table = ctx.table;
     let base_start = ctx.base_start;
     let rowid_reg = ctx.rowid_reg;
-    let ns_mode = ctx.ns_mode;
+    let namespaces = ctx.namespaces;
     let insertion = ctx.insertion;
     let allow_excluded = ctx.allow_excluded;
     let excluded_decoded_start = ctx.excluded_decoded_start;
@@ -2312,14 +2289,15 @@ fn rewrite_expr_to_registers_with_mode(
     walk_expr_mut(
         e,
         &mut |expr: &mut ast::Expr| -> crate::Result<WalkControl> {
+            let namespace = namespaces.classify_expr(expr, allow_excluded);
             match expr {
                 Expr::Qualified(ns, c) | Expr::DoublyQualified(_, ns, c) => {
                     let c_norm = normalize_ident(c.as_str());
-                    match ns_mode.classify(ns, allow_excluded) {
-                        QualifiedTarget::AmbiguousExcluded => {
+                    match namespace {
+                        Some(UpsertNamespace::AmbiguousExcluded) => {
                             return Err(pg_ambiguous_excluded_err());
                         }
-                        QualifiedTarget::Excluded => {
+                        Some(UpsertNamespace::Excluded) => {
                             if let Some(ins) = insertion {
                                 if let Some(cm) = ins.get_col_mapping_by_name(&c_norm) {
                                     if cm.column.is_rowid_alias() {
@@ -2357,7 +2335,7 @@ fn rewrite_expr_to_registers_with_mode(
                             // If insertion is None, leave EXCLUDED.* untouched.
                             return Ok(WalkControl::Continue);
                         }
-                        QualifiedTarget::Target => {
+                        Some(UpsertNamespace::Target) => {
                             if let Some(r) = col_reg_from_row_image(&c_norm) {
                                 *expr = Expr::Register(r);
                             } else {
@@ -2369,7 +2347,7 @@ fn rewrite_expr_to_registers_with_mode(
                             }
                             return Ok(WalkControl::Continue);
                         }
-                        QualifiedTarget::Unknown => {
+                        Some(UpsertNamespace::Other) | None => {
                             // In UPSERT DO UPDATE context (allow_excluded=true), a qualified
                             // reference that doesn't match the target table or EXCLUDED is
                             // invalid. Return a graceful error instead of leaving it

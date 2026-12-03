@@ -13806,10 +13806,25 @@ pub fn op_function(
 
                                 if this_table == rename_from {
                                     // Rebuild with new table identifier so SQL persists the new name.
+                                    // PostgreSQL 19 renames to the canonical name, which reads
+                                    // back unchanged only double-quoted when it keeps uppercase.
+                                    let name = if program.connection.dialect().name() == "postgres"
+                                        && original_rename_to
+                                            .as_str()
+                                            .bytes()
+                                            .any(|b| b.is_ascii_uppercase())
+                                    {
+                                        ast::Name::from_string(format!(
+                                            "\"{}\"",
+                                            original_rename_to.as_str().replace('"', "\"\"")
+                                        ))
+                                    } else {
+                                        ast::Name::exact(original_rename_to.to_string())
+                                    };
                                     let new_stmt = ast::Stmt::CreateTable {
                                         tbl_name: ast::QualifiedName {
                                             db_name: None,
-                                            name: ast::Name::exact(original_rename_to.to_string()),
+                                            name,
                                             alias: None,
                                         },
                                         temporary,
@@ -19851,6 +19866,7 @@ pub fn op_rename_table(
                 }
 
                 normalized_to.clone_into(&mut btree.name);
+                to.clone_into(&mut btree.pg_name);
             }
             Table::Virtual(vtab) => {
                 Arc::make_mut(vtab).name.clone_from(&normalized_to);
