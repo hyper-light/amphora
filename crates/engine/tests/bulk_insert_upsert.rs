@@ -23,14 +23,26 @@ thread_local! {
     static ALLOC_COUNT: Cell<u64> = const { Cell::new(0) };
     static ALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
     static DEALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
+    static LIVE_BYTES: Cell<i64> = const { Cell::new(0) };
+    static PEAK_LIVE_BYTES: Cell<i64> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = ALLOC_COUNTING.try_with(|on| {
             if on.get() {
+                let sz = layout.size() as u64;
                 let _ = ALLOC_COUNT.try_with(|n| n.set(n.get() + 1));
-                let _ = ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size() as u64));
+                let _ = ALLOC_BYTES.try_with(|b| b.set(b.get() + sz));
+                let _ = LIVE_BYTES.try_with(|live| {
+                    let next = live.get() + sz as i64;
+                    live.set(next);
+                    let _ = PEAK_LIVE_BYTES.try_with(|peak| {
+                        if next > peak.get() {
+                            peak.set(next);
+                        }
+                    });
+                });
             }
         });
         unsafe { System.alloc(layout) }
@@ -39,7 +51,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let _ = ALLOC_COUNTING.try_with(|on| {
             if on.get() {
-                let _ = DEALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size() as u64));
+                let sz = layout.size() as u64;
+                let _ = DEALLOC_BYTES.try_with(|b| b.set(b.get() + sz));
+                let _ = LIVE_BYTES.try_with(|live| live.set(live.get() - sz as i64));
             }
         });
         unsafe { System.dealloc(ptr, layout) }
@@ -50,6 +64,15 @@ unsafe impl GlobalAlloc for CountingAlloc {
             if on.get() {
                 let _ = ALLOC_COUNT.try_with(|n| n.set(n.get() + 1));
                 let _ = ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size as u64));
+                let _ = LIVE_BYTES.try_with(|live| {
+                    let next = live.get() + new_size as i64 - layout.size() as i64;
+                    live.set(next);
+                    let _ = PEAK_LIVE_BYTES.try_with(|peak| {
+                        if next > peak.get() {
+                            peak.set(next);
+                        }
+                    });
+                });
             }
         });
         unsafe { System.realloc(ptr, layout, new_size) }
@@ -63,12 +86,27 @@ fn count_thread_allocs<T>(work: impl FnOnce() -> T) -> (T, u64, u64) {
     ALLOC_COUNT.with(|n| n.set(0));
     ALLOC_BYTES.with(|b| b.set(0));
     DEALLOC_BYTES.with(|b| b.set(0));
+    LIVE_BYTES.with(|l| l.set(0));
+    PEAK_LIVE_BYTES.with(|p| p.set(0));
     ALLOC_COUNTING.with(|on| on.set(true));
     let out = work();
     ALLOC_COUNTING.with(|on| on.set(false));
     let count = ALLOC_COUNT.with(Cell::get);
     let bytes = ALLOC_BYTES.with(Cell::get);
     (out, count, bytes)
+}
+
+fn count_thread_peak_live_bytes<T>(work: impl FnOnce() -> T) -> (T, u64) {
+    ALLOC_COUNT.with(|n| n.set(0));
+    ALLOC_BYTES.with(|b| b.set(0));
+    DEALLOC_BYTES.with(|b| b.set(0));
+    LIVE_BYTES.with(|l| l.set(0));
+    PEAK_LIVE_BYTES.with(|p| p.set(0));
+    ALLOC_COUNTING.with(|on| on.set(true));
+    let out = work();
+    ALLOC_COUNTING.with(|on| on.set(false));
+    let peak = PEAK_LIVE_BYTES.with(Cell::get).max(0) as u64;
+    (out, peak)
 }
 
 fn count_thread_dealloc_bytes<T>(work: impl FnOnce() -> T) -> (T, u64) {
@@ -4210,7 +4248,7 @@ fn w4b3_r5_path2b_sorted_merged_table_survives_deferred_io_yields() {
         let deferred = run_case(true, mode, false);
         assert!(
             deferred.yields > 0,
-            "path2b {mode}: MemoryYieldIO must actually yield I/O"
+            "path2b {mode}: DeferredMemoryIO must actually yield I/O"
         );
         let ref_writes = reference.res.unwrap();
         let def_writes = deferred.res.unwrap_or_else(|e| {
@@ -4405,22 +4443,42 @@ fn w4b3_r5_path3_insert_unique_null_resume_no_duplicate_index_writes() {
     }
 }
 
-/// Blocker #3 regression (`W4-B3` R5, `T-T1.7.1`, `AC-T1.8.6`):
-/// An unaliased target table literally named `excluded` (any case/quoting) shadows the special
-/// `excluded` pseudo-table in `ON CONFLICT ... DO UPDATE SET`, matching `translate/upsert.rs`
-/// and SQLite (`excluded.v` reads the existing target row `10`, yielding `11`, NOT `21`).
+/// Blocker #3 regression (`W4-B3` R5/R6, `T-T1.7.1`, `AC-T1.8.6`, `T-PG.9.3`):
+/// Target-table vs `excluded` pseudo-table namespace resolution in `ON CONFLICT ... DO UPDATE SET`
+/// must match each dialect's contract identically across `BulkInsert` and standard VDBE:
+/// - SQLite 3.54.1: ASCII case-insensitive; target table or alias named `excluded`/`"Excluded"`
+///   shadows the `excluded` pseudo-table (`excluded.v` reads existing row `10` -> `11`).
+/// - PostgreSQL 19 (`REL_19_0` `insert_conflict.out:673-692`, `scanNameSpaceForRefname`):
+///   quoted `"Excluded"` preserves case (distinct from `excluded`, so `excluded.v` reads proposed
+///   row `20` -> `21`, while `"Excluded".v` reads existing `10` -> `11`); lowercase/unquoted
+///   `excluded` or `AS excluded` collides with the `excluded` pseudo-table and raises SQLSTATE
+///   `42P09` (`table reference "excluded" is ambiguous`) leaving existing rows untouched.
 #[test]
 fn w4b3_r5_table_named_excluded_do_update_matches_standard_vdbe() {
+    let assert_pg_42p09 = |err: LimboError, label: &str| match err {
+        LimboError::Postgres { sqlstate, message } => {
+            assert_eq!(
+                sqlstate, "42P09",
+                "{label}: expected SQLSTATE 42P09, got {sqlstate} ({message})"
+            );
+            assert!(
+                message.contains("ambiguous"),
+                "{label}: expected ambiguous table reference message, got {message}"
+            );
+        }
+        other => panic!("{label}: expected LimboError::Postgres(42P09), got {other:?}"),
+    };
+
     for &dialect in &DIALECTS {
         for &mode in &STORAGE_MODES {
             let ctx = format!("{dialect:?}/{mode:?}");
 
-            let run_parity = |setup: &[&str],
-                              sql: &str,
-                              verify_sql: &str,
-                              expect_bulk: bool,
-                              expected_rows: &[Vec<Value>],
-                              label: &str| {
+            let run_ok_parity = |setup: &[&str],
+                                 sql: &str,
+                                 verify_sql: &str,
+                                 expect_bulk: bool,
+                                 expected_rows: &[Vec<Value>],
+                                 label: &str| {
                 let db_fast = open_db(dialect, mode);
                 let db_ref = open_db(dialect, mode);
                 for s in setup {
@@ -4455,37 +4513,173 @@ fn w4b3_r5_table_named_excluded_do_update_matches_standard_vdbe() {
                 assert_integrity_ok(&db_fast.conn, &format!("{ctx}/{label}"));
             };
 
-            // Case A: unaliased table literally named `excluded` (`excluded.v` reads existing 10 -> 11).
-            run_parity(
-                &[
-                    "CREATE TABLE excluded(id INTEGER PRIMARY KEY, v INTEGER)",
-                    "INSERT INTO excluded VALUES (1, 10)",
-                ],
-                "INSERT INTO excluded VALUES (1, 20), (2, 30) \
-                 ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1",
-                "SELECT id, v FROM excluded ORDER BY id",
-                false,
-                &[vec![int(1), int(11)], vec![int(2), int(30)]],
-                "unaliased_excluded",
-            );
+            let run_pg_ambiguous = |setup: &[&str], sql: &str, verify_sql: &str, label: &str| {
+                let db_fast = open_db(dialect, mode);
+                let db_ref = open_db(dialect, mode);
+                for s in setup {
+                    db_fast.conn.execute(*s).unwrap();
+                    db_ref.conn.execute(*s).unwrap();
+                }
+                let ref_sql = sql.replacen("(1, 20)", "(1, coalesce(20, 20))", 1);
+                assert_pg_42p09(
+                    db_fast.conn.execute(sql).unwrap_err(),
+                    &format!("{ctx}/{label} fast"),
+                );
+                assert_pg_42p09(
+                    db_ref.conn.execute(&ref_sql).unwrap_err(),
+                    &format!("{ctx}/{label} vdbe"),
+                );
+                let expected = &[vec![int(1), int(10)]];
+                assert_rows_typed(
+                    &query(&db_fast.conn, verify_sql),
+                    expected,
+                    &format!("{ctx}/{label}: fast rows unchanged"),
+                );
+                assert_rows_typed(
+                    &query(&db_ref.conn, verify_sql),
+                    expected,
+                    &format!("{ctx}/{label}: vdbe rows unchanged"),
+                );
+                assert_integrity_ok(&db_fast.conn, &format!("{ctx}/{label}"));
+            };
+
+            // Case A: unaliased lowercase table `excluded`.
+            let case_a_setup = &[
+                "CREATE TABLE excluded(id INTEGER PRIMARY KEY, v INTEGER)",
+                "INSERT INTO excluded VALUES (1, 10)",
+            ];
+            let case_a_sql = "INSERT INTO excluded VALUES (1, 20), (2, 30) \
+                              ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1";
+            let case_a_verify = "SELECT id, v FROM excluded ORDER BY id";
+            match dialect {
+                DialectKind::Sqlite => run_ok_parity(
+                    case_a_setup,
+                    case_a_sql,
+                    case_a_verify,
+                    false,
+                    &[vec![int(1), int(11)], vec![int(2), int(30)]],
+                    "unaliased_excluded",
+                ),
+                DialectKind::Postgres => {
+                    run_pg_ambiguous(
+                        case_a_setup,
+                        case_a_sql,
+                        case_a_verify,
+                        "unaliased_excluded",
+                    );
+                }
+            }
 
             // Case B: mixed-case quoted `"Excluded"` unaliased target table.
-            run_parity(
-                &[
-                    "CREATE TABLE \"Excluded\"(id INTEGER PRIMARY KEY, v INTEGER)",
-                    "INSERT INTO \"Excluded\" VALUES (1, 10)",
-                ],
-                "INSERT INTO \"Excluded\" VALUES (1, 20), (2, 30) \
-                 ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1",
-                "SELECT id, v FROM \"Excluded\" ORDER BY id",
+            let case_b_setup = &[
+                "CREATE TABLE \"Excluded\"(id INTEGER PRIMARY KEY, v INTEGER)",
+                "INSERT INTO \"Excluded\" VALUES (1, 10)",
+            ];
+            let case_b_sql = "INSERT INTO \"Excluded\" VALUES (1, 20), (2, 30) \
+                              ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1";
+            let case_b_verify = "SELECT id, v FROM \"Excluded\" ORDER BY id";
+            let case_b_expected = match dialect {
+                DialectKind::Sqlite => &[vec![int(1), int(11)], vec![int(2), int(30)]],
+                DialectKind::Postgres => &[vec![int(1), int(21)], vec![int(2), int(30)]],
+            };
+            run_ok_parity(
+                case_b_setup,
+                case_b_sql,
+                case_b_verify,
                 false,
-                &[vec![int(1), int(11)], vec![int(2), int(30)]],
+                case_b_expected,
                 "quoted_mixed_case_Excluded",
             );
 
+            // Case B2 (PG): on quoted `"Excluded"`, `"Excluded".v` reads target (10) while
+            // `excluded.v` reads proposed (20) -> 30, unquoted `CREATE TABLE Excluded` folds
+            // to lowercase `excluded` -> 42P09, and an uncommitted `BEGIN; CREATE TABLE "Excluded"`
+            // inside an explicit transaction still preserves quoted case without closing the txn.
+            if dialect == DialectKind::Postgres {
+                run_ok_parity(
+                    case_b_setup,
+                    "INSERT INTO \"Excluded\" VALUES (1, 20), (2, 30) \
+                     ON CONFLICT(id) DO UPDATE SET v = \"Excluded\".v + excluded.v",
+                    case_b_verify,
+                    false,
+                    &[vec![int(1), int(30)], vec![int(2), int(30)]],
+                    "quoted_Excluded_plus_excluded",
+                );
+                run_pg_ambiguous(
+                    &[
+                        "CREATE TABLE Excluded(id INTEGER PRIMARY KEY, v INTEGER)",
+                        "INSERT INTO Excluded VALUES (1, 10)",
+                    ],
+                    "INSERT INTO Excluded VALUES (1, 20), (2, 30) \
+                     ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1",
+                    "SELECT id, v FROM Excluded ORDER BY id",
+                    "unquoted_mixed_case_Excluded",
+                );
+                // Explicit transaction: uncommitted `CREATE TABLE "Excluded"` must stay visible
+                // and keep the explicit transaction open (`!get_auto_commit()`).
+                let db_tx = open_db(dialect, mode);
+                db_tx.conn.execute("BEGIN").unwrap();
+                db_tx
+                    .conn
+                    .execute("CREATE TABLE \"Excluded\"(id INTEGER PRIMARY KEY, v INTEGER)")
+                    .unwrap();
+                db_tx
+                    .conn
+                    .execute("INSERT INTO \"Excluded\" VALUES (1, 10)")
+                    .unwrap();
+                db_tx
+                    .conn
+                    .execute(
+                        "INSERT INTO \"Excluded\" VALUES (1, 20), (2, 30) \
+                         ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1",
+                    )
+                    .unwrap();
+                assert!(
+                    !db_tx.conn.get_auto_commit(),
+                    "{ctx}/pg_tx_quoted_Excluded: explicit transaction must stay open"
+                );
+                db_tx.conn.execute("COMMIT").unwrap();
+                assert_rows_typed(
+                    &query(&db_tx.conn, case_b_verify),
+                    &[vec![int(1), int(21)], vec![int(2), int(30)]],
+                    &format!("{ctx}/pg_tx_quoted_Excluded"),
+                );
+                // Correlated subquery inside DO UPDATE follows the same PG 19 rules.
+                let db_sub = open_db(dialect, mode);
+                for s in case_b_setup {
+                    db_sub.conn.execute(*s).unwrap();
+                }
+                db_sub
+                    .conn
+                    .execute(
+                        "INSERT INTO \"Excluded\" VALUES (1, 20), (2, 30) \
+                         ON CONFLICT(id) DO UPDATE SET v = (SELECT excluded.v + 1)",
+                    )
+                    .unwrap();
+                assert_rows_typed(
+                    &query(&db_sub.conn, case_b_verify),
+                    &[vec![int(1), int(21)], vec![int(2), int(30)]],
+                    &format!("{ctx}/pg_subquery_quoted_Excluded"),
+                );
+                let db_sub_amb = open_db(dialect, mode);
+                for s in case_a_setup {
+                    db_sub_amb.conn.execute(*s).unwrap();
+                }
+                assert_pg_42p09(
+                    db_sub_amb
+                        .conn
+                        .execute(
+                            "INSERT INTO excluded VALUES (1, 20), (2, 30) \
+                             ON CONFLICT(id) DO UPDATE SET v = (SELECT excluded.v + 1)",
+                        )
+                        .unwrap_err(),
+                    &format!("{ctx}/pg_subquery_unaliased_excluded"),
+                );
+            }
+
             // Case C: table named `excluded` WITH explicit alias `AS tgt` -> alias replaces table
             // name in DO UPDATE scope, so `excluded.v` reads incoming (20) and `tgt.v` reads existing (10).
-            run_parity(
+            run_ok_parity(
                 &[
                     "CREATE TABLE excluded(id INTEGER PRIMARY KEY, v INTEGER)",
                     "INSERT INTO excluded VALUES (1, 10)",
@@ -4498,19 +4692,55 @@ fn w4b3_r5_table_named_excluded_do_update_matches_standard_vdbe() {
                 "aliased_excluded_as_tgt",
             );
 
-            // Case D: ordinary table aliased `AS excluded` -> fails closed and reads target row (10+1=11).
-            run_parity(
-                &[
-                    "CREATE TABLE normal_t(id INTEGER PRIMARY KEY, v INTEGER)",
-                    "INSERT INTO normal_t VALUES (1, 10)",
-                ],
-                "INSERT INTO normal_t AS excluded VALUES (1, 20), (2, 30) \
-                 ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1",
-                "SELECT id, v FROM normal_t ORDER BY id",
-                false,
-                &[vec![int(1), int(11)], vec![int(2), int(30)]],
-                "normal_t_as_excluded",
-            );
+            // Case D: ordinary table aliased `AS excluded`.
+            let case_d_setup = &[
+                "CREATE TABLE normal_t(id INTEGER PRIMARY KEY, v INTEGER)",
+                "INSERT INTO normal_t VALUES (1, 10)",
+            ];
+            let case_d_sql = "INSERT INTO normal_t AS excluded VALUES (1, 20), (2, 30) \
+                              ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1";
+            let case_d_verify = "SELECT id, v FROM normal_t ORDER BY id";
+            match dialect {
+                DialectKind::Sqlite => run_ok_parity(
+                    case_d_setup,
+                    case_d_sql,
+                    case_d_verify,
+                    false,
+                    &[vec![int(1), int(11)], vec![int(2), int(30)]],
+                    "normal_t_as_excluded",
+                ),
+                DialectKind::Postgres => {
+                    run_pg_ambiguous(
+                        case_d_setup,
+                        case_d_sql,
+                        case_d_verify,
+                        "normal_t_as_excluded",
+                    );
+                }
+            }
+
+            // Case E: ordinary table aliased `AS "Excluded"` (PG keeps quoted case on BulkInsert;
+            // SQLite treats it case-insensitively as shadowing `excluded`).
+            let case_e_sql = "INSERT INTO normal_t AS \"Excluded\" VALUES (1, 20), (2, 30) \
+                              ON CONFLICT(id) DO UPDATE SET v = excluded.v + 1";
+            match dialect {
+                DialectKind::Sqlite => run_ok_parity(
+                    case_d_setup,
+                    case_e_sql,
+                    case_d_verify,
+                    false,
+                    &[vec![int(1), int(11)], vec![int(2), int(30)]],
+                    "normal_t_as_quoted_Excluded",
+                ),
+                DialectKind::Postgres => run_ok_parity(
+                    case_d_setup,
+                    case_e_sql,
+                    case_d_verify,
+                    true,
+                    &[vec![int(1), int(21)], vec![int(2), int(30)]],
+                    "normal_t_as_quoted_Excluded",
+                ),
+            }
         }
     }
 }
@@ -4764,10 +4994,10 @@ fn w4b3_r5_slab_compaction_and_reset_bounds_memory_retention() {
     }
 }
 
-/// P3 item 6a regression (`W4-B3` R5):
-/// Columnless constant `CHECK (0)` is included in `affected_checks` on `DO UPDATE`, while a
-/// rowid-only `CHECK (id > 0)` on an untouched rowid is skipped during `DO UPDATE` on another
-/// column, matching SQLite 3.54.1 and standard VDBE.
+/// P3/P4 regression (`W4-B3` R5/R6, `T-T1.7.1`, `AC-T1.8.6`):
+/// On `BulkInsert`, columnless `CHECK (0)` refuses the statement during insert-time validation
+/// (and is retained in `affected_checks`), while a rowid-only `CHECK (id > 0)` on an untouched
+/// rowid is skipped during `DO UPDATE` on another column, matching SQLite 3.54.1 and standard VDBE.
 #[test]
 fn w4b3_r5_do_update_columnless_check_and_rowid_check_parity() {
     let db = open_db(DialectKind::Sqlite, StorageMode::Wal);
@@ -4779,11 +5009,13 @@ fn w4b3_r5_do_update_columnless_check_and_rowid_check_parity() {
     conn.execute("INSERT INTO t_const VALUES (1, 10)").unwrap();
     conn.execute("PRAGMA ignore_check_constraints = OFF")
         .unwrap();
-    let err = conn
-        .execute(
-            "INSERT INTO t_const VALUES (1, 20), (2, 30) ON CONFLICT(id) DO UPDATE SET a = excluded.a",
-        )
-        .unwrap_err();
+    let const_sql =
+        "INSERT INTO t_const VALUES (1, 20), (2, 30) ON CONFLICT(id) DO UPDATE SET a = excluded.a";
+    assert!(
+        explain_has_bulk_insert(conn, const_sql),
+        "t_const must use BulkInsert"
+    );
+    let err = conn.execute(const_sql).unwrap_err();
     assert_check_err(err, "0", "columnless CHECK(0) on DO UPDATE");
 
     conn.execute("CREATE TABLE t_rid(id INTEGER PRIMARY KEY, u INT UNIQUE, a INT, CHECK(id > 0))")
@@ -4808,5 +5040,354 @@ fn w4b3_r5_do_update_columnless_check_and_rowid_check_parity() {
             vec![int(2), int(43), int(30)],
         ],
         "rowid-only CHECK(id > 0) skipped when DO UPDATE does not change id",
+    );
+}
+
+/// P1 regression (`W4-B3` R6, `T-T1.7.1`, `AC-T1.8.6`):
+/// Updating a non-empty `TEXT` or `BLOB` column in `DO UPDATE` must never corrupt an untouched
+/// sibling empty `''` / `X''` column into `NULL` (including across multi-byte UTF-8 boundaries,
+/// `NOT NULL` + indexed columns, single-hit, multi-hit, Path 3 `ConflictTrackedSlab`, and reopen).
+#[test]
+fn w4b3_r6_slab_empty_text_and_blob_preserved_on_do_update() {
+    for &mode in &STORAGE_MODES {
+        let ctx = format!("Sqlite/{mode:?}");
+
+        // 1. Untouched `''` (`TEXT NOT NULL` + indexed) after non-empty `a`:
+        //    single-hit shrink (`'xy'`), multi-byte UTF-8 boundary (`'ééé'`, byte offset 5 mid-codepoint),
+        //    and multi-hit same-key `DO UPDATE`.
+        {
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT NOT NULL)")
+                .unwrap();
+            conn.execute("CREATE INDEX ib ON t(b)").unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 'hello', ''), (2, 'world', '')")
+                .unwrap();
+
+            let single_sql = "INSERT INTO t VALUES (1, 'xy', 'zz'), (2, 'ééé', 'qq') \
+                              ON CONFLICT(id) DO UPDATE SET a = excluded.a";
+            assert!(
+                explain_has_bulk_insert(conn, single_sql),
+                "{ctx}/text_single: must use BulkInsert"
+            );
+            conn.execute(single_sql).unwrap();
+
+            let expected_single = vec![
+                vec![int(1), text("text"), text("'xy'"), text("text"), text("''")],
+                vec![
+                    int(2),
+                    text("text"),
+                    text("'ééé'"),
+                    text("text"),
+                    text("''"),
+                ],
+            ];
+            assert_rows_typed(
+                &query(
+                    conn,
+                    "SELECT id, typeof(a), quote(a), typeof(b), quote(b) FROM t ORDER BY id",
+                ),
+                &expected_single,
+                &format!("{ctx}/text_single: rows"),
+            );
+            assert_eq!(
+                scalar_i64(conn, "SELECT count(*) FROM t INDEXED BY ib WHERE b = ''"),
+                2,
+                "{ctx}/text_single: index count"
+            );
+            assert_integrity_ok(conn, &format!("{ctx}/text_single"));
+
+            // Multi-hit same-key `DO UPDATE` transitioning through UTF-8 and short strings.
+            let multi_sql =
+                "INSERT INTO t VALUES (1, 'ééé', 'z1'), (1, 'p', 'z2'), (1, 'r', 'z3') \
+                             ON CONFLICT(id) DO UPDATE SET a = excluded.a";
+            assert!(
+                explain_has_bulk_insert(conn, multi_sql),
+                "{ctx}/text_multi: must use BulkInsert"
+            );
+            conn.execute(multi_sql).unwrap();
+            assert_rows_typed(
+                &query(
+                    conn,
+                    "SELECT id, typeof(a), quote(a), typeof(b), quote(b) FROM t ORDER BY id",
+                ),
+                &[
+                    vec![int(1), text("text"), text("'r'"), text("text"), text("''")],
+                    vec![
+                        int(2),
+                        text("text"),
+                        text("'ééé'"),
+                        text("text"),
+                        text("''"),
+                    ],
+                ],
+                &format!("{ctx}/text_multi: rows"),
+            );
+            assert_integrity_ok(conn, &format!("{ctx}/text_multi"));
+
+            // Verify persistence across reopen (keep `_dir` alive while reopening the file).
+            let TestDb {
+                _dir: _keep_dir,
+                db_path,
+                _db,
+                conn,
+                ..
+            } = db;
+            drop(conn);
+            drop(_db);
+            let (_reopened_db, reopened_conn) =
+                open_existing(&db_path, DialectKind::Sqlite, mode, false);
+            assert_rows_typed(
+                &query(
+                    &reopened_conn,
+                    "SELECT id, typeof(b), quote(b) FROM t ORDER BY id",
+                ),
+                &[
+                    vec![int(1), text("text"), text("''")],
+                    vec![int(2), text("text"), text("''")],
+                ],
+                &format!("{ctx}/text_reopen"),
+            );
+            assert_integrity_ok(&reopened_conn, &format!("{ctx}/text_reopen"));
+        }
+
+        // 2. Untouched `X''` (`BLOB NOT NULL` + indexed) after non-empty `a`:
+        //    single-hit and multi-hit `DO UPDATE`.
+        {
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute("CREATE TABLE tb(id INTEGER PRIMARY KEY, a BLOB, b BLOB NOT NULL)")
+                .unwrap();
+            conn.execute("CREATE INDEX ib_blob ON tb(b)").unwrap();
+            conn.execute("INSERT INTO tb VALUES (1, X'0102030405', X''), (2, X'0607080910', X'')")
+                .unwrap();
+
+            let single_sql = "INSERT INTO tb VALUES (1, X'01', X'02'), (2, X'03', X'04') \
+                              ON CONFLICT(id) DO UPDATE SET a = excluded.a";
+            assert!(
+                explain_has_bulk_insert(conn, single_sql),
+                "{ctx}/blob_single: must use BulkInsert"
+            );
+            conn.execute(single_sql).unwrap();
+            assert_rows_typed(
+                &query(
+                    conn,
+                    "SELECT id, typeof(a), quote(a), typeof(b), quote(b) FROM tb ORDER BY id",
+                ),
+                &[
+                    vec![
+                        int(1),
+                        text("blob"),
+                        text("X'01'"),
+                        text("blob"),
+                        text("X''"),
+                    ],
+                    vec![
+                        int(2),
+                        text("blob"),
+                        text("X'03'"),
+                        text("blob"),
+                        text("X''"),
+                    ],
+                ],
+                &format!("{ctx}/blob_single"),
+            );
+            assert_eq!(
+                scalar_i64(
+                    conn,
+                    "SELECT count(*) FROM tb INDEXED BY ib_blob WHERE b = X''"
+                ),
+                2,
+                "{ctx}/blob_single: index count"
+            );
+            assert_integrity_ok(conn, &format!("{ctx}/blob_single"));
+
+            let multi_sql = "INSERT INTO tb VALUES (1, X'AABBCC', X'11'), (1, X'DD', X'22'), (1, X'EE', X'33') \
+                             ON CONFLICT(id) DO UPDATE SET a = excluded.a";
+            assert!(
+                explain_has_bulk_insert(conn, multi_sql),
+                "{ctx}/blob_multi: must use BulkInsert"
+            );
+            conn.execute(multi_sql).unwrap();
+            assert_rows_typed(
+                &query(conn, "SELECT id, typeof(b), quote(b) FROM tb ORDER BY id"),
+                &[
+                    vec![int(1), text("blob"), text("X''")],
+                    vec![int(2), text("blob"), text("X''")],
+                ],
+                &format!("{ctx}/blob_multi"),
+            );
+            assert_integrity_ok(conn, &format!("{ctx}/blob_multi"));
+        }
+
+        // 3. Path 3 (`ConflictTrackedSlab`) sequence mixing `''`, `X''`, non-empty, and `NULL`
+        //    with indexed columns and multi-hit updates so `tracked.old_vals` and `live_vals`
+        //    both exercise `''`/`X''` across compaction/retirement.
+        {
+            let db = open_db(DialectKind::Sqlite, mode);
+            let conn = &db.conn;
+            conn.execute(
+                "CREATE TABLE tp3(id INTEGER PRIMARY KEY, a TEXT, b TEXT NOT NULL, c BLOB, d BLOB NOT NULL)",
+            )
+            .unwrap();
+            conn.execute("CREATE INDEX idx_tp3_a ON tp3(a)").unwrap();
+            conn.execute("CREATE INDEX idx_tp3_b ON tp3(b)").unwrap();
+            conn.execute("CREATE INDEX idx_tp3_c ON tp3(c)").unwrap();
+            conn.execute("CREATE INDEX idx_tp3_d ON tp3(d)").unwrap();
+            conn.execute(
+                "INSERT INTO tp3 VALUES \
+                 (1, 'hello', '', X'0102030405', X''), \
+                 (2, 'world', '', X'060708090A', X'')",
+            )
+            .unwrap();
+
+            // Leading NULL auto-rowid forces Path 3 (`RowByRow` + `ConflictTrackedSlab`).
+            let p3_sql = "INSERT INTO tp3 VALUES \
+                          (NULL, 'fresh', '', X'FF', X''), \
+                          (1, NULL, 'ign1', NULL, X'AA'), \
+                          (1, 'ééé', 'ign2', X'01', X'BB'), \
+                          (2, NULL, 'ign3', NULL, X'CC'), \
+                          (2, '', 'ign4', X'', X'DD') \
+                          ON CONFLICT(id) DO UPDATE SET a = excluded.a, c = excluded.c";
+            if mode != StorageMode::PagerMvcc {
+                assert!(
+                    explain_has_bulk_insert(conn, p3_sql),
+                    "{ctx}/path3_empty: must use BulkInsert"
+                );
+            }
+            conn.execute(p3_sql).unwrap();
+            assert_rows_typed(
+                &query(
+                    conn,
+                    "SELECT id, typeof(a), quote(a), typeof(b), quote(b), typeof(c), quote(c), typeof(d), quote(d) \
+                     FROM tp3 ORDER BY id",
+                ),
+                &[
+                    vec![
+                        int(1),
+                        text("text"),
+                        text("'ééé'"),
+                        text("text"),
+                        text("''"),
+                        text("blob"),
+                        text("X'01'"),
+                        text("blob"),
+                        text("X''"),
+                    ],
+                    vec![
+                        int(2),
+                        text("text"),
+                        text("''"),
+                        text("text"),
+                        text("''"),
+                        text("blob"),
+                        text("X''"),
+                        text("blob"),
+                        text("X''"),
+                    ],
+                    vec![
+                        int(3),
+                        text("text"),
+                        text("'fresh'"),
+                        text("text"),
+                        text("''"),
+                        text("blob"),
+                        text("X'FF'"),
+                        text("blob"),
+                        text("X''"),
+                    ],
+                ],
+                &format!("{ctx}/path3_empty"),
+            );
+            assert_integrity_ok(conn, &format!("{ctx}/path3_empty"));
+        }
+    }
+}
+
+/// P2 regression (`W4-B3` R6, `T-T1.7.1`, `AC-T1.8.6`):
+/// In Path 3 (`ConflictTrackedSlab::push_from_slabs`), alternating `(i, ?1), (i, NULL)` across
+/// distinct disk rows must compact dead bytes retired by `update_live_slot(..., Null)` before
+/// interning the next row's payload, keeping `tracked.bytes` bounded by `O(live_bytes)` (`2x`)
+/// instead of growing `O(K * P)`.
+#[test]
+fn w4b3_r6_path3_tracked_slab_compacts_on_push_after_null_retire() {
+    const PAYLOAD: usize = 32_768;
+
+    let measure_peak_live = |distinct_rows: usize, payload_len: usize| -> u64 {
+        let db = open_db(DialectKind::Sqlite, StorageMode::Wal);
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_t_v ON t(v)").unwrap();
+        let seed_rows = (0..=distinct_rows)
+            .map(|i| format!("({i}, NULL)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute(format!("INSERT INTO t VALUES {seed_rows}"))
+            .unwrap();
+
+        // Leading `(NULL, NULL)` triggers Path 3 (`RowByRow` + `ConflictTrackedSlab`).
+        // Row 0 stays live with `PAYLOAD` bytes (`'' || ?1`), keeping `live_text_bytes > 0`
+        // while rows `1..=distinct_rows` each transition `NULL -> ?1 -> NULL` via `push_from_slabs`
+        // followed by `update_live_slot(..., Null)`. Input tuples carry 0 payload bytes (`''`/`NULL`).
+        let mut tuples = Vec::with_capacity(2 + distinct_rows * 2);
+        tuples.push("(NULL, NULL)".to_string());
+        tuples.push("(0, '')".to_string());
+        for i in 1..=distinct_rows {
+            tuples.push(format!("({i}, '')"));
+            tuples.push(format!("({i}, NULL)"));
+        }
+        let sql = format!(
+            "INSERT INTO t(id, v) VALUES {} ON CONFLICT(id) DO UPDATE SET v = excluded.v || ?1",
+            tuples.join(", ")
+        );
+        assert!(
+            explain_has_bulk_insert(conn, &sql),
+            "path3_push_compact K={distinct_rows}: must use BulkInsert"
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        stmt.bind_at(
+            std::num::NonZero::new(1).unwrap(),
+            text("x".repeat(payload_len)),
+        )
+        .unwrap();
+        let (run_res, peak_live) = count_thread_peak_live_bytes(|| stmt.run_ignore_rows());
+        run_res.unwrap();
+        drop(stmt);
+
+        assert_eq!(
+            scalar_i64(conn, "SELECT length(v) FROM t WHERE id = 0"),
+            payload_len as i64,
+            "row 0 live payload preserved"
+        );
+        assert_eq!(
+            scalar_i64(
+                conn,
+                &format!(
+                    "SELECT count(*) FROM t WHERE id >= 1 AND id <= {distinct_rows} AND v IS NOT NULL"
+                )
+            ),
+            0,
+            "all alternating rows 1..={distinct_rows} ended at NULL"
+        );
+        assert_integrity_ok(conn, &format!("path3_push_compact K={distinct_rows}"));
+        peak_live
+    };
+
+    let peak2_big = measure_peak_live(2, PAYLOAD);
+    let peak2_zero = measure_peak_live(2, 0);
+    let peak64_big = measure_peak_live(64, PAYLOAD);
+    let peak64_zero = measure_peak_live(64, 0);
+    let extra2 = peak2_big.saturating_sub(peak2_zero);
+    let extra64 = peak64_big.saturating_sub(peak64_zero);
+    let growth = extra64.saturating_sub(extra2);
+    // Live text in `tracked` is at most 2 * PAYLOAD (row 0 live + 1 active row); with 2x
+    // compaction before intern in `push_from_slabs`, peak live heap growth across 64 vs 2
+    // distinct alternating rows must stay bounded by O(PAYLOAD), never O(64 * PAYLOAD) (~2-4 MiB).
+    assert!(
+        growth < (16 * PAYLOAD) as u64,
+        "Path 3 tracked slab peak live bytes grew linearly across 64 vs 2 distinct alternating \
+         (i,?1),(i,NULL) rows: extra2={extra2} B, extra64={extra64} B, growth={growth} B (limit {} B)",
+        16 * PAYLOAD
     );
 }

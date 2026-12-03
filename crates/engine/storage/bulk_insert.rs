@@ -202,6 +202,7 @@ pub(crate) enum PlannedConflictPolicy<'a> {
         target: BulkConflictTarget,
         set_pairs: Vec<(usize, &'a Expr)>,
         table_alias: Option<String>,
+        is_postgres: bool,
         affected_notnull_cols: Vec<usize>,
         affected_non_unique_indices: Vec<usize>,
         affected_checks: Vec<usize>,
@@ -1153,16 +1154,39 @@ enum UpsertCompileTask<'a> {
     Emit(UpsertExprOp),
 }
 
-fn upsert_is_target_namespace(ns: &str, table: &BTreeTable, table_alias: Option<&str>) -> bool {
-    match table_alias {
-        Some(alias) => ns.eq_ignore_ascii_case(&normalize_ident(alias)),
-        None => ns.eq_ignore_ascii_case(&normalize_ident(&table.name)),
+fn upsert_is_target_namespace(
+    ns: &ast::Name,
+    table: &BTreeTable,
+    table_alias: Option<&str>,
+    is_postgres: bool,
+) -> bool {
+    let target = table_alias.unwrap_or(&table.name);
+    if !is_postgres {
+        return ns.as_str().eq_ignore_ascii_case(target);
+    }
+    if ns.quoted_with('"') {
+        ns.as_str() == target
+    } else {
+        target.bytes().all(|b| !b.is_ascii_uppercase()) && ns.as_str().eq_ignore_ascii_case(target)
+    }
+}
+
+fn upsert_is_excluded_namespace(ns: &ast::Name, is_postgres: bool) -> bool {
+    if is_postgres && ns.quoted_with('"') {
+        ns.as_str() == "excluded"
+    } else {
+        ns.as_str().eq_ignore_ascii_case("excluded")
     }
 }
 
 /// Resolves column affinity for `DO UPDATE` comparisons. Per SQLite (`translate/upsert.rs`),
 /// target-table column references carry column affinity whereas `excluded.*` carries `None`.
-fn upsert_expr_affinity(expr: &Expr, table: &BTreeTable, table_alias: Option<&str>) -> Affinity {
+fn upsert_expr_affinity(
+    expr: &Expr,
+    table: &BTreeTable,
+    table_alias: Option<&str>,
+    is_postgres: bool,
+) -> Affinity {
     let mut cur = expr;
     loop {
         match cur {
@@ -1185,8 +1209,7 @@ fn upsert_expr_affinity(expr: &Expr, table: &BTreeTable, table_alias: Option<&st
                 return Affinity::None;
             }
             Expr::Qualified(ns, col_name) | Expr::DoublyQualified(_, ns, col_name) => {
-                let ns_norm = normalize_ident(ns.as_str());
-                if !upsert_is_target_namespace(&ns_norm, table, table_alias) {
+                if !upsert_is_target_namespace(ns, table, table_alias, is_postgres) {
                     return Affinity::None;
                 }
                 let norm = normalize_ident(col_name.as_str());
@@ -1213,6 +1236,7 @@ fn upsert_expr_collation(
     expr: &Expr,
     table: &BTreeTable,
     table_alias: Option<&str>,
+    is_postgres: bool,
 ) -> Option<CollationSeq> {
     let mut cur = expr;
     loop {
@@ -1235,8 +1259,7 @@ fn upsert_expr_collation(
                 return None;
             }
             Expr::Qualified(ns, col_name) | Expr::DoublyQualified(_, ns, col_name) => {
-                let ns_norm = normalize_ident(ns.as_str());
-                if !upsert_is_target_namespace(&ns_norm, table, table_alias) {
+                if !upsert_is_target_namespace(ns, table, table_alias, is_postgres) {
                     return None;
                 }
                 let norm = normalize_ident(col_name.as_str());
@@ -1290,6 +1313,7 @@ fn compile_upsert_set_expr(
     expr: &Expr,
     table: &BTreeTable,
     table_alias: Option<&str>,
+    is_postgres: bool,
     mut register_var: Option<VarRegistrar<'_>>,
 ) -> Option<(Vec<UpsertExprOp>, bool)> {
     let mut ops = Vec::new();
@@ -1325,10 +1349,17 @@ fn compile_upsert_set_expr(
                         ops.push(resolve_upsert_current_ref(name.as_str(), table)?);
                     }
                     Expr::Qualified(ns, col_name) | Expr::DoublyQualified(_, ns, col_name) => {
-                        let ns_norm = normalize_ident(ns.as_str());
-                        if upsert_is_target_namespace(&ns_norm, table, table_alias) {
+                        let is_target =
+                            upsert_is_target_namespace(ns, table, table_alias, is_postgres);
+                        let is_excluded = upsert_is_excluded_namespace(ns, is_postgres);
+                        if is_target && is_excluded {
+                            // `analyze_eligibility` already fails closed when target collides
+                            // with `excluded`; keep fail-closed here as a defense-in-depth guard.
+                            return None;
+                        }
+                        if is_target {
                             ops.push(resolve_upsert_current_ref(col_name.as_str(), table)?);
-                        } else if ns_norm.eq_ignore_ascii_case("excluded") {
+                        } else if is_excluded {
                             let op = resolve_upsert_excluded_ref(col_name.as_str(), table)?;
                             if matches!(op, UpsertExprOp::PushExcludedRowId) {
                                 reads_excluded_rowid = true;
@@ -1407,17 +1438,34 @@ fn compile_upsert_set_expr(
                                     Operator::IsNot => CheckCmpOp::IsNot,
                                     _ => return None,
                                 };
-                                let lhs_aff =
-                                    upsert_expr_affinity(lhs.as_ref(), table, table_alias);
-                                let rhs_aff =
-                                    upsert_expr_affinity(rhs.as_ref(), table, table_alias);
+                                let lhs_aff = upsert_expr_affinity(
+                                    lhs.as_ref(),
+                                    table,
+                                    table_alias,
+                                    is_postgres,
+                                );
+                                let rhs_aff = upsert_expr_affinity(
+                                    rhs.as_ref(),
+                                    table,
+                                    table_alias,
+                                    is_postgres,
+                                );
                                 let affinity = comparison_affinity(lhs_aff, rhs_aff, None, None);
-                                let collation =
-                                    upsert_expr_collation(lhs.as_ref(), table, table_alias)
-                                        .or_else(|| {
-                                            upsert_expr_collation(rhs.as_ref(), table, table_alias)
-                                        })
-                                        .unwrap_or(CollationSeq::Binary);
+                                let collation = upsert_expr_collation(
+                                    lhs.as_ref(),
+                                    table,
+                                    table_alias,
+                                    is_postgres,
+                                )
+                                .or_else(|| {
+                                    upsert_expr_collation(
+                                        rhs.as_ref(),
+                                        table,
+                                        table_alias,
+                                        is_postgres,
+                                    )
+                                })
+                                .unwrap_or(CollationSeq::Binary);
                                 if matches!(collation, CollationSeq::Custom(_)) {
                                     return None;
                                 }
@@ -2078,7 +2126,22 @@ pub(crate) fn analyze_eligibility<'u>(
             sets,
             table_alias,
         } => {
-            if upsert_is_target_namespace("excluded", table, *table_alias) {
+            let is_postgres = connection.dialect().name() == "postgres";
+            // Fail closed to `translate/upsert.rs` whenever the target namespace can collide
+            // with `excluded` (or, in PostgreSQL, when an unaliased table has lowercased schema
+            // key `excluded`, so `translate/upsert.rs` can distinguish quoted `"Excluded"` from
+            // ambiguous lowercase `excluded` -> SQLSTATE 42P09).
+            let target_may_collide_excluded = if is_postgres {
+                match *table_alias {
+                    Some(alias) => alias == "excluded",
+                    None => table.name.eq_ignore_ascii_case("excluded"),
+                }
+            } else {
+                table_alias
+                    .unwrap_or(&table.name)
+                    .eq_ignore_ascii_case("excluded")
+            };
+            if target_may_collide_excluded {
                 return Ok(BulkEligibility::Ineligible);
             }
             let Some(resolved_target) = resolve_bulk_conflict_target(target, table, &indices)
@@ -2109,7 +2172,7 @@ pub(crate) fn analyze_eligibility<'u>(
                     return Ok(BulkEligibility::Ineligible);
                 }
                 let Some((_, reads_excl_rid)) =
-                    compile_upsert_set_expr(expr, table, *table_alias, None)
+                    compile_upsert_set_expr(expr, table, *table_alias, is_postgres, None)
                 else {
                     return Ok(BulkEligibility::Ineligible);
                 };
@@ -2177,6 +2240,7 @@ pub(crate) fn analyze_eligibility<'u>(
                 target: resolved_target,
                 set_pairs,
                 table_alias: table_alias.map(ToOwned::to_owned),
+                is_postgres,
                 affected_notnull_cols,
                 affected_non_unique_indices,
                 affected_checks,
@@ -2234,6 +2298,7 @@ pub(crate) fn emit_bulk_insert_program_body(
             target,
             set_pairs,
             table_alias,
+            is_postgres,
             affected_notnull_cols,
             affected_non_unique_indices,
             affected_checks,
@@ -2250,6 +2315,7 @@ pub(crate) fn emit_bulk_insert_program_body(
                     expr,
                     &plan.table,
                     table_alias.as_deref(),
+                    is_postgres,
                     Some(&mut reg_var),
                 ) else {
                     return Err(LimboError::InternalError(
@@ -2812,15 +2878,9 @@ impl SlabBytes {
         match old {
             SlabValue::Text { len, .. } => {
                 self.live_text_bytes = self.live_text_bytes.saturating_sub(len);
-                if self.live_text_bytes == 0 && !self.text.is_empty() {
-                    self.text.clear();
-                }
             }
             SlabValue::Blob { len, .. } => {
                 self.live_blob_bytes = self.live_blob_bytes.saturating_sub(len);
-                if self.live_blob_bytes == 0 && !self.blobs.is_empty() {
-                    self.blobs.clear();
-                }
             }
             SlabValue::Null | SlabValue::Numeric(_) => {}
         }
@@ -2854,6 +2914,13 @@ impl SlabBytes {
         match val {
             ValueRef::Text(t) => {
                 let incoming = t.as_str().len();
+                if incoming == 0 {
+                    return Ok(());
+                }
+                if self.live_text_bytes == 0 && !self.text.is_empty() {
+                    self.compact_text(groups, incoming)?;
+                    return Ok(());
+                }
                 let next_live = self.live_text_bytes.saturating_add(incoming);
                 if self.text.len().saturating_add(incoming) > next_live.saturating_mul(2) {
                     self.compact_text(groups, incoming)?;
@@ -2861,6 +2928,13 @@ impl SlabBytes {
             }
             ValueRef::Blob(b) => {
                 let incoming = b.len();
+                if incoming == 0 {
+                    return Ok(());
+                }
+                if self.live_blob_bytes == 0 && !self.blobs.is_empty() {
+                    self.compact_blobs(groups, incoming)?;
+                    return Ok(());
+                }
                 let next_live = self.live_blob_bytes.saturating_add(incoming);
                 if self.blobs.len().saturating_add(incoming) > next_live.saturating_mul(2) {
                     self.compact_blobs(groups, incoming)?;
@@ -2878,6 +2952,13 @@ impl SlabBytes {
         extra_reserve: usize,
     ) -> Result<()> {
         if self.live_text_bytes == 0 {
+            for group in groups.iter_mut() {
+                for slot in group.iter_mut() {
+                    if let SlabValue::Text { start, len: 0, .. } = slot {
+                        *start = 0;
+                    }
+                }
+            }
             self.text.clear();
             return Ok(());
         }
@@ -2898,6 +2979,14 @@ impl SlabBytes {
                     subtype,
                 } = *slot
                 {
+                    if len == 0 {
+                        *slot = SlabValue::Text {
+                            start: 0,
+                            len: 0,
+                            subtype,
+                        };
+                        continue;
+                    }
                     let slice = start
                         .checked_add(len)
                         .and_then(|end| self.text.get(start..end))
@@ -2926,6 +3015,13 @@ impl SlabBytes {
         extra_reserve: usize,
     ) -> Result<()> {
         if self.live_blob_bytes == 0 {
+            for group in groups.iter_mut() {
+                for slot in group.iter_mut() {
+                    if let SlabValue::Blob { start, len: 0 } = slot {
+                        *start = 0;
+                    }
+                }
+            }
             self.blobs.clear();
             return Ok(());
         }
@@ -2941,6 +3037,10 @@ impl SlabBytes {
         for group in groups.iter_mut() {
             for slot in group.iter_mut() {
                 if let SlabValue::Blob { start, len } = *slot {
+                    if len == 0 {
+                        *slot = SlabValue::Blob { start: 0, len: 0 };
+                        continue;
+                    }
                     let slice = start
                         .checked_add(len)
                         .and_then(|end| self.blobs.get(start..end))
@@ -2967,6 +3067,13 @@ impl SlabBytes {
             ValueRef::Numeric(n) => Ok(SlabValue::Numeric(n)),
             ValueRef::Text(t) => {
                 let s = t.as_str();
+                if s.is_empty() {
+                    return Ok(SlabValue::Text {
+                        start: 0,
+                        len: 0,
+                        subtype: t.subtype,
+                    });
+                }
                 let start = self.text.len();
                 self.text
                     .try_reserve(s.len())
@@ -2980,6 +3087,9 @@ impl SlabBytes {
                 })
             }
             ValueRef::Blob(b) => {
+                if b.is_empty() {
+                    return Ok(SlabValue::Blob { start: 0, len: 0 });
+                }
                 let start = self.blobs.len();
                 self.blobs
                     .try_reserve(b.len())
@@ -3003,16 +3113,26 @@ impl SlabBytes {
                 start,
                 len,
                 subtype,
-            } => start
-                .checked_add(len)
-                .and_then(|end| self.text.get(start..end))
-                .map(|s| ValueRef::Text(TextRef::new(s, subtype)))
-                .unwrap_or(ValueRef::Null),
-            SlabValue::Blob { start, len } => start
-                .checked_add(len)
-                .and_then(|end| self.blobs.get(start..end))
-                .map(ValueRef::Blob)
-                .unwrap_or(ValueRef::Null),
+            } => {
+                if len == 0 {
+                    return ValueRef::Text(TextRef::new("", subtype));
+                }
+                start
+                    .checked_add(len)
+                    .and_then(|end| self.text.get(start..end))
+                    .map(|s| ValueRef::Text(TextRef::new(s, subtype)))
+                    .unwrap_or(ValueRef::Null)
+            }
+            SlabValue::Blob { start, len } => {
+                if len == 0 {
+                    return ValueRef::Blob(&[]);
+                }
+                start
+                    .checked_add(len)
+                    .and_then(|end| self.blobs.get(start..end))
+                    .map(ValueRef::Blob)
+                    .unwrap_or(ValueRef::Null)
+            }
         }
     }
 }
@@ -3053,10 +3173,10 @@ impl SlabRow {
     }
 
     fn push_ref(&mut self, val: ValueRef<'_>) -> Result<()> {
-        let sv = self.bytes.intern(val)?;
         self.vals
             .try_reserve(1)
             .map_err(|_| LimboError::OutOfMemory)?;
+        let sv = self.bytes.intern(val)?;
         self.vals.push(sv);
         Ok(())
     }
@@ -3187,9 +3307,17 @@ impl ConflictTrackedSlab {
             .map_err(|_| LimboError::OutOfMemory)?;
         for (slot, &col_pos) in tracked_cols.iter().enumerate() {
             let old_ref = old_projected.get_ref(slot).unwrap_or(ValueRef::Null);
+            self.bytes.maybe_compact_before_intern(
+                old_ref,
+                &mut [&mut self.old_vals, &mut self.live_vals],
+            )?;
             let old_sv = self.bytes.intern(old_ref)?;
             self.old_vals.push(old_sv);
             let live_ref = live_row.get_ref(col_pos).unwrap_or(ValueRef::Null);
+            self.bytes.maybe_compact_before_intern(
+                live_ref,
+                &mut [&mut self.old_vals, &mut self.live_vals],
+            )?;
             let live_sv = self.bytes.intern(live_ref)?;
             self.live_vals.push(live_sv);
         }
@@ -3217,12 +3345,20 @@ impl ConflictTrackedSlab {
             .map_err(|_| LimboError::OutOfMemory)?;
         for &col_pos in tracked_cols {
             let old_ref = old_row.get_ref(col_pos).unwrap_or(ValueRef::Null);
+            self.bytes.maybe_compact_before_intern(
+                old_ref,
+                &mut [&mut self.old_vals, &mut self.live_vals],
+            )?;
             let old_sv = self.bytes.intern(old_ref)?;
             self.old_vals.push(old_sv);
             let live_ref = live_slice
                 .get(col_pos)
                 .map(Value::as_value_ref)
                 .unwrap_or(ValueRef::Null);
+            self.bytes.maybe_compact_before_intern(
+                live_ref,
+                &mut [&mut self.old_vals, &mut self.live_vals],
+            )?;
             let live_sv = self.bytes.intern(live_ref)?;
             self.live_vals.push(live_sv);
         }
@@ -7231,7 +7367,6 @@ impl OpBulkInsertState {
                             self.conflict = Some(c);
                             return Err(e);
                         }
-                        c.record_fresh_arrival(last_row, rowid);
                         let delta = i64::try_from(run_len).map_err(|_| {
                             LimboError::InternalError("bulk replace changes overflow".into())
                         })?;
@@ -10914,5 +11049,132 @@ impl OpBulkInsertState {
         }
         program.connection.record_bulk_insert_fast_path_run();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slab_bytes_canonicalizes_empty_text_and_blob_across_retire_and_compact() {
+        let mut row = SlabRow::default();
+        row.push_ref(ValueRef::Text(TextRef::new("hello", TextSubtype::Text)))
+            .unwrap();
+        row.push_ref(ValueRef::Text(TextRef::new("", TextSubtype::Json)))
+            .unwrap();
+        row.push_ref(ValueRef::Blob(b"abcde")).unwrap();
+        row.push_ref(ValueRef::Blob(&[])).unwrap();
+
+        // Empty slots are canonicalized at start=0, len=0 with subtype preserved.
+        assert!(matches!(
+            row.vals[1],
+            SlabValue::Text {
+                start: 0,
+                len: 0,
+                subtype: TextSubtype::Json
+            }
+        ));
+        assert!(matches!(row.vals[3], SlabValue::Blob { start: 0, len: 0 }));
+
+        // Overwriting column 0 with shorter text / multi-byte UTF-8 / NULL must never corrupt
+        // the sibling empty TEXT or its subtype, nor empty BLOB.
+        for next in ["xy", "ééé", "p"] {
+            row.set_ref(0, ValueRef::Text(TextRef::new(next, TextSubtype::Text)))
+                .unwrap();
+            assert_eq!(
+                row.get_ref(1),
+                Some(ValueRef::Text(TextRef::new("", TextSubtype::Json)))
+            );
+        }
+        row.set_ref(0, ValueRef::Null).unwrap();
+        assert_eq!(
+            row.get_ref(1),
+            Some(ValueRef::Text(TextRef::new("", TextSubtype::Json)))
+        );
+
+        row.set_ref(2, ValueRef::Blob(b"x")).unwrap();
+        assert_eq!(row.get_ref(3), Some(ValueRef::Blob(&[])));
+        row.set_ref(2, ValueRef::Null).unwrap();
+        assert_eq!(row.get_ref(3), Some(ValueRef::Blob(&[])));
+    }
+
+    #[test]
+    fn conflict_tracked_slab_push_methods_enforce_2x_compaction_bound() {
+        const PAYLOAD: usize = 4096;
+        let big_text = "x".repeat(PAYLOAD);
+        let big_blob = vec![b'B'; PAYLOAD];
+        let tracked_cols = [0usize, 1usize];
+
+        // Path 3 DO UPDATE (`push_from_slabs`): anchor row 0 keeps 1 live TEXT + 1 live BLOB,
+        // while rows 1..=64 push `PAYLOAD` then retire to `Null`.
+        let mut tracked = ConflictTrackedSlab::default();
+        let mut old_row = SlabRow::default();
+        old_row.push_ref(ValueRef::Null).unwrap();
+        old_row.push_ref(ValueRef::Null).unwrap();
+        let mut live_row = SlabRow::default();
+        live_row
+            .push_ref(ValueRef::Text(TextRef::new(&big_text, TextSubtype::Text)))
+            .unwrap();
+        live_row.push_ref(ValueRef::Blob(&big_blob)).unwrap();
+
+        tracked
+            .push_from_slabs(0, &old_row, &live_row, &tracked_cols)
+            .unwrap();
+        let mut null_row = SlabRow::default();
+        null_row.push_ref(ValueRef::Null).unwrap();
+        null_row.push_ref(ValueRef::Null).unwrap();
+
+        for i in 1..=64i64 {
+            let ti = tracked
+                .push_from_slabs(i, &old_row, &live_row, &tracked_cols)
+                .unwrap();
+            assert!(
+                tracked.bytes.text.len() <= 4 * PAYLOAD,
+                "push_from_slabs text arena grew unbounded at row {i}: {}",
+                tracked.bytes.text.len()
+            );
+            assert!(
+                tracked.bytes.blobs.len() <= 4 * PAYLOAD,
+                "push_from_slabs blob arena grew unbounded at row {i}: {}",
+                tracked.bytes.blobs.len()
+            );
+            tracked
+                .update_live_from_slab(ti, &null_row, &tracked_cols)
+                .unwrap();
+        }
+        assert_eq!(tracked.bytes.live_text_bytes, PAYLOAD);
+        assert_eq!(tracked.bytes.live_blob_bytes, PAYLOAD);
+
+        // Path 3 OR REPLACE (`push_from_slab_old_and_slice_live`): same invariant for slice path.
+        let mut tracked_replace = ConflictTrackedSlab::default();
+        let live_slice = [
+            Value::from_text(big_text.clone()),
+            Value::from_blob(big_blob.clone()),
+        ];
+        let null_slice = [Value::Null, Value::Null];
+        tracked_replace
+            .push_from_slab_old_and_slice_live(0, &old_row, &live_slice, &tracked_cols)
+            .unwrap();
+        for i in 1..=64i64 {
+            let ti = tracked_replace
+                .push_from_slab_old_and_slice_live(i, &old_row, &live_slice, &tracked_cols)
+                .unwrap();
+            assert!(
+                tracked_replace.bytes.text.len() <= 4 * PAYLOAD,
+                "push_from_slab_old_and_slice_live text arena grew unbounded at row {i}: {}",
+                tracked_replace.bytes.text.len()
+            );
+            assert!(
+                tracked_replace.bytes.blobs.len() <= 4 * PAYLOAD,
+                "push_from_slab_old_and_slice_live blob arena grew unbounded at row {i}: {}",
+                tracked_replace.bytes.blobs.len()
+            );
+            tracked_replace
+                .update_live_from_slice(ti, &null_slice, &tracked_cols)
+                .unwrap();
+        }
+        assert_eq!(tracked_replace.bytes.live_text_bytes, PAYLOAD);
+        assert_eq!(tracked_replace.bytes.live_blob_bytes, PAYLOAD);
     }
 }
