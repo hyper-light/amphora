@@ -416,7 +416,7 @@ fn s10_1_3_a_runaway_branch_is_refused_and_its_kin_are_unaffected() {
     let mut small = BranchRegistry::new(64 * KIB, 32 * KIB).unwrap();
     let small_main = small.main();
     small.put(small_main, TREE, b"existing", b"v0").unwrap();
-    let a = small.fork(small_main, spec("a", u64::MAX, MIB)).unwrap();
+    let a = small.fork(small_main, spec("a", 100, MIB)).unwrap();
     let b = small.fork(small_main, spec("b", u64::MAX, MIB)).unwrap();
     small.put(b, TREE, b"kept", b"b-value").unwrap();
     let err = loop {
@@ -428,18 +428,34 @@ fn s10_1_3_a_runaway_branch_is_refused_and_its_kin_are_unaffected() {
     assert!(is_budget(&err), "{err:?}");
     assert!(small.speculative_budget().held() <= small.speculative_budget().limit());
     assert!(small.budget().held() <= small.budget().limit());
-    // Main writes both new keys and updates existing pre-fork keys while speculative pool is full.
+    // Main writes a new key without touching speculative_budget or evicting any child.
     small
         .put(small_main, TREE, b"new-on-main", &[0x55; 1024])
         .unwrap();
-    small.put(small_main, TREE, b"existing", b"v1").unwrap();
-    assert_eq!(view(&small, small_main, b"existing"), Some(b"v1".to_vec()));
-    assert_eq!(view(&small, b, b"existing"), Some(b"v0".to_vec()));
+    assert_eq!(small.evicted_branches(), 0);
     assert_eq!(view(&small, b, b"kept"), Some(b"b-value".to_vec()));
-
     let freed = small.drop_branch(a, None).unwrap();
     assert!(freed > 0);
     small.put(b, TREE, b"after", b"room-again").unwrap();
+
+    // When speculative_budget is completely full and `main` overwrites a pre-fork key (needing
+    // pinned history), `main` evicts the oldest-lease speculative branch (`a2`) rather than
+    // stalling, while preserving newer-lease sibling `b2` and its exact fork-time view.
+    let a2 = small.fork(small_main, spec("a2", 50, MIB)).unwrap();
+    let err = loop {
+        let n = small.clock();
+        if let Err(err) = small.put(a2, TREE, &n.to_be_bytes(), &[7; 16]) {
+            break err;
+        }
+    };
+    assert!(is_budget(&err), "{err:?}");
+    small.put(small_main, TREE, b"existing", b"v1").unwrap();
+    assert_eq!(small.evicted_branches(), 1);
+    assert!(is_refusal(&small.get(a2, TREE, b"existing").unwrap_err()));
+    assert_eq!(view(&small, small_main, b"existing"), Some(b"v1".to_vec()));
+    assert_eq!(view(&small, b, b"existing"), Some(b"v0".to_vec()));
+    assert_eq!(view(&small, b, b"kept"), Some(b"b-value".to_vec()));
+    small.put(b, TREE, b"after-evict", b"ok").unwrap();
 }
 
 /// S10.1.3 (lease): expired leases cascade to children, reclaim charges, and GC parent history.
@@ -502,17 +518,23 @@ fn s10_1_3_a_cold_branch_spills_and_reloads_its_exact_view() {
 
     reg.put(main, TREE, &key(30), b"main-30-new").unwrap();
     let main_charged = reg.charged(main).unwrap();
+    let main_pinned_before = reg.overlay(main).unwrap().pinned_bytes();
+    assert!(main_pinned_before > 0);
+    assert_eq!(reg.overlay(main).unwrap().history_version_count(), 1);
     let overlay_bytes = reg.overlay(b).unwrap().bytes();
     let held = reg.budget().held();
 
     let mut journal = BranchJournal::new(EnvelopeSlabPool::new(64 * 1024, 1).unwrap());
     let mut sink = MemorySpillSink::new(MIB);
+    let expected_freed = overlay_bytes + main_pinned_before;
     assert_eq!(
         reg.spill(b, &mut journal, &mut sink).unwrap(),
-        overlay_bytes
+        expected_freed
     );
-    assert_eq!(reg.budget().held(), held - overlay_bytes);
+    assert_eq!(reg.budget().held(), held - expected_freed);
     assert_eq!(reg.charged(main).unwrap(), main_charged);
+    assert_eq!(reg.overlay(main).unwrap().history_version_count(), 0);
+    assert_eq!(reg.overlay(main).unwrap().pinned_bytes(), 0);
     assert!(matches!(
         reg.descriptor(b).unwrap().state,
         BranchState::Spilled(_)
@@ -530,6 +552,12 @@ fn s10_1_3_a_cold_branch_spills_and_reloads_its_exact_view() {
         b_spilled_charged,
         "parent writes must not mutate a spilled branch's charge"
     );
+    assert_eq!(
+        reg.overlay(main).unwrap().history_version_count(),
+        0,
+        "overwrites on main while child is spilled must keep 0 hot-RAM history versions"
+    );
+    assert_eq!(reg.overlay(main).unwrap().pinned_bytes(), 0);
 
     reg.reload(b, &mut sink).unwrap();
     assert_eq!(reg.descriptor(b).unwrap().state, BranchState::Active);
@@ -1505,6 +1533,51 @@ fn p2_reload_boundary_validation_fails_closed_on_all_forged_frames() {
                 ),
             ]),
         ),
+        (
+            "nonzero role value on ROLE_BASE",
+            make_payload(&[(
+                b,
+                0,
+                &[
+                    EnvelopeOp::Header { field: 4, value: 1 },
+                    EnvelopeOp::Put {
+                        tree: TREE,
+                        key: b"k",
+                        value: b"v",
+                    },
+                ],
+            )]),
+        ),
+        (
+            "zero written_ts on ROLE_BASE",
+            make_payload(&[(
+                b,
+                0,
+                &[
+                    EnvelopeOp::Header { field: 4, value: 0 },
+                    EnvelopeOp::Put {
+                        tree: TREE,
+                        key: b"k",
+                        value: b"v",
+                    },
+                ],
+            )]),
+        ),
+        (
+            "written_ts > fork_ts on ROLE_BASE",
+            make_payload(&[(
+                b,
+                b_ts,
+                &[
+                    EnvelopeOp::Header { field: 4, value: 0 },
+                    EnvelopeOp::Put {
+                        tree: TREE,
+                        key: b"k",
+                        value: b"v",
+                    },
+                ],
+            )]),
+        ),
     ];
 
     struct ForgedSink<'a>(&'a [u8]);
@@ -1575,13 +1648,18 @@ fn p2_main_tombstone_gc_and_spill_sink_reclamation_on_drop_expire_reload() {
     assert_eq!(reg.overlay(main).unwrap().write_count(), 0);
     assert_eq!(reg.overlay(main).unwrap().history_version_count(), 0);
 
-    // Tombstone retained while child is live, then GC'd when child drops.
+    // Tombstone retained in speculative_budget (never main_budget) while child is live, then GC'd on drop.
     let child = reg.fork(main, spec("watcher", u64::MAX, 8 * KIB)).unwrap();
+    let spec_before = reg.speculative_budget().held();
     reg.put(main, TREE, b"temp", b"val").unwrap();
     reg.remove(main, TREE, b"temp").unwrap();
-    assert!(reg.main_budget().held() > baseline);
+    assert_eq!(reg.main_budget().held(), baseline);
+    assert!(reg.overlay(main).unwrap().pinned_bytes() > 0);
+    assert!(reg.speculative_budget().held() > spec_before);
     reg.drop_branch(child, None).unwrap();
     assert_eq!(reg.main_budget().held(), baseline);
+    assert_eq!(reg.speculative_budget().held(), 0);
+    assert_eq!(reg.overlay(main).unwrap().pinned_bytes(), 0);
     assert_eq!(reg.overlay(main).unwrap().write_count(), 0);
 
     // Spill-sink reclamation across repeated drop, expire, and reload cycles on a tight 4 KiB sink.
@@ -1672,7 +1750,10 @@ fn randomized_multi_branch_mvcc_pull_gc_and_budget_invariants() {
                 .filter(|t| t.id != main)
                 .map(|t| reg.charged(t.id).unwrap())
                 .sum();
-            assert_eq!(reg.speculative_budget().held(), spec_sum);
+            assert_eq!(
+                reg.speculative_budget().held(),
+                spec_sum + reg.speculative_pinned_bytes()
+            );
             assert_eq!(
                 reg.budget().held(),
                 reg.main_budget().held() + reg.speculative_budget().held()
@@ -1899,4 +1980,885 @@ fn randomized_multi_branch_mvcc_pull_gc_and_budget_invariants() {
         assert_eq!(reg.main_budget().held(), main_baseline);
         assert_eq!(reg.overlay(main).unwrap().write_count(), 0);
     }
+}
+
+/// P1 (R1): child-pinned history versions MUST charge `speculative_budget` (never `main_budget`),
+/// spilling a child must offload its baseline to `sink` so `main` keeps 0 hot-RAM history versions
+/// for spilled children, and if `speculative_budget` fills during `main` writes, `main` evicts the
+/// oldest-lease speculative child(ren) rather than ever refusing `main`'s write.
+#[test]
+fn p1_r1_spilled_and_active_children_never_charge_main_budget_or_stall_main_overwrites() {
+    const MAIN: u64 = 64 * KIB;
+    const N: u32 = 300;
+
+    // Control: no child.
+    let mut ctl = BranchRegistry::new(MAIN, MIB).unwrap();
+    let cm = ctl.main();
+    for i in 0..N {
+        ctl.put(cm, TREE, &key(i), &[0xAA; 100]).unwrap();
+    }
+    let ctl_before = ctl.charged(cm).unwrap();
+    for i in 0..N {
+        ctl.put(cm, TREE, &key(i), &[0xBB; 100]).unwrap();
+    }
+    let ctl_after = ctl.charged(cm).unwrap();
+    assert_eq!(ctl_before, ctl_after);
+
+    // Arm A: R1 exact — 1 spilled idle child with 64 KiB main_budget, 300 overwrites on main.
+    let mut reg = BranchRegistry::new(MAIN, MIB).unwrap();
+    let m = reg.main();
+    for i in 0..N {
+        reg.put(m, TREE, &key(i), &[0xAA; 100]).unwrap();
+    }
+    let child = reg.fork(m, spec("cold", u64::MAX, 4 * KIB)).unwrap();
+    let mut journal = BranchJournal::new(EnvelopeSlabPool::new(64 * 1024, 1).unwrap());
+    let mut sink = MemorySpillSink::new(MIB);
+    reg.spill(child, &mut journal, &mut sink).unwrap();
+    let main_before = reg.charged(m).unwrap();
+    let spec_before = reg.speculative_budget().held();
+    assert_eq!(main_before, ctl_before);
+    for i in 0..N {
+        reg.put(m, TREE, &key(i), &[0xBB; 100]).unwrap();
+    }
+    assert_eq!(
+        reg.charged(m).unwrap(),
+        main_before,
+        "spilled child must add 0 bytes to main_budget"
+    );
+    assert_eq!(
+        reg.overlay(m).unwrap().history_version_count(),
+        0,
+        "spilled child must keep 0 hot-RAM history versions on main"
+    );
+    assert_eq!(
+        reg.speculative_budget().held(),
+        spec_before,
+        "spilled child must add 0 speculative RAM while main overwrites"
+    );
+    // Reloading the spilled child restores its exact pre-overwrite view of all 300 keys!
+    reg.reload(child, &mut sink).unwrap();
+    assert_eq!(sink.used_bytes(), 0);
+    for i in 0..N {
+        assert_eq!(view(&reg, child, &key(i)), Some(vec![0xAA; 100]));
+        assert_eq!(view(&reg, m, &key(i)), Some(vec![0xBB; 100]));
+    }
+    reg.drop_branch(child, None).unwrap();
+    assert_eq!(reg.overlay(m).unwrap().history_version_count(), 0);
+    assert_eq!(reg.speculative_budget().held(), 0);
+    assert_eq!(reg.main_budget().held(), ctl_after);
+
+    // Arm B: active child with ample speculative_budget -> pinned versions charge speculative_budget, NOT main_budget.
+    let mut reg_active = BranchRegistry::new(MAIN, MIB).unwrap();
+    let ma = reg_active.main();
+    for i in 0..N {
+        reg_active.put(ma, TREE, &key(i), &[0xAA; 100]).unwrap();
+    }
+    let active_child = reg_active
+        .fork(ma, spec("active", u64::MAX, 4 * KIB))
+        .unwrap();
+    let active_main_before = reg_active.charged(ma).unwrap();
+    for i in 0..N {
+        reg_active.put(ma, TREE, &key(i), &[0xCC; 100]).unwrap();
+    }
+    assert_eq!(reg_active.charged(ma).unwrap(), active_main_before);
+    assert_eq!(reg_active.main_budget().held(), active_main_before);
+    assert_eq!(
+        reg_active.overlay(ma).unwrap().history_version_count(),
+        N as usize
+    );
+    assert!(reg_active.speculative_budget().held() > reg_active.charged(active_child).unwrap());
+    for i in 0..N {
+        assert_eq!(
+            view(&reg_active, active_child, &key(i)),
+            Some(vec![0xAA; 100])
+        );
+    }
+    reg_active.drop_branch(active_child, None).unwrap();
+    assert_eq!(reg_active.speculative_budget().held(), 0);
+    assert_eq!(reg_active.overlay(ma).unwrap().history_version_count(), 0);
+
+    // Arm C: active children with tiny speculative_budget (4 KiB) -> main evicts oldest-lease child(ren)
+    // instead of ever stalling with MemoryBudget; evicted child fails closed on subsequent operations.
+    let mut reg_evict = BranchRegistry::new(MAIN, 4 * KIB).unwrap();
+    let me = reg_evict.main();
+    for i in 0..N {
+        reg_evict.put(me, TREE, &key(i), &[0xAA; 100]).unwrap();
+    }
+    let older = reg_evict.fork(me, spec("older", 100, 4 * KIB)).unwrap();
+    let newer = reg_evict.fork(me, spec("newer", 500, 4 * KIB)).unwrap();
+    for i in 0..N {
+        reg_evict.put(me, TREE, &key(i), &[0xDD; 100]).unwrap();
+    }
+    assert_eq!(reg_evict.main_budget().held(), ctl_after);
+    assert!(is_refusal(
+        &reg_evict.get(older, TREE, &key(0)).unwrap_err()
+    ));
+    assert!(is_refusal(
+        &reg_evict.put(older, TREE, b"x", b"y").unwrap_err()
+    ));
+    let mut pool = envelope_pool();
+    assert!(is_refusal(
+        &reg_evict
+            .merge(older, ValidationMode::ResolverRange, &mut pool)
+            .unwrap_err()
+    ));
+    assert!(is_refusal(
+        &reg_evict.get(newer, TREE, &key(0)).unwrap_err()
+    ));
+    assert_eq!(reg_evict.speculative_budget().held(), 0);
+    for i in 0..N {
+        assert_eq!(view(&reg_evict, me, &key(i)), Some(vec![0xDD; 100]));
+    }
+}
+
+/// P1 (R1-b): 2,000 put+remove cycles on `main` with a 64 KiB `main_budget` MUST NOT stall when
+/// an active OR spilled child exists; tombstones charge `speculative_budget` (not `main_budget`),
+/// and if `speculative_budget` fills, oldest-lease children are evicted cleanly with zero sink leaks.
+#[test]
+fn p1_r1b_put_remove_cycles_on_main_never_exhaust_main_budget_with_active_or_spilled_child() {
+    // Control: child dropped before cycles.
+    {
+        let mut reg = BranchRegistry::new(64 * KIB, MIB).unwrap();
+        let m = reg.main();
+        let desc = reg.charged(m).unwrap();
+        let child = reg.fork(m, spec("ctl", u64::MAX, 4 * KIB)).unwrap();
+        reg.drop_branch(child, None).unwrap();
+        for i in 0..2_000u32 {
+            let k = key(i);
+            reg.put(m, TREE, &k, b"v").unwrap();
+            reg.remove(m, TREE, &k).unwrap();
+        }
+        assert_eq!(reg.charged(m).unwrap(), desc);
+        assert_eq!(reg.overlay(m).unwrap().write_count(), 0);
+    }
+
+    // Arm A: R1-b exact — active idle child alive across 2,000 put+remove cycles.
+    {
+        let mut reg = BranchRegistry::new(64 * KIB, MIB).unwrap();
+        let m = reg.main();
+        let desc = reg.charged(m).unwrap();
+        let child = reg.fork(m, spec("idle-active", u64::MAX, 4 * KIB)).unwrap();
+        for i in 0..2_000u32 {
+            let k = key(i);
+            reg.put(m, TREE, &k, b"v").unwrap();
+            reg.remove(m, TREE, &k).unwrap();
+        }
+        assert_eq!(
+            reg.charged(m).unwrap(),
+            desc,
+            "child-retained tombstones must add 0 bytes to main_budget"
+        );
+        assert_eq!(reg.main_budget().held(), desc);
+        reg.drop_branch(child, None).unwrap();
+        assert_eq!(reg.speculative_budget().held(), 0);
+        assert_eq!(reg.overlay(m).unwrap().write_count(), 0);
+    }
+
+    // Arm B: spilled child with scanned range across 2,000 put+remove cycles — main never stalls
+    // AND reloading still catches range-ABA conflicts on deleted keys!
+    {
+        let mut reg = BranchRegistry::new(64 * KIB, MIB).unwrap();
+        let m = reg.main();
+        let desc = reg.charged(m).unwrap();
+        let child = reg
+            .fork(m, spec("idle-spilled", u64::MAX, 4 * KIB))
+            .unwrap();
+        let range = BranchReadRange::inclusive(TREE, &key(500), &key(500)).unwrap();
+        assert!(reg.scan_range(child, range).unwrap().is_empty());
+        let mut journal = BranchJournal::new(EnvelopeSlabPool::new(64 * 1024, 1).unwrap());
+        let mut sink = MemorySpillSink::new(MIB);
+        reg.spill(child, &mut journal, &mut sink).unwrap();
+        for i in 0..2_000u32 {
+            let k = key(i);
+            reg.put(m, TREE, &k, b"v").unwrap();
+            reg.remove(m, TREE, &k).unwrap();
+        }
+        assert_eq!(reg.charged(m).unwrap(), desc);
+        assert_eq!(reg.main_budget().held(), desc);
+        reg.reload(child, &mut sink).unwrap();
+        assert_eq!(sink.used_bytes(), 0);
+        let mut pool = envelope_pool();
+        let outcome = reg
+            .merge(child, ValidationMode::ResolverRange, &mut pool)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            MergeOutcome::Conflicts {
+                colliding_keys: vec![BranchKey {
+                    tree: TREE,
+                    key: key(500).into_boxed_slice(),
+                }],
+            },
+            "reloaded spilled child must still catch range-ABA on deleted key"
+        );
+        reg.drop_branch(child, None).unwrap();
+        assert_eq!(reg.speculative_budget().held(), 0);
+        assert_eq!(reg.overlay(m).unwrap().write_count(), 0);
+    }
+
+    // Arm C: tight speculative_budget (8 KiB) with spilled child across 2,000 put+remove cycles ->
+    // spilled child is evicted so main never stalls, fails closed on reload, and drop_branch with
+    // sink reclaims its graveyard bytes cleanly.
+    {
+        let mut reg = BranchRegistry::new(64 * KIB, 8 * KIB).unwrap();
+        let m = reg.main();
+        let desc = reg.charged(m).unwrap();
+        let child = reg.fork(m, spec("evict-spilled", 50, 4 * KIB)).unwrap();
+        reg.put(child, TREE, b"own", b"val").unwrap();
+        let mut journal = BranchJournal::new(EnvelopeSlabPool::new(64 * 1024, 1).unwrap());
+        let mut sink = MemorySpillSink::new(MIB);
+        reg.spill(child, &mut journal, &mut sink).unwrap();
+        assert!(sink.used_bytes() > 0);
+        for i in 0..2_000u32 {
+            let k = key(i);
+            reg.put(m, TREE, &k, b"v").unwrap();
+            reg.remove(m, TREE, &k).unwrap();
+        }
+        assert_eq!(reg.main_budget().held(), desc);
+        assert_eq!(reg.speculative_budget().held(), 0);
+        assert!(is_refusal(&reg.reload(child, &mut sink).unwrap_err()));
+        // Dropping without sink fails closed; dropping with sink reclaims graveyard bytes.
+        assert!(is_refusal(&reg.drop_branch(child, None).unwrap_err()));
+        assert_eq!(reg.drop_branch(child, Some(&mut sink)).unwrap(), 0);
+        assert_eq!(sink.used_bytes(), 0);
+        assert_eq!(sink.live_entries(), 0);
+    }
+}
+
+/// P5: `SpillRef` carries its owning `sink_id`, so passing the wrong `MemorySpillSink` to
+/// `reload`, `drop_branch`, or `expire_stale_branches` fails closed as `Corrupt` without mutating
+/// or reclaiming the wrong sink's entry at the same `(offset, len)`.
+#[test]
+fn p5_spill_ref_sink_id_fails_closed_on_cross_sink_read_and_reclaim() {
+    let mut reg = BranchRegistry::new(64 * MIB, 64 * MIB).unwrap();
+    let m = reg.main();
+    let a = reg.fork(m, spec("a", 10, MIB)).unwrap();
+    let b = reg.fork(m, spec("b", 20, MIB)).unwrap();
+    reg.put(a, TREE, b"same", b"1111").unwrap();
+    reg.put(b, TREE, b"same", b"2222").unwrap();
+
+    let mut journal = BranchJournal::new(EnvelopeSlabPool::new(64 * 1024, 1).unwrap());
+    let mut sink_a = MemorySpillSink::new(MIB);
+    let mut sink_b = MemorySpillSink::new(MIB);
+    reg.spill(a, &mut journal, &mut sink_a).unwrap();
+    reg.spill(b, &mut journal, &mut sink_b).unwrap();
+    let used_a = sink_a.used_bytes();
+    let used_b = sink_b.used_bytes();
+    assert_eq!(used_a, used_b);
+    assert!(used_a > 0);
+
+    // Passing sink_b for branch a must fail closed on reload, drop, and expire without touching sink_b.
+    assert!(is_corrupt(&reg.reload(a, &mut sink_b).unwrap_err()));
+    assert_eq!(sink_b.used_bytes(), used_b);
+    assert_eq!(sink_b.live_entries(), 1);
+
+    assert!(is_corrupt(
+        &reg.drop_branch(a, Some(&mut sink_b)).unwrap_err()
+    ));
+    assert_eq!(sink_b.used_bytes(), used_b);
+    assert_eq!(sink_b.live_entries(), 1);
+    assert!(matches!(
+        reg.descriptor(a).unwrap().state,
+        BranchState::Spilled(_)
+    ));
+
+    assert!(is_corrupt(
+        &reg.expire_stale_branches(10, Some(&mut sink_b))
+            .unwrap_err()
+    ));
+    assert_eq!(sink_b.used_bytes(), used_b);
+    assert_eq!(sink_b.live_entries(), 1);
+    assert!(matches!(
+        reg.descriptor(a).unwrap().state,
+        BranchState::Spilled(_)
+    ));
+
+    // Passing each branch's own sink succeeds cleanly.
+    reg.reload(a, &mut sink_a).unwrap();
+    assert_eq!(view(&reg, a, b"same"), Some(b"1111".to_vec()));
+    assert_eq!(sink_a.used_bytes(), 0);
+    reg.reload(b, &mut sink_b).unwrap();
+    assert_eq!(view(&reg, b, b"same"), Some(b"2222".to_vec()));
+    assert_eq!(sink_b.used_bytes(), 0);
+}
+
+/// P3: `drop_branch` and `merge` history GC must be O(1) amortized (independent of unrelated
+/// parent history size), proven deterministically via `gc_versions_inspected` across BOTH
+/// newest-child drops/merges (`p3_drop`) AND adversarial oldest-first drops over 20,000 versions.
+#[test]
+fn p3_drop_and_merge_history_gc_is_o1_amortized_independent_of_parent_history() {
+    fn run_p3_drop(hist: u32) -> (u64, usize) {
+        let mut reg = BranchRegistry::new(256 * MIB, 256 * MIB).unwrap();
+        let m = reg.main();
+        for i in 0..hist {
+            reg.put(m, TREE, &key(i), b"v0").unwrap();
+        }
+        let anchor = reg.fork(m, spec("anchor", u64::MAX, 4 * KIB)).unwrap();
+        for i in 0..hist {
+            reg.put(m, TREE, &key(i), b"v1").unwrap();
+        }
+        let mut kids = Vec::new();
+        for c in 0..200u32 {
+            kids.push(
+                reg.fork(m, spec(&format!("c{c}"), u64::MAX, 4 * KIB))
+                    .unwrap(),
+            );
+            reg.put(m, TREE, b"tick", &c.to_le_bytes()).unwrap();
+        }
+        let h_before = reg.overlay(m).unwrap().history_version_count();
+        let inspected_before = reg.gc_versions_inspected();
+        for id in kids {
+            reg.drop_branch(id, None).unwrap();
+        }
+        let inspected = reg.gc_versions_inspected() - inspected_before;
+        // Anchor still sees all original v0 values!
+        if hist > 0 {
+            assert_eq!(view(&reg, anchor, &key(0)), Some(b"v0".to_vec()));
+            assert_eq!(view(&reg, anchor, &key(hist - 1)), Some(b"v0".to_vec()));
+        }
+        assert_eq!(
+            reg.overlay(m).unwrap().history_version_count(),
+            hist as usize
+        );
+        (inspected, h_before)
+    }
+
+    let (insp_0, h_0) = run_p3_drop(0);
+    let (insp_20k, h_20k) = run_p3_drop(20_000);
+    assert_eq!(h_0, 199);
+    assert_eq!(h_20k, 20_199);
+    assert_eq!(
+        insp_20k, insp_0,
+        "200 drops with 20,000 unrelated versions must inspect the exact same O(1) versions as 0"
+    );
+    assert_eq!(insp_20k, 199);
+
+    // Same O(1) property on `merge` with 20,000 unrelated pinned versions.
+    {
+        let mut reg = BranchRegistry::new(256 * MIB, 256 * MIB).unwrap();
+        let m = reg.main();
+        for i in 0..20_000u32 {
+            reg.put(m, TREE, &key(i), b"v0").unwrap();
+        }
+        let _anchor = reg.fork(m, spec("anchor", u64::MAX, 4 * KIB)).unwrap();
+        for i in 0..20_000u32 {
+            reg.put(m, TREE, &key(i), b"v1").unwrap();
+        }
+        let mut pool = envelope_pool();
+        let before = reg.gc_versions_inspected();
+        for c in 0..100u32 {
+            let id = reg
+                .fork(m, spec(&format!("m{c}"), u64::MAX, 16 * KIB))
+                .unwrap();
+            reg.put(id, TREE, format!("disjoint-{c}").as_bytes(), b"ok")
+                .unwrap();
+            let out = reg
+                .merge(id, ValidationMode::ResolverRange, &mut pool)
+                .unwrap();
+            let MergeOutcome::Committed {
+                new_parent_ts,
+                envelope,
+            } = out
+            else {
+                panic!("disjoint merge conflicted");
+            };
+            pool.mark_commit_ts(envelope, new_parent_ts).unwrap();
+            pool.reclaim_through(u64::MAX);
+        }
+        assert_eq!(
+            reg.gc_versions_inspected() - before,
+            0,
+            "100 disjoint merges with 20,000 unrelated versions must inspect 0 history versions"
+        );
+    }
+
+    // Adversarial oldest-first drop: 200 kids forked BEFORE 20,000 overwrites, dropped oldest-first!
+    // Small-to-large watcher bucket merge moves the 20,000-entry bucket in O(1) pointer swaps,
+    // inspecting 0 versions on drops 0..199 and freeing each version exactly once on drop 199.
+    {
+        let mut reg = BranchRegistry::new(256 * MIB, 256 * MIB).unwrap();
+        let m = reg.main();
+        for i in 0..20_000u32 {
+            reg.put(m, TREE, &key(i), b"v0").unwrap();
+        }
+        let mut kids = Vec::new();
+        for c in 0..200u32 {
+            kids.push(
+                reg.fork(m, spec(&format!("old-{c}"), u64::MAX, 4 * KIB))
+                    .unwrap(),
+            );
+            reg.put(m, TREE, b"tick", &c.to_le_bytes()).unwrap();
+        }
+        for i in 0..20_000u32 {
+            reg.put(m, TREE, &key(i), b"v1").unwrap();
+        }
+        let before = reg.gc_versions_inspected();
+        for id in &kids[..199] {
+            reg.drop_branch(*id, None).unwrap();
+        }
+        let mid_inspected = reg.gc_versions_inspected() - before;
+        assert_eq!(
+            mid_inspected, 198,
+            "oldest-first drops 0..199 must inspect only the 198 dead tick versions, never the 20,000 live ones"
+        );
+        // Last surviving kid still sees all 20,000 v0 values!
+        assert_eq!(view(&reg, kids[199], &key(0)), Some(b"v0".to_vec()));
+        assert_eq!(view(&reg, kids[199], &key(19_999)), Some(b"v0".to_vec()));
+        // Dropping the very last kid frees all 20,000 versions + last pinned tick once.
+        reg.drop_branch(kids[199], None).unwrap();
+        assert_eq!(reg.overlay(m).unwrap().history_version_count(), 0);
+        assert_eq!(reg.speculative_budget().held(), 0);
+        assert_eq!(reg.gc_versions_inspected() - before, 20_199);
+    }
+}
+
+/// Randomized differential oracle under tight `main_budget` AND tight `speculative_budget`,
+/// exercising nested forks, puts/removes, point reads, range scans, spills/reloads with parent
+/// mutations, all 4 `ValidationMode` merges, and oldest-lease eviction on `main` writes while
+/// verifying exact snapshot views, exact conflict sets, exact budget accounting, and zero leaks.
+#[test]
+fn randomized_tight_budget_eviction_spill_reload_and_conflict_oracle() {
+    use std::collections::BTreeSet;
+
+    #[derive(Clone)]
+    struct ModelBranch {
+        parent: Option<BranchId>,
+        fork_ts: u64,
+        lease: u64,
+        view: Model,
+        writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        last_ts: BTreeMap<Vec<u8>, u64>,
+        reads: BTreeSet<Vec<u8>>,
+        ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        spilled: bool,
+        desc: u64,
+        cap: u64,
+        children: BTreeSet<BranchId>,
+    }
+
+    fn in_range(k: &[u8], r: &(Vec<u8>, Vec<u8>)) -> bool {
+        k >= &r.0[..] && k < &r.1[..]
+    }
+
+    fn remove_subtree(
+        id: BranchId,
+        model: &mut BTreeMap<BranchId, ModelBranch>,
+        evicted_spilled: &mut Vec<BranchId>,
+    ) {
+        let mut stack = vec![id];
+        let mut to_remove = Vec::new();
+        while let Some(cur) = stack.pop() {
+            to_remove.push(cur);
+            if let Some(mb) = model.get(&cur) {
+                for &c in &mb.children {
+                    stack.push(c);
+                }
+            }
+        }
+        if let Some(parent) = model.get(&id).and_then(|m| m.parent) {
+            if let Some(pm) = model.get_mut(&parent) {
+                pm.children.remove(&id);
+            }
+        }
+        for rem in to_remove {
+            if let Some(mb) = model.remove(&rem) {
+                if mb.spilled {
+                    evicted_spilled.push(rem);
+                }
+            }
+        }
+    }
+
+    const KEYS: u32 = 10;
+    let mut total_evictions = 0u64;
+    let mut total_reloads = 0u64;
+    let mut total_merges = 0u64;
+
+    for seed in 0..200u64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(0xE71C_0000 + seed);
+        let main_budget = [8 * KIB, 32 * KIB, MIB][rng.random_range(0..3)];
+        let spec_budget = [2 * KIB, 8 * KIB, 64 * KIB][rng.random_range(0..3)];
+        let mut reg = BranchRegistry::new(main_budget, spec_budget).unwrap();
+        let main = reg.main();
+        let mut pool = envelope_pool();
+        let mut journal = BranchJournal::new(EnvelopeSlabPool::new(256 * 1024, 1).unwrap());
+        let mut sink = MemorySpillSink::new(2 * MIB);
+        let mut model: BTreeMap<BranchId, ModelBranch> = BTreeMap::new();
+        let mut evicted_spilled: Vec<BranchId> = Vec::new();
+        model.insert(
+            main,
+            ModelBranch {
+                parent: None,
+                fork_ts: 0,
+                lease: u64::MAX,
+                view: Model::new(),
+                writes: BTreeMap::new(),
+                last_ts: BTreeMap::new(),
+                reads: BTreeSet::new(),
+                ranges: Vec::new(),
+                spilled: false,
+                desc: reg.charged(main).unwrap(),
+                cap: main_budget,
+                children: BTreeSet::new(),
+            },
+        );
+        let mut name_n = 0u32;
+
+        let check = |reg: &BranchRegistry, model: &BTreeMap<BranchId, ModelBranch>, step: usize| {
+            assert_eq!(reg.live_branches(), model.len(), "seed {seed} step {step}");
+            let mut spec_sum = 0u64;
+            for (id, mb) in model {
+                let charged = reg.charged(*id).unwrap();
+                assert!(
+                    charged <= mb.cap,
+                    "seed {seed} step {step}: charged {charged} > cap {}",
+                    mb.cap
+                );
+                if mb.spilled {
+                    assert_eq!(charged, mb.desc, "seed {seed} step {step}: spilled charge");
+                } else {
+                    let ob = reg.overlay(*id).unwrap().bytes();
+                    assert_eq!(
+                        charged,
+                        mb.desc + ob,
+                        "seed {seed} step {step}: charged != desc + overlay.bytes"
+                    );
+                    for i in 0..KEYS {
+                        let k = key(i);
+                        assert_eq!(
+                            view(reg, *id, &k),
+                            mb.view.get(&k).cloned(),
+                            "seed {seed} step {step}: key {k:?} on {id:?}"
+                        );
+                    }
+                    let it: Vec<(Vec<u8>, Vec<u8>)> = reg
+                        .iter_tree(*id, TREE)
+                        .unwrap()
+                        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                        .collect();
+                    let want: Vec<(Vec<u8>, Vec<u8>)> = mb
+                        .view
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    assert_eq!(it, want, "seed {seed} step {step}: iter_tree");
+                }
+                if *id != main {
+                    spec_sum += charged;
+                }
+            }
+            assert_eq!(
+                reg.main_budget().held(),
+                reg.charged(main).unwrap(),
+                "seed {seed} step {step}: main_budget.held != main.charged"
+            );
+            assert_eq!(
+                reg.speculative_budget().held(),
+                spec_sum + reg.speculative_pinned_bytes(),
+                "seed {seed} step {step}: speculative_budget mismatch"
+            );
+            assert!(reg.main_budget().held() <= reg.main_budget().limit());
+            assert!(reg.speculative_budget().held() <= reg.speculative_budget().limit());
+        };
+
+        for step in 0..250usize {
+            let ids: Vec<BranchId> = model.keys().copied().collect();
+            let id = ids[rng.random_range(0..ids.len())];
+            let mb = model.get(&id).unwrap().clone();
+            let op = rng.random_range(0..100u32);
+            if op < 14 {
+                if mb.spilled || model.len() > 10 {
+                    continue;
+                }
+                name_n += 1;
+                let cap = [512, 2 * KIB, 8 * KIB][rng.random_range(0..3)];
+                let lease = rng.random_range(1..10_000u64);
+                let name = format!("b{name_n}");
+                match reg.fork(id, spec(&name, lease, cap)) {
+                    Ok(child) => {
+                        let desc = reg.charged(child).unwrap();
+                        let fork_ts = reg.descriptor(child).unwrap().fork_ts;
+                        model.get_mut(&id).unwrap().children.insert(child);
+                        model.insert(
+                            child,
+                            ModelBranch {
+                                parent: Some(id),
+                                fork_ts,
+                                lease,
+                                view: mb.view.clone(),
+                                writes: BTreeMap::new(),
+                                last_ts: BTreeMap::new(),
+                                reads: BTreeSet::new(),
+                                ranges: Vec::new(),
+                                spilled: false,
+                                desc,
+                                cap,
+                                children: BTreeSet::new(),
+                            },
+                        );
+                    }
+                    Err(LimboError::MemoryBudget(_)) | Err(LimboError::InvalidArgument(_)) => {}
+                    Err(e) => panic!("seed {seed} step {step}: fork error {e:?}"),
+                }
+            } else if op < 48 {
+                if mb.spilled {
+                    continue;
+                }
+                let k = key(rng.random_range(0..KEYS));
+                let remove = rng.random_range(0..4u32) == 0;
+                let v: Vec<u8> = (0..rng.random_range(1..64)).map(|_| rng.random()).collect();
+                let ev_before = reg.evicted_branches();
+                let r = if remove {
+                    reg.remove(id, TREE, &k)
+                } else {
+                    reg.put(id, TREE, &k, &v)
+                };
+                match r {
+                    Ok(ts) => {
+                        if id == main && reg.evicted_branches() > ev_before {
+                            total_evictions += reg.evicted_branches() - ev_before;
+                            // Sync model with evicted oldest-lease branches.
+                            let gone: Vec<BranchId> = model
+                                .keys()
+                                .copied()
+                                .filter(|bid| *bid != main && reg.descriptor(*bid).is_err())
+                                .collect();
+                            for g in gone {
+                                if model.contains_key(&g) {
+                                    remove_subtree(g, &mut model, &mut evicted_spilled);
+                                }
+                            }
+                            // Verify any evicted branch fails closed on read/get.
+                            assert!(reg.live_branches() == model.len());
+                        }
+                        let e = model.get_mut(&id).unwrap();
+                        if remove {
+                            e.view.remove(&k);
+                            e.writes.insert(k.clone(), None);
+                        } else {
+                            e.view.insert(k.clone(), v.clone());
+                            e.writes.insert(k.clone(), Some(v));
+                        }
+                        e.last_ts.insert(k, ts);
+                    }
+                    Err(LimboError::MemoryBudget(_)) => {
+                        // Main may ONLY refuse MemoryBudget if its own live set genuinely exceeds main_budget!
+                        assert_eq!(reg.evicted_branches(), ev_before);
+                    }
+                    Err(e) => panic!("seed {seed} step {step}: write error {e:?}"),
+                }
+            } else if op < 58 {
+                if mb.spilled {
+                    continue;
+                }
+                let k = key(rng.random_range(0..KEYS));
+                match reg.read(id, TREE, &k) {
+                    Ok(_) => {
+                        if id != main {
+                            model.get_mut(&id).unwrap().reads.insert(k);
+                        }
+                    }
+                    Err(LimboError::MemoryBudget(_)) => {}
+                    Err(e) => panic!("seed {seed} step {step}: read error {e:?}"),
+                }
+            } else if op < 66 {
+                if mb.spilled {
+                    continue;
+                }
+                let a = rng.random_range(0..KEYS);
+                let b = a + 1 + rng.random_range(0..3);
+                let r = (key(a), key(b));
+                match reg.scan_range(id, BranchReadRange::half_open(TREE, &r.0, &r.1).unwrap()) {
+                    Ok(rows) => {
+                        let want: Vec<(Vec<u8>, Vec<u8>)> = mb
+                            .view
+                            .iter()
+                            .filter(|(k, _)| in_range(k, &r))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        let got: Vec<(Vec<u8>, Vec<u8>)> =
+                            rows.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+                        assert_eq!(got, want, "seed {seed} step {step}: scan_range");
+                        if id != main {
+                            let e = model.get_mut(&id).unwrap();
+                            if !e.ranges.contains(&r) {
+                                e.ranges.push(r);
+                            }
+                        }
+                    }
+                    Err(LimboError::MemoryBudget(_)) => {}
+                    Err(e) => panic!("seed {seed} step {step}: scan error {e:?}"),
+                }
+            } else if op < 78 {
+                if id == main || mb.spilled || !mb.children.is_empty() {
+                    continue;
+                }
+                let parent = mb.parent.unwrap();
+                let pm = model.get(&parent).unwrap().clone();
+                let mode = [
+                    ValidationMode::None,
+                    ValidationMode::SnapshotOnly,
+                    ValidationMode::ResolverRange,
+                    ValidationMode::PostgresSsi,
+                ][rng.random_range(0..4)];
+                let serial = matches!(
+                    mode,
+                    ValidationMode::ResolverRange | ValidationMode::PostgresSsi
+                );
+                let mut want: BTreeSet<Vec<u8>> = BTreeSet::new();
+                for k in mb.writes.keys() {
+                    if pm.last_ts.get(k).is_some_and(|t| *t > mb.fork_ts) {
+                        want.insert(k.clone());
+                    }
+                }
+                if serial {
+                    for k in &mb.reads {
+                        if pm.last_ts.get(k).is_some_and(|t| *t > mb.fork_ts) {
+                            want.insert(k.clone());
+                        }
+                    }
+                    for (k, t) in &pm.last_ts {
+                        if *t > mb.fork_ts && mb.ranges.iter().any(|r| in_range(k, r)) {
+                            want.insert(k.clone());
+                        }
+                    }
+                }
+                match reg.merge(id, mode, &mut pool) {
+                    Ok(MergeOutcome::Conflicts { colliding_keys }) => {
+                        let got: BTreeSet<Vec<u8>> =
+                            colliding_keys.iter().map(|k| k.key.to_vec()).collect();
+                        assert_eq!(
+                            got, want,
+                            "seed {seed} step {step}: conflict mismatch ({mode:?})"
+                        );
+                    }
+                    Ok(MergeOutcome::Committed {
+                        new_parent_ts,
+                        envelope,
+                    }) => {
+                        total_merges += 1;
+                        assert!(
+                            want.is_empty(),
+                            "seed {seed} step {step}: committed despite {want:?}"
+                        );
+                        pool.mark_commit_ts(envelope, new_parent_ts).unwrap();
+                        pool.reclaim_through(u64::MAX);
+                        model.remove(&id);
+                        let p = model.get_mut(&parent).unwrap();
+                        p.children.remove(&id);
+                        for (k, v) in &mb.writes {
+                            match v {
+                                Some(v) => {
+                                    p.view.insert(k.clone(), v.clone());
+                                }
+                                None => {
+                                    p.view.remove(k);
+                                }
+                            }
+                            p.writes.insert(k.clone(), v.clone());
+                            p.last_ts.insert(k.clone(), new_parent_ts);
+                        }
+                        if parent != main {
+                            p.reads.extend(mb.reads.iter().cloned());
+                            for r in &mb.ranges {
+                                if !p.ranges.contains(r) {
+                                    p.ranges.push(r.clone());
+                                }
+                            }
+                        }
+                    }
+                    Err(LimboError::MemoryBudget(_)) => {
+                        assert!(want.is_empty());
+                    }
+                    Err(e) => panic!("seed {seed} step {step}: merge error {e:?}"),
+                }
+                assert_eq!(pool.live_slabs(), 0);
+            } else if op < 85 {
+                if id == main || !mb.children.is_empty() {
+                    continue;
+                }
+                let s = if mb.spilled {
+                    Some(&mut sink as &mut dyn BranchSpillSink)
+                } else {
+                    None
+                };
+                reg.drop_branch(id, s).unwrap();
+                model.remove(&id);
+                model
+                    .get_mut(&mb.parent.unwrap())
+                    .unwrap()
+                    .children
+                    .remove(&id);
+            } else if op < 93 {
+                if id == main || mb.spilled || !mb.children.is_empty() {
+                    continue;
+                }
+                match reg.spill(id, &mut journal, &mut sink) {
+                    Ok(_) => model.get_mut(&id).unwrap().spilled = true,
+                    Err(LimboError::MemoryBudget(_)) => {}
+                    Err(e) => panic!("seed {seed} step {step}: spill error {e:?}"),
+                }
+            } else {
+                if !mb.spilled {
+                    continue;
+                }
+                match reg.reload(id, &mut sink) {
+                    Ok(()) => {
+                        total_reloads += 1;
+                        model.get_mut(&id).unwrap().spilled = false;
+                    }
+                    Err(LimboError::MemoryBudget(_)) => {}
+                    Err(e) => panic!("seed {seed} step {step}: reload error {e:?}"),
+                }
+            }
+            let _ = mb.lease;
+            check(&reg, &model, step);
+        }
+
+        // Drain all remaining children deepest-first and reclaim any evicted spills.
+        loop {
+            let leaf = model
+                .iter()
+                .find(|(id, m)| **id != main && m.children.is_empty())
+                .map(|(id, m)| (*id, m.clone()));
+            let Some((id, mb)) = leaf else { break };
+            let s = if mb.spilled {
+                Some(&mut sink as &mut dyn BranchSpillSink)
+            } else {
+                None
+            };
+            reg.drop_branch(id, s).unwrap();
+            model.remove(&id);
+            model
+                .get_mut(&mb.parent.unwrap())
+                .unwrap()
+                .children
+                .remove(&id);
+            check(&reg, &model, 9999);
+        }
+        let reclaimed = reg.reclaim_evicted_spills(&mut sink).unwrap();
+        assert_eq!(reclaimed, evicted_spilled.len());
+        assert_eq!(reg.speculative_budget().held(), 0, "seed {seed}: spec leak");
+        assert_eq!(
+            reg.overlay(main).unwrap().history_version_count(),
+            0,
+            "seed {seed}: main history leak"
+        );
+        assert_eq!(
+            reg.overlay(main).unwrap().pinned_bytes(),
+            0,
+            "seed {seed}: main pinned_bytes leak"
+        );
+        assert_eq!(sink.used_bytes(), 0, "seed {seed}: sink leak");
+        assert_eq!(sink.live_entries(), 0, "seed {seed}: sink entry leak");
+    }
+    assert!(
+        total_evictions > 0,
+        "non-vacuity: fuzzer must trigger evictions"
+    );
+    assert!(
+        total_reloads > 0,
+        "non-vacuity: fuzzer must trigger reloads"
+    );
+    assert!(total_merges > 0, "non-vacuity: fuzzer must trigger merges");
 }

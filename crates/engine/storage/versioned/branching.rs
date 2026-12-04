@@ -7,18 +7,19 @@
 //! child reads pull the latest ancestor version at or before each ancestor's `fork_ts` iteratively
 //! over a fixed-capacity array (`CLAUDE.md` §11).
 //!
-//! `main` and speculative child branches draw from isolated [`BranchBudget`] pools so runaway or
-//! spilled children can never stall `main` with `MemoryBudget`. Every child enforces
-//! `charged <= cap` across writes, point reads, range reads, nested merges, and reloads. Leases
-//! reclaim stale branches (Risk #4 (b)), cold leaf branches spill to a [`BranchSpillSink`] and
-//! reclaim their sink space on reload/drop/expiry (Risk #4 (c)), obsolete history versions and
-//! `main` tombstones are garbage-collected as children finish, and merges enforce write-write
-//! conflict detection across all modes plus point-read and read-range phantom validation under
-//! `ResolverRange` and `PostgresSsi`.
+//! `main_budget` charges only `main`'s descriptor and live key-value set. All speculative child
+//! overlays, child-pinned parent `history` versions, and child-retained `main` tombstones draw
+//! from `speculative_budget`. When `main` writes and `speculative_budget` cannot admit newly
+//! retained history or tombstones, the oldest-lease speculative branch(es) are evicted rather than
+//! stalling `main`. Cold leaf branches spill their overlay and parent fork-time baseline to a
+//! [`BranchSpillSink`], unpinning their parent's hot-RAM history immediately (Risk #4 (c)). Parent
+//! history versions are indexed by a single watching fork timestamp so dropping or merging a child
+//! reclaims unpinned history in O(1) amortized work.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use twox_hash::XxHash3_128;
 
@@ -40,6 +41,7 @@ const CHAIN_CAP: usize = (MAX_BRANCH_DEPTH as usize).saturating_add(1);
 const ROLE_WRITE: u32 = 1;
 const ROLE_READ: u32 = 2;
 const ROLE_READ_RANGE: u32 = 3;
+const ROLE_BASE: u32 = 4;
 
 /// Flag bits packed into the `Header::value` of a `ROLE_READ_RANGE` spill frame.
 const RANGE_FLAG_START_INCLUSIVE: u64 = 1;
@@ -47,6 +49,12 @@ const RANGE_FLAG_END_INCLUSIVE: u64 = 2;
 const RANGE_FLAG_HAS_END: u64 = 4;
 const RANGE_FLAGS_MASK: u64 =
     RANGE_FLAG_START_INCLUSIVE | RANGE_FLAG_END_INCLUSIVE | RANGE_FLAG_HAS_END;
+
+/// Monotonic identifier generator for [`MemorySpillSink`] instances (`0` is reserved/invalid).
+static NEXT_SINK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Entry in a parent's single-watch-fork GC index: `(next_ts, tree, key, written_ts)`.
+type WatchEntry = (u64, u64, Box<[u8]>, u64);
 
 fn corrupt(what: &str) -> LimboError {
     LimboError::Corrupt(format!("branching: {what}"))
@@ -86,9 +94,11 @@ fn history_key_bytes(key_len: usize) -> Result<u64> {
     u64::try_from(total).map_err(|_| overflow())
 }
 
-fn history_version_bytes(value_len: usize) -> Result<u64> {
+fn history_version_bytes(key_len: usize, value_len: usize) -> Result<u64> {
     let total = size_of::<WriteCell>()
         .checked_add(value_len)
+        .and_then(|n| n.checked_add(size_of::<WatchEntry>()))
+        .and_then(|n| n.checked_add(key_len))
         .ok_or_else(overflow)?;
     u64::try_from(total).map_err(|_| overflow())
 }
@@ -369,14 +379,24 @@ pub struct BranchOverlay {
     history: KeyMap<Vec<WriteCell>>,
     reads: KeyMap<()>,
     read_ranges: BTreeSet<BranchReadRange>,
+    /// Own live overlay bytes (on `main`: live `Some` writes; on children: writes + reads + ranges).
     bytes: u64,
+    /// Bytes retained solely for direct children (`history` + watcher entries, plus `main` tombstones
+    /// and tombstone index). Charged exclusively to `speculative_budget`, never `main_budget` or `cap`.
+    pinned_bytes: u64,
 }
 
 impl BranchOverlay {
-    /// Bytes charged for this overlay's entries.
+    /// Own live overlay bytes charged against this branch's `cap` (and `main_budget` on `main`).
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Child-pinned history and `main` tombstone bytes on this branch (charged to `speculative_budget`).
+    #[must_use]
+    pub const fn pinned_bytes(&self) -> u64 {
+        self.pinned_bytes
     }
 
     /// Number of distinct keys in this branch's latest write map.
@@ -406,23 +426,30 @@ impl BranchOverlay {
         self.read_ranges.len()
     }
 
-    /// Resolves this branch's own view of `(tree, key)` at or before `as_of`.
-    fn lookup_at(&self, tree: u64, key: &[u8], as_of: u64) -> Result<Option<Option<&[u8]>>> {
+    /// Resolves this branch's own cell for `(tree, key)` at or before `as_of`.
+    fn lookup_cell_at(&self, tree: u64, key: &[u8], as_of: u64) -> Result<Option<&WriteCell>> {
         if let Some(cell) = self.writes.get(tree, key) {
             if cell.written_ts <= as_of {
-                return Ok(Some(cell.value.as_deref()));
+                return Ok(Some(cell));
             }
             if let Some(versions) = self.history.get(tree, key) {
                 let idx = versions.partition_point(|v| v.written_ts <= as_of);
                 if let Some(prev) = idx.checked_sub(1) {
-                    let cell = versions
+                    let old = versions
                         .get(prev)
                         .ok_or_else(|| corrupt("history lookup index out of bounds"))?;
-                    return Ok(Some(cell.value.as_deref()));
+                    return Ok(Some(old));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Resolves this branch's own view of `(tree, key)` at or before `as_of`.
+    fn lookup_at(&self, tree: u64, key: &[u8], as_of: u64) -> Result<Option<Option<&[u8]>>> {
+        Ok(self
+            .lookup_cell_at(tree, key, as_of)?
+            .map(|cell| cell.value.as_deref()))
     }
 }
 
@@ -506,7 +533,13 @@ struct Branch {
     desc: BranchDescriptor,
     storage: BranchStorage,
     children: BTreeSet<BranchId>,
+    /// Active direct children grouped by `fork_ts` (drives MVCC history pinning and watcher GC).
     child_forks: BTreeMap<u64, usize>,
+    /// Spilled direct children grouped by `fork_ts` (drives `main` tombstone retention).
+    spilled_child_forks: BTreeMap<u64, usize>,
+    /// Single-watch-fork index over `overlay.history`: maps `watch_ts` (smallest active fork
+    /// timestamp in `[v_ts, next_ts)`) to entries ordered by `(next_ts, tree, key, v_ts)`.
+    history_watchers: BTreeMap<u64, BTreeSet<WatchEntry>>,
     cap: u64,
     charged: u64,
 }
@@ -568,24 +601,21 @@ impl Branch {
         self.charged = new_charged;
     }
 
-    fn add_child(&mut self, child: BranchId, fork_ts: u64) -> Result<()> {
-        self.children.insert(child);
-        let count = self.child_forks.entry(fork_ts).or_insert(0);
+    fn inc_fork(map: &mut BTreeMap<u64, usize>, fork_ts: u64) -> Result<()> {
+        let count = map.entry(fork_ts).or_insert(0);
         *count = count.checked_add(1).ok_or_else(overflow)?;
         Ok(())
     }
 
-    /// Removes `child` (forked at `fork_ts`); returns `true` if `fork_ts` no longer has any child.
-    fn remove_child(&mut self, child: BranchId, fork_ts: u64) -> Result<bool> {
-        self.children.remove(&child);
-        let Some(count) = self.child_forks.get_mut(&fork_ts) else {
+    fn dec_fork(map: &mut BTreeMap<u64, usize>, fork_ts: u64) -> Result<bool> {
+        let Some(count) = map.get_mut(&fork_ts) else {
             return Err(corrupt("child fork_ts missing from parent fork index"));
         };
         let next = count
             .checked_sub(1)
             .ok_or_else(|| corrupt("child fork_ts count underflow"))?;
         if next == 0 {
-            self.child_forks.remove(&fork_ts);
+            map.remove(&fork_ts);
             Ok(true)
         } else {
             *count = next;
@@ -593,8 +623,44 @@ impl Branch {
         }
     }
 
-    fn min_child_fork_ts(&self, exclude: Option<u64>) -> Option<u64> {
-        let mut iter = self.child_forks.iter();
+    fn add_child(&mut self, child: BranchId, fork_ts: u64) -> Result<()> {
+        self.children.insert(child);
+        Self::inc_fork(&mut self.child_forks, fork_ts)
+    }
+
+    /// Removes `child` (forked at `fork_ts`); returns `(removed_last_active, removed_last_spilled)`.
+    fn remove_child(
+        &mut self,
+        child: BranchId,
+        fork_ts: u64,
+        was_spilled: bool,
+    ) -> Result<(bool, bool)> {
+        self.children.remove(&child);
+        if was_spilled {
+            let removed = Self::dec_fork(&mut self.spilled_child_forks, fork_ts)?;
+            Ok((false, removed))
+        } else {
+            let removed = Self::dec_fork(&mut self.child_forks, fork_ts)?;
+            Ok((removed, false))
+        }
+    }
+
+    /// Moves one direct child at `fork_ts` from active to spilled; returns `true` if `fork_ts`
+    /// no longer has any active direct children.
+    fn mark_child_spilled(&mut self, fork_ts: u64) -> Result<bool> {
+        let removed_active = Self::dec_fork(&mut self.child_forks, fork_ts)?;
+        Self::inc_fork(&mut self.spilled_child_forks, fork_ts)?;
+        Ok(removed_active)
+    }
+
+    /// Moves one direct child at `fork_ts` from spilled back to active.
+    fn mark_child_reloaded(&mut self, fork_ts: u64) -> Result<()> {
+        let _ = Self::dec_fork(&mut self.spilled_child_forks, fork_ts)?;
+        Self::inc_fork(&mut self.child_forks, fork_ts)
+    }
+
+    fn min_fork_in(map: &BTreeMap<u64, usize>, exclude: Option<u64>) -> Option<u64> {
+        let mut iter = map.iter();
         match (iter.next(), exclude) {
             (None, _) => None,
             (Some((&ts, &count)), Some(ex)) if ts == ex && count <= 1 => {
@@ -604,7 +670,21 @@ impl Branch {
         }
     }
 
-    fn max_child_fork_ts(&self, exclude: Option<u64>) -> Option<u64> {
+    fn min_any_child_fork_ts(&self, exclude_active: Option<u64>) -> Option<u64> {
+        let active = Self::min_fork_in(&self.child_forks, exclude_active);
+        let spilled = self.spilled_child_forks.keys().next().copied();
+        match (active, spilled) {
+            (Some(a), Some(s)) => Some(a.min(s)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    fn min_spilled_child_fork_ts(&self, exclude: Option<u64>) -> Option<u64> {
+        Self::min_fork_in(&self.spilled_child_forks, exclude)
+    }
+
+    fn max_active_child_fork_ts(&self, exclude: Option<u64>) -> Option<u64> {
         let mut iter = self.child_forks.iter().rev();
         match (iter.next(), exclude) {
             (None, _) => None,
@@ -615,17 +695,60 @@ impl Branch {
         }
     }
 
-    fn has_child_fork_in(&self, lo: u64, hi: u64, exclude: Option<u64>) -> bool {
+    fn has_any_children(&self, exclude_active: Option<u64>) -> bool {
+        !self.spilled_child_forks.is_empty()
+            || self.max_active_child_fork_ts(exclude_active).is_some()
+    }
+
+    fn next_active_fork_after(&self, ts: u64) -> Option<u64> {
+        self.child_forks
+            .range((Bound::Excluded(ts), Bound::Unbounded))
+            .next()
+            .map(|(&next_ts, _)| next_ts)
+    }
+
+    fn first_active_fork_in(&self, lo: u64, hi: u64, exclude: Option<u64>) -> Option<u64> {
         if lo >= hi || self.child_forks.is_empty() {
-            return false;
+            return None;
         }
         for (&ts, &count) in self.child_forks.range(lo..hi) {
             match exclude {
                 Some(ex) if ts == ex && count <= 1 => continue,
-                _ => return true,
+                _ => return Some(ts),
             }
         }
-        false
+        None
+    }
+
+    fn watch_insert(&mut self, watch_ts: u64, next_ts: u64, tree: u64, key: Box<[u8]>, v_ts: u64) {
+        self.history_watchers
+            .entry(watch_ts)
+            .or_default()
+            .insert((next_ts, tree, key, v_ts));
+    }
+
+    fn watch_remove(&mut self, watch_ts: u64, next_ts: u64, tree: u64, key: &[u8], v_ts: u64) {
+        if let Some(bucket) = self.history_watchers.get_mut(&watch_ts) {
+            bucket.remove(&(next_ts, tree, Box::from(key), v_ts));
+            if bucket.is_empty() {
+                self.history_watchers.remove(&watch_ts);
+            }
+        }
+    }
+
+    /// Moves `entries` into `history_watchers[dest_watch]` using small-to-large swap so each
+    /// version relocates at most `O(log V)` times over its lifetime (O(1) when `dest` is empty).
+    fn watch_merge_into(&mut self, dest_watch: u64, mut entries: BTreeSet<WatchEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let dest = self.history_watchers.entry(dest_watch).or_default();
+        if entries.len() > dest.len() {
+            std::mem::swap(dest, &mut entries);
+        }
+        for entry in entries {
+            dest.insert(entry);
+        }
     }
 
     /// Strict per-branch cap check: `charged - release + asked <= cap` always holds.
@@ -678,90 +801,131 @@ enum KeyWriteAction {
     },
 }
 
+struct KeyWriteInput {
+    id: BranchId,
+    tree: u64,
+    key: Box<[u8]>,
+    value: Option<Box<[u8]>>,
+    ts: u64,
+}
+
 struct KeyWritePlan {
     action: KeyWriteAction,
-    release: u64,
-    add: u64,
+    /// Delta to this branch's own live bytes (`main_budget` on `main`, `cap` + `speculative_budget` on child).
+    live_release: u64,
+    live_add: u64,
+    /// Delta to child-pinned retention bytes (always `speculative_budget`, never `main_budget` or `cap`).
+    pinned_release: u64,
+    pinned_add: u64,
+}
+
+struct KeyWritePlanContext {
+    is_main: bool,
+    has_history: bool,
+    max_active_child_fork: Option<u64>,
+    min_spilled_child_fork: Option<u64>,
+    has_any_children: bool,
 }
 
 fn plan_key_write(
-    is_main: bool,
+    ctx: KeyWritePlanContext,
     key_len: usize,
     head: Option<(u64, Option<usize>)>,
-    has_history: bool,
-    max_child_fork: Option<u64>,
     new_value_len: Option<usize>,
 ) -> Result<KeyWritePlan> {
-    let has_children = max_child_fork.is_some();
-    let record_main_tombstone = is_main && new_value_len.is_none() && has_children;
-    let new_tomb_bytes = if record_main_tombstone {
-        tombstone_index_bytes(key_len)?
+    let KeyWritePlanContext {
+        is_main,
+        has_history,
+        max_active_child_fork,
+        min_spilled_child_fork,
+        has_any_children,
+    } = ctx;
+    let record_main_tombstone = is_main && new_value_len.is_none() && has_any_children;
+    let new_tomb_total = if record_main_tombstone {
+        entry_bytes::<WriteCell>(key_len, 0)?
+            .checked_add(tombstone_index_bytes(key_len)?)
+            .ok_or_else(overflow)?
     } else {
         0
     };
 
     match head {
         None => {
-            if is_main && new_value_len.is_none() && !has_children {
+            if is_main && new_value_len.is_none() && !has_any_children {
                 return Ok(KeyWritePlan {
                     action: KeyWriteAction::NoOp,
-                    release: 0,
-                    add: 0,
+                    live_release: 0,
+                    live_add: 0,
+                    pinned_release: 0,
+                    pinned_add: 0,
                 });
             }
-            let cell_bytes = entry_bytes::<WriteCell>(key_len, new_value_len.unwrap_or(0))?;
-            let add = cell_bytes
-                .checked_add(new_tomb_bytes)
-                .ok_or_else(overflow)?;
+            let (live_add, pinned_add) = if record_main_tombstone {
+                (0, new_tomb_total)
+            } else {
+                (
+                    entry_bytes::<WriteCell>(key_len, new_value_len.unwrap_or(0))?,
+                    0,
+                )
+            };
             Ok(KeyWritePlan {
                 action: KeyWriteAction::InsertNew {
                     record_main_tombstone,
                 },
-                release: 0,
-                add,
+                live_release: 0,
+                live_add,
+                pinned_release: 0,
+                pinned_add,
             })
         }
         Some((old_ts, old_vlen)) => {
             let old_was_tombstone = is_main && old_vlen.is_none();
-            let old_cell_bytes = entry_bytes::<WriteCell>(key_len, old_vlen.unwrap_or(0))?;
-            let old_tomb_bytes = if old_was_tombstone {
-                tombstone_index_bytes(key_len)?
+            let (live_release, pinned_release) = if old_was_tombstone {
+                let tomb = entry_bytes::<WriteCell>(key_len, 0)?
+                    .checked_add(tombstone_index_bytes(key_len)?)
+                    .ok_or_else(overflow)?;
+                (0, tomb)
             } else {
-                0
+                (entry_bytes::<WriteCell>(key_len, old_vlen.unwrap_or(0))?, 0)
             };
-            let release = old_cell_bytes
-                .checked_add(old_tomb_bytes)
-                .ok_or_else(overflow)?;
 
-            if is_main && new_value_len.is_none() && !has_children {
+            if is_main && new_value_len.is_none() && !has_any_children {
                 return Ok(KeyWritePlan {
                     action: KeyWriteAction::DeleteExistingMain {
                         old_was_tombstone,
                         old_ts,
                     },
-                    release,
-                    add: 0,
+                    live_release,
+                    live_add: 0,
+                    pinned_release,
+                    pinned_add: 0,
                 });
             }
 
-            let old_needed = max_child_fork.is_some_and(|m| old_ts <= m);
-            let redundant_main_none = is_main && old_vlen.is_none() && !has_history;
+            let old_needed = max_active_child_fork.is_some_and(|m| old_ts <= m);
+            let has_older_spilled = min_spilled_child_fork.is_some_and(|m| m < old_ts);
+            let redundant_main_none =
+                is_main && old_vlen.is_none() && !has_history && !has_older_spilled;
             let pin_old = old_needed && !redundant_main_none;
 
-            let new_cell_bytes = entry_bytes::<WriteCell>(key_len, new_value_len.unwrap_or(0))?;
-            let mut add = new_cell_bytes
-                .checked_add(new_tomb_bytes)
-                .ok_or_else(overflow)?;
+            let (live_add, mut pinned_add) = if record_main_tombstone {
+                (0, new_tomb_total)
+            } else {
+                (
+                    entry_bytes::<WriteCell>(key_len, new_value_len.unwrap_or(0))?,
+                    0,
+                )
+            };
 
             if pin_old {
                 let create_history_key = !has_history;
                 if create_history_key {
-                    add = add
+                    pinned_add = pinned_add
                         .checked_add(history_key_bytes(key_len)?)
                         .ok_or_else(overflow)?;
                 }
-                add = add
-                    .checked_add(history_version_bytes(old_vlen.unwrap_or(0))?)
+                pinned_add = pinned_add
+                    .checked_add(history_version_bytes(key_len, old_vlen.unwrap_or(0))?)
                     .ok_or_else(overflow)?;
                 Ok(KeyWritePlan {
                     action: KeyWriteAction::PinHeadAndReplace {
@@ -770,8 +934,10 @@ fn plan_key_write(
                         create_history_key,
                         record_main_tombstone,
                     },
-                    release,
-                    add,
+                    live_release,
+                    live_add,
+                    pinned_release,
+                    pinned_add,
                 })
             } else {
                 Ok(KeyWritePlan {
@@ -780,17 +946,35 @@ fn plan_key_write(
                         old_ts,
                         record_main_tombstone,
                     },
-                    release,
-                    add,
+                    live_release,
+                    live_add,
+                    pinned_release,
+                    pinned_add,
                 })
             }
         }
     }
 }
 
-/// Summary of how much `gc_branch` will free when an excluded child fork timestamp disappears.
+struct PlannedFrameWrite<'a> {
+    tree: u64,
+    key: &'a [u8],
+    value: Option<&'a [u8]>,
+    plan: KeyWritePlan,
+}
+
+struct FrameWritePlan<'a> {
+    plans: Vec<PlannedFrameWrite<'a>>,
+    live_release: u64,
+    live_add: u64,
+    pinned_release: u64,
+    pinned_add: u64,
+}
+
+/// Summary of how much `gc_branch` will free from `speculative_budget` when an excluded active
+/// child fork timestamp disappears.
 struct GcPlan {
-    bytes_released: u64,
+    pinned_bytes_released: u64,
     dropped_history_keys: KeyMap<()>,
     dropped_main_tombstones: KeyMap<()>,
 }
@@ -816,14 +1000,20 @@ impl ExactSizeIterator for BranchTreeIter<'_> {}
 
 /// Every branch of one store, single-owner: callers serialize through `&mut self`.
 ///
-/// `main` draws from `main_budget` and speculative child branches draw from `speculative_budget`
-/// so runaway or spilled children can never stall `main`.
+/// `main_budget` covers only `main`'s descriptor and live key-value set; speculative overlays,
+/// child-pinned parent history, and child-retained `main` tombstones draw from
+/// `speculative_budget`. If `speculative_budget` fills during a `main` write, oldest-lease
+/// speculative branches are evicted so `main` never stalls.
 pub struct BranchRegistry {
     slots: Vec<Slot>,
     free: Vec<u32>,
     main_budget: BranchBudget,
     speculative_budget: BranchBudget,
     main_tombstones: BTreeMap<u64, KeyMap<()>>,
+    /// Spill references of spilled branches evicted during `main` writes, awaiting sink reclaim.
+    evicted_spills: BTreeMap<BranchId, SpillRef>,
+    evicted_branches: u64,
+    gc_versions_inspected: u64,
     clock: u64,
     main: BranchId,
 }
@@ -846,6 +1036,9 @@ impl BranchRegistry {
                 held: 0,
             },
             main_tombstones: BTreeMap::new(),
+            evicted_spills: BTreeMap::new(),
+            evicted_branches: 0,
+            gc_versions_inspected: 0,
             clock: 0,
             main: BranchId {
                 slot: 0,
@@ -874,6 +1067,53 @@ impl BranchRegistry {
     #[must_use]
     pub const fn speculative_budget(&self) -> BranchBudget {
         self.speculative_budget
+    }
+
+    /// Total child-pinned history and `main` tombstone bytes across all live branches
+    /// (accounted inside `speculative_budget`).
+    #[must_use]
+    pub fn speculative_pinned_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.branch.as_ref())
+            .filter_map(|branch| match &branch.storage {
+                BranchStorage::Active(overlay) => Some(overlay.pinned_bytes),
+                BranchStorage::Spilled(_) => None,
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Total speculative branches evicted to keep `main` writes non-blocking under `speculative_budget`.
+    #[must_use]
+    pub const fn evicted_branches(&self) -> u64 {
+        self.evicted_branches
+    }
+
+    /// Total historical versions inspected during history GC (proves O(1) amortized drop/merge).
+    #[must_use]
+    pub const fn gc_versions_inspected(&self) -> u64 {
+        self.gc_versions_inspected
+    }
+
+    /// Reclaims all pending evicted spill entries belonging to `sink`.
+    pub fn reclaim_evicted_spills(&mut self, sink: &mut dyn BranchSpillSink) -> Result<usize> {
+        let target_sink = sink.sink_id();
+        let mut candidates = Vec::new();
+        for (&id, &at) in &self.evicted_spills {
+            if target_sink.is_none_or(|sid| sid == at.sink_id) {
+                candidates
+                    .try_reserve(1)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                candidates.push((id, at));
+            }
+        }
+        let mut reclaimed = 0usize;
+        for (id, at) in candidates {
+            sink.reclaim(at)?;
+            self.evicted_spills.remove(&id);
+            reclaimed = reclaimed.checked_add(1).ok_or_else(overflow)?;
+        }
+        Ok(reclaimed)
     }
 
     /// Combined view across `main_budget` and `speculative_budget`.
@@ -909,7 +1149,7 @@ impl BranchRegistry {
         Ok(&self.branch(id)?.desc)
     }
 
-    /// Bytes charged to `id`: its descriptor plus active overlay bytes (`<= cap`).
+    /// Bytes charged to `id`: its descriptor plus active own overlay bytes (`<= cap`).
     pub fn charged(&self, id: BranchId) -> Result<u64> {
         Ok(self.branch(id)?.charged)
     }
@@ -996,6 +1236,8 @@ impl BranchRegistry {
             storage: BranchStorage::Active(BranchOverlay::default()),
             children: BTreeSet::new(),
             child_forks: BTreeMap::new(),
+            spilled_child_forks: BTreeMap::new(),
+            history_watchers: BTreeMap::new(),
             cap: spec.overlay_budget,
             charged: bytes,
         });
@@ -1200,6 +1442,97 @@ impl BranchRegistry {
         self.commit_one(id, tree, key, None)
     }
 
+    fn plan_single_write(
+        &self,
+        id: BranchId,
+        tree: u64,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<KeyWritePlan> {
+        let branch = self.branch(id)?;
+        let overlay = branch.active_overlay()?;
+        let head = overlay
+            .writes
+            .get(tree, key)
+            .map(|c| (c.written_ts, c.value.as_deref().map(<[u8]>::len)));
+        let has_history = overlay.history.contains(tree, key);
+        plan_key_write(
+            KeyWritePlanContext {
+                is_main: branch.desc.kind.is_main(),
+                has_history,
+                max_active_child_fork: branch.max_active_child_fork_ts(None),
+                min_spilled_child_fork: branch.min_spilled_child_fork_ts(None),
+                has_any_children: branch.has_any_children(None),
+            },
+            key.len(),
+            head,
+            value.map(<[u8]>::len),
+        )
+    }
+
+    /// Evicts the oldest-lease speculative branch `(lease_expires_at, fork_ts, id)` and its
+    /// descendants deepest-first so `main` writes never stall on `speculative_budget`.
+    fn evict_oldest_speculative_branch(&mut self) -> Result<bool> {
+        let mut victim: Option<(u64, u64, BranchId)> = None;
+        for slot in &self.slots {
+            if let Some(branch) = &slot.branch {
+                if !branch.desc.kind.is_main() {
+                    let cand = (
+                        branch.desc.lease_expires_at,
+                        branch.desc.fork_ts,
+                        branch.desc.id,
+                    );
+                    if victim.is_none_or(|cur| cand < cur) {
+                        victim = Some(cand);
+                    }
+                }
+            }
+        }
+        let Some((_, _, root_victim)) = victim else {
+            return Ok(false);
+        };
+        let mut order = Vec::new();
+        for slot in &self.slots {
+            if let Some(branch) = &slot.branch {
+                if !branch.desc.kind.is_main() {
+                    order.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
+                    order.push((branch.desc.depth, branch.desc.id));
+                }
+            }
+        }
+        order.sort_unstable();
+        let mut doomed = BTreeSet::new();
+        doomed.insert(root_victim);
+        for (_, id) in &order {
+            if doomed.contains(id) {
+                continue;
+            }
+            let orphaned = self
+                .branch(*id)?
+                .desc
+                .kind
+                .parent_id()
+                .is_some_and(|parent| doomed.contains(&parent));
+            if orphaned {
+                doomed.insert(*id);
+            }
+        }
+        self.free
+            .try_reserve(doomed.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for (_, id) in order.iter().rev() {
+            if !doomed.contains(id) {
+                continue;
+            }
+            if let BranchStorage::Spilled(at) = self.branch(*id)?.storage {
+                self.evicted_spills.insert(*id, at);
+            }
+            let _ = self.release_raw(*id)?;
+            self.evicted_branches = self.evicted_branches.saturating_add(1);
+        }
+        Ok(true)
+    }
+
     fn commit_one(
         &mut self,
         id: BranchId,
@@ -1208,29 +1541,100 @@ impl BranchRegistry {
         value: Option<&[u8]>,
     ) -> Result<u64> {
         let ts = self.clock.checked_add(1).ok_or_else(overflow)?;
-        let branch = self.branch(id)?;
-        let overlay = branch.active_overlay()?;
-        let kind = branch.desc.kind;
-        let head = overlay
-            .writes
-            .get(tree, key)
-            .map(|c| (c.written_ts, c.value.as_deref().map(<[u8]>::len)));
-        let has_history = overlay.history.contains(tree, key);
-        let plan = plan_key_write(
-            kind.is_main(),
-            key.len(),
-            head,
-            has_history,
-            branch.max_child_fork_ts(None),
-            value.map(<[u8]>::len),
+        let kind = self.branch(id)?.desc.kind;
+        let mut plan = self.plan_single_write(id, tree, key, value)?;
+
+        let (charged, next_main_held, next_spec_held) = if kind.is_main() {
+            let mut charged = self.branch(id)?.admit(plan.live_release, plan.live_add)?;
+            let mut main_held =
+                self.main_budget
+                    .admit("branch_overlay", plan.live_release, plan.live_add)?;
+            let bound = self.slots.len().saturating_add(1);
+            let mut spec_held = None;
+            for _ in 0..bound {
+                match self.speculative_budget.admit(
+                    "branch_retention",
+                    plan.pinned_release,
+                    plan.pinned_add,
+                ) {
+                    Ok(held) => {
+                        spec_held = Some(held);
+                        break;
+                    }
+                    Err(LimboError::MemoryBudget(full)) => {
+                        if !self.evict_oldest_speculative_branch()? {
+                            return Err(LimboError::MemoryBudget(full));
+                        }
+                        plan = self.plan_single_write(id, tree, key, value)?;
+                        charged = self.branch(id)?.admit(plan.live_release, plan.live_add)?;
+                        main_held = self.main_budget.admit(
+                            "branch_overlay",
+                            plan.live_release,
+                            plan.live_add,
+                        )?;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            let spec_held = spec_held
+                .ok_or_else(|| corrupt("speculative eviction loop exhausted without admitting"))?;
+            (charged, main_held, spec_held)
+        } else {
+            let charged = self.branch(id)?.admit(plan.live_release, plan.live_add)?;
+            let spec_release = plan
+                .live_release
+                .checked_add(plan.pinned_release)
+                .ok_or_else(overflow)?;
+            let spec_add = plan
+                .live_add
+                .checked_add(plan.pinned_add)
+                .ok_or_else(overflow)?;
+            let spec_held =
+                self.speculative_budget
+                    .admit("branch_overlay", spec_release, spec_add)?;
+            (charged, self.main_budget.held, spec_held)
+        };
+
+        let fresh_history = match plan.action {
+            KeyWriteAction::PinHeadAndReplace {
+                create_history_key: true,
+                ..
+            } => {
+                let mut versions = Vec::new();
+                versions
+                    .try_reserve_exact(1)
+                    .map_err(|_| LimboError::OutOfMemory)?;
+                Some(versions)
+            }
+            KeyWriteAction::PinHeadAndReplace {
+                create_history_key: false,
+                ..
+            } => {
+                let overlay = self.branch_mut(id)?.active_overlay_mut()?;
+                if let Some(versions) = overlay.history.get_mut(tree, key) {
+                    versions
+                        .try_reserve(1)
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                }
+                None
+            }
+            _ => None,
+        };
+
+        self.apply_key_write(
+            KeyWriteInput {
+                id,
+                tree,
+                key: Box::from(key),
+                value: value.map(Box::from),
+                ts,
+            },
+            &plan,
+            fresh_history,
         )?;
-        let charged = branch.admit(plan.release, plan.add)?;
-        let held = self
-            .budget_for(kind)
-            .admit("branch_overlay", plan.release, plan.add)?;
-        self.apply_key_write(id, tree, Box::from(key), value.map(Box::from), ts, &plan)?;
         self.branch_mut(id)?.charged = charged;
-        self.set_budget_held(kind, held);
+        self.main_budget.held = next_main_held;
+        self.speculative_budget.held = next_spec_held;
         self.clock = ts;
         Ok(ts)
     }
@@ -1253,13 +1657,17 @@ impl BranchRegistry {
 
     fn apply_key_write(
         &mut self,
-        id: BranchId,
-        tree: u64,
-        key: Box<[u8]>,
-        value: Option<Box<[u8]>>,
-        ts: u64,
+        input: KeyWriteInput,
         plan: &KeyWritePlan,
+        mut fresh_history: Option<Vec<WriteCell>>,
     ) -> Result<()> {
+        let KeyWriteInput {
+            id,
+            tree,
+            key,
+            value,
+            ts,
+        } = input;
         match plan.action {
             KeyWriteAction::NoOp => return Ok(()),
             KeyWriteAction::DeleteExistingMain {
@@ -1273,8 +1681,12 @@ impl BranchRegistry {
                 let _ = overlay.writes.remove(tree, &key);
                 overlay.bytes = overlay
                     .bytes
-                    .checked_sub(plan.release)
+                    .checked_sub(plan.live_release)
                     .ok_or_else(|| corrupt("overlay bytes underflow on delete"))?;
+                overlay.pinned_bytes = overlay
+                    .pinned_bytes
+                    .checked_sub(plan.pinned_release)
+                    .ok_or_else(|| corrupt("pinned bytes underflow on delete"))?;
                 return Ok(());
             }
             KeyWriteAction::InsertNew {
@@ -1292,7 +1704,14 @@ impl BranchRegistry {
                         written_ts: ts,
                     },
                 );
-                overlay.bytes = overlay.bytes.checked_add(plan.add).ok_or_else(overflow)?;
+                overlay.bytes = overlay
+                    .bytes
+                    .checked_add(plan.live_add)
+                    .ok_or_else(overflow)?;
+                overlay.pinned_bytes = overlay
+                    .pinned_bytes
+                    .checked_add(plan.pinned_add)
+                    .ok_or_else(overflow)?;
                 return Ok(());
             }
             KeyWriteAction::ReplaceHead {
@@ -1306,7 +1725,21 @@ impl BranchRegistry {
                 if record_main_tombstone {
                     self.record_main_tombstone(ts, tree, &key);
                 }
-                let overlay = self.branch_mut(id)?.active_overlay_mut()?;
+                let branch = self.branch_mut(id)?;
+                let last_v_ts = branch
+                    .active_overlay()?
+                    .history
+                    .get(tree, &key)
+                    .and_then(|vs| vs.last())
+                    .map(|v| v.written_ts);
+                if let Some(v_ts) = last_v_ts {
+                    let watch_ts = branch
+                        .first_active_fork_in(v_ts, old_ts, None)
+                        .ok_or_else(|| corrupt("existing history version lacks watching fork"))?;
+                    branch.watch_remove(watch_ts, old_ts, tree, &key, v_ts);
+                    branch.watch_insert(watch_ts, ts, tree, key.clone(), v_ts);
+                }
+                let overlay = branch.active_overlay_mut()?;
                 overlay.writes.insert_boxed(
                     tree,
                     key,
@@ -1317,9 +1750,14 @@ impl BranchRegistry {
                 );
                 overlay.bytes = overlay
                     .bytes
-                    .checked_sub(plan.release)
-                    .and_then(|b| b.checked_add(plan.add))
+                    .checked_sub(plan.live_release)
+                    .and_then(|b| b.checked_add(plan.live_add))
                     .ok_or_else(|| corrupt("overlay bytes out of step on replace"))?;
+                overlay.pinned_bytes = overlay
+                    .pinned_bytes
+                    .checked_sub(plan.pinned_release)
+                    .and_then(|b| b.checked_add(plan.pinned_add))
+                    .ok_or_else(|| corrupt("pinned bytes out of step on replace"))?;
                 return Ok(());
             }
             KeyWriteAction::PinHeadAndReplace {
@@ -1328,28 +1766,17 @@ impl BranchRegistry {
                 create_history_key,
                 record_main_tombstone,
             } => {
-                let mut fresh_history = if create_history_key {
-                    let mut versions = Vec::new();
-                    versions
-                        .try_reserve_exact(1)
-                        .map_err(|_| LimboError::OutOfMemory)?;
-                    Some(versions)
-                } else {
-                    let overlay = self.branch_mut(id)?.active_overlay_mut()?;
-                    if let Some(versions) = overlay.history.get_mut(tree, &key) {
-                        versions
-                            .try_reserve(1)
-                            .map_err(|_| LimboError::OutOfMemory)?;
-                    }
-                    None
-                };
                 if old_was_tombstone {
                     self.remove_main_tombstone(old_ts, tree, &key);
                 }
                 if record_main_tombstone {
                     self.record_main_tombstone(ts, tree, &key);
                 }
-                let overlay = self.branch_mut(id)?.active_overlay_mut()?;
+                let branch = self.branch_mut(id)?;
+                let watch_ts = branch
+                    .first_active_fork_in(old_ts, ts, None)
+                    .ok_or_else(|| corrupt("pinned version has no watching active child fork"))?;
+                let overlay = branch.active_overlay_mut()?;
                 let old = overlay
                     .writes
                     .insert(
@@ -1361,9 +1788,18 @@ impl BranchRegistry {
                         },
                     )
                     .ok_or_else(|| corrupt("expected existing write cell when pinning history"))?;
-                if let Some(mut versions) = fresh_history.take() {
+                if create_history_key {
+                    let mut versions = match fresh_history.take() {
+                        Some(v) => v,
+                        None => {
+                            let mut v = Vec::new();
+                            v.try_reserve_exact(1)
+                                .map_err(|_| LimboError::OutOfMemory)?;
+                            v
+                        }
+                    };
                     versions.push(old);
-                    overlay.history.insert_boxed(tree, key, versions);
+                    overlay.history.insert_boxed(tree, key.clone(), versions);
                 } else {
                     let versions = overlay
                         .history
@@ -1373,62 +1809,95 @@ impl BranchRegistry {
                 }
                 overlay.bytes = overlay
                     .bytes
-                    .checked_sub(plan.release)
-                    .and_then(|b| b.checked_add(plan.add))
+                    .checked_sub(plan.live_release)
+                    .and_then(|b| b.checked_add(plan.live_add))
                     .ok_or_else(|| corrupt("overlay bytes out of step on pin"))?;
+                overlay.pinned_bytes = overlay
+                    .pinned_bytes
+                    .checked_sub(plan.pinned_release)
+                    .and_then(|b| b.checked_add(plan.pinned_add))
+                    .ok_or_else(|| corrupt("pinned bytes out of step on pin"))?;
+                branch.watch_insert(watch_ts, ts, tree, key, old_ts);
             }
         }
         Ok(())
     }
 
-    /// Computes exact GC savings on `id` if one child at `exclude_fork_ts` is removed.
-    fn plan_gc(&self, id: BranchId, exclude_fork_ts: Option<u64>) -> Result<GcPlan> {
+    /// Computes exact GC savings from `speculative_budget` on `id` if the last active child at
+    /// `removed_active_fork_ts` disappears, inspecting only the unpinned watcher prefix in O(1)
+    /// amortized work.
+    fn plan_gc(&self, id: BranchId, removed_active_fork_ts: u64) -> Result<GcPlan> {
         let branch = self.branch(id)?;
         let overlay = branch.active_overlay()?;
         let is_main = branch.desc.kind.is_main();
-        let mut bytes_released = 0u64;
+        let mut pinned_bytes_released = 0u64;
         let mut dropped_history_keys = KeyMap::default();
         let mut dropped_main_tombstones = KeyMap::default();
 
-        for (tree, key, versions) in overlay.history.iter() {
-            let head_ts = overlay
-                .writes
-                .get(tree, key)
-                .ok_or_else(|| corrupt("history key missing from writes"))?
-                .written_ts;
-            let mut kept_count = 0usize;
-            for (idx, version) in versions.iter().enumerate() {
-                let next_ts = idx
+        if let Some(bucket) = branch.history_watchers.get(&removed_active_fork_ts) {
+            let f_next = branch.next_active_fork_after(removed_active_fork_ts);
+            for &(next_ts, tree, ref key, v_ts) in bucket {
+                if f_next.is_some_and(|n| next_ts > n) {
+                    break;
+                }
+                let Some(versions) = overlay.history.get(tree, key) else {
+                    continue;
+                };
+                let Ok(idx) = versions.binary_search_by_key(&v_ts, |v| v.written_ts) else {
+                    continue;
+                };
+                let head_ts = overlay
+                    .writes
+                    .get(tree, key)
+                    .ok_or_else(|| corrupt("history key missing from writes"))?
+                    .written_ts;
+                let actual_next_ts = idx
                     .checked_add(1)
                     .and_then(|n| versions.get(n))
                     .map_or(head_ts, |v| v.written_ts);
-                let keep = branch.has_child_fork_in(version.written_ts, next_ts, exclude_fork_ts);
-                if keep {
-                    if kept_count == 0 && is_main && version.value.is_none() {
-                        let drop_bytes = history_version_bytes(0)?;
-                        bytes_released = bytes_released
-                            .checked_add(drop_bytes)
-                            .ok_or_else(overflow)?;
-                    } else {
-                        kept_count = kept_count.checked_add(1).ok_or_else(overflow)?;
-                    }
-                } else {
-                    let drop_bytes = history_version_bytes(value_len(version.value.as_deref()))?;
-                    bytes_released = bytes_released
-                        .checked_add(drop_bytes)
-                        .ok_or_else(overflow)?;
+                if branch
+                    .first_active_fork_in(v_ts, actual_next_ts, Some(removed_active_fork_ts))
+                    .is_some()
+                {
+                    continue;
                 }
-            }
-            if kept_count == 0 {
-                bytes_released = bytes_released
-                    .checked_add(history_key_bytes(key.len())?)
+                let v = versions
+                    .get(idx)
+                    .ok_or_else(|| corrupt("history index out of bounds"))?;
+                pinned_bytes_released = pinned_bytes_released
+                    .checked_add(history_version_bytes(
+                        key.len(),
+                        value_len(v.value.as_deref()),
+                    )?)
                     .ok_or_else(overflow)?;
-                dropped_history_keys.insert(tree, key, ());
+                let mut dropped_count = 1usize;
+                if is_main && idx == 0 {
+                    let min_spilled = branch.min_spilled_child_fork_ts(None);
+                    let mut scan = 1usize;
+                    while let Some(next_v) = versions.get(scan) {
+                        if next_v.value.is_some()
+                            || min_spilled.is_some_and(|m| m < next_v.written_ts)
+                        {
+                            break;
+                        }
+                        pinned_bytes_released = pinned_bytes_released
+                            .checked_add(history_version_bytes(key.len(), 0)?)
+                            .ok_or_else(overflow)?;
+                        dropped_count = dropped_count.checked_add(1).ok_or_else(overflow)?;
+                        scan = scan.checked_add(1).ok_or_else(overflow)?;
+                    }
+                }
+                if dropped_count >= versions.len() {
+                    pinned_bytes_released = pinned_bytes_released
+                        .checked_add(history_key_bytes(key.len())?)
+                        .ok_or_else(overflow)?;
+                    dropped_history_keys.insert(tree, key, ());
+                }
             }
         }
 
         if is_main {
-            let min_fork = branch.min_child_fork_ts(exclude_fork_ts);
+            let min_fork = branch.min_any_child_fork_ts(Some(removed_active_fork_ts));
             for (&ts, keys) in &self.main_tombstones {
                 if min_fork.is_some_and(|m| ts > m) {
                     break;
@@ -1439,7 +1908,7 @@ impl BranchRegistry {
                     if !still_has_history {
                         let cell_bytes = entry_bytes::<WriteCell>(key.len(), 0)?;
                         let idx_bytes = tombstone_index_bytes(key.len())?;
-                        bytes_released = bytes_released
+                        pinned_bytes_released = pinned_bytes_released
                             .checked_add(cell_bytes)
                             .and_then(|n| n.checked_add(idx_bytes))
                             .ok_or_else(overflow)?;
@@ -1450,105 +1919,155 @@ impl BranchRegistry {
         }
 
         Ok(GcPlan {
-            bytes_released,
+            pinned_bytes_released,
             dropped_history_keys,
             dropped_main_tombstones,
         })
     }
 
-    /// Reclaims obsolete pinned versions and `main` tombstones on `id`.
-    fn gc_branch(&mut self, id: BranchId) -> Result<()> {
+    /// Reclaims unpinned history versions (in O(1) amortized work via `history_watchers`) and
+    /// obsolete `main` tombstones, crediting `speculative_budget` and returning bytes freed.
+    fn gc_branch(&mut self, id: BranchId, removed_active_fork_ts: Option<u64>) -> Result<u64> {
         let is_main = self.branch(id)?.desc.kind.is_main();
-        let has_work = {
-            let branch = self.branch(id)?;
-            let overlay = branch.active_overlay()?;
-            !overlay.history.is_empty() || (is_main && !self.main_tombstones.is_empty())
-        };
-        if !has_work {
-            return Ok(());
-        }
-
         let mut released = 0u64;
-        {
+        let mut inspected = 0u64;
+
+        if let Some(removed_ts) = removed_active_fork_ts {
             let branch = self.branch_mut(id)?;
-            let child_forks = &branch.child_forks;
-            let BranchStorage::Active(ref mut overlay) = branch.storage else {
-                return Err(corrupt("branch with children cannot be spilled"));
-            };
-            let mut empty_trees = Vec::new();
-            for (&tree, key_map) in &mut overlay.history.trees {
-                let mut empty_keys = Vec::new();
-                for (key, versions) in key_map.iter_mut() {
-                    let head_ts = overlay
-                        .writes
-                        .get(tree, key)
-                        .ok_or_else(|| corrupt("history key missing from writes"))?
-                        .written_ts;
-                    let mut write_idx = 0usize;
-                    let total = versions.len();
-                    for read_idx in 0..total {
-                        let v_ts = versions
-                            .get(read_idx)
-                            .ok_or_else(|| corrupt("history index out of bounds"))?
+            let f_next = branch.next_active_fork_after(removed_ts);
+            if let Some(mut bucket) = branch.history_watchers.remove(&removed_ts) {
+                let alive = match f_next.and_then(|n| n.checked_add(1)) {
+                    Some(cut) => bucket.split_off(&(cut, 0, Box::new([]), 0)),
+                    None => BTreeSet::new(),
+                };
+                if let Some(dest) = f_next {
+                    branch.watch_merge_into(dest, alive);
+                }
+                for (_, tree, key, v_ts) in bucket {
+                    inspected = inspected.saturating_add(1);
+                    let (head_ts, remove_idx, actual_next_ts, prev_ts) = {
+                        let overlay = branch.active_overlay()?;
+                        let Some(versions) = overlay.history.get(tree, &key) else {
+                            continue;
+                        };
+                        let Ok(idx) = versions.binary_search_by_key(&v_ts, |v| v.written_ts) else {
+                            continue;
+                        };
+                        let head_ts = overlay
+                            .writes
+                            .get(tree, &key)
+                            .ok_or_else(|| corrupt("history key missing from writes"))?
                             .written_ts;
-                        let next_ts = read_idx
+                        let actual_next_ts = idx
                             .checked_add(1)
                             .and_then(|n| versions.get(n))
                             .map_or(head_ts, |v| v.written_ts);
-                        let needed =
-                            v_ts < next_ts && child_forks.range(v_ts..next_ts).next().is_some();
-                        let v_is_none = versions
-                            .get(read_idx)
-                            .ok_or_else(|| corrupt("history index out of bounds"))?
-                            .value
-                            .is_none();
-                        let keep = needed && !(write_idx == 0 && is_main && v_is_none);
-                        if keep {
-                            if write_idx != read_idx {
-                                versions.swap(write_idx, read_idx);
+                        let prev_ts = idx
+                            .checked_sub(1)
+                            .and_then(|p| versions.get(p))
+                            .map(|p| p.written_ts);
+                        (head_ts, idx, actual_next_ts, prev_ts)
+                    };
+                    if let Some(still_watch) =
+                        branch.first_active_fork_in(v_ts, actual_next_ts, None)
+                    {
+                        branch.watch_insert(still_watch, actual_next_ts, tree, key, v_ts);
+                        continue;
+                    }
+                    if let Some(prev_v_ts) = prev_ts {
+                        let prev_watch = branch
+                            .first_active_fork_in(prev_v_ts, v_ts, None)
+                            .ok_or_else(|| {
+                                corrupt("preceding history version lacks watching fork")
+                            })?;
+                        branch.watch_remove(prev_watch, v_ts, tree, &key, prev_v_ts);
+                        branch.watch_insert(
+                            prev_watch,
+                            actual_next_ts,
+                            tree,
+                            key.clone(),
+                            prev_v_ts,
+                        );
+                    }
+                    let removed = {
+                        let overlay = branch.active_overlay_mut()?;
+                        let versions = overlay
+                            .history
+                            .get_mut(tree, &key)
+                            .ok_or_else(|| corrupt("history key vanished during gc"))?;
+                        versions.remove(remove_idx)
+                    };
+                    released = released
+                        .checked_add(history_version_bytes(
+                            key.len(),
+                            value_len(removed.value.as_deref()),
+                        )?)
+                        .ok_or_else(overflow)?;
+
+                    if is_main && remove_idx == 0 {
+                        let min_spilled = branch.min_spilled_child_fork_ts(None);
+                        loop {
+                            let bottom_info = {
+                                let overlay = branch.active_overlay()?;
+                                let Some(versions) = overlay.history.get(tree, &key) else {
+                                    break;
+                                };
+                                match versions.first() {
+                                    Some(v)
+                                        if v.value.is_none()
+                                            && !min_spilled.is_some_and(|m| m < v.written_ts) =>
+                                    {
+                                        let next_after =
+                                            versions.get(1).map_or(head_ts, |n| n.written_ts);
+                                        Some((v.written_ts, next_after))
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            let Some((bottom_ts, bottom_next_ts)) = bottom_info else {
+                                break;
+                            };
+                            if let Some(bottom_watch) =
+                                branch.first_active_fork_in(bottom_ts, bottom_next_ts, None)
+                            {
+                                branch.watch_remove(
+                                    bottom_watch,
+                                    bottom_next_ts,
+                                    tree,
+                                    &key,
+                                    bottom_ts,
+                                );
                             }
-                            write_idx = write_idx.checked_add(1).ok_or_else(overflow)?;
-                        } else {
-                            let vlen = value_len(
-                                versions
-                                    .get(read_idx)
-                                    .ok_or_else(|| corrupt("history index out of bounds"))?
-                                    .value
-                                    .as_deref(),
-                            );
+                            let overlay = branch.active_overlay_mut()?;
+                            let versions = overlay
+                                .history
+                                .get_mut(tree, &key)
+                                .ok_or_else(|| corrupt("history key vanished during bottom gc"))?;
+                            let _ = versions.remove(0);
                             released = released
-                                .checked_add(history_version_bytes(vlen)?)
+                                .checked_add(history_version_bytes(key.len(), 0)?)
                                 .ok_or_else(overflow)?;
                         }
                     }
-                    versions.truncate(write_idx);
-                    if versions.is_empty() {
+
+                    let now_empty = branch
+                        .active_overlay()?
+                        .history
+                        .get(tree, &key)
+                        .is_some_and(Vec::is_empty);
+                    if now_empty {
+                        let overlay = branch.active_overlay_mut()?;
+                        let _ = overlay.history.remove(tree, &key);
                         released = released
                             .checked_add(history_key_bytes(key.len())?)
                             .ok_or_else(overflow)?;
-                        empty_keys
-                            .try_reserve(1)
-                            .map_err(|_| LimboError::OutOfMemory)?;
-                        empty_keys.push(key.clone());
                     }
                 }
-                for key in empty_keys {
-                    key_map.remove(&key);
-                }
-                if key_map.is_empty() {
-                    empty_trees
-                        .try_reserve(1)
-                        .map_err(|_| LimboError::OutOfMemory)?;
-                    empty_trees.push(tree);
-                }
-            }
-            for tree in empty_trees {
-                overlay.history.trees.remove(&tree);
             }
         }
 
-        if is_main {
-            let min_fork = self.branch(id)?.min_child_fork_ts(None);
+        if is_main && !self.main_tombstones.is_empty() {
+            let min_fork = self.branch(id)?.min_any_child_fork_ts(None);
             let mut reclaim_ts = Vec::new();
             for &ts in self.main_tombstones.keys() {
                 if min_fork.is_some_and(|m| ts > m) {
@@ -1577,26 +2096,86 @@ impl BranchRegistry {
             }
         }
 
+        self.gc_versions_inspected = self.gc_versions_inspected.saturating_add(inspected);
         if released > 0 {
-            let kind = self.branch(id)?.desc.kind;
-            let branch = self.branch_mut(id)?;
-            let overlay = branch.active_overlay_mut()?;
-            overlay.bytes = overlay
-                .bytes
+            let overlay = self.branch_mut(id)?.active_overlay_mut()?;
+            overlay.pinned_bytes = overlay
+                .pinned_bytes
                 .checked_sub(released)
-                .ok_or_else(|| corrupt("gc release exceeds overlay bytes"))?;
-            branch.charged = branch
-                .charged
-                .checked_sub(released)
-                .ok_or_else(|| corrupt("gc release exceeds branch charge"))?;
-            let next_held = self
-                .budget_for(kind)
+                .ok_or_else(|| corrupt("gc release exceeds pinned bytes"))?;
+            self.speculative_budget.held = self
+                .speculative_budget
                 .held
                 .checked_sub(released)
-                .ok_or_else(|| corrupt("gc release exceeds budget held"))?;
-            self.set_budget_held(kind, next_held);
+                .ok_or_else(|| corrupt("gc release exceeds speculative budget held"))?;
         }
-        Ok(())
+        Ok(released)
+    }
+
+    fn plan_frame_writes<'a>(
+        &self,
+        target: BranchId,
+        coalesced: &BTreeMap<u64, BTreeMap<&'a [u8], Option<&'a [u8]>>>,
+    ) -> Result<FrameWritePlan<'a>> {
+        let branch = self.branch(target)?;
+        let overlay = branch.active_overlay()?;
+        let is_main = branch.desc.kind.is_main();
+        let max_active = branch.max_active_child_fork_ts(None);
+        let min_spilled = branch.min_spilled_child_fork_ts(None);
+        let has_any = branch.has_any_children(None);
+
+        let mut total_live_release = 0u64;
+        let mut total_live_add = 0u64;
+        let mut total_pinned_release = 0u64;
+        let mut total_pinned_add = 0u64;
+        let mut plans = Vec::new();
+        for (&tree, keys) in coalesced {
+            for (&key, &value) in keys {
+                let head = overlay
+                    .writes
+                    .get(tree, key)
+                    .map(|c| (c.written_ts, c.value.as_deref().map(<[u8]>::len)));
+                let has_history = overlay.history.contains(tree, key);
+                let plan = plan_key_write(
+                    KeyWritePlanContext {
+                        is_main,
+                        has_history,
+                        max_active_child_fork: max_active,
+                        min_spilled_child_fork: min_spilled,
+                        has_any_children: has_any,
+                    },
+                    key.len(),
+                    head,
+                    value.map(<[u8]>::len),
+                )?;
+                total_live_release = total_live_release
+                    .checked_add(plan.live_release)
+                    .ok_or_else(overflow)?;
+                total_live_add = total_live_add
+                    .checked_add(plan.live_add)
+                    .ok_or_else(overflow)?;
+                total_pinned_release = total_pinned_release
+                    .checked_add(plan.pinned_release)
+                    .ok_or_else(overflow)?;
+                total_pinned_add = total_pinned_add
+                    .checked_add(plan.pinned_add)
+                    .ok_or_else(overflow)?;
+                plans.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
+                plans.push(PlannedFrameWrite {
+                    tree,
+                    key,
+                    value,
+                    plan,
+                });
+            }
+        }
+        Ok(FrameWritePlan {
+            plans,
+            live_release: total_live_release,
+            live_add: total_live_add,
+            pinned_release: total_pinned_release,
+            pinned_add: total_pinned_add,
+        })
     }
 
     /// Commits every `Put` and `Remove` of `frame` onto `target` atomically at one timestamp,
@@ -1609,73 +2188,120 @@ impl BranchRegistry {
         }
 
         let ts = self.clock.checked_add(1).ok_or_else(overflow)?;
-        let branch = self.branch(target)?;
-        let overlay = branch.active_overlay()?;
-        let kind = branch.desc.kind;
-        let max_fork = branch.max_child_fork_ts(None);
+        let kind = self.branch(target)?.desc.kind;
+        let mut frame_plan = self.plan_frame_writes(target, &coalesced)?;
 
-        let mut total_release = 0u64;
-        let mut total_add = 0u64;
-        let mut plans = Vec::new();
-        for (&tree, keys) in &coalesced {
-            for (&key, &value) in keys {
-                let head = overlay
-                    .writes
-                    .get(tree, key)
-                    .map(|c| (c.written_ts, c.value.as_deref().map(<[u8]>::len)));
-                let has_history = overlay.history.contains(tree, key);
-                let plan = plan_key_write(
-                    kind.is_main(),
-                    key.len(),
-                    head,
-                    has_history,
-                    max_fork,
-                    value.map(<[u8]>::len),
-                )?;
-                total_release = total_release
-                    .checked_add(plan.release)
-                    .ok_or_else(overflow)?;
-                total_add = total_add.checked_add(plan.add).ok_or_else(overflow)?;
-                plans.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
-                plans.push((tree, key, value, plan));
+        let (charged, next_main_held, next_spec_held) = if kind.is_main() {
+            let mut charged = self
+                .branch(target)?
+                .admit(frame_plan.live_release, frame_plan.live_add)?;
+            let mut main_held = self.main_budget.admit(
+                "branch_overlay",
+                frame_plan.live_release,
+                frame_plan.live_add,
+            )?;
+            let bound = self.slots.len().saturating_add(1);
+            let mut spec_held = None;
+            for _ in 0..bound {
+                match self.speculative_budget.admit(
+                    "branch_retention",
+                    frame_plan.pinned_release,
+                    frame_plan.pinned_add,
+                ) {
+                    Ok(held) => {
+                        spec_held = Some(held);
+                        break;
+                    }
+                    Err(LimboError::MemoryBudget(full)) => {
+                        if !self.evict_oldest_speculative_branch()? {
+                            return Err(LimboError::MemoryBudget(full));
+                        }
+                        frame_plan = self.plan_frame_writes(target, &coalesced)?;
+                        charged = self
+                            .branch(target)?
+                            .admit(frame_plan.live_release, frame_plan.live_add)?;
+                        main_held = self.main_budget.admit(
+                            "branch_overlay",
+                            frame_plan.live_release,
+                            frame_plan.live_add,
+                        )?;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-        }
+            let spec_held = spec_held
+                .ok_or_else(|| corrupt("speculative eviction loop exhausted without admitting"))?;
+            (charged, main_held, spec_held)
+        } else {
+            let charged = self
+                .branch(target)?
+                .admit(frame_plan.live_release, frame_plan.live_add)?;
+            let spec_rel = frame_plan
+                .live_release
+                .checked_add(frame_plan.pinned_release)
+                .ok_or_else(overflow)?;
+            let spec_add = frame_plan
+                .live_add
+                .checked_add(frame_plan.pinned_add)
+                .ok_or_else(overflow)?;
+            let spec_held = self
+                .speculative_budget
+                .admit("branch_overlay", spec_rel, spec_add)?;
+            (charged, self.main_budget.held, spec_held)
+        };
 
-        let charged = branch.admit(total_release, total_add)?;
-        let held = self
-            .budget_for(kind)
-            .admit("branch_overlay", total_release, total_add)?;
+        let plans = frame_plan.plans;
 
-        // Pre-reserve any history Vec growth before mutating state.
+        // Pre-reserve all existing and fresh history Vecs before mutating state.
+        let mut fresh_vecs = Vec::new();
+        fresh_vecs
+            .try_reserve_exact(plans.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
         {
             let overlay = self.branch_mut(target)?.active_overlay_mut()?;
-            for (tree, key, _, plan) in &plans {
-                if let KeyWriteAction::PinHeadAndReplace {
-                    create_history_key: false,
-                    ..
-                } = plan.action
-                {
-                    if let Some(versions) = overlay.history.get_mut(*tree, key) {
-                        versions
-                            .try_reserve(1)
+            for item in &plans {
+                match item.plan.action {
+                    KeyWriteAction::PinHeadAndReplace {
+                        create_history_key: true,
+                        ..
+                    } => {
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(1)
                             .map_err(|_| LimboError::OutOfMemory)?;
+                        fresh_vecs.push(Some(v));
                     }
+                    KeyWriteAction::PinHeadAndReplace {
+                        create_history_key: false,
+                        ..
+                    } => {
+                        if let Some(versions) = overlay.history.get_mut(item.tree, item.key) {
+                            versions
+                                .try_reserve(1)
+                                .map_err(|_| LimboError::OutOfMemory)?;
+                        }
+                        fresh_vecs.push(None);
+                    }
+                    _ => fresh_vecs.push(None),
                 }
             }
         }
 
-        for (tree, key, value, plan) in plans {
+        for (item, fresh) in plans.into_iter().zip(fresh_vecs) {
             self.apply_key_write(
-                target,
-                tree,
-                Box::from(key),
-                value.map(Box::from),
-                ts,
-                &plan,
+                KeyWriteInput {
+                    id: target,
+                    tree: item.tree,
+                    key: Box::from(item.key),
+                    value: item.value.map(Box::from),
+                    ts,
+                },
+                &item.plan,
+                fresh,
             )?;
         }
         self.branch_mut(target)?.charged = charged;
-        self.set_budget_held(kind, held);
+        self.main_budget.held = next_main_held;
+        self.speculative_budget.held = next_spec_held;
         self.clock = ts;
         Ok(ts)
     }
@@ -1757,7 +2383,7 @@ impl BranchRegistry {
         }
 
         // Pre-validate clock, GC savings, net parent write delta, nested read/range propagation,
-        // and slot free-list reservation BEFORE calling `pool.encode(...)`.
+        // and slot/history reservations BEFORE calling `pool.encode(...)`.
         let ts = self.clock.checked_add(1).ok_or_else(overflow)?;
 
         let removes_fork_ts = parent
@@ -1765,19 +2391,24 @@ impl BranchRegistry {
             .get(&fork_ts)
             .is_some_and(|&count| count <= 1);
         let gc_plan = if removes_fork_ts {
-            self.plan_gc(parent_id, Some(fork_ts))?
+            self.plan_gc(parent_id, fork_ts)?
         } else {
             GcPlan {
-                bytes_released: 0,
+                pinned_bytes_released: 0,
                 dropped_history_keys: KeyMap::default(),
                 dropped_main_tombstones: KeyMap::default(),
             }
         };
-        let remaining_max_fork = parent.max_child_fork_ts(Some(fork_ts));
+        let remaining_max_active = parent.max_active_child_fork_ts(Some(fork_ts));
+        let remaining_min_spilled = parent.min_spilled_child_fork_ts(None);
+        let remaining_has_any = parent.has_any_children(Some(fork_ts));
 
-        let mut write_release = 0u64;
-        let mut write_add = 0u64;
+        let mut write_live_release = 0u64;
+        let mut write_live_add = 0u64;
+        let mut write_pinned_release = 0u64;
+        let mut write_pinned_add = 0u64;
         let mut pin_existing_history = Vec::new();
+        let mut fresh_history_count = 0usize;
         for (tree, key, cell) in branch_overlay.writes.iter() {
             let head = if gc_plan.dropped_main_tombstones.contains(tree, key) {
                 None
@@ -1790,26 +2421,47 @@ impl BranchRegistry {
             let has_history = parent_overlay.history.contains(tree, key)
                 && !gc_plan.dropped_history_keys.contains(tree, key);
             let plan = plan_key_write(
-                parent_kind.is_main(),
+                KeyWritePlanContext {
+                    is_main: parent_kind.is_main(),
+                    has_history,
+                    max_active_child_fork: remaining_max_active,
+                    min_spilled_child_fork: remaining_min_spilled,
+                    has_any_children: remaining_has_any,
+                },
                 key.len(),
                 head,
-                has_history,
-                remaining_max_fork,
                 cell.value.as_deref().map(<[u8]>::len),
             )?;
-            write_release = write_release
-                .checked_add(plan.release)
+            write_live_release = write_live_release
+                .checked_add(plan.live_release)
                 .ok_or_else(overflow)?;
-            write_add = write_add.checked_add(plan.add).ok_or_else(overflow)?;
-            if let KeyWriteAction::PinHeadAndReplace {
-                create_history_key: false,
-                ..
-            } = plan.action
-            {
-                pin_existing_history
-                    .try_reserve(1)
-                    .map_err(|_| LimboError::OutOfMemory)?;
-                pin_existing_history.push((tree, Box::from(key)));
+            write_live_add = write_live_add
+                .checked_add(plan.live_add)
+                .ok_or_else(overflow)?;
+            write_pinned_release = write_pinned_release
+                .checked_add(plan.pinned_release)
+                .ok_or_else(overflow)?;
+            write_pinned_add = write_pinned_add
+                .checked_add(plan.pinned_add)
+                .ok_or_else(overflow)?;
+            match plan.action {
+                KeyWriteAction::PinHeadAndReplace {
+                    create_history_key: false,
+                    ..
+                } => {
+                    pin_existing_history
+                        .try_reserve(1)
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                    pin_existing_history.push((tree, Box::from(key)));
+                }
+                KeyWriteAction::PinHeadAndReplace {
+                    create_history_key: true,
+                    ..
+                } => {
+                    fresh_history_count =
+                        fresh_history_count.checked_add(1).ok_or_else(overflow)?;
+                }
+                _ => {}
             }
         }
 
@@ -1831,30 +2483,42 @@ impl BranchRegistry {
             }
         }
 
-        let parent_total_release = gc_plan
-            .bytes_released
-            .checked_add(write_release)
-            .ok_or_else(overflow)?;
-        let parent_total_add = write_add
+        let parent_live_release = write_live_release;
+        let parent_live_add = write_live_add
             .checked_add(propagated_read_bytes)
             .ok_or_else(overflow)?;
-        let next_parent_charged = parent.admit(parent_total_release, parent_total_add)?;
+        let next_parent_charged = parent.admit(parent_live_release, parent_live_add)?;
 
         let branch_charged = branch.charged;
-        let next_budget_held = match parent_kind {
+        let (next_main_held, next_spec_held) = match parent_kind {
             BranchKind::Main => {
-                self.main_budget
-                    .admit("branch_merge", parent_total_release, parent_total_add)?
+                let main_held =
+                    self.main_budget
+                        .admit("branch_merge", parent_live_release, parent_live_add)?;
+                let spec_release = branch_charged
+                    .checked_add(gc_plan.pinned_bytes_released)
+                    .and_then(|n| n.checked_add(write_pinned_release))
+                    .ok_or_else(overflow)?;
+                let spec_held = self.speculative_budget.admit(
+                    "branch_merge",
+                    spec_release,
+                    write_pinned_add,
+                )?;
+                (main_held, spec_held)
             }
             BranchKind::Child(_) => {
-                let total_spec_release = branch_charged
-                    .checked_add(parent_total_release)
+                let spec_release = branch_charged
+                    .checked_add(gc_plan.pinned_bytes_released)
+                    .and_then(|n| n.checked_add(parent_live_release))
+                    .and_then(|n| n.checked_add(write_pinned_release))
                     .ok_or_else(overflow)?;
-                self.speculative_budget.admit(
-                    "branch_merge",
-                    total_spec_release,
-                    parent_total_add,
-                )?
+                let spec_add = parent_live_add
+                    .checked_add(write_pinned_add)
+                    .ok_or_else(overflow)?;
+                let spec_held =
+                    self.speculative_budget
+                        .admit("branch_merge", spec_release, spec_add)?;
+                (self.main_budget.held, spec_held)
             }
         };
 
@@ -1869,6 +2533,16 @@ impl BranchRegistry {
                     .map_err(|_| LimboError::OutOfMemory)?;
             }
         }
+        let mut fresh_history_pool = Vec::new();
+        fresh_history_pool
+            .try_reserve_exact(fresh_history_count)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for _ in 0..fresh_history_count {
+            let mut v = Vec::new();
+            v.try_reserve_exact(1)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            fresh_history_pool.push(v);
+        }
 
         let envelope = {
             let branch_overlay = self.branch(id)?.active_overlay()?;
@@ -1881,14 +2555,14 @@ impl BranchRegistry {
             pool.encode(id.as_u64(), fork_ts, &ops)?
         };
 
-        let released_branch = self.release_raw(id)?;
+        let (released_branch, _) = self.release_raw(id)?;
         let BranchStorage::Active(child_overlay) = released_branch.storage else {
             return Err(corrupt("active branch turned spilled during merge"));
         };
 
         for (tree, keys) in child_overlay.writes.trees {
             for (key, cell) in keys {
-                let (head, has_history, max_fork) = {
+                let (head, has_history, max_active, min_spilled, has_any) = {
                     let parent = self.branch(parent_id)?;
                     let po = parent.active_overlay()?;
                     (
@@ -1896,18 +2570,41 @@ impl BranchRegistry {
                             .get(tree, &key)
                             .map(|c| (c.written_ts, c.value.as_deref().map(<[u8]>::len))),
                         po.history.contains(tree, &key),
-                        parent.max_child_fork_ts(None),
+                        parent.max_active_child_fork_ts(None),
+                        parent.min_spilled_child_fork_ts(None),
+                        parent.has_any_children(None),
                     )
                 };
                 let plan = plan_key_write(
-                    parent_kind.is_main(),
+                    KeyWritePlanContext {
+                        is_main: parent_kind.is_main(),
+                        has_history,
+                        max_active_child_fork: max_active,
+                        min_spilled_child_fork: min_spilled,
+                        has_any_children: has_any,
+                    },
                     key.len(),
                     head,
-                    has_history,
-                    max_fork,
                     cell.value.as_deref().map(<[u8]>::len),
                 )?;
-                self.apply_key_write(parent_id, tree, key, cell.value, ts, &plan)?;
+                let fresh = match plan.action {
+                    KeyWriteAction::PinHeadAndReplace {
+                        create_history_key: true,
+                        ..
+                    } => fresh_history_pool.pop(),
+                    _ => None,
+                };
+                self.apply_key_write(
+                    KeyWriteInput {
+                        id: parent_id,
+                        tree,
+                        key,
+                        value: cell.value,
+                        ts,
+                    },
+                    &plan,
+                    fresh,
+                )?;
             }
         }
 
@@ -1938,7 +2635,8 @@ impl BranchRegistry {
         }
 
         self.branch_mut(parent_id)?.charged = next_parent_charged;
-        self.set_budget_held(parent_kind, next_budget_held);
+        self.main_budget.held = next_main_held;
+        self.speculative_budget.held = next_spec_held;
         self.clock = ts;
         Ok(MergeOutcome::Committed {
             new_parent_ts: ts,
@@ -1946,36 +2644,55 @@ impl BranchRegistry {
         })
     }
 
-    /// Drops `id`, reclaiming its spill entry in `sink` if spilled and freeing all charged bytes.
-    /// Dropping a spilled branch without passing `Some(sink)` fails closed before mutating state.
+    /// Drops `id`, reclaiming its spill entry in `sink` if spilled (or previously evicted while
+    /// spilled) and freeing all speculative bytes (branch charge plus unpinned parent history /
+    /// tombstones). Dropping a spilled branch without passing `Some(sink)` fails closed before
+    /// mutating state.
     pub fn drop_branch(
         &mut self,
         id: BranchId,
         sink: Option<&mut dyn BranchSpillSink>,
     ) -> Result<u64> {
-        let branch = self.branch(id)?;
-        if branch.desc.kind.is_main() {
-            return Err(refuse("main cannot be dropped".into()));
-        }
-        branch.ensure_leaf()?;
-        let spill = match branch.storage {
-            BranchStorage::Active(_) => None,
-            BranchStorage::Spilled(at) => Some(at),
-        };
-        if let Some(at) = spill {
+        if let Some(&at) = self.evicted_spills.get(&id) {
             let sink = sink.ok_or_else(|| {
                 refuse(format!(
-                    "spilled branch {} requires its spill sink to drop and reclaim storage",
-                    branch.desc.name
+                    "evicted spilled branch {id:?} requires its spill sink to reclaim storage"
+                ))
+            })?;
+            sink.reclaim(at)?;
+            self.evicted_spills.remove(&id);
+            return Ok(0);
+        }
+        let spill = {
+            let branch = self.branch(id)?;
+            if branch.desc.kind.is_main() {
+                return Err(refuse("main cannot be dropped".into()));
+            }
+            branch.ensure_leaf()?;
+            match branch.storage {
+                BranchStorage::Active(_) => None,
+                BranchStorage::Spilled(at) => Some((at, branch.desc.name.clone())),
+            }
+        };
+        self.free
+            .try_reserve(1)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        if let Some((at, name)) = spill {
+            let sink = sink.ok_or_else(|| {
+                refuse(format!(
+                    "spilled branch {name} requires its spill sink to drop and reclaim storage"
                 ))
             })?;
             sink.reclaim(at)?;
         }
-        let released = self.release_raw(id)?;
-        Ok(released.charged)
+        let (released, gc_released) = self.release_raw(id)?;
+        released
+            .charged
+            .checked_add(gc_released)
+            .ok_or_else(overflow)
     }
 
-    fn release_raw(&mut self, id: BranchId) -> Result<Branch> {
+    fn release_raw(&mut self, id: BranchId) -> Result<(Branch, u64)> {
         self.free
             .try_reserve(1)
             .map_err(|_| LimboError::OutOfMemory)?;
@@ -1993,6 +2710,7 @@ impl BranchRegistry {
             self.free.push(id.slot);
         }
         let kind = branch.desc.kind;
+        let was_spilled = matches!(branch.storage, BranchStorage::Spilled(_));
         let next_held = self
             .budget_for(kind)
             .held
@@ -2000,15 +2718,21 @@ impl BranchRegistry {
             .ok_or_else(|| corrupt("branch charge exceeds the bytes held"))?;
         self.set_budget_held(kind, next_held);
 
+        let mut gc_released = 0u64;
         if let BranchKind::Child(parent_id) = kind {
-            let removed_last_at_ts = self
-                .branch_mut(parent_id)?
-                .remove_child(id, branch.desc.fork_ts)?;
-            if removed_last_at_ts {
-                self.gc_branch(parent_id)?;
+            let (removed_active, removed_spilled) =
+                self.branch_mut(parent_id)?
+                    .remove_child(id, branch.desc.fork_ts, was_spilled)?;
+            if removed_active || removed_spilled {
+                let removed_active_ts = if removed_active {
+                    Some(branch.desc.fork_ts)
+                } else {
+                    None
+                };
+                gc_released = self.gc_branch(parent_id, removed_active_ts)?;
             }
         }
-        Ok(branch)
+        Ok((branch, gc_released))
     }
 
     /// Extends `id`'s lease to `lease_expires_at`.
@@ -2022,7 +2746,8 @@ impl BranchRegistry {
     }
 
     /// Drops every branch whose lease ended at or before `now` together with its descendants.
-    /// If any expiring branch is spilled and `sink` is `None`, fails closed before dropping any.
+    /// If any expiring branch is spilled and `sink` is `None` or belongs to a different sink,
+    /// fails closed before dropping any branch.
     pub fn expire_stale_branches(
         &mut self,
         now: u64,
@@ -2050,15 +2775,29 @@ impl BranchRegistry {
                 doomed.insert(*id);
             }
         }
-        if sink.is_none() {
-            for id in &doomed {
-                if matches!(self.branch(*id)?.storage, BranchStorage::Spilled(_)) {
-                    return Err(refuse(
-                        "expiring spilled branches require their spill sink for reclamation".into(),
-                    ));
+        for id in &doomed {
+            if let BranchStorage::Spilled(at) = self.branch(*id)?.storage {
+                match sink.as_deref() {
+                    None => {
+                        return Err(refuse(
+                            "expiring spilled branches require their spill sink for reclamation"
+                                .into(),
+                        ));
+                    }
+                    Some(s) => {
+                        if s.sink_id().is_some_and(|sid| sid != at.sink_id) {
+                            return Err(corrupt(
+                                "cannot reclaim spill reference belonging to a different sink",
+                            ));
+                        }
+                    }
                 }
             }
         }
+        self.free
+            .try_reserve(doomed.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+
         let mut report = ExpiryReport::default();
         for (_, id) in order.iter().rev() {
             if !doomed.contains(id) {
@@ -2078,65 +2817,107 @@ impl BranchRegistry {
                     .checked_add(1)
                     .ok_or_else(overflow)?;
             }
-            let released = self.release_raw(*id)?;
+            let (released, gc_released) = self.release_raw(*id)?;
             report.expired = report.expired.checked_add(1).ok_or_else(overflow)?;
             report.bytes_released = report
                 .bytes_released
                 .checked_add(released.charged)
+                .and_then(|n| n.checked_add(gc_released))
                 .ok_or_else(overflow)?;
+        }
+        if let Some(s) = sink {
+            if !self.evicted_spills.is_empty() {
+                let extra = self.reclaim_evicted_spills(s)?;
+                report.spills_reclaimed = report
+                    .spills_reclaimed
+                    .checked_add(extra)
+                    .ok_or_else(overflow)?;
+            }
         }
         Ok(report)
     }
 
-    /// Moves `id`'s active overlay to `sink` and frees its overlay bytes from `speculative_budget`.
+    /// Moves `id`'s active overlay and its parent's fork-time baseline snapshot into `sink`,
+    /// unpins `id` from its parent's hot-RAM history immediately (Risk #4 (c)), and returns total
+    /// speculative RAM bytes freed (overlay plus any newly unpinned parent history).
     pub fn spill(
         &mut self,
         id: BranchId,
         journal: &mut BranchJournal,
         sink: &mut dyn BranchSpillSink,
     ) -> Result<u64> {
-        let branch = self.branch(id)?;
-        if branch.desc.kind.is_main() {
-            return Err(refuse("main cannot be spilled".into()));
-        }
-        let overlay = branch.active_overlay()?;
-        branch.ensure_leaf()?;
+        let (parent_id, fork_ts) = {
+            let branch = self.branch(id)?;
+            let BranchKind::Child(parent_id) = branch.desc.kind else {
+                return Err(refuse("main cannot be spilled".into()));
+            };
+            let _ = branch.active_overlay()?;
+            branch.ensure_leaf()?;
+            (parent_id, branch.desc.fork_ts)
+        };
         let mut payload = Vec::new();
-        for (tree, key, cell) in overlay.writes.iter() {
-            let ops = [role(ROLE_WRITE, 0), op_of(tree, key, cell.value.as_deref())];
-            journal.encode_into(id, cell.written_ts, &ops, &mut payload)?;
-        }
-        for (tree, key, ()) in overlay.reads.iter() {
-            let ops = [role(ROLE_READ, 0), EnvelopeOp::Remove { tree, key }];
-            journal.encode_into(id, 0, &ops, &mut payload)?;
-        }
-        for range in &overlay.read_ranges {
-            let mut flags = 0u64;
-            if range.start_inclusive {
-                flags |= RANGE_FLAG_START_INCLUSIVE;
+        {
+            let overlay = self.branch(id)?.active_overlay()?;
+            for (tree, key, cell) in overlay.writes.iter() {
+                let ops = [role(ROLE_WRITE, 0), op_of(tree, key, cell.value.as_deref())];
+                journal.encode_into(id, cell.written_ts, &ops, &mut payload)?;
             }
-            if range.end_inclusive {
-                flags |= RANGE_FLAG_END_INCLUSIVE;
+            for (tree, key, ()) in overlay.reads.iter() {
+                let ops = [role(ROLE_READ, 0), EnvelopeOp::Remove { tree, key }];
+                journal.encode_into(id, 0, &ops, &mut payload)?;
             }
-            let bound_op = match range.end.as_deref() {
-                Some(end) => {
-                    flags |= RANGE_FLAG_HAS_END;
-                    EnvelopeOp::Put {
+            for range in &overlay.read_ranges {
+                let mut flags = 0u64;
+                if range.start_inclusive {
+                    flags |= RANGE_FLAG_START_INCLUSIVE;
+                }
+                if range.end_inclusive {
+                    flags |= RANGE_FLAG_END_INCLUSIVE;
+                }
+                let bound_op = match range.end.as_deref() {
+                    Some(end) => {
+                        flags |= RANGE_FLAG_HAS_END;
+                        EnvelopeOp::Put {
+                            tree: range.tree,
+                            key: &range.start,
+                            value: end,
+                        }
+                    }
+                    None => EnvelopeOp::Remove {
                         tree: range.tree,
                         key: &range.start,
-                        value: end,
+                    },
+                };
+                let ops = [role(ROLE_READ_RANGE, flags), bound_op];
+                journal.encode_into(id, 0, &ops, &mut payload)?;
+            }
+        }
+        {
+            let parent = self.branch(parent_id)?;
+            let parent_overlay = parent.active_overlay()?;
+            let parent_is_main = parent.desc.kind.is_main();
+            let min_any_fork = parent.min_any_child_fork_ts(None);
+            for (tree, key, _) in parent_overlay.writes.iter() {
+                let Some(cell) = parent_overlay.lookup_cell_at(tree, key, fork_ts)? else {
+                    continue;
+                };
+                if parent_is_main && cell.value.is_none() {
+                    let has_older_hist = parent_overlay
+                        .history
+                        .get(tree, key)
+                        .and_then(|vs| vs.first())
+                        .is_some_and(|v| v.written_ts < cell.written_ts);
+                    let has_older_sibling = min_any_fork.is_some_and(|m| m < cell.written_ts);
+                    if !has_older_hist && !has_older_sibling {
+                        continue;
                     }
                 }
-                None => EnvelopeOp::Remove {
-                    tree: range.tree,
-                    key: &range.start,
-                },
-            };
-            let ops = [role(ROLE_READ_RANGE, flags), bound_op];
-            journal.encode_into(id, 0, &ops, &mut payload)?;
+                let ops = [role(ROLE_BASE, 0), op_of(tree, key, cell.value.as_deref())];
+                journal.encode_into(id, cell.written_ts, &ops, &mut payload)?;
+            }
         }
         let at = sink.append(&payload)?;
-        let (released, next_charged, next_held) = {
+        let (overlay_released, next_charged, next_held) = {
             let branch = self.branch(id)?;
             let released = branch.active_overlay()?.bytes;
             let next_charged = branch
@@ -2152,26 +2933,42 @@ impl BranchRegistry {
         };
         self.branch_mut(id)?.transition_to_spilled(at, next_charged);
         self.speculative_budget.held = next_held;
-        Ok(released)
+
+        let removed_active = self.branch_mut(parent_id)?.mark_child_spilled(fork_ts)?;
+        let gc_released = if removed_active {
+            self.gc_branch(parent_id, Some(fork_ts))?
+        } else {
+            0
+        };
+        overlay_released
+            .checked_add(gc_released)
+            .ok_or_else(overflow)
     }
 
-    /// Reads and validates `id`'s spilled overlay back from `sink`, enforcing `id`'s `cap`,
-    /// `speculative_budget`, frame `txn_id`, role/op validity, and key uniqueness. On success,
-    /// reclaims `at` in `sink`. On any refusal or corruption, leaves branch, budgets, and sink
-    /// unchanged.
+    /// Reads and validates `id`'s spilled overlay and parent baseline back from `sink`, enforcing
+    /// `id`'s `cap`, `speculative_budget`, frame `txn_id`, role/op validity, and key uniqueness.
+    /// On success, restores any parent history versions overwritten while `id` was spilled and
+    /// reclaims `at` in `sink`. On any refusal or corruption, leaves branch, parent, budgets, and
+    /// sink unchanged.
     pub fn reload(&mut self, id: BranchId, sink: &mut dyn BranchSpillSink) -> Result<()> {
-        let branch = self.branch(id)?;
-        let at = branch.spilled_ref()?;
-        let fork_ts = branch.desc.fork_ts;
-        let expected_txn_id = id.as_u64();
+        let (at, fork_ts, expected_txn_id, parent_id) = {
+            let branch = self.branch(id)?;
+            let at = branch.spilled_ref()?;
+            let BranchKind::Child(parent_id) = branch.desc.kind else {
+                return Err(corrupt("main cannot be spilled"));
+            };
+            (at, branch.desc.fork_ts, id.as_u64(), parent_id)
+        };
 
-        let overlay = {
+        let (overlay, base_entries) = {
             let bytes = sink.read(at)?;
             let recovered = recover_frames(bytes)?;
             if recovered.valid_len != bytes.len() {
                 return Err(corrupt("spilled branch payload is torn"));
             }
             let mut overlay = BranchOverlay::default();
+            let mut base_seen = KeyMap::<()>::default();
+            let mut base_entries = Vec::new();
             for frame in &recovered.frames {
                 if frame.txn_id() != expected_txn_id {
                     return Err(corrupt("spill frame txn_id does not match branch"));
@@ -2265,18 +3062,300 @@ impl BranchRegistry {
                         overlay.read_ranges.insert(range);
                         added
                     }
+                    ROLE_BASE => {
+                        if header_value != 0 {
+                            return Err(corrupt("base spill frame has nonzero role value"));
+                        }
+                        let base_ts = frame.snap_ts();
+                        if base_ts == 0 || base_ts > fork_ts {
+                            return Err(corrupt("base spill frame has invalid written_ts"));
+                        }
+                        let (tree, key, value) = write_of(entry_op)?;
+                        if base_seen.contains(tree, key) {
+                            return Err(corrupt("duplicate base key in spill payload"));
+                        }
+                        base_seen.insert(tree, key, ());
+                        base_entries
+                            .try_reserve(1)
+                            .map_err(|_| LimboError::OutOfMemory)?;
+                        base_entries.push((tree, Box::from(key), base_ts, value.map(Box::from)));
+                        0
+                    }
                     _ => return Err(corrupt("spill frame has an unknown role")),
                 };
                 overlay.bytes = overlay.bytes.checked_add(added).ok_or_else(overflow)?;
             }
-            overlay
+            (overlay, base_entries)
         };
 
-        let charged = branch.admit(0, overlay.bytes)?;
+        enum RestoreAction {
+            RewatchExisting {
+                tree: u64,
+                key: Box<[u8]>,
+                base_ts: u64,
+            },
+            InsertIntoExisting {
+                tree: u64,
+                key: Box<[u8]>,
+                base_ts: u64,
+                base_val: Option<Box<[u8]>>,
+            },
+            CreateHistory {
+                tree: u64,
+                key: Box<[u8]>,
+                base_ts: u64,
+                base_val: Option<Box<[u8]>>,
+                fresh_vec: Vec<WriteCell>,
+            },
+        }
+
+        let mut restore_actions = Vec::new();
+        let mut restore_pinned_bytes = 0u64;
+        {
+            let parent = self.branch(parent_id)?;
+            let parent_overlay = parent.active_overlay()?;
+            let parent_is_main = parent.desc.kind.is_main();
+            let remaining_min_spilled = parent.min_spilled_child_fork_ts(Some(fork_ts));
+            for (tree, key, base_ts, base_val) in base_entries {
+                let Some(head) = parent_overlay.writes.get(tree, &key) else {
+                    if parent_is_main && base_val.is_none() {
+                        continue;
+                    }
+                    return Err(corrupt("spilled base key missing from parent writes"));
+                };
+                if head.written_ts <= fork_ts {
+                    if head.written_ts != base_ts || head.value != base_val {
+                        return Err(corrupt("spilled base entry disagrees with parent head"));
+                    }
+                    continue;
+                }
+                let keep_bottom_none = remaining_min_spilled.is_some_and(|m| m < base_ts);
+                match parent_overlay.history.get(tree, &key) {
+                    Some(versions) => match versions
+                        .binary_search_by_key(&base_ts, |v| v.written_ts)
+                    {
+                        Ok(idx) => {
+                            if !versions.get(idx).is_some_and(|v| v.value == base_val) {
+                                return Err(corrupt(
+                                    "spilled base entry disagrees with parent history",
+                                ));
+                            }
+                            restore_actions
+                                .try_reserve(1)
+                                .map_err(|_| LimboError::OutOfMemory)?;
+                            restore_actions.push(RestoreAction::RewatchExisting {
+                                tree,
+                                key,
+                                base_ts,
+                            });
+                        }
+                        Err(idx) => {
+                            if parent_is_main && base_val.is_none() && idx == 0 && !keep_bottom_none
+                            {
+                                continue;
+                            }
+                            restore_pinned_bytes = restore_pinned_bytes
+                                .checked_add(history_version_bytes(
+                                    key.len(),
+                                    value_len(base_val.as_deref()),
+                                )?)
+                                .ok_or_else(overflow)?;
+                            restore_actions
+                                .try_reserve(1)
+                                .map_err(|_| LimboError::OutOfMemory)?;
+                            restore_actions.push(RestoreAction::InsertIntoExisting {
+                                tree,
+                                key,
+                                base_ts,
+                                base_val,
+                            });
+                        }
+                    },
+                    None => {
+                        if parent_is_main && base_val.is_none() && !keep_bottom_none {
+                            continue;
+                        }
+                        let key_bytes = history_key_bytes(key.len())?;
+                        let ver_bytes =
+                            history_version_bytes(key.len(), value_len(base_val.as_deref()))?;
+                        restore_pinned_bytes = restore_pinned_bytes
+                            .checked_add(key_bytes)
+                            .and_then(|n| n.checked_add(ver_bytes))
+                            .ok_or_else(overflow)?;
+                        let mut fresh_vec = Vec::new();
+                        fresh_vec
+                            .try_reserve_exact(1)
+                            .map_err(|_| LimboError::OutOfMemory)?;
+                        restore_actions
+                            .try_reserve(1)
+                            .map_err(|_| LimboError::OutOfMemory)?;
+                        restore_actions.push(RestoreAction::CreateHistory {
+                            tree,
+                            key,
+                            base_ts,
+                            base_val,
+                            fresh_vec,
+                        });
+                    }
+                }
+            }
+        }
+
+        let charged = self.branch(id)?.admit(0, overlay.bytes)?;
+        let total_spec_add = overlay
+            .bytes
+            .checked_add(restore_pinned_bytes)
+            .ok_or_else(overflow)?;
         let held = self
             .speculative_budget
-            .admit("branch_reload", 0, overlay.bytes)?;
+            .admit("branch_reload", 0, total_spec_add)?;
+
+        // Pre-reserve existing parent history Vec growth before reclaiming from sink.
+        {
+            let parent_overlay = self.branch_mut(parent_id)?.active_overlay_mut()?;
+            for action in &restore_actions {
+                if let RestoreAction::InsertIntoExisting { tree, key, .. } = action {
+                    if let Some(versions) = parent_overlay.history.get_mut(*tree, key) {
+                        versions
+                            .try_reserve(1)
+                            .map_err(|_| LimboError::OutOfMemory)?;
+                    }
+                }
+            }
+        }
+
         sink.reclaim(at)?;
+
+        {
+            let parent = self.branch_mut(parent_id)?;
+            for action in restore_actions {
+                match action {
+                    RestoreAction::RewatchExisting { tree, key, base_ts } => {
+                        let next_ts = {
+                            let po = parent.active_overlay()?;
+                            let head_ts = po
+                                .writes
+                                .get(tree, &key)
+                                .ok_or_else(|| corrupt("parent key vanished during reload"))?
+                                .written_ts;
+                            let versions = po
+                                .history
+                                .get(tree, &key)
+                                .ok_or_else(|| corrupt("parent history vanished during reload"))?;
+                            let Ok(idx) = versions.binary_search_by_key(&base_ts, |v| v.written_ts)
+                            else {
+                                return Err(corrupt("history version vanished during reload"));
+                            };
+                            idx.checked_add(1)
+                                .and_then(|n| versions.get(n))
+                                .map_or(head_ts, |v| v.written_ts)
+                        };
+                        if let Some(old_watch) = parent.first_active_fork_in(base_ts, next_ts, None)
+                        {
+                            if fork_ts < old_watch {
+                                parent.watch_remove(old_watch, next_ts, tree, &key, base_ts);
+                                parent.watch_insert(fork_ts, next_ts, tree, key, base_ts);
+                            }
+                        }
+                    }
+                    RestoreAction::InsertIntoExisting {
+                        tree,
+                        key,
+                        base_ts,
+                        base_val,
+                    } => {
+                        let (idx, next_ts, prev_ts) = {
+                            let po = parent.active_overlay()?;
+                            let head_ts = po
+                                .writes
+                                .get(tree, &key)
+                                .ok_or_else(|| corrupt("parent key vanished during reload"))?
+                                .written_ts;
+                            let versions = po
+                                .history
+                                .get(tree, &key)
+                                .ok_or_else(|| corrupt("parent history vanished during reload"))?;
+                            let Err(idx) =
+                                versions.binary_search_by_key(&base_ts, |v| v.written_ts)
+                            else {
+                                return Err(corrupt(
+                                    "unexpected duplicate history version during reload",
+                                ));
+                            };
+                            let next_ts = versions.get(idx).map_or(head_ts, |v| v.written_ts);
+                            let prev_ts = idx
+                                .checked_sub(1)
+                                .and_then(|p| versions.get(p))
+                                .map(|p| p.written_ts);
+                            (idx, next_ts, prev_ts)
+                        };
+                        if let Some(prev_v_ts) = prev_ts {
+                            if let Some(pw) = parent.first_active_fork_in(prev_v_ts, next_ts, None)
+                            {
+                                parent.watch_remove(pw, next_ts, tree, &key, prev_v_ts);
+                                parent.watch_insert(pw, base_ts, tree, key.clone(), prev_v_ts);
+                            }
+                        }
+                        {
+                            let po = parent.active_overlay_mut()?;
+                            let versions = po
+                                .history
+                                .get_mut(tree, &key)
+                                .ok_or_else(|| corrupt("parent history vanished during reload"))?;
+                            versions.insert(
+                                idx,
+                                WriteCell {
+                                    value: base_val,
+                                    written_ts: base_ts,
+                                },
+                            );
+                        }
+                        let new_watch = match parent.first_active_fork_in(base_ts, next_ts, None) {
+                            Some(w) => w.min(fork_ts),
+                            None => fork_ts,
+                        };
+                        parent.watch_insert(new_watch, next_ts, tree, key, base_ts);
+                    }
+                    RestoreAction::CreateHistory {
+                        tree,
+                        key,
+                        base_ts,
+                        base_val,
+                        mut fresh_vec,
+                    } => {
+                        let head_ts = parent
+                            .active_overlay()?
+                            .writes
+                            .get(tree, &key)
+                            .ok_or_else(|| corrupt("parent key vanished during reload"))?
+                            .written_ts;
+                        fresh_vec.push(WriteCell {
+                            value: base_val,
+                            written_ts: base_ts,
+                        });
+                        parent.active_overlay_mut()?.history.insert_boxed(
+                            tree,
+                            key.clone(),
+                            fresh_vec,
+                        );
+                        let new_watch = match parent.first_active_fork_in(base_ts, head_ts, None) {
+                            Some(w) => w.min(fork_ts),
+                            None => fork_ts,
+                        };
+                        parent.watch_insert(new_watch, head_ts, tree, key, base_ts);
+                    }
+                }
+            }
+            if restore_pinned_bytes > 0 {
+                let po = parent.active_overlay_mut()?;
+                po.pinned_bytes = po
+                    .pinned_bytes
+                    .checked_add(restore_pinned_bytes)
+                    .ok_or_else(overflow)?;
+            }
+            parent.mark_child_reloaded(fork_ts)?;
+        }
+
         let branch = self.branch_mut(id)?;
         branch.transition_to_active(overlay, charged);
         self.speculative_budget.held = held;
@@ -2307,9 +3386,11 @@ fn write_of(op: EnvelopeOp<'_>) -> Result<FrameWrite<'_>> {
     }
 }
 
-/// Where a spilled payload or journal frame sits in a [`BranchSpillSink`].
+/// Where a spilled payload or journal frame sits in a [`BranchSpillSink`], tagged with its
+/// owning sink's unique identifier so cross-sink mismatches fail closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpillRef {
+    pub sink_id: u64,
     pub offset: u64,
     pub len: u64,
 }
@@ -2322,10 +3403,15 @@ pub trait BranchSpillSink {
     fn read(&self, at: SpillRef) -> Result<&[u8]>;
     /// Reclaims the space stored at `at` once the spilled branch is reloaded, dropped, or expired.
     fn reclaim(&mut self, at: SpillRef) -> Result<()>;
+    /// Optional unique identifier of this sink instance for cross-sink ownership validation.
+    fn sink_id(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A [`BranchSpillSink`] in memory, bounded by `limit_bytes`: the simulator beside a disk sink.
 pub struct MemorySpillSink {
+    sink_id: u64,
     entries: BTreeMap<u64, Box<[u8]>>,
     next_offset: u64,
     used: u64,
@@ -2334,13 +3420,20 @@ pub struct MemorySpillSink {
 
 impl MemorySpillSink {
     #[must_use]
-    pub const fn new(limit_bytes: u64) -> Self {
+    pub fn new(limit_bytes: u64) -> Self {
+        let sink_id = NEXT_SINK_ID.fetch_add(1, Ordering::Relaxed);
         Self {
+            sink_id,
             entries: BTreeMap::new(),
             next_offset: 0,
             used: 0,
             limit: limit_bytes,
         }
+    }
+
+    #[must_use]
+    pub const fn sink_id(&self) -> u64 {
+        self.sink_id
     }
 
     #[must_use]
@@ -2372,6 +3465,10 @@ impl MemorySpillSink {
 }
 
 impl BranchSpillSink for MemorySpillSink {
+    fn sink_id(&self) -> Option<u64> {
+        Some(self.sink_id)
+    }
+
     fn append(&mut self, bytes: &[u8]) -> Result<SpillRef> {
         let len = u64::try_from(bytes.len()).map_err(|_| overflow())?;
         let next_used = self.used.checked_add(len).ok_or_else(overflow)?;
@@ -2388,10 +3485,17 @@ impl BranchSpillSink for MemorySpillSink {
         self.entries.insert(offset, copy.into_boxed_slice());
         self.used = next_used;
         self.next_offset = next_offset;
-        Ok(SpillRef { offset, len })
+        Ok(SpillRef {
+            sink_id: self.sink_id,
+            offset,
+            len,
+        })
     }
 
     fn read(&self, at: SpillRef) -> Result<&[u8]> {
+        if at.sink_id != self.sink_id {
+            return Err(corrupt("spill reference belongs to a different sink"));
+        }
         let slice = self
             .entries
             .get(&at.offset)
@@ -2406,6 +3510,11 @@ impl BranchSpillSink for MemorySpillSink {
     }
 
     fn reclaim(&mut self, at: SpillRef) -> Result<()> {
+        if at.sink_id != self.sink_id {
+            return Err(corrupt(
+                "cannot reclaim spill reference belonging to a different sink",
+            ));
+        }
         let stored_len = self
             .entries
             .get(&at.offset)
