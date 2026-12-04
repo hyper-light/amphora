@@ -1925,13 +1925,22 @@ impl Database {
     /// committed after its snapshot began. Each writer appends its redo before publishing its
     /// timestamp. The reader needs no record or timestamp of its own.
     pub fn end_unwritten(&self, txn: Txn) -> Result<Option<Txn>> {
-        if txn.pg_next_oid_high_water() > self.committed_pg_next_oid.load(Ordering::Acquire) {
+        let oid_hw = txn.pg_next_oid_high_water();
+        if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
             return Ok(Some(txn));
         }
         if let Some(txn) = self.v.end_unwritten(txn)? {
             return Ok(Some(txn));
         }
-        self.redo.sync_all(&*self.disk, self.v.clock.published())?;
+        let target = if oid_hw > 0 {
+            self.v
+                .clock
+                .published()
+                .max(self.header_oid_ts.load(Ordering::Acquire))
+        } else {
+            self.v.clock.published()
+        };
+        self.redo.sync_all(&*self.disk, target)?;
         Ok(None)
     }
 
@@ -1940,14 +1949,23 @@ impl Database {
         &self,
         txn: Txn,
     ) -> Result<(Option<Txn>, Option<TxnScratch>)> {
-        if txn.pg_next_oid_high_water() > self.committed_pg_next_oid.load(Ordering::Acquire) {
+        let oid_hw = txn.pg_next_oid_high_water();
+        if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
             return Ok((Some(txn), None));
         }
         let (leftover, scratch) = self.v.end_unwritten_returning_scratch(txn)?;
         if let Some(txn) = leftover {
             return Ok((Some(txn), None));
         }
-        self.redo.sync_all(&*self.disk, self.v.clock.published())?;
+        let target = if oid_hw > 0 {
+            self.v
+                .clock
+                .published()
+                .max(self.header_oid_ts.load(Ordering::Acquire))
+        } else {
+            self.v.clock.published()
+        };
+        self.redo.sync_all(&*self.disk, target)?;
         Ok((None, scratch))
     }
 

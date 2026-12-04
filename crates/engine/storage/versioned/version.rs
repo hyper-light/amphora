@@ -158,6 +158,13 @@ const STATUS_SLAB_LEN: usize = page::PAGE_SIZE / size_of::<AtomicU64>();
 /// Status slab ring count derived from one database page of 128-byte cache-line slab headers.
 const STATUS_MAX_SLABS: usize = page::PAGE_SIZE / 128;
 
+/// Cold overflow transaction status map shared by `Clock` and any [`Txn`] begun while the bounded
+/// [`TxnStatusTable`] ring is full, so premature `Txn::drop` can clean up unfinalized entries.
+struct OverflowStates {
+    count: AtomicUsize,
+    states: Mutex<FxHashMap<u64, u64>>,
+}
+
 /// The commit clock, the transactions in flight and the snapshots open.
 pub struct Clock {
     /// Every commit at or below it is published: snapshots begin here.
@@ -167,10 +174,9 @@ pub struct Clock {
     next_tx: AtomicU64,
     /// Lock-free direct-indexed transaction status ring (`epoch_slots::TxnStatusTable`).
     statuses: Arc<TxnStatusTable>,
-    /// Cold overflow status map touched only when a single open transaction pins a ring slab
-    /// across more than `STATUS_SLAB_LEN * STATUS_MAX_SLABS` subsequent transactions.
-    overflow_count: AtomicUsize,
-    overflow_states: OnceLock<Mutex<FxHashMap<u64, u64>>>,
+    /// Cold overflow status map touched only when open transactions pin all `STATUS_MAX_SLABS`
+    /// ring slabs simultaneously.
+    overflow: OnceLock<Arc<OverflowStates>>,
     /// Lock-free 128B cache-line-isolated worker table pinning long-lived snapshots & transactions.
     snap_workers: Arc<WorkerTable>,
     /// Lock-free 128B cache-line-isolated worker table pinning short operation reclamation epochs
@@ -1752,7 +1758,9 @@ pub struct Txn {
     statuses: Arc<TxnStatusTable>,
     finalized: bool,
     slot_released: bool,
-    in_overflow: bool,
+    /// `Some` only for the cold overflow path when all `STATUS_MAX_SLABS` slabs are pinned;
+    /// `None` in steady state (zero `Arc` cloning or dropping).
+    overflow: Option<Arc<OverflowStates>>,
     changed: Vec<(u64, Vec<u8>)>,
     /// Exact backing-array byte capacity currently charged for `changed` (subtotal of `charged`).
     changed_cap_charged: u64,
@@ -1984,14 +1992,26 @@ impl Reads {
         capacity_bytes(&self.points).saturating_add(capacity_bytes(&self.spans))
     }
 
-    /// Whether these reads saw `key` of tree `tree`: a row read under it, or a span holding it.
-    fn covers(&self, v: &Versioned, tree: u64, key: &[u8]) -> Result<bool> {
+    /// Whether these reads hold any point or span on `tree`.
+    fn may_cover(&self, tree: u64) -> bool {
+        self.points.iter().any(|(t, _)| *t == tree) || self.spans.iter().any(|s| s.tree == tree)
+    }
+
+    /// Whether these reads saw `key` of tree `tree` using the caller's epoch pin: a row read
+    /// under it, or a span holding it.
+    fn covers_pinned(
+        &self,
+        v: &Versioned,
+        tree: u64,
+        key: &[u8],
+        guard: &EpochGuard<'_>,
+    ) -> Result<bool> {
         let mut points = self.points.iter().filter(|(t, _)| *t == tree).peekable();
         let mut spans = self.spans.iter().filter(|s| s.tree == tree).peekable();
         if points.peek().is_none() && spans.peek().is_none() {
             return Ok(false);
         }
-        v.with_tree(tree, |t| {
+        v.with_tree_pinned(tree, guard, |t| {
             let cmp = t.tree.compare();
             if points.any(|(_, k)| cmp(k, key) == Order::Equal) {
                 return Ok(true);
@@ -2806,8 +2826,15 @@ impl Txn {
 
 impl Drop for Txn {
     fn drop(&mut self) {
-        if !self.finalized && !self.in_overflow {
-            let _ = self.statuses.abort(self.id ^ TX);
+        if !self.finalized {
+            let raw = self.id ^ TX;
+            if let Some(overflow) = self.overflow.take() {
+                if overflow.states.lock().remove(&raw).is_some() {
+                    overflow.count.fetch_sub(1, Ordering::AcqRel);
+                }
+            } else {
+                let _ = self.statuses.abort(raw);
+            }
             self.finalized = true;
         }
         if !self.slot_released {
@@ -2856,8 +2883,7 @@ impl Clock {
                 STATUS_SLAB_LEN,
                 STATUS_MAX_SLABS,
             )),
-            overflow_count: AtomicUsize::new(0),
-            overflow_states: OnceLock::new(),
+            overflow: OnceLock::new(),
             snap_workers: Arc::new(WorkerTable::new_segmented_infallible(
                 initial_workers,
                 max_workers,
@@ -2883,10 +2909,7 @@ impl Clock {
     /// Reclaims completed status slabs whose retirement epoch has been passed by all active
     /// operation guards (`op_workers`), never stalling behind long-lived SQL snapshots.
     fn try_reclaim_status_slabs(&self) {
-        let cur_ep = self.op_workers.current_epoch();
-        if self.statuses.retire_completed(cur_ep).unwrap_or(0) > 0 {
-            let _ = self.op_workers.advance_epoch();
-        }
+        let _ = self.statuses.retire_completed_advancing(&self.op_workers);
         let wm = self.op_workers.gc_snapshot(&self.visible);
         let _ = self.statuses.reclaim(wm.min_active_epoch);
     }
@@ -2938,19 +2961,22 @@ impl Clock {
         if n > 0 && n.is_multiple_of(slab_len_u64) {
             self.try_reclaim_status_slabs();
         }
-        let in_overflow = match self.statuses.begin(n) {
-            Ok(()) => false,
+        let overflow = match self.statuses.begin(n) {
+            Ok(()) => None,
             Err(LimboError::Busy) => {
                 self.try_reclaim_status_slabs();
                 match self.statuses.begin(n) {
-                    Ok(()) => false,
+                    Ok(()) => None,
                     Err(LimboError::Busy) => {
-                        let map = self
-                            .overflow_states
-                            .get_or_init(|| Mutex::new(FxHashMap::default()));
-                        map.lock().insert(n, STATUS_OPEN);
-                        self.overflow_count.fetch_add(1, Ordering::AcqRel);
-                        true
+                        let overflow = Arc::clone(self.overflow.get_or_init(|| {
+                            Arc::new(OverflowStates {
+                                count: AtomicUsize::new(0),
+                                states: Mutex::new(FxHashMap::default()),
+                            })
+                        }));
+                        overflow.states.lock().insert(n, STATUS_OPEN);
+                        overflow.count.fetch_add(1, Ordering::AcqRel);
+                        Some(overflow)
                     }
                     Err(e) => {
                         self.snap_workers.release_txn_slot(snap_slot);
@@ -3050,7 +3076,7 @@ impl Clock {
             statuses: Arc::clone(&self.statuses),
             finalized: false,
             slot_released: false,
-            in_overflow,
+            overflow,
             changed,
             changed_cap_charged,
             key_pool,
@@ -3121,14 +3147,10 @@ impl Clock {
         match self.statuses.resolve(raw) {
             TxnStatus::Open => true,
             TxnStatus::Committed(_) | TxnStatus::Aborted => false,
-            TxnStatus::Unknown => {
-                if self.overflow_count.load(Ordering::Acquire) == 0 {
-                    return false;
-                }
-                self.overflow_states
-                    .get()
-                    .is_some_and(|m| m.lock().get(&raw).copied() == Some(STATUS_OPEN))
-            }
+            TxnStatus::Unknown => self.overflow.get().is_some_and(|overflow| {
+                overflow.count.load(Ordering::Acquire) > 0
+                    && overflow.states.lock().get(&raw).copied() == Some(STATUS_OPEN)
+            }),
         }
     }
 
@@ -3208,17 +3230,15 @@ impl Clock {
             TxnStatus::Committed(ts) => Ok(Writer::Committed(ts)),
             TxnStatus::Aborted => Ok(Writer::Aborted),
             TxnStatus::Unknown => {
-                if self.overflow_count.load(Ordering::Acquire) > 0 {
-                    if let Some(word) = self
-                        .overflow_states
-                        .get()
-                        .and_then(|m| m.lock().get(&raw).copied())
-                    {
-                        return Ok(match word {
-                            STATUS_OPEN => Writer::Open(writer),
-                            STATUS_ABORTED => Writer::Aborted,
-                            ts => Writer::Committed(ts),
-                        });
+                if let Some(overflow) = self.overflow.get() {
+                    if overflow.count.load(Ordering::Acquire) > 0 {
+                        if let Some(word) = overflow.states.lock().get(&raw).copied() {
+                            return Ok(match word {
+                                STATUS_OPEN => Writer::Open(writer),
+                                STATUS_ABORTED => Writer::Aborted,
+                                ts => Writer::Committed(ts),
+                            });
+                        }
                     }
                 }
                 Err(LimboError::InternalError(format!(
@@ -3249,10 +3269,8 @@ impl Clock {
         }
         log(ts, &txn.redo)?;
         let raw = txn.id ^ TX;
-        if txn.in_overflow {
-            if let Some(map) = self.overflow_states.get() {
-                map.lock().insert(raw, ts);
-            }
+        if let Some(ref overflow) = txn.overflow {
+            overflow.states.lock().insert(raw, ts);
         } else {
             self.statuses.commit_pending(raw, ts)?;
         }
@@ -3264,7 +3282,7 @@ impl Clock {
     /// Lets `txn`'s status slab retire once its rows name its commit timestamp, not its id: the
     /// end of what [`Clock::commit`] began.
     fn stamped(&self, txn: &Txn) -> Result<()> {
-        if txn.in_overflow {
+        if txn.overflow.is_some() {
             return Ok(());
         }
         self.statuses.release_committed(txn.id ^ TX)
@@ -3289,10 +3307,8 @@ impl Clock {
             return Ok(());
         }
         let raw = txn.id ^ TX;
-        if txn.in_overflow {
-            if let Some(map) = self.overflow_states.get() {
-                map.lock().insert(raw, STATUS_ABORTED);
-            }
+        if let Some(ref overflow) = txn.overflow {
+            overflow.states.lock().insert(raw, STATUS_ABORTED);
         } else {
             self.statuses.abort(raw)?;
         }
@@ -3303,18 +3319,24 @@ impl Clock {
     /// Ends `txn`: its state, its snapshot, and its records' charge (its reads' already moved to
     /// a kept commit when it committed). Frees owned transaction buffers before releasing charges,
     /// optionally returning a warmed [`TxnScratch`] bundle when `keep_scratch` is `true`.
-    fn forget(&self, txn: &mut Txn, keep_scratch: bool) -> Result<Option<TxnScratch>> {
+    /// When `release_overflow` is `false` (post-publish stamping left a row naming `txn.id`),
+    /// any overflow status entry is retained so readers can continue resolving `txn.id`.
+    fn forget(
+        &self,
+        txn: &mut Txn,
+        keep_scratch: bool,
+        release_overflow: bool,
+    ) -> Result<Option<TxnScratch>> {
         if !txn.finalized {
             self.set_aborted(txn)?;
         }
-        if txn.in_overflow {
-            let raw = txn.id ^ TX;
-            if let Some(map) = self.overflow_states.get() {
-                if map.lock().remove(&raw).is_some() {
-                    self.overflow_count.fetch_sub(1, Ordering::AcqRel);
+        if release_overflow {
+            if let Some(overflow) = txn.overflow.take() {
+                let raw = txn.id ^ TX;
+                if overflow.states.lock().remove(&raw).is_some() {
+                    overflow.count.fetch_sub(1, Ordering::AcqRel);
                 }
             }
-            txn.in_overflow = false;
         }
         if !txn.slot_released {
             self.snap_workers.release_txn_slot(txn.snap_slot);
@@ -5330,12 +5352,53 @@ impl Versioned {
     /// Lock-free, zero-`RwLock`, zero-`Arc::clone` access to tree `id` inside an operation epoch.
     #[inline]
     pub fn with_tree<R>(&self, id: u64, f: impl FnOnce(&VTree) -> Result<R>) -> Result<R> {
-        let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
-        let Some(entry) = self.trees.get(slot_id, &guard) else {
+        self.with_tree_pinned(id, &guard, f)
+    }
+
+    /// Lock-free access to tree `id` reusing an already-held operation epoch guard.
+    #[inline]
+    fn with_tree_pinned<R>(
+        &self,
+        id: u64,
+        guard: &EpochGuard<'_>,
+        f: impl FnOnce(&VTree) -> Result<R>,
+    ) -> Result<R> {
+        let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
+        let Some(entry) = self.trees.get(slot_id, guard) else {
             return Err(no_tree(id));
         };
         entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)))
+    }
+
+    /// Lock-free access to live tree `id` without acquiring an `op_workers` slot: `TreeSlotEntry`
+    /// pins the `VTree` handle via `ArcSwapOption::load()`, so nested `clock.resolve` or rollback
+    /// paths never demand an extra `op_workers` slot.
+    #[inline]
+    fn with_tree_live_unpinned<R>(
+        &self,
+        id: u64,
+        f: impl FnOnce(&VTree) -> Result<R>,
+    ) -> Result<R> {
+        let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
+        let Some(entry) = self.trees.get_live_unpinned(slot_id) else {
+            return Err(no_tree(id));
+        };
+        entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)))
+    }
+
+    /// Lock-free access to any initialized tree `id` without acquiring an `op_workers` slot,
+    /// returning `None` once the tree has been dropped and reclaimed. Used by rollback restore and
+    /// post-publish stamping so neither can fail with `LimboError::Busy`.
+    #[inline]
+    fn with_tree_slot_unpinned<R>(
+        &self,
+        id: u64,
+        f: impl FnOnce(&VTree) -> Result<R>,
+    ) -> Option<Result<R>> {
+        let slot_id = id.checked_add(1)?;
+        let entry = self.trees.get_initialized_unpinned(slot_id)?;
+        entry.with_ref(f)
     }
 
     /// Makes an empty tree ordered by `cmp` under the next id, which it returns (`AC-NS.2.5`).
@@ -5407,10 +5470,14 @@ impl Versioned {
     /// Whether a transaction still open has changed a row of tree `id`: a drop then waits for it
     /// (`AC-NS.2.5`).
     pub fn open_changes(&self, id: u64) -> Result<bool> {
-        self.with_tree(id, |t| {
+        let guard = self.clock.op_workers.enter_reclaim_epoch()?;
+        self.with_tree_pinned(id, &guard, |t| {
             for shard in &t.heads {
                 for head in shard.lock().values() {
-                    if matches!(self.clock.resolve(head.writer)?, Writer::Open(_)) {
+                    if matches!(
+                        self.clock.resolve_pinned(head.writer, &guard)?,
+                        Writer::Open(_)
+                    ) {
                         return Ok(true);
                     }
                 }
@@ -5469,12 +5536,12 @@ impl Versioned {
                 })?;
                 match w.kind() {
                     WriteKind::Put => {
-                        self.with_tree(w.tree(), |t| {
+                        self.with_tree_live_unpinned(w.tree(), |t| {
                             t.set(&self.pool, d, &self.clock, txn, key, val)
                         })?;
                     }
                     WriteKind::Remove => {
-                        self.with_tree(w.tree(), |t| {
+                        self.with_tree_live_unpinned(w.tree(), |t| {
                             let _ = t.delete(&self.pool, d, &self.clock, txn, key)?;
                             Ok(())
                         })?;
@@ -5559,14 +5626,6 @@ impl Versioned {
                 return Err(e);
             }
         };
-        // Taken before the publish: once published, stamping its rows must not be refused a slot.
-        let pinned = match self.clock.op_workers.enter_reclaim_epoch() {
-            Ok(guard) => guard,
-            Err(e) => {
-                self.abort(txn, d)?;
-                return Err(e);
-            }
-        };
         let mut reads = std::mem::take(&mut txn.reads);
         // The reads' charge moves to the kept commit, or is released here after clearing `reads`.
         let read_bytes = std::mem::take(&mut txn.read_bytes);
@@ -5636,27 +5695,21 @@ impl Versioned {
                 if !reached {
                     self.clock.budget.credit_budget().give(read_bytes);
                 }
-                drop(pinned);
                 self.abort(txn, d)?;
                 return Err(e);
             }
         };
         let track_hot_keys = self.clock.hot_keys().is_some();
         let stamping = txn.changed.iter().try_for_each(|(tree, key)| {
-            // A tree dropped since the publish has no heads left to stamp.
-            let entry = tree
-                .checked_add(1)
-                .and_then(|slot_id| self.trees.get(slot_id, &pinned));
-            if let Some(stamped) = entry.and_then(|entry| {
-                entry.with_ref(|t| {
-                    let mut heads = t.heads(key)?.lock();
-                    if let Some(head) = heads.get_mut(key) {
-                        if head.writer == txn.id {
-                            head.writer = ts;
-                        }
+            // A tree dropped and reclaimed since the publish has no heads left to stamp.
+            if let Some(stamped) = self.with_tree_slot_unpinned(*tree, |t| {
+                let mut heads = t.heads(key)?.lock();
+                if let Some(head) = heads.get_mut(key) {
+                    if head.writer == txn.id {
+                        head.writer = ts;
                     }
-                    Ok(())
-                })
+                }
+                Ok(())
             }) {
                 stamped?;
             }
@@ -5665,14 +5718,15 @@ impl Versioned {
             }
             Ok::<(), LimboError>(())
         });
-        drop(pinned);
-        // A row left unstamped still names the id, which its status slab must go on resolving.
-        let released = if stamping.is_ok() {
+        // A row left unstamped still names the id, which its status slab or overflow map must go
+        // on resolving.
+        let stamped_all = stamping.is_ok();
+        let released = if stamped_all {
             self.clock.stamped(&txn)
         } else {
             Ok(())
         };
-        let forgotten = self.clock.forget(&mut txn, keep_scratch);
+        let forgotten = self.clock.forget(&mut txn, keep_scratch, stamped_all);
         stamping?;
         released?;
         Ok((ts, forgotten?))
@@ -5710,7 +5764,9 @@ impl Versioned {
             return Ok(());
         }
         for (tree, key) in &back {
-            self.with_tree(*tree, |t| t.restore(&self.pool, d, &self.clock, txn, key))?;
+            self.with_tree_live_unpinned(*tree, |t| {
+                t.restore(&self.pool, d, &self.clock, txn, key)
+            })?;
         }
         let mut removed_keys = 0u64;
         let mut overflow = false;
@@ -5780,7 +5836,7 @@ impl Versioned {
         if txn.wrote() || validate_reads {
             return Ok((Some(txn), None));
         }
-        let scratch = self.clock.forget(&mut txn, keep_scratch)?;
+        let scratch = self.clock.forget(&mut txn, keep_scratch, true)?;
         Ok((None, scratch))
     }
 
@@ -5848,6 +5904,8 @@ impl Versioned {
 
     /// Whether `txn`'s commit may go ahead (decision 5), for SSI with the earliest commit it read
     /// past; refused with `SerializationFailure`. Under the publish lock, `recent` locked.
+    /// Acquires at most one `op_workers` reclamation epoch guard lazily when tree or status
+    /// resolution is required, never nesting a second slot.
     fn validate(
         &self,
         txn: &Txn,
@@ -5867,17 +5925,28 @@ impl Versioned {
                 if reads.is_empty() {
                     return Ok(None);
                 }
+                let mut pinned: Option<EpochGuard<'_>> = None;
                 for c in since() {
                     for (tree, key) in &c.writes {
-                        if reads.covers(self, *tree, key)? {
-                            return Err(LimboError::SerializationFailure);
+                        if reads.may_cover(*tree) {
+                            let guard = match pinned.as_ref() {
+                                Some(guard) => guard,
+                                None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
+                            };
+                            if reads.covers_pinned(self, *tree, key, guard)? {
+                                return Err(LimboError::SerializationFailure);
+                            }
                         }
                     }
                 }
                 Ok(None)
             }
             Validation::Occ => {
-                self.occ(txn, reads, d)?;
+                if reads.is_empty() {
+                    return Ok(None);
+                }
+                let guard = self.clock.op_workers.enter_reclaim_epoch()?;
+                self.occ_pinned(txn, reads, d, &guard)?;
                 Ok(None)
             }
             Validation::Ssi => {
@@ -5888,12 +5957,19 @@ impl Versioned {
                 let read_only = txn.changed.is_empty();
                 let mut out_first: Option<Ts> = None;
                 let mut in_last: Option<Ts> = None;
+                let mut pinned: Option<EpochGuard<'_>> = None;
                 for c in since() {
                     let mut out = false;
                     for (tree, key) in &c.writes {
-                        if reads.covers(self, *tree, key)? {
-                            out = true;
-                            break;
+                        if reads.may_cover(*tree) {
+                            let guard = match pinned.as_ref() {
+                                Some(guard) => guard,
+                                None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
+                            };
+                            if reads.covers_pinned(self, *tree, key, guard)? {
+                                out = true;
+                                break;
+                            }
                         }
                     }
                     if out {
@@ -5909,7 +5985,13 @@ impl Versioned {
                         if came_in {
                             break;
                         }
-                        came_in = c.reads.covers(self, *tree, key)?;
+                        if c.reads.may_cover(*tree) {
+                            let guard = match pinned.as_ref() {
+                                Some(guard) => guard,
+                                None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
+                            };
+                            came_in = c.reads.covers_pinned(self, *tree, key, guard)?;
+                        }
                     }
                     if came_in {
                         in_last = Some(in_last.map_or(c.in_at, |i| i.max(c.in_at)));
@@ -5926,22 +6008,28 @@ impl Versioned {
         }
     }
 
-    /// Silo's read-set check at row grain: refused if a row `txn` read, or one in a span it read
-    /// (read again), has a version committed after its snapshot. A head no longer kept was last
-    /// written at or below the low watermark, at or before the snapshot. The newest committed
-    /// version is the head's own when its writer committed, else the newest older one: an open
-    /// writer's change (another's, or `txn`'s own) stands over a commit made since the snapshot
-    /// that `txn` read past, and must not hide it.
-    fn occ(&self, txn: &Txn, reads: &Reads, d: &mut Descender) -> Result<()> {
+    /// Silo's read-set check at row grain using the caller's epoch pin: refused if a row `txn`
+    /// read, or one in a span it read (read again), has a version committed after its snapshot.
+    /// A head no longer kept was last written at or below the low watermark, at or before the
+    /// snapshot. The newest committed version is the head's own when its writer committed, else
+    /// the newest older one: an open writer's change (another's, or `txn`'s own) stands over a
+    /// commit made since the snapshot that `txn` read past, and must not hide it.
+    fn occ_pinned(
+        &self,
+        txn: &Txn,
+        reads: &Reads,
+        d: &mut Descender,
+        guard: &EpochGuard<'_>,
+    ) -> Result<()> {
         let moved = |t: &VTree, head: &Head| -> Result<bool> {
-            let newest = match self.clock.resolve(head.writer)? {
+            let newest = match self.clock.resolve_pinned(head.writer, guard)? {
                 Writer::Committed(ts) => ts,
                 Writer::Open(_) | Writer::Aborted => t.resolve_undo_top_ts(head.undo_head)?,
             };
             Ok(newest > txn.start)
         };
         for (tree, key) in &reads.points {
-            let refused = self.with_tree(*tree, |t| {
+            let refused = self.with_tree_pinned(*tree, guard, |t| {
                 let heads = t.heads(key)?.lock();
                 if let Some(head) = heads.get(key.as_slice()) {
                     if moved(t, head)? {
@@ -5955,7 +6043,7 @@ impl Versioned {
             }
         }
         for s in &reads.spans {
-            let refused = self.with_tree(s.tree, |t| {
+            let refused = self.with_tree_pinned(s.tree, guard, |t| {
                 let cmp = t.tree.compare();
                 let mut hit = false;
                 t.tree
@@ -6119,10 +6207,16 @@ impl Versioned {
     ) -> Result<Option<TxnScratch>> {
         txn.check_budget(&self.clock.budget)?;
         for (tree, key) in txn.changed.iter().rev() {
-            self.with_tree(*tree, |t| t.restore(&self.pool, d, &self.clock, &txn, key))?;
+            // Unpinned slot lookup keeps abort immune to `op_workers` exhaustion; a tree already
+            // dropped and reclaimed has no heads left to restore.
+            if let Some(restored) = self.with_tree_slot_unpinned(*tree, |t| {
+                t.restore(&self.pool, d, &self.clock, &txn, key)
+            }) {
+                restored?;
+            }
         }
         self.clock.set_aborted(&mut txn)?;
-        self.clock.forget(&mut txn, keep_scratch)
+        self.clock.forget(&mut txn, keep_scratch, true)
     }
 
     /// Rolls `txn` back to `sp`, which stays good (SQLite's `ROLLBACK TO` keeps its savepoint):
@@ -6233,10 +6327,14 @@ impl Versioned {
                 ));
             }
             for ((tree, key), then) in &again {
-                self.with_tree(*tree, |t| t.reset_own(&self.pool, d, txn, key, *then))?;
+                self.with_tree_live_unpinned(*tree, |t| {
+                    t.reset_own(&self.pool, d, txn, key, *then)
+                })?;
             }
             for (tree, key) in fresh.iter().rev() {
-                self.with_tree(*tree, |t| t.restore(&self.pool, d, &self.clock, txn, key))?;
+                self.with_tree_live_unpinned(*tree, |t| {
+                    t.restore(&self.pool, d, &self.clock, txn, key)
+                })?;
             }
         }
 
@@ -6818,6 +6916,283 @@ mod tests {
         t.put(&v.pool, &mut d, &v.clock, &mut next, b"k", b"2")
             .unwrap();
         v.commit(next, &mut d).unwrap();
+    }
+
+    /// S1.1.4 (w3-seams P1 + P3 #2a): with `MAX_WORKERS - 1` operation slots already held before
+    /// `commit_logged`, a validating writer with point + range reads and a concurrent prior commit
+    /// commits cleanly across Precision, SSI, and OCC without self-starving with `Busy`.
+    #[test]
+    fn w3_seams_commit_with_reads_does_not_self_starve_at_max_workers_minus_one() {
+        let limit = usize::from(VersionHandle::MAX_WORKERS) - 1;
+        for validation in [Validation::Precision, Validation::Ssi, Validation::Occ] {
+            let v = db().with_validation(validation);
+            let t = v.tree(0).unwrap();
+            let mut d = Descender::new();
+            let mut seed = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut seed, b"k1", b"seed1")
+                .unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut seed, b"k2", b"seed2")
+                .unwrap();
+            v.commit(seed, &mut d).unwrap();
+
+            let mut w = v.clock.begin().unwrap();
+            assert_eq!(
+                t.read(&v.pool, &mut d, &v.clock, &mut w, b"k1").unwrap(),
+                Some(b"seed1".to_vec())
+            );
+            let _ = t
+                .read_range(&v.pool, &mut d, &v.clock, &mut w, Some(b"k1"), 2)
+                .unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut w, b"k2", b"updated")
+                .unwrap();
+
+            // Prior non-conflicting commit after `w.start` forces `since()` validation to run.
+            let mut other = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut other, b"k9", b"other")
+                .unwrap();
+            v.commit(other, &mut d).unwrap();
+
+            let mut held = Vec::with_capacity(limit);
+            for _ in 0..limit {
+                held.push(v.clock.op_workers.enter_reclaim_epoch().unwrap());
+            }
+
+            let ts = v
+                .commit_logged(w, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                .unwrap_or_else(|e| {
+                    panic!("validation {validation:?} self-starved at MAX_WORKERS - 1 slots: {e:?}")
+                });
+            drop(held);
+
+            let stamped = t
+                .heads(b"k2")
+                .unwrap()
+                .lock()
+                .get(b"k2".as_slice())
+                .map(|head| head.writer);
+            assert_eq!(stamped, Some(ts));
+            let snap = v.clock.snapshot().unwrap();
+            assert_eq!(
+                t.get(&v.pool, &mut d, &v.clock, &snap, b"k2").unwrap(),
+                Some(b"updated".to_vec())
+            );
+            v.clock.close(snap.start);
+
+            // Also verify `put_buffered` flush + validation under `MAX_WORKERS - 1` slots.
+            let mut wb = v.clock.begin().unwrap();
+            assert_eq!(
+                t.read(&v.pool, &mut d, &v.clock, &mut wb, b"k1").unwrap(),
+                Some(b"seed1".to_vec())
+            );
+            wb.put_buffered(0, b"k2", b"buffered_updated").unwrap();
+            let mut other2 = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut other2, b"k8", b"other2")
+                .unwrap();
+            v.commit(other2, &mut d).unwrap();
+
+            let mut held_b = Vec::with_capacity(limit);
+            for _ in 0..limit {
+                held_b.push(v.clock.op_workers.enter_reclaim_epoch().unwrap());
+            }
+            let ts_b = v
+                .commit_logged(wb, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "buffered validation {validation:?} self-starved at MAX_WORKERS - 1 slots: {e:?}"
+                    )
+                });
+            drop(held_b);
+            let snap_b = v.clock.snapshot().unwrap();
+            assert_eq!(
+                t.get(&v.pool, &mut d, &v.clock, &snap_b, b"k2").unwrap(),
+                Some(b"buffered_updated".to_vec())
+            );
+            v.clock.close(snap_b.start);
+            assert!(ts_b > ts);
+        }
+    }
+
+    /// S1.1.4 (w3-seams P1 + P3 #2b): saturating all `MAX_WORKERS` operation slots before `commit`
+    /// (or `abort`) on a writer with a changed row never leaves unrestored rows poisoned with
+    /// `STATUS_ABORTED` and never leaks `Clock::writing`.
+    #[test]
+    fn w3_seams_full_op_workers_saturation_restores_rows_without_poisoning_or_leaking_writing() {
+        let max = usize::from(VersionHandle::MAX_WORKERS);
+        for validation in [Validation::Precision, Validation::Ssi, Validation::Occ] {
+            let v = db().with_validation(validation);
+            let t = v.tree(0).unwrap();
+            let mut d = Descender::new();
+            let mut seed = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut seed, b"k", b"v0")
+                .unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut seed, b"r", b"r0")
+                .unwrap();
+            v.commit(seed, &mut d).unwrap();
+
+            let mut w = v.clock.begin().unwrap();
+            let _ = t.read(&v.pool, &mut d, &v.clock, &mut w, b"r").unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut w, b"k", b"v1")
+                .unwrap();
+
+            // Prior non-conflicting commit so Precision/SSI/OCC all enter validation.
+            let mut other = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut other, b"z", b"z0")
+                .unwrap();
+            v.commit(other, &mut d).unwrap();
+
+            let mut held = Vec::with_capacity(max);
+            for _ in 0..max {
+                held.push(v.clock.op_workers.enter_reclaim_epoch().unwrap());
+            }
+            assert!(matches!(
+                v.clock.op_workers.enter_reclaim_epoch(),
+                Err(LimboError::Busy)
+            ));
+
+            let res = v.commit(w, &mut d);
+            assert!(
+                matches!(res, Err(LimboError::Busy)),
+                "validation {validation:?} with all slots held should refuse Busy, got {res:?}"
+            );
+            drop(held);
+
+            assert!(
+                matches!(
+                    v.clock.when_unwritten(0, std::thread::current().id()),
+                    Ok(None)
+                ),
+                "Clock::writing leaked after Busy commit refusal under {validation:?}"
+            );
+            let snap = v.clock.snapshot().unwrap();
+            assert_eq!(
+                t.get(&v.pool, &mut d, &v.clock, &snap, b"k").unwrap(),
+                Some(b"v0".to_vec()),
+                "row must be restored to prior committed value under {validation:?}"
+            );
+            v.clock.close(snap.start);
+
+            let mut next = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut next, b"k", b"v2")
+                .unwrap();
+            v.commit(next, &mut d).unwrap();
+            let snap2 = v.clock.snapshot().unwrap();
+            assert_eq!(
+                t.get(&v.pool, &mut d, &v.clock, &snap2, b"k").unwrap(),
+                Some(b"v2".to_vec())
+            );
+            v.clock.close(snap2.start);
+        }
+
+        // Direct `abort` under full `MAX_WORKERS` saturation must also restore cleanly.
+        let v = db();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut seed = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut seed, b"k", b"base")
+            .unwrap();
+        v.commit(seed, &mut d).unwrap();
+
+        let mut w = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut w, b"k", b"aborted")
+            .unwrap();
+        let mut held = Vec::with_capacity(max);
+        for _ in 0..max {
+            held.push(v.clock.op_workers.enter_reclaim_epoch().unwrap());
+        }
+        v.abort(w, &mut d)
+            .expect("abort must restore rows even when all op_workers slots are saturated");
+        drop(held);
+
+        assert!(matches!(
+            v.clock.when_unwritten(0, std::thread::current().id()),
+            Ok(None)
+        ));
+        let mut next = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut next, b"k", b"clean")
+            .unwrap();
+        v.commit(next, &mut d).unwrap();
+        let snap = v.clock.snapshot().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &snap, b"k").unwrap(),
+            Some(b"clean".to_vec())
+        );
+        v.clock.close(snap.start);
+    }
+
+    /// S1.1.4 (w3-seams P3 #2c + P1 overflow drop): committed status slabs retire and reclaim once
+    /// stamping finishes, and dropping an unfinalized overflow transaction cleans up
+    /// `overflow_states` without stranding `Writer::Open`.
+    #[test]
+    fn w3_seams_committed_status_slab_reclaims_and_overflow_drop_cleans_up() {
+        let v = db().with_validation(Validation::Snapshot);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+
+        // Fill and commit every entry of slab 0 (ids 0..STATUS_SLAB_LEN).
+        for i in 0..STATUS_SLAB_LEN {
+            let mut w = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut w, b"k", &i.to_le_bytes())
+                .unwrap();
+            v.commit(w, &mut d).unwrap();
+        }
+        // Trigger reclamation; slab 0 must retire and reclaim completely after stamping.
+        v.clock.try_reclaim_status_slabs();
+        assert_eq!(
+            v.clock.statuses.resolve(0),
+            TxnStatus::Unknown,
+            "committed slab 0 must reclaim after post-publish stamping releases it"
+        );
+        assert_eq!(v.clock.statuses.retired_slabs(), 0);
+        assert_eq!(v.clock.statuses.active_slabs(), 0);
+
+        // Pin one open txn in each of the STATUS_MAX_SLABS slabs to force an overflow txn.
+        let mut pins = Vec::with_capacity(STATUS_MAX_SLABS);
+        for _ in 0..STATUS_MAX_SLABS {
+            let pin = v.clock.begin().unwrap();
+            pins.push(pin);
+            for _ in 1..STATUS_SLAB_LEN {
+                let filler = v.clock.begin().unwrap();
+                v.abort(filler, &mut d).unwrap();
+            }
+        }
+        let ov = v.clock.begin().unwrap();
+        let ov_id = ov.id;
+        assert!(v.clock.is_txn_open(ov_id));
+        drop(ov);
+        assert!(
+            !v.clock.is_txn_open(ov_id),
+            "dropping an unfinalized overflow transaction must remove it from overflow_states"
+        );
+
+        // P4: committing an overflow txn and forgetting with `release_overflow = false` (simulating
+        // failed post-publish stamping) must keep its committed ts resolvable even after `Txn::drop`,
+        // while `release_overflow = true` removes it cleanly.
+        let mut ov_unstamped = v.clock.begin().unwrap();
+        let unstamped_id = ov_unstamped.id;
+        let committed_ts = v.clock.commit(&ov_unstamped, |_, _| Ok(())).unwrap();
+        ov_unstamped.finalized = true;
+        let _ = v.clock.forget(&mut ov_unstamped, false, false).unwrap();
+        drop(ov_unstamped);
+        assert_eq!(
+            v.clock.resolve(unstamped_id).unwrap(),
+            Writer::Committed(committed_ts),
+            "unstamped overflow commit must stay resolvable after Clock::forget(..., false) and Drop"
+        );
+
+        let mut ov_stamped = v.clock.begin().unwrap();
+        let stamped_id = ov_stamped.id;
+        let _ = v.clock.commit(&ov_stamped, |_, _| Ok(())).unwrap();
+        ov_stamped.finalized = true;
+        let _ = v.clock.forget(&mut ov_stamped, false, true).unwrap();
+        drop(ov_stamped);
+        assert!(
+            v.clock.resolve(stamped_id).is_err(),
+            "stamped overflow commit must be removed from overflow_states on Clock::forget(..., true)"
+        );
+
+        for pin in pins {
+            v.abort(pin, &mut d).unwrap();
+        }
     }
 
     /// Do: a transaction changes a row and adds one while another, begun before, reads; then it

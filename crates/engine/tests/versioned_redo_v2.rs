@@ -2213,3 +2213,115 @@ fn p1_4_a_renewed_snapshot_never_hides_a_header_lost_update() {
         HeaderMetadata::new(6, 60, 0x4150_4852, 20_000)
     );
 }
+
+/// S1.5.4 (w3-seams P2 #3): when `txn_A` spent an OID inside a rolled-back savepoint (`oid_hw > 0`,
+/// `wrote() == false`) and concurrent `txn_B` has already raised `committed_pg_next_oid` and
+/// `header_oid_ts` inside `log` before `Clock::commit` publishes `visible`, BOTH `end_unwritten`
+/// and `end_unwritten_returning_scratch` must sync through `header_oid_ts` so a power cut cannot
+/// regress `pg_next_oid`.
+#[test]
+fn w3_seams_end_unwritten_syncs_concurrent_header_oid_ts_before_publish() {
+    use std::sync::mpsc;
+
+    for use_scratch in [false, true] {
+        let disk = Arc::new(Simulated::new(603 + u64::from(use_scratch), 2).unwrap());
+        let expected_oid = 30_000u32;
+        let expected_header = HeaderMetadata::new(5, 200, 0x4150_4852, expected_oid);
+        {
+            let db = Arc::new(Database::open(disk.clone(), 512, 1, cmp).unwrap());
+            let mut d = Descender::new();
+            let lane = db.lane();
+            db.commit_header(&mut d, HeaderMetadata::new(4, 100, 0x4150_4852, 20_000))
+                .unwrap();
+
+            // `Feed::offer` runs strictly AFTER `committed_pg_next_oid` and `header_oid_ts` are
+            // updated under `publish.lock()` and strictly BEFORE `Clock::commit` publishes `visible`.
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = std::sync::Mutex::new(release_rx);
+            let armed = Arc::new(AtomicBool::new(true));
+            let armed_cb = Arc::clone(&armed);
+            let feed = Arc::new(Feed::new(
+                0,
+                Arc::new(Capped::new(u64::MAX)),
+                Box::new(move || {
+                    if armed_cb.swap(false, Ordering::AcqRel) {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                    0
+                }),
+            ));
+            db.keep_columns(feed).unwrap();
+
+            // txn_A: spent OID 30_000 inside a rolled-back savepoint (`wrote() == false`).
+            let mut txn_a = if use_scratch {
+                let scratch = TxnScratch::new(db.v.clock.budget());
+                db.begin_with_scratch(scratch).unwrap()
+            } else {
+                db.begin().unwrap()
+            };
+            let sp = txn_a.savepoint();
+            db.set_header(
+                &mut txn_a,
+                HeaderMetadata::new(9, 999, 0x4150_4852, expected_oid),
+            )
+            .unwrap();
+            db.rollback_to(&mut d, &mut txn_a, sp).unwrap();
+            assert!(!txn_a.wrote());
+            assert_eq!(txn_a.pg_next_oid_high_water(), expected_oid);
+
+            let published_before = db.v.clock.published();
+            let expected_b_ts = published_before + 1;
+
+            // txn_B: commits a row on tree 0 + raises header pg_next_oid to 30_000 (`durable = false`),
+            // pausing inside `Feed::offer` before `visible` advances to `expected_b_ts`.
+            let db_b = Arc::clone(&db);
+            let handle = std::thread::spawn(move || {
+                let mut db_d = Descender::new();
+                let mut txn_b = db_b.begin().unwrap();
+                db_b.put(&mut db_d, &mut txn_b, 0, b"row_b", b"val_b")
+                    .unwrap();
+                db_b.set_header(&mut txn_b, expected_header).unwrap();
+                db_b.commit(txn_b, &mut db_d, lane, false).unwrap()
+            });
+
+            entered_rx.recv().unwrap();
+            assert_eq!(
+                db.v.clock.published(),
+                published_before,
+                "txn_B must be paused before Clock::commit publishes visible"
+            );
+            assert!(
+                db.durable() < expected_b_ts,
+                "txn_B's OID advance must not be durable yet"
+            );
+
+            if use_scratch {
+                let (leftover, scratch) = db.end_unwritten_returning_scratch(txn_a).unwrap();
+                assert!(leftover.is_none());
+                assert!(scratch.is_some());
+            } else {
+                assert!(db.end_unwritten(txn_a).unwrap().is_none());
+            }
+
+            assert!(
+                db.durable() >= expected_b_ts,
+                "end_unwritten (use_scratch={use_scratch}) returned without syncing txn_B's header_oid_ts={expected_b_ts} (durable={})",
+                db.durable()
+            );
+
+            release_tx.send(()).unwrap();
+            let b_ts = handle.join().unwrap();
+            assert_eq!(b_ts, expected_b_ts);
+        }
+
+        disk.power_cut().unwrap();
+        let reopened = Database::open(disk, 512, 1, cmp).unwrap();
+        assert_eq!(
+            reopened.header_metadata().pg_next_oid,
+            expected_oid,
+            "power cut must not regress pg_next_oid after end_unwritten (use_scratch={use_scratch})"
+        );
+    }
+}

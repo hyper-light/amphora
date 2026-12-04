@@ -1314,6 +1314,29 @@ impl<T> TreeTable<T> {
         slot.value.get()
     }
 
+    /// Lock-free lookup of a live tree slot without pinning an operation epoch, for slot payloads
+    /// that self-protect against concurrent reclamation (such as `ArcSwapOption`).
+    #[inline]
+    pub(super) fn get_live_unpinned(&self, id: u64) -> Option<&T> {
+        let slot = self.slot_ref(id)?;
+        if slot.state.load(Ordering::Acquire) != TREE_LIVE {
+            return None;
+        }
+        slot.value.get()
+    }
+
+    /// Lock-free lookup of any initialized tree slot (`Live` through `Reclaimed`) without pinning
+    /// an operation epoch, for rollback restore and post-publish stamping on self-protecting slot
+    /// payloads.
+    #[inline]
+    pub(super) fn get_initialized_unpinned(&self, id: u64) -> Option<&T> {
+        let slot = self.slot_ref(id)?;
+        if slot.state.load(Ordering::Acquire) < TREE_LIVE {
+            return None;
+        }
+        slot.value.get()
+    }
+
     /// Returns the current lifecycle state of slot `id`, or `None` if `id` is out of range or its
     /// segment has not been allocated.
     #[must_use]
@@ -1567,6 +1590,28 @@ enum Release {
     Later,
 }
 
+/// How [`TxnStatusTable::retire_inner`] stamps a sealed slab's `retire_epoch`.
+enum RetireEpoch<'a> {
+    Fixed(u64),
+    Advance(&'a WorkerTable),
+}
+
+/// RAII Dekker pin keeping `slab.open_count >= 1` while `release_committed` or `finalize_as`
+/// inspects and mutates a status word, dropping `release_count` on exit (`1` on error or deferred
+/// release, `2` when also releasing `begin`'s pin atomically).
+struct SlabPin<'a> {
+    slab: &'a StatusSlab,
+    release_count: usize,
+}
+
+impl Drop for SlabPin<'_> {
+    fn drop(&mut self) {
+        self.slab
+            .open_count
+            .fetch_sub(self.release_count, Ordering::AcqRel);
+    }
+}
+
 /// Lock-free, bounded, epoch-reclaimed direct-indexed transaction status table.
 ///
 /// Replaces `Clock::states: Vec<Mutex<FxHashMap<u64, State>>>` with a fixed ring of `max_slabs`
@@ -1792,6 +1837,42 @@ impl TxnStatusTable {
         self.finalize_as(txn_id, ts | STATUS_PENDING_BIT, Release::Later)
     }
 
+    fn pin_active_slab<'a>(slab: &'a StatusSlab, slab_id: u64, txn_id: u64) -> Result<SlabPin<'a>> {
+        loop {
+            if slab.slab_id.load(Ordering::Acquire) != slab_id {
+                return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
+            }
+            // Dekker handshake with `retire_inner`: pin `open_count` with `SeqCst` before checking
+            // `phase == PHASE_ACTIVE && slab_id == target` so the slab cannot retire or recycle
+            // out from under `release_committed` or `finalize_as`.
+            slab.open_count.fetch_add(1, Ordering::SeqCst);
+            let phase = slab.phase.load(Ordering::SeqCst);
+            if slab.slab_id.load(Ordering::SeqCst) != slab_id {
+                slab.open_count.fetch_sub(1, Ordering::AcqRel);
+                return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
+            }
+            match phase {
+                PHASE_ACTIVE => {
+                    return Ok(SlabPin {
+                        slab,
+                        release_count: 1,
+                    });
+                }
+                PHASE_SEALING => {
+                    slab.open_count.fetch_sub(1, Ordering::AcqRel);
+                    #[cfg(shuttle)]
+                    shuttle::thread::yield_now();
+                    #[cfg(not(shuttle))]
+                    std::hint::spin_loop();
+                }
+                _ => {
+                    slab.open_count.fetch_sub(1, Ordering::AcqRel);
+                    return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
+                }
+            }
+        }
+    }
+
     /// Lets `txn_id`'s slab retire once more after [`TxnStatusTable::commit_pending`], once. Refuses
     /// an id whose slab is not the one it committed in or that never began (`NoSuchTransactionID`),
     /// and one with no pending commit, open, aborted, committed outright or already released
@@ -1802,9 +1883,7 @@ impl TxnStatusTable {
             .slabs
             .get(ring_idx)
             .ok_or_else(|| LimboError::InternalError("epoch_slots: missing status slab".into()))?;
-        if slab.slab_id.load(Ordering::Acquire) != slab_id {
-            return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
-        }
+        let mut pin = Self::pin_active_slab(slab, slab_id, txn_id)?;
         let Some(entries) = slab.entries.get() else {
             return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
         };
@@ -1827,7 +1906,7 @@ impl TxnStatusTable {
             Ordering::Acquire,
         )
         .map_err(|_| not_pending())?;
-        slab.open_count.fetch_sub(1, Ordering::AcqRel);
+        pin.release_count = 2;
         Ok(())
     }
 
@@ -1846,9 +1925,7 @@ impl TxnStatusTable {
             .slabs
             .get(ring_idx)
             .ok_or_else(|| LimboError::InternalError("epoch_slots: missing status slab".into()))?;
-        if slab.slab_id.load(Ordering::Acquire) != slab_id {
-            return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
-        }
+        let mut pin = Self::pin_active_slab(slab, slab_id, txn_id)?;
         let Some(entries) = slab.entries.get() else {
             return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
         };
@@ -1863,12 +1940,12 @@ impl TxnStatusTable {
             Ordering::Acquire,
         ) {
             Ok(_) => {
-                // Increment `finalized_count` strictly BEFORE dropping `open_count`: while
-                // `open_count >= 1`, `slab` cannot retire or recycle; after `open_count` drops,
-                // never touch `slab` again so a preempted finalizer cannot ABA a recycled slab.
+                // Increment `finalized_count` strictly BEFORE `pin` drops `open_count`: while
+                // `open_count >= 1`, `slab` cannot retire or recycle; after `pin` drops, never
+                // touch `slab` again so a preempted finalizer cannot ABA a recycled slab.
                 slab.finalized_count.fetch_add(1, Ordering::AcqRel);
                 if release == Release::Now {
-                    slab.open_count.fetch_sub(1, Ordering::AcqRel);
+                    pin.release_count = 2;
                 }
                 Ok(())
             }
@@ -1905,8 +1982,8 @@ impl TxnStatusTable {
         decode_txn_status(raw)
     }
 
-    /// Epoch-pinned hot-path status lookup: verifies slab identity and performs one
-    /// `AtomicU64::load(Acquire)` with zero locks, zero `FxHashMap`, and zero `Arc`.
+    /// Epoch-pinned hot-path status lookup: verifies slab identity before and after loading the
+    /// status cell so a recycled slab never returns a newer transaction's status.
     #[inline]
     #[must_use]
     pub fn resolve_pinned(&self, txn_id: u64, _guard: &EpochGuard<'_>) -> TxnStatus {
@@ -1925,25 +2002,43 @@ impl TxnStatusTable {
         let Some(cell) = entries.get(offset) else {
             return TxnStatus::Unknown;
         };
-        decode_txn_status(cell.load(Ordering::Acquire))
+        let raw = cell.load(Ordering::Acquire);
+        if slab.slab_id.load(Ordering::Acquire) != slab_id {
+            return TxnStatus::Unknown;
+        }
+        decode_txn_status(raw)
     }
 
     /// Stamps `current_epoch` on every completely filled and finalized slab (`finalized ==
     /// slab_len && open == 0`), marking it ready for [`TxnStatusTable::reclaim`] once
     /// `min_active_epoch > current_epoch`.
     pub fn retire_completed(&self, current_epoch: u64) -> Result<usize> {
-        self.retire_inner(None, current_epoch)
+        self.retire_inner(None, RetireEpoch::Fixed(current_epoch))
+    }
+
+    /// Atomically seals every completely filled and finalized slab (`PHASE_ACTIVE ->
+    /// PHASE_SEALING`), issues a `SeqCst` fence, advances `workers`'s global epoch, stamps
+    /// `retire_epoch = new_epoch - 1`, and publishes `PHASE_RETIRED` (mirroring
+    /// [`TreeTable::drop_tree_advancing`]).
+    pub fn retire_completed_advancing(&self, workers: &WorkerTable) -> Result<usize> {
+        self.retire_inner(None, RetireEpoch::Advance(workers))
     }
 
     /// Retires every completed slab and every sparsely-populated active slab whose entire ID
     /// range lies strictly below `min_future_txn_id` and currently has `open_count == 0`.
     pub fn retire_before(&self, min_future_txn_id: u64, current_epoch: u64) -> Result<usize> {
-        self.retire_inner(Some(min_future_txn_id), current_epoch)
+        self.retire_inner(Some(min_future_txn_id), RetireEpoch::Fixed(current_epoch))
     }
 
-    fn retire_inner(&self, min_future_txn_id: Option<u64>, current_epoch: u64) -> Result<usize> {
-        if current_epoch == EPOCH_UNPINNED {
-            return Err(LimboError::IntegerOverflow);
+    fn retire_inner(
+        &self,
+        min_future_txn_id: Option<u64>,
+        epoch: RetireEpoch<'_>,
+    ) -> Result<usize> {
+        if let RetireEpoch::Fixed(current_epoch) = epoch {
+            if current_epoch == EPOCH_UNPINNED {
+                return Err(LimboError::IntegerOverflow);
+            }
         }
         let mut newly_retired = 0usize;
         for slab in self.slabs.iter() {
@@ -1981,7 +2076,8 @@ impl TxnStatusTable {
             {
                 continue;
             }
-            // Dekker + ABA re-check against concurrent `begin` and slab recycling.
+            // Dekker + ABA re-check against concurrent `begin`, `finalize_as`, `release_committed`,
+            // and slab recycling.
             let still_same_slab = slab.slab_id.load(Ordering::SeqCst) == sid;
             let still_no_open = slab.open_count.load(Ordering::SeqCst) == 0;
             let still_eligible =
@@ -1990,7 +2086,20 @@ impl TxnStatusTable {
                 slab.phase.store(PHASE_ACTIVE, Ordering::Release);
                 continue;
             }
-            slab.retire_epoch.store(current_epoch, Ordering::Release);
+            let retire_epoch = match epoch {
+                RetireEpoch::Fixed(ep) => ep,
+                RetireEpoch::Advance(workers) => {
+                    atomic::fence(Ordering::SeqCst);
+                    match workers.advance_epoch() {
+                        Ok(new_epoch) => new_epoch.saturating_sub(1),
+                        Err(err) => {
+                            slab.phase.store(PHASE_ACTIVE, Ordering::Release);
+                            return Err(err);
+                        }
+                    }
+                }
+            };
+            slab.retire_epoch.store(retire_epoch, Ordering::Release);
             slab.phase.store(PHASE_RETIRED, Ordering::Release);
             newly_retired = newly_retired.saturating_add(1);
         }

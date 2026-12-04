@@ -1492,3 +1492,199 @@ fn epq_overflow_error_preserves_existing_pins_and_writing_gen_tracking() {
     assert_eq!(guard.writing_gen(), 0);
     assert_eq!(workers.gc_snapshot(&visible).active_writers, 0);
 }
+
+/// S1.1.4 (w3-seams P2 #2): `resolve_pinned` must re-verify `slab_id` after loading the status
+/// cell so a slab recycled mid-read returns `TxnStatus::Unknown` and never returns a newer
+/// transaction's status for an older `txn_id`.
+#[test]
+fn w3_seams_resolve_pinned_returns_unknown_when_slab_recycles_mid_read() {
+    let table = Arc::new(TxnStatusTable::new(1, 1).unwrap());
+    let reader_workers = WorkerTable::new(4).unwrap();
+    let visible = AtomicU64::new(1);
+    let current_id = AtomicU64::new(0);
+    let done = AtomicBool::new(false);
+    let start = Barrier::new(3);
+
+    const ROUNDS: u64 = 40_000;
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            let table = Arc::clone(&table);
+            let reader_workers = &reader_workers;
+            let visible = &visible;
+            let current_id = &current_id;
+            let done = &done;
+            let start = &start;
+            scope.spawn(move || {
+                let mut lease = reader_workers.acquire().unwrap();
+                let guard = lease.enter(visible).unwrap();
+                start.wait();
+                while !done.load(Ordering::Acquire) {
+                    let id = current_id.load(Ordering::Acquire);
+                    let status = table.resolve_pinned(id, &guard);
+                    if id.is_multiple_of(2) {
+                        let valid = match status {
+                            TxnStatus::Unknown | TxnStatus::Open => true,
+                            TxnStatus::Committed(ts) => ts == id + 1,
+                            TxnStatus::Aborted => false,
+                        };
+                        assert!(
+                            valid,
+                            "even txn {id} observed recycled slab status {status:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                status,
+                                TxnStatus::Unknown | TxnStatus::Open | TxnStatus::Aborted
+                            ),
+                            "odd txn {id} observed recycled slab status {status:?}"
+                        );
+                    }
+                }
+            });
+        }
+
+        start.wait();
+        for id in 0..ROUNDS {
+            current_id.store(id, Ordering::Release);
+            table.begin(id).unwrap();
+            if id.is_multiple_of(2) {
+                table.commit(id, id + 1).unwrap();
+            } else {
+                table.abort(id).unwrap();
+            }
+            assert_eq!(table.retire_completed(1).unwrap(), 1);
+            assert_eq!(table.reclaim(2), 1);
+        }
+        done.store(true, Ordering::Release);
+    });
+}
+
+/// S1.1.4 (w3-seams P2 #2 + P3 #1): `retire_completed_advancing` atomically seals the slab and
+/// advances `WorkerTable`'s global epoch so a slab visible to an active `EpochGuard` is never
+/// recycled (even if the epoch had already moved before retirement), AND concurrent ABA callers
+/// racing `release_committed` / `commit` / `abort` against rapid 1x1 slab recycling never corrupt
+/// newer transactions' status words or `open_count`.
+#[test]
+fn w3_seams_retire_completed_advancing_protects_active_guards_and_dekker_pin_prevents_aba() {
+    // Part 1: `retire_completed_advancing` never recycles a slab visible to an active `EpochGuard`,
+    // even when other epoch advances occurred before retirement.
+    let workers = WorkerTable::new(4).unwrap();
+    let visible = AtomicU64::new(1);
+    let table = TxnStatusTable::new(4, 2).unwrap();
+
+    for id in 0..4u64 {
+        table.begin(id).unwrap();
+        table.commit(id, id + 10).unwrap();
+    }
+    // Simulate a prior unrelated epoch advance (1 -> 2), then a reader pins at epoch 2.
+    let _ = workers.advance_epoch().unwrap();
+    let mut lease = workers.acquire().unwrap();
+    let guard = lease.enter(&visible).unwrap();
+    let pinned_ep = guard.epoch();
+
+    assert_eq!(table.retire_completed_advancing(&workers).unwrap(), 1);
+    assert!(
+        workers.current_epoch() > pinned_ep,
+        "retire_completed_advancing must advance global epoch strictly past active guard"
+    );
+
+    let wm_pinned = workers.gc_snapshot(&visible);
+    assert_eq!(
+        table.reclaim(wm_pinned.min_active_epoch),
+        0,
+        "reclaim must not recycle a slab retired via retire_completed_advancing while guard is active"
+    );
+    assert_eq!(table.resolve_pinned(0, &guard), TxnStatus::Committed(10));
+    assert_eq!(table.resolve_pinned(3, &guard), TxnStatus::Committed(13));
+
+    drop(guard);
+    drop(lease);
+    let wm_free = workers.gc_snapshot(&visible);
+    assert_eq!(table.reclaim(wm_free.min_active_epoch), 1);
+    assert_eq!(table.resolve(0), TxnStatus::Unknown);
+    assert_eq!(table.active_slabs(), 0);
+    assert_eq!(table.retired_slabs(), 0);
+
+    // Part 2 (P3 #1): Concurrent ABA stress on a 1x1 ring where stray threads hammer
+    // `release_committed`, `commit`, and `abort` on older IDs while live transactions cycle
+    // `begin -> commit_pending -> release_committed` alongside `retire_completed_advancing` +
+    // `reclaim`.
+    let aba_workers = WorkerTable::new(8).unwrap();
+    let aba_vis = AtomicU64::new(1);
+    let aba_table = Arc::new(TxnStatusTable::new(1, 1).unwrap());
+    let latest_id = AtomicU64::new(0);
+    let finished = AtomicBool::new(false);
+    let start = Barrier::new(5);
+
+    const ABA_ROUNDS: u64 = 4_000;
+    thread::scope(|scope| {
+        // 2 adversarial threads hammering stale IDs with release_committed / commit / abort.
+        for t_idx in 0..2u64 {
+            let aba_table = Arc::clone(&aba_table);
+            let latest_id = &latest_id;
+            let finished = &finished;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                while !finished.load(Ordering::Acquire) {
+                    let cur = latest_id.load(Ordering::Acquire);
+                    if let Some(old) = cur.checked_sub(1 + t_idx) {
+                        let _ = aba_table.release_committed(old);
+                        let _ = aba_table.commit(old, old + 1);
+                        let _ = aba_table.abort(old);
+                    }
+                }
+            });
+        }
+
+        // 2 GC threads racing retire_completed_advancing + reclaim.
+        for _ in 0..2 {
+            let aba_workers = &aba_workers;
+            let aba_vis = &aba_vis;
+            let aba_table = Arc::clone(&aba_table);
+            let finished = &finished;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                while !finished.load(Ordering::Acquire) {
+                    let _ = aba_table.retire_completed_advancing(aba_workers);
+                    let wm = aba_workers.gc_snapshot(aba_vis);
+                    let _ = aba_table.reclaim(wm.min_active_epoch);
+                }
+            });
+        }
+
+        // Owner thread cycling valid txns through commit_pending -> release_committed.
+        start.wait();
+        for id in 0..ABA_ROUNDS {
+            loop {
+                match aba_table.begin(id) {
+                    Ok(()) => break,
+                    Err(LimboError::Busy) => {
+                        let _ = aba_table.retire_completed_advancing(&aba_workers);
+                        let wm = aba_workers.gc_snapshot(&aba_vis);
+                        let _ = aba_table.reclaim(wm.min_active_epoch);
+                    }
+                    Err(other) => panic!("unexpected begin({id}) error: {other:?}"),
+                }
+            }
+            latest_id.store(id, Ordering::Release);
+            let ts = id + 100;
+            aba_table
+                .commit_pending(id, ts)
+                .unwrap_or_else(|e| panic!("commit_pending({id}) failed under ABA stress: {e:?}"));
+            assert_eq!(aba_table.resolve(id), TxnStatus::Committed(ts));
+            aba_table.release_committed(id).unwrap_or_else(|e| {
+                panic!("release_committed({id}) failed under ABA stress: {e:?}")
+            });
+        }
+        finished.store(true, Ordering::Release);
+    });
+
+    let _ = aba_table.retire_completed_advancing(&aba_workers).unwrap();
+    let wm = aba_workers.gc_snapshot(&aba_vis);
+    let _ = aba_table.reclaim(wm.min_active_epoch);
+    assert_eq!(aba_table.active_slabs(), 0);
+    assert_eq!(aba_table.retired_slabs(), 0);
+}

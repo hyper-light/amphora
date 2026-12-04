@@ -23,7 +23,7 @@ use std::time::Duration;
 use amphora::memory::{Budget, Reading, Readings, Use};
 use amphora::postgres::execute::{Database, Executor, SessionRole};
 use amphora::postgres::extended::{Message, Values};
-use amphora::postgres::session::{Flow, Statements, TxStatus};
+use amphora::postgres::session::{Copy, Flow, Statements, TxStatus};
 
 #[derive(Default)]
 struct Woken(AtomicUsize);
@@ -1380,4 +1380,67 @@ fn item_2_1_a_waited_autocommit_for_update_leaves_the_next_begin_free_to_name_it
     assert_eq!(s[2].ok("begin deferrable").tags, ["BEGIN"]);
     assert_eq!(shown(&mut s[2], "transaction_deferrable"), "on");
     s[2].ok("commit");
+}
+
+/// Item 2.1 (w3-seams P2 #4): `COPY ... FROM STDIN` inside an explicit transaction block must call
+/// `take_snapshot()`, marking the transaction as queried so a subsequent
+/// `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE` refuses `25001` AND renewing a `READ COMMITTED`
+/// snapshot so `COPY` sees commits published since the prior statement.
+#[test]
+fn w3_seams_copy_in_explicit_txn_sets_queried_and_renews_read_committed_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    s[0].ok("create table items(id int not null, v int not null)");
+    s[0].ok("alter table items add primary key (id)");
+    s[0].ok("insert into items(id, v) values (1, 100)");
+
+    let copy_in = |session: &mut Session, sql: &str, data: &[u8]| -> Answer {
+        let mut out = Vec::new();
+        assert_eq!(
+            session.executor.simple_query(sql, &mut out).unwrap(),
+            Flow::CopyIn
+        );
+        out.clear();
+        assert_eq!(
+            session.executor.copy(Copy::Data(data), &mut out).unwrap(),
+            Flow::CopyIn
+        );
+        assert_eq!(
+            session.executor.copy(Copy::Done, &mut out).unwrap(),
+            Flow::Done
+        );
+        answer(&out)
+    };
+
+    // Part 1: `BEGIN; COPY ... FROM STDIN; ...; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;`
+    // must refuse `25001` because `COPY` already took a snapshot in the transaction block.
+    s[1].ok("begin");
+    let copied = copy_in(&mut s[1], "copy items(id, v) from stdin", b"10\t1\n");
+    assert_eq!(copied.tags, ["COPY 1"], "{copied:?}");
+    assert!(copied.sqlstates.is_empty(), "{copied:?}");
+    assert_eq!(
+        s[1].run("set transaction isolation level serializable")
+            .sqlstates,
+        ["25001"]
+    );
+    assert_eq!(s[1].executor.status(), TxStatus::Failed);
+    s[1].ok("rollback");
+
+    // Part 2: `READ COMMITTED` snapshot renewal before `COPY`: `s[1]` takes a snapshot via SELECT
+    // seeing `id = 1`, `s[2]` moves `id = 1` to `id = 99` and commits, then `s[1]` runs
+    // `COPY items FROM STDIN` inserting `id = 1`. Without snapshot renewal before `COPY`, `COPY`
+    // sees the stale `id = 1` row and refuses `23505`; with renewal, `COPY 1` succeeds and sees
+    // `s[2]`'s committed change.
+    s[1].ok("begin");
+    assert_eq!(cell(&s[1].ok("select v from items where id = 1")), "100");
+    s[2].ok("update items set id = 99 where id = 1");
+    let copied_rc = copy_in(&mut s[1], "copy items(id, v) from stdin", b"1\t200\n");
+    assert!(
+        copied_rc.sqlstates.is_empty(),
+        "READ COMMITTED COPY must renew snapshot to see concurrently committed update: {copied_rc:?}"
+    );
+    assert_eq!(copied_rc.tags, ["COPY 1"], "{copied_rc:?}");
+    s[1].ok("commit");
+    assert_eq!(cell(&s[0].ok("select v from items where id = 1")), "200");
+    assert_eq!(cell(&s[0].ok("select v from items where id = 99")), "100");
 }

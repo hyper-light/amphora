@@ -220,8 +220,11 @@ throughput, refusals and p99 of each on the suite's write classes and K0 come fr
 
 A race this work found and fixed: a transaction or snapshot read the last published timestamp
 before counting itself open, so a commit and a collection between the two could drop versions it
-needed (and, with validation, the commits it must be checked against). It now reads the timestamp
-under the open snapshots' lock, which the low watermark takes too.
+needed (and, with validation, the commits it must be checked against). It now publishes the
+timestamp lock-free into its own worker slot (`WorkerTable::pin_txn_snapshot` /
+`pin_read_snapshot`), repeating until the value stored before a `SeqCst` fence matches `visible`
+after it, paired with `WorkerTable::gc_snapshot`'s `SeqCst` barrier before scanning worker slots so
+the low watermark never rises above a live snapshot.
 
 ## 6. Durability: a row's change logged once, at commit
 

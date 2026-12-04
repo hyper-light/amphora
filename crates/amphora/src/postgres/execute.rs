@@ -1429,7 +1429,9 @@ impl Executor {
             if *is_from {
                 self.writable("COPY FROM")?;
             }
-            if self.block == Block::None && self.committer.is_some() {
+            if self.block != Block::None {
+                self.take_snapshot()?;
+            } else if self.committer.is_some() {
                 // Run single-statement COPY inside `Block::Started` so its final commit runs off
                 // the event loop at the end of the Query after `CopyIn` (and its `Statement`) drops.
                 self.began = (self.clock)();
