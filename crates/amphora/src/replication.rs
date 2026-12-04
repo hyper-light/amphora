@@ -28,6 +28,10 @@ pub(crate) mod closed;
 pub(crate) mod floor;
 pub(crate) mod members;
 pub(crate) mod readsets;
+pub mod virtual_log_raft;
+pub use virtual_log_raft::{
+    CommitPipeline, Committed, GroupSettings, HyperRaftLoglet, RaftLogGroup,
+};
 
 const BASELINE_DELTA: &[u8] = b"amphora.delta.v1\0";
 /// A lock delta adds the transaction whose vote must be stamped at apply (T-T1.9.R30).

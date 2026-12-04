@@ -1,0 +1,1246 @@
+//! Amphora's log on a hyper-raft group (`docs/CONCURRENCY_DESIGN.md` Phase 3 Items 3.1–3.4): the
+//! engine's [`VirtualLog`] seam served by a replicated loglet, so a [`VirtualLogChain`] sealed on
+//! one node continues on a group at `L + 1` (Balakrishnan et al., "Virtual Consensus in Delos",
+//! OSDI 2020, §3).
+//!
+//! A [`RaftLogGroup`] owns its members' hyper-durable replicas on one owner thread, as
+//! hyper-durable's `Owner` does (its crate docs): appends stage on the member that leads, the
+//! owner proposes each wave of them as one `propose_batch`, and every member applies what its
+//! group committed, under the group's durability class, into its [`HyperRaftLoglet`]. A member
+//! takes appends only once it leads and has applied its own term's first entry, so every entry
+//! committed before is applied and the positions it gives out continue the committed log.
+//!
+//! An entry's bytes: `kind: u8, pos: u64, hlc: u64` little-endian, then the payload, the
+//! caller's bytes copied once and never re-encoded; its context is its proposer's member id.
+//!
+//! [`CommitPipeline`] is the commit path on a member: a [`CommitEnvelope`]'s bytes, checked
+//! (XXH3-64) before they are appended, stamped by the member's [`HlcClock`], replicated, then
+//! indexed into its [`LogTailOverlay`] in commit order as soon as the member applies them, and
+//! handed in that order to a [`KeyPartitionedMaterializer`] its owner drives.
+//!
+//! [`VirtualLogChain`]: amphora_engine::storage::versioned::virtual_log::VirtualLogChain
+//! [`CommitEnvelope`]: amphora_engine::storage::versioned::commit_envelope::CommitEnvelope
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::task::{Wake, Waker};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use amphora_api::replication::Durability;
+use amphora_engine::storage::versioned::commit_envelope::{EnvelopeOp, EnvelopeSlice};
+use amphora_engine::storage::versioned::log_overlay::{
+    CommitOp, DownstreamSink, KeyPartitionedMaterializer, LogTailOverlay, MaterializeTarget,
+    Materialized, OverlayHit, encode_envelope,
+};
+use amphora_engine::storage::versioned::resolver::{HlcClock, HlcTimestamp};
+use amphora_engine::storage::versioned::virtual_log::{
+    AdaptiveWaveLaw, LogPos, LogRecord, LogTicket, VirtualLog,
+};
+use amphora_engine::{BudgetFull, LimboError, Result};
+use hyper_block::block::BlockFile;
+use hyper_durable::{Bytes, EntryRef, Fatal, GroupStore, Output, Point, Replica, StateMachine};
+use hyper_raft::proto::{ConfChangeV2, ConfState, Message};
+
+const KIND_ENTRY: u8 = 1;
+const KIND_SEAL: u8 = 2;
+/// `kind(1) + pos(8) + hlc(8)`.
+const FRAME_HEADER: usize = 17;
+
+fn frame(kind: u8, pos: u64, hlc: u64, payload: &[u8]) -> Result<Vec<u8>> {
+    let len = payload
+        .len()
+        .checked_add(FRAME_HEADER)
+        .ok_or(LimboError::TooBig)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    out.push(kind);
+    out.extend_from_slice(&pos.to_le_bytes());
+    out.extend_from_slice(&hlc.to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn le_u64(b: &[u8], at: usize) -> Option<u64> {
+    let end = at.checked_add(8)?;
+    Some(u64::from_le_bytes(b.get(at..end)?.try_into().ok()?))
+}
+
+/// An entry's frame: its kind, position, timestamp and payload.
+fn parse_frame(data: &[u8]) -> Option<(u8, u64, u64, &[u8])> {
+    Some((
+        *data.first()?,
+        le_u64(data, 1)?,
+        le_u64(data, 9)?,
+        data.get(FRAME_HEADER..)?,
+    ))
+}
+
+fn to_u64(v: usize) -> Result<u64> {
+    u64::try_from(v).map_err(|_| LimboError::IntegerOverflow)
+}
+
+fn poisoned() -> LimboError {
+    LimboError::InternalError("raft loglet: a lock was poisoned".into())
+}
+
+/// The owner thread's doorbell: an append, a control call or a finished log write rings it.
+struct Bell {
+    rung: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Bell {
+    fn ring(&self) {
+        let mut rung = self.rung.lock().unwrap_or_else(PoisonError::into_inner);
+        *rung = true;
+        self.cv.notify_one();
+    }
+
+    /// Returns once rung or at `deadline`, clearing the ring.
+    fn wait_until(&self, deadline: Instant) -> Result<()> {
+        let mut rung = self.rung.lock().map_err(|_| poisoned())?;
+        while !*rung {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            rung = self.cv.wait_timeout(rung, left).map_err(|_| poisoned())?.0;
+        }
+        *rung = false;
+        Ok(())
+    }
+}
+
+impl Wake for Bell {
+    fn wake(self: Arc<Self>) {
+        self.ring();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ring();
+    }
+}
+
+/// A loglet member's lifecycle as the group's log decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Open,
+    /// This member proposed the seal and refuses appends until it commits.
+    Sealing,
+    /// The group committed its seal after position `at`: every member refuses appends.
+    Sealed {
+        at: u64,
+    },
+    /// The member's replica stopped or failed: it applies nothing more.
+    Stopped,
+}
+
+/// An append this member gave a position and the group has not applied yet. `frame` is held
+/// until proposed; `proposed_in` is the term that proposal was made in.
+struct Pending {
+    pos: u64,
+    hlc: u64,
+    bytes: u64,
+    frame: Option<Vec<u8>>,
+    proposed_in: Option<u64>,
+}
+
+struct TailState {
+    phase: Phase,
+    /// The term this member leads in, its own term's first entry applied: appends are taken.
+    lead: Option<u64>,
+    next_pos: u64,
+    last_hlc: u64,
+    pending: VecDeque<Pending>,
+    /// The seal frame this member proposes, while it has not proposed it.
+    seal: Option<Vec<u8>>,
+    /// Positions this member gave out that another leader's entries took: refused for good, and
+    /// this member gives out no position again, so a ticket names one append only.
+    refused: Option<(u64, u64)>,
+    /// Applied entries the log keeps until compaction, in position order.
+    records: VecDeque<LogRecord>,
+    /// Bytes of pending appends and kept records, bounded by the tail's budget.
+    held: u64,
+    durable: u64,
+}
+
+impl TailState {
+    fn takes_appends(&self) -> Result<u64> {
+        match (self.phase, self.lead, self.refused) {
+            (Phase::Open, Some(term), None) => Ok(term),
+            _ => Err(LimboError::ReadOnly),
+        }
+    }
+}
+
+/// One member's view of the group's log: shared by its state machine on the owner thread and
+/// its loglet handles.
+struct Tail {
+    id: u64,
+    budget: u64,
+    state: Mutex<TailState>,
+    changed: Condvar,
+    durable: AtomicU64,
+    materialized: AtomicU64,
+    bell: Arc<Bell>,
+}
+
+impl Tail {
+    fn lock(&self) -> Result<MutexGuard<'_, TailState>> {
+        self.state.lock().map_err(|_| poisoned())
+    }
+
+    /// Applies one committed entry of the group's log, in log order.
+    fn commit(&self, entry: &EntryRef<'_>) -> std::result::Result<(), Fatal> {
+        let (kind, pos, hlc, payload) =
+            parse_frame(entry.data).ok_or(Fatal("raft loglet: a malformed entry"))?;
+        let proposer = le_u64(entry.context, 0).unwrap_or(0);
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| Fatal("raft loglet: tail lock poisoned"))?;
+        if let Phase::Sealed { .. } = st.phase {
+            return Err(Fatal("raft loglet: an entry after the seal"));
+        }
+        if kind == KIND_SEAL {
+            st.phase = Phase::Sealed { at: st.durable };
+            self.changed.notify_all();
+            return Ok(());
+        }
+        if kind != KIND_ENTRY {
+            return Err(Fatal("raft loglet: an entry of no known kind"));
+        }
+        if Some(pos) != st.durable.checked_add(1) {
+            return Err(Fatal("raft loglet: an entry out of position"));
+        }
+        if let Some(front) = st.pending.front()
+            && front.pos == pos
+        {
+            if proposer == self.id && front.hlc == hlc {
+                let bytes = front.bytes;
+                st.pending.pop_front();
+                st.held = st.held.saturating_sub(bytes);
+            } else {
+                let through = st.pending.back().map_or(pos, |p| p.pos);
+                let freed = st
+                    .pending
+                    .iter()
+                    .fold(0u64, |a, p| a.saturating_add(p.bytes));
+                st.pending.clear();
+                st.held = st.held.saturating_sub(freed);
+                st.refused = Some((pos, through));
+                st.lead = None;
+            }
+        }
+        let kept = to_u64(payload.len()).map_err(|_| Fatal("raft loglet: entry size"))?;
+        st.held = st
+            .held
+            .checked_add(kept)
+            .filter(|held| *held <= self.budget)
+            .ok_or(Fatal("raft loglet: kept records passed the tail budget"))?;
+        st.records.push_back(LogRecord {
+            pos: LogPos(pos),
+            hlc_ts: hlc,
+            payload: payload.to_vec(),
+        });
+        st.last_hlc = st.last_hlc.max(hlc);
+        st.durable = pos;
+        self.durable.store(pos, Ordering::Release);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// What the owner proposes now for this member, given whether it leads in `term`: the
+    /// frames not yet proposed, as `k` waves of [`AdaptiveWaveLaw`] split them.
+    fn proposals(
+        &self,
+        ready: Option<u64>,
+        law: &AdaptiveWaveLaw,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut st = self.lock()?;
+        let mut out = Vec::new();
+        if st.lead != ready {
+            if let Some(term) = ready {
+                let stale = st
+                    .pending
+                    .iter()
+                    .any(|p| p.proposed_in.is_some_and(|t| t != term));
+                if stale {
+                    // Proposed in an earlier term and not applied once this member's own term
+                    // applied: the group dropped them.
+                    let from = st.pending.front().map_or(0, |p| p.pos);
+                    let through = st.pending.back().map_or(0, |p| p.pos);
+                    let freed = st
+                        .pending
+                        .iter()
+                        .fold(0u64, |a, p| a.saturating_add(p.bytes));
+                    st.pending.clear();
+                    st.held = st.held.saturating_sub(freed);
+                    st.refused = Some((from, through));
+                }
+                st.next_pos = st
+                    .durable
+                    .checked_add(1)
+                    .and_then(|n| n.checked_add(to_u64(st.pending.len()).ok()?))
+                    .ok_or(LimboError::IntegerOverflow)?;
+            }
+            st.lead = if st.refused.is_some() { None } else { ready };
+            self.changed.notify_all();
+        }
+        let Some(term) = st.lead else {
+            return Ok(out);
+        };
+        let queued = to_u64(st.pending.iter().filter(|p| p.frame.is_some()).count())?;
+        let take = queued.div_ceil(law.waves(queued).max(1));
+        let context = self.id.to_le_bytes().to_vec();
+        let mut taken = 0u64;
+        for p in st.pending.iter_mut() {
+            if taken >= take {
+                break;
+            }
+            if let Some(f) = p.frame.take() {
+                p.proposed_in = Some(term);
+                out.push((context.clone(), f));
+                taken = taken.saturating_add(1);
+            }
+        }
+        if st.pending.iter().all(|p| p.frame.is_none())
+            && let Some(seal) = st.seal.take()
+        {
+            out.push((context, seal));
+        }
+        Ok(out)
+    }
+
+    fn stop(&self) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.phase = Phase::Stopped;
+        st.lead = None;
+        self.changed.notify_all();
+    }
+}
+
+/// A member's state machine: the group's log, applied into its [`Tail`]. It keeps nothing of
+/// its own on disk, so a restart replays what the member's raft log states committed
+/// (hyper-durable's `StateMachine::durable`), and the raft log is never compacted under it.
+struct LogMachine {
+    tail: Arc<Tail>,
+    configuration: ConfState,
+}
+
+impl StateMachine for LogMachine {
+    type Answer = ();
+
+    fn apply(
+        &mut self,
+        entry: &EntryRef<'_>,
+        _answers: &mut Vec<()>,
+    ) -> std::result::Result<(), Fatal> {
+        if entry.data.is_empty() {
+            return Ok(());
+        }
+        self.tail.commit(entry)
+    }
+
+    fn apply_change(
+        &mut self,
+        _at: Point,
+        _change: &ConfChangeV2,
+        configuration: &ConfState,
+    ) -> std::result::Result<(), Fatal> {
+        self.configuration = configuration.clone();
+        Ok(())
+    }
+
+    fn durable(&self) -> Point {
+        Point { index: 0, term: 0 }
+    }
+
+    fn configuration(&self) -> &ConfState {
+        &self.configuration
+    }
+
+    fn acts_at_start(&self, _entry: &EntryRef<'_>) -> bool {
+        false
+    }
+
+    fn image(&mut self, _into: &mut Vec<u8>) -> std::result::Result<(Point, ConfState), Fatal> {
+        Err(Fatal(
+            "raft loglet: the log keeps no image; members replay it",
+        ))
+    }
+
+    fn image_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    fn install(
+        &mut self,
+        _image: &[u8],
+        _at: Point,
+        _configuration: &ConfState,
+    ) -> std::result::Result<(), Fatal> {
+        Err(Fatal(
+            "raft loglet: the log keeps no image; members replay it",
+        ))
+    }
+
+    fn persist(&mut self) -> std::result::Result<(), Fatal> {
+        Ok(())
+    }
+}
+
+/// How a group runs: one setting for all its members.
+#[derive(Clone, Debug)]
+pub struct GroupSettings {
+    /// When a commit is acknowledged: a quorum's flushed disks, or members spanning fates.
+    pub durability: Durability,
+    /// The owner's tick, the unit elections and heartbeats are counted in.
+    pub tick: Duration,
+    /// The core's memory room: unstable entries, queued messages and a ready's commits.
+    pub memory_bytes: usize,
+    /// The largest message a member sends.
+    pub message_bytes: usize,
+    /// Each member's bound on the appends it holds and the records it keeps until compaction.
+    pub tail_bytes: u64,
+    /// Each member's write-ahead log.
+    pub log: hyper_log::Config,
+}
+
+/// A call the owner thread runs for a caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Stop(u64),
+    Transfer(u64),
+}
+
+struct Control {
+    command: Option<Command>,
+    done: Option<Result<()>>,
+    closing: bool,
+    /// The member that leads with its own term applied, or 0.
+    leader: u64,
+    term: u64,
+}
+
+struct GroupShared {
+    bell: Arc<Bell>,
+    control: Mutex<Control>,
+    changed: Condvar,
+    /// Messages a stopped member could not take or a member refused: what a network would lose.
+    undelivered: AtomicU64,
+}
+
+impl GroupShared {
+    fn lock(&self) -> Result<MutexGuard<'_, Control>> {
+        self.control.lock().map_err(|_| poisoned())
+    }
+}
+
+type Durable<F> = Replica<GroupStore<F>, LogMachine, Bytes>;
+
+struct Member<F: BlockFile + 'static> {
+    id: u64,
+    replica: Durable<F>,
+    _log: hyper_log::Log<F>,
+    tail: Arc<Tail>,
+    out: Output<()>,
+    law: AdaptiveWaveLaw,
+}
+
+/// A hyper-raft group serving a replicated log, its members on one owner thread.
+pub struct RaftLogGroup {
+    shared: Arc<GroupShared>,
+    tails: Vec<Arc<Tail>>,
+    owner: Option<JoinHandle<()>>,
+}
+
+fn core_settings(id: u64, members: usize, s: &GroupSettings) -> Result<hyper_durable::Settings> {
+    let limits = hyper_raft::Limits::derive(hyper_raft::Stated {
+        message: s.message_bytes,
+        members,
+        memory: s.memory_bytes,
+        depth: 1,
+    })
+    .map_err(|e| LimboError::InvalidArgument(format!("raft loglet: limits: {e}")))?;
+    let fates = match &s.durability {
+        Durability::Persisted => None,
+        Durability::Replicated(fates) => {
+            let mut of = fates.of.clone();
+            of.sort_unstable();
+            Some(hyper_raft::Fates {
+                of,
+                spanning: usize::try_from(fates.spanning)
+                    .map_err(|_| LimboError::IntegerOverflow)?,
+            })
+        }
+    };
+    let memory = to_u64(s.memory_bytes)?;
+    let message = to_u64(s.message_bytes)?;
+    let core = hyper_raft::Config {
+        apply_unpersisted: fates.is_some(),
+        fates,
+        check_quorum: true,
+        pre_vote: true,
+        max_size_per_msg: message,
+        max_uncommitted_size: memory.max(message),
+        max_committed_size_per_ready: memory.max(message),
+        seed: id,
+        ..hyper_raft::Config::new(id, limits)
+    };
+    let quiet = s
+        .tick
+        .checked_mul(u32::try_from(core.election_tick).map_err(|_| LimboError::IntegerOverflow)?)
+        .ok_or(LimboError::IntegerOverflow)?;
+    Ok(hyper_durable::Settings {
+        core,
+        disk: hyper_durable::Disk::Flushed,
+        elections: hyper_raft::Elections::Ticks,
+        quiet,
+    })
+}
+
+impl RaftLogGroup {
+    /// Opens a group of `files.len()` members, ids `1..=n`, each on its log device, and starts
+    /// its owner thread; member 1 campaigns at once.
+    pub fn start<F: BlockFile + 'static>(files: Vec<F>, settings: GroupSettings) -> Result<Self> {
+        let bell = Arc::new(Bell {
+            rung: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+        let voters: Vec<u64> = (1..=to_u64(files.len())?).collect();
+        let mut members = Vec::with_capacity(files.len());
+        let mut tails = Vec::with_capacity(files.len());
+        for (id, file) in voters.iter().copied().zip(files) {
+            let tail = Arc::new(Tail {
+                id,
+                budget: settings.tail_bytes,
+                state: Mutex::new(TailState {
+                    phase: Phase::Open,
+                    lead: None,
+                    next_pos: 1,
+                    last_hlc: 0,
+                    pending: VecDeque::new(),
+                    seal: None,
+                    refused: None,
+                    records: VecDeque::new(),
+                    held: 0,
+                    durable: 0,
+                }),
+                changed: Condvar::new(),
+                durable: AtomicU64::new(0),
+                materialized: AtomicU64::new(0),
+                bell: Arc::clone(&bell),
+            });
+            let log = hyper_log::Log::create(file, settings.log, u128::from(id))
+                .map_err(|e| LimboError::InternalError(format!("raft loglet: log: {e}")))?;
+            let group = GroupStore::claim(&log, 1)
+                .map_err(|e| LimboError::InternalError(format!("raft loglet: claim: {e}")))?;
+            let machine = LogMachine {
+                tail: Arc::clone(&tail),
+                configuration: ConfState {
+                    voters: voters.clone(),
+                    ..ConfState::default()
+                },
+            };
+            let core = core_settings(id, voters.len(), &settings)?;
+            let replica = Replica::open(
+                &core,
+                group,
+                machine,
+                Bytes::new(to_u64(settings.memory_bytes)?),
+            )
+            .map_err(|e| LimboError::InternalError(format!("raft loglet: open: {e}")))?;
+            tails.push(Arc::clone(&tail));
+            members.push(Some(Member {
+                id,
+                replica,
+                _log: log,
+                tail,
+                out: Output::default(),
+                law: AdaptiveWaveLaw::new(),
+            }));
+        }
+        let shared = Arc::new(GroupShared {
+            bell,
+            control: Mutex::new(Control {
+                command: None,
+                done: None,
+                closing: false,
+                leader: 0,
+                term: 0,
+            }),
+            changed: Condvar::new(),
+            undelivered: AtomicU64::new(0),
+        });
+        if let Some(Some(first)) = members.first_mut() {
+            first
+                .replica
+                .campaign()
+                .map_err(|e| LimboError::InternalError(format!("raft loglet: campaign: {e}")))?;
+        }
+        let owner_shared = Arc::clone(&shared);
+        let tick = settings.tick;
+        let owner = std::thread::Builder::new()
+            .name("amphora-raft-loglet".into())
+            .spawn(move || run(members, &owner_shared, tick))
+            .map_err(|e| LimboError::InternalError(format!("raft loglet: owner thread: {e}")))?;
+        shared.bell.ring();
+        Ok(Self {
+            shared,
+            tails,
+            owner: Some(owner),
+        })
+    }
+
+    /// Member `id`'s loglet.
+    pub fn loglet(&self, id: u64) -> Option<HyperRaftLoglet> {
+        let i = usize::try_from(id.checked_sub(1)?).ok()?;
+        self.tails.get(i).map(|tail| HyperRaftLoglet {
+            tail: Arc::clone(tail),
+        })
+    }
+
+    /// Waits until a member other than `past` leads with its own term applied.
+    pub fn wait_leader(&self, past: u64, deadline: Instant) -> Result<u64> {
+        let mut c = self.shared.lock()?;
+        loop {
+            if c.leader != 0 && c.leader != past {
+                return Ok(c.leader);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(LimboError::Busy);
+            }
+            c = self
+                .shared
+                .changed
+                .wait_timeout(c, left)
+                .map_err(|_| poisoned())?
+                .0;
+        }
+    }
+
+    /// Stops member `id` as a crash would: it drives, sends and applies nothing more.
+    pub fn stop(&self, id: u64, deadline: Instant) -> Result<()> {
+        self.call(Command::Stop(id), deadline)
+    }
+
+    /// Asks the leader to hand the lead to `to`.
+    pub fn transfer(&self, to: u64, deadline: Instant) -> Result<()> {
+        self.call(Command::Transfer(to), deadline)
+    }
+
+    /// Messages that reached no member: addressed to a stopped one, or refused by its core.
+    pub fn undelivered(&self) -> u64 {
+        self.shared.undelivered.load(Ordering::Acquire)
+    }
+
+    fn call(&self, command: Command, deadline: Instant) -> Result<()> {
+        let mut c = self.shared.lock()?;
+        while c.command.is_some() || c.done.is_some() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(LimboError::Busy);
+            }
+            c = self
+                .shared
+                .changed
+                .wait_timeout(c, left)
+                .map_err(|_| poisoned())?
+                .0;
+        }
+        c.command = Some(command);
+        self.shared.bell.ring();
+        loop {
+            if let Some(done) = c.done.take() {
+                self.shared.changed.notify_all();
+                return done;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(LimboError::Busy);
+            }
+            c = self
+                .shared
+                .changed
+                .wait_timeout(c, left)
+                .map_err(|_| poisoned())?
+                .0;
+        }
+    }
+}
+
+impl Drop for RaftLogGroup {
+    fn drop(&mut self) {
+        {
+            let mut c = self
+                .shared
+                .control
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            c.closing = true;
+        }
+        self.shared.bell.ring();
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
+        for tail in &self.tails {
+            tail.stop();
+        }
+    }
+}
+
+fn index_of(id: u64) -> Option<usize> {
+    usize::try_from(id.checked_sub(1)?).ok()
+}
+
+fn halt<F: BlockFile + 'static>(members: &mut [Option<Member<F>>], i: usize) {
+    if let Some(m) = members.get_mut(i).and_then(Option::take) {
+        m.tail.stop();
+    }
+}
+
+/// The owner thread: drives every live member whenever its bell rings or a tick is due.
+fn run<F: BlockFile + 'static>(
+    mut members: Vec<Option<Member<F>>>,
+    shared: &Arc<GroupShared>,
+    tick: Duration,
+) {
+    let started = Instant::now();
+    let waker = Waker::from(Arc::clone(&shared.bell));
+    let mut next_tick = started.checked_add(tick).unwrap_or(started);
+    let mut inbox: Vec<Message> = Vec::new();
+    loop {
+        if shared.bell.wait_until(next_tick).is_err() {
+            break;
+        }
+        let command = match shared.control.lock() {
+            Ok(c) if c.closing => break,
+            Ok(mut c) => c.command.take(),
+            Err(_) => break,
+        };
+        if let Some(command) = command {
+            let done = match command {
+                Command::Stop(id) => {
+                    if let Some(i) = index_of(id) {
+                        halt(&mut members, i);
+                    }
+                    Ok(())
+                }
+                Command::Transfer(to) => members
+                    .iter_mut()
+                    .flatten()
+                    .find(|m| m.replica.is_leader())
+                    .map_or(Err(LimboError::Busy), |m| {
+                        m.replica.transfer(to).map_err(|e| {
+                            LimboError::InternalError(format!("raft loglet: transfer: {e}"))
+                        })
+                    }),
+            };
+            if let Ok(mut c) = shared.control.lock() {
+                c.done = Some(done);
+            }
+            shared.changed.notify_all();
+        }
+        let now = Instant::now();
+        if now >= next_tick {
+            for i in 0..members.len() {
+                let ticked = match members.get_mut(i) {
+                    Some(Some(m)) => m.replica.tick().map(|_| ()),
+                    _ => continue,
+                };
+                if ticked.is_err() {
+                    halt(&mut members, i);
+                }
+            }
+            next_tick = now.checked_add(tick).unwrap_or(now);
+        }
+        let at =
+            u64::try_from(now.saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX);
+        let mut again = false;
+        for i in 0..members.len() {
+            let Some(Some(m)) = members.get_mut(i) else {
+                continue;
+            };
+            match drive_member(m, at, &waker, &mut inbox) {
+                Ok(more) => again |= more,
+                Err(_) => halt(&mut members, i),
+            }
+            for message in inbox.drain(..) {
+                again = true;
+                let target = index_of(message.to).and_then(|t| members.get_mut(t));
+                let stepped = match target {
+                    Some(Some(to)) => to.replica.step(message).map_err(|e| (to.id, e)),
+                    _ => Err((0, hyper_durable::ReplicaError::Stalled)),
+                };
+                if let Err((id, e)) = stepped {
+                    shared.undelivered.fetch_add(1, Ordering::AcqRel);
+                    if let hyper_durable::ReplicaError::Fenced(_) = e
+                        && let Some(t) = index_of(id)
+                    {
+                        halt(&mut members, t);
+                    }
+                }
+            }
+        }
+        publish_leader(&members, shared);
+        if again {
+            shared.bell.ring();
+        }
+    }
+    for i in 0..members.len() {
+        halt(&mut members, i);
+    }
+}
+
+/// Proposes the member's waiting appends when it leads, then drives it once. Whether driving
+/// again now does more.
+fn drive_member<F: BlockFile + 'static>(
+    m: &mut Member<F>,
+    at: u64,
+    waker: &Waker,
+    inbox: &mut Vec<Message>,
+) -> Result<bool> {
+    let ready = (m.replica.is_leader() && m.replica.applied().term == m.replica.term())
+        .then(|| m.replica.term());
+    let built = Instant::now();
+    let proposals = m.tail.proposals(ready, &m.law)?;
+    let batches = to_u64(proposals.len())?;
+    m.law.observe_cohort(
+        batches,
+        u64::try_from(built.elapsed().as_nanos()).unwrap_or(u64::MAX),
+    );
+    let proposed = !proposals.is_empty();
+    if proposed {
+        m.replica
+            .propose_batch(proposals)
+            .map_err(|e| LimboError::InternalError(format!("raft loglet: propose: {e}")))?;
+    }
+    let driving = Instant::now();
+    m.out.clear();
+    let driven = m
+        .replica
+        .drive(at, waker, &mut m.out)
+        .map_err(|e| LimboError::InternalError(format!("raft loglet: drive: {e}")))?;
+    if proposed {
+        m.law
+            .observe_flush(u64::try_from(driving.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+    inbox.append(&mut m.out.messages);
+    Ok(driven.more || proposed)
+}
+
+fn publish_leader<F: BlockFile + 'static>(members: &[Option<Member<F>>], shared: &GroupShared) {
+    // A deposed leader keeps its lead until its next drive; the newest term's is the group's.
+    let lead = members
+        .iter()
+        .flatten()
+        .filter_map(|m| {
+            let st = m.tail.state.lock().ok()?;
+            st.lead.map(|term| (m.id, term))
+        })
+        .max_by_key(|(_, term)| *term);
+    let (leader, term) = lead.unwrap_or((0, 0));
+    if let Ok(mut c) = shared.control.lock()
+        && (c.leader != leader || c.term != term)
+    {
+        c.leader = leader;
+        c.term = term;
+        shared.changed.notify_all();
+    }
+}
+
+/// One member's view of its group's log as an engine [`VirtualLog`]: appends are taken while
+/// the member leads; every member applies, serves reads and fences compaction.
+#[derive(Clone)]
+pub struct HyperRaftLoglet {
+    tail: Arc<Tail>,
+}
+
+impl HyperRaftLoglet {
+    /// The member's id in its group.
+    pub fn id(&self) -> u64 {
+        self.tail.id
+    }
+
+    /// Whether the member takes appends now.
+    pub fn leads(&self) -> Result<bool> {
+        Ok(self.tail.lock()?.takes_appends().is_ok())
+    }
+
+    /// The highest timestamp the member appended or applied.
+    pub fn last_hlc(&self) -> Result<u64> {
+        Ok(self.tail.lock()?.last_hlc)
+    }
+
+    /// The fence [`VirtualLog::compact_through`] never crosses.
+    pub fn materialized_pos(&self) -> LogPos {
+        LogPos(self.tail.materialized.load(Ordering::Acquire))
+    }
+
+    /// Waits until the member applied past `after`, waking on its apply; [`LimboError::Busy`]
+    /// at `deadline`, [`LimboError::ReadOnly`] once the member stopped.
+    pub fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos> {
+        let mut st = self.tail.lock()?;
+        loop {
+            if st.durable > after.0 {
+                return Ok(LogPos(st.durable));
+            }
+            if st.phase == Phase::Stopped {
+                return Err(LimboError::ReadOnly);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(LimboError::Busy);
+            }
+            st = self
+                .tail
+                .changed
+                .wait_timeout(st, left)
+                .map_err(|_| poisoned())?
+                .0;
+        }
+    }
+}
+
+impl VirtualLog for HyperRaftLoglet {
+    fn append(&self, payload: &[u8], hlc_ts: u64) -> Result<LogTicket> {
+        let mut st = self.tail.lock()?;
+        st.takes_appends()?;
+        if hlc_ts <= st.last_hlc {
+            return Err(LimboError::InvalidArgument(format!(
+                "raft loglet: hlc {hlc_ts} does not follow {}",
+                st.last_hlc
+            )));
+        }
+        let pos = st.next_pos;
+        let bytes = frame(KIND_ENTRY, pos, hlc_ts, payload)?;
+        let cost = to_u64(bytes.len())?;
+        let after = st
+            .held
+            .checked_add(cost)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if after > self.tail.budget {
+            return Err(LimboError::MemoryBudget(Box::new(BudgetFull {
+                what: "raft loglet tail",
+                asked: cost,
+                held: st.held,
+                limit: self.tail.budget,
+            })));
+        }
+        st.pending.push_back(Pending {
+            pos,
+            hlc: hlc_ts,
+            bytes: cost,
+            frame: Some(bytes),
+            proposed_in: None,
+        });
+        st.held = after;
+        st.next_pos = pos.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        st.last_hlc = hlc_ts;
+        drop(st);
+        self.tail.bell.ring();
+        Ok(LogTicket::new(LogPos(pos)))
+    }
+
+    fn await_durable(&self, ticket: LogTicket, deadline: Instant) -> Result<LogPos> {
+        let pos = ticket.pos().0;
+        let mut st = self.tail.lock()?;
+        loop {
+            if st
+                .refused
+                .is_some_and(|(from, through)| pos >= from && pos <= through)
+            {
+                return Err(LimboError::ReadOnly);
+            }
+            if st.durable >= pos {
+                return Ok(LogPos(pos));
+            }
+            if st.phase == Phase::Stopped {
+                return Err(LimboError::ReadOnly);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(LimboError::Busy);
+            }
+            st = self
+                .tail
+                .changed
+                .wait_timeout(st, left)
+                .map_err(|_| poisoned())?
+                .0;
+        }
+    }
+
+    fn compact_through(&self, materialized_durable_pos: LogPos) -> Result<()> {
+        let p = materialized_durable_pos.0;
+        let mut st = self.tail.lock()?;
+        if p > st.durable {
+            return Err(LimboError::InvalidArgument(format!(
+                "raft loglet: compaction through {p} passes the durable {}",
+                st.durable
+            )));
+        }
+        let fence = self.tail.materialized.load(Ordering::Acquire);
+        if p > fence {
+            return Err(LimboError::InvalidArgument(format!(
+                "raft loglet: compaction through {p} passes the materialized {fence}"
+            )));
+        }
+        while st.records.front().is_some_and(|r| r.pos.0 <= p) {
+            if let Some(r) = st.records.pop_front() {
+                st.held = st.held.saturating_sub(to_u64(r.payload.len())?);
+            }
+        }
+        Ok(())
+    }
+
+    fn durable_pos(&self) -> LogPos {
+        LogPos(self.tail.durable.load(Ordering::Acquire))
+    }
+
+    /// Proposes the group's seal after this member's appends; only the member that leads seals.
+    /// Waits until the group applied it; [`LimboError::ReadOnly`] if the member stops leading
+    /// first.
+    fn seal_for_reconfig(&self) -> Result<LogPos> {
+        let mut st = self.tail.lock()?;
+        match st.phase {
+            Phase::Sealed { at } => return Ok(LogPos(at)),
+            Phase::Stopped => return Err(LimboError::ReadOnly),
+            Phase::Sealing => {}
+            Phase::Open => {
+                st.takes_appends()?;
+                st.seal = Some(frame(KIND_SEAL, 0, st.last_hlc, &[])?);
+                st.phase = Phase::Sealing;
+                self.tail.bell.ring();
+            }
+        }
+        loop {
+            match st.phase {
+                Phase::Sealed { at } => return Ok(LogPos(at)),
+                Phase::Stopped => return Err(LimboError::ReadOnly),
+                Phase::Sealing | Phase::Open => {}
+            }
+            if st.lead.is_none() {
+                return Err(LimboError::ReadOnly);
+            }
+            st = self.tail.changed.wait(st).map_err(|_| poisoned())?;
+        }
+    }
+
+    fn note_materialized(&self, pos: LogPos) {
+        let durable = self.tail.durable.load(Ordering::Acquire);
+        self.tail
+            .materialized
+            .fetch_max(pos.0.min(durable), Ordering::AcqRel);
+    }
+
+    fn read_durable(&self, after: LogPos) -> Result<Vec<LogRecord>> {
+        let st = self.tail.lock()?;
+        Ok(st
+            .records
+            .iter()
+            .filter(|r| r.pos > after)
+            .cloned()
+            .collect())
+    }
+}
+
+/// A commit the group made durable: its position and timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Committed {
+    pub pos: LogPos,
+    pub hlc: u64,
+}
+
+struct Feed {
+    indexed: u64,
+    /// Operations the overlay cannot hold (`Header`, `EscrowAdd`): applied by the materializer
+    /// alone, counted so none goes unseen.
+    unindexed_ops: u64,
+}
+
+/// A member's commit path: checked, stamped, replicated, indexed at commit, materialized later.
+pub struct CommitPipeline {
+    loglet: HyperRaftLoglet,
+    overlay: LogTailOverlay,
+    clock: HlcClock,
+    /// Held from a commit's timestamp to its append, so timestamps rise with positions.
+    order: Mutex<()>,
+    feed: Mutex<Feed>,
+    indexed: Condvar,
+    /// Indexed records, their payloads in the overlay's form, waiting for the materializer;
+    /// bounded by the overlay's budget, which charges each.
+    ready: Mutex<VecDeque<LogRecord>>,
+}
+
+impl CommitPipeline {
+    /// The pipeline of `loglet`'s member, its overlay bounded by `overlay_budget` bytes.
+    pub fn new(loglet: HyperRaftLoglet, overlay_budget: u64) -> Self {
+        Self {
+            loglet,
+            overlay: LogTailOverlay::new(overlay_budget),
+            clock: HlcClock::new(),
+            order: Mutex::new(()),
+            feed: Mutex::new(Feed {
+                indexed: 0,
+                unindexed_ops: 0,
+            }),
+            indexed: Condvar::new(),
+            ready: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn loglet(&self) -> &HyperRaftLoglet {
+        &self.loglet
+    }
+
+    pub fn overlay(&self) -> &LogTailOverlay {
+        &self.overlay
+    }
+
+    pub fn clock(&self) -> &HlcClock {
+        &self.clock
+    }
+
+    /// The last position indexed into the overlay.
+    pub fn indexed(&self) -> Result<LogPos> {
+        Ok(LogPos(self.feed.lock().map_err(|_| poisoned())?.indexed))
+    }
+
+    pub fn unindexed_ops(&self) -> Result<u64> {
+        Ok(self.feed.lock().map_err(|_| poisoned())?.unindexed_ops)
+    }
+
+    /// Replicates one encoded commit: refused [`LimboError::Corrupt`] before anything is
+    /// appended unless its XXH3-64 checks hold; stamped past every timestamp the member saw
+    /// (Kulkarni's receive rule at `physical_us`); appended once; returned once the group made
+    /// it durable and this member indexed it, so the writer reads it back at once.
+    pub fn replicate(
+        &self,
+        envelope: &[u8],
+        physical_us: u64,
+        deadline: Instant,
+    ) -> Result<Committed> {
+        EnvelopeSlice::decode(envelope)?;
+        let (ticket, hlc) = {
+            let _order = self.order.lock().map_err(|_| poisoned())?;
+            let seen = self.loglet.last_hlc()?;
+            if seen >= HlcTimestamp::MIN_RAW {
+                self.clock
+                    .observe(physical_us, HlcTimestamp::from_raw(seen)?)?;
+            }
+            let hlc = self.clock.tick(physical_us)?.as_u64();
+            (self.loglet.append(envelope, hlc)?, hlc)
+        };
+        let pos = self.loglet.await_durable(ticket, deadline)?;
+        self.index_through(pos, deadline)?;
+        Ok(Committed { pos, hlc })
+    }
+
+    /// Indexes every record the member applied and the overlay lacks, in commit order, until
+    /// `pos` is indexed; a record whose envelope fails its checks stops indexing there,
+    /// [`LimboError::Corrupt`], and nothing at or after it is indexed.
+    pub fn index_through(&self, pos: LogPos, deadline: Instant) -> Result<LogPos> {
+        let mut feed = self.feed.lock().map_err(|_| poisoned())?;
+        while feed.indexed < pos.0 {
+            if self.loglet.durable_pos().0 <= feed.indexed {
+                drop(feed);
+                self.loglet
+                    .wait_durable_past(LogPos(self.indexed()?.0), deadline)?;
+                feed = self.feed.lock().map_err(|_| poisoned())?;
+                continue;
+            }
+            let records = self.loglet.read_durable(LogPos(feed.indexed))?;
+            if records.first().map(|r| r.pos.0) != feed.indexed.checked_add(1) {
+                return Err(LimboError::InvalidArgument(format!(
+                    "commit pipeline: the log no longer holds {} for the overlay",
+                    feed.indexed.saturating_add(1)
+                )));
+            }
+            for record in records {
+                self.index_one(&mut feed, record, deadline)?;
+            }
+        }
+        self.indexed.notify_all();
+        Ok(LogPos(feed.indexed))
+    }
+
+    fn index_one(&self, feed: &mut Feed, record: LogRecord, deadline: Instant) -> Result<()> {
+        let slice = EnvelopeSlice::decode(&record.payload)?;
+        let mut ops = Vec::new();
+        for op in slice.ops() {
+            match op? {
+                EnvelopeOp::Put { tree, key, value } => ops.push(CommitOp {
+                    tree: u32::try_from(tree).map_err(|_| LimboError::TooBig)?,
+                    key,
+                    value: Some(value),
+                }),
+                EnvelopeOp::Remove { tree, key } => ops.push(CommitOp {
+                    tree: u32::try_from(tree).map_err(|_| LimboError::TooBig)?,
+                    key,
+                    value: None,
+                }),
+                EnvelopeOp::Header { .. } | EnvelopeOp::EscrowAdd { .. } => {
+                    feed.unindexed_ops = feed.unindexed_ops.saturating_add(1);
+                }
+            }
+        }
+        let bytes = encode_envelope(&ops)?;
+        let room = self
+            .overlay
+            .reserve_waiting(LogTailOverlay::charge_for(&bytes)?, deadline)?;
+        let at = HlcTimestamp::from_raw(record.hlc_ts)?;
+        self.clock.observe(at.physical_us(), at)?;
+        self.overlay
+            .index_durable(room, record.hlc_ts, bytes.clone().into_boxed_slice())?;
+        self.ready
+            .lock()
+            .map_err(|_| poisoned())?
+            .push_back(LogRecord {
+                pos: record.pos,
+                hlc_ts: record.hlc_ts,
+                payload: bytes,
+            });
+        feed.indexed = record.pos.0;
+        Ok(())
+    }
+
+    /// The overlay's newest version of `key` at or before `snap_ts`.
+    pub fn get_as_of(&self, tree: u32, key: &[u8], snap_ts: u64) -> Result<OverlayHit> {
+        self.overlay.get_as_of(tree, key, snap_ts)
+    }
+
+    /// Hands every indexed record, in commit order, to `materializer`: the overlay drops what it
+    /// applied and the loglet's compaction fence rises over it. What it did not apply waits for
+    /// the next call.
+    pub fn materialize(
+        &self,
+        materializer: &mut KeyPartitionedMaterializer,
+        target: &dyn MaterializeTarget,
+        sinks: &[&dyn DownstreamSink],
+    ) -> Result<Option<Materialized>> {
+        let records: Vec<LogRecord> = self
+            .ready
+            .lock()
+            .map_err(|_| poisoned())?
+            .drain(..)
+            .collect();
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let done = materializer.materialize(&records, target, sinks, &self.overlay, &self.loglet);
+        if done.is_err() {
+            let through = self.loglet.materialized_pos();
+            let mut ready = self.ready.lock().map_err(|_| poisoned())?;
+            for r in records.into_iter().rev().filter(|r| r.pos > through) {
+                ready.push_front(r);
+            }
+        }
+        done.map(Some)
+    }
+}
