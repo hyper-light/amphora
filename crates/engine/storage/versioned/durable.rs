@@ -1669,10 +1669,10 @@ impl Database {
         ) {
             Ok(ok) => Ok(ok),
             Err(e) => {
-                // S1.5.4: if a failed commit left an unpersisted monotonic `pg_next_oid`
-                // high-water mark beyond the committed header, durably persist it and propagate
-                // any persistence failure cleanly (`CLAUDE.md §3`).
-                if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
+                // S1.5.4: a failed commit that spent OIDs returns with its high-water mark durable,
+                // past the committed header or at one another's unsynced commit raised it to, and
+                // propagates any persistence failure (`CLAUDE.md §3`).
+                if oid_hw > 0 {
                     let _ = self.advance_pg_next_oid(d, oid_hw)?;
                 }
                 Err(e)
@@ -1689,7 +1689,7 @@ impl Database {
     ) -> Result<(Ts, LaneId, Option<TxnScratch>, Option<HeaderMetadata>)> {
         // Shared for the publish, which a checkpoint's timestamp must not split, and for a
         // rollback a failed append makes, which changes pages.
-        let txn_start = txn.snapshot().start;
+        let header_base = txn.header_base();
         let txn_has_header = txn.latest_header().is_some();
         let oid_floor = opts.oid_floor.max(txn.pg_next_oid_high_water());
         let mut changes = 0usize;
@@ -1735,7 +1735,7 @@ impl Database {
                     None
                 };
                 let (append_header, new_header) = if let Some(meta) = latest_redo_header {
-                    if self.header_content_ts.load(Ordering::Acquire) > txn_start {
+                    if self.header_content_ts.load(Ordering::Acquire) > header_base {
                         return Err(LimboError::WriteWriteConflict);
                     }
                     let cur = *self.header.lock();
@@ -2061,9 +2061,10 @@ impl Database {
             let _changing = self.gate.read();
             self.v.abort(txn, d)?;
         }
-        // S1.5.4: rolled-back DDL never regresses `pg_next_oid`; durably persist the high-water
-        // mark if this aborted transaction advanced it past the committed header.
-        if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
+        // S1.5.4: rolled-back DDL never regresses `pg_next_oid`; the abort returns with its
+        // high-water mark durable, whether past the committed header or at one another's unsynced
+        // commit raised it to.
+        if oid_hw > 0 {
             let _ = self.advance_pg_next_oid(d, oid_hw)?;
         }
         Ok(())
@@ -2080,7 +2081,7 @@ impl Database {
             let _changing = self.gate.read();
             self.v.abort_returning_scratch(txn, d)?
         };
-        if oid_hw > self.committed_pg_next_oid.load(Ordering::Acquire) {
+        if oid_hw > 0 {
             let _ = self.advance_pg_next_oid(d, oid_hw)?;
         }
         Ok(scratch)

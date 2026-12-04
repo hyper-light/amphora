@@ -5,7 +5,7 @@
 use amphora_engine::storage::versioned::epoch_slots::{
     asymmetric_gc_barrier, gc_barrier_kind, EpochGuard, GcBarrierKind, TreeSlotState, TreeTable,
     TxnStatus, TxnStatusTable, WorkerSlot, WorkerTable, EPOCH_UNPINNED, STATUS_ABORTED,
-    STATUS_EMPTY, STATUS_OPEN, TS_UNPINNED,
+    STATUS_EMPTY, STATUS_OPEN, STATUS_PENDING_BIT, TS_UNPINNED,
 };
 use amphora_engine::LimboError;
 use std::collections::BTreeSet;
@@ -486,6 +486,68 @@ fn s1_1_4_a_commit_still_stamping_keeps_its_full_status_slab_resolvable() {
     assert_eq!(table.reclaim(10), 1);
     assert_eq!(table.resolve(SLAB - 1), TxnStatus::Unknown);
     assert_eq!(table.resolve(SLAB), TxnStatus::Open);
+}
+
+/// S1.1.4 (w2-seams P3 #2): in a 4-entry slab, commit id 0 with `commit_pending` and release it,
+/// then release it again, and release an aborted id, an open one, one never begun and one
+/// committed outright. Expect each of those refused (`Conflict`; `NoSuchTransactionID` for the id
+/// never begun) with every status unchanged, a commit timestamp at `STATUS_PENDING_BIT` refused
+/// (`IntegerOverflow`), and the slab kept while id 2 is open: it retires only once id 2 ends.
+#[test]
+fn s1_1_4_a_release_with_no_pending_commit_is_refused_and_keeps_the_slab() {
+    let table = TxnStatusTable::new(4, 2).unwrap();
+    for id in 0..3 {
+        table.begin(id).unwrap();
+    }
+    table.commit_pending(0, 7).unwrap();
+    assert_eq!(table.resolve(0), TxnStatus::Committed(7));
+    table.release_committed(0).unwrap();
+    assert_eq!(table.resolve(0), TxnStatus::Committed(7));
+
+    assert!(matches!(
+        table.release_committed(0),
+        Err(LimboError::Conflict(_))
+    ));
+    table.abort(1).unwrap();
+    assert!(matches!(
+        table.release_committed(1),
+        Err(LimboError::Conflict(_))
+    ));
+    assert!(matches!(
+        table.release_committed(2),
+        Err(LimboError::Conflict(_))
+    ));
+    assert!(matches!(
+        table.release_committed(3),
+        Err(LimboError::NoSuchTransactionID(_))
+    ));
+    table.begin(3).unwrap();
+    table.commit(3, 9).unwrap();
+    assert!(matches!(
+        table.release_committed(3),
+        Err(LimboError::Conflict(_))
+    ));
+    assert_eq!(table.resolve(0), TxnStatus::Committed(7));
+    assert_eq!(table.resolve(1), TxnStatus::Aborted);
+    assert_eq!(table.resolve(2), TxnStatus::Open);
+    assert_eq!(table.resolve(3), TxnStatus::Committed(9));
+
+    assert_eq!(table.retire_before(4, 1).unwrap(), 0);
+    assert_eq!(table.reclaim(2), 0);
+    assert_eq!(table.resolve(2), TxnStatus::Open);
+    assert!(matches!(
+        table.commit_pending(2, STATUS_PENDING_BIT),
+        Err(LimboError::IntegerOverflow)
+    ));
+    assert!(matches!(
+        table.commit(2, STATUS_PENDING_BIT),
+        Err(LimboError::IntegerOverflow)
+    ));
+    assert_eq!(table.resolve(2), TxnStatus::Open);
+    table.commit(2, 8).unwrap();
+    assert_eq!(table.retire_completed(3).unwrap(), 1);
+    assert_eq!(table.reclaim(4), 1);
+    assert_eq!(table.resolve(0), TxnStatus::Unknown);
 }
 
 #[test]

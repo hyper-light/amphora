@@ -2125,3 +2125,91 @@ fn p1_5_atomic_single_ts_oid_commit_and_abort_error_propagation() {
         assert_eq!(read_all_rows(&db, 0), BTreeMap::new());
     }
 }
+
+/// S1.5.4 (w2-seams P2 #3): a header commit raising `pg_next_oid` from 20_000 to 30_000 made with
+/// no sync (`durable = false`), then a transaction whose header write the database floor clamps to
+/// that same 30_000 aborted, then a power cut. Expect the abort to make the 30_000 high-water
+/// durable before it returns, so the reopened header is the raising commit's whole.
+#[test]
+fn s1_5_4_an_abort_at_an_unsynced_oid_high_water_makes_it_durable() {
+    let disk = Arc::new(Simulated::new(503, 2).unwrap());
+    let raised = HeaderMetadata::new(5, 200, 0x4150_4852, 30_000);
+    {
+        let db = Database::open(disk.clone(), 512, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let lane = db.lane();
+        db.commit_header(&mut d, HeaderMetadata::new(4, 100, 0x4150_4852, 20_000))
+            .unwrap();
+
+        let mut txn = db.begin().unwrap();
+        db.set_header(&mut txn, raised).unwrap();
+        let raised_at = db.commit(txn, &mut d, lane, false).unwrap();
+        assert_eq!(db.header_metadata(), raised);
+        assert!(db.durable() < raised_at, "the raising commit was synced");
+
+        let mut spent = db.begin().unwrap();
+        db.set_header(&mut spent, HeaderMetadata::new(6, 300, 0x4150_4852, 25_000))
+            .unwrap();
+        assert_eq!(spent.pg_next_oid_high_water(), 30_000);
+        db.abort(spent, &mut d).unwrap();
+        assert!(
+            db.durable() >= raised_at,
+            "the abort returned with its OID high-water not durable"
+        );
+    }
+    disk.power_cut().unwrap();
+    let reopened = Database::open(disk, 512, 1, cmp).unwrap();
+    assert_eq!(reopened.header_metadata(), raised);
+}
+
+/// P1 #4 (w2-seams P2 #4): transaction A stages a header write, B commits one after A's snapshot,
+/// then A's snapshot is renewed past B's commit (READ COMMITTED's `Clock::renew`) and A commits.
+/// Expect A refused `WriteWriteConflict` with B's header kept. Then C stages a header write and
+/// rolls it back to a savepoint, another header commits, C's snapshot is renewed and C stages a
+/// new header write: expect C to commit it, judged from the snapshot it was made against.
+#[test]
+fn p1_4_a_renewed_snapshot_never_hides_a_header_lost_update() {
+    let disk = Arc::new(Simulated::new(404, 2).unwrap());
+    let db = Database::open(disk, 512, 1, cmp).unwrap();
+    let mut d = Descender::new();
+    let lane = db.lane();
+    db.commit_header(&mut d, HeaderMetadata::new(1, 10, 0x4150_4852, 20_000))
+        .unwrap();
+
+    let mut txn_a = db.begin().unwrap();
+    db.set_header(&mut txn_a, HeaderMetadata::new(2, 20, 0x4150_4852, 20_000))
+        .unwrap();
+    let mut txn_b = db.begin().unwrap();
+    db.set_header(&mut txn_b, HeaderMetadata::new(3, 30, 0x4150_4852, 20_000))
+        .unwrap();
+    let b_at = db.commit(txn_b, &mut d, lane, true).unwrap();
+    db.v.clock.renew(&mut txn_a).unwrap();
+    assert!(txn_a.start >= b_at, "A's snapshot was not renewed past B");
+    let lost = db.commit(txn_a, &mut d, lane, true);
+    assert!(
+        matches!(lost, Err(LimboError::WriteWriteConflict)),
+        "a renewed snapshot let A clobber B's header, got {lost:?}"
+    );
+    assert_eq!(
+        db.header_metadata(),
+        HeaderMetadata::new(3, 30, 0x4150_4852, 20_000)
+    );
+
+    let mut txn_c = db.begin().unwrap();
+    let sp = txn_c.savepoint();
+    db.set_header(&mut txn_c, HeaderMetadata::new(4, 40, 0x4150_4852, 20_000))
+        .unwrap();
+    db.rollback_to(&mut d, &mut txn_c, sp).unwrap();
+    assert_eq!(txn_c.latest_header(), None);
+    db.commit_header(&mut d, HeaderMetadata::new(5, 50, 0x4150_4852, 20_000))
+        .unwrap();
+    db.v.clock.renew(&mut txn_c).unwrap();
+    db.set_header(&mut txn_c, HeaderMetadata::new(6, 60, 0x4150_4852, 20_000))
+        .unwrap();
+    db.commit(txn_c, &mut d, lane, true)
+        .expect("a header write made against the renewed snapshot commits");
+    assert_eq!(
+        db.header_metadata(),
+        HeaderMetadata::new(6, 60, 0x4150_4852, 20_000)
+    );
+}

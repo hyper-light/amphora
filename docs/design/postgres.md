@@ -670,7 +670,11 @@ COMMITTED is the default. Each transaction has its validation and whether it wai
 `crates/engine/storage/versioned/version.rs`): READ COMMITTED and REPEATABLE READ run `Snapshot`,
 and SERIALIZABLE runs per-transaction SSI (`Validation::Ssi` over row/span read sets, with `Txn::siread` keeping
 read sets past commit and read-only `Committed::in_at = txn.start` refinement). READ COMMITTED's snapshot moves to every commit published when a
-statement starts (`Clock::renew`), under the open snapshots' lock. A statement that comes to a row another open
+statement starts (`Clock::renew`), lock-free: `WorkerTable::renew_txn_snapshot` publishes the new
+timestamp into the transaction's own worker slot, so collection sees the old snapshot or the new,
+never neither. A header write keeps the snapshot it was made against (`Txn::header_base`): a commit
+of another's header after that one is a lost update its commit refuses (`WriteWriteConflict`),
+however far a renewal moved its snapshot since. A statement that comes to a row another open
 transaction changed waits for that transaction's end, told of it by a waker (`Clock::wait_for`, called as it ends by
 `Clock::forget`), with no timer. The listener's other sessions run meanwhile. A statement
 that changes the catalog (CREATE TABLE, ALTER TABLE) is validated by the storage's own validation at any level

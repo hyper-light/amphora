@@ -1346,3 +1346,38 @@ fn item_2_1_begin_isolation_level_in_started_block_after_query_refuses_25001() {
     assert_eq!(shown(&mut s[2], "transaction_isolation"), "repeatable read");
     s[2].ok("rollback");
 }
+
+/// Item 2.1 / Item 2.2 (w2-seams P1 #2): out of a block, `SELECT ... FOR UPDATE` of a row another
+/// session's open transaction changed waits, is woken by that commit and answers the committed
+/// version; the session is then idle with no transaction. Expect its next `BEGIN ISOLATION LEVEL
+/// SERIALIZABLE` and `BEGIN DEFERRABLE` each to begin at the modes named, never refused `25001`
+/// as though a query of an open transaction came before them.
+#[test]
+fn item_2_1_a_waited_autocommit_for_update_leaves_the_next_begin_free_to_name_its_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    acct(&mut s, 100);
+    let shown = |session: &mut Session, name: &str| cell(&session.ok(&format!("show {name}")));
+
+    s[1].ok("begin");
+    s[1].ok("update acct set balance = 150 where id = 1");
+    s[2].waits("select balance from acct where id = 1 for update");
+    s[1].ok("commit");
+    assert!(s[2].was_woken());
+    let (flow, locked) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert!(locked.sqlstates.is_empty(), "{locked:?}");
+    assert_eq!(locked.rows, [[Some("150".to_owned())]]);
+    assert_eq!(locked.tags, ["SELECT 1"]);
+    assert_eq!(s[2].executor.status(), TxStatus::Idle);
+
+    assert_eq!(
+        s[2].ok("begin isolation level serializable").tags,
+        ["BEGIN"]
+    );
+    assert_eq!(shown(&mut s[2], "transaction_isolation"), "serializable");
+    s[2].ok("commit");
+    assert_eq!(s[2].ok("begin deferrable").tags, ["BEGIN"]);
+    assert_eq!(shown(&mut s[2], "transaction_deferrable"), "on");
+    s[2].ok("commit");
+}

@@ -1584,7 +1584,7 @@ impl Executor {
     }
 
     /// Runs a lowered statement and writes its answer.
-    fn run(&self, command: Command, lowered: Lowered, out: &mut Vec<u8>) -> Result<(), Stop> {
+    fn run(&mut self, command: Command, lowered: Lowered, out: &mut Vec<u8>) -> Result<(), Stop> {
         match command {
             Command::Select if lowered.lock.is_some() => self.lock_rows(&lowered, out)?,
             Command::Select => {
@@ -1620,7 +1620,7 @@ impl Executor {
     /// runs again from its start once that transaction ends: what it took before is the block's
     /// still), refused `55P03` under NOWAIT, or passed by under SKIP LOCKED. Out of a block the
     /// statement's transaction is its own, ended without its writes: the locks were all it took.
-    fn lock_rows(&self, lowered: &Lowered, out: &mut Vec<u8>) -> Result<(), Stop> {
+    fn lock_rows(&mut self, lowered: &Lowered, out: &mut Vec<u8>) -> Result<(), Stop> {
         let lock = lowered
             .lock
             .as_deref()
@@ -1631,7 +1631,10 @@ impl Executor {
         }
         let locked = self.locked(lowered, lock)?;
         if self.block == Block::None {
-            conn.execute("ROLLBACK").map_err(engine)?;
+            // Its snapshot ends with the statement's own transaction: the next BEGIN names modes
+            // as before any query.
+            self.queried = false;
+            self.conn()?.execute("ROLLBACK").map_err(engine)?;
         }
         let text = Formats::default();
         row_description(out, &lowered.fields, &text)?;
@@ -1658,8 +1661,10 @@ impl Executor {
         }
         loop {
             let mut statement = self.prepared(lowered).map_err(engine)?;
-            let mut rows = Vec::new();
+            // Declared before `rows` so an early return frees the rows before refunding their
+            // charge (`CLAUDE.md §2`).
             let mut held = Vec::new();
+            let mut rows = Vec::new();
             let mut buffered = 0usize;
             let mut charged = 0usize;
             let mut renew = false;
@@ -2219,7 +2224,8 @@ impl Executor {
     /// READ WRITE and NOT DEFERRABLE. Once a query has taken a snapshot or the engine's transaction
     /// has begun, mode changes are checked by the same `25001` rules as [`Self::set_transaction`].
     fn take_modes(&mut self, modes: &[Mode]) -> Result<(), PgError> {
-        let started = self.queried || !self.conn()?.get_auto_commit();
+        let started =
+            (self.queried && self.block != Block::None) || !self.conn()?.get_auto_commit();
         if !started {
             self.read_only = false;
             self.deferrable = false;

@@ -46,6 +46,7 @@ use super::blink::{Cell, Change, Descender, Tree};
 use super::credit_lease::{CreditLease, HierarchicalBudget};
 use super::epoch_slots::{
     EpochGuard, TreeTable, TxnStatus, TxnStatusTable, WorkerTable, STATUS_ABORTED, STATUS_OPEN,
+    STATUS_PENDING_BIT,
 };
 use super::escrow_bamboo::{EscrowReservation, EscrowSlot, EscrowSlotId, EscrowTable};
 use super::hdcc_caracal::{HotKeyController, HotKeySketch};
@@ -1795,6 +1796,10 @@ pub struct Txn {
     /// Monotonic `pg_next_oid` high-water mark observed during this transaction (persists across
     /// savepoint rollback and abort per S1.5.4).
     pg_next_oid_high_water: u32,
+    /// The snapshot its first surviving header write ([`Txn::set_header`]) was made against, kept
+    /// across [`Clock::renew`] and [`Clock::follow`], which move its snapshot: another's header
+    /// commit after it is a lost update its commit refuses.
+    header_base: Option<Ts>,
     /// Canonical transaction ledger (`docs/design/engine.md §16.1, §16.4`):
     /// `charged == redo.charged + changed_cap_charged + sum(changed[i].1.capacity())`.
     charged: u64,
@@ -2124,7 +2129,18 @@ impl Txn {
         };
         arena.put_header(lease, meta)?;
         self.pg_next_oid_high_water = floor.max(arena.pg_next_oid_high_water());
+        if self.header_base.is_none() {
+            self.header_base = Some(self.snapshot().start);
+        }
         Ok(())
+    }
+
+    /// The snapshot its header write is judged against for a lost update: that of its first
+    /// surviving header write, else its own.
+    #[inline]
+    #[must_use]
+    pub fn header_base(&self) -> Ts {
+        self.header_base.unwrap_or_else(|| self.snapshot().start)
     }
 
     /// Latest buffered [`HeaderMetadata`] recorded in this transaction (after any savepoint
@@ -3055,6 +3071,7 @@ impl Clock {
             credit_lease,
             arena,
             pg_next_oid_high_water: 0,
+            header_base: None,
             charged,
             read_bytes,
             rules: Rules::default(),
@@ -3226,7 +3243,8 @@ impl Clock {
     fn commit(&self, txn: &Txn, log: impl FnOnce(Ts, &RedoBuf) -> Result<()>) -> Result<Ts> {
         let mut last = self.publish.lock();
         let ts = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-        if ts >= TX {
+        // Refused before it is logged: a status word holds commit timestamps below its pending bit.
+        if ts >= TX || ts >= STATUS_PENDING_BIT {
             return Err(LimboError::IntegerOverflow);
         }
         log(ts, &txn.redo)?;
@@ -5541,6 +5559,14 @@ impl Versioned {
                 return Err(e);
             }
         };
+        // Taken before the publish: once published, stamping its rows must not be refused a slot.
+        let pinned = match self.clock.op_workers.enter_reclaim_epoch() {
+            Ok(guard) => guard,
+            Err(e) => {
+                self.abort(txn, d)?;
+                return Err(e);
+            }
+        };
         let mut reads = std::mem::take(&mut txn.reads);
         // The reads' charge moves to the kept commit, or is released here after clearing `reads`.
         let read_bytes = std::mem::take(&mut txn.read_bytes);
@@ -5610,31 +5636,46 @@ impl Versioned {
                 if !reached {
                     self.clock.budget.credit_budget().give(read_bytes);
                 }
+                drop(pinned);
                 self.abort(txn, d)?;
                 return Err(e);
             }
         };
         let track_hot_keys = self.clock.hot_keys().is_some();
         let stamping = txn.changed.iter().try_for_each(|(tree, key)| {
-            self.with_tree(*tree, |t| {
-                let mut heads = t.heads(key)?.lock();
-                if let Some(head) = heads.get_mut(key) {
-                    if head.writer == txn.id {
-                        head.writer = ts;
+            // A tree dropped since the publish has no heads left to stamp.
+            let entry = tree
+                .checked_add(1)
+                .and_then(|slot_id| self.trees.get(slot_id, &pinned));
+            if let Some(stamped) = entry.and_then(|entry| {
+                entry.with_ref(|t| {
+                    let mut heads = t.heads(key)?.lock();
+                    if let Some(head) = heads.get_mut(key) {
+                        if head.writer == txn.id {
+                            head.writer = ts;
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                })
+            }) {
+                stamped?;
+            }
             if track_hot_keys {
                 self.clock.observe_hot_key_commit(*tree, key);
             }
             Ok::<(), LimboError>(())
         });
-        let released = self.clock.stamped(&txn);
+        drop(pinned);
+        // A row left unstamped still names the id, which its status slab must go on resolving.
+        let released = if stamping.is_ok() {
+            self.clock.stamped(&txn)
+        } else {
+            Ok(())
+        };
+        let forgotten = self.clock.forget(&mut txn, keep_scratch);
         stamping?;
         released?;
-        let scratch = self.clock.forget(&mut txn, keep_scratch)?;
-        Ok((ts, scratch))
+        Ok((ts, forgotten?))
     }
 
     /// The rows `txn` locked and left as they were ([`VTree::lock`]) are no change of its: put back,
@@ -6113,6 +6154,9 @@ impl Versioned {
                     }
                 }
             }
+        }
+        if txn.latest_header().is_none() {
+            txn.header_base = None;
         }
         {
             let kept_bytes = txn.redo.as_bytes().get(..sp.ops_bytes).ok_or_else(|| {
@@ -6719,6 +6763,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(logged, vec![200]);
+    }
+
+    /// S1.1.4 (w2-seams P1 #1): a transaction changes a row and commits while, from inside its
+    /// redo append (under the publish lock), every free operation slot is taken until one is
+    /// refused `Busy`. Expect the commit to succeed with its row stamped, a later snapshot to read
+    /// it, and the next writer of the row to change it and commit: stamping after the publish
+    /// needs no slot beyond the one the commit held from before it.
+    #[test]
+    fn a_commit_stamps_its_rows_while_every_operation_slot_is_taken() {
+        let v = db();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut w = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut w, b"k", b"1")
+            .unwrap();
+        let mut held = Vec::new();
+        let mut saturated = false;
+        let ts = v
+            .commit_logged(
+                w,
+                &mut d,
+                |_| Ok(()),
+                |_, _, ()| {
+                    for _ in 0..=usize::from(VersionHandle::MAX_WORKERS) {
+                        match v.clock.op_workers.enter_reclaim_epoch() {
+                            Ok(guard) => held.push(guard),
+                            Err(LimboError::Busy) => {
+                                saturated = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(saturated, "the operation slots were never all taken");
+        drop(held);
+        let stamped = t
+            .heads(b"k")
+            .unwrap()
+            .lock()
+            .get(b"k".as_slice())
+            .map(|head| head.writer);
+        assert_eq!(stamped, Some(ts));
+        let later = v.clock.snapshot().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &later, b"k").unwrap(),
+            Some(b"1".to_vec())
+        );
+        let mut next = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut next, b"k", b"2")
+            .unwrap();
+        v.commit(next, &mut d).unwrap();
     }
 
     /// Do: a transaction changes a row and adds one while another, begun before, reads; then it

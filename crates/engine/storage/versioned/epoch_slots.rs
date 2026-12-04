@@ -66,11 +66,15 @@ pub const EPOCH_UNPINNED: u64 = u64::MAX;
 pub const STATUS_OPEN: u64 = 0;
 
 /// Status word in [`TxnStatusTable`] encoding an unallocated slot (`TxnStatus::Unknown`).
-/// Valid commit timestamps lie strictly in `1..STATUS_EMPTY`.
 pub const STATUS_EMPTY: u64 = u64::MAX.saturating_sub(1);
 
 /// Status word in [`TxnStatusTable`] encoding an aborted transaction.
 pub const STATUS_ABORTED: u64 = u64::MAX;
+
+/// Set beside the commit timestamp in a status word from [`TxnStatusTable::commit_pending`] until
+/// [`TxnStatusTable::release_committed`] clears it, so each pending commit is released once.
+/// Valid commit timestamps lie strictly in `1..STATUS_PENDING_BIT`.
+pub const STATUS_PENDING_BIT: u64 = 1 << 62;
 
 /// Number of power-of-two segment buckets in [`TreeTable`], matching `u64::BITS` (64).
 const TREE_BUCKETS: usize = 64;
@@ -1474,7 +1478,7 @@ pub enum TxnStatus {
     Unknown,
     /// Transaction is currently in-flight (`STATUS_OPEN`).
     Open,
-    /// Transaction committed at the given commit timestamp (`1..STATUS_EMPTY`).
+    /// Transaction committed at the given commit timestamp (`1..STATUS_PENDING_BIT`).
     Committed(u64),
     /// Transaction aborted (`STATUS_ABORTED`).
     Aborted,
@@ -1486,8 +1490,29 @@ fn decode_txn_status(raw: u64) -> TxnStatus {
         STATUS_OPEN => TxnStatus::Open,
         STATUS_ABORTED => TxnStatus::Aborted,
         STATUS_EMPTY => TxnStatus::Unknown,
-        ts => TxnStatus::Committed(ts),
+        word => TxnStatus::Committed(word & !STATUS_PENDING_BIT),
     }
+}
+
+/// A commit [`TxnStatusTable::commit_pending`] made that no release has followed yet.
+#[inline]
+fn is_pending(word: u64) -> bool {
+    word != STATUS_EMPTY && word != STATUS_ABORTED && word & STATUS_PENDING_BIT != 0
+}
+
+/// Refuses a commit timestamp a status word can't hold: 0 is [`STATUS_OPEN`]
+/// (`InvalidArgument`), and from [`STATUS_PENDING_BIT`] up it would read as a pending commit or a
+/// sentinel (`IntegerOverflow`).
+fn check_commit_ts(ts: u64) -> Result<()> {
+    if ts == STATUS_OPEN {
+        return Err(LimboError::InvalidArgument(
+            "commit timestamp must be at least 1".into(),
+        ));
+    }
+    if ts >= STATUS_PENDING_BIT {
+        return Err(LimboError::IntegerOverflow);
+    }
+    Ok(())
 }
 
 /// Cache-line-isolated slab metadata in [`TxnStatusTable`]'s bounded ring.
@@ -1752,17 +1777,10 @@ impl TxnStatusTable {
 
     /// Atomically transitions `txn_id` from `Open` to `Committed(ts)`.
     ///
-    /// Refuses `ts == 0` (`InvalidArgument`), `ts >= STATUS_EMPTY` (`IntegerOverflow`), unknown
-    /// `txn_id` (`NoSuchTransactionID`), or already finalized `txn_id` (`Conflict`).
+    /// Refuses `ts == 0` (`InvalidArgument`), `ts >= STATUS_PENDING_BIT` (`IntegerOverflow`),
+    /// unknown `txn_id` (`NoSuchTransactionID`), or already finalized `txn_id` (`Conflict`).
     pub fn commit(&self, txn_id: u64, ts: u64) -> Result<()> {
-        if ts == STATUS_OPEN {
-            return Err(LimboError::InvalidArgument(
-                "commit timestamp must be at least 1".into(),
-            ));
-        }
-        if ts >= STATUS_EMPTY {
-            return Err(LimboError::IntegerOverflow);
-        }
+        check_commit_ts(ts)?;
         self.finalize(txn_id, ts)
     }
 
@@ -1770,21 +1788,16 @@ impl TxnStatusTable {
     /// [`TxnStatusTable::release_committed`]: the committer still names `txn_id` in rows it has
     /// yet to stamp with `ts`, and a reader resolving one must find the status.
     pub fn commit_pending(&self, txn_id: u64, ts: u64) -> Result<()> {
-        if ts == STATUS_OPEN {
-            return Err(LimboError::InvalidArgument(
-                "commit timestamp must be at least 1".into(),
-            ));
-        }
-        if ts >= STATUS_EMPTY {
-            return Err(LimboError::IntegerOverflow);
-        }
-        self.finalize_as(txn_id, ts, Release::Later)
+        check_commit_ts(ts)?;
+        self.finalize_as(txn_id, ts | STATUS_PENDING_BIT, Release::Later)
     }
 
-    /// Lets `txn_id`'s slab retire once more after [`TxnStatusTable::commit_pending`]. Refuses an
-    /// id whose slab is not the one it committed in (`NoSuchTransactionID`).
+    /// Lets `txn_id`'s slab retire once more after [`TxnStatusTable::commit_pending`], once. Refuses
+    /// an id whose slab is not the one it committed in or that never began (`NoSuchTransactionID`),
+    /// and one with no pending commit, open, aborted, committed outright or already released
+    /// (`Conflict`), leaving its slab's open count as it was.
     pub fn release_committed(&self, txn_id: u64) -> Result<()> {
-        let (slab_id, ring_idx, _) = self.locate(txn_id).ok_or(LimboError::IntegerOverflow)?;
+        let (slab_id, ring_idx, offset) = self.locate(txn_id).ok_or(LimboError::IntegerOverflow)?;
         let slab = self
             .slabs
             .get(ring_idx)
@@ -1792,6 +1805,28 @@ impl TxnStatusTable {
         if slab.slab_id.load(Ordering::Acquire) != slab_id {
             return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
         }
+        let Some(entries) = slab.entries.get() else {
+            return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
+        };
+        let cell = entries
+            .get(offset)
+            .ok_or_else(|| LimboError::InternalError("epoch_slots: missing slab entry".into()))?;
+        let word = cell.load(Ordering::Acquire);
+        if word == STATUS_EMPTY {
+            return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
+        }
+        let not_pending =
+            || LimboError::Conflict(format!("transaction {txn_id} has no pending commit"));
+        if !is_pending(word) {
+            return Err(not_pending());
+        }
+        cell.compare_exchange(
+            word,
+            word & !STATUS_PENDING_BIT,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .map_err(|_| not_pending())?;
         slab.open_count.fetch_sub(1, Ordering::AcqRel);
         Ok(())
     }
