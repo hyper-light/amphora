@@ -1,0 +1,799 @@
+//! Hot-row contention without row-lock stalls (`docs/CONCURRENCY_DESIGN.md`, Phase 2 Item 2.3).
+//!
+//! [`EscrowSlot`] keeps a hot numeric column as three atomics (O'Neil, "The Escrow Transactional
+//! Method", ACM TODS 11(4), 1986): the committed value, its floor (the committed value plus every
+//! pending negative reservation) and its ceiling (plus every pending positive one). Whichever
+//! pending reservations commit or abort, the value lands in `[floor, ceil]`, so a reservation is
+//! admitted by testing those edges, with one compare-exchange and no row lock.
+//!
+//! [`BambooCoordinator`] keeps the commit dependencies an early-retired write lock creates (Guo,
+//! Wu, Yu & Tan, "Releasing Locks As Early As You Can", SIGMOD 2021): a dependent's commit reply
+//! waits on the event of every predecessor becoming durable, and a predecessor's abort dooms every
+//! transitive dependent at once.
+
+use crate::error::{BudgetFull, LimboError};
+use crate::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use amphora_engine_parser::ast::{Expr, Literal, Name, Operator, UnaryOperator};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::mem::ManuallyDrop;
+use std::num::NonZeroU32;
+use std::time::Instant;
+
+/// One hot commutative column (a counter, balance or quota), isolated on its own 128-byte line:
+/// both 64-byte `x86_64` adjacent-line prefetch pairs (Intel Optimization Reference Manual) and
+/// 128-byte Apple Silicon lines.
+///
+/// Invariant: `floor <= committed <= ceil`, and every pending reservation is counted in exactly
+/// one edge: a negative one in `floor`, a positive one in `ceil`.
+#[repr(align(128))]
+#[derive(Debug)]
+pub struct EscrowSlot {
+    committed: AtomicI64,
+    floor: AtomicI64,
+    ceil: AtomicI64,
+}
+
+impl EscrowSlot {
+    pub fn new(committed: i64) -> Self {
+        Self {
+            committed: AtomicI64::new(committed),
+            floor: AtomicI64::new(committed),
+            ceil: AtomicI64::new(committed),
+        }
+    }
+
+    /// The value every committed delta has been applied to.
+    pub fn committed(&self) -> i64 {
+        self.committed.load(Ordering::Acquire)
+    }
+
+    /// The lowest value any combination of pending commits and aborts can leave.
+    pub fn floor(&self) -> i64 {
+        self.floor.load(Ordering::Acquire)
+    }
+
+    /// The highest value any combination of pending commits and aborts can leave.
+    pub fn ceil(&self) -> i64 {
+        self.ceil.load(Ordering::Acquire)
+    }
+
+    /// Reserves `delta`, admitted only when every outcome in which it commits stays inside
+    /// `[min_bound, max_bound]` and inside `i64`.
+    ///
+    /// The edge the delta moves (the floor for a withdrawal, the ceiling for a deposit) is tested
+    /// and moved by one compare-exchange, so no later combination of commits and aborts can carry
+    /// the value past that bound. The opposite edge is tested as it stands: when every reservation
+    /// on the slot carries the same bounds (a column `CHECK`), the opposite edge never crosses
+    /// them, so neither bound can be broken.
+    ///
+    /// Refusals: [`LimboError::Constraint`] for a bound, [`LimboError::IntegerOverflow`] for an
+    /// outcome outside `i64`, [`LimboError::InvalidArgument`] for `min_bound > max_bound`.
+    pub fn try_reserve(
+        &self,
+        delta: i64,
+        min_bound: Option<i64>,
+        max_bound: Option<i64>,
+    ) -> Result<EscrowReservation<'_>, LimboError> {
+        if let (Some(min), Some(max)) = (min_bound, max_bound) {
+            if min > max {
+                return Err(LimboError::InvalidArgument(format!(
+                    "escrow bounds are empty: minimum {min} is above maximum {max}"
+                )));
+            }
+        }
+        let withdrawal = delta < 0;
+        let (moving, opposite) = if withdrawal {
+            (&self.floor, &self.ceil)
+        } else {
+            (&self.ceil, &self.floor)
+        };
+        let mut edge = moving.load(Ordering::Acquire);
+        loop {
+            let moved = edge.checked_add(delta).ok_or(LimboError::IntegerOverflow)?;
+            let other = opposite
+                .load(Ordering::Acquire)
+                .checked_add(delta)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let (lowest, highest) = if withdrawal {
+                (moved, other)
+            } else {
+                (other, moved)
+            };
+            if let Some(min) = min_bound {
+                if lowest < min {
+                    return Err(LimboError::Constraint(format!(
+                        "escrow delta {delta} could leave {lowest}, below its minimum {min}"
+                    )));
+                }
+            }
+            if let Some(max) = max_bound {
+                if highest > max {
+                    return Err(LimboError::Constraint(format!(
+                        "escrow delta {delta} could leave {highest}, above its maximum {max}"
+                    )));
+                }
+            }
+            match moving.compare_exchange_weak(edge, moved, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(EscrowReservation { slot: self, delta }),
+                Err(current) => edge = current,
+            }
+        }
+    }
+
+    /// Folds a committed reservation in: `committed` moves first, then the edge that did not
+    /// hold it, so `floor <= committed <= ceil` holds between the two steps.
+    fn settle_commit(&self, delta: i64) -> Result<i64, LimboError> {
+        let after = add_to(&self.committed, delta)?;
+        add_to(if delta < 0 { &self.ceil } else { &self.floor }, delta)?;
+        Ok(after)
+    }
+
+    /// Gives an aborted reservation's headroom back to the edge that held it.
+    fn settle_abort(&self, delta: i64) -> Result<(), LimboError> {
+        let edge = if delta < 0 { &self.floor } else { &self.ceil };
+        let mut current = edge.load(Ordering::Acquire);
+        loop {
+            let next = current
+                .checked_sub(delta)
+                .ok_or(LimboError::IntegerOverflow)?;
+            match edge.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+/// Adds `delta` to `cell`, refusing an outcome outside `i64`; returns the new value.
+fn add_to(cell: &AtomicI64, delta: i64) -> Result<i64, LimboError> {
+    let mut current = cell.load(Ordering::Acquire);
+    loop {
+        let next = current
+            .checked_add(delta)
+            .ok_or(LimboError::IntegerOverflow)?;
+        match cell.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(next),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// A delta held against one [`EscrowSlot`] until it commits or aborts. Dropping it aborts it,
+/// so headroom is never held by a reservation nobody can settle.
+#[must_use = "dropping a reservation aborts it"]
+#[derive(Debug)]
+pub struct EscrowReservation<'s> {
+    slot: &'s EscrowSlot,
+    delta: i64,
+}
+
+impl EscrowReservation<'_> {
+    pub fn delta(&self) -> i64 {
+        self.delta
+    }
+
+    /// Applies the delta to the committed value and returns the value it leaves.
+    pub fn commit(self) -> Result<i64, LimboError> {
+        let settled = ManuallyDrop::new(self);
+        settled.slot.settle_commit(settled.delta)
+    }
+
+    /// Releases the delta's headroom at once, for the next reservation to use.
+    pub fn abort(self) -> Result<(), LimboError> {
+        let settled = ManuallyDrop::new(self);
+        settled.slot.settle_abort(settled.delta)
+    }
+}
+
+impl Drop for EscrowReservation<'_> {
+    fn drop(&mut self) {
+        // The slot invariant puts every abort inside `i64`; an error here means it was broken.
+        if let Err(error) = self.slot.settle_abort(self.delta) {
+            tracing::error!(
+                target: "amphora.escrow",
+                event = "escrow.abort_on_drop_failed",
+                delta = self.delta,
+                %error,
+                "a dropped escrow reservation could not give its headroom back"
+            );
+        }
+    }
+}
+
+/// Names one slot of an [`EscrowTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EscrowSlotId(usize);
+
+/// A fixed number of [`EscrowSlot`]s, sized by its owner (who charges `capacity` slots to its
+/// memory budget) and claimed lock-free; a claim past the last slot is refused.
+#[derive(Debug)]
+pub struct EscrowTable {
+    slots: Box<[EscrowSlot]>,
+    claimed: AtomicUsize,
+}
+
+impl EscrowTable {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            slots: (0..capacity).map(|_| EscrowSlot::new(0)).collect(),
+            claimed: AtomicUsize::new(0),
+        }
+    }
+
+    /// Claims the next free slot holding `initial`, or refuses with
+    /// [`LimboError::MemoryBudget`] when every slot is claimed.
+    pub fn claim(&self, initial: i64) -> Result<EscrowSlotId, LimboError> {
+        let limit = self.slots.len();
+        let mut index = self.claimed.load(Ordering::Acquire);
+        loop {
+            let next = index
+                .checked_add(1)
+                .filter(|next| *next <= limit)
+                .ok_or_else(|| budget_full::<EscrowSlot>("escrow slot", index, limit))?;
+            match self.claimed.compare_exchange_weak(
+                index,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => index = actual,
+            }
+        }
+        let slot = self.slots.get(index).ok_or_else(|| {
+            LimboError::InternalError(format!("escrow slot {index} claimed past {limit}"))
+        })?;
+        slot.committed.store(initial, Ordering::Release);
+        slot.floor.store(initial, Ordering::Release);
+        slot.ceil.store(initial, Ordering::Release);
+        Ok(EscrowSlotId(index))
+    }
+
+    /// The claimed slot `id` names; an id past the claimed slots is refused.
+    pub fn slot(&self, id: EscrowSlotId) -> Result<&EscrowSlot, LimboError> {
+        let claimed = self.claimed.load(Ordering::Acquire);
+        self.slots
+            .get(id.0)
+            .filter(|_| id.0 < claimed)
+            .ok_or_else(|| {
+                LimboError::InvalidArgument(format!(
+                    "escrow slot {} is not one of the {claimed} claimed",
+                    id.0
+                ))
+            })
+    }
+}
+
+/// The refusal for a table of `limit` entries of `T` with `held` taken, in bytes.
+fn budget_full<T>(what: &'static str, held: usize, limit: usize) -> LimboError {
+    let entry = u64::try_from(std::mem::size_of::<T>()).unwrap_or(u64::MAX);
+    let bytes = |count: usize| {
+        u64::try_from(count)
+            .ok()
+            .and_then(|count| count.checked_mul(entry))
+            .unwrap_or(u64::MAX)
+    };
+    LimboError::MemoryBudget(Box::new(BudgetFull {
+        what,
+        asked: entry,
+        held: bytes(held),
+        limit: bytes(limit),
+    }))
+}
+
+/// The redo descriptor of a commutative delta, carried instead of a read-modify-write
+/// overwrite of the row's column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    EscrowAdd {
+        tree: u64,
+        key: Vec<u8>,
+        col_idx: u16,
+        delta: i64,
+        min_bound: Option<i64>,
+        max_bound: Option<i64>,
+    },
+}
+
+/// A commutative update recognized by [`classify_escrow_update`]: the delta and the bounds the
+/// column's new value must stay inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EscrowDelta {
+    pub delta: i64,
+    pub min_bound: Option<i64>,
+    pub max_bound: Option<i64>,
+}
+
+impl EscrowDelta {
+    pub fn into_op(self, tree: u64, key: Vec<u8>, col_idx: u16) -> Op {
+        Op::EscrowAdd {
+            tree,
+            key,
+            col_idx,
+            delta: self.delta,
+            min_bound: self.min_bound,
+            max_bound: self.max_bound,
+        }
+    }
+}
+
+/// A predicate an escrow update must keep true.
+#[derive(Debug, Clone, Copy)]
+pub enum Guard<'e> {
+    /// The statement's `WHERE`: it reads the column before the update.
+    Where(&'e Expr),
+    /// A column `CHECK`: it reads the column after the update.
+    Check(&'e Expr),
+}
+
+/// Recognizes `SET column = column + d` (or `d + column`, `column - d`) on an integer column, with
+/// `d` an integer literal or a bound parameter that `param` resolves, as a commutative delta.
+///
+/// Every `AND` term of every guard must be either a bound on the column (`column [+-] k` compared
+/// by `>=`, `>`, `<=` or `<` with an integer, either side) or an equality on another column (the
+/// row's key); any other term returns `None`, and the update runs as a read-modify-write.
+pub fn classify_escrow_update(
+    column: &str,
+    value: &Expr,
+    guards: &[Guard<'_>],
+    param: &dyn Fn(NonZeroU32) -> Option<i64>,
+) -> Option<EscrowDelta> {
+    let delta = match linear_in(column, value, param)? {
+        Linear::Shifted(delta) => delta,
+        Linear::Constant(_) => return None,
+    };
+    let mut found = EscrowDelta {
+        delta,
+        min_bound: None,
+        max_bound: None,
+    };
+    let mut terms: Vec<&Expr> = Vec::new();
+    for guard in guards {
+        let (expr, shift) = match guard {
+            Guard::Where(expr) => (*expr, delta),
+            Guard::Check(expr) => (*expr, 0),
+        };
+        terms.clear();
+        terms.push(expr);
+        while let Some(term) = terms.pop() {
+            match unparenthesized(term) {
+                Expr::Binary(lhs, Operator::And, rhs) => {
+                    terms.push(lhs);
+                    terms.push(rhs);
+                }
+                term => match bound_of(column, term, shift, param)? {
+                    Bound::Key => {}
+                    Bound::Min(min) => {
+                        found.min_bound = Some(found.min_bound.map_or(min, |held| held.max(min)));
+                    }
+                    Bound::Max(max) => {
+                        found.max_bound = Some(found.max_bound.map_or(max, |held| held.min(max)));
+                    }
+                },
+            }
+        }
+    }
+    Some(found)
+}
+
+/// An expression's shape as a function of the column: `column + k`, or a constant `k`.
+enum Linear {
+    Shifted(i64),
+    Constant(i64),
+}
+
+enum Bound {
+    Key,
+    Min(i64),
+    Max(i64),
+}
+
+fn unparenthesized(mut expr: &Expr) -> &Expr {
+    while let Expr::Parenthesized(inner) = expr {
+        match inner.as_slice() {
+            [only] => expr = only.as_ref(),
+            _ => break,
+        }
+    }
+    expr
+}
+
+fn names_column(column: &str, expr: &Expr) -> bool {
+    let name: &Name = match expr {
+        Expr::Id(name) | Expr::Name(name) | Expr::Qualified(_, name) => name,
+        _ => return false,
+    };
+    name.as_str().eq_ignore_ascii_case(column)
+}
+
+/// An integer literal or bound parameter under any signs and parentheses, peeled in a loop.
+fn constant(expr: &Expr, param: &dyn Fn(NonZeroU32) -> Option<i64>) -> Option<i64> {
+    let mut negated = false;
+    let mut expr = unparenthesized(expr);
+    let value = loop {
+        match expr {
+            Expr::Unary(UnaryOperator::Negative, inner) => {
+                negated = !negated;
+                expr = unparenthesized(inner);
+            }
+            Expr::Unary(UnaryOperator::Positive, inner) => expr = unparenthesized(inner),
+            Expr::Literal(Literal::Numeric(text)) => break text.parse::<i64>().ok()?,
+            Expr::Variable(variable) => break param(variable.index)?,
+            _ => return None,
+        }
+    };
+    if negated {
+        value.checked_neg()
+    } else {
+        Some(value)
+    }
+}
+
+fn linear_in(
+    column: &str,
+    expr: &Expr,
+    param: &dyn Fn(NonZeroU32) -> Option<i64>,
+) -> Option<Linear> {
+    let expr = unparenthesized(expr);
+    if names_column(column, expr) {
+        return Some(Linear::Shifted(0));
+    }
+    if let Expr::Binary(lhs, op, rhs) = expr {
+        let (lhs, rhs) = (unparenthesized(lhs), unparenthesized(rhs));
+        return match op {
+            Operator::Add if names_column(column, lhs) => {
+                Some(Linear::Shifted(constant(rhs, param)?))
+            }
+            Operator::Add if names_column(column, rhs) => {
+                Some(Linear::Shifted(constant(lhs, param)?))
+            }
+            Operator::Subtract if names_column(column, lhs) => {
+                Some(Linear::Shifted(constant(rhs, param)?.checked_neg()?))
+            }
+            _ => constant(expr, param).map(Linear::Constant),
+        };
+    }
+    constant(expr, param).map(Linear::Constant)
+}
+
+/// A guard term's bound on the column's new value; `shift` is the delta when the term reads the
+/// column before the update. `None`: a term that is neither a bound nor a key equality.
+fn bound_of(
+    column: &str,
+    term: &Expr,
+    shift: i64,
+    param: &dyn Fn(NonZeroU32) -> Option<i64>,
+) -> Option<Bound> {
+    let Expr::Binary(lhs, op, rhs) = term else {
+        return None;
+    };
+    let (lhs, rhs) = (unparenthesized(lhs), unparenthesized(rhs));
+    if *op == Operator::Equals {
+        let other_column = |expr: &Expr| {
+            matches!(expr, Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..))
+                && !names_column(column, expr)
+        };
+        let keyed = (other_column(lhs) && constant(rhs, param).is_some())
+            || (other_column(rhs) && constant(lhs, param).is_some());
+        return if keyed { Some(Bound::Key) } else { None };
+    }
+    let (offset, limit, op) = match (
+        linear_in(column, lhs, param)?,
+        linear_in(column, rhs, param)?,
+    ) {
+        (Linear::Shifted(offset), Linear::Constant(limit)) => (offset, limit, *op),
+        (Linear::Constant(limit), Linear::Shifted(offset)) => (offset, limit, mirrored(*op)?),
+        _ => return None,
+    };
+    // `column + offset OP limit` with the column read before the update is
+    // `new_value OP limit - offset + shift`, since `new_value = column + shift`.
+    let edge = limit.checked_sub(offset)?.checked_add(shift)?;
+    match op {
+        Operator::GreaterEquals => Some(Bound::Min(edge)),
+        Operator::Greater => Some(Bound::Min(edge.checked_add(1)?)),
+        Operator::LessEquals => Some(Bound::Max(edge)),
+        Operator::Less => Some(Bound::Max(edge.checked_sub(1)?)),
+        _ => None,
+    }
+}
+
+fn mirrored(op: Operator) -> Option<Operator> {
+    match op {
+        Operator::GreaterEquals => Some(Operator::LessEquals),
+        Operator::Greater => Some(Operator::Less),
+        Operator::LessEquals => Some(Operator::GreaterEquals),
+        Operator::Less => Some(Operator::Greater),
+        _ => None,
+    }
+}
+
+/// A transaction the [`BambooCoordinator`] tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TxnId(pub u64);
+
+impl fmt::Display for TxnId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// `dependent` read `predecessor`'s retired, uncommitted write: it may not externalize its commit
+/// before `predecessor` is durable, and is doomed if `predecessor` aborts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitDep {
+    pub predecessor: TxnId,
+    pub dependent: TxnId,
+}
+
+/// What [`BambooCoordinator::retire_early`] decided for a hot row's write lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retirement {
+    /// Nobody waits on the row: the holder keeps its lock, as there is nothing to pipeline.
+    NoWaiter,
+    /// The waiter already (transitively) precedes the holder: a dependency back would close a
+    /// cycle of commit waits, so the holder keeps its lock.
+    WouldCycle,
+    /// The lock passes to the waiter under this dependency.
+    Retired(CommitDep),
+}
+
+/// How a dependent's wait on its predecessors ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepOutcome {
+    /// Every predecessor is durable: the dependent's commit may be made durable and externalized.
+    PredecessorsDurable,
+    /// `aborted`, a predecessor, aborted: the dependent's attempt is over (the coordinator has
+    /// forgotten it). It truncates its buffered writes and re-executes under a fresh registration
+    /// (a single statement or `READ COMMITTED`) or aborts (an explicit multi-statement
+    /// transaction).
+    PredecessorAborted { aborted: TxnId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Running,
+    /// A predecessor's abort reached this transaction; it ends when its owner observes it.
+    Doomed {
+        aborted: TxnId,
+    },
+}
+
+/// One tracked attempt. Every edge is held at both ends (`a.dependents` has `b` exactly when
+/// `b.predecessors` has `a`) while both are tracked, so forgetting an attempt removes all of its
+/// edges and a later attempt under the same id starts with none.
+#[derive(Debug)]
+struct Node {
+    phase: Phase,
+    /// Predecessors not yet durable: the commit gate opens when this is empty.
+    predecessors: Vec<TxnId>,
+    dependents: Vec<TxnId>,
+}
+
+#[derive(Debug)]
+struct Graph {
+    nodes: HashMap<TxnId, Node>,
+    capacity: usize,
+}
+
+impl Graph {
+    /// Stops tracking `txn`, detaching it from both ends of each of its edges.
+    fn forget(&mut self, txn: TxnId) -> Result<Node, LimboError> {
+        let node = self
+            .nodes
+            .remove(&txn)
+            .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
+        for predecessor in &node.predecessors {
+            if let Some(held) = self.nodes.get_mut(predecessor) {
+                held.dependents.retain(|dependent| *dependent != txn);
+            }
+        }
+        for dependent in &node.dependents {
+            if let Some(waiting) = self.nodes.get_mut(dependent) {
+                waiting
+                    .predecessors
+                    .retain(|predecessor| *predecessor != txn);
+            }
+        }
+        Ok(node)
+    }
+
+    fn running(&self, txn: TxnId) -> Result<&Node, LimboError> {
+        let node = self
+            .nodes
+            .get(&txn)
+            .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
+        match node.phase {
+            Phase::Running => Ok(node),
+            Phase::Doomed { .. } => Err(LimboError::CommitDependencyAborted),
+        }
+    }
+
+    /// Whether `to` is reachable from `from` along dependency edges, walked breadth-first with
+    /// each node visited once.
+    fn reaches(&self, from: TxnId, to: TxnId) -> bool {
+        let mut seen: HashSet<TxnId> = HashSet::new();
+        let mut queue: VecDeque<TxnId> = VecDeque::from([from]);
+        while let Some(txn) = queue.pop_front() {
+            if txn == to {
+                return true;
+            }
+            if !seen.insert(txn) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&txn) {
+                queue.extend(node.dependents.iter().copied());
+            }
+        }
+        false
+    }
+}
+
+/// The commit dependencies of early-retired hot-row write locks, for at most `capacity`
+/// transactions at once.
+///
+/// Its state sits under one mutex: an abort's cascade and a durable predecessor's release change
+/// several transactions together. Waits are event-driven on one condition variable, rung by each
+/// transition that can end one.
+#[derive(Debug)]
+pub struct BambooCoordinator {
+    graph: parking_lot::Mutex<Graph>,
+    changed: parking_lot::Condvar,
+}
+
+impl BambooCoordinator {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            graph: parking_lot::Mutex::new(Graph {
+                nodes: HashMap::new(),
+                capacity,
+            }),
+            changed: parking_lot::Condvar::new(),
+        }
+    }
+
+    /// Starts tracking `txn`'s attempt; refused with [`LimboError::MemoryBudget`] at capacity.
+    pub fn register(&self, txn: TxnId) -> Result<(), LimboError> {
+        let mut graph = self.graph.lock();
+        if graph.nodes.contains_key(&txn) {
+            return Err(LimboError::InvalidArgument(format!(
+                "transaction {txn} is already registered"
+            )));
+        }
+        if graph.nodes.len() >= graph.capacity {
+            return Err(budget_full::<Node>(
+                "bamboo transaction",
+                graph.nodes.len(),
+                graph.capacity,
+            ));
+        }
+        graph.nodes.insert(
+            txn,
+            Node {
+                phase: Phase::Running,
+                predecessors: Vec::new(),
+                dependents: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Retires `holder`'s write lock on a hot row it has finished changing (and will not roll
+    /// back internally) to the head of the row's wait queue: only when someone waits
+    /// (`next_waiter` is `Some`, a wait-queue depth of at least one), and never into a cycle.
+    pub fn retire_early(
+        &self,
+        holder: TxnId,
+        next_waiter: Option<TxnId>,
+    ) -> Result<Retirement, LimboError> {
+        let Some(waiter) = next_waiter else {
+            return Ok(Retirement::NoWaiter);
+        };
+        if waiter == holder {
+            return Err(LimboError::InvalidArgument(format!(
+                "transaction {holder} cannot wait on its own lock"
+            )));
+        }
+        let mut graph = self.graph.lock();
+        let dep = CommitDep {
+            predecessor: holder,
+            dependent: waiter,
+        };
+        if graph.running(holder)?.dependents.contains(&waiter) {
+            graph.running(waiter)?;
+            return Ok(Retirement::Retired(dep));
+        }
+        graph.running(waiter)?;
+        if graph.reaches(waiter, holder) {
+            return Ok(Retirement::WouldCycle);
+        }
+        graph
+            .nodes
+            .get_mut(&waiter)
+            .ok_or_else(|| LimboError::NoSuchTransactionID(waiter.to_string()))?
+            .predecessors
+            .push(holder);
+        graph
+            .nodes
+            .get_mut(&holder)
+            .ok_or_else(|| LimboError::NoSuchTransactionID(holder.to_string()))?
+            .dependents
+            .push(waiter);
+        Ok(Retirement::Retired(dep))
+    }
+
+    /// Records that `txn`'s commit is durable and forgets it, releasing its dependents.
+    ///
+    /// Refused while a predecessor of `txn` is not yet durable (a dependent's commit may not be
+    /// made durable before its predecessors'), and with [`LimboError::CommitDependencyAborted`]
+    /// once a predecessor's abort has doomed it.
+    pub fn mark_durable(&self, txn: TxnId) -> Result<(), LimboError> {
+        let mut graph = self.graph.lock();
+        let pending = graph.running(txn)?.predecessors.len();
+        if pending > 0 {
+            return Err(LimboError::TxError(format!(
+                "transaction {txn} cannot be durable before its {pending} predecessors"
+            )));
+        }
+        graph.forget(txn)?;
+        drop(graph);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Records that `txn` aborted and forgets it, dooming every transitive dependent still
+    /// running (breadth-first, each once) and waking their waits. Returns how many it doomed.
+    pub fn notify_abort(&self, txn: TxnId) -> Result<usize, LimboError> {
+        let mut graph = self.graph.lock();
+        let node = graph.forget(txn)?;
+        let aborted = match node.phase {
+            Phase::Running => txn,
+            Phase::Doomed { aborted } => aborted,
+        };
+        let mut doomed = 0usize;
+        let mut queue: VecDeque<TxnId> = node.dependents.into();
+        while let Some(dependent) = queue.pop_front() {
+            let Some(node) = graph.nodes.get_mut(&dependent) else {
+                continue;
+            };
+            if node.phase != Phase::Running {
+                continue;
+            }
+            node.phase = Phase::Doomed { aborted };
+            queue.extend(node.dependents.iter().copied());
+            doomed = doomed.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        }
+        drop(graph);
+        self.changed.notify_all();
+        Ok(doomed)
+    }
+
+    /// Waits until every predecessor of `txn` is durable or one has aborted, or refuses with
+    /// [`LimboError::Busy`] once `deadline` passes with neither (the attempt stays registered).
+    pub fn await_predecessors_durable(
+        &self,
+        txn: TxnId,
+        deadline: Instant,
+    ) -> Result<DepOutcome, LimboError> {
+        let mut graph = self.graph.lock();
+        let mut timed_out = false;
+        loop {
+            let node = graph
+                .nodes
+                .get(&txn)
+                .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
+            match node.phase {
+                Phase::Doomed { aborted } => {
+                    graph.forget(txn)?;
+                    return Ok(DepOutcome::PredecessorAborted { aborted });
+                }
+                Phase::Running if node.predecessors.is_empty() => {
+                    return Ok(DepOutcome::PredecessorsDurable);
+                }
+                Phase::Running if timed_out => return Err(LimboError::Busy),
+                Phase::Running => {}
+            }
+            timed_out = self.changed.wait_until(&mut graph, deadline).timed_out();
+        }
+    }
+}

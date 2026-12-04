@@ -32,6 +32,7 @@ mod elle;
 #[cfg(test)]
 mod elle_sql;
 pub mod epoch_slots;
+pub mod escrow_bamboo;
 #[cfg(test)]
 mod evict;
 #[cfg(test)]
