@@ -46,6 +46,7 @@ pub mod row_locks;
 pub mod seqlock_pool;
 #[cfg(test)]
 mod sql;
+pub mod ssi_raw;
 pub mod switch;
 #[cfg(test)]
 mod txn_model;
