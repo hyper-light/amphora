@@ -3,8 +3,8 @@
 //! Applications", SOSP 2024).
 //!
 //! - **Decoupled durability vs. ordering:** [`LazyOrderLoglet::append_unordered`] writes directly
-//!   to a shard's independent replica quorum without acquiring any cross-shard sequencer lock,
-//!   returning a durable [`UnorderedTicket`].
+//!   to a shard's independent replica quorum without acquiring the global `ordered` lock or other
+//!   shards' locks, returning a durable [`UnorderedTicket`].
 //! - **Strict linearizability on read/conflict:** Any read past `ordered_frontier`, any cross-shard
 //!   conflict key collision, or [`VirtualLog::seal_for_reconfig`] runs a deterministic quorum
 //!   lazy-seal barrier binding all durable shard entries into one canonical total order replicated
@@ -198,9 +198,8 @@ pub struct LazyOrderLoglet {
     memory_budget_bytes: u64,
     target_seal_ns: u64,
     /// Lock hierarchy: `ordered < shards[0] < ... < shards[N-1] < strict_order`.
-    /// Writers lock only their own `shards[s]` (plus the leaf `strict_order` lock on
-    /// `VirtualLog::append` to bind `(hlc_ts, durable_seq)` atomically across shards) and release
-    /// it before invoking any seal barrier. `append_unordered` never acquires `strict_order`.
+    /// Writers lock only their own `shards[s]` (plus the leaf `strict_order` lock for the atomic
+    /// `(max_hlc, durable_total)` step) and release both before invoking any seal barrier.
     ordered: Mutex<OrderedState>,
     shards: Box<[Mutex<ShardState>]>,
     strict_order: Mutex<()>,
@@ -637,59 +636,38 @@ impl LazyOrderLoglet {
         let next_seq = local_seq
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
-        let _ = self
-            .durable_total
-            .load(Ordering::Acquire)
-            .checked_add(1)
-            .ok_or(LimboError::IntegerOverflow)?;
 
-        let durable_seq = match req.hlc_policy {
-            HlcPolicy::StrictRising => {
-                // Serialize the cross-shard `(hlc_ts, durable_seq)` invariant in one leaf critical
-                // section while holding `shards[req.shard]`, so accepted `VirtualLog::append` calls
-                // never invert HLC order against position order and seals preserve every `hlc_ts`
-                // verbatim.
-                let _strict = self.strict_order.lock().map_err(|_| poisoned())?;
-                loop {
-                    let cur_seq = self.durable_total.load(Ordering::Acquire);
-                    let next_seq = cur_seq.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-                    let prev_hlc = self.max_hlc.load(Ordering::Acquire);
+        // Serialize the cross-shard `(max_hlc, durable_total)` step in one leaf critical section
+        // for both `StrictRising` and `Unordered` appends while holding `shards[req.shard]`, so
+        // `max_hlc` always equals the exact HLC the seal will assign to `durable_total` and
+        // accepted `VirtualLog::append` calls keep their `hlc_ts` verbatim.
+        let durable_seq = {
+            let _strict = self.strict_order.lock().map_err(|_| poisoned())?;
+            let cur_seq = self.durable_total.load(Ordering::Acquire);
+            let next_durable_seq = cur_seq.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            let prev_hlc = self.max_hlc.load(Ordering::Acquire);
+            let next_hlc = match req.hlc_policy {
+                HlcPolicy::StrictRising => {
                     if req.hlc_ts <= prev_hlc {
                         return Err(LimboError::InvalidArgument(format!(
                             "lazy log: hlc {} does not follow {prev_hlc}",
                             req.hlc_ts
                         )));
                     }
-                    if self
-                        .durable_total
-                        .compare_exchange(cur_seq, next_seq, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        self.max_hlc.fetch_max(req.hlc_ts, Ordering::AcqRel);
-                        break next_seq;
+                    req.hlc_ts
+                }
+                HlcPolicy::Unordered => {
+                    if req.hlc_ts > prev_hlc {
+                        req.hlc_ts
+                    } else {
+                        prev_hlc.checked_add(1).ok_or(LimboError::IntegerOverflow)?
                     }
                 }
-            }
-            HlcPolicy::Unordered => {
-                // Lock-free across shards: publish `max_hlc` before allocating `durable_seq` so
-                // any subsequent `StrictRising` writer observing `durable_total >= durable_seq`
-                // also observes this entry's HLC via Release-Acquire synchronization.
-                let _ = self
-                    .max_hlc
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
-                        prev.checked_add(1).map(|stepped| stepped.max(req.hlc_ts))
-                    })
-                    .map_err(|_| LimboError::IntegerOverflow)?;
-                let prev_durable = self
-                    .durable_total
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        cur.checked_add(1)
-                    })
-                    .map_err(|_| LimboError::IntegerOverflow)?;
-                prev_durable
-                    .checked_add(1)
-                    .ok_or(LimboError::IntegerOverflow)?
-            }
+            };
+            self.max_hlc.store(next_hlc, Ordering::Release);
+            self.durable_total
+                .store(next_durable_seq, Ordering::Release);
+            next_durable_seq
         };
         let entry = ShardEntry {
             durable_seq,

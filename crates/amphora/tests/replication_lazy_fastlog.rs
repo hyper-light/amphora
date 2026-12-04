@@ -1829,3 +1829,267 @@ fn w2_r3_idle_reader_separates_lease_gap_widenings_from_detected_steps() {
     assert_eq!(sim.detected_steps(), 0);
     assert_eq!(sim.lease_gap_widenings(), 1);
 }
+
+struct MixedOutcome {
+    strict_accepted: u64,
+    strict_refused: u64,
+    unordered: u64,
+    records: usize,
+    auto_seals: u64,
+    strict_rewritten: u64,
+    ticket_mismatch: u64,
+    first_rewrite: Option<String>,
+}
+
+fn encode_mixed_payload(tag: u8, hlc: u64) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    out[0] = tag;
+    out[1..9].copy_from_slice(&hlc.to_le_bytes());
+    out
+}
+
+fn decode_mixed_payload(payload: &[u8]) -> (u8, u64) {
+    (
+        payload[0],
+        u64::from_le_bytes(payload[1..9].try_into().unwrap()),
+    )
+}
+
+fn run_mixed_unordered_and_strict(
+    mode: LogOrderingMode,
+    unordered_threads: usize,
+    strict_threads: usize,
+    per_strict: u64,
+    autoseal: bool,
+) -> MixedOutcome {
+    let shards = 4u16;
+    let log = Arc::new(
+        LazyOrderLoglet::new(LazyLogConfig {
+            mode,
+            shard_count: shards,
+            replicas_per_shard: 3,
+            memory_budget_bytes: 1 << 30,
+            target_seal_ns: if autoseal { 1_000_000 } else { 1_000_000_000 },
+            initial_seal_bytes_per_sec: if autoseal { Some(1_000_000) } else { None },
+        })
+        .unwrap(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let refused = Arc::new(AtomicU64::new(0));
+    let strict_done = Arc::new(AtomicU64::new(0));
+    let barrier = Arc::new(Barrier::new(unordered_threads + strict_threads));
+
+    let (unordered, accepted) = std::thread::scope(|s| {
+        let unordered_handles: Vec<_> = (0..unordered_threads)
+            .map(|u| {
+                let log = Arc::clone(&log);
+                let stop = Arc::clone(&stop);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    let shard = u16::try_from(u % usize::from(shards)).unwrap();
+                    let body = encode_mixed_payload(b'U', 1);
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::Acquire) && n < per_strict * 2 {
+                        log.append_unordered(shard, &body, 1).unwrap();
+                        n += 1;
+                    }
+                    n
+                })
+            })
+            .collect();
+
+        let strict_handles: Vec<_> = (0..strict_threads)
+            .map(|_| {
+                let log = Arc::clone(&log);
+                let refused = Arc::clone(&refused);
+                let stop = Arc::clone(&stop);
+                let strict_done = Arc::clone(&strict_done);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let mut mine = Vec::with_capacity(usize::try_from(per_strict).unwrap());
+                    barrier.wait();
+                    for _ in 0..per_strict {
+                        let h = log.last_hlc().unwrap() + 1;
+                        let body = encode_mixed_payload(b'S', h);
+                        match log.append(&body, h) {
+                            Ok(ticket) => mine.push((ticket.pos().0, h)),
+                            Err(LimboError::InvalidArgument(_)) => {
+                                refused.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(err) => panic!("unexpected strict append error {err:?}"),
+                        }
+                    }
+                    if strict_done.fetch_add(1, Ordering::AcqRel) + 1
+                        == u64::try_from(strict_threads).unwrap()
+                    {
+                        stop.store(true, Ordering::Release);
+                    }
+                    mine
+                })
+            })
+            .collect();
+
+        let mut total_unordered = 0u64;
+        for h in unordered_handles {
+            total_unordered += h.join().unwrap();
+        }
+        let mut all_accepted = Vec::new();
+        for h in strict_handles {
+            all_accepted.extend(h.join().unwrap());
+        }
+        (total_unordered, all_accepted)
+    });
+
+    let recs = log.read_durable(LogPos(0)).unwrap();
+    let mut prev_pos = 0u64;
+    let mut prev_hlc = 0u64;
+    let mut by_pos = BTreeMap::new();
+    for (idx, rec) in recs.iter().enumerate() {
+        assert_eq!(
+            rec.pos.0,
+            prev_pos + 1,
+            "sealed log positions must remain contiguous"
+        );
+        assert!(
+            rec.hlc_ts > prev_hlc,
+            "sealed HLC timestamps must stay strictly rising: pos {} has {} <= {}",
+            rec.pos.0,
+            rec.hlc_ts,
+            prev_hlc
+        );
+        prev_pos = rec.pos.0;
+        prev_hlc = rec.hlc_ts;
+        assert!(
+            by_pos.insert(rec.pos.0, idx).is_none(),
+            "duplicate sealed position {:?}",
+            rec.pos
+        );
+    }
+    assert_eq!(
+        log.last_hlc().unwrap(),
+        prev_hlc,
+        "last_hlc must equal the final sealed record's HLC"
+    );
+
+    let mut strict_rewritten = 0u64;
+    let mut ticket_mismatch = 0u64;
+    let mut first_rewrite = None;
+    for (pos, appended_hlc) in &accepted {
+        let Some(&idx) = by_pos.get(pos) else {
+            ticket_mismatch += 1;
+            continue;
+        };
+        let rec = &recs[idx];
+        let (tag, payload_hlc) = decode_mixed_payload(&rec.payload);
+        if tag != b'S' || payload_hlc != *appended_hlc {
+            ticket_mismatch += 1;
+            continue;
+        }
+        if rec.hlc_ts != payload_hlc {
+            strict_rewritten += 1;
+            if first_rewrite.is_none() {
+                let lo = idx.saturating_sub(3);
+                let ctx: Vec<String> = recs[lo..=idx]
+                    .iter()
+                    .map(|x| {
+                        let (t, a) = decode_mixed_payload(&x.payload);
+                        format!(
+                            "(pos {}, {}, appended {}, recorded {})",
+                            x.pos.0, t as char, a, x.hlc_ts
+                        )
+                    })
+                    .collect();
+                first_rewrite = Some(ctx.join(" -> "));
+            }
+        }
+    }
+
+    MixedOutcome {
+        strict_accepted: u64::try_from(accepted.len()).unwrap(),
+        strict_refused: refused.load(Ordering::Relaxed),
+        unordered,
+        records: recs.len(),
+        auto_seals: log.stats().auto_seals,
+        strict_rewritten,
+        ticket_mismatch,
+        first_rewrite,
+    }
+}
+
+/// Requirement: S8.1.1 / AC-T1.8.5 / AC-T1.8.6 (mixed unordered + VirtualLog strict-rising HLC contract).
+/// Do: run 2 concurrent `append_unordered` writers (lagging HLC=1) alongside 2 concurrent
+/// `VirtualLog::append` writers stamping `last_hlc() + 1` across 4 shards in `LazyOnRead` mode,
+/// plus an `Eager` control.
+/// Expect: every accepted `VirtualLog::append` preserves its exact `hlc_ts` verbatim through the
+/// seal (`strict_rewritten == 0`), 0 ticket mismatches, and contiguous strictly rising sealed HLCs.
+#[test]
+fn w3_r1_mixed_unordered_strict_hlc_rewritten() {
+    let lazy = run_mixed_unordered_and_strict(LogOrderingMode::LazyOnRead, 2, 2, 100_000, false);
+    assert!(
+        lazy.strict_accepted > 0,
+        "non-vacuity: expected accepted strict appends (refused={})",
+        lazy.strict_refused
+    );
+    assert!(
+        lazy.unordered > 0,
+        "non-vacuity: expected concurrent unordered appends"
+    );
+    assert_eq!(
+        u64::try_from(lazy.records).unwrap(),
+        lazy.strict_accepted + lazy.unordered,
+        "sealed record count must equal strict_accepted + unordered"
+    );
+    assert_eq!(
+        lazy.ticket_mismatch, 0,
+        "ticket positions pointed to another record"
+    );
+    assert_eq!(
+        lazy.strict_rewritten, 0,
+        "accepted VirtualLog::append hlc_ts silently rewritten by seal; first={:?}",
+        lazy.first_rewrite
+    );
+
+    let eager = run_mixed_unordered_and_strict(LogOrderingMode::Eager, 2, 2, 10_000, false);
+    assert!(eager.strict_accepted > 0 && eager.unordered > 0);
+    assert_eq!(eager.ticket_mismatch, 0);
+    assert_eq!(eager.strict_rewritten, 0);
+}
+
+/// Requirement: S8.1.1 / S8.1.2 / AC-T1.8.5 / AC-T1.8.6 (mixed unordered + strict HLC under live auto-seals).
+/// Do: run 2 concurrent `append_unordered` writers alongside 2 concurrent `VirtualLog::append`
+/// writers stamping `last_hlc() + 1` across 4 shards in `LazyOnRead` mode with tight drain-rate
+/// auto-sealing (`1 MB/s` seed x `1 ms` target -> frequent live auto-seals).
+/// Expect: live auto-seals fire (`auto_seals > 0`), 0 ticket mismatches, and 0 accepted
+/// `VirtualLog::append` HLC rewrites across every seal boundary.
+#[test]
+fn w3_r1b_mixed_with_live_autoseals_hlc_rewritten() {
+    let lazy = run_mixed_unordered_and_strict(LogOrderingMode::LazyOnRead, 2, 2, 50_000, true);
+    assert!(
+        lazy.strict_accepted > 0,
+        "non-vacuity: expected accepted strict appends (refused={})",
+        lazy.strict_refused
+    );
+    assert!(
+        lazy.unordered > 0,
+        "non-vacuity: expected concurrent unordered appends"
+    );
+    assert!(
+        lazy.auto_seals > 0,
+        "non-vacuity: expected concurrent auto-seals during mixed ingest"
+    );
+    assert_eq!(
+        u64::try_from(lazy.records).unwrap(),
+        lazy.strict_accepted + lazy.unordered,
+        "sealed record count must equal strict_accepted + unordered"
+    );
+    assert_eq!(
+        lazy.ticket_mismatch, 0,
+        "ticket positions pointed to another record"
+    );
+    assert_eq!(
+        lazy.strict_rewritten, 0,
+        "accepted VirtualLog::append hlc_ts silently rewritten under live auto-seals; first={:?}",
+        lazy.first_rewrite
+    );
+}
