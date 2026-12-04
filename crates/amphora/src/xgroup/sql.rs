@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use amphora_api::Refusal;
 use amphora_engine::Value;
 
-use super::coordinator::{Answer, Config, Coordinator, Event, Lost, Protocol, Txn, Why};
+use super::coordinator::{Answer, Config, Coordinator, Event, Left, Lost, Protocol, Txn, Why};
 use super::lan::Latencies;
 use super::{
     Envelope, GroupId, Guard, Intent, Lock, Mark, OpenPage, Outcome, Record, Reply, Tablet, TxnId,
@@ -35,6 +35,15 @@ CREATE TABLE IF NOT EXISTS __amphora_xg_guard(coordinator INTEGER PRIMARY KEY, f
 CREATE TABLE IF NOT EXISTS __amphora_xg_epoch(coordinator INTEGER PRIMARY KEY, epoch INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS __amphora_xg_lock_at(coordinator INTEGER NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, stamp INTEGER NOT NULL, PRIMARY KEY(coordinator, epoch, seq)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS __amphora_xg_commit_at(coordinator INTEGER NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, stamp INTEGER NOT NULL, PRIMARY KEY(coordinator, epoch, seq)) WITHOUT ROWID;
+";
+
+/// The registry's manifest of its coordinators' transactions (CC-4.INT-XG2): each transaction an
+/// incarnation began, kept from before its first lock goes out until it finished and its row is
+/// released, so the next incarnation recovers exactly these, in their own groups
+/// ([`Coordinator::start_knowing`]), and scans no group; at most the transactions one incarnation
+/// runs at once (`Driver::occupied`). Only a registry keeps it: [`take_over`] makes it there.
+const MANIFEST: &str = "\
+CREATE TABLE IF NOT EXISTS __amphora_xg_left(coordinator INTEGER NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, anchor INTEGER NOT NULL, participants BLOB NOT NULL, PRIMARY KEY(coordinator, epoch, seq)) WITHOUT ROWID;
 ";
 
 /// A transaction's lock stamp in a group, and its commit stamp as kept there (lane split-merge-22).
@@ -335,6 +344,169 @@ pub(crate) fn keep_lock_stamp(db: &Db, txn: TxnId, at: u64) -> anyhow::Result<()
         [c, e, s, int(at)?],
         |_| Ok(true),
     )
+}
+
+/// Whether incarnation `epoch` of `coordinator` is the newest the registry handed out: an older
+/// one is fenced from the manifest, so it can neither name a transaction the next incarnation
+/// would miss nor drop one it still has to recover.
+fn newest(db: &Db, coordinator: u64, epoch: u64) -> anyhow::Result<bool> {
+    let mut handed = 0;
+    db.query(
+        "SELECT epoch FROM __amphora_xg_epoch WHERE coordinator = ?1",
+        [int(coordinator)?],
+        |row| {
+            handed = u64_at(row, 0)?;
+            Ok(false)
+        },
+    )?;
+    Ok(epoch >= handed)
+}
+
+/// Keeps `left` in the manifest unless its incarnation is fenced (`false`); kept already, it stands.
+fn enlist(db: &Db, left: &Left) -> anyhow::Result<bool> {
+    if !newest(db, left.txn.coordinator, left.txn.epoch)? {
+        return Ok(false);
+    }
+    let [c, e, s] = txn_params(left.txn)?;
+    db.query(
+        "INSERT OR IGNORE INTO __amphora_xg_left(coordinator, epoch, seq, anchor, participants) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [
+            c,
+            e,
+            s,
+            Value::from_i64(i64::from(left.anchor)),
+            blob(&participants_bytes(&left.groups))?,
+        ],
+        |_| Ok(true),
+    )?;
+    Ok(true)
+}
+
+/// Drops finished `txn` from the manifest unless incarnation `epoch` is fenced (`false`).
+fn release(db: &Db, epoch: u64, txn: TxnId) -> anyhow::Result<bool> {
+    if !newest(db, txn.coordinator, epoch)? {
+        return Ok(false);
+    }
+    db.query(
+        "DELETE FROM __amphora_xg_left WHERE coordinator = ?1 AND epoch = ?2 AND seq = ?3",
+        txn_params(txn)?,
+        |_| Ok(true),
+    )?;
+    Ok(true)
+}
+
+/// A manifest change's answer, made or fenced; it drops no lock. It runs as a step does
+/// ([`step`]), its stamps carried: a transaction's locks commit after its row in every group, and
+/// its release after its resolutions, so a cut across groups (docs/design/backup.md, "Cuts across
+/// machines") that holds a lock holds its row, and one without the row holds no lock of it.
+const MANIFEST_CHANGE: AnswerMax<(bool, Vec<Vec<u8>>)> =
+    AnswerMax::bytes(std::mem::size_of::<(bool, Vec<Vec<u8>>)>());
+
+/// One page of the manifest: `coordinator`'s transactions after `after`, in order, and whether
+/// there are more.
+struct LeftPage {
+    left: Vec<Left>,
+    more: bool,
+}
+
+impl AnswerBytes for LeftPage {
+    fn answer_bytes(&self) -> usize {
+        let groups = self.left.iter().fold(0usize, |n, left| {
+            n.saturating_add(
+                left.groups
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<GroupId>()),
+            )
+        });
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.left
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Left>()),
+            )
+            .saturating_add(groups)
+    }
+}
+
+fn left_page(
+    db: &Db,
+    coordinator: u64,
+    after: Option<TxnId>,
+    limit: usize,
+) -> anyhow::Result<LeftPage> {
+    // No transaction precedes (-1, -1): every epoch and count is at least 0.
+    let (after_epoch, after_seq) = match after {
+        Some(txn) => (i64::try_from(txn.epoch)?, i64::try_from(txn.seq)?),
+        None => (-1, -1),
+    };
+    let fetch = limit.checked_add(1).unwrap_or(limit);
+    let mut left = Vec::new();
+    db.query(
+        "SELECT epoch, seq, anchor, participants FROM __amphora_xg_left WHERE coordinator = ?1 AND (epoch > ?2 OR (epoch = ?2 AND seq > ?3)) ORDER BY epoch, seq LIMIT ?4",
+        [
+            int(coordinator)?,
+            Value::from_i64(after_epoch),
+            Value::from_i64(after_seq),
+            Value::from_i64(i64::try_from(fetch)?),
+        ],
+        |row| {
+            let participants = bytes_at(row, 3).unwrap_or_default();
+            left.push(Left {
+                txn: TxnId {
+                    coordinator,
+                    epoch: u64_at(row, 0)?,
+                    seq: u64_at(row, 1)?,
+                },
+                anchor: GroupId::try_from(row.get::<i64>(2)?)?,
+                groups: participants_of(&participants)?,
+            });
+            Ok(true)
+        },
+    )?;
+    let more = left.len() > limit;
+    left.truncate(limit);
+    left.shrink_to_fit();
+    Ok(LeftPage { left, more })
+}
+
+/// What a new incarnation of `coordinator` takes over from the registry `registry` of `groups`
+/// groups: first a new epoch is handed out, which fences every older incarnation from the
+/// manifest, then the manifest is read a page at a time. Fenced, no older incarnation adds or
+/// drops a row, so the pages read are every transaction one may still have locks of.
+fn take_over(
+    registry: &Database,
+    coordinator: u64,
+    groups: usize,
+    until: Instant,
+) -> Result<Vec<Left>, Refusal> {
+    // A page's worst case: `SCAN_MAX` rows, each naming at most every group, and at most a
+    // transaction's own keys' groups (`TX_MAX`).
+    let row = std::mem::size_of::<Left>().saturating_add(
+        groups
+            .min(amphora_api::TX_MAX)
+            .saturating_mul(std::mem::size_of::<GroupId>()),
+    );
+    let page = AnswerMax::bytes(
+        std::mem::size_of::<LeftPage>().saturating_add(amphora_api::SCAN_MAX.saturating_mul(row)),
+    );
+    let first = registry.call_internal(until, page, move |db| {
+        db.exec(SCHEMA)?;
+        db.exec(MANIFEST)?;
+        SqlTablet::new(db).next_epoch(coordinator)?;
+        left_page(db, coordinator, None, amphora_api::SCAN_MAX)
+    })?;
+    let mut more = first.more;
+    let mut left = first.left;
+    // Each page starts past the last one's final row, and no row is added once fenced: the
+    // pages end.
+    while more && let Some(after) = left.last().map(|l| l.txn) {
+        let next = registry.call_internal(until, page, move |db| {
+            left_page(db, coordinator, Some(after), amphora_api::SCAN_MAX)
+        })?;
+        more = next.more;
+        left.extend(next.left);
+    }
+    Ok(left)
 }
 
 /// What a step answered in its group's writer: its reply, and the transaction whose locks it took,
@@ -951,6 +1123,16 @@ enum Input {
         /// The group's clock once it took the step ([`step_on`]).
         clock: Option<u64>,
     },
+    /// A begun transaction's manifest row is durable in the registry, or was refused.
+    Enlisted {
+        txn: TxnId,
+        kept: Result<(), Refusal>,
+    },
+    /// A finished transaction's manifest row is gone from the registry, or was refused.
+    Released {
+        txn: TxnId,
+        released: Result<(), Refusal>,
+    },
     Stop,
 }
 
@@ -1049,6 +1231,18 @@ fn stopped() -> Refusal {
     )
 }
 
+/// A manifest change's answer: made, or refused because a newer incarnation of the coordinator
+/// took over the manifest.
+fn current(made: bool) -> Result<(), Refusal> {
+    if made {
+        Ok(())
+    } else {
+        Err(Refusal::Fenced(
+            "a newer incarnation of this coordinator took over".into(),
+        ))
+    }
+}
+
 /// A step's refusal the protocol may retry: its outcome unknown, or refused before it was taken.
 fn retryable(refusal: &Refusal) -> bool {
     matches!(
@@ -1121,13 +1315,26 @@ impl Cluster {
             groups: (0..count).collect(),
             in_flight,
         };
-        let (coordinator, first) = Coordinator::start(config)?;
+        // A registry this process holds keeps the manifest, and recovery asks only what it names;
+        // a registry on a node keeps none (no step of the wire carries it), and recovery scans
+        // every group.
+        let manifest = match groups.first() {
+            Some(Member::Local(registry)) => Some(registry.clone()),
+            Some(Member::Node { .. }) | None => None,
+        };
+        let (coordinator, first) = match &manifest {
+            Some(registry) => {
+                let left = take_over(registry, id, groups.len(), until)?;
+                Coordinator::start_knowing(config, left)?
+            }
+            None => Coordinator::start(config)?,
+        };
         // Every input outstanding at once: a reply per step out (each transaction, recovered ones
-        // among them, has at most one step out per group and one more at its anchor) and a begin
-        // per caller.
+        // among them, has at most one step out per group and one more at its anchor), its
+        // manifest row's enlisting or release, and a begin per caller.
         let room = in_flight
             .checked_add(1)
-            .and_then(|n| n.checked_mul(groups.len().checked_add(2)?))
+            .and_then(|n| n.checked_mul(groups.len().checked_add(3)?))
             .ok_or_else(|| amphora_api::invalid("cross-group cluster", "too many steps out"))?;
         let (inputs, receiver) = mpsc::sync_channel(room);
         let (ready, is_ready) = mpsc::sync_channel(1);
@@ -1155,6 +1362,9 @@ impl Cluster {
             held: BTreeMap::new(),
             answers: BTreeMap::new(),
             instruments: Arc::clone(&instruments),
+            manifest,
+            enlisting: BTreeMap::new(),
+            releasing: BTreeMap::new(),
         };
         let driver = std::thread::Builder::new()
             .name("amphora-xgroup".into())
@@ -1625,6 +1835,17 @@ struct Driver {
     /// resolved it ([`AnswerAt::Resolved`]). At most the transactions the coordinator runs.
     answers: BTreeMap<TxnId, Answer>,
     instruments: Instruments,
+    /// The registry's database, which keeps the manifest ([`take_over`]); none for a registry on
+    /// a node, whose next incarnation scans every group.
+    manifest: Option<Database>,
+    /// Each begun transaction's first steps, held until its manifest row is durable: none of its
+    /// locks goes out before. At most the transactions the coordinator runs.
+    enlisting: BTreeMap<TxnId, Vec<Event>>,
+    /// Finished transactions whose manifest rows aren't released yet, each with its releases
+    /// lost so far. Each holds a place among `in_flight` ([`Driver::occupied`]), and every
+    /// envelope's floor stays at or below the oldest, so no group forgets a transaction the
+    /// manifest still names.
+    releasing: BTreeMap<TxnId, u32>,
 }
 
 impl Driver {
@@ -1636,7 +1857,13 @@ impl Driver {
                 return;
             }
             // Each transaction finished makes room for a parked begin.
-            events = self.admit_parked();
+            events = match self.admit_parked() {
+                Ok(events) => events,
+                Err(refusal) => {
+                    self.stop(&refusal);
+                    return;
+                }
+            };
             if !events.is_empty() {
                 continue;
             }
@@ -1657,7 +1884,7 @@ impl Driver {
                 Ok(Input::Begin { txn, until, answer }) => {
                     // Parked begins went first while there was room: one arriving to a full
                     // coordinator waits behind them.
-                    if self.coordinator.ready() && self.coordinator.in_flight() >= self.in_flight {
+                    if self.coordinator.ready() && self.occupied() >= self.in_flight {
                         if self.parked.len() < self.in_flight {
                             self.parked.push_back((txn, until, answer));
                         } else {
@@ -1668,7 +1895,13 @@ impl Driver {
                         }
                         Vec::new()
                     } else {
-                        self.begin(txn, until, answer)
+                        match self.begin(txn, until, answer) {
+                            Ok(events) => events,
+                            Err(refusal) => {
+                                self.stop(&refusal);
+                                return;
+                            }
+                        }
                     }
                 }
                 Ok(Input::Reply { id, reply, clock }) => {
@@ -1740,12 +1973,85 @@ impl Driver {
                         }
                     }
                 }
+                Ok(Input::Enlisted { txn, kept }) => {
+                    let held = self.enlisting.remove(&txn).unwrap_or_default();
+                    match kept {
+                        Ok(()) => held,
+                        Err(refusal @ Refusal::Fenced(_)) => {
+                            self.stop(&refusal);
+                            return;
+                        }
+                        // Not one of its locks went out: each counts as lost, and the coordinator
+                        // aborts the transaction, as it does any whose lock was lost.
+                        Err(_) => match self.unsent(held) {
+                            Ok(events) => events,
+                            Err(refusal) => {
+                                self.stop(&refusal);
+                                return;
+                            }
+                        },
+                    }
+                }
+                Ok(Input::Released { txn, released }) => match released {
+                    Ok(()) => {
+                        self.releasing.remove(&txn);
+                        self.signal_ready();
+                        Vec::new()
+                    }
+                    // Dropping a row is the same again: sent again after its back-off, as a lost
+                    // resolution step is.
+                    Err(refusal) if retryable(&refusal) => match self.release_again(txn) {
+                        Ok(()) => Vec::new(),
+                        Err(refusal) => {
+                            self.stop(&refusal);
+                            return;
+                        }
+                    },
+                    // Fenced, or refused for good: its row stays, and the next incarnation
+                    // finishes the transaction again, harmlessly, and releases it.
+                    Err(refusal) => {
+                        self.stop(&refusal);
+                        return;
+                    }
+                },
                 Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     self.stop(&stopped());
                     return;
                 }
             };
         }
+    }
+
+    /// Answers the open once recovery is done and every recovered transaction's manifest row is
+    /// released: what the open finished is gone from the manifest by the time it answers.
+    fn signal_ready(&mut self) {
+        if self.coordinator.ready()
+            && self.releasing.is_empty()
+            && let Some(ready) = self.ready.take()
+        {
+            // An opener gone by now needs no answer.
+            let _ = ready.send(Ok(()));
+        }
+    }
+
+    /// The transactions it holds a place for among `in_flight`: those the coordinator runs, and
+    /// those whose manifest rows are being released.
+    fn occupied(&self) -> usize {
+        self.coordinator
+            .in_flight()
+            .saturating_add(self.releasing.len())
+    }
+
+    /// Each of `held`'s steps answered as lost, never having gone out: what the coordinator does
+    /// next.
+    fn unsent(&mut self, held: Vec<Event>) -> Result<Vec<Event>, Refusal> {
+        let mut events = Vec::new();
+        for event in held {
+            if let Event::Send(send) = event {
+                events.extend(self.coordinator.reply(send.id, Err(Lost), None)?);
+            }
+        }
+        Ok(events)
     }
 
     fn handle(&mut self, events: Vec<Event>) -> Result<(), Refusal> {
@@ -1776,12 +2082,9 @@ impl Driver {
                         self.count_answers();
                         self.answer(txn, answer);
                     }
+                    self.release(txn)?;
                 }
-                Event::Ready => {
-                    if let Some(ready) = self.ready.take() {
-                        let _ = ready.send(Ok(()));
-                    }
-                }
+                Event::Ready => self.signal_ready(),
                 Event::Fenced => {
                     return Err(Refusal::Fenced(
                         "a newer incarnation of this coordinator took over".into(),
@@ -1836,6 +2139,11 @@ impl Driver {
     ) -> Result<(), Refusal> {
         let (until, first) = self.due(txn);
         let first = first && refusals == 0;
+        let mut envelope = envelope;
+        if let (Some(floor), Some((oldest, _))) = (envelope.floor, self.releasing.first_key_value())
+        {
+            envelope.floor = Some(floor.min(oldest.mark()));
+        }
         if Instant::now() >= until {
             // A step that found no answer within its budget: this incarnation stops, as a crash
             // would, and the next one's recovery finishes the transaction.
@@ -1945,27 +2253,128 @@ impl Driver {
         txn: Txn,
         until: Instant,
         answer: SyncSender<Result<Answer, Refusal>>,
-    ) -> Vec<Event> {
+    ) -> Result<Vec<Event>, Refusal> {
         match self.coordinator.begin(txn, |key| (self.route)(key)) {
             Ok((id, events)) => {
                 self.waiters.insert(id, answer);
                 self.deadlines
                     .insert(id, Deadline::Caller { until, lost: 0 });
-                events
+                self.enlist(id, events, until)
             }
             Err(refusal) => {
                 // A caller gone by now needs no answer.
                 let _ = answer.send(Err(refusal));
-                Vec::new()
+                Ok(Vec::new())
             }
         }
     }
 
+    /// `txn`'s first steps, `events`: what to send now. With a manifest, none until its row is
+    /// durable ([`Input::Enlisted`]); a thread keeps it in the registry by `until`, the caller's
+    /// deadline.
+    fn enlist(
+        &mut self,
+        txn: TxnId,
+        events: Vec<Event>,
+        until: Instant,
+    ) -> Result<Vec<Event>, Refusal> {
+        let Some(registry) = self.manifest.clone() else {
+            return Ok(events);
+        };
+        let mut groups = Vec::new();
+        let mut anchor = None;
+        for event in &events {
+            if let Event::Send(send) = event {
+                groups.push(send.group);
+                if let super::Step::Lock { anchor: a, .. } | super::Step::LockIf { anchor: a, .. } =
+                    &send.envelope.step
+                {
+                    anchor = Some(*a);
+                }
+            }
+        }
+        let Some(anchor) = anchor else {
+            return Err(amphora_api::invalid(
+                "cross-group transaction",
+                "it began with no lock step",
+            ));
+        };
+        let left = Left {
+            txn,
+            anchor,
+            groups,
+        };
+        let inputs = self.inputs.clone();
+        let carried = Arc::clone(&self.carried);
+        std::thread::Builder::new()
+            .name("amphora-xgroup-enlist".into())
+            .spawn(move || {
+                let kept = step(&registry, &carried, until, MANIFEST_CHANGE, move |db| {
+                    Ok((enlist(db, &left)?, Vec::new()))
+                })
+                .and_then(current);
+                // A driver gone by now has stopped: no lock of the transaction went out.
+                let _ = inputs.send(Input::Enlisted { txn, kept });
+            })
+            .map_err(|e| Refusal::Unavailable(format!("a manifest row's thread: {e}")))?;
+        self.enlisting.insert(txn, events);
+        Ok(Vec::new())
+    }
+
+    /// Drops finished `txn`'s manifest row; until it is gone, `txn` holds its place
+    /// ([`Driver::occupied`]) and caps every envelope's floor.
+    fn release(&mut self, txn: TxnId) -> Result<(), Refusal> {
+        if self.manifest.is_none() {
+            return Ok(());
+        }
+        self.releasing.insert(txn, 0);
+        self.send_release(txn, 0)
+    }
+
+    /// Sends `txn`'s release again, its back-off doubled while the doubled wait still fits the
+    /// clock's range, as a resolution's ([`Deadline::Resolving`]).
+    fn release_again(&mut self, txn: TxnId) -> Result<(), Refusal> {
+        let lost = self.releasing.get(&txn).copied().unwrap_or_default();
+        let more = lost.saturating_add(1);
+        let fits = self
+            .times
+            .timeout(more)
+            .and_then(|t| Instant::now().checked_add(t))
+            .is_some();
+        let lost = if fits { more } else { lost };
+        self.releasing.insert(txn, lost);
+        self.send_release(txn, lost)
+    }
+
+    /// Drops `txn`'s manifest row on a thread, by the steps' learned timeout backed off by the
+    /// releases of it lost (the caller's part is over).
+    fn send_release(&mut self, txn: TxnId, lost: u32) -> Result<(), Refusal> {
+        let Some(registry) = self.manifest.clone() else {
+            return Ok(());
+        };
+        let epoch = self.coordinator.epoch();
+        let until = self.times.timeout(lost).map_or(self.open_until, later);
+        let inputs = self.inputs.clone();
+        let carried = Arc::clone(&self.carried);
+        std::thread::Builder::new()
+            .name("amphora-xgroup-release".into())
+            .spawn(move || {
+                let released = step(&registry, &carried, until, MANIFEST_CHANGE, move |db| {
+                    Ok((release(db, epoch, txn)?, Vec::new()))
+                })
+                .and_then(current);
+                // A driver gone by now has stopped: the next incarnation releases the row.
+                let _ = inputs.send(Input::Released { txn, released });
+            })
+            .map_err(|e| Refusal::Unavailable(format!("a manifest row's thread: {e}")))?;
+        Ok(())
+    }
+
     /// Parked begins, oldest first, while the coordinator has room; one whose caller's deadline
     /// passed while it waited is answered `Timeout` and never begun.
-    fn admit_parked(&mut self) -> Vec<Event> {
+    fn admit_parked(&mut self) -> Result<Vec<Event>, Refusal> {
         let mut events = Vec::new();
-        while self.coordinator.in_flight() < self.in_flight
+        while self.occupied() < self.in_flight
             && let Some((txn, until, answer)) = self.parked.pop_front()
         {
             if Instant::now() >= until {
@@ -1973,9 +2382,9 @@ impl Driver {
                 let _ = answer.send(Err(Refusal::Timeout));
                 continue;
             }
-            events.extend(self.begin(txn, until, answer));
+            events.extend(self.begin(txn, until, answer)?);
         }
-        events
+        Ok(events)
     }
 
     fn stop(&mut self, refusal: &Refusal) {
@@ -2384,6 +2793,218 @@ mod sessions {
                 committed > 0 && aborted > 0,
                 "{protocol:?}: {committed} committed, {aborted} aborted"
             );
+        }
+    }
+
+    /// A count one query answers in `db`'s group: its rows matching `params`.
+    fn count(db: &Database, sql: &'static str, params: Vec<Value>) -> i64 {
+        db.call_internal(until(), AnswerMax::fixed(), move |db| {
+            let mut n = 0i64;
+            db.query(sql, params, |row| {
+                n = row.get::<i64>(0)?;
+                Ok(false)
+            })?;
+            Ok(n)
+        })
+        .unwrap()
+    }
+
+    fn lock_rows(db: &Database) -> i64 {
+        count(
+            db,
+            "SELECT COUNT(*) FROM __amphora_xg_lock WHERE coordinator = ?1",
+            vec![Value::from_i64(1)],
+        )
+    }
+
+    fn manifest_rows(db: &Database) -> i64 {
+        count(
+            db,
+            "SELECT COUNT(*) FROM __amphora_xg_left WHERE coordinator = ?1",
+            vec![Value::from_i64(1)],
+        )
+    }
+
+    /// Whether `key` of the key-value space holds `value` in `db`'s group.
+    fn holds_value(db: &Database, key: &[u8], value: &[u8]) -> bool {
+        count(
+            db,
+            "SELECT COUNT(*) FROM __amphora_xg_data WHERE key = ?1 AND value = ?2",
+            vec![blob(key).unwrap(), blob(value).unwrap()],
+        ) == 1
+    }
+
+    /// A transaction writing `value` to key `[g]`, in group `g`, for each of `groups`.
+    fn writes_in(groups: &[u8], value: u8) -> Txn {
+        Txn {
+            reads: Vec::new(),
+            writes: groups
+                .iter()
+                .map(|&g| (vec![g], Some(vec![value])))
+                .collect(),
+            conds: Vec::new(),
+        }
+    }
+
+    fn open_members(
+        dbs: &[Database],
+        in_flight: usize,
+        options: Options,
+    ) -> Result<Cluster, Refusal> {
+        let groups = u32::try_from(dbs.len()).unwrap();
+        for group in dbs {
+            prepare(group, until()).unwrap();
+        }
+        let members = dbs.iter().cloned().map(Member::Local).collect();
+        Cluster::open_with(
+            members,
+            route_of(groups),
+            1,
+            Protocol::Parallel,
+            in_flight,
+            options,
+            until(),
+        )
+    }
+
+    /// T-T1.10.1 (CC-4.INT-XG2: recovery by anchor over real groups, from the registry's
+    /// manifest). Do: over 33 groups, two transactions in flight at once, one writing groups 5
+    /// and 21, one 11 and 30, each answered committed (Parallel Commits' implicit commit) while
+    /// every decision and resolution step is held back; then the coordinator dropped, as a crash
+    /// would, and opened again with every step it sends recorded. Expect: before the open, the
+    /// manifest names both and their four groups hold their locks; the open sends no scan, and
+    /// steps only to the registry and those four groups (none to the other 28); both
+    /// transactions' rows then stand in all of their groups; no lock row is left in any of the
+    /// 33 groups; and the manifest is empty once the open answers.
+    #[test]
+    fn t_t1_10_1_a_restarted_cluster_recovers_from_its_manifest_in_the_left_groups_alone() {
+        use super::super::Step;
+        let dir = tempfile::tempdir().unwrap();
+        let dbs = databases(dir.path(), 33);
+        let crashed = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate = Arc::clone(&crashed);
+        // Every decision and resolution waits for the crash, then never lands.
+        let fault: Fault = Arc::new(move |_, envelope: &Envelope| {
+            if !matches!(
+                envelope.step,
+                Step::Decide { .. }
+                    | Step::DecideAt { .. }
+                    | Step::Resolve { .. }
+                    | Step::ResolveAt { .. }
+            ) {
+                return None;
+            }
+            let (down, woken) = &*gate;
+            let mut down = down.lock().unwrap();
+            while !*down {
+                down = woken.wait(down).unwrap();
+            }
+            Some(Refusal::Unavailable("the coordinator crashed".into()))
+        });
+        let options = Options {
+            fault: Some(fault),
+            ..Options::default()
+        };
+        let first = open_members(&dbs, 2, options).unwrap();
+        let (one, two) = (writes_in(&[5, 21], 1), writes_in(&[11, 30], 2));
+        for txn in [&one, &two] {
+            assert!(
+                matches!(
+                    first.transact(txn.clone(), until()),
+                    Ok(Answer::Committed { .. })
+                ),
+                "{txn:?}"
+            );
+        }
+        drop(first);
+        {
+            let (down, woken) = &*crashed;
+            *down.lock().unwrap() = true;
+            woken.notify_all();
+        }
+        // Non-vacuity: what the crash left is the manifest's two rows and their groups' locks.
+        assert_eq!(manifest_rows(&dbs[0]), 2);
+        for g in [5usize, 21, 11, 30] {
+            assert!(lock_rows(&dbs[g]) > 0, "group {g}");
+            assert!(!holds_value(&dbs[g], &[u8::try_from(g).unwrap()], &[1]));
+            assert!(!holds_value(&dbs[g], &[u8::try_from(g).unwrap()], &[2]));
+        }
+        let sent: Arc<Mutex<Vec<(GroupId, Step)>>> = Arc::default();
+        let seen = Arc::clone(&sent);
+        let recorder: Fault = Arc::new(move |here, envelope: &Envelope| {
+            seen.lock().unwrap().push((here, envelope.step.clone()));
+            None
+        });
+        let options = Options {
+            fault: Some(recorder),
+            ..Options::default()
+        };
+        let second = open_members(&dbs, 2, options).unwrap();
+        let sent = sent.lock().unwrap().clone();
+        assert!(
+            !sent
+                .iter()
+                .any(|(_, step)| matches!(step, Step::Scan { .. })),
+            "{sent:?}"
+        );
+        let touched: BTreeSet<GroupId> = sent.iter().map(|(g, _)| *g).collect();
+        assert_eq!(touched, BTreeSet::from([0, 5, 11, 21, 30]), "{sent:?}");
+        for g in [5, 21, 11, 30] {
+            assert!(
+                sent.iter().any(|(at, step)| *at == g
+                    && matches!(step, Step::Resolve { .. } | Step::ResolveAt { .. })),
+                "group {g} was never resolved: {sent:?}"
+            );
+        }
+        for (groups, value) in [([5u8, 21], 1u8), ([11, 30], 2)] {
+            for g in groups {
+                assert!(
+                    holds_value(&dbs[usize::from(g)], &[g], &[value]),
+                    "group {g}"
+                );
+            }
+        }
+        for (g, db) in dbs.iter().enumerate() {
+            assert_eq!(lock_rows(db), 0, "group {g}");
+        }
+        assert_eq!(manifest_rows(&dbs[0]), 0);
+        drop(second);
+    }
+
+    /// T-T1.10.1 (CC-4.INT-XG2: the manifest fences an older incarnation). Do: open the
+    /// coordinator over three groups, then open it again over the same groups while the first
+    /// still runs, then ask the first for a transaction across groups. Expect: the first is
+    /// refused `Fenced` before any lock goes out (no lock row in any group, no manifest row), and
+    /// the second, answering once resolved, commits the same transaction in every group.
+    #[test]
+    fn t_t1_10_1_an_older_incarnation_is_fenced_out_of_the_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let dbs = databases(dir.path(), 3);
+        let older = open_members(&dbs, 1, Options::default()).unwrap();
+        // Answered once resolved: its rows are in their groups when it answers.
+        let resolved = Options {
+            answer_at: AnswerAt::Resolved,
+            ..Options::default()
+        };
+        let newer = open_members(&dbs, 1, resolved).unwrap();
+        let txn = writes_in(&[1, 2], 7);
+        assert!(
+            matches!(
+                older.transact(txn.clone(), until()),
+                Err(Refusal::Fenced(_))
+            ),
+            "the older incarnation must be fenced"
+        );
+        for (g, db) in dbs.iter().enumerate() {
+            assert_eq!(lock_rows(db), 0, "group {g}");
+        }
+        assert_eq!(manifest_rows(&dbs[0]), 0);
+        assert!(matches!(
+            newer.transact(txn, until()),
+            Ok(Answer::Committed { .. })
+        ));
+        for g in [1u8, 2] {
+            assert!(holds_value(&dbs[usize::from(g)], &[g], &[7]), "group {g}");
         }
     }
 
