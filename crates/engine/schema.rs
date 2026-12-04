@@ -132,12 +132,22 @@ pub const TEMP_SCHEMA_TABLE_NAME: &str = "sqlite_temp_schema";
 pub const TEMP_SCHEMA_TABLE_NAME_ALT: &str = "sqlite_temp_master";
 pub const SQLITE_SEQUENCE_TABLE_NAME: &str = "sqlite_sequence";
 pub const TURSO_TYPES_TABLE_NAME: &str = "__turso_internal_types";
+/// Parsed classification of a persisted `__turso_internal_dbsp_state_v<version>_<viewname>` name.
+enum DbspStateTableName<'a> {
+    /// Matches the current [`DBSP_CIRCUIT_VERSION`].
+    Compatible(&'a str),
+    /// Well-formed persisted state table from a different circuit version (e.g. v1 under v2).
+    Incompatible { view_name: &'a str, version: u32 },
+}
+
 /// Parses `__turso_internal_dbsp_state_v<version>_<viewname>` at the schema-load boundary.
 ///
-/// Fails closed with [`LimboError::Corrupt`] on any version mismatch or malformed state table name
-/// so persisted materialized views never silently disappear or serve corrupt aggregates across a
-/// circuit-version upgrade (`CLAUDE.md §3`).
-fn parse_dbsp_state_table_name(table_name: &str) -> Result<Option<&str>> {
+/// Well-formed state tables from a different circuit version return
+/// [`DbspStateTableName::Incompatible`] so the affected view is tracked per-view in
+/// `Schema::incompatible_views` without locking out plain tables or `DROP VIEW` recovery.
+/// Genuinely malformed names (missing separator, empty view name, non-numeric or zero version)
+/// fail closed with [`LimboError::Corrupt`] (`CLAUDE.md §3`).
+fn parse_dbsp_state_table_name(table_name: &str) -> Result<Option<DbspStateTableName<'_>>> {
     let Some(suffix) = table_name.strip_prefix(DBSP_TABLE_PREFIX) else {
         return Ok(None);
     };
@@ -151,19 +161,28 @@ fn parse_dbsp_state_table_name(table_name: &str) -> Result<Option<&str>> {
             "malformed DBSP state table '{table_name}': empty view name"
         )));
     }
+    if version_str.is_empty() || !version_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(LimboError::Corrupt(format!(
+            "malformed DBSP state table '{table_name}': invalid version '{version_str}' (expected v{DBSP_CIRCUIT_VERSION})"
+        )));
+    }
     let stored_version = version_str.parse::<u32>().map_err(|_| {
         LimboError::Corrupt(format!(
             "malformed DBSP state table '{table_name}': invalid version '{version_str}' (expected v{DBSP_CIRCUIT_VERSION})"
         ))
     })?;
-    if stored_version != DBSP_CIRCUIT_VERSION {
+    if stored_version == 0 {
         return Err(LimboError::Corrupt(format!(
-            "materialized view '{view_name}' persists DBSP circuit version {stored_version}, \
-             which is incompatible with current version {DBSP_CIRCUIT_VERSION}; \
-             rebuild or recreate the view under v{DBSP_CIRCUIT_VERSION}"
+            "malformed DBSP state table '{table_name}': version 0 is invalid (expected v{DBSP_CIRCUIT_VERSION})"
         )));
     }
-    Ok(Some(view_name))
+    if stored_version != DBSP_CIRCUIT_VERSION {
+        return Ok(Some(DbspStateTableName::Incompatible {
+            view_name,
+            version: stored_version,
+        }));
+    }
+    Ok(Some(DbspStateTableName::Compatible(view_name)))
 }
 
 pub const DBSP_TABLE_PREFIX: &str = "__turso_internal_dbsp_state_v";
@@ -847,6 +866,11 @@ pub struct Schema {
 
     /// Track views that exist but have incompatible versions
     pub incompatible_views: HashSet<String>,
+    /// Persisted stale DBSP state table names for incompatible views (keyed by normalized view name),
+    /// retained so `DROP VIEW` cleanly destroys stale `_v<old>_` state tables and indexes.
+    pub incompatible_view_state_tables: HashMap<String, Vec<String>>,
+    /// Main B-tree root pages for incompatible materialized views so `DROP VIEW` reclaims their pages.
+    pub incompatible_view_root_pages: HashMap<String, i64>,
 
     /// View rows in sqlite_schema whose stored SQL failed to parse (e.g.
     /// older versions wrote view column lists without identifier quoting).
@@ -1005,6 +1029,8 @@ impl Schema {
             analyze_stats: AnalyzeStats::default(),
             table_to_materialized_views,
             incompatible_views,
+            incompatible_view_state_tables: HashMap::default(),
+            incompatible_view_root_pages: HashMap::default(),
             broken_views: HashSet::default(),
             dropped_root_pages: HashSet::default(),
             type_registry,
@@ -1290,25 +1316,61 @@ impl Schema {
         f(&views)
     }
 
+    /// Returns all persisted DBSP state table names associated with `view_name` (current version
+    /// and any stale incompatible versions recorded at schema load).
+    pub fn dbsp_state_table_names_for_view(&self, view_name: &str) -> Vec<String> {
+        let name = normalize_ident(view_name);
+        let mut names = Vec::new();
+        if self.materialized_view_names.contains(&name) {
+            names.push(format!("{DBSP_TABLE_PREFIX}{DBSP_CIRCUIT_VERSION}_{name}"));
+        }
+        if let Some(stale) = self.incompatible_view_state_tables.get(&name) {
+            for table_name in stale {
+                if !names.contains(table_name) {
+                    names.push(table_name.clone());
+                }
+            }
+        }
+        names
+    }
+
+    /// Returns the persisted main B-tree root page of an incompatible materialized view, if recorded.
+    pub fn incompatible_view_root_page(&self, view_name: &str) -> Option<i64> {
+        let name = normalize_ident(view_name);
+        self.incompatible_view_root_pages.get(&name).copied()
+    }
+
     pub fn remove_view(&mut self, name: &str) -> Result<()> {
         let name = normalize_ident(name);
 
         if self.views.contains_key(&name) {
             self.views.remove(&name);
             Ok(())
-        } else if self.materialized_view_names.contains(&name) {
+        } else if self.materialized_view_names.contains(&name)
+            || self.incompatible_views.contains(&name)
+        {
             // Remove from tables
             self.remove_table(&name);
 
-            // Remove DBSP state table and its indexes from in-memory schema
+            // Remove current-version DBSP state table and its indexes from in-memory schema
             let dbsp_table_name = format!("{DBSP_TABLE_PREFIX}{DBSP_CIRCUIT_VERSION}_{name}");
             self.remove_table(&dbsp_table_name);
             self.remove_indices_for_table(&dbsp_table_name);
 
-            // Remove from materialized view tracking
+            // Remove any stale incompatible-version DBSP state tables and their indexes
+            if let Some(stale_tables) = self.incompatible_view_state_tables.remove(&name) {
+                for stale_table in stale_tables {
+                    self.remove_table(&stale_table);
+                    self.remove_indices_for_table(&stale_table);
+                }
+            }
+
+            // Remove from materialized and incompatible view tracking
             self.materialized_view_names.remove(&name);
             self.materialized_view_sql.remove(&name);
             self.incremental_views.remove(&name);
+            self.incompatible_views.remove(&name);
+            self.incompatible_view_root_pages.remove(&name);
 
             // Remove from table_to_materialized_views dependencies
             for views in self.table_to_materialized_views.values_mut() {
@@ -2185,7 +2247,26 @@ impl Schema {
         dbsp_state_index_roots: HashMap<String, i64>,
     ) -> Result<()> {
         for (view_name, (sql, main_root)) in materialized_view_info {
-            let Some(&dbsp_state_root) = dbsp_state_roots.get(&view_name) else {
+            let norm_view = normalize_ident(&view_name);
+            if self.incompatible_views.contains(&norm_view) {
+                self.incompatible_view_root_pages
+                    .insert(norm_view.clone(), main_root);
+                match IncrementalView::from_sql(&sql, self, main_root, 0, 0) {
+                    Ok(incremental_view) => {
+                        for table_name in incremental_view.get_referenced_table_names() {
+                            self.add_materialized_view_dependency(&table_name, &norm_view);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Incompatible materialized view '{norm_view}' could not resolve base-table dependencies: {err}"
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let Some(&dbsp_state_root) = dbsp_state_roots.get(&norm_view) else {
                 return Err(LimboError::Corrupt(format!(
                     "materialized view '{view_name}' is missing compatible DBSP v{DBSP_CIRCUIT_VERSION} state table"
                 )));
@@ -2193,13 +2274,13 @@ impl Schema {
 
             // Look up the DBSP state index root (may not exist for older schemas)
             let dbsp_state_index_root =
-                dbsp_state_index_roots.get(&view_name).copied().unwrap_or(0);
+                dbsp_state_index_roots.get(&norm_view).copied().unwrap_or(0);
 
             // Register the DBSP state index so integrity check can account for its pages.
             if dbsp_state_index_root > 0 && dbsp_state_root > 0 {
                 let mut index = create_dbsp_state_index(dbsp_state_index_root);
                 let dbsp_table_name =
-                    format!("{DBSP_TABLE_PREFIX}{DBSP_CIRCUIT_VERSION}_{view_name}");
+                    format!("{DBSP_TABLE_PREFIX}{DBSP_CIRCUIT_VERSION}_{norm_view}");
                 index.name = format!("sqlite_autoindex_{dbsp_table_name}_1");
                 index.table_name = dbsp_table_name;
                 if let Err(e) = self.add_index(std::sync::Arc::new(index)) {
@@ -2243,14 +2324,11 @@ impl Schema {
                 column_dependencies: Default::default(),
             })));
 
-            // Only add to schema if compatible
-            if !self.incompatible_views.contains(&view_name) {
-                self.add_materialized_view(incremental_view, table, sql);
-            }
+            self.add_materialized_view(incremental_view, table, sql);
 
-            // Register dependencies regardless of compatibility
+            // Register dependencies
             for table_name in referenced_tables {
-                self.add_materialized_view_dependency(&table_name, &view_name);
+                self.add_materialized_view_dependency(&table_name, &norm_view);
             }
         }
         Ok(())
@@ -2408,8 +2486,27 @@ impl Schema {
                         return Ok(());
                     }
 
-                    if let Some(view_name) = parse_dbsp_state_table_name(&table.name)? {
-                        dbsp_state_roots.insert(view_name.to_string(), root_page);
+                    match parse_dbsp_state_table_name(&table.name)? {
+                        Some(DbspStateTableName::Compatible(view_name)) => {
+                            dbsp_state_roots.insert(normalize_ident(view_name), root_page);
+                        }
+                        Some(DbspStateTableName::Incompatible { view_name, version }) => {
+                            let norm_view = normalize_ident(view_name);
+                            tracing::warn!(
+                                "Materialized view '{norm_view}' persists DBSP circuit version {version} \
+                                 (current version is {DBSP_CIRCUIT_VERSION}); marking view incompatible. \
+                                 DROP and recreate the view under v{DBSP_CIRCUIT_VERSION} to use it."
+                            );
+                            self.incompatible_views.insert(norm_view.clone());
+                            let state_tables = self
+                                .incompatible_view_state_tables
+                                .entry(norm_view)
+                                .or_default();
+                            if !state_tables.contains(&table.name) {
+                                state_tables.push(table.name.clone());
+                            }
+                        }
+                        None => {}
                     }
 
                     let mut table = table;
@@ -2458,17 +2555,40 @@ impl Schema {
                         let index_name = name.to_string();
                         let table_name = table_name.to_string();
 
-                        if let Some(view_name) = parse_dbsp_state_table_name(&table_name)? {
-                            dbsp_state_index_roots.insert(view_name.to_string(), root_page);
-                        } else {
-                            match automatic_indices.entry(table_name) {
+                        match parse_dbsp_state_table_name(&table_name)? {
+                            Some(DbspStateTableName::Compatible(view_name)) => {
+                                dbsp_state_index_roots
+                                    .insert(normalize_ident(view_name), root_page);
+                            }
+                            Some(DbspStateTableName::Incompatible { view_name, .. }) => {
+                                let norm_view = normalize_ident(view_name);
+                                self.incompatible_views.insert(norm_view.clone());
+                                let state_tables = self
+                                    .incompatible_view_state_tables
+                                    .entry(norm_view)
+                                    .or_default();
+                                if !state_tables.contains(&table_name) {
+                                    state_tables.push(table_name.clone());
+                                }
+                                if root_page > 0 {
+                                    let mut index = create_dbsp_state_index(root_page);
+                                    index.name = index_name;
+                                    index.table_name = table_name;
+                                    if let Err(e) = self.add_index(Arc::new(index)) {
+                                        if !e.to_string().contains("already exists") {
+                                            return Err(e);
+                                        }
+                                    }
+                                }
+                            }
+                            None => match automatic_indices.entry(table_name) {
                                 std::collections::hash_map::Entry::Vacant(e) => {
                                     e.insert(vec![(index_name, root_page)]);
                                 }
                                 std::collections::hash_map::Entry::Occupied(mut e) => {
                                     e.get_mut().push((index_name, root_page));
                                 }
-                            }
+                            },
                         }
                     }
                 }
@@ -3089,6 +3209,8 @@ impl TryClone for Schema {
             })
             .try_collect::<Result<_, TryReserveError>>()??;
         let incompatible_views = self.incompatible_views.try_clone()?;
+        let incompatible_view_state_tables = self.incompatible_view_state_tables.try_clone()?;
+        let incompatible_view_root_pages = self.incompatible_view_root_pages.try_clone()?;
         Ok(Self {
             tables,
             #[cfg(feature = "conn_raw_api")]
@@ -3104,6 +3226,8 @@ impl TryClone for Schema {
             analyze_stats: self.analyze_stats.clone(),
             table_to_materialized_views: self.table_to_materialized_views.try_clone()?,
             incompatible_views,
+            incompatible_view_state_tables,
+            incompatible_view_root_pages,
             broken_views: self.broken_views.try_clone()?,
             dropped_root_pages: self.dropped_root_pages.try_clone()?,
             type_registry: self.type_registry.try_clone()?,

@@ -9,12 +9,13 @@
 
 use crate::error::{BudgetFull, LimboError};
 use crate::incremental::dbsp::{
-    decode_borrowed_record, decode_values, encode_borrowed_record_into, encode_values_into,
-    BorrowedVal, ZSetDeltaSlab,
+    decode_borrowed_record, decode_values, encode_borrowed_record_into, encode_borrowed_val_into,
+    encode_canonical_key_into, encode_values_into, BorrowedVal, ZSetDeltaSlab,
 };
 use crate::incremental::filter_operator::{evaluate_predicate_borrowed, FilterPredicate};
 use crate::numeric::Numeric;
 use crate::storage::versioned::commit_envelope::{EnvelopeOp, EnvelopeSlice};
+use crate::storage::versioned::memory::machine_bytes;
 use crate::storage::versioned::resolver::{BatchVisibility, CommitBatchHeader, EventBell};
 use crate::sync::Arc;
 use crate::{Result, Value};
@@ -109,11 +110,49 @@ impl ViewBudget {
     }
 }
 
+/// Typed fault category for a streaming view fenced out of [`ViewStatus::Active`] after a
+/// non-budget step failure (`no-implicit-states`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewFault {
+    IntegerOverflow,
+    TooBig,
+    Corrupt,
+    InvalidArgument,
+    Internal,
+}
+
+impl ViewFault {
+    #[inline]
+    #[must_use]
+    fn from_error(err: &LimboError) -> Self {
+        match err {
+            LimboError::IntegerOverflow => Self::IntegerOverflow,
+            LimboError::TooBig => Self::TooBig,
+            LimboError::Corrupt(_) => Self::Corrupt,
+            LimboError::InvalidArgument(_) => Self::InvalidArgument,
+            _ => Self::Internal,
+        }
+    }
+
+    fn to_error(self) -> LimboError {
+        match self {
+            Self::IntegerOverflow => LimboError::IntegerOverflow,
+            Self::TooBig => LimboError::TooBig,
+            Self::Corrupt => LimboError::Corrupt("dbsp view faulted on corrupt state".into()),
+            Self::InvalidArgument => {
+                LimboError::InvalidArgument("dbsp view faulted on invalid argument".into())
+            }
+            Self::Internal => LimboError::InternalError("dbsp view faulted during step".into()),
+        }
+    }
+}
+
 /// Explicit lifecycle state of a streaming view (`no-implicit-states`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewStatus {
     Active,
     BudgetExceeded { held: u64, limit: u64 },
+    Faulted(ViewFault),
 }
 
 /// Postfix (RPN) instruction for flat, non-recursive projection evaluation (`CLAUDE.md §11`).
@@ -893,10 +932,9 @@ impl AggSlotState {
                 if self.int_count == 0 && self.float_count == 0 {
                     Ok(Value::Null)
                 } else if self.float_count == 0 {
-                    match i64::try_from(self.int_sum) {
-                        Ok(exact) => Ok(Value::from_i64(exact)),
-                        Err(_) => Ok(Value::from_f64(self.int_sum as f64)),
-                    }
+                    let exact =
+                        i64::try_from(self.int_sum).map_err(|_| LimboError::IntegerOverflow)?;
+                    Ok(Value::from_i64(exact))
                 } else {
                     let mut total = self.int_sum as f64;
                     for (val, &w) in &self.float_values {
@@ -1475,6 +1513,12 @@ impl ReachabilityState {
     }
 }
 
+struct DistinctEntry {
+    emitted_row: Vec<u8>,
+    weight: i64,
+    charged_bytes: u64,
+}
+
 enum RuntimeNode {
     Input {
         table: TableId,
@@ -1512,7 +1556,7 @@ enum RuntimeNode {
     },
     Distinct {
         input: NodeId,
-        counts: FxHashMap<Vec<u8>, i64>,
+        counts: FxHashMap<Vec<u8>, DistinctEntry>,
     },
     UnionAll {
         left: NodeId,
@@ -1540,15 +1584,21 @@ fn extract_join_key(
     buf: &mut Vec<u8>,
 ) -> Result<bool> {
     buf.clear();
-    let mut key_vals = Vec::with_capacity(key_indices.len());
     for &idx in key_indices {
         let val = cols.get(idx).copied().unwrap_or(BorrowedVal::Null);
         if matches!(val, BorrowedVal::Null) {
             return Ok(false);
         }
-        key_vals.push(val);
     }
-    encode_borrowed_record_into(&key_vals, buf)?;
+    let arity = u16::try_from(key_indices.len()).map_err(|_| LimboError::TooBig)?;
+    buf.extend_from_slice(&arity.to_le_bytes());
+    for &idx in key_indices {
+        let val = cols.get(idx).copied().unwrap_or(BorrowedVal::Null);
+        if let Err(err) = encode_borrowed_val_into(val.canonical_sql_key(), buf) {
+            buf.clear();
+            return Err(err);
+        }
+    }
     Ok(true)
 }
 
@@ -1558,10 +1608,25 @@ fn encode_concat_rows(
     dst: &mut Vec<u8>,
 ) -> Result<()> {
     dst.clear();
-    let mut combined = Vec::with_capacity(left_cols.len().saturating_add(right_cols.len()));
-    combined.extend_from_slice(left_cols);
-    combined.extend_from_slice(right_cols);
-    encode_borrowed_record_into(&combined, dst)
+    let total_arity = left_cols
+        .len()
+        .checked_add(right_cols.len())
+        .ok_or(LimboError::TooBig)?;
+    let arity = u16::try_from(total_arity).map_err(|_| LimboError::TooBig)?;
+    dst.extend_from_slice(&arity.to_le_bytes());
+    for &col in left_cols {
+        if let Err(err) = encode_borrowed_val_into(col, dst) {
+            dst.clear();
+            return Err(err);
+        }
+    }
+    for &col in right_cols {
+        if let Err(err) = encode_borrowed_val_into(col, dst) {
+            dst.clear();
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 fn encode_null_padded_row(
@@ -1570,12 +1635,25 @@ fn encode_null_padded_row(
     dst: &mut Vec<u8>,
 ) -> Result<()> {
     dst.clear();
-    let mut combined = Vec::with_capacity(left_cols.len().saturating_add(right_arity));
-    combined.extend_from_slice(left_cols);
-    for _ in 0..right_arity {
-        combined.push(BorrowedVal::Null);
+    let total_arity = left_cols
+        .len()
+        .checked_add(right_arity)
+        .ok_or(LimboError::TooBig)?;
+    let arity = u16::try_from(total_arity).map_err(|_| LimboError::TooBig)?;
+    dst.extend_from_slice(&arity.to_le_bytes());
+    for &col in left_cols {
+        if let Err(err) = encode_borrowed_val_into(col, dst) {
+            dst.clear();
+            return Err(err);
+        }
     }
-    encode_borrowed_record_into(&combined, dst)
+    for _ in 0..right_arity {
+        if let Err(err) = encode_borrowed_val_into(BorrowedVal::Null, dst) {
+            dst.clear();
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 struct StreamingView {
@@ -1586,6 +1664,7 @@ struct StreamingView {
     output_node: NodeId,
     budget: ViewBudget,
     status: ViewStatus,
+    fault_error: Option<LimboError>,
     materialized: BTreeMap<Vec<u8>, i64>,
     last_delta: ZSetDeltaSlab,
     delta_events: u64,
@@ -1699,6 +1778,7 @@ impl StreamingView {
             output_node: plan.output,
             budget: ViewBudget::new(max_view_bytes),
             status: ViewStatus::Active,
+            fault_error: None,
             materialized: BTreeMap::new(),
             last_delta: ZSetDeltaSlab::new(),
             delta_events: 0,
@@ -1729,63 +1809,107 @@ impl StreamingView {
         Ok(())
     }
 
+    /// Hydrates a newly registered view from existing base-table rows as an initial positive-weight
+    /// batch charged against `self.budget` without advancing `delta_events` or ringing `EventBell`.
+    fn hydrate_initial(&mut self, table_deltas: &FxHashMap<TableId, &ZSetDeltaSlab>) -> Result<()> {
+        if !self.watches_any(table_deltas) {
+            return Ok(());
+        }
+        self.execute_topological(table_deltas, false)?;
+        let mut init_delta = ZSetDeltaSlab::new();
+        let out_idx = self.output_node;
+        if let Some(root_slab) = self.node_outputs.get(out_idx) {
+            init_delta.extend_from_slab(root_slab)?;
+        }
+        init_delta.consolidate()?;
+        for (entry, key) in init_delta.iter() {
+            apply_materialized_row(&mut self.materialized, key, entry.weight, &mut self.budget)?;
+        }
+        Ok(())
+    }
+
     fn watches_any(&self, touched: &FxHashMap<TableId, &ZSetDeltaSlab>) -> bool {
         self.watched_tables
             .iter()
             .any(|t| touched.get(t).is_some_and(|s| !s.is_empty()))
     }
 
-    fn step_deltas(&mut self, table_deltas: &FxHashMap<TableId, &ZSetDeltaSlab>) -> Result<bool> {
+    fn fence_on_error(&mut self, err: &LimboError) {
+        match err {
+            LimboError::MemoryBudget(_) => {
+                self.status = ViewStatus::BudgetExceeded {
+                    held: self.budget.held_bytes(),
+                    limit: self.budget.limit_bytes(),
+                };
+                self.fault_error = None;
+            }
+            other => {
+                self.status = ViewStatus::Faulted(ViewFault::from_error(other));
+                self.fault_error = Some(other.clone());
+            }
+        }
+    }
+
+    fn fenced_error(&self) -> Option<LimboError> {
         match self.status {
+            ViewStatus::Active => None,
             ViewStatus::BudgetExceeded { held, limit } => {
-                return Err(LimboError::MemoryBudget(Box::new(BudgetFull {
+                Some(LimboError::MemoryBudget(Box::new(BudgetFull {
                     what: "dbsp_view_budget_exceeded",
                     asked: 0,
                     held,
                     limit,
-                })));
+                })))
             }
-            ViewStatus::Active => {}
+            ViewStatus::Faulted(fault) => {
+                Some(self.fault_error.clone().unwrap_or_else(|| fault.to_error()))
+            }
+        }
+    }
+
+    fn step_deltas(&mut self, table_deltas: &FxHashMap<TableId, &ZSetDeltaSlab>) -> Result<bool> {
+        if let Some(err) = self.fenced_error() {
+            return Err(err);
         }
 
         if !self.watches_any(table_deltas) {
             return Ok(false);
         }
 
-        let step_res = self.execute_topological(table_deltas, false);
-        if let Err(err) = step_res {
-            if matches!(err, LimboError::MemoryBudget(_)) {
-                self.status = ViewStatus::BudgetExceeded {
-                    held: self.budget.held_bytes(),
-                    limit: self.budget.limit_bytes(),
-                };
-            }
+        if let Err(err) = self.execute_topological(table_deltas, false) {
+            self.fence_on_error(&err);
             return Err(err);
         }
 
         self.last_delta.clear();
         let out_idx = self.output_node;
         if let Some(root_slab) = self.node_outputs.get(out_idx) {
-            self.last_delta.extend_from_slab(root_slab)?;
+            if let Err(err) = self.last_delta.extend_from_slab(root_slab) {
+                self.fence_on_error(&err);
+                return Err(err);
+            }
         }
-        self.last_delta.consolidate()?;
+        if let Err(err) = self.last_delta.consolidate() {
+            self.fence_on_error(&err);
+            return Err(err);
+        }
 
         if self.last_delta.is_empty() {
             return Ok(false);
         }
 
+        let mut apply_err = None;
         for (entry, key) in self.last_delta.iter() {
             if let Err(err) =
                 apply_materialized_row(&mut self.materialized, key, entry.weight, &mut self.budget)
             {
-                if matches!(err, LimboError::MemoryBudget(_)) {
-                    self.status = ViewStatus::BudgetExceeded {
-                        held: self.budget.held_bytes(),
-                        limit: self.budget.limit_bytes(),
-                    };
-                }
-                return Err(err);
+                apply_err = Some(err);
+                break;
             }
+        }
+        if let Some(err) = apply_err {
+            self.fence_on_error(&err);
+            return Err(err);
         }
 
         self.delta_events = self.delta_events.saturating_add(1);
@@ -2213,7 +2337,7 @@ impl StreamingView {
                             );
                         }
                         if !group_by.is_empty() {
-                            encode_borrowed_record_into(&g_borrowed, &mut scratch_key)?;
+                            encode_canonical_key_into(&g_borrowed, &mut scratch_key)?;
                         }
                         if !groups.contains_key(&scratch_key) {
                             let mut group_values = Vec::with_capacity(g_borrowed.len());
@@ -2304,34 +2428,75 @@ impl StreamingView {
                     let Some(in_slab) = prev_outputs.get(*input) else {
                         return Err(LimboError::InternalError("missing distinct input".into()));
                     };
-                    for (entry, key) in in_slab.iter() {
-                        let old_w = counts.get(key).copied().unwrap_or(0);
-                        let new_w = old_w
-                            .checked_add(entry.weight)
-                            .ok_or(LimboError::IntegerOverflow)?;
-                        if new_w == 0 {
-                            if counts.remove(key).is_some() {
-                                let freed =
-                                    u64::try_from(key.len().saturating_add(ENTRY_OVERHEAD_BYTES))
-                                        .unwrap_or(u64::MAX);
-                                self.budget.release(freed);
-                            }
-                        } else if counts.contains_key(key) {
-                            if let Some(slot) = counts.get_mut(key) {
-                                *slot = new_w;
-                            }
-                        } else {
-                            let charge =
-                                u64::try_from(key.len().saturating_add(ENTRY_OVERHEAD_BYTES))
-                                    .unwrap_or(u64::MAX);
-                            self.budget.try_charge("dbsp_distinct", charge)?;
-                            counts.insert(key.to_vec(), new_w);
+                    if in_slab.is_empty() {
+                        continue;
+                    }
+                    let mut touched: Vec<Vec<u8>> = Vec::new();
+                    let mut prior_emitted: FxHashMap<Vec<u8>, Option<Vec<u8>>> =
+                        FxHashMap::default();
+
+                    for (entry, row_bytes) in in_slab.iter() {
+                        decode_borrowed_record(row_bytes, &mut scratch_left)?;
+                        scratch_key.clear();
+                        encode_canonical_key_into(&scratch_left, &mut scratch_key)?;
+
+                        if !prior_emitted.contains_key(&scratch_key) {
+                            let prev = counts.get(&scratch_key).and_then(|e| {
+                                if e.weight > 0 {
+                                    Some(e.emitted_row.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                            prior_emitted.insert(scratch_key.clone(), prev);
+                            touched.push(scratch_key.clone());
                         }
 
-                        if old_w <= 0 && new_w > 0 {
-                            out_slab.push_hashed_raw(entry.hash128, key, 1)?;
-                        } else if old_w > 0 && new_w <= 0 {
-                            out_slab.push_hashed_raw(entry.hash128, key, -1)?;
+                        if let Some(slot) = counts.get_mut(&scratch_key) {
+                            slot.weight = slot
+                                .weight
+                                .checked_add(entry.weight)
+                                .ok_or(LimboError::IntegerOverflow)?;
+                        } else {
+                            let charge = u64::try_from(
+                                scratch_key
+                                    .len()
+                                    .saturating_add(row_bytes.len())
+                                    .saturating_add(ENTRY_OVERHEAD_BYTES),
+                            )
+                            .unwrap_or(u64::MAX);
+                            self.budget.try_charge("dbsp_distinct", charge)?;
+                            counts.insert(
+                                scratch_key.clone(),
+                                DistinctEntry {
+                                    emitted_row: row_bytes.to_vec(),
+                                    weight: entry.weight,
+                                    charged_bytes: charge,
+                                },
+                            );
+                        }
+                    }
+
+                    for canon_key in touched {
+                        let prev = prior_emitted.remove(&canon_key).flatten();
+                        let cur_weight = counts.get(&canon_key).map_or(0, |e| e.weight);
+                        if cur_weight == 0 {
+                            if let Some(removed) = counts.remove(&canon_key) {
+                                self.budget.release(removed.charged_bytes);
+                            }
+                            if let Some(old_row) = prev {
+                                out_slab.push_raw(&old_row, -1)?;
+                            }
+                        } else if cur_weight > 0 {
+                            if prev.is_none() {
+                                if let Some(slot) = counts.get(&canon_key) {
+                                    out_slab.push_raw(&slot.emitted_row, 1)?;
+                                }
+                            }
+                        } else {
+                            return Err(LimboError::Corrupt(format!(
+                                "dbsp distinct multiplicity underflowed to {cur_weight}"
+                            )));
                         }
                     }
                     out_slab.consolidate()?;
@@ -2495,6 +2660,11 @@ fn apply_materialized_row(
         let next = cur
             .checked_add(delta_w)
             .ok_or(LimboError::IntegerOverflow)?;
+        if next < 0 {
+            return Err(LimboError::Corrupt(format!(
+                "dbsp materialized view multiplicity underflowed to {next} (had {cur}, delta {delta_w})"
+            )));
+        }
         if next == 0 {
             materialized.remove(key);
             let freed =
@@ -2505,47 +2675,158 @@ fn apply_materialized_row(
         }
         return Ok(());
     }
+    if delta_w < 0 {
+        return Err(LimboError::Corrupt(format!(
+            "dbsp materialized view received negative weight {delta_w} for absent row"
+        )));
+    }
     let charge = u64::try_from(key.len().saturating_add(ENTRY_OVERHEAD_BYTES)).unwrap_or(u64::MAX);
     budget.try_charge("dbsp_view_materialized", charge)?;
     materialized.insert(key.to_vec(), delta_w);
     Ok(())
 }
 
+#[inline]
+fn envelope_entry_bytes(key_len: usize, val_len: usize) -> u64 {
+    u64::try_from(
+        key_len
+            .saturating_add(val_len)
+            .saturating_add(ENTRY_OVERHEAD_BYTES),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 /// Multi-view zero-copy streaming DBSP engine.
 ///
 /// Consumes committed [`CommitEnvelope`](crate::storage::versioned::commit_envelope::CommitEnvelope)
 /// streams or pre-built [`ZSetDeltaSlab`] deltas, isolates each registered view behind its own
-/// [`ViewBudget`], and delivers push notifications via [`EventBell`].
-#[derive(Default)]
+/// [`ViewBudget`], bounds cached base-table envelope images under an explicit byte budget, and
+/// delivers push notifications via [`EventBell`].
 pub struct DbspEngine {
     next_view_id: ViewId,
     views: BTreeMap<ViewId, StreamingView>,
     watched_table_counts: FxHashMap<TableId, usize>,
-    /// Primary-key to canonical encoded row image for tables ingested via `CommitEnvelope`.
+    /// Bounded primary-key to canonical encoded row image for tables ingested via `CommitEnvelope`.
     envelope_table_rows: FxHashMap<TableId, FxHashMap<Vec<u8>, Vec<u8>>>,
+    /// Explicit memory budget capping `envelope_table_rows` (`CLAUDE.md §2–§3`).
+    envelope_budget: ViewBudget,
     /// Reusable per-table delta slabs for `ingest_commit_envelope` (0 steady-state allocs).
     envelope_delta_slabs: FxHashMap<TableId, ZSetDeltaSlab>,
+    /// Highest committed timestamp applied so far; rejects out-of-order commit streams.
+    last_commit_ts: Option<u64>,
+}
+
+impl Default for DbspEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DbspEngine {
+    /// Creates an engine whose base-table envelope shadow budget is derived from the host's
+    /// physical memory ([`machine_bytes`]).
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_envelope_budget(machine_bytes().unwrap_or(0))
     }
 
-    /// Registers a streaming view bounded strictly by `max_view_bytes`.
+    /// Creates an engine with an explicit caller-supplied byte budget for `envelope_table_rows`
+    /// (`CLAUDE.md §2–§3`).
+    #[must_use]
+    pub fn with_envelope_budget(max_envelope_bytes: u64) -> Self {
+        Self {
+            next_view_id: 0,
+            views: BTreeMap::new(),
+            watched_table_counts: FxHashMap::default(),
+            envelope_table_rows: FxHashMap::default(),
+            envelope_budget: ViewBudget::new(max_envelope_bytes),
+            envelope_delta_slabs: FxHashMap::default(),
+            last_commit_ts: None,
+        }
+    }
+
+    /// Bytes currently held by the engine's `envelope_table_rows` base-table shadow store.
+    #[must_use]
+    pub const fn envelope_held_bytes(&self) -> u64 {
+        self.envelope_budget.held_bytes()
+    }
+
+    /// Maximum byte budget configured for `envelope_table_rows`.
+    #[must_use]
+    pub const fn envelope_limit_bytes(&self) -> u64 {
+        self.envelope_budget.limit_bytes()
+    }
+
+    /// Registers a streaming view bounded strictly by `max_view_bytes`, automatically hydrating it
+    /// from any currently tracked rows of its watched base tables in `envelope_table_rows`.
     pub fn register_view(
         &mut self,
         name: impl Into<String>,
         plan: StreamPlan,
         max_view_bytes: u64,
     ) -> Result<ViewSubscription> {
-        let view_id = self.next_view_id.saturating_add(1);
-        self.next_view_id = view_id;
+        self.register_view_with_snapshot(name, plan, max_view_bytes, &[])
+    }
+
+    /// Registers a streaming view bounded strictly by `max_view_bytes`, hydrating watched tables
+    /// from `initial_tables` where supplied and falling back to currently tracked
+    /// `envelope_table_rows` for any remaining watched tables.
+    ///
+    /// Hydration is charged strictly against `max_view_bytes`; if hydration fails, the engine
+    /// state is left untouched.
+    pub fn register_view_with_snapshot(
+        &mut self,
+        name: impl Into<String>,
+        plan: StreamPlan,
+        max_view_bytes: u64,
+        initial_tables: &[(TableId, &ZSetDeltaSlab)],
+    ) -> Result<ViewSubscription> {
+        let view_id = self
+            .next_view_id
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
 
         let watched = plan.watched_tables.clone();
-        let (view, sub) = StreamingView::from_plan(view_id, name.into(), plan, max_view_bytes)?;
+        let (mut view, sub) = StreamingView::from_plan(view_id, name.into(), plan, max_view_bytes)?;
 
+        let mut caller_snapshots: FxHashMap<TableId, &ZSetDeltaSlab> = FxHashMap::default();
+        for &(table, slab) in initial_tables {
+            if !slab.is_empty() {
+                caller_snapshots.insert(table, slab);
+            }
+        }
+
+        let mut env_snapshots: FxHashMap<TableId, ZSetDeltaSlab> = FxHashMap::default();
+        for &table in &watched {
+            if caller_snapshots.contains_key(&table) {
+                continue;
+            }
+            if let Some(rows) = self.envelope_table_rows.get(&table) {
+                if !rows.is_empty() {
+                    let mut slab = ZSetDeltaSlab::new();
+                    for row_bytes in rows.values() {
+                        slab.push_raw(row_bytes, 1)?;
+                    }
+                    slab.consolidate()?;
+                    if !slab.is_empty() {
+                        env_snapshots.insert(table, slab);
+                    }
+                }
+            }
+        }
+
+        if !caller_snapshots.is_empty() || !env_snapshots.is_empty() {
+            let mut hydration_refs: FxHashMap<TableId, &ZSetDeltaSlab> = FxHashMap::default();
+            for (&table, &slab) in &caller_snapshots {
+                hydration_refs.insert(table, slab);
+            }
+            for (&table, slab) in &env_snapshots {
+                hydration_refs.insert(table, slab);
+            }
+            view.hydrate_initial(&hydration_refs)?;
+        }
+
+        self.next_view_id = view_id;
         for table in watched {
             let count = self.watched_table_counts.entry(table).or_insert(0);
             *count = count.saturating_add(1);
@@ -2555,7 +2836,7 @@ impl DbspEngine {
         Ok(sub)
     }
 
-    /// Unregisters a view and releases its watched-table subscriptions.
+    /// Unregisters a view and releases its watched-table subscriptions and envelope-image bytes.
     pub fn unregister_view(&mut self, view_id: ViewId) -> bool {
         let Some(view) = self.views.remove(&view_id) else {
             return false;
@@ -2565,7 +2846,12 @@ impl DbspEngine {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     self.watched_table_counts.remove(&table);
-                    self.envelope_table_rows.remove(&table);
+                    if let Some(rows) = self.envelope_table_rows.remove(&table) {
+                        for (k, v) in rows {
+                            self.envelope_budget
+                                .release(envelope_entry_bytes(k.len(), v.len()));
+                        }
+                    }
                     self.envelope_delta_slabs.remove(&table);
                 }
             }
@@ -2579,7 +2865,7 @@ impl DbspEngine {
         self.views.get(&view_id).map(|v| v.name.as_str())
     }
 
-    /// Current status of `view_id` (`Active` or `BudgetExceeded`).
+    /// Current status of `view_id` (`Active`, `BudgetExceeded`, or `Faulted`).
     #[must_use]
     pub fn view_status(&self, view_id: ViewId) -> Option<ViewStatus> {
         self.views.get(&view_id).map(|v| v.status)
@@ -2597,29 +2883,22 @@ impl DbspEngine {
         self.views.get(&view_id).map(|v| v.delta_events)
     }
 
-    /// Returns the sorted canonical `(row_bytes, weight)` snapshot of `view_id`, or
-    /// [`LimboError::MemoryBudget`] if the view exceeded its budget.
+    /// Returns the sorted canonical `(row_bytes, weight)` snapshot of `view_id`, or the typed
+    /// fencing error if the view exceeded its budget or faulted.
     pub fn view_materialized_rows(&self, view_id: ViewId) -> Result<Vec<(Vec<u8>, i64)>> {
         let view = self
             .views
             .get(&view_id)
             .ok_or_else(|| LimboError::InvalidArgument(format!("unknown view id {view_id}")))?;
-        match view.status {
-            ViewStatus::Active => Ok(view
-                .materialized
-                .iter()
-                .filter(|(_, &w)| w != 0)
-                .map(|(k, &w)| (k.clone(), w))
-                .collect()),
-            ViewStatus::BudgetExceeded { held, limit } => {
-                Err(LimboError::MemoryBudget(Box::new(BudgetFull {
-                    what: "dbsp_view_budget_exceeded",
-                    asked: 0,
-                    held,
-                    limit,
-                })))
-            }
+        if let Some(err) = view.fenced_error() {
+            return Err(err);
         }
+        Ok(view
+            .materialized
+            .iter()
+            .filter(|(_, &w)| w != 0)
+            .map(|(k, &w)| (k.clone(), w))
+            .collect())
     }
 
     /// Returns the decoded sorted `(values, weight)` snapshot of `view_id`.
@@ -2638,23 +2917,17 @@ impl DbspEngine {
             .views
             .get(&view_id)
             .ok_or_else(|| LimboError::InvalidArgument(format!("unknown view id {view_id}")))?;
-        match view.status {
-            ViewStatus::Active => Ok(&view.last_delta),
-            ViewStatus::BudgetExceeded { held, limit } => {
-                Err(LimboError::MemoryBudget(Box::new(BudgetFull {
-                    what: "dbsp_view_budget_exceeded",
-                    asked: 0,
-                    held,
-                    limit,
-                })))
-            }
+        if let Some(err) = view.fenced_error() {
+            return Err(err);
         }
+        Ok(&view.last_delta)
     }
 
     /// Feeds pre-built table [`ZSetDeltaSlab`]s gated strictly on [`CommitBatchHeader::visibility`].
     ///
     /// `InFlight` and `Aborted` batches are rejected at the boundary with 0 operator work and
-    /// 0 [`EventBell`] wakeups (`S10.2.2`).
+    /// 0 [`EventBell`] wakeups (`S10.2.2`). Out-of-order `commit_ts` values are refused with
+    /// [`LimboError::InvalidArgument`].
     pub fn step_committed_deltas(
         &mut self,
         batch: &CommitBatchHeader,
@@ -2666,6 +2939,14 @@ impl DbspEngine {
                 return Ok(StepOutcome::Ignored(other));
             }
         };
+        if let Some(prev) = self.last_commit_ts {
+            if commit_ts < prev {
+                return Err(LimboError::InvalidArgument(format!(
+                    "dbsp commit_ts {commit_ts} regressed behind last applied commit_ts {prev}"
+                )));
+            }
+        }
+        self.last_commit_ts = Some(commit_ts);
 
         let mut delta_map: FxHashMap<TableId, &ZSetDeltaSlab> = FxHashMap::default();
         for &(table, slab) in table_deltas {
@@ -2696,6 +2977,9 @@ impl DbspEngine {
     ///
     /// Only `BatchVisibility::Committed(ts)` envelopes enter the circuit; `InFlight` and `Aborted`
     /// envelopes return [`StepOutcome::Ignored`] immediately with 0 deltas and 0 bell wakeups.
+    /// Validates `commit_ts > envelope.snap_ts()` and monotonic `commit_ts` ordering, charges all
+    /// base-table image growth against `envelope_budget`, and commits staged table images
+    /// atomically so any pre-step error leaves engine state untouched.
     pub fn ingest_commit_envelope(
         &mut self,
         batch: &CommitBatchHeader,
@@ -2708,10 +2992,28 @@ impl DbspEngine {
             }
         };
 
+        if commit_ts <= envelope.snap_ts() {
+            return Err(LimboError::InvalidArgument(format!(
+                "dbsp commit batch header commit_ts ({commit_ts}) must exceed envelope snap_ts ({})",
+                envelope.snap_ts()
+            )));
+        }
+        if let Some(prev) = self.last_commit_ts {
+            if commit_ts < prev {
+                return Err(LimboError::InvalidArgument(format!(
+                    "dbsp commit_ts {commit_ts} regressed behind last applied commit_ts {prev}"
+                )));
+            }
+        }
+
         let mut touched_tables: Vec<TableId> = Vec::new();
         for slab in self.envelope_delta_slabs.values_mut() {
             slab.clear();
         }
+
+        let mut staged_tables: FxHashMap<TableId, FxHashMap<Vec<u8>, Option<Vec<u8>>>> =
+            FxHashMap::default();
+        let mut staged_budget = self.envelope_budget;
 
         for op_res in envelope.ops() {
             let op = op_res?;
@@ -2720,28 +3022,89 @@ impl DbspEngine {
                     if !self.watched_table_counts.contains_key(&tree) {
                         continue;
                     }
-                    let table_rows = self.envelope_table_rows.entry(tree).or_default();
+                    let existing_len = match staged_tables.get(&tree).and_then(|m| m.get(key)) {
+                        Some(Some(prev)) => Some(prev.len()),
+                        Some(None) => None,
+                        None => self
+                            .envelope_table_rows
+                            .get(&tree)
+                            .and_then(|m| m.get(key))
+                            .map(Vec::len),
+                    };
+
+                    let new_bytes = envelope_entry_bytes(key.len(), value.len());
+                    match existing_len {
+                        Some(old_len) => {
+                            let old_bytes = envelope_entry_bytes(key.len(), old_len);
+                            if new_bytes > old_bytes {
+                                staged_budget.try_charge(
+                                    "dbsp_envelope_table_rows",
+                                    new_bytes.saturating_sub(old_bytes),
+                                )?;
+                            } else {
+                                staged_budget.release(old_bytes.saturating_sub(new_bytes));
+                            }
+                        }
+                        None => {
+                            staged_budget.try_charge("dbsp_envelope_table_rows", new_bytes)?;
+                        }
+                    }
+
                     let slab = self.envelope_delta_slabs.entry(tree).or_default();
                     if slab.is_empty() {
                         touched_tables.push(tree);
                     }
-                    if let Some(old_val) = table_rows.get(key) {
-                        slab.push_raw(old_val, -1)?;
+                    match staged_tables.get(&tree).and_then(|m| m.get(key)) {
+                        Some(Some(prev)) => slab.push_raw(prev, -1)?,
+                        Some(None) => {}
+                        None => {
+                            if let Some(prev) =
+                                self.envelope_table_rows.get(&tree).and_then(|m| m.get(key))
+                            {
+                                slab.push_raw(prev, -1)?;
+                            }
+                        }
                     }
                     slab.push_raw(value, 1)?;
-                    table_rows.insert(key.to_vec(), value.to_vec());
+                    staged_tables
+                        .entry(tree)
+                        .or_default()
+                        .insert(key.to_vec(), Some(value.to_vec()));
                 }
                 EnvelopeOp::Remove { tree, key } => {
                     if !self.watched_table_counts.contains_key(&tree) {
                         continue;
                     }
-                    let table_rows = self.envelope_table_rows.entry(tree).or_default();
-                    if let Some(old_val) = table_rows.remove(key) {
+                    let prev_present = match staged_tables.get(&tree).and_then(|m| m.get(key)) {
+                        Some(Some(prev)) => Some(prev.len()),
+                        Some(None) => None,
+                        None => self
+                            .envelope_table_rows
+                            .get(&tree)
+                            .and_then(|m| m.get(key))
+                            .map(Vec::len),
+                    };
+                    if let Some(old_len) = prev_present {
+                        staged_budget.release(envelope_entry_bytes(key.len(), old_len));
                         let slab = self.envelope_delta_slabs.entry(tree).or_default();
                         if slab.is_empty() {
                             touched_tables.push(tree);
                         }
-                        slab.push_raw(&old_val, -1)?;
+                        match staged_tables.get(&tree).and_then(|m| m.get(key)) {
+                            Some(Some(prev)) => slab.push_raw(prev, -1)?,
+                            Some(None) => {}
+                            None => {
+                                if let Some(prev) =
+                                    self.envelope_table_rows.get(&tree).and_then(|m| m.get(key))
+                                {
+                                    slab.push_raw(prev, -1)?;
+                                }
+                            }
+                        }
+                        staged_tables
+                            .entry(tree)
+                            .or_default()
+                            .insert(key.to_vec(), None);
                     }
                 }
                 EnvelopeOp::Header { .. } | EnvelopeOp::EscrowAdd { .. } => {}
@@ -2753,6 +3116,23 @@ impl DbspEngine {
                 slab.consolidate()?;
             }
         }
+
+        // Atomic commit of staged base-table images, envelope budget, and commit watermark.
+        for (tree, changes) in staged_tables {
+            let table_rows = self.envelope_table_rows.entry(tree).or_default();
+            for (key, maybe_val) in changes {
+                match maybe_val {
+                    Some(val) => {
+                        table_rows.insert(key, val);
+                    }
+                    None => {
+                        table_rows.remove(&key);
+                    }
+                }
+            }
+        }
+        self.envelope_budget = staged_budget;
+        self.last_commit_ts = Some(commit_ts);
 
         let mut delta_map: FxHashMap<TableId, &ZSetDeltaSlab> = FxHashMap::default();
         for &table in &touched_tables {

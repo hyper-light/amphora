@@ -1,7 +1,8 @@
 use amphora_engine::dbsp::{
     decode_values, encode_borrowed_record_into, hash_borrowed_record, BorrowedVal, DbspEngine,
     FilterPredicate, Hash128, HashableRow, OrderDir, OrderKey, ProjectExpr, ProjectOp, StepOutcome,
-    StreamAgg, StreamPlanBuilder, TableId, ViewStatus, ZSetDeltaSlab, DBSP_CIRCUIT_VERSION,
+    StreamAgg, StreamPlanBuilder, TableId, ViewFault, ViewStatus, ZSetDeltaSlab,
+    DBSP_CIRCUIT_VERSION,
 };
 use amphora_engine::storage::versioned::commit_envelope::{
     EnvelopeOp, EnvelopeSlabPool, EnvelopeSlice,
@@ -245,17 +246,25 @@ fn v1_persisted_circuit_migration_refusal_and_v2_roundtrip() {
 
     let dir = tempfile::tempdir().unwrap();
     let v2_path = dir.path().join("dbsp_v2.db");
-    let v1_path = dir.path().join("dbsp_v1_fixture.db");
-    let bad_path = dir.path().join("dbsp_bad_fixture.db");
+    let v1_views_off_path = dir.path().join("dbsp_v1_views_off.db");
+    let v1_views_on_path = dir.path().join("dbsp_v1_views_on.db");
+    let bad_vx_path = dir.path().join("dbsp_bad_vx_fixture.db");
+    let bad_v0_path = dir.path().join("dbsp_bad_v0_fixture.db");
 
     let io = Arc::new(PlatformIO::new().unwrap());
-    let opts =
+    let opts_on =
         OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new().with_views(true));
+    let opts_off = OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new());
 
-    // 1. Create a real persisted v2 materialized view database and checkpoint it into the main file.
+    // 1. Create a real persisted v2 database with BOTH a plain non-MV table (`notes`) and a
+    //    materialized view (`mv_totals` over `sales`), and checkpoint it into the main file.
     {
-        let db = Database::open(io.clone(), v2_path.to_str().unwrap(), opts.clone()).unwrap();
+        let db = Database::open(io.clone(), v2_path.to_str().unwrap(), opts_on.clone()).unwrap();
         let conn = db.connect(ConnectOpts::new()).unwrap();
+        conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO notes VALUES (1, 'plain table row')")
+            .unwrap();
         conn.execute("CREATE TABLE sales (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER)")
             .unwrap();
         conn.execute(
@@ -292,7 +301,7 @@ fn v1_persisted_circuit_migration_refusal_and_v2_roundtrip() {
 
     // 2. Reopen unmodified v2 persisted DB: succeeds, preserves aggregates, and continues incremental upkeep.
     {
-        let db = Database::open(io.clone(), v2_path.to_str().unwrap(), opts.clone()).unwrap();
+        let db = Database::open(io.clone(), v2_path.to_str().unwrap(), opts_on.clone()).unwrap();
         let conn = db.connect(ConnectOpts::new()).unwrap();
         conn.execute("INSERT INTO sales VALUES (4, 'east', 25)")
             .unwrap();
@@ -334,41 +343,221 @@ fn v1_persisted_circuit_migration_refusal_and_v2_roundtrip() {
         "expected >= 2 v2 DBSP state table occurrences in persisted schema, got {replacements}"
     );
     recompute_page_checksums(&mut v1_bytes, &modified_pages);
-    std::fs::write(&v1_path, &v1_bytes).unwrap();
+    std::fs::write(&v1_views_off_path, &v1_bytes).unwrap();
+    std::fs::write(&v1_views_on_path, &v1_bytes).unwrap();
 
-    let v1_res = Database::open(io.clone(), v1_path.to_str().unwrap(), opts.clone());
-    match v1_res {
-        Err(LimboError::Corrupt(msg)) => {
-            assert!(
-                msg.contains("mv_totals") && msg.contains('1') && msg.contains('2'),
-                "expected Corrupt error naming view and v1->v2 mismatch, got: {msg}"
-            );
-        }
-        Err(other) => panic!("expected typed LimboError::Corrupt on v1 fixture, got: {other:?}"),
-        Ok(_) => panic!("v1 persisted materialized view MUST NOT silently open or drop the view"),
+    // 3a. With views OFF: Database::open succeeds, plain non-MV table `notes` is 100% readable &
+    //     writable, while reading/updating through the incompatible v1 MV returns a typed ParseError.
+    {
+        let db = Database::open(io.clone(), v1_views_off_path.to_str().unwrap(), opts_off).unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        let mut q = conn
+            .prepare("SELECT id, body FROM notes ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            q.run_collect_rows().unwrap(),
+            vec![vec![
+                Value::from_i64(1),
+                Value::build_text("plain table row")
+            ]]
+        );
+        drop(q);
+        conn.execute("INSERT INTO notes VALUES (2, 'written with views off')")
+            .unwrap();
+        conn.execute("UPDATE notes SET body = 'updated off' WHERE id = 2")
+            .unwrap();
+        let mut q2 = conn.prepare("SELECT body FROM notes WHERE id = 2").unwrap();
+        assert_eq!(
+            q2.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text("updated off")]]
+        );
+        drop(q2);
+
+        let mv_sel = conn.prepare("SELECT * FROM mv_totals");
+        assert!(
+            matches!(mv_sel, Err(LimboError::ParseError(ref msg)) if msg.contains("mv_totals") && msg.contains('2') && msg.contains("DROP")),
+            "SELECT on incompatible v1 view must return typed ParseError with DROP guidance, got: {mv_sel:?}"
+        );
+        let sales_ins = conn.execute("INSERT INTO sales VALUES (10, 'north', 1)");
+        assert!(
+            matches!(sales_ins, Err(LimboError::ParseError(ref msg)) if msg.contains("mv_totals") && msg.contains('2') && msg.contains("DROP")),
+            "INSERT on base table of incompatible v1 view must fail with typed ParseError, got: {sales_ins:?}"
+        );
+        conn.close().unwrap();
     }
-    assert_eq!(
-        std::fs::read(&v1_path).unwrap(),
-        v1_bytes,
-        "fail-closed v1 refusal must not mutate the persisted database file"
-    );
 
-    // 4. Construct a malformed version fixture (__turso_internal_dbsp_state_vX_) and verify fail-closed refusal.
-    let mut bad_bytes = v2_bytes;
-    let (bad_replacements, bad_pages) = replace_all_same_len(
-        &mut bad_bytes,
-        b"__turso_internal_dbsp_state_v2_",
-        b"__turso_internal_dbsp_state_vX_",
-    );
-    assert!(bad_replacements >= 2);
-    recompute_page_checksums(&mut bad_bytes, &bad_pages);
-    std::fs::write(&bad_path, &bad_bytes).unwrap();
+    // 3b. With views ON: Database::open succeeds, plain table `notes` is 100% readable & writable,
+    //     v1 MV reads/base-table writes/duplicate CREATE are refused, and DROP VIEW + recreate
+    //     cleanly recovers the view under v2 with clean PRAGMA integrity_check!
+    {
+        let db = Database::open(
+            io.clone(),
+            v1_views_on_path.to_str().unwrap(),
+            opts_on.clone(),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
 
-    let bad_res = Database::open(io, bad_path.to_str().unwrap(), opts);
-    assert!(
-        matches!(bad_res, Err(LimboError::Corrupt(_))),
-        "malformed DBSP state table version must fail closed with LimboError::Corrupt"
-    );
+        // Plain table works read + write.
+        conn.execute("INSERT INTO notes VALUES (2, 'written with views on')")
+            .unwrap();
+        conn.execute("DELETE FROM notes WHERE id = 2").unwrap();
+        let mut q = conn.prepare("SELECT body FROM notes").unwrap();
+        assert_eq!(
+            q.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text("plain table row")]]
+        );
+        drop(q);
+
+        // Incompatible v1 view refuses SELECT and DML on its base table, and blocks duplicate CREATE.
+        assert!(matches!(
+            conn.prepare("SELECT * FROM mv_totals"),
+            Err(LimboError::ParseError(ref msg)) if msg.contains("mv_totals") && msg.contains('2')
+        ));
+        assert!(matches!(
+            conn.execute("INSERT INTO sales VALUES (10, 'north', 1)"),
+            Err(LimboError::ParseError(ref msg)) if msg.contains("mv_totals") && msg.contains('2')
+        ));
+        assert!(matches!(
+            conn.execute("UPDATE sales SET amount = 1 WHERE id = 1"),
+            Err(LimboError::ParseError(ref msg)) if msg.contains("mv_totals") && msg.contains('2')
+        ));
+        assert!(matches!(
+            conn.execute("DELETE FROM sales WHERE id = 1"),
+            Err(LimboError::ParseError(ref msg)) if msg.contains("mv_totals") && msg.contains('2')
+        ));
+        assert!(matches!(
+            conn.execute("CREATE MATERIALIZED VIEW mv_totals AS SELECT region, SUM(amount) FROM sales GROUP BY region"),
+            Err(LimboError::ParseError(_))
+        ));
+
+        // DROP VIEW removes the view, its B-tree, and its stale _v1_ state table & index cleanly.
+        conn.execute("DROP VIEW mv_totals").unwrap();
+
+        let mut stale_q = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE name LIKE '%dbsp_state%'")
+            .unwrap();
+        assert!(
+            stale_q.run_collect_rows().unwrap().is_empty(),
+            "DROP VIEW must remove the stale _v1_ DBSP state table and index from sqlite_schema"
+        );
+        drop(stale_q);
+
+        let mut ic = conn.prepare("PRAGMA integrity_check").unwrap();
+        assert_eq!(
+            ic.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text("ok")]],
+            "PRAGMA integrity_check must pass after DROP VIEW of incompatible v1 view"
+        );
+        drop(ic);
+
+        // Base table `sales` is immediately writable again, and recreating `mv_totals` succeeds under v2.
+        conn.execute("INSERT INTO sales VALUES (5, 'north', 75)")
+            .unwrap();
+        conn.execute(
+            "CREATE MATERIALIZED VIEW mv_totals AS SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM sales GROUP BY region",
+        )
+        .unwrap();
+
+        let mut v2_state_q = conn
+            .prepare(
+                "SELECT type, name FROM sqlite_schema WHERE name LIKE '%dbsp_state%' ORDER BY type, name",
+            )
+            .unwrap();
+        assert_eq!(
+            v2_state_q.run_collect_rows().unwrap(),
+            vec![
+                vec![
+                    Value::build_text("index"),
+                    Value::build_text(
+                        "sqlite_autoindex___turso_internal_dbsp_state_v2_mv_totals_1"
+                    ),
+                ],
+                vec![
+                    Value::build_text("table"),
+                    Value::build_text("__turso_internal_dbsp_state_v2_mv_totals"),
+                ],
+            ]
+        );
+        drop(v2_state_q);
+
+        let mut mv_q = conn
+            .prepare("SELECT region, total, cnt FROM mv_totals ORDER BY region")
+            .unwrap();
+        assert_eq!(
+            mv_q.run_collect_rows().unwrap(),
+            vec![
+                vec![
+                    Value::build_text("east"),
+                    Value::from_i64(125),
+                    Value::from_i64(2)
+                ],
+                vec![
+                    Value::build_text("north"),
+                    Value::from_i64(75),
+                    Value::from_i64(1)
+                ],
+                vec![
+                    Value::build_text("west"),
+                    Value::from_i64(200),
+                    Value::from_i64(1)
+                ],
+            ]
+        );
+        drop(mv_q);
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.close().unwrap();
+    }
+
+    // Reopen recovered v2 DB and confirm both integrity_check and recreated view stay clean.
+    {
+        let db = Database::open(
+            io.clone(),
+            v1_views_on_path.to_str().unwrap(),
+            opts_on.clone(),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        let mut ic = conn.prepare("PRAGMA integrity_check").unwrap();
+        assert_eq!(
+            ic.run_collect_rows().unwrap(),
+            vec![vec![Value::build_text("ok")]]
+        );
+        drop(ic);
+        let mut mv_q = conn
+            .prepare("SELECT region, total, cnt FROM mv_totals ORDER BY region")
+            .unwrap();
+        assert_eq!(mv_q.run_collect_rows().unwrap().len(), 3);
+        drop(mv_q);
+        conn.close().unwrap();
+    }
+
+    // 4. Genuinely malformed DBSP state table versions (_vX_ and _v0_) MUST still fail closed with Corrupt.
+    for (bad_prefix, bad_path) in [
+        (b"__turso_internal_dbsp_state_vX_".as_slice(), &bad_vx_path),
+        (b"__turso_internal_dbsp_state_v0_".as_slice(), &bad_v0_path),
+    ] {
+        let mut bad_bytes = v2_bytes.clone();
+        let (bad_replacements, bad_pages) = replace_all_same_len(
+            &mut bad_bytes,
+            b"__turso_internal_dbsp_state_v2_",
+            bad_prefix,
+        );
+        assert!(bad_replacements >= 2);
+        recompute_page_checksums(&mut bad_bytes, &bad_pages);
+        std::fs::write(bad_path, &bad_bytes).unwrap();
+
+        let bad_res = Database::open(io.clone(), bad_path.to_str().unwrap(), opts_on.clone());
+        assert!(
+            matches!(bad_res, Err(LimboError::Corrupt(_))),
+            "malformed DBSP state table version must fail closed with LimboError::Corrupt, got: {bad_res:?}"
+        );
+        assert_eq!(
+            std::fs::read(bad_path).unwrap(),
+            bad_bytes,
+            "fail-closed malformed refusal must not mutate the persisted database file"
+        );
+    }
 }
 
 #[test]
@@ -1569,6 +1758,7 @@ fn s10_2_1_dbsp_vs_full_recompute_differential_oracle() {
 
     let mut next_oid = 1i64;
     let mut total_ops = 0usize;
+    let mut v_late_agg_grouped: Option<amphora_engine::dbsp::ViewSubscription> = None;
 
     // 450 batches x ~48 ops/batch = 21,600+ random operations (inserts, updates, deletes, cancellations).
     for batch_idx in 1..=450usize {
@@ -1821,7 +2011,52 @@ fn s10_2_1_dbsp_vs_full_recompute_differential_oracle() {
 
         // Assert byte-exact equality against full-recompute oracle after EVERY batch!
         assert_all_views_exact(&engine, &oracle, batch_idx);
+
+        // Mid-stream late view registration at batch 100 hydrated from current base-table snapshot.
+        if batch_idx == 100 {
+            let mut snap_orders = ZSetDeltaSlab::new();
+            for (row_bytes, &w) in &oracle.orders {
+                snap_orders.push_raw(row_bytes, w).unwrap();
+            }
+            snap_orders.consolidate().unwrap();
+            let mut b = StreamPlanBuilder::new();
+            let o = b.input(T_ORDERS);
+            let a = b
+                .aggregate(
+                    o,
+                    vec![1],
+                    vec![
+                        StreamAgg::CountAll,
+                        StreamAgg::CountCol(3),
+                        StreamAgg::Sum(3),
+                        StreamAgg::Min(3),
+                        StreamAgg::Max(3),
+                    ],
+                )
+                .unwrap();
+            let sub = engine
+                .register_view_with_snapshot(
+                    "v_late_agg_grouped",
+                    b.build(a).unwrap(),
+                    BUDGET,
+                    &[(T_ORDERS, &snap_orders)],
+                )
+                .unwrap();
+            assert_eq!(
+                engine.view_materialized_rows(sub.view_id()).unwrap(),
+                oracle_agg_grouped(&oracle),
+                "batch {batch_idx}: late view must match oracle immediately after snapshot registration"
+            );
+            v_late_agg_grouped = Some(sub);
+        } else if let Some(ref late_sub) = v_late_agg_grouped {
+            assert_eq!(
+                engine.view_materialized_rows(late_sub.view_id()).unwrap(),
+                oracle_agg_grouped(&oracle),
+                "batch {batch_idx}: mid-stream late view diverged"
+            );
+        }
     }
+    assert!(v_late_agg_grouped.as_ref().unwrap().epoch() > 0);
 
     assert!(
         total_ops >= 20_000,
@@ -1978,4 +2213,713 @@ fn float_sum_project_ops_and_lifecycle_edge_cases() {
     assert!(engine.unregister_view(sub_topk_zero.view_id()));
     assert!(!engine.unregister_view(sub_topk_zero.view_id()));
     assert_eq!(engine.view_status(sub_topk_zero.view_id()), None);
+}
+
+#[test]
+fn f2_late_registered_view_hydrates_and_rejects_negative_weights() {
+    const T: TableId = 7;
+    const BUDGET: u64 = 1 << 20;
+    let mut engine = DbspEngine::new();
+
+    let v1 = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T);
+        engine
+            .register_view("v1_all", b.build(i).unwrap(), BUDGET)
+            .unwrap()
+    };
+
+    let mut pool = EnvelopeSlabPool::new(64 * 1024, 4).unwrap();
+    let k1 = 1u64.to_le_bytes();
+    let r1 = encode_val_row(&[Value::from_i64(1), Value::build_text("a")]);
+    let env1 = pool
+        .encode(
+            1,
+            0,
+            &[EnvelopeOp::Put {
+                tree: T,
+                key: &k1,
+                value: &r1,
+            }],
+        )
+        .unwrap();
+    let h1 = CommitBatchHeader::new();
+    h1.publish_committed(10).unwrap();
+    let _ = engine
+        .ingest_commit_envelope(&h1, pool.slice(env1).unwrap())
+        .unwrap();
+
+    // Register a late raw view, a late grouped aggregate, and a late global aggregate AFTER k1 exists.
+    let v2 = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T);
+        engine
+            .register_view("v2_all_late", b.build(i).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let v2_global = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T);
+        let a = b.aggregate(i, vec![], vec![StreamAgg::CountAll]).unwrap();
+        engine
+            .register_view("v2_global_late", b.build(a).unwrap(), BUDGET)
+            .unwrap()
+    };
+
+    // Hydrated immediately before any post-registration commit arrives (epoch stays 0).
+    assert_eq!(v2.epoch(), 0);
+    assert_eq!(
+        engine.view_materialized_values(v2.view_id()).unwrap(),
+        vec![(vec![Value::from_i64(1), Value::build_text("a")], 1)]
+    );
+    assert_eq!(
+        engine
+            .view_materialized_values(v2_global.view_id())
+            .unwrap(),
+        vec![(vec![Value::from_i64(1)], 1)]
+    );
+
+    // Late registration whose hydrated rows exceed max_view_bytes must fail atomically with MemoryBudget.
+    let tight_res = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T);
+        engine.register_view("v_too_tight", b.build(i).unwrap(), 4)
+    };
+    assert!(
+        matches!(tight_res, Err(LimboError::MemoryBudget(_))),
+        "hydration exceeding ViewBudget must return LimboError::MemoryBudget, got: {tight_res:?}"
+    );
+
+    // UPDATE k1 -> (1, 'b'): v1 and late v2 must stay identical with zero negative weights.
+    let r1b = encode_val_row(&[Value::from_i64(1), Value::build_text("b")]);
+    let env2 = pool
+        .encode(
+            2,
+            10,
+            &[EnvelopeOp::Put {
+                tree: T,
+                key: &k1,
+                value: &r1b,
+            }],
+        )
+        .unwrap();
+    let h2 = CommitBatchHeader::new();
+    h2.publish_committed(20).unwrap();
+    let out2 = engine
+        .ingest_commit_envelope(&h2, pool.slice(env2).unwrap())
+        .unwrap();
+    assert!(matches!(
+        out2,
+        StepOutcome::Applied { ref view_errors, .. } if view_errors.is_empty()
+    ));
+
+    let v1_rows = engine.view_materialized_values(v1.view_id()).unwrap();
+    let v2_rows = engine.view_materialized_values(v2.view_id()).unwrap();
+    let expected = vec![(vec![Value::from_i64(1), Value::build_text("b")], 1)];
+    assert_eq!(v1_rows, expected);
+    assert_eq!(v2_rows, expected);
+    assert!(v2_rows.iter().all(|(_, w)| *w > 0));
+    assert_eq!(
+        engine
+            .view_materialized_values(v2_global.view_id())
+            .unwrap(),
+        vec![(vec![Value::from_i64(1)], 1)]
+    );
+
+    // DELETE k1: both views return to empty cleanly (global agg returns to [0]).
+    let env3 = pool
+        .encode(3, 20, &[EnvelopeOp::Remove { tree: T, key: &k1 }])
+        .unwrap();
+    let h3 = CommitBatchHeader::new();
+    h3.publish_committed(30).unwrap();
+    let _ = engine
+        .ingest_commit_envelope(&h3, pool.slice(env3).unwrap())
+        .unwrap();
+    assert!(engine
+        .view_materialized_values(v1.view_id())
+        .unwrap()
+        .is_empty());
+    assert!(engine
+        .view_materialized_values(v2.view_id())
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        engine
+            .view_materialized_values(v2_global.view_id())
+            .unwrap(),
+        vec![(vec![Value::from_i64(0)], 1)]
+    );
+
+    // Guard invariant: a raw negative delta for an absent row must fail closed with Corrupt & fence view.
+    let mut bad_engine = DbspEngine::new();
+    let v_bad = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T);
+        bad_engine
+            .register_view("v_bad", b.build(i).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let mut neg_slab = ZSetDeltaSlab::new();
+    neg_slab
+        .push_values(&[Value::from_i64(99), Value::build_text("ghost")], -1)
+        .unwrap();
+    let h_neg = CommitBatchHeader::new();
+    h_neg.publish_committed(1).unwrap();
+    let out_neg = bad_engine
+        .step_committed_deltas(&h_neg, &[(T, &neg_slab)])
+        .unwrap();
+    match out_neg {
+        StepOutcome::Applied {
+            views_notified,
+            view_errors,
+            ..
+        } => {
+            assert_eq!(views_notified, 0);
+            assert_eq!(view_errors.len(), 1);
+            assert!(matches!(view_errors[0].1, LimboError::Corrupt(_)));
+        }
+        other => panic!("expected Applied with Corrupt error, got {other:?}"),
+    }
+    assert_eq!(
+        bad_engine.view_status(v_bad.view_id()),
+        Some(ViewStatus::Faulted(ViewFault::Corrupt))
+    );
+    assert!(matches!(
+        bad_engine.view_materialized_rows(v_bad.view_id()),
+        Err(LimboError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn f4_f5_f6_f7_f8_sql_oracle_numeric_eq_sum_overflow_budget_fencing_and_envelope_checks() {
+    const BUDGET: u64 = 1 << 20;
+
+    // Independent SQL oracle via live Amphora SQL engine (SqliteDialect).
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sql_oracle.db");
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open(
+        io,
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+
+    // --- F4a: DISTINCT over {0, 0.0, -0.0, 1, 1.0, 1.5, NULL} compared to real SQL + full retraction ---
+    conn.execute("CREATE TABLE t_dist (x)").unwrap();
+    conn.execute("INSERT INTO t_dist VALUES (0), (0.0), (-0.0), (1), (1.0), (1.5), (NULL), (NULL)")
+        .unwrap();
+    let mut sql_dist_stmt = conn.prepare("SELECT DISTINCT x FROM t_dist").unwrap();
+    let sql_dist_rows = sql_dist_stmt.run_collect_rows().unwrap();
+    drop(sql_dist_stmt);
+    assert_eq!(sql_dist_rows.len(), 4);
+
+    const T_DIST: TableId = 10;
+    let mut e_dist = DbspEngine::new();
+    let v_dist = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T_DIST);
+        let d = b.distinct(i).unwrap();
+        e_dist
+            .register_view("v_dist", b.build(d).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let mut s_dist = ZSetDeltaSlab::new();
+    for v in [
+        Value::from_i64(0),
+        Value::from_f64(0.0),
+        Value::from_f64(-0.0),
+        Value::from_i64(1),
+        Value::from_f64(1.0),
+        Value::from_f64(1.5),
+        Value::Null,
+        Value::Null,
+    ] {
+        s_dist.push_values(&[v], 1).unwrap();
+    }
+    s_dist.consolidate().unwrap();
+    let hd1 = CommitBatchHeader::new();
+    hd1.publish_committed(1).unwrap();
+    let _ = e_dist
+        .step_committed_deltas(&hd1, &[(T_DIST, &s_dist)])
+        .unwrap();
+    let dbsp_dist_rows = e_dist.view_materialized_values(v_dist.view_id()).unwrap();
+    assert_eq!(
+        dbsp_dist_rows.len(),
+        sql_dist_rows.len(),
+        "DBSP DISTINCT must match SQL oracle count on mixed int/float/NULL: {dbsp_dist_rows:?}"
+    );
+    // Retract Integer(0) only -> Float(0.0) and -0.0 remain, so 0 stays present (still 4 rows).
+    s_dist.clear();
+    s_dist.push_values(&[Value::from_i64(0)], -1).unwrap();
+    let hd2 = CommitBatchHeader::new();
+    hd2.publish_committed(2).unwrap();
+    let _ = e_dist
+        .step_committed_deltas(&hd2, &[(T_DIST, &s_dist)])
+        .unwrap();
+    assert_eq!(
+        e_dist
+            .view_materialized_values(v_dist.view_id())
+            .unwrap()
+            .len(),
+        4
+    );
+    // Retract both Float(0.0) copies -> equivalence class count drops to 0, retracting representative cleanly.
+    s_dist.clear();
+    s_dist.push_values(&[Value::from_f64(0.0)], -2).unwrap();
+    let hd3 = CommitBatchHeader::new();
+    hd3.publish_committed(3).unwrap();
+    let _ = e_dist
+        .step_committed_deltas(&hd3, &[(T_DIST, &s_dist)])
+        .unwrap();
+    assert_eq!(
+        e_dist
+            .view_materialized_values(v_dist.view_id())
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // --- F4b: GROUP BY over mixed Integer / Real keys (0 == 0.0, 1 == 1.0) vs real SQL oracle ---
+    conn.execute("CREATE TABLE t_grp (k, v INTEGER)").unwrap();
+    conn.execute("INSERT INTO t_grp VALUES (0, 10), (0.0, 20), (1, 5), (1.0, 7)")
+        .unwrap();
+    let mut sql_grp_stmt = conn
+        .prepare("SELECT k, COUNT(*), SUM(v) FROM t_grp GROUP BY k ORDER BY k")
+        .unwrap();
+    let sql_grp_rows = sql_grp_stmt.run_collect_rows().unwrap();
+    drop(sql_grp_stmt);
+    assert_eq!(
+        sql_grp_rows,
+        vec![
+            vec![Value::from_i64(0), Value::from_i64(2), Value::from_i64(30)],
+            vec![Value::from_i64(1), Value::from_i64(2), Value::from_i64(12)],
+        ]
+    );
+
+    const T_GRP: TableId = 11;
+    let mut e_grp = DbspEngine::new();
+    let v_grp = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T_GRP);
+        let a = b
+            .aggregate(i, vec![0], vec![StreamAgg::CountAll, StreamAgg::Sum(1)])
+            .unwrap();
+        e_grp
+            .register_view("v_grp", b.build(a).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let mut s_grp = ZSetDeltaSlab::new();
+    for (k, v) in [
+        (Value::from_i64(0), 10),
+        (Value::from_f64(0.0), 20),
+        (Value::from_i64(1), 5),
+        (Value::from_f64(1.0), 7),
+    ] {
+        s_grp.push_values(&[k, Value::from_i64(v)], 1).unwrap();
+    }
+    let hg = CommitBatchHeader::new();
+    hg.publish_committed(1).unwrap();
+    let _ = e_grp
+        .step_committed_deltas(&hg, &[(T_GRP, &s_grp)])
+        .unwrap();
+    let mut dbsp_grp: Vec<Vec<Value>> = e_grp
+        .view_materialized_values(v_grp.view_id())
+        .unwrap()
+        .into_iter()
+        .map(|(vals, w)| {
+            assert_eq!(w, 1);
+            vals
+        })
+        .collect();
+    dbsp_grp.sort();
+    assert_eq!(dbsp_grp, sql_grp_rows);
+
+    // --- F4c: INNER JOIN and LEFT JOIN with l.k = 1 (INTEGER) and r.k = 1.0 (REAL) vs SQL oracle ---
+    conn.execute("CREATE TABLE t_l (k, tag TEXT)").unwrap();
+    conn.execute("CREATE TABLE t_r (k, tag TEXT)").unwrap();
+    conn.execute("INSERT INTO t_l VALUES (1, 'left'), (2, 'unmatched')")
+        .unwrap();
+    conn.execute("INSERT INTO t_r VALUES (1.0, 'right')")
+        .unwrap();
+    let mut sql_ij = conn
+        .prepare("SELECT t_l.k, t_l.tag, t_r.k, t_r.tag FROM t_l INNER JOIN t_r ON t_l.k = t_r.k")
+        .unwrap();
+    let sql_ij_rows = sql_ij.run_collect_rows().unwrap();
+    drop(sql_ij);
+    let mut sql_lj = conn
+        .prepare("SELECT t_l.k, t_l.tag, t_r.k, t_r.tag FROM t_l LEFT JOIN t_r ON t_l.k = t_r.k ORDER BY t_l.k")
+        .unwrap();
+    let sql_lj_rows = sql_lj.run_collect_rows().unwrap();
+    drop(sql_lj);
+    assert_eq!(sql_ij_rows.len(), 1);
+    assert_eq!(sql_lj_rows.len(), 2);
+
+    const TL: TableId = 12;
+    const TR: TableId = 13;
+    let mut e_join = DbspEngine::new();
+    let v_ij = {
+        let mut b = StreamPlanBuilder::new();
+        let il = b.input(TL);
+        let ir = b.input(TR);
+        let j = b.inner_join(il, ir, vec![0], vec![0]).unwrap();
+        e_join
+            .register_view("v_ij", b.build(j).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let v_lj = {
+        let mut b = StreamPlanBuilder::new();
+        let il = b.input(TL);
+        let ir = b.input(TR);
+        let j = b.left_join(il, ir, vec![0], vec![0], 2).unwrap();
+        e_join
+            .register_view("v_lj", b.build(j).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let mut sl = ZSetDeltaSlab::new();
+    sl.push_values(&[Value::from_i64(1), Value::build_text("left")], 1)
+        .unwrap();
+    sl.push_values(&[Value::from_i64(2), Value::build_text("unmatched")], 1)
+        .unwrap();
+    let mut sr = ZSetDeltaSlab::new();
+    sr.push_values(&[Value::from_f64(1.0), Value::build_text("right")], 1)
+        .unwrap();
+    let hj = CommitBatchHeader::new();
+    hj.publish_committed(1).unwrap();
+    let _ = e_join
+        .step_committed_deltas(&hj, &[(TL, &sl), (TR, &sr)])
+        .unwrap();
+    let dbsp_ij: Vec<Vec<Value>> = e_join
+        .view_materialized_values(v_ij.view_id())
+        .unwrap()
+        .into_iter()
+        .map(|(vals, w)| {
+            assert_eq!(w, 1);
+            vals
+        })
+        .collect();
+    let mut dbsp_lj: Vec<Vec<Value>> = e_join
+        .view_materialized_values(v_lj.view_id())
+        .unwrap()
+        .into_iter()
+        .map(|(vals, w)| {
+            assert_eq!(w, 1);
+            vals
+        })
+        .collect();
+    dbsp_lj.sort();
+    assert_eq!(dbsp_ij, sql_ij_rows);
+    assert_eq!(dbsp_lj, sql_lj_rows);
+
+    // --- F5 + F7: SUM integer overflow -> typed LimboError::IntegerOverflow + view fencing ---
+    const T_OVF: TableId = 20;
+    const T_OVF_R: TableId = 21;
+    let mut e_ovf = DbspEngine::new();
+    // Multi-operator view (InnerJoin -> Aggregate(SUM)) so join state mutates before SUM overflows.
+    let v_ovf = {
+        let mut b = StreamPlanBuilder::new();
+        let il = b.input(T_OVF);
+        let ir = b.input(T_OVF_R);
+        let j = b.inner_join(il, ir, vec![0], vec![0]).unwrap();
+        let a = b.aggregate(j, vec![], vec![StreamAgg::Sum(1)]).unwrap();
+        e_ovf
+            .register_view("v_join_sum_ovf", b.build(a).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let v_sib = {
+        let mut b = StreamPlanBuilder::new();
+        let il = b.input(T_OVF);
+        let a = b.aggregate(il, vec![], vec![StreamAgg::CountAll]).unwrap();
+        e_ovf
+            .register_view("v_sibling_count", b.build(a).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let v_mixed = {
+        let mut b = StreamPlanBuilder::new();
+        let il = b.input(T_OVF);
+        let a = b.aggregate(il, vec![], vec![StreamAgg::Sum(1)]).unwrap();
+        e_ovf
+            .register_view("v_mixed_float_sum", b.build(a).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let mut so_l = ZSetDeltaSlab::new();
+    so_l.push_values(&[Value::from_i64(1), Value::from_i64(i64::MAX)], 1)
+        .unwrap();
+    so_l.push_values(&[Value::from_i64(1), Value::from_i64(1)], 1)
+        .unwrap();
+    let mut so_r = ZSetDeltaSlab::new();
+    so_r.push_values(&[Value::from_i64(1)], 1).unwrap();
+    let h_ovf = CommitBatchHeader::new();
+    h_ovf.publish_committed(1).unwrap();
+    let out_ovf = e_ovf
+        .step_committed_deltas(&h_ovf, &[(T_OVF, &so_l), (T_OVF_R, &so_r)])
+        .unwrap();
+    match out_ovf {
+        StepOutcome::Applied {
+            views_notified,
+            view_errors,
+            ..
+        } => {
+            assert_eq!(views_notified, 1, "only healthy sibling should notify");
+            assert_eq!(view_errors.len(), 2);
+            for (_, err) in &view_errors {
+                assert!(
+                    matches!(err, LimboError::IntegerOverflow),
+                    "SUM integer overflow must return LimboError::IntegerOverflow, got: {err:?}"
+                );
+            }
+        }
+        other => panic!("expected Applied, got {other:?}"),
+    }
+    // Faulted view is fenced out of Active, does not ring bell, and refuses reads & later steps.
+    assert_eq!(
+        e_ovf.view_status(v_ovf.view_id()),
+        Some(ViewStatus::Faulted(ViewFault::IntegerOverflow))
+    );
+    assert_eq!(v_ovf.epoch(), 0);
+    assert!(matches!(
+        e_ovf.view_materialized_rows(v_ovf.view_id()),
+        Err(LimboError::IntegerOverflow)
+    ));
+    assert!(matches!(
+        e_ovf.view_last_delta(v_ovf.view_id()),
+        Err(LimboError::IntegerOverflow)
+    ));
+    assert_eq!(
+        e_ovf.view_status(v_mixed.view_id()),
+        Some(ViewStatus::Faulted(ViewFault::IntegerOverflow))
+    );
+    // Healthy sibling stayed Active and exact!
+    assert_eq!(e_ovf.view_status(v_sib.view_id()), Some(ViewStatus::Active));
+    assert_eq!(
+        e_ovf.view_materialized_values(v_sib.view_id()).unwrap(),
+        vec![(vec![Value::from_i64(2)], 1)]
+    );
+
+    // Mixed int + float SUM ({i64::MAX, 1.0}) promotes to Float (matching SQLite).
+    let mut e_mix = DbspEngine::new();
+    let vm = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T_OVF);
+        let a = b.aggregate(i, vec![], vec![StreamAgg::Sum(0)]).unwrap();
+        e_mix
+            .register_view("v_mix", b.build(a).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let mut s_mix = ZSetDeltaSlab::new();
+    s_mix.push_values(&[Value::from_i64(i64::MAX)], 1).unwrap();
+    s_mix.push_values(&[Value::from_f64(1.0)], 1).unwrap();
+    let hm = CommitBatchHeader::new();
+    hm.publish_committed(1).unwrap();
+    let _ = e_mix
+        .step_committed_deltas(&hm, &[(T_OVF, &s_mix)])
+        .unwrap();
+    assert_eq!(
+        e_mix.view_materialized_values(vm.view_id()).unwrap(),
+        vec![(vec![Value::from_f64((i64::MAX as f64) + 1.0)], 1)]
+    );
+
+    // --- F6 + F7 + F8: Bounded envelope_table_rows, atomic refusal, and header-envelope checks ---
+    const T_ENV: TableId = 30;
+    let k1 = 1u64.to_le_bytes();
+    let k2 = 2u64.to_le_bytes();
+    let r1 = encode_val_row(&[Value::from_i64(1), Value::build_text("alpha")]);
+    let r2 = encode_val_row(&[Value::from_i64(2), Value::build_text("beta-overflow")]);
+    // Exact byte budget allowing row 1, but refusing row 1 + row 2 together.
+    let single_row_budget = (k1.len() + r1.len() + 16) as u64;
+    let mut e_env = DbspEngine::with_envelope_budget(single_row_budget);
+    assert_eq!(e_env.envelope_limit_bytes(), single_row_budget);
+    let v_env = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T_ENV);
+        e_env
+            .register_view("v_env", b.build(i).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let mut pool = EnvelopeSlabPool::new(64 * 1024, 4).unwrap();
+
+    // F8: Header-envelope mismatch (commit_ts <= snap_ts) must fail with InvalidArgument & 0 state mutation.
+    let env_bad_ts = pool
+        .encode(
+            1,
+            50,
+            &[EnvelopeOp::Put {
+                tree: T_ENV,
+                key: &k1,
+                value: &r1,
+            }],
+        )
+        .unwrap();
+    let h_bad_ts = CommitBatchHeader::new();
+    h_bad_ts.publish_committed(50).unwrap();
+    assert!(matches!(
+        e_env.ingest_commit_envelope(&h_bad_ts, pool.slice(env_bad_ts).unwrap()),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(e_env.envelope_held_bytes(), 0);
+    assert_eq!(v_env.epoch(), 0);
+
+    // Valid commit 1 within envelope budget succeeds.
+    let env_ok1 = pool
+        .encode(
+            2,
+            10,
+            &[EnvelopeOp::Put {
+                tree: T_ENV,
+                key: &k1,
+                value: &r1,
+            }],
+        )
+        .unwrap();
+    let h_ok1 = CommitBatchHeader::new();
+    h_ok1.publish_committed(20).unwrap();
+    let _ = e_env
+        .ingest_commit_envelope(&h_ok1, pool.slice(env_ok1).unwrap())
+        .unwrap();
+    assert_eq!(e_env.envelope_held_bytes(), single_row_budget);
+    assert_eq!(v_env.epoch(), 1);
+
+    // F8: Out-of-order commit_ts < last_commit_ts (15 < 20) refused with InvalidArgument.
+    let env_ooo = pool
+        .encode(
+            3,
+            10,
+            &[EnvelopeOp::Remove {
+                tree: T_ENV,
+                key: &k1,
+            }],
+        )
+        .unwrap();
+    let h_ooo = CommitBatchHeader::new();
+    h_ooo.publish_committed(15).unwrap();
+    assert!(matches!(
+        e_env.ingest_commit_envelope(&h_ooo, pool.slice(env_ooo).unwrap()),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(e_env.envelope_held_bytes(), single_row_budget);
+    assert_eq!(v_env.epoch(), 1);
+
+    // F6 + F7: Multi-op envelope whose 2nd op exceeds envelope_budget fails ATOMICALLY with MemoryBudget.
+    let r1_small = encode_val_row(&[Value::from_i64(1), Value::build_text("a")]);
+    let env_over = pool
+        .encode(
+            4,
+            20,
+            &[
+                EnvelopeOp::Put {
+                    tree: T_ENV,
+                    key: &k1,
+                    value: &r1_small,
+                },
+                EnvelopeOp::Put {
+                    tree: T_ENV,
+                    key: &k2,
+                    value: &r2,
+                },
+            ],
+        )
+        .unwrap();
+    let h_over = CommitBatchHeader::new();
+    h_over.publish_committed(30).unwrap();
+    assert!(matches!(
+        e_env.ingest_commit_envelope(&h_over, pool.slice(env_over).unwrap()),
+        Err(LimboError::MemoryBudget(_))
+    ));
+    // Atomicity check: neither op 1 nor op 2 mutated envelope_table_rows or the view!
+    assert_eq!(e_env.envelope_held_bytes(), single_row_budget);
+    assert_eq!(v_env.epoch(), 1);
+    assert_eq!(
+        e_env.view_materialized_values(v_env.view_id()).unwrap(),
+        vec![(vec![Value::from_i64(1), Value::build_text("alpha")], 1)]
+    );
+
+    // Unregistering the sole watcher releases envelope_held_bytes back to 0.
+    assert!(e_env.unregister_view(v_env.view_id()));
+    assert_eq!(e_env.envelope_held_bytes(), 0);
+
+    // --- F8: Streaming Filter SQL 3-valued NULL semantics vs real SQL oracle ---
+    conn.execute("CREATE TABLE t_nulls (id INTEGER, v INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO t_nulls VALUES (1, NULL), (2, 3), (3, 5), (4, 8)")
+        .unwrap();
+    let mut sql_ne = conn
+        .prepare("SELECT id, v FROM t_nulls WHERE v != 5 ORDER BY id")
+        .unwrap();
+    let sql_ne_rows = sql_ne.run_collect_rows().unwrap();
+    drop(sql_ne);
+    let mut sql_lt = conn
+        .prepare("SELECT id, v FROM t_nulls WHERE v < 5 ORDER BY id")
+        .unwrap();
+    let sql_lt_rows = sql_lt.run_collect_rows().unwrap();
+    drop(sql_lt);
+    assert_eq!(sql_ne_rows.len(), 2); // (2, 3) and (4, 8); (1, NULL) excluded!
+    assert_eq!(sql_lt_rows.len(), 1); // (2, 3); (1, NULL) excluded!
+
+    const T_NULLS: TableId = 40;
+    let mut e_nulls = DbspEngine::new();
+    let v_ne = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T_NULLS);
+        let f = b
+            .filter(
+                i,
+                FilterPredicate::NotEquals {
+                    column_idx: 1,
+                    value: Value::from_i64(5),
+                },
+            )
+            .unwrap();
+        e_nulls
+            .register_view("v_ne", b.build(f).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let v_lt = {
+        let mut b = StreamPlanBuilder::new();
+        let i = b.input(T_NULLS);
+        let f = b
+            .filter(
+                i,
+                FilterPredicate::LessThan {
+                    column_idx: 1,
+                    value: Value::from_i64(5),
+                },
+            )
+            .unwrap();
+        e_nulls
+            .register_view("v_lt", b.build(f).unwrap(), BUDGET)
+            .unwrap()
+    };
+    let mut s_nulls = ZSetDeltaSlab::new();
+    for (id, v) in [
+        (1, Value::Null),
+        (2, Value::from_i64(3)),
+        (3, Value::from_i64(5)),
+        (4, Value::from_i64(8)),
+    ] {
+        s_nulls.push_values(&[Value::from_i64(id), v], 1).unwrap();
+    }
+    let hn = CommitBatchHeader::new();
+    hn.publish_committed(1).unwrap();
+    let _ = e_nulls
+        .step_committed_deltas(&hn, &[(T_NULLS, &s_nulls)])
+        .unwrap();
+    let mut dbsp_ne: Vec<Vec<Value>> = e_nulls
+        .view_materialized_values(v_ne.view_id())
+        .unwrap()
+        .into_iter()
+        .map(|(vals, _)| vals)
+        .collect();
+    dbsp_ne.sort();
+    let mut dbsp_lt: Vec<Vec<Value>> = e_nulls
+        .view_materialized_values(v_lt.view_id())
+        .unwrap()
+        .into_iter()
+        .map(|(vals, _)| vals)
+        .collect();
+    dbsp_lt.sort();
+    assert_eq!(dbsp_ne, sql_ne_rows);
+    assert_eq!(dbsp_lt, sql_lt_rows);
+
+    conn.close().unwrap();
 }

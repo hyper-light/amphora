@@ -41,10 +41,11 @@ fn validate_materialized(
         bail_parse_error!("Object name reserved for internal use: {normalized_view_name}",);
     }
 
-    // Check if view already exists (including broken sqlite_schema rows,
+    // Check if view already exists (including incompatible or broken sqlite_schema rows,
     // which must be dropped before the name can be reused)
     if resolver.with_schema(database_id, |s| {
         s.get_materialized_view(normalized_view_name).is_some()
+            || s.incompatible_views.contains(normalized_view_name)
             || s.broken_views.contains(normalized_view_name)
     }) {
         return Err(crate::LimboError::ParseError(format!(
@@ -74,6 +75,7 @@ pub fn translate_create_materialized_view(
         && resolver.with_schema(database_id, |s| {
             s.get_view(&normalized_view_name).is_some()
                 || s.is_materialized_view(&normalized_view_name)
+                || s.incompatible_views.contains(&normalized_view_name)
                 || s.broken_views.contains(&normalized_view_name)
         })
     {
@@ -297,6 +299,7 @@ fn validate_create_view(
     if resolver.with_schema(database_id, |s| {
         s.get_view(normalized_view_name).is_some()
             || s.is_materialized_view(normalized_view_name)
+            || s.incompatible_views.contains(normalized_view_name)
             || s.broken_views.contains(normalized_view_name)
     }) {
         return Err(crate::LimboError::ParseError(format!(
@@ -337,6 +340,7 @@ pub fn translate_create_view(
         && resolver.with_schema(database_id, |s| {
             s.get_view(&normalized_view_name).is_some()
                 || s.is_materialized_view(&normalized_view_name)
+                || s.incompatible_views.contains(&normalized_view_name)
                 || s.broken_views.contains(&normalized_view_name)
         })
     {
@@ -452,19 +456,19 @@ pub fn translate_drop_view(
     program.begin_write_on_database(database_id, schema_cookie)?;
     let normalized_view_name = normalize_ident(view_name.name.as_str());
 
-    // Check if view exists: regular, materialized, or a broken sqlite_schema
-    // row whose stored SQL failed to parse at load time. Broken views have no
-    // in-memory representation, but DROP VIEW must still delete their row so
-    // affected databases can be cleaned up.
-    let (is_regular_view, is_materialized_view, is_broken_view) =
-        resolver.with_schema(database_id, |s| {
+    // Check if view exists: regular, materialized, incompatible persisted MV, or a broken
+    // sqlite_schema row whose stored SQL failed to parse at load time.
+    let (is_regular_view, is_materialized_view, is_incompatible_view, is_broken_view) = resolver
+        .with_schema(database_id, |s| {
             (
                 s.get_view(&normalized_view_name).is_some(),
                 s.is_materialized_view(&normalized_view_name),
+                s.incompatible_views.contains(&normalized_view_name),
                 s.broken_views.contains(&normalized_view_name),
             )
         });
-    let view_exists = is_regular_view || is_materialized_view || is_broken_view;
+    let view_exists =
+        is_regular_view || is_materialized_view || is_incompatible_view || is_broken_view;
 
     if !view_exists && !if_exists {
         return Err(crate::LimboError::ParseError(format!(
@@ -477,34 +481,34 @@ pub fn translate_drop_view(
         return Ok(());
     }
 
-    // If this is a materialized view, we need to destroy its btree as well
-    // and also clean up the associated DBSP state table and index
-    let dbsp_table_name = if is_materialized_view {
-        if let Some(table) =
-            resolver.with_schema(database_id, |s| s.get_table(&normalized_view_name))
-        {
-            if let Some(btree_table) = table.btree() {
-                // Destroy the btree for the materialized view
+    // If this is a materialized view (compatible or incompatible), destroy its B-tree and
+    // clean up every associated DBSP state table and index (current or stale version).
+    let dbsp_table_names: Vec<String> = if is_materialized_view || is_incompatible_view {
+        let view_root_page = resolver.with_schema(database_id, |s| {
+            s.get_table(&normalized_view_name)
+                .and_then(|table| table.btree().map(|bt| bt.root_page))
+                .or_else(|| s.incompatible_view_root_page(&normalized_view_name))
+        });
+        if let Some(root) = view_root_page {
+            if root > 0 {
                 program.emit_insn(Insn::Destroy {
                     db: database_id,
-                    root: btree_table.root_page,
+                    root,
                     former_root_reg: 0, // No autovacuum
                     is_temp: 0,
                 });
             }
         }
 
-        // Construct the DBSP state table name
-        use crate::incremental::compiler::DBSP_CIRCUIT_VERSION;
-        Some(format!(
-            "{DBSP_TABLE_PREFIX}{DBSP_CIRCUIT_VERSION}_{normalized_view_name}"
-        ))
+        resolver.with_schema(database_id, |s| {
+            s.dbsp_state_table_names_for_view(&normalized_view_name)
+        })
     } else {
-        None
+        Vec::new()
     };
 
     // Destroy DBSP state table and index btrees if this is a materialized view
-    if let Some(ref dbsp_table_name) = dbsp_table_name {
+    for dbsp_table_name in &dbsp_table_names {
         // Destroy DBSP indexes first
         let dbsp_indexes: Vec<_> = resolver.with_schema(database_id, |s| {
             s.get_indices(dbsp_table_name).cloned().collect()
@@ -617,10 +621,10 @@ pub fn translate_drop_view(
 
     program.preassign_label_to_next_insn(end_loop_label);
 
-    // If this is a materialized view, delete DBSP table and index entries in a second pass
+    // If this is a materialized view, delete every DBSP table and index entry in a second pass
     // We do this in a separate loop to ensure we catch all entries even if they come
     // in different orders in sqlite_schema
-    if let Some(ref dbsp_table_name) = dbsp_table_name {
+    for dbsp_table_name in &dbsp_table_names {
         // Set up registers for DBSP table name and types (outside the loop for efficiency)
         let dbsp_table_name_reg_2 = program.alloc_register();
         program.emit_insn(Insn::String8 {

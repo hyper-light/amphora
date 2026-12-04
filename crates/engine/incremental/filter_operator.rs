@@ -608,4 +608,118 @@ mod tests {
         assert!(filter.evaluate_predicate(&[Value::from_f64(2.0)])); // 2.0 <= 2
         assert!(!filter.evaluate_predicate(&[Value::from_f64(2.1)])); // 2.1 <= 2
     }
+
+    #[test]
+    fn test_filter_sql_three_valued_null_semantics() {
+        let null_row = [Value::Null, Value::from_i64(5)];
+        let both_null = [Value::Null, Value::Null];
+
+        // SQL 3VL: every relational comparison involving NULL evaluates to UNKNOWN (filtered out as FALSE).
+        let literal_preds = [
+            FilterPredicate::Equals {
+                column_idx: 0,
+                value: Value::from_i64(5),
+            },
+            FilterPredicate::NotEquals {
+                column_idx: 0,
+                value: Value::from_i64(5),
+            },
+            FilterPredicate::LessThan {
+                column_idx: 0,
+                value: Value::from_i64(5),
+            },
+            FilterPredicate::LessThanOrEqual {
+                column_idx: 0,
+                value: Value::from_i64(5),
+            },
+            FilterPredicate::GreaterThan {
+                column_idx: 0,
+                value: Value::from_i64(5),
+            },
+            FilterPredicate::GreaterThanOrEqual {
+                column_idx: 0,
+                value: Value::from_i64(5),
+            },
+            FilterPredicate::Equals {
+                column_idx: 0,
+                value: Value::Null,
+            },
+            FilterPredicate::NotEquals {
+                column_idx: 0,
+                value: Value::Null,
+            },
+        ];
+        for pred in literal_preds {
+            let filter = FilterOperator::new(pred);
+            assert!(
+                !filter.evaluate_predicate(&null_row),
+                "NULL literal comparison must evaluate to FALSE under SQL 3VL"
+            );
+        }
+
+        // Column-to-column comparisons with one or both operands NULL must also be FALSE.
+        let col_preds = [
+            FilterPredicate::ColumnEquals {
+                left_idx: 0,
+                right_idx: 1,
+            },
+            FilterPredicate::ColumnNotEquals {
+                left_idx: 0,
+                right_idx: 1,
+            },
+            FilterPredicate::ColumnLessThan {
+                left_idx: 0,
+                right_idx: 1,
+            },
+            FilterPredicate::ColumnLessThanOrEqual {
+                left_idx: 0,
+                right_idx: 1,
+            },
+            FilterPredicate::ColumnGreaterThan {
+                left_idx: 0,
+                right_idx: 1,
+            },
+            FilterPredicate::ColumnGreaterThanOrEqual {
+                left_idx: 0,
+                right_idx: 1,
+            },
+        ];
+        for pred in col_preds {
+            let filter = FilterOperator::new(pred);
+            assert!(!filter.evaluate_predicate(&null_row));
+            assert!(!filter.evaluate_predicate(&both_null));
+        }
+
+        // IS NULL / IS NOT NULL and compound OR/AND over NULL.
+        assert!(
+            FilterOperator::new(FilterPredicate::IsNull { column_idx: 0 })
+                .evaluate_predicate(&null_row)
+        );
+        assert!(
+            !FilterOperator::new(FilterPredicate::IsNotNull { column_idx: 0 })
+                .evaluate_predicate(&null_row)
+        );
+        let or_pred = FilterPredicate::Or(
+            Box::new(FilterPredicate::NotEquals {
+                column_idx: 0,
+                value: Value::from_i64(5),
+            }),
+            Box::new(FilterPredicate::Equals {
+                column_idx: 1,
+                value: Value::from_i64(5),
+            }),
+        );
+        assert!(FilterOperator::new(or_pred).evaluate_predicate(&null_row));
+        let and_pred = FilterPredicate::And(
+            Box::new(FilterPredicate::LessThan {
+                column_idx: 0,
+                value: Value::from_i64(5),
+            }),
+            Box::new(FilterPredicate::Equals {
+                column_idx: 1,
+                value: Value::from_i64(5),
+            }),
+        );
+        assert!(!FilterOperator::new(and_pred).evaluate_predicate(&null_row));
+    }
 }

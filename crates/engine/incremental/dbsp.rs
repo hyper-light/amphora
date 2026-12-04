@@ -147,6 +147,80 @@ impl<'a> BorrowedVal<'a> {
             Some(self.cmp_sql(other))
         }
     }
+
+    /// Canonicalizes exact integral IEEE-754 floats (e.g. `0.0`, `-0.0`, `1.0`) to
+    /// [`BorrowedVal::Integer`] so SQL numeric-equality keys (`DISTINCT`, `GROUP BY`, `JOIN`)
+    /// equate numerically equal integers and floats (`0 == 0.0`, `1 == 1.0`).
+    #[inline]
+    #[must_use]
+    pub fn canonical_sql_key(self) -> Self {
+        match self {
+            Self::Float(bits) => match exact_i64_from_f64_bits(bits) {
+                Some(k) => Self::Integer(k),
+                None => self,
+            },
+            other => other,
+        }
+    }
+}
+
+/// Returns the exact `i64` represented by an IEEE-754 binary64 bit pattern iff
+/// `f64::from_bits(bits)` is finite, has zero fractional part, and lies in `[i64::MIN, i64::MAX]`.
+///
+/// Uses bit-level decoding (no float-to-int `as` casts) and matches `sqlite_int_float_cmp` in
+/// `crates/engine/numeric/mod.rs`.
+#[inline]
+#[must_use]
+pub fn exact_i64_from_f64_bits(bits: u64) -> Option<i64> {
+    const SIGN_MASK: u64 = 0x8000_0000_0000_0000;
+    const EXP_MASK: u64 = 0x7FF;
+    const MANTISSA_MASK: u64 = 0x000F_FFFF_FFFF_FFFF;
+    const IMPLICIT_BIT: u64 = 0x0010_0000_0000_0000;
+    const EXP_BIAS: u64 = 1023;
+    const EXP_SPECIAL: u64 = 0x7FF;
+    const MANTISSA_BITS: u32 = 52;
+
+    let sign = (bits & SIGN_MASK) != 0;
+    let exp_bits = bits.wrapping_shr(MANTISSA_BITS) & EXP_MASK;
+    let mantissa = bits & MANTISSA_MASK;
+
+    if exp_bits == 0 {
+        return if mantissa == 0 { Some(0) } else { None };
+    }
+    if exp_bits == EXP_SPECIAL {
+        return None;
+    }
+    let unbiased = exp_bits.checked_sub(EXP_BIAS)?;
+    let exp = u32::try_from(unbiased).ok()?;
+    if exp > 63 {
+        return None;
+    }
+    if exp == 63 {
+        return if sign && mantissa == 0 {
+            Some(i64::MIN)
+        } else {
+            None
+        };
+    }
+
+    let significand = IMPLICIT_BIT | mantissa;
+    let mag = if exp < MANTISSA_BITS {
+        let shift = MANTISSA_BITS.checked_sub(exp)?;
+        let frac_mask = 1u64.checked_shl(shift)?.checked_sub(1)?;
+        if (mantissa & frac_mask) != 0 {
+            return None;
+        }
+        significand.checked_shr(shift)?
+    } else {
+        let shift = exp.checked_sub(MANTISSA_BITS)?;
+        significand.checked_shl(shift)?
+    };
+    let mag_i64 = i64::try_from(mag).ok()?;
+    if sign {
+        mag_i64.checked_neg()
+    } else {
+        Some(mag_i64)
+    }
 }
 
 #[inline]
@@ -194,6 +268,27 @@ pub fn hash_borrowed_record(cols: &[BorrowedVal<'_>]) -> u128 {
     h.finish_128()
 }
 
+#[inline]
+pub(crate) fn encode_borrowed_val_into(col: BorrowedVal<'_>, dst: &mut Vec<u8>) -> Result<()> {
+    dst.push(col.type_tag());
+    match col {
+        BorrowedVal::Null => {}
+        BorrowedVal::Integer(n) => dst.extend_from_slice(&n.to_le_bytes()),
+        BorrowedVal::Float(bits) => dst.extend_from_slice(&bits.to_le_bytes()),
+        BorrowedVal::Text(s) => {
+            let len = u32::try_from(s.len()).map_err(|_| LimboError::TooBig)?;
+            dst.extend_from_slice(&len.to_le_bytes());
+            dst.extend_from_slice(s.as_bytes());
+        }
+        BorrowedVal::Blob(b) => {
+            let len = u32::try_from(b.len()).map_err(|_| LimboError::TooBig)?;
+            dst.extend_from_slice(&len.to_le_bytes());
+            dst.extend_from_slice(b);
+        }
+    }
+    Ok(())
+}
+
 /// Canonical zero-alloc binary encoding of borrowed column values appended directly into `dst`.
 ///
 /// On error, `dst` is truncated back to its original length so no partial bytes remain.
@@ -202,27 +297,26 @@ pub fn encode_borrowed_record_into(cols: &[BorrowedVal<'_>], dst: &mut Vec<u8>) 
     let arity = u16::try_from(cols.len()).map_err(|_| LimboError::TooBig)?;
     dst.extend_from_slice(&arity.to_le_bytes());
     for &col in cols {
-        dst.push(col.type_tag());
-        match col {
-            BorrowedVal::Null => {}
-            BorrowedVal::Integer(n) => dst.extend_from_slice(&n.to_le_bytes()),
-            BorrowedVal::Float(bits) => dst.extend_from_slice(&bits.to_le_bytes()),
-            BorrowedVal::Text(s) => {
-                let Ok(len) = u32::try_from(s.len()) else {
-                    dst.truncate(start);
-                    return Err(LimboError::TooBig);
-                };
-                dst.extend_from_slice(&len.to_le_bytes());
-                dst.extend_from_slice(s.as_bytes());
-            }
-            BorrowedVal::Blob(b) => {
-                let Ok(len) = u32::try_from(b.len()) else {
-                    dst.truncate(start);
-                    return Err(LimboError::TooBig);
-                };
-                dst.extend_from_slice(&len.to_le_bytes());
-                dst.extend_from_slice(b);
-            }
+        if let Err(err) = encode_borrowed_val_into(col, dst) {
+            dst.truncate(start);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Canonical SQL-equality key encoding appended into `dst`, folding exact integral floats to
+/// [`BorrowedVal::Integer`] so `0` and `0.0` (and `1` and `1.0`) produce byte-identical keys.
+///
+/// On error, `dst` is truncated back to its original length so no partial bytes remain.
+pub fn encode_canonical_key_into(cols: &[BorrowedVal<'_>], dst: &mut Vec<u8>) -> Result<()> {
+    let start = dst.len();
+    let arity = u16::try_from(cols.len()).map_err(|_| LimboError::TooBig)?;
+    dst.extend_from_slice(&arity.to_le_bytes());
+    for &col in cols {
+        if let Err(err) = encode_borrowed_val_into(col.canonical_sql_key(), dst) {
+            dst.truncate(start);
+            return Err(err);
         }
     }
     Ok(())
@@ -235,27 +329,9 @@ pub fn encode_values_into(cols: &[Value], dst: &mut Vec<u8>) -> Result<()> {
     dst.extend_from_slice(&arity.to_le_bytes());
     for value in cols {
         let col = BorrowedVal::from_value(value);
-        dst.push(col.type_tag());
-        match col {
-            BorrowedVal::Null => {}
-            BorrowedVal::Integer(n) => dst.extend_from_slice(&n.to_le_bytes()),
-            BorrowedVal::Float(bits) => dst.extend_from_slice(&bits.to_le_bytes()),
-            BorrowedVal::Text(s) => {
-                let Ok(len) = u32::try_from(s.len()) else {
-                    dst.truncate(start);
-                    return Err(LimboError::TooBig);
-                };
-                dst.extend_from_slice(&len.to_le_bytes());
-                dst.extend_from_slice(s.as_bytes());
-            }
-            BorrowedVal::Blob(b) => {
-                let Ok(len) = u32::try_from(b.len()) else {
-                    dst.truncate(start);
-                    return Err(LimboError::TooBig);
-                };
-                dst.extend_from_slice(&len.to_le_bytes());
-                dst.extend_from_slice(b);
-            }
+        if let Err(err) = encode_borrowed_val_into(col, dst) {
+            dst.truncate(start);
+            return Err(err);
         }
     }
     Ok(())
@@ -1218,5 +1294,64 @@ mod tests {
             Hash128::hash_str("hello").as_u128(),
             twox_hash::XxHash3_128::oneshot(b"hello")
         );
+    }
+
+    #[test]
+    fn test_exact_i64_from_f64_bits_and_canonical_key_encoding() {
+        assert_eq!(exact_i64_from_f64_bits(0.0_f64.to_bits()), Some(0));
+        assert_eq!(exact_i64_from_f64_bits((-0.0_f64).to_bits()), Some(0));
+        assert_eq!(exact_i64_from_f64_bits(1.0_f64.to_bits()), Some(1));
+        assert_eq!(exact_i64_from_f64_bits((-1.0_f64).to_bits()), Some(-1));
+        assert_eq!(exact_i64_from_f64_bits(42.0_f64.to_bits()), Some(42));
+        assert_eq!(
+            exact_i64_from_f64_bits(((1i64 << 52) as f64).to_bits()),
+            Some(1i64 << 52)
+        );
+        assert_eq!(
+            exact_i64_from_f64_bits((((1i64 << 53) - 1) as f64).to_bits()),
+            Some((1i64 << 53) - 1)
+        );
+        // Largest exact f64 strictly below 2^63: 2^63 - 1024.
+        let max_exact = 9_223_372_036_854_774_784_i64;
+        assert_eq!(
+            exact_i64_from_f64_bits((max_exact as f64).to_bits()),
+            Some(max_exact)
+        );
+        assert_eq!(
+            exact_i64_from_f64_bits((-max_exact as f64).to_bits()),
+            Some(-max_exact)
+        );
+        // -2^63 == i64::MIN is exact; +2^63 exceeds i64::MAX and must return None.
+        assert_eq!(
+            exact_i64_from_f64_bits((-9_223_372_036_854_775_808.0_f64).to_bits()),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            exact_i64_from_f64_bits(9_223_372_036_854_775_808.0_f64.to_bits()),
+            None
+        );
+        // Fractional, subnormal, NaN, and infinite floats must return None.
+        assert_eq!(exact_i64_from_f64_bits(0.5_f64.to_bits()), None);
+        assert_eq!(exact_i64_from_f64_bits((-1.25_f64).to_bits()), None);
+        assert_eq!(
+            exact_i64_from_f64_bits((f64::MIN_POSITIVE / 2.0).to_bits()),
+            None
+        );
+        assert_eq!(exact_i64_from_f64_bits(f64::NAN.to_bits()), None);
+        assert_eq!(exact_i64_from_f64_bits(f64::INFINITY.to_bits()), None);
+        assert_eq!(exact_i64_from_f64_bits(f64::NEG_INFINITY.to_bits()), None);
+
+        let mut k_int = Vec::new();
+        let mut k_pos_zero = Vec::new();
+        let mut k_neg_zero = Vec::new();
+        encode_canonical_key_into(&[BorrowedVal::Integer(0)], &mut k_int).unwrap();
+        encode_canonical_key_into(&[BorrowedVal::from_f64(0.0)], &mut k_pos_zero).unwrap();
+        encode_canonical_key_into(&[BorrowedVal::from_f64(-0.0)], &mut k_neg_zero).unwrap();
+        assert_eq!(k_int, k_pos_zero);
+        assert_eq!(k_int, k_neg_zero);
+
+        let mut k_frac = Vec::new();
+        encode_canonical_key_into(&[BorrowedVal::from_f64(0.5)], &mut k_frac).unwrap();
+        assert_ne!(k_int, k_frac);
     }
 }
