@@ -11,7 +11,8 @@
 //! Linearizable: one lock orders every call. Bounded: past [`SimLimits`] a commit is refused
 //! `Full` and writes nothing; compaction frees versions. Clones share one store.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ops::Bound;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
@@ -109,10 +110,171 @@ struct Version {
 }
 
 #[derive(Default)]
+enum CompactionCycle {
+    #[default]
+    Idle,
+    Running {
+        target: Rev,
+        cursor: Option<At>,
+        rescan_pending: bool,
+    },
+}
+
+#[derive(Default)]
 struct Compaction {
-    target: Option<Rev>,
     completed: Rev,
-    cursor: Option<At>,
+    cycle: CompactionCycle,
+}
+
+impl Compaction {
+    fn target(&self) -> Option<Rev> {
+        match self.cycle {
+            CompactionCycle::Idle => None,
+            CompactionCycle::Running { target, .. } => Some(target),
+        }
+    }
+
+    fn active(&self) -> Option<(Rev, Option<At>)> {
+        match &self.cycle {
+            CompactionCycle::Idle => None,
+            CompactionCycle::Running { target, cursor, .. } => Some((*target, cursor.clone())),
+        }
+    }
+
+    fn set_cursor(&mut self, next: Option<At>) {
+        if let CompactionCycle::Running { cursor, .. } = &mut self.cycle {
+            *cursor = next;
+        }
+    }
+
+    fn on_main_child_released(&mut self, fork_rev: Rev, horizon: Rev) {
+        if fork_rev == 0 || fork_rev >= horizon {
+            return;
+        }
+        match &mut self.cycle {
+            CompactionCycle::Idle => {
+                self.completed = self.completed.min(horizon.saturating_sub(1));
+                self.cycle = CompactionCycle::Running {
+                    target: horizon,
+                    cursor: None,
+                    rescan_pending: false,
+                };
+            }
+            CompactionCycle::Running {
+                target,
+                cursor,
+                rescan_pending,
+            } => {
+                if fork_rev < *target && cursor.is_some() {
+                    *rescan_pending = true;
+                }
+            }
+        }
+    }
+
+    fn ensure_started(&mut self, horizon: Rev) {
+        if matches!(self.cycle, CompactionCycle::Idle) && self.completed < horizon {
+            self.cycle = CompactionCycle::Running {
+                target: horizon,
+                cursor: None,
+                rescan_pending: false,
+            };
+        }
+    }
+
+    fn finish_sweep(&mut self, horizon: Rev) {
+        match self.cycle {
+            CompactionCycle::Idle => {}
+            CompactionCycle::Running {
+                target,
+                rescan_pending,
+                ..
+            } => {
+                if rescan_pending {
+                    self.completed = self.completed.min(horizon.saturating_sub(1));
+                    self.cycle = CompactionCycle::Running {
+                        target: horizon,
+                        cursor: None,
+                        rescan_pending: false,
+                    };
+                } else {
+                    self.completed = target;
+                    if self.completed < horizon {
+                        self.cycle = CompactionCycle::Running {
+                            target: horizon,
+                            cursor: None,
+                            rescan_pending: false,
+                        };
+                    } else {
+                        self.cycle = CompactionCycle::Idle;
+                    }
+                }
+            }
+        }
+    }
+}
+
+type DiffKeyRef<'a> = (&'a str, &'a [u8]);
+
+enum DiffSource<'a> {
+    Overlay {
+        iter: std::collections::btree_map::Range<'a, BranchKey, BranchHistory>,
+        current: Option<DiffKeyRef<'a>>,
+    },
+    Versions {
+        versions: &'a BTreeMap<At, Version>,
+        current: Option<DiffKeyRef<'a>>,
+    },
+}
+
+impl<'a> DiffSource<'a> {
+    fn overlay(
+        writes: &'a BTreeMap<BranchKey, BranchHistory>,
+        after: Option<&BranchDiffCursor>,
+    ) -> Self {
+        let start = match after {
+            Some(c) => Bound::Excluded((c.family.clone(), c.key.clone())),
+            None => Bound::Unbounded,
+        };
+        let mut iter = writes.range((start, Bound::Unbounded));
+        let current = iter.next().map(|((f, k), _)| (f.as_str(), k.as_slice()));
+        Self::Overlay { iter, current }
+    }
+
+    fn versions(versions: &'a BTreeMap<At, Version>, after: Option<&BranchDiffCursor>) -> Self {
+        let start = match after {
+            Some(c) => Bound::Excluded((c.family.clone(), c.key.clone(), u64::MAX)),
+            None => Bound::Unbounded,
+        };
+        let current = versions
+            .range((start, Bound::Unbounded))
+            .next()
+            .map(|((f, k, _), _)| (f.as_str(), k.as_slice()));
+        Self::Versions { versions, current }
+    }
+
+    fn current(&self) -> Option<DiffKeyRef<'a>> {
+        match self {
+            Self::Overlay { current, .. } | Self::Versions { current, .. } => *current,
+        }
+    }
+
+    fn advance(&mut self) {
+        match self {
+            Self::Overlay { iter, current } => {
+                *current = iter.next().map(|((f, k), _)| (f.as_str(), k.as_slice()));
+            }
+            Self::Versions { versions, current } => {
+                *current = current.and_then(|(fam, key)| {
+                    let after = (fam.to_owned(), key.to_vec(), u64::MAX);
+                    versions
+                        .range((Bound::Excluded(after), Bound::Unbounded))
+                        .next()
+                        .map(|((f, k, _), _)| (f.as_str(), k.as_slice()))
+                });
+            }
+        }
+    }
 }
 
 struct SimBranch {
@@ -495,16 +657,10 @@ impl State {
         let feed = self.feed.max(horizon.saturating_sub(1));
         self.horizon = horizon;
         self.feed = feed;
-        let mut target = self.compaction.target;
-        let mut completed = self.compaction.completed;
-        let mut cursor = self.compaction.cursor.clone();
-        if target.is_none() && completed < horizon {
-            target = Some(horizon);
-            cursor = None;
-        }
+        self.compaction.ensure_started(horizon);
         let mut visited = 0usize;
         let mut deleted = 0usize;
-        if let Some(cutoff) = target {
+        if let Some((cutoff, mut cursor)) = self.compaction.active() {
             while visited < TX_MAX {
                 in_time(until)?;
                 let Some((at, tombstone)) = self.next(cutoff, cursor.as_ref(), until)? else {
@@ -521,27 +677,18 @@ impl State {
                         .is_none();
                     is_latest_tombstone = obsolete;
                 }
-                if obsolete && !self.branches.main_children.is_empty() {
-                    let is_head_tombstone = is_latest_tombstone
-                        && self
-                            .version(family, key, self.head)
-                            .is_some_and(|(r, _)| r == *revision);
+                if obsolete && !is_latest_tombstone && !self.branches.main_children.is_empty() {
                     let mut pinned = false;
                     for &child_id in &self.branches.main_children {
                         in_time(until)?;
-                        if let Ok(child) = self.branches.get(child_id) {
-                            let pins_snapshot = *revision <= child.fork_rev
-                                && self
-                                    .version(family, key, child.fork_rev)
-                                    .is_some_and(|(r, _)| r == *revision);
-                            // Retain a post-fork head tombstone while a main child is live so
-                            // FailOnConflict produces the same write-write conflict before and
-                            // after compaction.
-                            let pins_conflict = is_head_tombstone && *revision > child.fork_rev;
-                            if pins_snapshot || pins_conflict {
-                                pinned = true;
-                                break;
-                            }
+                        let child = self.branches.get(child_id)?;
+                        if *revision <= child.fork_rev
+                            && self
+                                .version(family, key, child.fork_rev)
+                                .is_some_and(|(r, _)| r == *revision)
+                        {
+                            pinned = true;
+                            break;
                         }
                     }
                     if pinned {
@@ -560,20 +707,13 @@ impl State {
                     .ok_or_else(|| overflow("visited count"))?;
             }
             if self.next(cutoff, cursor.as_ref(), until)?.is_none() {
-                completed = cutoff;
-                target = if completed < horizon {
-                    Some(horizon)
-                } else {
-                    None
-                };
-                cursor = None;
+                self.compaction.finish_sweep(horizon);
+            } else {
+                self.compaction.set_cursor(cursor);
             }
         }
-        self.compaction = Compaction {
-            target,
-            completed,
-            cursor,
-        };
+        let completed = self.compaction.completed;
+        let target = self.compaction.target();
         Ok(CompactionProgress {
             head,
             horizon,
@@ -798,14 +938,16 @@ impl State {
         Ok(out)
     }
 
-    fn collect_chain_keys(
+    /// Collects the non-main branches in `branch_id`'s ancestor chain together with the `main`
+    /// snapshot revision that chain falls through to.
+    fn collect_chain_branches(
         &self,
         branch_id: BranchId,
-        after: Option<&BranchDiffCursor>,
-        keys: &mut BTreeSet<BranchKey>,
+        chain: &mut BTreeSet<BranchId>,
         until: Instant,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Rev, Refusal> {
         let mut cur = branch_id;
+        let mut main_rev = self.head;
         let mut steps = 0usize;
         let max_steps = usize::from(MAX_BRANCH_DEPTH).saturating_add(1);
         while cur != BranchId::MAIN {
@@ -817,17 +959,13 @@ impl State {
                 .checked_add(1)
                 .ok_or_else(|| overflow("branch chain"))?;
             let b = self.branches.get(cur)?;
-            let start = match after {
-                Some(c) => Bound::Excluded((c.family.clone(), c.key.clone())),
-                None => Bound::Unbounded,
-            };
-            for (k, _) in b.writes.range((start, Bound::Unbounded)) {
-                in_time(until)?;
-                keys.insert(k.clone());
+            chain.insert(cur);
+            if b.parent == BranchId::MAIN {
+                main_rev = b.fork_rev.min(self.head);
             }
             cur = b.parent;
         }
-        Ok(())
+        Ok(main_rev)
     }
 
     fn diff_branch(
@@ -839,6 +977,17 @@ impl State {
         until: Instant,
     ) -> Result<BranchDiffPage, Refusal> {
         self.expire_stale_branches()?;
+        self.diff_branch_resolved(branch_name, against, after, max_entries, until)
+    }
+
+    fn diff_branch_resolved(
+        &self,
+        branch_name: &BranchName,
+        against: Option<&BranchName>,
+        after: Option<&BranchDiffCursor>,
+        max_entries: usize,
+        until: Instant,
+    ) -> Result<BranchDiffPage, Refusal> {
         let branch_id = self.branches.resolve_id(branch_name)?;
         let mut out = Vec::new();
         match against {
@@ -888,24 +1037,51 @@ impl State {
                         more: false,
                     });
                 }
-                let mut candidates = BTreeSet::new();
-                let ver_start = match after {
-                    Some(c) => Bound::Excluded((c.family.clone(), c.key.clone(), u64::MAX)),
-                    None => Bound::Unbounded,
-                };
-                for ((fam, k, _), _) in self.versions.range((ver_start, Bound::Unbounded)) {
-                    in_time(until)?;
-                    candidates.insert((fam.clone(), k.clone()));
+                let mut chain_ids = BTreeSet::new();
+                let left_main_rev =
+                    self.collect_chain_branches(branch_id, &mut chain_ids, until)?;
+                let right_main_rev =
+                    self.collect_chain_branches(other_id, &mut chain_ids, until)?;
+                let mut sources: Vec<DiffSource<'_>> =
+                    Vec::with_capacity(chain_ids.len().saturating_add(1));
+                for id in chain_ids {
+                    let b = self.branches.get(id)?;
+                    sources.push(DiffSource::overlay(&b.writes, after));
                 }
-                self.collect_chain_keys(branch_id, after, &mut candidates, until)?;
-                self.collect_chain_keys(other_id, after, &mut candidates, until)?;
-                for (fam, k) in candidates {
+                if left_main_rev != right_main_rev {
+                    sources.push(DiffSource::versions(&self.versions, after));
+                }
+                let mut heap: BinaryHeap<Reverse<(DiffKeyRef<'_>, usize)>> =
+                    BinaryHeap::with_capacity(sources.len());
+                for (idx, src) in sources.iter().enumerate() {
+                    if let Some(k) = src.current() {
+                        heap.push(Reverse((k, idx)));
+                    }
+                }
+                while let Some(Reverse((min_key, src_idx))) = heap.pop() {
                     in_time(until)?;
+                    if let Some(src) = sources.get_mut(src_idx) {
+                        src.advance();
+                        if let Some(next_key) = src.current() {
+                            heap.push(Reverse((next_key, src_idx)));
+                        }
+                    }
+                    while heap.peek().is_some_and(|Reverse((k, _))| *k == min_key) {
+                        if let Some(Reverse((_, dup_idx))) = heap.pop()
+                            && let Some(src) = sources.get_mut(dup_idx)
+                        {
+                            src.advance();
+                            if let Some(next_key) = src.current() {
+                                heap.push(Reverse((next_key, dup_idx)));
+                            }
+                        }
+                    }
+                    let (fam, k) = min_key;
                     let left = self
-                        .branch_row(branch_id, &fam, &k, u64::MAX)?
+                        .branch_row(branch_id, fam, k, u64::MAX)?
                         .map(|r| r.value);
                     let right = self
-                        .branch_row(other_id, &fam, &k, u64::MAX)?
+                        .branch_row(other_id, fam, k, u64::MAX)?
                         .map(|r| r.value);
                     let kind = match (right.as_deref(), left.as_deref()) {
                         (None, Some(_)) => Some(BranchDiffKind::Added),
@@ -915,8 +1091,8 @@ impl State {
                     };
                     if let Some(kind) = kind {
                         out.push(BranchDiffEntry {
-                            family: fam,
-                            key: k,
+                            family: fam.to_owned(),
+                            key: k.to_vec(),
                             kind,
                         });
                         if out.len() > max_entries {
@@ -931,13 +1107,21 @@ impl State {
         Ok(BranchDiffPage { entries: out, more })
     }
 
-    fn max_child_fork_rev(&self, branch_id: BranchId, exclude: Option<BranchId>) -> Option<Rev> {
-        let b = self.branches.get(branch_id).ok()?;
-        b.children
-            .iter()
-            .filter(|cid| Some(**cid) != exclude)
-            .filter_map(|cid| self.branches.get(*cid).ok().map(|c| c.fork_rev))
-            .max()
+    fn max_child_fork_rev(
+        &self,
+        branch_id: BranchId,
+        exclude: Option<BranchId>,
+    ) -> Result<Option<Rev>, Refusal> {
+        let b = self.branches.get(branch_id)?;
+        let mut max_fork: Option<Rev> = None;
+        for &cid in &b.children {
+            if Some(cid) == exclude {
+                continue;
+            }
+            let child_fork = self.branches.get(cid)?.fork_rev;
+            max_fork = Some(max_fork.map_or(child_fork, |cur| cur.max(child_fork)));
+        }
+        Ok(max_fork)
     }
 
     /// Reclaims unpinned historical entries from `branch_id.writes` after a direct child is
@@ -949,10 +1133,11 @@ impl State {
         }
         let child_forks: Vec<Rev> = {
             let b = self.branches.get(branch_id)?;
-            b.children
-                .iter()
-                .filter_map(|cid| self.branches.get(*cid).ok().map(|c| c.fork_rev))
-                .collect()
+            let mut forks = Vec::with_capacity(b.children.len());
+            for &cid in &b.children {
+                forks.push(self.branches.get(cid)?.fork_rev);
+            }
+            forks
         };
         let b = self.branches.get_mut(branch_id)?;
         let mut freed = 0u64;
@@ -1042,7 +1227,7 @@ impl State {
                 }
             }
         }
-        let max_child_fork = self.max_child_fork_rev(branch_id, None);
+        let max_child_fork = self.max_child_fork_rev(branch_id, None)?;
         let (release_bytes, add_bytes, next_rev) = {
             let b = self.branches.get(branch_id)?;
             let next_rev = b.rev.checked_add(1).ok_or_else(|| overflow("branch rev"))?;
@@ -1105,18 +1290,6 @@ impl State {
         Ok((next_rev, false))
     }
 
-    fn main_written_after(&self, family: &str, key: &[u8], fork_rev: Rev) -> bool {
-        let Some(after) = fork_rev.checked_add(1) else {
-            return false;
-        };
-        if after > self.head {
-            return false;
-        }
-        let low = (family.to_owned(), key.to_vec(), after);
-        let high = (family.to_owned(), key.to_vec(), self.head);
-        self.versions.range(low..=high).next().is_some()
-    }
-
     fn release_leaf_branch(&mut self, branch_id: BranchId) -> Result<(), Refusal> {
         let slot_idx = usize::try_from(branch_id.slot()).map_err(|_| overflow("branch slot"))?;
         let branch = {
@@ -1139,16 +1312,8 @@ impl State {
         self.branches.by_name.remove(&branch.name);
         if branch.parent == BranchId::MAIN {
             self.branches.main_children.remove(&branch_id);
-            if self.horizon > 0 {
-                // Re-arm compaction up to `horizon` so versions previously pinned by this child
-                // are reclaimed on subsequent `compact_step` / `compact` calls.
-                self.compaction.target = Some(self.horizon);
-                self.compaction.cursor = None;
-                self.compaction.completed = self
-                    .compaction
-                    .completed
-                    .min(self.horizon.saturating_sub(1));
-            }
+            self.compaction
+                .on_main_child_released(branch.fork_rev, self.horizon);
         } else {
             self.branches
                 .get_mut(branch.parent)?
@@ -1209,22 +1374,13 @@ impl State {
         let mut conflicts = Vec::new();
         let mut conflict_keys = BTreeSet::new();
         for ((fam, k), branch_val) in &head_writes {
-            let parent_changed = if parent_id == BranchId::MAIN {
-                self.main_written_after(fam, k, fork_rev)
-            } else {
-                let p = self.branches.get(parent_id)?;
-                p.writes
-                    .get(&(fam.clone(), k.clone()))
-                    .and_then(|hist| hist.last())
-                    .is_some_and(|(r, _)| *r > fork_rev)
-            };
-            if parent_changed {
-                let base_value = self
-                    .branch_row(parent_id, fam, k, fork_rev)?
-                    .map(|r| r.value);
-                let target_value = self
-                    .branch_row(parent_id, fam, k, u64::MAX)?
-                    .map(|r| r.value);
+            let base_value = self
+                .branch_row(parent_id, fam, k, fork_rev)?
+                .map(|r| r.value);
+            let target_value = self
+                .branch_row(parent_id, fam, k, u64::MAX)?
+                .map(|r| r.value);
+            if base_value != target_value {
                 conflicts.push(MergeConflict {
                     family: fam.clone(),
                     key: k.clone(),
@@ -1278,7 +1434,7 @@ impl State {
             return Ok((MergeOutcome::Merged { rev, applied }, applied > 0));
         }
 
-        let remaining_parent_max_fork = self.max_child_fork_rev(parent_id, Some(branch_id));
+        let remaining_parent_max_fork = self.max_child_fork_rev(parent_id, Some(branch_id))?;
         let (parent_release, parent_add, next_parent_rev) = {
             let p = self.branches.get(parent_id)?;
             let next_rev = if applied == 0 {
@@ -1471,7 +1627,7 @@ impl State {
             .views
             .get(name)
             .ok_or_else(|| invalid("view", "does not exist"))?;
-        if since.generation != 0 && since.generation != view.generation {
+        if since != ViewCursor::START && since.generation != view.generation {
             return Err(invalid(
                 "view cursor",
                 "cursor belongs to a different view generation",
@@ -1482,9 +1638,6 @@ impl State {
                 asked: since.epoch,
                 head: view.latest_epoch,
             });
-        }
-        if since.epoch == 0 && since.seq > 0 {
-            return Err(invalid("view cursor", "nonzero seq at epoch 0"));
         }
         let start_epoch_pos = view.epochs.partition_point(|ep| ep.epoch < since.epoch);
         if since.epoch > 0 {
@@ -1775,11 +1928,6 @@ impl BranchStore for SimRecords {
         }
         Ok(rev)
     }
-
-    fn advance_branch_clock_ms(&self, delta_ms: u64, deadline: Instant) -> Result<u64, Refusal> {
-        in_time(deadline)?;
-        self.advance_clock_ms(delta_ms)
-    }
 }
 
 impl ReactiveViews for SimRecords {
@@ -1803,6 +1951,7 @@ impl ReactiveViews for SimRecords {
     ) -> Result<(Vec<ViewDeltaBatch>, ViewCursor), Refusal> {
         in_time(deadline)?;
         let name = ViewName::parse(view)?;
+        since.validate()?;
         let max_rows = limit(max_rows)?;
         self.state()?.read_view_deltas(&name, since, max_rows)
     }
@@ -1815,6 +1964,7 @@ impl ReactiveViews for SimRecords {
         deadline: Instant,
     ) -> Result<(Vec<ViewDeltaBatch>, ViewCursor), Refusal> {
         let name = ViewName::parse(view)?;
+        since.validate()?;
         let max_rows = limit(max_rows)?;
         let mut st = self.state()?;
         loop {
@@ -2165,13 +2315,22 @@ mod tests {
         );
     }
 
-    /// Item 10.1 (`CLAUDE.md §9`): the simulator passes the complete Branches conformance suite.
+    /// Item 10.1 (`CLAUDE.md §9`): the simulator passes the complete Branches conformance suite,
+    /// including `BRANCH-12` via its harness clock hook.
     #[test]
     fn the_simulator_passes_the_branches_suite() {
         let suite = crate::conformance::branches::cases();
         let report =
             crate::conformance::branches::run(&suite, || Ok(SimRecords::new(roomy())), HANG);
         assert_eq!(report.passed.len(), suite.len(), "{:?}", report.failed);
+
+        let clocked = SimRecords::new(roomy());
+        crate::conformance::branches::ttl_expiry(
+            &clocked,
+            |ms| clocked.advance_clock_ms(ms),
+            until(),
+        )
+        .unwrap();
     }
 
     /// Item 10.1 (`CLAUDE.md §2-§3`): branch count, overlay byte budget, and max depth are
@@ -2563,11 +2722,82 @@ mod tests {
         assert_eq!(sim.commit(tx(vec![put("k", "v3")]), until()).unwrap(), 3);
     }
 
-    /// `FailOnConflict` produces the exact same conflict outcome whether or not `main` compacted
-    /// between a post-fork write+delete and `merge_branch`.
+    /// Value-based `FailOnConflict` produces identical outcomes with or without compaction on
+    /// `main` for `Some(v) -> None`, `Some(v1) -> Some(v2)`, `None -> Some(v)`, and ABA cycles
+    /// (`None -> Some(v) -> None`, `Some(v1) -> Some(v2) -> Some(v1)`), and matches nested parents.
     #[test]
     fn fail_on_conflict_is_independent_of_main_compaction() {
-        let run_case = |do_compact: bool| -> MergeOutcome {
+        // Case 1: Some(v1) -> None on main (deleted + compacted) still conflicts.
+        let run_delete = |do_compact: bool| -> MergeOutcome {
+            let sim = SimRecords::new(roomy());
+            sim.commit(tx(vec![put("k", "v1"), put("j", "1")]), until())
+                .unwrap();
+            sim.create_branch("b", None, None, until()).unwrap();
+            sim.commit(
+                tx(vec![Write::Delete {
+                    family: "f".into(),
+                    key: b"k".to_vec(),
+                }]),
+                until(),
+            )
+            .unwrap();
+            let head = sim.commit(tx(vec![put("j", "2")]), until()).unwrap();
+            if do_compact {
+                sim.compact(head, until()).unwrap();
+            }
+            sim.branch_put("b", "f", b"k", b"bv", until()).unwrap();
+            sim.merge_branch("b", MergeStrategy::FailOnConflict, until())
+                .unwrap()
+        };
+        let del_no_compact = run_delete(false);
+        let del_compact = run_delete(true);
+        assert_eq!(del_no_compact, del_compact);
+        assert_eq!(
+            del_compact,
+            MergeOutcome::Conflicted {
+                conflicts: vec![MergeConflict {
+                    family: "f".into(),
+                    key: b"k".to_vec(),
+                    base_value: Some(b"v1".to_vec()),
+                    branch_value: Some(b"bv".to_vec()),
+                    target_value: None,
+                }],
+            }
+        );
+
+        // Case 2: Some(v1) -> Some(v2) on main (updated + compacted) still conflicts.
+        let run_update = |do_compact: bool| -> MergeOutcome {
+            let sim = SimRecords::new(roomy());
+            sim.commit(tx(vec![put("k", "v1")]), until()).unwrap();
+            sim.create_branch("b", None, None, until()).unwrap();
+            sim.commit(tx(vec![put("k", "mid")]), until()).unwrap();
+            let head = sim.commit(tx(vec![put("k", "v2")]), until()).unwrap();
+            if do_compact {
+                sim.compact(head, until()).unwrap();
+            }
+            sim.branch_put("b", "f", b"k", b"bv", until()).unwrap();
+            sim.merge_branch("b", MergeStrategy::FailOnConflict, until())
+                .unwrap()
+        };
+        let upd_no_compact = run_update(false);
+        let upd_compact = run_update(true);
+        assert_eq!(upd_no_compact, upd_compact);
+        assert_eq!(
+            upd_compact,
+            MergeOutcome::Conflicted {
+                conflicts: vec![MergeConflict {
+                    family: "f".into(),
+                    key: b"k".to_vec(),
+                    base_value: Some(b"v1".to_vec()),
+                    branch_value: Some(b"bv".to_vec()),
+                    target_value: Some(b"v2".to_vec()),
+                }],
+            }
+        );
+
+        // Case 3: ABA (None -> Some("a") -> None) restores the fork_rev value and merges cleanly
+        // identically with or without compaction.
+        let run_aba = |do_compact: bool| -> MergeOutcome {
             let sim = SimRecords::new(roomy());
             sim.commit(tx(vec![put("j", "1")]), until()).unwrap();
             sim.create_branch("b", None, None, until()).unwrap();
@@ -2588,51 +2818,51 @@ mod tests {
             sim.merge_branch("b", MergeStrategy::FailOnConflict, until())
                 .unwrap()
         };
-        let without_compact = run_case(false);
-        let with_compact = run_case(true);
-        assert_eq!(without_compact, with_compact);
+        let aba_no_compact = run_aba(false);
+        let aba_compact = run_aba(true);
+        assert_eq!(aba_no_compact, aba_compact);
         assert!(matches!(
-            with_compact,
-            MergeOutcome::Conflicted { ref conflicts } if conflicts.len() == 1 && conflicts[0].key == b"k"
+            aba_compact,
+            MergeOutcome::Merged { applied: 1, .. }
         ));
 
-        // Once the branch is dropped, the conflict-pinned head tombstone is reclaimed on compact.
-        let tight = SimRecords::new(SimLimits {
-            rows: 10,
-            versions: 3,
-        });
-        tight.commit(tx(vec![put("j", "1")]), until()).unwrap();
-        tight.create_branch("b", None, None, until()).unwrap();
-        tight.commit(tx(vec![put("k", "a")]), until()).unwrap();
-        tight
-            .commit(
-                tx(vec![Write::Delete {
+        // Case 4: Nested parent branch uses identical value-based conflict semantics.
+        let nested = SimRecords::new(roomy());
+        nested.commit(tx(vec![put("k", "m0")]), until()).unwrap();
+        nested.create_branch("p", None, None, until()).unwrap();
+        nested.branch_put("p", "f", b"a", b"v1", until()).unwrap();
+        nested.branch_put("p", "f", b"b", b"v1", until()).unwrap();
+        nested.create_branch("c", Some("p"), None, until()).unwrap();
+        // Parent deletes `a` (Some -> None: conflicts) and ABA-restores `b` (v1 -> v2 -> v1: clean).
+        nested.branch_delete("p", "f", b"a", until()).unwrap();
+        nested.branch_put("p", "f", b"b", b"v2", until()).unwrap();
+        nested.branch_put("p", "f", b"b", b"v1", until()).unwrap();
+        nested
+            .branch_put("c", "f", b"a", b"child_a", until())
+            .unwrap();
+        nested
+            .branch_put("c", "f", b"b", b"child_b", until())
+            .unwrap();
+        let nested_out = nested
+            .merge_branch("c", MergeStrategy::FailOnConflict, until())
+            .unwrap();
+        assert_eq!(
+            nested_out,
+            MergeOutcome::Conflicted {
+                conflicts: vec![MergeConflict {
                     family: "f".into(),
-                    key: b"k".to_vec(),
-                }]),
-                until(),
-            )
-            .unwrap();
-        // Compact deletes (k, rev 2) while pinning (j, rev 1) and tombstone (k, rev 3) -> 2 left.
-        let h3 = tight.head(until()).unwrap();
-        tight.compact(h3, until()).unwrap();
-        // Now update j at rev 4 (versions = 3: j@1, k@3 tombstone, j@4).
-        let h4 = tight.commit(tx(vec![put("j", "2")]), until()).unwrap();
-        tight.compact(h4, until()).unwrap();
-        assert!(matches!(
-            tight.commit(tx(vec![put("m", "1")]), until()),
-            Err(Refusal::Full { limit: 3 })
-        ));
-        // Dropping `b` unpins both j@1 and k@3 tombstone; compact leaves only j@4 (1 version).
-        tight.drop_branch("b", until()).unwrap();
-        tight.compact(h4, until()).unwrap();
-        tight
-            .commit(tx(vec![put("m", "1"), put("n", "2")]), until())
-            .unwrap();
+                    key: b"a".to_vec(),
+                    base_value: Some(b"v1".to_vec()),
+                    branch_value: Some(b"child_a".to_vec()),
+                    target_value: None,
+                }],
+            }
+        );
     }
 
-    /// A cursor from one view is rejected by another view (distinct monotonic generations), and
-    /// `BranchDiffCursor::new` validates family/key bounds.
+    /// A cursor from one view is rejected by another view (distinct monotonic generations),
+    /// `ViewCursor::new` refuses invalid generation/seq pairs, and `BranchDiffCursor::new`
+    /// validates family/key bounds.
     #[test]
     fn view_cursor_generation_isolates_views_and_diff_cursor_validates() {
         let sim = SimRecords::new(roomy());
@@ -2650,9 +2880,22 @@ mod tests {
             Err(Refusal::Invalid { .. })
         ));
         assert!(matches!(
-            sim.poll_view_deltas("v1", ViewCursor::with_generation(999, 0, 0), 8, until()),
+            sim.poll_view_deltas("v1", ViewCursor::new(999, 0, 0).unwrap(), 8, until()),
             Err(Refusal::Invalid { .. })
         ));
+        assert!(matches!(
+            ViewCursor::new(0, 0, 0),
+            Err(Refusal::Invalid { .. })
+        ));
+        assert!(matches!(
+            ViewCursor::new(0, 1, 1),
+            Err(Refusal::Invalid { .. })
+        ));
+        assert!(matches!(
+            ViewCursor::new(1, 0, 1),
+            Err(Refusal::Invalid { .. })
+        ));
+        assert!(ViewCursor::new(1, 0, 0).is_ok());
 
         assert!(BranchDiffCursor::new("good_fam", b"k".to_vec()).is_ok());
         assert!(matches!(
@@ -2663,5 +2906,273 @@ mod tests {
             BranchDiffCursor::new("good_fam", Vec::new()),
             Err(Refusal::Invalid { .. })
         ));
+    }
+
+    /// Compaction finishes reclaiming all obsolete versions even when direct `main` children are
+    /// created and dropped between every `compact_step` (both fresh churn at `head` and releasing
+    /// pre-existing pinning branches mid-sweep).
+    #[test]
+    fn compaction_completes_under_branch_churn() {
+        let sim = SimRecords::new(SimLimits {
+            rows: 10_000,
+            versions: 10_000,
+        });
+        for round in 0..2 {
+            for batch in 0..3 {
+                let writes = (0..1000)
+                    .map(|i| {
+                        put(
+                            &format!("k{:05}", batch * 1000 + i),
+                            if round == 0 { "old" } else { "new" },
+                        )
+                    })
+                    .collect();
+                sim.commit(tx(writes), until()).unwrap();
+            }
+        }
+        let head = sim.head(until()).unwrap();
+        let mut deleted = 0usize;
+        let mut last = None;
+        for step in 0..40 {
+            let p = sim.compact_step(head, until()).unwrap();
+            deleted += p.deleted;
+            last = Some((p.completed, p.horizon, p.more));
+            let name = format!("t{step}");
+            sim.create_branch(&name, None, None, until()).unwrap();
+            sim.drop_branch(&name, until()).unwrap();
+        }
+        assert_eq!(deleted, 3000);
+        assert_eq!(last, Some((head, head, false)));
+
+        // Pre-existing pinning branches dropped between steps must never restart the active cursor;
+        // once all pinning branches are released, the queued rescan reclaims all 3000 versions.
+        let pinned = SimRecords::new(SimLimits {
+            rows: 10_000,
+            versions: 10_000,
+        });
+        for batch in 0..3 {
+            let writes = (0..1000)
+                .map(|i| put(&format!("k{:05}", batch * 1000 + i), "old"))
+                .collect();
+            pinned.commit(tx(writes), until()).unwrap();
+        }
+        for i in 0..8 {
+            pinned
+                .create_branch(&format!("pin-{i}"), None, None, until())
+                .unwrap();
+        }
+        for batch in 0..3 {
+            let writes = (0..1000)
+                .map(|i| put(&format!("k{:05}", batch * 1000 + i), "new"))
+                .collect();
+            pinned.commit(tx(writes), until()).unwrap();
+        }
+        let phead = pinned.head(until()).unwrap();
+        let mut pdeleted = 0usize;
+        let mut plast = None;
+        for step in 0..40 {
+            let p = pinned.compact_step(phead, until()).unwrap();
+            pdeleted += p.deleted;
+            plast = Some((p.completed, p.horizon, p.more));
+            if step < 8 {
+                pinned.drop_branch(&format!("pin-{step}"), until()).unwrap();
+            }
+        }
+        assert_eq!(pdeleted, 3000);
+        assert_eq!(plast, Some((phead, phead, false)));
+    }
+
+    /// An idle direct child of `main` never pins post-fork tombstones on `main`, so continuous
+    /// insert+delete churn with compaction never hits `Refusal::Full`.
+    #[test]
+    fn idle_main_child_never_blocks_main_tombstone_reclamation() {
+        let sim = SimRecords::new(SimLimits {
+            rows: 64,
+            versions: 64,
+        });
+        sim.commit(tx(vec![put("anchor", "x")]), until()).unwrap();
+        sim.create_branch("idle", None, None, until()).unwrap();
+        for i in 0..500usize {
+            let key = format!("job-{i:04}");
+            sim.commit(tx(vec![put(&key, "payload")]), until())
+                .unwrap_or_else(|e| panic!("insert #{i} failed with idle branch: {e:?}"));
+            let h = sim
+                .commit(
+                    tx(vec![Write::Delete {
+                        family: "f".into(),
+                        key: key.into_bytes(),
+                    }]),
+                    until(),
+                )
+                .unwrap_or_else(|e| panic!("delete #{i} failed with idle branch: {e:?}"));
+            sim.compact(h, until()).unwrap();
+        }
+        assert_eq!(
+            sim.branch_get("idle", "f", b"anchor", until())
+                .unwrap()
+                .map(|r| r.value),
+            Some(b"x".to_vec())
+        );
+    }
+
+    /// Crafted `ViewCursor` values with `generation == 0` and nonzero `(epoch, seq)` are refused
+    /// `Refusal::Invalid` and cannot bypass view-generation isolation across drop+re-register.
+    #[test]
+    fn crafted_generation_zero_view_cursor_is_refused() {
+        let sim = SimRecords::new(roomy());
+        let row = |k: &str| ViewDeltaRow {
+            key: k.as_bytes().to_vec(),
+            values: Vec::new(),
+            weight: 1,
+        };
+        sim.register_view("v", until()).unwrap();
+        sim.publish_view_deltas("v", vec![row("old-1")], until())
+            .unwrap();
+        let (_, c) = sim
+            .poll_view_deltas("v", ViewCursor::START, 10, until())
+            .unwrap();
+        sim.drop_view("v", until()).unwrap();
+        sim.register_view("v", until()).unwrap();
+        sim.publish_view_deltas("v", vec![row("new-1")], until())
+            .unwrap();
+        sim.publish_view_deltas("v", vec![row("new-2")], until())
+            .unwrap();
+
+        let forged = ViewCursor {
+            generation: 0,
+            epoch: c.epoch,
+            seq: c.seq,
+        };
+        assert!(matches!(
+            sim.poll_view_deltas("v", forged, 10, until()),
+            Err(Refusal::Invalid { .. })
+        ));
+        assert!(matches!(
+            sim.wait_view_deltas("v", forged, 10, until()),
+            Err(Refusal::Invalid { .. })
+        ));
+        let forged_epoch = ViewCursor {
+            generation: 0,
+            epoch: 1,
+            seq: 0,
+        };
+        assert!(matches!(
+            sim.poll_view_deltas("v", forged_epoch, 10, until()),
+            Err(Refusal::Invalid { .. })
+        ));
+        let forged_seq = ViewCursor {
+            generation: 0,
+            epoch: 0,
+            seq: 1,
+        };
+        assert!(matches!(
+            sim.poll_view_deltas("v", forged_seq, 10, until()),
+            Err(Refusal::Invalid { .. })
+        ));
+    }
+
+    /// Lazy ordered `diff_branch(..., against: Some(_))` paginates identically to the full diff
+    /// across multi-version keys, same-rev siblings, different-rev branches, and nested chains.
+    #[test]
+    fn diff_branch_against_lazy_pagination_across_chains() {
+        let sim = SimRecords::new(SimLimits {
+            rows: 5_000,
+            versions: 5_000,
+        });
+        let put_f = |f: &str, k: &str, v: &str| Write::Put {
+            family: f.into(),
+            key: k.as_bytes().to_vec(),
+            value: v.as_bytes().to_vec(),
+        };
+        let del_f = |f: &str, k: &str| Write::Delete {
+            family: f.into(),
+            key: k.as_bytes().to_vec(),
+        };
+
+        // Seed multi-version keys across three families before forking.
+        for round in 0..3 {
+            let mut writes = Vec::new();
+            for fam in ["a", "b", "c"] {
+                for i in 0..5 {
+                    writes.push(put_f(fam, &format!("k{i}"), &format!("r{round}")));
+                }
+            }
+            sim.commit(tx(writes), until()).unwrap();
+        }
+        sim.create_branch("s1", None, None, until()).unwrap();
+        sim.create_branch("s2", None, None, until()).unwrap();
+        sim.branch_commit(
+            "s1",
+            tx(vec![
+                put_f("a", "k1", "s1"),
+                del_f("a", "k2"),
+                put_f("b", "only_s1", "1"),
+                put_f("c", "k4", "r2"), // net no-op
+            ]),
+            until(),
+        )
+        .unwrap();
+        sim.branch_commit(
+            "s2",
+            tx(vec![
+                put_f("a", "k1", "s1"), // matches s1 -> no diff
+                put_f("a", "k3", "s2"),
+                put_f("d", "only_s2", "2"),
+            ]),
+            until(),
+        )
+        .unwrap();
+        sim.create_branch("nested", Some("s1"), None, until())
+            .unwrap();
+        sim.branch_commit(
+            "nested",
+            tx(vec![put_f("a", "k0", "nested"), del_f("c", "k0")]),
+            until(),
+        )
+        .unwrap();
+        // Advance main after s1/s2 forked, then fork a later branch `late`.
+        sim.commit(
+            tx(vec![put_f("b", "k0", "main_new"), put_f("e", "z", "main")]),
+            until(),
+        )
+        .unwrap();
+        sim.create_branch("late", None, None, until()).unwrap();
+        sim.branch_put("late", "e", b"y", b"late", until()).unwrap();
+
+        for (lhs, rhs) in [
+            ("s1", "s2"),
+            ("nested", "s2"),
+            ("nested", "s1"),
+            ("nested", "main"),
+            ("s1", "late"),
+            ("main", "nested"),
+        ] {
+            let full = sim
+                .diff_branch(lhs, Some(rhs), None, 1000, until())
+                .unwrap();
+            assert!(!full.more);
+            for page_size in [1usize, 2, 3] {
+                let mut got = Vec::new();
+                let mut cur: Option<BranchDiffCursor> = None;
+                loop {
+                    let page = sim
+                        .diff_branch(lhs, Some(rhs), cur.as_ref(), page_size, until())
+                        .unwrap();
+                    assert!(page.entries.len() <= page_size);
+                    got.extend(page.entries.iter().cloned());
+                    match page.next_cursor() {
+                        Some(next) => cur = Some(next),
+                        None => {
+                            assert!(!page.more);
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(
+                    got, full.entries,
+                    "mismatch for {lhs} vs {rhs} page_size={page_size}"
+                );
+            }
+        }
     }
 }

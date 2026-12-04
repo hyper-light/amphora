@@ -311,9 +311,17 @@ fn v5_unknown_drop_ahead_and_timeout(
         format!("zero weight refused as {zero_weight:?}, not Invalid")
     })?;
 
+    let (_, live_cur) = fine(
+        "poll live generation",
+        v.poll_view_deltas("live", ViewCursor::START, 8, until),
+    )?;
+    let ahead_cur = fine(
+        "construct ahead cursor",
+        ViewCursor::new(live_cur.generation, 9, 0),
+    )?;
     let ahead = refused(
         "cursor ahead of latest epoch",
-        v.poll_view_deltas("live", ViewCursor::new(9, 0), 8, until),
+        v.poll_view_deltas("live", ahead_cur, 8, until),
     )?;
     ensure(
         matches!(ahead, Refusal::Ahead { asked: 9, head: 0 }),
@@ -406,6 +414,26 @@ fn v6_stale_generation_cursor_rejected(
     let sub_err = refused("subscription poll after re-register", sub.poll(100, until))?;
     ensure(matches!(sub_err, Refusal::Invalid { .. }), || {
         format!("stale subscription poll refused as {sub_err:?}, not Invalid")
+    })?;
+
+    let forged_zero_gen = ViewCursor {
+        generation: 0,
+        epoch: stale_cursor.epoch,
+        seq: stale_cursor.seq,
+    };
+    let forged_poll = refused(
+        "poll with generation-0 non-start cursor",
+        v.poll_view_deltas("v", forged_zero_gen, 100, until),
+    )?;
+    ensure(matches!(forged_poll, Refusal::Invalid { .. }), || {
+        format!("generation-0 non-start poll refused as {forged_poll:?}, not Invalid")
+    })?;
+    let forged_wait = refused(
+        "wait with generation-0 non-start cursor",
+        v.wait_view_deltas("v", forged_zero_gen, 100, until),
+    )?;
+    ensure(matches!(forged_wait, Refusal::Invalid { .. }), || {
+        format!("generation-0 non-start wait refused as {forged_wait:?}, not Invalid")
     })?;
 
     let (fresh_batches, fresh_cursor) = fine(

@@ -4,9 +4,9 @@
 //! descriptor with an empty overlay (`0` bytes of base data copied), reads fall through an
 //! iterative ancestor chain bounded by [`MAX_BRANCH_DEPTH`] (zero runtime recursion,
 //! `CLAUDE.md §11`), optional `ttl_ms` leases expire deterministically once
-//! `now_ms >= created_at_ms.saturating_add(ttl_ms)`, and merges check write-write conflicts
-//! against the parent's post-fork writes returning either an atomic commit revision or exact
-//! three-way conflict witnesses.
+//! `now_ms >= created_at_ms.saturating_add(ttl_ms)`, and merges detect value-based conflicts
+//! comparing `parent @ fork_rev` against `parent @ head` for branch-modified keys, returning
+//! either an atomic commit revision or exact three-way conflict witnesses.
 
 use std::fmt;
 use std::time::Instant;
@@ -255,12 +255,18 @@ impl BranchDiffPage {
 
 /// Conflict-handling policy for [`Branches::merge_branch`].
 ///
-/// Write-write conflict detection checks whether the parent branch committed any write or delete
-/// to a branch-modified key strictly after `fork_rev`, independent of whether the parent has
-/// compacted intermediate versions.
+/// Conflict detection is value-based and compaction-independent: for every key modified on the
+/// source branch, a conflict exists iff the parent's current value (`parent @ head`) differs from
+/// its value at the fork snapshot (`parent @ fork_rev`). Because both `parent @ fork_rev` (pinned
+/// by the live branch) and `parent @ head` remain readable regardless of compaction, compaction
+/// never changes merge outcomes and an idle branch never pins post-fork tombstones on `"main"`.
+/// An ABA cycle (`A -> B -> A`, including `None -> Some(v) -> None`) on the parent that restores
+/// the exact `fork_rev` value does not conflict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MergeStrategy {
-    /// Abort the merge without mutating either branch and return exact conflict witnesses.
+    /// Abort the merge without mutating either branch and return exact three-way conflict
+    /// witnesses for every branch-modified key whose value on the parent differs between
+    /// `parent @ fork_rev` and `parent @ head`.
     FailOnConflict,
     /// Overwrite conflicting target keys with the source branch's values.
     PreferBranch,
@@ -269,8 +275,8 @@ pub enum MergeStrategy {
     PreferTarget,
 }
 
-/// Three-way conflict witness for one key written concurrently on both branch and parent since
-/// `fork_rev`.
+/// Three-way conflict witness for one branch-modified key whose value on the parent changed
+/// between `parent @ fork_rev` and `parent @ head`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeConflict {
     pub family: String,
@@ -364,10 +370,6 @@ pub trait BranchStore: Branches {
 
     /// Commits a conditional record transaction scoped strictly to `branch`.
     fn branch_commit(&self, branch: &str, tx: Tx, deadline: Instant) -> Result<Rev, Refusal>;
-
-    /// Advances the store's deterministic branch-lease clock by `delta_ms` milliseconds, reaping
-    /// expired branches and returning the new clock value (`event-driven`).
-    fn advance_branch_clock_ms(&self, delta_ms: u64, deadline: Instant) -> Result<u64, Refusal>;
 
     /// Convenience helper putting one `(family, key, value)` on `branch`.
     fn branch_put(

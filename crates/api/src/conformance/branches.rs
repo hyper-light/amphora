@@ -1,7 +1,9 @@
 //! Speculative branching conformance suite (`CLAUDE.md §9`).
 //!
 //! Every [`BranchStore`] implementation — both [`crate::sim::SimRecords`] and live database
-//! adapters — passes every case in [`cases`].
+//! adapters — passes every case in [`cases`]. Harnesses with deterministic clock control also run
+//! [`ttl_expiry`] (`BRANCH-12`) without exposing clock mutation on the product [`BranchStore`]
+//! trait.
 
 use std::time::{Duration, Instant};
 
@@ -825,7 +827,18 @@ fn b11_diff_pagination_past_scan_max(s: &dyn BranchStore, until: Instant) -> Res
     Ok(())
 }
 
-fn b12_ttl_expiry_and_reclamation(s: &dyn BranchStore, until: Instant) -> Result<(), Failure> {
+/// Verifies `BRANCH-12`: `ttl_ms` expires branches and descendants once
+/// `now_ms >= created_at_ms + ttl_ms`, omitting them from `list_branches`, refusing every
+/// operation `Invalid`, and freeing their names and overlay slots for reuse.
+///
+/// The test harness supplies `advance_clock_ms` (for example
+/// [`crate::sim::SimRecords::advance_clock_ms`]) so production [`BranchStore`] backends never
+/// expose a store-wide lease-clock mutator on the product trait.
+pub fn ttl_expiry(
+    s: &dyn BranchStore,
+    mut advance_clock_ms: impl FnMut(u64) -> Result<u64, Refusal>,
+    until: Instant,
+) -> Result<(), Failure> {
     fine(
         "create short",
         s.create_branch("short", None, Some(50), until),
@@ -855,8 +868,7 @@ fn b12_ttl_expiry_and_reclamation(s: &dyn BranchStore, until: Instant) -> Result
         s.branch_put("child_dep", F, b"c", b"nested", until),
     )?;
 
-    // Just before parent_exp expires (19 < 20): all branches remain live.
-    fine("advance 19ms", s.advance_branch_clock_ms(19, until))?;
+    fine("advance 19ms", advance_clock_ms(19))?;
     let listed19 = fine("list at 19ms", s.list_branches(until))?;
     ensure(
         listed19.iter().any(|b| b.name == "parent_exp")
@@ -865,8 +877,7 @@ fn b12_ttl_expiry_and_reclamation(s: &dyn BranchStore, until: Instant) -> Result
         || "branches expired early before ttl_ms".to_owned(),
     )?;
 
-    // At 20ms: parent_exp and its descendant child_dep both expire; short (50ms) stays live.
-    fine("advance 1ms to 20ms", s.advance_branch_clock_ms(1, until))?;
+    fine("advance 1ms to 20ms", advance_clock_ms(1))?;
     let listed20 = fine("list at 20ms", s.list_branches(until))?;
     ensure(
         !listed20.iter().any(|b| b.name == "parent_exp")
@@ -884,16 +895,14 @@ fn b12_ttl_expiry_and_reclamation(s: &dyn BranchStore, until: Instant) -> Result
         format!("orphaned child get refused as {child_get:?}, not Invalid")
     })?;
 
-    // At 49ms: short is still live.
-    fine("advance 29ms to 49ms", s.advance_branch_clock_ms(29, until))?;
+    fine("advance 29ms to 49ms", advance_clock_ms(29))?;
     same(
         "short readable at 49ms",
         val(s, "short", b"k", until)?,
         Some(b"payload".to_vec()),
     )?;
 
-    // At 50ms: short expires; omitted from list and refused on every operation.
-    fine("advance 1ms to 50ms", s.advance_branch_clock_ms(1, until))?;
+    fine("advance 1ms to 50ms", advance_clock_ms(1))?;
     let listed50 = fine("list at 50ms", s.list_branches(until))?;
     let names50: Vec<&str> = listed50.iter().map(|b| b.name.as_str()).collect();
     same(
@@ -944,7 +953,6 @@ fn b12_ttl_expiry_and_reclamation(s: &dyn BranchStore, until: Instant) -> Result
         })?;
     }
 
-    // Reaped name and overlay slot can be reused cleanly.
     let recreated = fine(
         "recreate short after expiry",
         s.create_branch("short", None, None, until),
@@ -952,7 +960,8 @@ fn b12_ttl_expiry_and_reclamation(s: &dyn BranchStore, until: Instant) -> Result
     same("recreated overlay_bytes", recreated.overlay_bytes, 0)
 }
 
-/// Complete reusable conformance suite for [`crate::branch::Branches`] / [`BranchStore`].
+/// Complete reusable clock-independent conformance suite for [`crate::branch::Branches`] /
+/// [`BranchStore`] (`BRANCH-1`..`BRANCH-11`). See [`ttl_expiry`] for `BRANCH-12`.
 pub fn cases() -> Vec<BranchCase> {
     vec![
         BranchCase {
@@ -1009,11 +1018,6 @@ pub fn cases() -> Vec<BranchCase> {
             id: "BRANCH-11",
             says: "diff_branch paginates cleanly past SCAN_MAX differences across families with accurate more flag and zero drops",
             check: b11_diff_pagination_past_scan_max,
-        },
-        BranchCase {
-            id: "BRANCH-12",
-            says: "ttl_ms expires branches and descendants once now_ms >= created_at_ms + ttl_ms, omitting them from list_branches and refusing operations Invalid",
-            check: b12_ttl_expiry_and_reclamation,
         },
     ]
 }

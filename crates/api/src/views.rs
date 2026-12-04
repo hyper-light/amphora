@@ -206,10 +206,11 @@ impl ViewDeltaBatch {
 ///
 /// Every view registration receives a monotonically increasing `generation >= 1`.
 /// [`ViewCursor::START`] / [`ViewCursor::start()`] (`generation: 0, epoch: 0, seq: 0`) begins
-/// before the first emitted delta of the view's current incarnation. Every cursor returned by
+/// before the first emitted delta of the view's current incarnation. Any other cursor with
+/// `generation == 0` is invalid and refused with [`Refusal::Invalid`]. Every cursor returned by
 /// [`ReactiveViews::poll_view_deltas`] or [`ReactiveViews::wait_view_deltas`] carries the active
-/// view's `generation`; presenting a cursor with a nonzero `generation` that does not match the
-/// currently registered view is refused with [`Refusal::Invalid`].
+/// view's `generation`; presenting a cursor whose `generation` does not match the currently
+/// registered view is refused with [`Refusal::Invalid`].
 ///
 /// Within an epoch `e`, rows are numbered `1..=rows_in_epoch`, so cursor `(g, e, k)` records that
 /// the consumer has processed all epochs `< e` and the first `k` rows of epoch `e` for view
@@ -237,24 +238,40 @@ impl ViewCursor {
         Self::START
     }
 
-    /// Constructs a cursor for `(epoch, seq)` unbound to a specific generation (`generation = 0`).
-    #[must_use]
-    pub const fn new(epoch: u64, seq: u64) -> Self {
-        Self {
-            generation: 0,
-            epoch,
-            seq,
+    /// Constructs a boundary-validated cursor bound to a specific nonzero view `generation`,
+    /// `epoch`, and `seq`.
+    ///
+    /// Refuses `generation == 0` (use [`ViewCursor::START`] to start from the beginning of the
+    /// active incarnation) and nonzero `seq` at `epoch == 0`.
+    pub fn new(generation: u64, epoch: u64, seq: u64) -> Result<Self, Refusal> {
+        if generation == 0 {
+            return Err(invalid(
+                "view cursor",
+                "generation must be nonzero; use ViewCursor::START",
+            ));
         }
-    }
-
-    /// Constructs a cursor bound to a specific view `generation`, `epoch`, and `seq`.
-    #[must_use]
-    pub const fn with_generation(generation: u64, epoch: u64, seq: u64) -> Self {
-        Self {
+        let cursor = Self {
             generation,
             epoch,
             seq,
+        };
+        cursor.validate()?;
+        Ok(cursor)
+    }
+
+    /// Validates cursor invariants at the API boundary: `generation == 0` is only valid for
+    /// [`ViewCursor::START`] (`epoch == 0 && seq == 0`), and `epoch == 0` requires `seq == 0`.
+    pub fn validate(&self) -> Result<(), Refusal> {
+        if self.generation == 0 && (self.epoch != 0 || self.seq != 0) {
+            return Err(invalid(
+                "view cursor",
+                "generation 0 is only valid for ViewCursor::START",
+            ));
         }
+        if self.epoch == 0 && self.seq > 0 {
+            return Err(invalid("view cursor", "nonzero seq at epoch 0"));
+        }
+        Ok(())
     }
 }
 
@@ -268,8 +285,8 @@ pub trait ReactiveViews: Send + Sync {
     /// [`ViewDeltaBatch`]es and the updated monotonic [`ViewCursor`] stamped with the active
     /// view's `generation`.
     ///
-    /// Refuses cursors whose nonzero `generation` does not match the currently registered view
-    /// (`Refusal::Invalid`).
+    /// Refuses malformed cursors (including any non-start `generation == 0` cursor) and cursors
+    /// whose `generation` does not match the currently registered view (`Refusal::Invalid`).
     fn poll_view_deltas(
         &self,
         view: &str,
