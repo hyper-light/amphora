@@ -1623,3 +1623,47 @@ fn last_hlc_survives_a_power_cut_and_a_reconfiguration() {
         "the chain's floor fell back to its empty next loglet's"
     );
 }
+
+/// S3.4.2 (w2-seams-gemini #4): do call `KeyPartitionedMaterializer::materialize` with an empty
+/// `records` slice after advancing `applied` past `LogPos(0)` (and on a materializer constructed
+/// at a non-zero `applied`); expect the returned `Materialized::pos` to stay at `self.applied`,
+/// never regressing to `LogPos(0)`.
+#[test]
+fn s3_4_2_i_materialize_with_empty_records_preserves_applied_position() {
+    let records = records_of(&[
+        ace1(&[EnvelopeOp::Put {
+            tree: 3,
+            key: &key(1),
+            value: b"v1",
+        }]),
+        ace1(&[EnvelopeOp::Put {
+            tree: 3,
+            key: &key(2),
+            value: b"v2",
+        }]),
+        ace1(&[EnvelopeOp::Put {
+            tree: 3,
+            key: &key(3),
+            value: b"v3",
+        }]),
+    ]);
+    let trees = Trees::default();
+    let overlay = LogTailOverlay::new(1 << 20);
+    let log = QuorumMock::default();
+    let mut m = KeyPartitionedMaterializer::new(2, LogPos(0)).unwrap();
+    let advanced = m
+        .materialize(&records, &trees, &[], &overlay, &log)
+        .unwrap();
+    assert_eq!((advanced.pos, advanced.commit_ts), (LogPos(3), 3));
+
+    let empty = m.materialize(&[], &trees, &[], &overlay, &log).unwrap();
+    assert_eq!(empty.pos, LogPos(3));
+    assert_eq!(empty.commit_ts, 3);
+
+    let mut resumed = KeyPartitionedMaterializer::new(2, LogPos(5)).unwrap();
+    let empty_resumed = resumed
+        .materialize(&[], &trees, &[], &overlay, &log)
+        .unwrap();
+    assert_eq!(empty_resumed.pos, LogPos(5));
+    assert_eq!(empty_resumed.commit_ts, 3);
+}

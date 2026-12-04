@@ -950,6 +950,26 @@ impl HyperRaftLoglet {
         LogPos(self.tail.materialized.load(Ordering::Acquire))
     }
 
+    /// The timestamp of the kept durable record at `pos`, if the tail still holds it.
+    fn hlc_at(&self, pos: LogPos) -> Result<Option<u64>> {
+        let st = self.tail.lock()?;
+        let Some(front) = st.records.front() else {
+            return Ok(None);
+        };
+        let Some(offset) = pos
+            .0
+            .checked_sub(front.pos.0)
+            .and_then(|d| usize::try_from(d).ok())
+        else {
+            return Ok(None);
+        };
+        Ok(st
+            .records
+            .get(offset)
+            .filter(|r| r.pos == pos)
+            .map(|r| r.hlc_ts))
+    }
+
     /// Waits until the member applied past `after`, waking on its apply; [`LimboError::Busy`]
     /// at `deadline`, [`LimboError::ReadOnly`] once the member stopped.
     pub fn wait_durable_past(&self, after: LogPos, deadline: Instant) -> Result<LogPos> {
@@ -1138,9 +1158,10 @@ impl VirtualLog for HyperRaftLoglet {
 }
 
 /// A commit the group made durable: its position and timestamp, and whether this member's
-/// overlay indexed it before the writer's deadline. Unindexed, a read at `hlc` on this member
-/// may miss it until [`CommitPipeline::index_through`] reaches `pos`, which the next writer's
-/// commit or the next [`CommitPipeline::materialize`] that finds room does.
+/// overlay indexed it before the writer's deadline. Unindexed, [`CommitPipeline::get_as_of`] at
+/// or past `hlc` refuses [`LimboError::Busy`] until [`CommitPipeline::index_through`] reaches
+/// `pos`, which the next writer's commit or the next [`CommitPipeline::materialize`] that finds
+/// room does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Committed {
     pub pos: LogPos,
@@ -1161,6 +1182,9 @@ pub struct CommitPipeline {
     /// Read without a lock, so an indexer parked for overlay room never holds back the
     /// materializer that frees it.
     indexed: AtomicU64,
+    /// The timestamp of `indexed`, stored before `indexed` advances so readers at or below it
+    /// never wait on unindexed commits.
+    indexed_hlc: AtomicU64,
     /// Whether a caller is indexing: one at a time, in commit order; the others wait on
     /// `indexer_done`, each until its own deadline.
     indexing: Mutex<bool>,
@@ -1193,6 +1217,7 @@ impl CommitPipeline {
             clock: HlcClock::new(),
             order: Mutex::new(()),
             indexed: AtomicU64::new(0),
+            indexed_hlc: AtomicU64::new(0),
             indexing: Mutex::new(false),
             indexer_done: Condvar::new(),
         }
@@ -1322,6 +1347,7 @@ impl CommitPipeline {
                 )?;
                 self.clock.observe(at.physical_us(), at)?;
                 done = record.pos.0;
+                self.indexed_hlc.store(record.hlc_ts, Ordering::Release);
                 self.indexed.store(done, Ordering::Release);
             }
         }
@@ -1352,8 +1378,19 @@ impl CommitPipeline {
         }
     }
 
-    /// The overlay's newest version of `key` at or before `snap_ts`.
+    /// The overlay's newest version of `key` at or before `snap_ts`; refused [`LimboError::Busy`]
+    /// when a durable commit at or before `snap_ts` has not yet been indexed into the overlay.
     pub fn get_as_of(&self, tree: u64, key: &[u8], snap_ts: u64) -> Result<OverlayHit> {
+        let indexed = self.indexed.load(Ordering::Acquire);
+        let indexed_hlc = self.indexed_hlc.load(Ordering::Acquire);
+        let durable = self.loglet.durable_pos().0;
+        if durable > indexed && snap_ts > indexed_hlc {
+            let next = indexed.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            match self.loglet.hlc_at(LogPos(next))? {
+                Some(next_hlc) if snap_ts < next_hlc => {}
+                _ => return Err(LimboError::Busy),
+            }
+        }
         self.overlay.get_as_of(tree, key, snap_ts)
     }
 
@@ -1361,22 +1398,30 @@ impl CommitPipeline {
     /// is indexing, then hands every indexed record the materializer has not applied, in commit
     /// order and as the log holds it, to `materializer`: the overlay drops what it applied and
     /// the loglet's compaction fence rises over it. What it did not apply is handed again by the
-    /// next call.
+    /// next call. Returns [`LimboError::MemoryBudget`] if indexing could not fit the next record
+    /// and nothing was materialized to free room.
     pub fn materialize(
         &self,
         materializer: &mut KeyPartitionedMaterializer,
         target: &dyn MaterializeTarget,
         sinks: &[&dyn DownstreamSink],
     ) -> Result<Option<Materialized>> {
+        let mut index_budget_err = None;
         match self.index_through(self.loglet.durable_pos(), Instant::now()) {
             // Another caller is indexing, or the overlay is full until this call frees room.
-            Ok(_) | Err(LimboError::Busy) | Err(LimboError::MemoryBudget(_)) => {}
+            Ok(_) | Err(LimboError::Busy) => {}
+            Err(LimboError::MemoryBudget(e)) => {
+                index_budget_err = Some(LimboError::MemoryBudget(e));
+            }
             Err(e) => return Err(e),
         }
         let through = self.indexed()?;
         let mut records = self.loglet.read_durable(materializer.applied())?;
         records.retain(|r| r.pos <= through);
         if records.is_empty() {
+            if let Some(err) = index_budget_err {
+                return Err(err);
+            }
             return Ok(None);
         }
         materializer
@@ -1613,5 +1658,81 @@ mod tests {
             Err(LimboError::Busy)
         ));
         assert_eq!(batch.visibility(), BatchVisibility::InFlight);
+    }
+
+    /// CC-3.4 (w2-v34-claude #1): do settle a durable commit whose indexing misses its deadline
+    /// (`Committed::indexed == false`) because an earlier commit fills the overlay; expect
+    /// `get_as_of` at the first commit's HLC to succeed and at the unindexed second commit's HLC
+    /// to refuse `LimboError::Busy`.
+    #[test]
+    fn get_as_of_refuses_busy_after_unindexed_committed_settle() {
+        let tail = leading_tail(1);
+        let env1 = envelope(1);
+        let env2 = envelope(2);
+        let charge = LogTailOverlay::charge_for(&env1).unwrap();
+        let pipe = CommitPipeline::new(
+            HyperRaftLoglet {
+                tail: Arc::clone(&tail),
+            },
+            charge,
+        );
+        let (ticket1, hlc1) = pipe.append_stamped(&env1, 1_000).unwrap();
+        let data1 = frame(KIND_ENTRY, 1, hlc1, &env1).unwrap();
+        let context = 1u64.to_le_bytes();
+        tail.commit(&EntryRef {
+            index: 1,
+            term: 1,
+            kind: EntryType::EntryNormal,
+            context: &context,
+            data: &data1,
+        })
+        .unwrap();
+        let batch1 = CommitBatchHeader::new();
+        let c1 = pipe
+            .settle(
+                ticket1,
+                hlc1,
+                Instant::now() + Duration::from_secs(60),
+                &batch1,
+            )
+            .unwrap();
+        assert_eq!(
+            c1,
+            Committed {
+                pos: LogPos(1),
+                hlc: hlc1,
+                indexed: true,
+            }
+        );
+
+        let (ticket2, hlc2) = pipe.append_stamped(&env2, 2_000).unwrap();
+        let data2 = frame(KIND_ENTRY, 2, hlc2, &env2).unwrap();
+        tail.commit(&EntryRef {
+            index: 2,
+            term: 1,
+            kind: EntryType::EntryNormal,
+            context: &context,
+            data: &data2,
+        })
+        .unwrap();
+        let batch2 = CommitBatchHeader::new();
+        let c2 = pipe.settle(ticket2, hlc2, Instant::now(), &batch2).unwrap();
+        assert_eq!(
+            c2,
+            Committed {
+                pos: LogPos(2),
+                hlc: hlc2,
+                indexed: false,
+            }
+        );
+        assert_eq!(batch2.visibility(), BatchVisibility::Committed(hlc2));
+        assert_eq!(
+            pipe.get_as_of(1, b"k", hlc1).unwrap(),
+            OverlayHit::Put(b"v".to_vec())
+        );
+        assert!(matches!(
+            pipe.get_as_of(1, b"k", hlc2),
+            Err(LimboError::Busy)
+        ));
     }
 }

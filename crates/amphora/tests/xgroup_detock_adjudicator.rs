@@ -214,9 +214,10 @@ fn ac_t1_11_3_a_piece_sent_again_after_its_batch_closed_is_refused_and_the_log_a
     assert_eq!(replica.pending(), 1, "only transaction 7, waiting on log B");
 }
 
-/// AC-T1.11.3 (the log's memory of what it logged is bounded): a log holding 1 piece back
-/// knows again only the last piece it logged. Expect a re-send of the latest refused, and the
-/// one before it, forgotten, taken.
+/// AC-T1.11.3 (the log's memory of what it logged is bounded, never re-accepting evicted keys):
+/// a log holding 1 piece back remembers the latest `limit` logged keys above an evicted floor.
+/// Expect a re-send of the latest refused `DuplicatePiece`, a re-send of the evicted key refused
+/// fail-closed `StalePiece` (never logged twice), and a newer piece above the floor accepted.
 #[test]
 fn ac_t1_11_3_a_regional_log_knows_again_only_its_last_limit_pieces() {
     let a = region(0);
@@ -241,8 +242,283 @@ fn ac_t1_11_3_a_regional_log_knows_again_only_its_last_limit_pieces() {
             txn: single_home(1, 1, a),
             keys: vec![1].into(),
         }),
+        Err(DetockError::StalePiece {
+            txn: 1,
+            log: 0,
+            floor: single_home(1, 1, a).tie_key(),
+        })
+    );
+    assert_eq!(
+        log.receive(Piece {
+            txn: single_home(3, 3, a),
+            keys: vec![3].into(),
+        }),
         Ok(())
     );
+    log.close(3);
+    assert_eq!(
+        log.receive(Piece {
+            txn: single_home(3, 3, a),
+            keys: vec![3].into(),
+        }),
+        Err(DetockError::DuplicatePiece { txn: 3, log: 0 })
+    );
+    assert_eq!(
+        log.receive(Piece {
+            txn: single_home(2, 2, a),
+            keys: vec![2].into(),
+        }),
+        Err(DetockError::StalePiece {
+            txn: 2,
+            log: 0,
+            floor: single_home(2, 2, a).tie_key(),
+        })
+    );
+}
+
+/// AC-T1.11.3 (w2-v34 P2): do run single-home txn 1, log `limit` (=1) other piece, then re-send
+/// txn 1's piece. Expect txn 1 refused `StalePiece` and executed exactly once at the replica.
+#[test]
+fn ac_t1_11_3_resend_past_limit_window_never_executes_single_home_txn_twice() {
+    let a = region(0);
+    let mut log = RegionalLog::new(a, 1);
+    let mut replica = DetockReplica::new(1, replica_limits()).unwrap();
+    let mut out = Vec::new();
+    let mut executed_1 = 0usize;
+    let t1 = single_home(1, 1, a);
+    log.receive(Piece {
+        txn: t1,
+        keys: vec![10].into(),
+    })
+    .unwrap();
+    assert_eq!(replica.deliver(log.close(1)), Ok(Delivery::Applied));
+    replica.run_ready(&mut out).unwrap();
+    executed_1 += out.iter().filter(|r| r.meta.id == 1).count();
+    log.receive(Piece {
+        txn: single_home(2, 2, a),
+        keys: vec![20].into(),
+    })
+    .unwrap();
+    assert_eq!(replica.deliver(log.close(2)), Ok(Delivery::Applied));
+    replica.run_ready(&mut out).unwrap();
+    let resend = log.receive(Piece {
+        txn: t1,
+        keys: vec![10].into(),
+    });
+    assert_eq!(
+        resend,
+        Err(DetockError::StalePiece {
+            txn: 1,
+            log: 0,
+            floor: t1.tie_key(),
+        })
+    );
+    assert_eq!(
+        replica.deliver(log.close(3)),
+        Ok(Delivery::Applied),
+        "an empty batch after the refused re-send applies cleanly"
+    );
+    replica.run_ready(&mut out).unwrap();
+    executed_1 += out.iter().filter(|r| r.meta.id == 1).count();
+    assert_eq!(
+        executed_1, 1,
+        "txn 1 executed {executed_1} times: a re-sent piece ran it again"
+    );
+}
+
+/// AC-T1.11.3 (w2-v34 P2): do log multi-home txn 7 (homes a, b; b's piece not yet arrived), log
+/// 1 other piece past `limit` (=1), re-send txn 7's piece to log a, then log single-home txn 9.
+/// Expect the re-send refused `StalePiece`, the log to keep applying, and txn 9 to run.
+#[test]
+fn ac_t1_11_3_resend_past_limit_window_of_pending_multi_home_txn_never_wedges_log() {
+    let (a, b) = (region(0), region(1));
+    let t7 = TxnMeta {
+        id: 7,
+        origin: a,
+        opportunistic_ts: 5,
+        homes: RegionSet::of(&[a, b]),
+    };
+    let mut log = RegionalLog::new(a, 1);
+    let mut replica = DetockReplica::new(2, replica_limits()).unwrap();
+    let mut out = Vec::new();
+    log.receive(Piece {
+        txn: t7,
+        keys: vec![1].into(),
+    })
+    .unwrap();
+    let b0 = log.close(5);
+    log.receive(Piece {
+        txn: single_home(8, 6, a),
+        keys: vec![2].into(),
+    })
+    .unwrap();
+    let b1 = log.close(6);
+    let resend = log.receive(Piece {
+        txn: t7,
+        keys: vec![1].into(),
+    });
+    assert_eq!(
+        resend,
+        Err(DetockError::StalePiece {
+            txn: 7,
+            log: 0,
+            floor: t7.tie_key(),
+        })
+    );
+    let b2 = log.close(7);
+    log.receive(Piece {
+        txn: single_home(9, 8, a),
+        keys: vec![3].into(),
+    })
+    .unwrap();
+    let b3 = log.close(8);
+    assert_eq!(replica.deliver(b0), Ok(Delivery::Applied));
+    assert_eq!(replica.deliver(b1), Ok(Delivery::Applied));
+    assert_eq!(replica.deliver(b2.clone()), Ok(Delivery::Applied));
+    assert_eq!(replica.deliver(b2), Ok(Delivery::Duplicate));
+    assert_eq!(replica.deliver(b3), Ok(Delivery::Applied));
+    let mut ran9 = false;
+    for _ in 0..3 {
+        replica.run_ready(&mut out).unwrap();
+        ran9 |= out.iter().any(|r| r.meta.id == 9);
+    }
+    assert!(ran9, "log a wedged: txn 9 never ran");
+    assert_eq!(replica.pending(), 1, "only txn 7 stays waiting on log b");
+}
+
+/// AC-T1.11.3 (w2-v34 P2 replica defense): do deliver directly to `DetockReplica` a batch
+/// repeating `(t7, a)` with matching metadata and keys after another writer touched key 1, then
+/// a conflicting repeat, and a repeat of an already-executed single-home transaction. Expect
+/// matching repeats to skip idempotently without wedging, duplicating keys, inventing a reverse
+/// dependency edge, or re-executing, and conflicting repeats to return typed errors.
+#[test]
+fn ac_t1_11_3_replica_skips_matching_repeat_of_pending_or_executed_piece_and_rejects_conflicts() {
+    let (a, b) = (region(0), region(1));
+    let t7 = TxnMeta {
+        id: 7,
+        origin: a,
+        opportunistic_ts: 5,
+        homes: RegionSet::of(&[a, b]),
+    };
+    let t8 = single_home(8, 6, a);
+    let t9 = single_home(9, 7, a);
+    let mut replica = DetockReplica::new(2, replica_limits()).unwrap();
+    let mut out = Vec::new();
+    // Batch 0: t7 writes key 1 on log a (pending, waiting on b).
+    assert_eq!(
+        replica.deliver(LogBatch {
+            log: a,
+            seq: 0,
+            pieces: vec![Piece {
+                txn: t7,
+                keys: vec![1].into(),
+            }],
+        }),
+        Ok(Delivery::Applied)
+    );
+    // Batch 1: t8 also writes key 1 on log a (depends on t7) and t9 writes disjoint key 3.
+    assert_eq!(
+        replica.deliver(LogBatch {
+            log: a,
+            seq: 1,
+            pieces: vec![
+                Piece {
+                    txn: t8,
+                    keys: vec![1].into(),
+                },
+                Piece {
+                    txn: t9,
+                    keys: vec![3].into(),
+                },
+            ],
+        }),
+        Ok(Delivery::Applied)
+    );
+    replica.run_ready(&mut out).unwrap();
+    assert_eq!(ran(&out), vec![9], "t9 ran; t7 and t8 wait on b");
+    // Conflicting repeat of pending (t7, a) with different keys is refused without advancing seq.
+    assert_eq!(
+        replica.deliver(LogBatch {
+            log: a,
+            seq: 2,
+            pieces: vec![Piece {
+                txn: t7,
+                keys: vec![99].into(),
+            }],
+        }),
+        Err(DetockError::DuplicatePiece { txn: 7, log: 0 })
+    );
+    // Conflicting repeat of pending (t7, a) with different metadata is refused as Mismatch.
+    let mut bad_meta = t7;
+    bad_meta.opportunistic_ts = 999;
+    assert_eq!(
+        replica.deliver(LogBatch {
+            log: a,
+            seq: 2,
+            pieces: vec![Piece {
+                txn: bad_meta,
+                keys: vec![1].into(),
+            }],
+        }),
+        Err(DetockError::Mismatch { txn: 7 })
+    );
+    // Matching repeat of pending (t7, a) + matching repeat of already-executed t9 skip cleanly.
+    let dup_before = replica.counts().duplicates_ignored;
+    assert_eq!(
+        replica.deliver(LogBatch {
+            log: a,
+            seq: 2,
+            pieces: vec![
+                Piece {
+                    txn: t7,
+                    keys: vec![1].into(),
+                },
+                Piece {
+                    txn: t9,
+                    keys: vec![3].into(),
+                },
+            ],
+        }),
+        Ok(Delivery::Applied)
+    );
+    assert_eq!(replica.counts().duplicates_ignored, dup_before + 2);
+    replica.run_ready(&mut out).unwrap();
+    assert!(out.is_empty(), "already-executed t9 must not run twice");
+    // Conflicting repeat of already-executed t9 with different metadata is refused as Mismatch.
+    let mut bad_t9 = t9;
+    bad_t9.opportunistic_ts = 999;
+    assert_eq!(
+        replica.deliver(LogBatch {
+            log: a,
+            seq: 3,
+            pieces: vec![Piece {
+                txn: bad_t9,
+                keys: vec![3].into(),
+            }],
+        }),
+        Err(DetockError::Mismatch { txn: 9 })
+    );
+    // Deliver log b's piece of t7: t7 runs BEFORE t8 (no bogus 8 -> 7 cycle!) with key [1, 2].
+    assert_eq!(
+        replica.deliver(LogBatch {
+            log: b,
+            seq: 0,
+            pieces: vec![Piece {
+                txn: t7,
+                keys: vec![2].into(),
+            }],
+        }),
+        Ok(Delivery::Applied)
+    );
+    replica.run_ready(&mut out).unwrap();
+    assert_eq!(ran(&out), vec![7, 8], "t7 must precede t8 without a cycle");
+    assert_eq!(replica.counts().cycles_broken, 0);
+    assert_eq!(
+        out[0].keys,
+        vec![1, 2],
+        "skipped duplicate must not double t7's keys"
+    );
+    assert_eq!(replica.pending(), 0);
 }
 
 #[test]

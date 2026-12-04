@@ -849,3 +849,148 @@ fn cc_3_3_a_followers_past_their_tail_budget_hold_apply_and_catch_up_never_halti
     drop(group);
     drop(devices);
 }
+
+/// CC-3.4 (w2-seams-gemini #3): do commit an envelope larger than the pipeline's overlay budget
+/// so `index_through` fails with `MemoryBudget` while nothing is indexed ahead of the
+/// materializer; expect `CommitPipeline::materialize` to return `Err(LimboError::MemoryBudget)`
+/// rather than swallowing it into `Ok(None)`.
+#[test]
+fn cc_3_4_materialize_returns_memory_budget_when_overlay_cannot_fit_next_record() {
+    let live = live(Durability::Persisted, 10);
+    let leader = live.group.wait_leader(0, deadline()).unwrap();
+    let mut pool = EnvelopeSlabPool::new(1 << 12, 2).unwrap();
+    let small = one_put(&mut pool, 1);
+    let small_charge = LogTailOverlay::charge_for(&small).unwrap();
+    let big_env = pool
+        .encode(
+            2,
+            2,
+            &[EnvelopeOp::Put {
+                tree: 1,
+                key: b"big-key",
+                value: &[0xab; 512],
+            }],
+        )
+        .unwrap();
+    let big = pool.slice(big_env).unwrap().as_bytes().to_vec();
+    let big_charge = LogTailOverlay::charge_for(&big).unwrap();
+    assert!(big_charge > small_charge);
+
+    // Case 1: overlay budget smaller than record 1 (nothing ever indexed or materialized).
+    let tiny_pipe = CommitPipeline::new(live.group.loglet(leader).unwrap(), small_charge - 1);
+    let t1 = tiny_pipe.loglet().append(&small, 1).unwrap();
+    assert_eq!(
+        tiny_pipe.loglet().await_durable(t1, deadline()).unwrap(),
+        LogPos(1)
+    );
+    let mut m1 = KeyPartitionedMaterializer::new(1, LogPos(0)).unwrap();
+    match tiny_pipe.materialize(&mut m1, &NoTrees, &[]) {
+        Err(LimboError::MemoryBudget(full)) => {
+            assert_eq!(full.asked, small_charge);
+            assert_eq!(full.limit, small_charge - 1);
+        }
+        other => panic!("expected MemoryBudget on unindexable record 1, got {other:?}"),
+    }
+
+    // Case 2: record 1 fits and materializes, leaving overlay empty; record 2 exceeds budget.
+    let fit_pipe = CommitPipeline::new(live.group.loglet(leader).unwrap(), small_charge);
+    let mut m2 = KeyPartitionedMaterializer::new(1, LogPos(0)).unwrap();
+    let done = fit_pipe
+        .materialize(&mut m2, &NoTrees, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.pos, LogPos(1));
+    assert_eq!(fit_pipe.overlay().held_bytes().unwrap(), 0);
+    let t2 = fit_pipe.loglet().append(&big, 2).unwrap();
+    assert_eq!(
+        fit_pipe.loglet().await_durable(t2, deadline()).unwrap(),
+        LogPos(2)
+    );
+    match fit_pipe.materialize(&mut m2, &NoTrees, &[]) {
+        Err(LimboError::MemoryBudget(full)) => {
+            assert_eq!(full.asked, big_charge);
+            assert_eq!(full.limit, small_charge);
+        }
+        other => panic!("expected MemoryBudget on unindexable record 2, got {other:?}"),
+    }
+}
+
+/// CC-3.4 (w2-v34-claude #1): do make two durable commits where only the first is indexed in the
+/// overlay; expect `CommitPipeline::get_as_of` to serve snapshots at or before the first commit's
+/// HLC (and strictly before the second's), refuse snapshots at or past the unindexed commit's HLC
+/// with `LimboError::Busy`, and serve the second commit once indexed.
+#[test]
+fn cc_3_4_get_as_of_refuses_busy_past_unindexed_durable_commit_and_serves_once_indexed() {
+    let live = live(Durability::Persisted, 11);
+    let leader = live.group.wait_leader(0, deadline()).unwrap();
+    let follower = leader % 3 + 1;
+    let lead_pipe = CommitPipeline::new(live.group.loglet(leader).unwrap(), 64 << 20);
+    let mut pool = EnvelopeSlabPool::new(1 << 12, 2).unwrap();
+    let first = one_put(&mut pool, 1);
+    let second = one_put(&mut pool, 2);
+    let charge = LogTailOverlay::charge_for(&first).unwrap();
+    assert_eq!(charge, LogTailOverlay::charge_for(&second).unwrap());
+
+    let t0 = now_us();
+    let one = lead_pipe
+        .replicate(&first, t0, deadline(), &CommitBatchHeader::new())
+        .unwrap();
+    // Advance wall clock so there is a timestamp strictly between `one.hlc` and `two.hlc`.
+    let two = lead_pipe
+        .replicate(&second, t0 + 10_000, deadline(), &CommitBatchHeader::new())
+        .unwrap();
+    assert!(two.hlc > one.hlc + 1);
+
+    // Follower has both durable commits, but indexes only position 1 (`overlay_budget = charge`).
+    let follower_loglet = live.group.loglet(follower).unwrap();
+    applied_through(&follower_loglet, 2);
+    let fpipe = CommitPipeline::new(follower_loglet, charge);
+    assert_eq!(
+        fpipe.index_through(LogPos(1), deadline()).unwrap(),
+        LogPos(1)
+    );
+    assert_eq!(fpipe.loglet().durable_pos(), LogPos(2));
+
+    // At `one.hlc` (already indexed): served cleanly.
+    assert_eq!(
+        fpipe.get_as_of(1, b"k1", one.hlc).unwrap(),
+        OverlayHit::Put(b"v".to_vec())
+    );
+    // Strictly between `one.hlc` and `two.hlc`: no unindexed commit falls at or before it.
+    assert_eq!(
+        fpipe.get_as_of(1, b"k1", one.hlc + 1).unwrap(),
+        OverlayHit::Put(b"v".to_vec())
+    );
+    assert_eq!(
+        fpipe.get_as_of(1, b"k2", one.hlc + 1).unwrap(),
+        OverlayHit::Absent
+    );
+    // At or past `two.hlc` (unindexed durable commit): must refuse Busy, never return Absent.
+    assert!(matches!(
+        fpipe.get_as_of(1, b"k2", two.hlc),
+        Err(LimboError::Busy)
+    ));
+    assert!(matches!(
+        fpipe.get_as_of(1, b"k2", two.hlc + 100),
+        Err(LimboError::Busy)
+    ));
+
+    // Once commit 1 is materialized and commit 2 is indexed, `two.hlc` serves `k2`.
+    let mut m = KeyPartitionedMaterializer::new(1, LogPos(0)).unwrap();
+    assert_eq!(
+        fpipe
+            .materialize(&mut m, &NoTrees, &[])
+            .unwrap()
+            .unwrap()
+            .pos,
+        LogPos(1)
+    );
+    assert_eq!(
+        fpipe.index_through(LogPos(2), deadline()).unwrap(),
+        LogPos(2)
+    );
+    assert_eq!(
+        fpipe.get_as_of(1, b"k2", two.hlc).unwrap(),
+        OverlayHit::Put(b"v".to_vec())
+    );
+}

@@ -55,6 +55,10 @@ pub enum DetockError {
     /// A second piece of one transaction in the same log.
     #[error("transaction {txn} has a second piece in log {log}")]
     DuplicatePiece { txn: u64, log: u32 },
+    /// A piece whose tie key is at or below the log's evicted dedup floor: past its remembered
+    /// horizon, so refused fail-closed rather than risked as a duplicate.
+    #[error("transaction {txn} arrived at or below log {log}'s remembered floor ({floor:?})")]
+    StalePiece { txn: u64, log: u32, floor: TieKey },
     /// The cycle breaker's scratch disagrees with its graph: a defect, refused rather than run.
     #[error("the cycle breaker's scratch fell out of step at node {node}")]
     OutOfStep { node: u32 },
@@ -613,15 +617,16 @@ pub struct RegionalLog {
     held: BTreeMap<TieKey, Piece>,
     limit: usize,
     next_seq: u64,
-    /// The latest pieces logged, at most `limit`: a piece sent again is refused, never logged
-    /// twice, since every replica would refuse the batch holding it.
+    /// The newest pieces logged above `logged_floor`, at most `limit`.
     logged: BTreeSet<TieKey>,
-    /// `logged`, oldest first.
-    logged_order: VecDeque<TieKey>,
+    /// Highest [`TieKey`] evicted from `logged`: every piece at or below this floor is past the
+    /// log's remembered horizon and is refused [`DetockError::StalePiece`], never logged twice.
+    logged_floor: Option<TieKey>,
 }
 
 impl RegionalLog {
-    /// A log holding at most `limit` pieces back, and knowing again the last `limit` it logged.
+    /// A log holding at most `limit` pieces back, remembering the `limit` newest keys it logged
+    /// and refusing any piece at or below the evicted floor.
     #[must_use]
     pub fn new(region: RegionIx, limit: usize) -> Self {
         Self {
@@ -630,12 +635,12 @@ impl RegionalLog {
             limit,
             next_seq: 0,
             logged: BTreeSet::new(),
-            logged_order: VecDeque::new(),
+            logged_floor: None,
         }
     }
 
-    /// Takes a piece for this region; refused when it isn't homed here, the log is full, or the
-    /// log holds or lately logged it.
+    /// Takes a piece for this region; refused when it isn't homed here, the log holds or
+    /// remembers it, its tie key fell at or below the evicted dedup floor, or the log is full.
     pub fn receive(&mut self, piece: Piece) -> Result<(), DetockError> {
         if !piece.txn.homes.contains(self.region) {
             return Err(DetockError::NotHome {
@@ -643,17 +648,26 @@ impl RegionalLog {
                 log: self.region.get(),
             });
         }
-        if self.held.len() >= self.limit {
-            return Err(DetockError::Full {
-                what: "a regional log's held pieces",
-                limit: self.limit,
-            });
-        }
         let key = piece.txn.tie_key();
         if self.held.contains_key(&key) || self.logged.contains(&key) {
             return Err(DetockError::DuplicatePiece {
                 txn: piece.txn.id,
                 log: self.region.get(),
+            });
+        }
+        if let Some(floor) = self.logged_floor
+            && key <= floor
+        {
+            return Err(DetockError::StalePiece {
+                txn: piece.txn.id,
+                log: self.region.get(),
+                floor,
+            });
+        }
+        if self.held.len() >= self.limit {
+            return Err(DetockError::Full {
+                what: "a regional log's held pieces",
+                limit: self.limit,
             });
         }
         self.held.insert(key, piece);
@@ -684,18 +698,22 @@ impl RegionalLog {
         }
     }
 
-    /// Notes `key` logged, the oldest noted going once `limit` are.
+    /// Notes `key` logged, keeping at most `limit` newest keys above `logged_floor` and raising
+    /// `logged_floor` over every evicted key so no logged key can ever be accepted again.
     fn remember(&mut self, key: TieKey) {
-        if self.limit == 0 {
+        if self.logged_floor.is_some_and(|floor| key <= floor) {
             return;
         }
-        if self.logged_order.len() >= self.limit
-            && let Some(oldest) = self.logged_order.pop_front()
-        {
-            self.logged.remove(&oldest);
-        }
         self.logged.insert(key);
-        self.logged_order.push_back(key);
+        while self.logged.len() > self.limit {
+            let Some(evicted) = self.logged.pop_first() else {
+                break;
+            };
+            self.logged_floor = Some(
+                self.logged_floor
+                    .map_or(evicted, |floor| floor.max(evicted)),
+            );
+        }
     }
 }
 
@@ -738,7 +756,18 @@ struct PendingTxn {
     meta: TxnMeta,
     arrived: RegionSet,
     keys: Vec<Key>,
+    /// Per arrived log, the `(start, end)` range in `keys` contributed by that log.
+    log_key_spans: Vec<(RegionIx, usize, usize)>,
     preds: Vec<u64>,
+}
+
+impl PendingTxn {
+    fn log_keys_match(&self, log: RegionIx, keys: &[Key]) -> bool {
+        self.log_key_spans
+            .iter()
+            .find(|&&(entry_log, _, _)| entry_log == log)
+            .is_some_and(|&(_, start, end)| self.keys.get(start..end) == Some(keys))
+    }
 }
 
 /// One region's copy of the lane: it takes every log's batches, in any interleaving across logs,
@@ -750,6 +779,11 @@ pub struct DetockReplica {
     next_seq: Vec<u64>,
     held: BTreeMap<(RegionIx, u64), LogBatch>,
     pending: BTreeMap<u64, PendingTxn>,
+    /// Recently executed transactions (at most `limits.pending_txns`), so a repeated piece
+    /// delivered directly to the replica skips idempotently instead of executing twice.
+    executed: BTreeMap<u64, TxnMeta>,
+    /// `executed` ids, oldest first.
+    executed_order: VecDeque<u64>,
     /// Per log and key, the latest pending writer: the chain a key's writes run in.
     last_writer: BTreeMap<(RegionIx, Key), u64>,
     counts: ReplicaCounts,
@@ -781,6 +815,8 @@ impl DetockReplica {
             next_seq: vec![0; logs],
             held: BTreeMap::new(),
             pending: BTreeMap::new(),
+            executed: BTreeMap::new(),
+            executed_order: VecDeque::new(),
             last_writer: BTreeMap::new(),
             counts: ReplicaCounts::default(),
             graph: DepGraph::default(),
@@ -894,13 +930,17 @@ impl DetockReplica {
     }
 
     /// Refuses a batch the replica can't take whole: past its pending limit, or a piece not homed
-    /// in the log, mismatched, or repeated. Nothing changes either way.
+    /// in the log, mismatched, conflicting, or repeated within the same batch. Nothing changes
+    /// either way.
     fn check(&mut self, batch: &LogBatch) -> Result<(), DetockError> {
         let log = batch.log;
         let new_pieces = batch
             .pieces
             .iter()
-            .filter(|piece| !self.pending.contains_key(&piece.txn.id))
+            .filter(|piece| {
+                !self.pending.contains_key(&piece.txn.id)
+                    && !self.executed.contains_key(&piece.txn.id)
+            })
             .count();
         if self.pending.len().saturating_add(new_pieces) > self.limits.pending_txns {
             return Err(DetockError::Full {
@@ -928,7 +968,8 @@ impl DetockReplica {
         Ok(())
     }
 
-    /// Takes a batch [`Self::check`] admitted into the graph: the log's next.
+    /// Takes a batch [`Self::check`] admitted into the graph: the log's next. Exact repeats of
+    /// already-arrived pending pieces or recently executed transactions skip idempotently.
     fn take(&mut self, batch: LogBatch) -> Result<(), DetockError> {
         let log = batch.log;
         let unknown = DetockError::NoSuchRegion {
@@ -937,6 +978,15 @@ impl DetockReplica {
         };
         for piece in batch.pieces {
             let id = piece.txn.id;
+            if self
+                .pending
+                .get(&id)
+                .is_some_and(|known| known.arrived.contains(log))
+                || self.executed.contains_key(&id)
+            {
+                self.counts.duplicates_ignored = self.counts.duplicates_ignored.saturating_add(1);
+                continue;
+            }
             let mut preds = Vec::new();
             for &key in piece.keys.iter() {
                 if let Some(prev) = self.last_writer.insert((log, key), id)
@@ -950,10 +1000,14 @@ impl DetockReplica {
                 meta: piece.txn,
                 arrived: RegionSet::default(),
                 keys: Vec::new(),
+                log_key_spans: Vec::new(),
                 preds: Vec::new(),
             });
             entry.arrived = entry.arrived.with(log);
+            let start = entry.keys.len();
             entry.keys.extend_from_slice(&piece.keys);
+            let end = entry.keys.len();
+            entry.log_key_spans.push((log, start, end));
             entry.preds.extend(preds);
         }
         let slot = self.next_seq.get_mut(log.at()).ok_or(unknown)?;
@@ -973,14 +1027,36 @@ impl DetockReplica {
             if known.meta != piece.txn {
                 return Err(DetockError::Mismatch { txn });
             }
-            if known.arrived.contains(log) {
+            if known.arrived.contains(log) && !known.log_keys_match(log, &piece.keys) {
                 return Err(DetockError::DuplicatePiece {
                     txn,
                     log: log.get(),
                 });
             }
+        } else if let Some(&done) = self.executed.get(&txn)
+            && done != piece.txn
+        {
+            return Err(DetockError::Mismatch { txn });
         }
         Ok(())
+    }
+
+    fn remember_executed(
+        executed: &mut BTreeMap<u64, TxnMeta>,
+        executed_order: &mut VecDeque<u64>,
+        limit: usize,
+        meta: TxnMeta,
+    ) {
+        if limit == 0 || executed.contains_key(&meta.id) {
+            return;
+        }
+        if executed_order.len() >= limit
+            && let Some(oldest) = executed_order.pop_front()
+        {
+            executed.remove(&oldest);
+        }
+        executed.insert(meta.id, meta);
+        executed_order.push_back(meta.id);
     }
 
     /// Hands back, into `out`, every pending transaction that may run now, in run order: a
@@ -1048,6 +1124,12 @@ impl DetockReplica {
                 }
             }
             self.counts.executed = self.counts.executed.saturating_add(1);
+            Self::remember_executed(
+                &mut self.executed,
+                &mut self.executed_order,
+                self.limits.pending_txns,
+                txn.meta,
+            );
             out.push(Ready {
                 meta: txn.meta,
                 keys: txn.keys,

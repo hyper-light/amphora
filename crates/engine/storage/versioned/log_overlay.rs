@@ -822,7 +822,7 @@ impl KeyPartitionedMaterializer {
         }
         let Some(last) = records.last() else {
             return Ok(Materialized {
-                pos: LogPos(0),
+                pos: self.applied,
                 commit_ts: overlay.materialized_ts(),
             });
         };
