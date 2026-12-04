@@ -52,6 +52,9 @@ pub const WRITER_LATCHES: usize = 3;
 /// Copies of inner pages a descender keeps at most; past it, it forgets them all.
 const COPIES: usize = 1024;
 
+/// Most slots a [`CoreCoroScheduler`] holds: one bit each in its `u64` masks.
+const MAX_SCHED_SLOTS: usize = u64::BITS as usize;
+
 /// Orders keys: a tree's comparison.
 pub type Comparator = Box<dyn Fn(&[u8], &[u8]) -> Order + Send + Sync>;
 
@@ -956,44 +959,21 @@ impl Tree {
         F: FnMut(usize, Option<Cell<'_>>) -> Result<()>,
     {
         let slots = sched.capacity();
+        if slots == 0 || slots > MAX_SCHED_SLOTS {
+            return Err(LimboError::InternalError(format!(
+                "versioned storage: scheduler capacity {slots} outside 1..={MAX_SCHED_SLOTS}"
+            )));
+        }
         if sched.vacant() != slots {
             return Err(LimboError::Busy);
         }
         if keys.is_empty() {
             return Ok(());
         }
-        let mut tickets = Vec::new();
-        tickets.try_reserve_exact(slots)?;
-        tickets.resize(slots, None);
-        let mut moves = Vec::new();
-        moves.try_reserve_exact(keys.len())?;
-        moves.resize(keys.len(), 0u64);
-        let mut reads = Vec::new();
-        reads.try_reserve_exact(slots)?;
-        let mut fetched = Vec::new();
-        fetched.try_reserve_exact(slots)?;
-        let root = self.root();
-        let root_level = page::level(d.image(pool, root)?)?;
-        let mut probes = Probes {
-            tree: self,
-            pool,
-            d,
-            keys,
-            slots,
-            moves,
-            reads,
-            fetched,
-            on_cell: f,
-        };
-        let ended = drive(
-            sched,
-            &mut probes,
-            &mut tickets,
-            root,
-            root_level,
-            interrupted,
-        );
-        let freed = free_slots(sched, &mut tickets);
+        let mut probes = Probes::new(self, pool, d, keys, slots, f)?;
+        let mut guard = SlotGuard::new(sched, slots);
+        let ended = drive(&mut guard, &mut probes, interrupted);
+        let freed = guard.finish();
         ended?;
         freed
     }
@@ -1505,6 +1485,53 @@ pub struct Leaf<'a> {
     pub page: &'a [u8],
 }
 
+/// Fixed-capacity stack buffer capped at `N` `Copy` elements (zero heap allocation).
+struct FixedStack<T, const N: usize> {
+    items: [T; N],
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> FixedStack<T, N> {
+    fn new(fill: T) -> Self {
+        Self {
+            items: [fill; N],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        self.items.get(..self.len).unwrap_or(&[])
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn push(&mut self, cap: usize, item: T) -> Result<()> {
+        if self.len >= cap {
+            return Err(LimboError::Busy);
+        }
+        let slot = self.items.get_mut(self.len).ok_or(LimboError::Busy)?;
+        *slot = item;
+        self.len = self.len.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        let prev = self.len.checked_sub(1)?;
+        let item = self.items.get(prev).copied()?;
+        self.len = prev;
+        Some(item)
+    }
+}
+
+/// Per-slot state for one active point probe in `Probes`.
+#[derive(Clone, Copy)]
+struct ActiveProbe {
+    key_idx: usize,
+    moves: u64,
+}
+
 /// A batch of point probes as a [`CoroProbeBackend`] on a tree's pool. The pool keeps its frames
 /// to itself, so a resident page is found again by its number, and the line a probe asks for
 /// before it yields is the descender's copy of the inner page its next turn reads.
@@ -1516,14 +1543,74 @@ struct Probes<'b, 'k, F> {
     /// The scheduler's slots: the most probes in flight, and so the most reads outstanding, as a
     /// parked probe issues no other.
     slots: usize,
-    /// Each probe's moves right on inner pages, by key ([`step_right`]).
-    moves: Vec<u64>,
+    /// Bitmask of free entries in `active` (`0..slots`).
+    free_states: u64,
+    /// Active probes indexed by state index (`0..slots`), holding each probe's key index and
+    /// rightward inner-page move count ([`step_right`]).
+    active: [ActiveProbe; MAX_SCHED_SLOTS],
     /// The reads handed to the ring during a sweep, done after it.
-    reads: Vec<(u64, u32)>,
+    reads: FixedStack<(u64, u32), MAX_SCHED_SLOTS>,
     /// The pages read in after the last sweep: resident to the next one's probes even if evicted
     /// since, so a probe parked on a read reads its page on its next turn.
-    fetched: Vec<u64>,
+    fetched: FixedStack<u64, MAX_SCHED_SLOTS>,
     on_cell: F,
+}
+
+impl<'b, 'k, F> Probes<'b, 'k, F> {
+    fn new(
+        tree: &'b Tree,
+        pool: &'b Pool,
+        d: &'b mut Descender,
+        keys: &'b [&'k [u8]],
+        slots: usize,
+        on_cell: F,
+    ) -> Result<Self> {
+        let unused = u64::BITS
+            .checked_sub(u32::try_from(slots).map_err(|_| LimboError::IntegerOverflow)?)
+            .ok_or(LimboError::IntegerOverflow)?;
+        Ok(Self {
+            tree,
+            pool,
+            d,
+            keys,
+            slots,
+            free_states: u64::MAX.checked_shr(unused).unwrap_or(0),
+            active: [ActiveProbe {
+                key_idx: 0,
+                moves: 0,
+            }; MAX_SCHED_SLOTS],
+            reads: FixedStack::new((0, 0)),
+            fetched: FixedStack::new(0),
+            on_cell,
+        })
+    }
+
+    fn alloc_state(&mut self, key_idx: usize) -> Result<usize> {
+        if self.free_states == 0 {
+            return Err(LimboError::Busy);
+        }
+        let bit_idx = self.free_states.trailing_zeros();
+        let state = usize::try_from(bit_idx).map_err(|_| LimboError::IntegerOverflow)?;
+        let entry = self
+            .active
+            .get_mut(state)
+            .ok_or_else(|| past_batch(state))?;
+        let bit = 1u64
+            .checked_shl(bit_idx)
+            .ok_or(LimboError::IntegerOverflow)?;
+        self.free_states &= !bit;
+        *entry = ActiveProbe { key_idx, moves: 0 };
+        Ok(state)
+    }
+
+    fn release_state(&mut self, state: usize) -> Result<()> {
+        let bit_idx = u32::try_from(state).map_err(|_| LimboError::IntegerOverflow)?;
+        let bit = 1u64
+            .checked_shl(bit_idx)
+            .ok_or(LimboError::IntegerOverflow)?;
+        self.free_states |= bit;
+        Ok(())
+    }
 }
 
 impl<F> CoroProbeBackend for Probes<'_, '_, F>
@@ -1534,7 +1621,7 @@ where
 
     fn locate(&mut self, page_id: u64) -> Result<Frame> {
         let now = self.pool.version(page_id)?;
-        if now == u64::MAX && !self.fetched.contains(&page_id) {
+        if now == u64::MAX && !self.fetched.as_slice().contains(&page_id) {
             return Ok(Frame::Missing);
         }
         let line = self
@@ -1548,19 +1635,28 @@ where
 
     fn inspect(
         &mut self,
-        probe: &usize,
+        state_idx: &usize,
         _frame_idx: u32,
         page_id: u64,
         level: u8,
     ) -> Result<Inspected> {
-        let (probe, tree, pool) = (*probe, self.tree, self.pool);
-        let key = *self.keys.get(probe).ok_or_else(|| past_batch(probe))?;
+        let state_idx = *state_idx;
+        let key_idx = self
+            .active
+            .get(state_idx)
+            .ok_or_else(|| past_batch(state_idx))?
+            .key_idx;
+        let (tree, pool) = (self.tree, self.pool);
+        let key = *self.keys.get(key_idx).ok_or_else(|| past_batch(key_idx))?;
         let cmp = tree.compare();
         if level > 0 {
             match inner_step(pool, self.d, page_id, key, cmp)? {
                 InnerStep::MoveRight(next) => {
-                    let moves = self.moves.get_mut(probe).ok_or_else(|| past_batch(probe))?;
-                    let next = step_right(pool, moves, page_id, next)?;
+                    let entry = self
+                        .active
+                        .get_mut(state_idx)
+                        .ok_or_else(|| past_batch(state_idx))?;
+                    let next = step_right(pool, &mut entry.moves, page_id, next)?;
                     return Ok(Inspected::Descend {
                         page_id: next,
                         level,
@@ -1579,18 +1675,14 @@ where
         let on_cell = &mut self.on_cell;
         let found = tree.read_leaf_with(pool, page_id, key, |cell| {
             let found = cell.is_some();
-            on_cell(probe, cell)?;
+            on_cell(key_idx, cell)?;
             Ok(found)
         })?;
         Ok(Inspected::Done { found })
     }
 
     fn submit_read(&mut self, page_id: u64, ring_token: u32) -> Result<()> {
-        if self.reads.len() >= self.slots {
-            return Err(LimboError::Busy);
-        }
-        self.reads.push((page_id, ring_token));
-        Ok(())
+        self.reads.push(self.slots, (page_id, ring_token))
     }
 }
 
@@ -1600,62 +1692,141 @@ fn past_batch(probe: usize) -> LimboError {
     ))
 }
 
-/// Runs `probes`' batch on `sched` to its end: probes submitted as slots free up, swept, their
-/// answers taken, and the reads they handed the ring done between sweeps.
-fn drive<F>(
-    sched: &mut CoreCoroScheduler<usize>,
-    probes: &mut Probes<'_, '_, F>,
-    tickets: &mut [Option<ProbeTicket>],
-    root: u64,
-    root_level: u8,
-    interrupted: &dyn Fn() -> bool,
-) -> Result<()>
-where
-    F: FnMut(usize, Option<Cell<'_>>) -> Result<()>,
-{
-    let keys = probes.keys.len();
-    // A probe visits a page a level and one a move right, which the pages handed out bound; a
-    // visit takes a step to locate its page, one to read it, and one to locate it again after a
-    // read. Every round with a probe in flight takes a step or ends a read, a probe's reads
-    // bounded by its steps.
-    let allocated =
-        usize::try_from(probes.pool.allocated()).map_err(|_| LimboError::IntegerOverflow)?;
+#[derive(Clone, Copy)]
+struct HeldSlot {
+    ticket: ProbeTicket,
+    state: usize,
+}
+
+/// RAII guard for active tickets on a [`CoreCoroScheduler`]: `finish` cancels and drains any
+/// remaining slots and propagates cleanup errors; `Drop` frees and drains any remaining slots on
+/// unwind so a panic in a callback or comparator never wedges the scheduler.
+struct SlotGuard<'a> {
+    sched: &'a mut CoreCoroScheduler<usize>,
+    tickets: [Option<HeldSlot>; MAX_SCHED_SLOTS],
+    slots: usize,
+}
+
+impl<'a> SlotGuard<'a> {
+    fn new(sched: &'a mut CoreCoroScheduler<usize>, slots: usize) -> Self {
+        Self {
+            sched,
+            tickets: [None; MAX_SCHED_SLOTS],
+            slots,
+        }
+    }
+
+    fn all_free(&self) -> bool {
+        self.tickets.iter().take(self.slots).all(Option::is_none)
+    }
+
+    fn submit(&mut self, state: usize, root: u64, root_level: u8) -> Result<()> {
+        let ticket = self.sched.submit(state, root, root_level)?;
+        let Some(held) = self
+            .tickets
+            .get_mut(..self.slots)
+            .and_then(|active| active.get_mut(ticket.slot()))
+        else {
+            let _ = self.sched.cancel(ticket);
+            return Err(past_batch(state));
+        };
+        *held = Some(HeldSlot { ticket, state });
+        Ok(())
+    }
+
+    fn forget(&mut self, ticket: ProbeTicket) -> Option<usize> {
+        self.tickets
+            .get_mut(..self.slots)
+            .and_then(|active| active.get_mut(ticket.slot()))
+            .and_then(Option::take)
+            .map(|held| held.state)
+    }
+
+    fn finish(mut self) -> Result<()> {
+        free_slots(self.sched, &mut self.tickets, self.slots)
+    }
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        let _ = free_slots(self.sched, &mut self.tickets, self.slots);
+    }
+}
+
+/// Live per-sweep step budget and batch round ceiling derived from `pool.allocated()`.
+///
+/// A probe visits at most `MAX_LEVELS` levels downward and `allocated` pages rightward
+/// ([`step_right`]); each visit takes at most 3 steps (locate, yield/park, inspect).
+fn probe_bounds(allocated: u64, slots: usize, keys: usize) -> Result<(usize, usize)> {
+    let allocated = usize::try_from(allocated).map_err(|_| LimboError::IntegerOverflow)?;
     let per_probe = MAX_LEVELS
         .checked_add(allocated)
         .and_then(|visits| visits.checked_mul(3))
         .ok_or(LimboError::IntegerOverflow)?;
     let budget = per_probe
-        .checked_mul(probes.slots)
+        .checked_mul(slots)
         .ok_or(LimboError::IntegerOverflow)?;
     let rounds = per_probe
         .checked_mul(keys)
         .and_then(|steps| steps.checked_mul(2))
         .and_then(|rounds| rounds.checked_add(1))
         .ok_or(LimboError::IntegerOverflow)?;
+    Ok((budget, rounds))
+}
+
+/// Runs `probes`' batch on `guard`'s scheduler to its end: probes submitted as slots free up
+/// (refreshing the tree root on splits), swept, their answers taken, and the reads they handed
+/// the ring done between sweeps.
+fn drive<F>(
+    guard: &mut SlotGuard<'_>,
+    probes: &mut Probes<'_, '_, F>,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<()>
+where
+    F: FnMut(usize, Option<Cell<'_>>) -> Result<()>,
+{
+    let keys = probes.keys.len();
+    let mut root_info: Option<(u64, u8)> = None;
     let mut next = 0usize;
-    for _ in 0..rounds {
+    let mut round = 0usize;
+    loop {
         if interrupted() {
             return Err(LimboError::Interrupt);
         }
-        while next < keys && sched.vacant() > 0 {
-            let ticket = sched.submit(next, root, root_level)?;
-            let held = tickets
-                .get_mut(ticket.slot())
-                .ok_or_else(|| past_batch(next))?;
-            *held = Some(ticket);
+        let (budget, rounds) = probe_bounds(probes.pool.allocated(), probes.slots, keys)?;
+        if round >= rounds {
+            return Err(LimboError::InternalError(
+                "versioned storage: a probe batch that doesn't end".into(),
+            ));
+        }
+        while next < keys && guard.sched.vacant() > 0 {
+            let live_root = probes.tree.root();
+            let (root, root_level) = match root_info {
+                Some((r, lvl)) if r == live_root => (r, lvl),
+                _ => {
+                    let lvl = page::level(probes.d.image(probes.pool, live_root)?)?;
+                    root_info = Some((live_root, lvl));
+                    (live_root, lvl)
+                }
+            };
+            let state = probes.alloc_state(next)?;
+            if let Err(err) = guard.submit(state, root, root_level) {
+                let _ = probes.release_state(state);
+                return Err(err);
+            }
             next = next.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         }
-        if next == keys && tickets.iter().all(Option::is_none) {
-            return Ok(());
-        }
-        if let Err(failure) = sched.run(probes, budget) {
-            forget(tickets, failure.ticket);
+        if let Err(failure) = guard.sched.run(probes, budget) {
+            if let Some(state) = guard.forget(failure.ticket) {
+                let _ = probes.release_state(state);
+            }
             return Err(failure.error);
         }
-        for held in tickets.iter_mut() {
-            if let Some(ticket) = *held {
-                if sched.take(ticket)?.is_some() {
+        for held in guard.tickets.iter_mut().take(guard.slots) {
+            if let Some(HeldSlot { ticket, state }) = *held {
+                if guard.sched.take(ticket)?.is_some() {
                     *held = None;
+                    probes.release_state(state)?;
                 }
             }
         }
@@ -1663,45 +1834,51 @@ where
         while let Some((page, ring_token)) = probes.reads.pop() {
             match probes.pool.read(page) {
                 Ok(_resident) => {
-                    probes.fetched.push(page);
-                    sched.complete_io(ring_token)?;
+                    probes.fetched.push(probes.slots, page)?;
+                    guard.sched.complete_io(ring_token)?;
                 }
-                Err(error) => match sched.fail_io(ring_token, error)? {
+                Err(error) => match guard.sched.fail_io(ring_token, error)? {
                     FailedIo::Failed(failure) => {
-                        forget(tickets, failure.ticket);
+                        if let Some(state) = guard.forget(failure.ticket) {
+                            let _ = probes.release_state(state);
+                        }
                         return Err(failure.error);
                     }
                     FailedIo::Drained => {}
                 },
             }
         }
-    }
-    Err(LimboError::InternalError(
-        "versioned storage: a probe batch that doesn't end".into(),
-    ))
-}
-
-/// Drops `ticket`, whose probe the scheduler ended and whose slot it freed.
-fn forget(tickets: &mut [Option<ProbeTicket>], ticket: ProbeTicket) {
-    if let Some(held) = tickets.get_mut(ticket.slot()) {
-        *held = None;
+        if next == keys && guard.all_free() {
+            return Ok(());
+        }
+        round = round.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
     }
 }
 
 /// Ends every probe `tickets` still holds, a parked one's slot drained at once: a batch does the
-/// reads its probes hand the ring between its sweeps, so none is under way.
+/// reads its probes hand the ring between its sweeps, so none is under way. Continues freeing
+/// remaining slots on error and returns the first failure.
 fn free_slots(
     sched: &mut CoreCoroScheduler<usize>,
-    tickets: &mut [Option<ProbeTicket>],
+    tickets: &mut [Option<HeldSlot>; MAX_SCHED_SLOTS],
+    slots: usize,
 ) -> Result<()> {
-    for held in tickets.iter_mut() {
-        if let Some(ticket) = held.take() {
-            if let Cancelled::Draining { ring_token } = sched.cancel(ticket)? {
-                sched.complete_io(ring_token)?;
+    let mut first_err: Option<LimboError> = None;
+    for held in tickets.iter_mut().take(slots) {
+        if let Some(HeldSlot { ticket, .. }) = held.take() {
+            let res = match sched.cancel(ticket) {
+                Ok(Cancelled::Freed) => Ok(()),
+                Ok(Cancelled::Draining { ring_token }) => sched.complete_io(ring_token).map(|_| ()),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = res {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
     }
-    Ok(())
+    first_err.map_or(Ok(()), Err)
 }
 
 /// A split: the page that split, the page it split into, the key dividing them and their level.

@@ -1321,7 +1321,9 @@ impl Database {
     /// interleaved on one core's `sched` ([`super::blink::Tree::read_many`], which takes
     /// `interrupted` and frees every slot however the batch ends). A cell with no older versions
     /// is the row every snapshot sees, read where the probe finds it; a key whose cell has older
-    /// versions, or that has none, is read as [`Database::get`] reads it.
+    /// versions, or an absent key while a graveyard may hold a row for `snap`, is read as
+    /// [`Database::get`] reads it. `interrupted` is also checked across snapshot resolution and
+    /// overflow chunk reassembly.
     pub fn get_many(
         &self,
         d: &mut Descender,
@@ -1342,17 +1344,29 @@ impl Database {
                 .read_many(&self.v.pool, d, sched, keys, interrupted, |i, cell| {
                     match cell {
                         Some(c) if !c.flags.versioned => {
-                            *rows.get_mut(i).ok_or_else(past)? =
-                                (!c.flags.removed).then(|| c.value.to_vec());
+                            *rows.get_mut(i).ok_or_else(past)? = if c.flags.removed {
+                                None
+                            } else {
+                                Some(c.value.to_vec())
+                            };
                         }
-                        Some(_) | None => {
+                        Some(_) => {
                             by_snapshot.try_reserve(1)?;
                             by_snapshot.push(i);
+                        }
+                        None => {
+                            if t.needs_graveyard(snap.start) {
+                                by_snapshot.try_reserve(1)?;
+                                by_snapshot.push(i);
+                            }
                         }
                     }
                     Ok(())
                 })?;
             for &i in &by_snapshot {
+                if interrupted() {
+                    return Err(LimboError::Interrupt);
+                }
                 let key = keys.get(i).ok_or_else(past)?;
                 *rows.get_mut(i).ok_or_else(past)? =
                     t.get(&self.v.pool, d, &self.v.clock, snap, key)?;
@@ -1360,8 +1374,11 @@ impl Database {
             Ok(())
         })?;
         for (row, key) in rows.iter_mut().zip(keys) {
+            if interrupted() {
+                return Err(LimboError::Interrupt);
+            }
             if let Some(value) = row {
-                self.join(d, snap, tree, key, value)?;
+                self.join_until(d, snap, tree, key, value, interrupted)?;
             }
         }
         Ok(rows)
@@ -1377,14 +1394,32 @@ impl Database {
         key: &[u8],
         value: &mut Vec<u8>,
     ) -> Result<()> {
+        self.join_until(d, snap, tree, key, value, &|| false)
+    }
+
+    fn join_until(
+        &self,
+        d: &mut Descender,
+        snap: &Snapshot,
+        tree: u64,
+        key: &[u8],
+        value: &mut Vec<u8>,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<()> {
         if !overflow::continues(key, value) {
             return Ok(());
         }
         self.v.with_tree(self.overflow, |chunks| {
             for i in 0..=overflow::max_chunks(key)? {
+                if interrupted() {
+                    return Err(LimboError::Interrupt);
+                }
                 let ck = overflow::chunk_key(tree, key, i);
                 match chunks.get(&self.v.pool, d, &self.v.clock, snap, &ck)? {
-                    Some(chunk) => value.extend_from_slice(&chunk),
+                    Some(chunk) => {
+                        value.try_reserve(chunk.len())?;
+                        value.extend_from_slice(&chunk);
+                    }
                     None => return Ok(()),
                 }
             }

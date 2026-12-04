@@ -201,7 +201,7 @@ pub enum Cancelled {
     /// The probe held no read: its slot is free again.
     Freed,
     /// The probe's read is still in the ring: the slot takes no probe until
-    /// [`CoreCoroScheduler::complete_io`] drains `ring_token`.
+    /// [`CoreCoroScheduler::complete_io`] or [`CoreCoroScheduler::fail_io`] drains `ring_token`.
     Draining { ring_token: u32 },
 }
 
