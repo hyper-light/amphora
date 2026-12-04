@@ -16,6 +16,7 @@
 
 pub mod adaptive_cc;
 pub mod blink;
+pub mod branching;
 #[cfg(test)]
 mod cancel_bench;
 pub mod columns;
