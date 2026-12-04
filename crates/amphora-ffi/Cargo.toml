@@ -1,0 +1,21 @@
+[package]
+name = "amphora-ffi"
+description = "Amphora's language-independent FFI core: handle tables, row batches, Arrow C Data export, typed errors and batched wakeups"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+amphora-api = { path = "../api" }
+amphora-engine = { path = "../engine" }
+parking_lot.workspace = true
+
+[dev-dependencies]
+amphora-engine-parser = { path = "../engine-parser" }
+miette.workspace = true
+
+[lints]
+workspace = true

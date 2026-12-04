@@ -263,6 +263,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "amphora-ffi"
+version = "0.1.0"
+dependencies = [
+ "amphora-api",
+ "amphora-engine",
+ "amphora-engine-parser",
+ "miette",
+ "parking_lot",
+]
+
+[[package]]
 name = "amphora-line-loom"
 version = "0.1.0"
 dependencies = [
