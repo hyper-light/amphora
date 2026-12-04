@@ -54,6 +54,7 @@ pub mod redo;
 pub mod resolver;
 pub mod row_locks;
 pub mod seqlock_pool;
+pub mod shm_clock;
 pub mod sieve_page;
 #[cfg(test)]
 mod sql;

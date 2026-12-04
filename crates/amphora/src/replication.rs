@@ -23,9 +23,12 @@ use crate::db::Db;
 
 pub use crate::database::replicated::{ReceiveReceipt, ReplicaHandle};
 pub mod bootstrap;
+pub mod bounded_clock;
 pub(crate) mod class;
 pub(crate) mod closed;
+pub mod fast_path_log;
 pub(crate) mod floor;
+pub mod lazy_log;
 pub(crate) mod members;
 pub(crate) mod readsets;
 pub mod virtual_log_raft;
