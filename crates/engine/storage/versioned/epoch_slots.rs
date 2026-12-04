@@ -19,12 +19,40 @@
 //!
 //! In every interleaving, GC can never compute a watermark higher than any live [`EpochGuard`]'s
 //! snapshot timestamp or reclamation epoch.
+//!
+//! Steam pruning ([`WorkerTable::open_starts`]) keeps versions for each *exact* published
+//! timestamp, so `<=` is not enough there: a snapshot is returned only once the value stored
+//! before the fence equals the value `visible` holds after it ([`publish_stable`]). A GC scan that
+//! misses that store loaded `vis <= snap_ts` before its barrier, and one that sees it keeps
+//! `snap_ts` itself.
 
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crate::sync::{Mutex, OnceLock};
 use crate::Result;
 use std::marker::PhantomData;
+
+/// Stores `first` into `pin`, then republishes the newest `visible` until the value stored before
+/// a `SeqCst` fence is the value `visible` holds after it, and returns that stable timestamp
+/// (`None` once `visible` reaches [`TS_UNPINNED`]).
+///
+/// Bound: every extra pass is caused by a commit that advanced the monotone `visible`, so the
+/// passes never exceed the commits published during the call and end at [`TS_UNPINNED`] at most.
+fn publish_stable(pin: &AtomicU64, visible: &AtomicU64, first: u64) -> Option<u64> {
+    let mut ts = first;
+    loop {
+        pin.store(ts, Ordering::Release);
+        atomic::fence(Ordering::SeqCst);
+        let now = visible.load(Ordering::Acquire);
+        if now == ts {
+            return Some(ts);
+        }
+        if now == TS_UNPINNED {
+            return None;
+        }
+        ts = now;
+    }
+}
 
 /// Sentinel stored in [`WorkerSlot`] timestamp fields when no snapshot is pinned.
 /// Valid snapshot timestamps lie strictly in `0..TS_UNPINNED`.
@@ -526,17 +554,11 @@ impl WorkerTable {
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
         }
-        slot.snap_ts.store(v0, Ordering::Release);
-        atomic::fence(Ordering::SeqCst);
-        let v1 = visible.load(Ordering::Acquire);
-        if v1 == TS_UNPINNED {
+        let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
-        }
-        if v1 != v0 {
-            slot.snap_ts.store(v1, Ordering::Release);
-        }
+        };
         slot.read_closable.store(v1, Ordering::Release);
         Ok(v1)
     }
@@ -584,18 +606,12 @@ impl WorkerTable {
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
         }
-        slot.snap_ts.store(v0, Ordering::Release);
-        atomic::fence(Ordering::SeqCst);
-        let v1 = visible.load(Ordering::Acquire);
-        if v1 == TS_UNPINNED {
+        let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.is_txn.store(false, Ordering::Release);
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
-        }
-        if v1 != v0 {
-            slot.snap_ts.store(v1, Ordering::Release);
-        }
+        };
         Ok((slot_index, v1))
     }
 
@@ -610,16 +626,10 @@ impl WorkerTable {
         if v0 == TS_UNPINNED {
             return Err(LimboError::IntegerOverflow);
         }
-        slot.snap_ts.store(v0, Ordering::Release);
-        atomic::fence(Ordering::SeqCst);
-        let v1 = visible.load(Ordering::Acquire);
-        if v1 == TS_UNPINNED {
+        let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
             slot.snap_ts.store(prev, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
-        }
-        if v1 != v0 {
-            slot.snap_ts.store(v1, Ordering::Release);
-        }
+        };
         slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
         Ok(v1)
     }
@@ -644,19 +654,13 @@ impl WorkerTable {
             slot.epq_snap_ts.store(cur_snap, Ordering::Release);
             atomic::fence(Ordering::SeqCst);
         }
-        slot.snap_ts.store(v0, Ordering::Release);
-        atomic::fence(Ordering::SeqCst);
-        let v1 = visible.load(Ordering::Acquire);
-        if v1 == TS_UNPINNED {
+        let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
             slot.snap_ts.store(cur_snap, Ordering::Release);
             if !has_epq {
                 slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
             }
             return Err(LimboError::IntegerOverflow);
-        }
-        if v1 != v0 {
-            slot.snap_ts.store(v1, Ordering::Release);
-        }
+        };
         Ok(v1)
     }
 
@@ -882,10 +886,11 @@ impl<'a> EpochGuard<'a> {
     /// against a monotonically non-decreasing `visible` commit clock.
     ///
     /// Publishes initial `(ep0, v0)` before `fence(SeqCst)`, then re-reads `(ep1, v1)` after the
-    /// fence and publishes any monotonic advance (`v1 >= v0`, `ep1 >= ep0`). Because any
-    /// concurrent [`WorkerTable::gc_snapshot`] either precedes our fence (and read
-    /// `vis <= v1, cur_ep <= ep1`) or follows our fence (and observes `slot <= v1, slot <= ep1`),
-    /// GC can never miss this guard's returned `(snap_ts, epoch)`.
+    /// fence and publishes any monotonic advance (`ep1 >= ep0`; `snap_ts` through
+    /// [`publish_stable`] until the stored and re-read values agree). Because any concurrent
+    /// [`WorkerTable::gc_snapshot`] or [`WorkerTable::open_starts`] either precedes the last fence
+    /// (and read `vis <= v1, cur_ep <= ep1`) or follows it (and observes `slot == v1`,
+    /// `slot <= ep1`), GC can never miss this guard's returned `(snap_ts, epoch)`.
     pub fn enter(lease: &'a mut WorkerLease<'_>, visible: &AtomicU64) -> Result<Self> {
         let table = lease.table;
         let slot_index = lease.slot_index;
@@ -904,17 +909,19 @@ impl<'a> EpochGuard<'a> {
         atomic::fence(Ordering::SeqCst);
 
         let ep1 = table.global_epoch.0.load(Ordering::Acquire);
-        let v1 = visible.load(Ordering::Acquire);
-        if ep1 == EPOCH_UNPINNED || v1 == TS_UNPINNED {
+        let seen = visible.load(Ordering::Acquire);
+        let stable = match seen {
+            TS_UNPINNED => None,
+            _ if seen == v0 => Some(v0),
+            _ => publish_stable(&slot.snap_ts, visible, seen),
+        };
+        let Some(v1) = stable.filter(|_| ep1 != EPOCH_UNPINNED) else {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
-        }
+        };
         if ep1 != ep0 {
             slot.epoch.store(ep1, Ordering::Release);
-        }
-        if v1 != v0 {
-            slot.snap_ts.store(v1, Ordering::Release);
         }
 
         Ok(Self {
@@ -967,16 +974,10 @@ impl<'a> EpochGuard<'a> {
             return Err(LimboError::IntegerOverflow);
         }
         let prev = self.epq_snap_ts.unwrap_or(TS_UNPINNED);
-        slot.epq_snap_ts.store(v0, Ordering::Release);
-        atomic::fence(Ordering::SeqCst);
-        let v1 = visible.load(Ordering::Acquire);
-        if v1 == TS_UNPINNED {
+        let Some(v1) = publish_stable(&slot.epq_snap_ts, visible, v0) else {
             slot.epq_snap_ts.store(prev, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
-        }
-        if v1 != v0 {
-            slot.epq_snap_ts.store(v1, Ordering::Release);
-        }
+        };
         self.epq_snap_ts = Some(v1);
         Ok(v1)
     }
@@ -1003,19 +1004,13 @@ impl<'a> EpochGuard<'a> {
             atomic::fence(Ordering::SeqCst);
         }
 
-        slot.snap_ts.store(v0, Ordering::Release);
-        atomic::fence(Ordering::SeqCst);
-        let v1 = visible.load(Ordering::Acquire);
-        if v1 == TS_UNPINNED {
+        let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
             slot.snap_ts.store(prev_snap, Ordering::Release);
             if prev_epq.is_none() {
                 slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
             }
             return Err(LimboError::IntegerOverflow);
-        }
-        if v1 != v0 {
-            slot.snap_ts.store(v1, Ordering::Release);
-        }
+        };
         if prev_epq.is_none() {
             self.epq_snap_ts = Some(prev_snap);
         }
@@ -1043,16 +1038,10 @@ impl<'a> EpochGuard<'a> {
             return Err(LimboError::IntegerOverflow);
         }
         let prev_snap = self.snap_ts;
-        slot.snap_ts.store(v0, Ordering::Release);
-        atomic::fence(Ordering::SeqCst);
-        let v1 = visible.load(Ordering::Acquire);
-        if v1 == TS_UNPINNED {
+        let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
             slot.snap_ts.store(prev_snap, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
-        }
-        if v1 != v0 {
-            slot.snap_ts.store(v1, Ordering::Release);
-        }
+        };
         slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
         self.snap_ts = v1;
         self.epq_snap_ts = None;
@@ -1546,6 +1535,13 @@ impl StatusSlab {
     }
 }
 
+/// When a finalized transaction stops holding its slab open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Release {
+    Now,
+    Later,
+}
+
 /// Lock-free, bounded, epoch-reclaimed direct-indexed transaction status table.
 ///
 /// Replaces `Clock::states: Vec<Mutex<FxHashMap<u64, State>>>` with a fixed ring of `max_slabs`
@@ -1770,12 +1766,46 @@ impl TxnStatusTable {
         self.finalize(txn_id, ts)
     }
 
+    /// [`TxnStatusTable::commit`] that keeps `txn_id`'s slab from retiring until
+    /// [`TxnStatusTable::release_committed`]: the committer still names `txn_id` in rows it has
+    /// yet to stamp with `ts`, and a reader resolving one must find the status.
+    pub fn commit_pending(&self, txn_id: u64, ts: u64) -> Result<()> {
+        if ts == STATUS_OPEN {
+            return Err(LimboError::InvalidArgument(
+                "commit timestamp must be at least 1".into(),
+            ));
+        }
+        if ts >= STATUS_EMPTY {
+            return Err(LimboError::IntegerOverflow);
+        }
+        self.finalize_as(txn_id, ts, Release::Later)
+    }
+
+    /// Lets `txn_id`'s slab retire once more after [`TxnStatusTable::commit_pending`]. Refuses an
+    /// id whose slab is not the one it committed in (`NoSuchTransactionID`).
+    pub fn release_committed(&self, txn_id: u64) -> Result<()> {
+        let (slab_id, ring_idx, _) = self.locate(txn_id).ok_or(LimboError::IntegerOverflow)?;
+        let slab = self
+            .slabs
+            .get(ring_idx)
+            .ok_or_else(|| LimboError::InternalError("epoch_slots: missing status slab".into()))?;
+        if slab.slab_id.load(Ordering::Acquire) != slab_id {
+            return Err(LimboError::NoSuchTransactionID(txn_id.to_string()));
+        }
+        slab.open_count.fetch_sub(1, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// Atomically transitions `txn_id` from `Open` to `Aborted`.
     pub fn abort(&self, txn_id: u64) -> Result<()> {
         self.finalize(txn_id, STATUS_ABORTED)
     }
 
     fn finalize(&self, txn_id: u64, target_word: u64) -> Result<()> {
+        self.finalize_as(txn_id, target_word, Release::Now)
+    }
+
+    fn finalize_as(&self, txn_id: u64, target_word: u64, release: Release) -> Result<()> {
         let (slab_id, ring_idx, offset) = self.locate(txn_id).ok_or(LimboError::IntegerOverflow)?;
         let slab = self
             .slabs
@@ -1802,7 +1832,9 @@ impl TxnStatusTable {
                 // `open_count >= 1`, `slab` cannot retire or recycle; after `open_count` drops,
                 // never touch `slab` again so a preempted finalizer cannot ABA a recycled slab.
                 slab.finalized_count.fetch_add(1, Ordering::AcqRel);
-                slab.open_count.fetch_sub(1, Ordering::AcqRel);
+                if release == Release::Now {
+                    slab.open_count.fetch_sub(1, Ordering::AcqRel);
+                }
                 Ok(())
             }
             Err(STATUS_EMPTY) => Err(LimboError::NoSuchTransactionID(txn_id.to_string())),

@@ -1581,3 +1581,70 @@ fn cc1_dirty_range_and_direct_page_write_eliminates_8kib_shadow_copy_with_concur
         reads.load(Ordering::Relaxed),
     );
 }
+
+/// v1-gemini P1 #6 (CLAUDE.md rule 3): fill the root leaf of a tree in a two-page pool, then put
+/// one row more, whose root split needs two pages more. Expect the put refused (`DatabaseFull`)
+/// with that row absent, every earlier row read back, a row that fits still replaced and put
+/// after a removal, and the refusal repeated cleanly.
+#[test]
+fn a_root_split_refused_for_want_of_pages_leaves_the_tree_whole() {
+    let pool = Pool::new(2);
+    let tree = Tree::create(&pool, blink_cmp()).unwrap();
+    let mut d = Descender::new();
+    let value = [7u8; 200];
+    let key = |i: usize| format!("k{i:04}").into_bytes();
+    let mut stored = 0usize;
+    let refused = loop {
+        assert!(
+            stored < PAGE_SIZE / value.len(),
+            "a page can't hold {stored} rows"
+        );
+        match tree.put(&pool, &mut d, &key(stored), &value) {
+            Ok(prior) => {
+                assert_eq!(prior, None);
+                stored += 1;
+            }
+            Err(err) => break err,
+        }
+    };
+    assert!(
+        matches!(refused, LimboError::DatabaseFull),
+        "split refused as {refused:?}"
+    );
+    assert_eq!(tree.get(&pool, &mut d, &key(stored)).unwrap(), None);
+    for i in 0..stored {
+        assert_eq!(
+            tree.get(&pool, &mut d, &key(i)).unwrap().as_deref(),
+            Some(&value[..])
+        );
+    }
+
+    let replaced = [8u8; 200];
+    assert_eq!(
+        tree.put(&pool, &mut d, &key(0), &replaced)
+            .unwrap()
+            .as_deref(),
+        Some(&value[..])
+    );
+    assert_eq!(
+        tree.remove(&pool, &mut d, &key(1)).unwrap().as_deref(),
+        Some(&value[..])
+    );
+    assert_eq!(tree.put(&pool, &mut d, &key(stored), &value).unwrap(), None);
+    assert!(matches!(
+        tree.put(&pool, &mut d, &key(stored + 1), &value),
+        Err(LimboError::DatabaseFull)
+    ));
+    assert_eq!(tree.get(&pool, &mut d, &key(stored + 1)).unwrap(), None);
+    assert_eq!(
+        tree.get(&pool, &mut d, &key(0)).unwrap().as_deref(),
+        Some(&replaced[..])
+    );
+    assert_eq!(tree.get(&pool, &mut d, &key(1)).unwrap(), None);
+    for i in 2..=stored {
+        assert_eq!(
+            tree.get(&pool, &mut d, &key(i)).unwrap().as_deref(),
+            Some(&value[..])
+        );
+    }
+}

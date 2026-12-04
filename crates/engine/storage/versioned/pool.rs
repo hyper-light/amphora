@@ -750,6 +750,8 @@ impl Pool {
             .take_while(|&k| run_start(k) < frames)
             .map(|_| OnceLock::new())
             .collect();
+        // A machine whose profile can't be read aligns slabs to the page: the alignment every
+        // frame needs whatever the machine, so the pool still works, without its huge-page slabs.
         let slab_align = MachineProfile::current()
             .map(|profile| profile.slab_align_bytes())
             .unwrap_or(PAGE_SIZE);

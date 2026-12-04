@@ -109,6 +109,22 @@ fn update_scratch_ewma(ewma: &mut u64, sample: u64) {
     };
 }
 
+/// Bytes `v`'s backing buffer holds.
+#[inline]
+fn capacity_bytes<T>(v: &Vec<T>) -> u64 {
+    u64::try_from(v.capacity().saturating_mul(size_of::<T>())).unwrap_or(u64::MAX)
+}
+
+/// Frees an emptied pooled buffer whose capacity passed the CLRS §17.4 high water (`4×` its
+/// learned EWMA length), so the next transaction regrows it to what it uses.
+#[inline]
+fn contract_emptied<T>(v: &mut Vec<T>, ewma_len: u64) {
+    let high = ewma_len.saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER);
+    if u64::try_from(v.capacity()).unwrap_or(u64::MAX) > high {
+        *v = Vec::new();
+    }
+}
+
 /// Ids at or above this name a transaction; below it, a commit timestamp.
 const TX: u64 = 1 << 63;
 
@@ -1570,11 +1586,15 @@ pub struct TxnScratch {
     trees: Vec<u64>,
     locked: Vec<(u64, Vec<u8>)>,
     reads: Reads,
+    /// The charge for the capacity `trees`, `locked` and `reads` keep: the next transaction's
+    /// `read_bytes` starts at it.
+    retained_charged: u64,
     ewma_redo_bytes: u64,
     ewma_changed_len: u64,
     ewma_key_bytes: u64,
     ewma_trees_len: u64,
     ewma_locked_len: u64,
+    ewma_reads_len: u64,
 }
 
 struct TxnScratchParts {
@@ -1589,11 +1609,13 @@ struct TxnScratchParts {
     trees: Vec<u64>,
     locked: Vec<(u64, Vec<u8>)>,
     reads: Reads,
+    retained_charged: u64,
     ewma_redo_bytes: u64,
     ewma_changed_len: u64,
     ewma_key_bytes: u64,
     ewma_trees_len: u64,
     ewma_locked_len: u64,
+    ewma_reads_len: u64,
 }
 
 impl TxnScratch {
@@ -1614,11 +1636,13 @@ impl TxnScratch {
             trees: Vec::new(),
             locked: Vec::new(),
             reads: Reads::default(),
+            retained_charged: 0,
             ewma_redo_bytes: 0,
             ewma_changed_len: 0,
             ewma_key_bytes: 0,
             ewma_trees_len: 0,
             ewma_locked_len: 0,
+            ewma_reads_len: 0,
         }
     }
 
@@ -1635,6 +1659,7 @@ impl TxnScratch {
         let trees = std::mem::take(&mut self.trees);
         let locked = std::mem::take(&mut self.locked);
         let reads = std::mem::take(&mut self.reads);
+        let retained_charged = std::mem::take(&mut self.retained_charged);
         TxnScratchParts {
             arena,
             lease,
@@ -1647,11 +1672,13 @@ impl TxnScratch {
             trees,
             locked,
             reads,
+            retained_charged,
             ewma_redo_bytes: self.ewma_redo_bytes,
             ewma_changed_len: self.ewma_changed_len,
             ewma_key_bytes: self.ewma_key_bytes,
             ewma_trees_len: self.ewma_trees_len,
             ewma_locked_len: self.ewma_locked_len,
+            ewma_reads_len: self.ewma_reads_len,
         }
     }
 
@@ -1684,6 +1711,7 @@ impl Drop for TxnScratch {
         let trees = std::mem::take(&mut self.trees);
         let locked = std::mem::take(&mut self.locked);
         let reads = std::mem::take(&mut self.reads);
+        let retained_charged = std::mem::take(&mut self.retained_charged);
         drop(redo_bytes);
         drop(changed);
         drop(key_pool);
@@ -1693,7 +1721,8 @@ impl Drop for TxnScratch {
         let total = redo_charged
             .saturating_add(changed_cap_charged)
             .saturating_add(key_pool_cap_charged)
-            .saturating_add(key_pool_keys_charged);
+            .saturating_add(key_pool_keys_charged)
+            .saturating_add(retained_charged);
         if total > 0 {
             if let Some(mut lease) = self.lease.take() {
                 let _ = lease.resume();
@@ -1738,6 +1767,7 @@ pub struct Txn {
     ewma_key_bytes: u64,
     ewma_trees_len: u64,
     ewma_locked_len: u64,
+    ewma_reads_len: u64,
     /// Begin timestamp recorded only when `Clock::hot_keys` tracking is enabled (0 syscalls off).
     started_at: Option<Instant>,
     /// The trees it has changed a row of, each once, counted in [`Clock`]'s `writing` until it
@@ -1768,6 +1798,8 @@ pub struct Txn {
     /// Canonical transaction ledger (`docs/design/engine.md §16.1, §16.4`):
     /// `charged == redo.charged + changed_cap_charged + sum(changed[i].1.capacity())`.
     charged: u64,
+    /// The charge for its reads, plus, when it began from a [`TxnScratch`], the capacity that
+    /// scratch's `reads`, `trees` and `locked` kept.
     read_bytes: u64,
     rules: Rules,
     /// Whether its reads stand as PostgreSQL's SIREAD locks: kept past its commit for the SSI
@@ -1852,6 +1884,9 @@ struct Reads {
     /// narrower reads were let go ([`Reads::keep`]), so these reads no longer stand for what the
     /// transaction read, and a commit that validates by them refuses (decision 5).
     lost: bool,
+    /// The most reads held before a [`Reads::clear`] since the scratch last sampled it: the
+    /// transaction's read-set size for the pooled buffers' EWMA contraction.
+    used: usize,
 }
 
 /// The keys of a tree from `from` to `to`, both included (none: from the least, to the greatest).
@@ -1929,6 +1964,21 @@ impl Reads {
         self.points.is_empty() && self.spans.is_empty()
     }
 
+    /// Empties the reads, keeping the buffers' capacity, and records how many there were.
+    fn clear(&mut self) {
+        self.used = self
+            .used
+            .max(self.points.len().saturating_add(self.spans.len()));
+        self.points.clear();
+        self.spans.clear();
+        self.lost = false;
+    }
+
+    /// Bytes the emptied buffers still hold.
+    fn capacity_bytes(&self) -> u64 {
+        capacity_bytes(&self.points).saturating_add(capacity_bytes(&self.spans))
+    }
+
     /// Whether these reads saw `key` of tree `tree`: a row read under it, or a span holding it.
     fn covers(&self, v: &Versioned, tree: u64, key: &[u8]) -> Result<bool> {
         let mut points = self.points.iter().filter(|(t, _)| *t == tree).peekable();
@@ -1981,6 +2031,10 @@ struct Committed {
     in_at: Ts,
     writes: Vec<(u64, Vec<u8>)>,
     reads: Reads,
+    /// Whether it read rows under the database's serializable validation (precision or OCC)
+    /// and its reads were let go: an SSI commit after it takes it as having read whatever that
+    /// one wrote, the `in` edge it can no longer rule out.
+    reads_unkept: bool,
     out_first: Option<Ts>,
     /// Exact bytes charged to `HierarchicalBudget` for this kept commit.
     charge_bytes: u64,
@@ -1995,9 +2049,15 @@ impl Txn {
             || self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
     }
 
-    /// Whether it has changed a row of tree `tree` (G7 step 2, `AC-NS.2.1`).
+    /// Whether it has changed a row of tree `tree`, in place or buffered in its arena (G7 step 2,
+    /// `AC-NS.2.1`).
     pub fn wrote_tree(&self, tree: u64) -> bool {
         self.trees.contains(&tree)
+            || self.arena.as_ref().is_some_and(|a| {
+                a.writes().iter().any(|w| {
+                    w.tree() == tree && matches!(w.kind(), WriteKind::Put | WriteKind::Remove)
+                })
+            })
     }
 
     /// Its statements checked the schema against a header read in a pager snapshot begun when
@@ -2432,16 +2492,10 @@ impl Txn {
                 }
             }
 
-            // Clear reads and release per-txn read charges while retaining vector capacity.
-            self.reads.points.clear();
-            self.reads.spans.clear();
-            self.reads.lost = false;
+            self.reads.clear();
+            let used_reads =
+                u64::try_from(std::mem::take(&mut self.reads.used)).unwrap_or(u64::MAX);
             let read_bytes = std::mem::take(&mut self.read_bytes);
-            if read_bytes > 0 {
-                if let Some(ref mut lease) = lease_slot {
-                    lease.release(read_bytes);
-                }
-            }
 
             // Recycle `changed` inner key buffers into `key_pool` with zero heap frees/allocs.
             let cb = self.budget.credit_budget();
@@ -2610,6 +2664,41 @@ impl Txn {
                 payer.release(freed_pool);
             }
 
+            // The emptied `reads`, `trees` and `locked` keep their capacity only charged: the
+            // reads' charge covers it first, any shortfall is reserved, and a refusal frees them.
+            update_scratch_ewma(&mut self.ewma_reads_len, used_reads);
+            contract_emptied(&mut self.reads.points, self.ewma_reads_len);
+            contract_emptied(&mut self.reads.spans, self.ewma_reads_len);
+            contract_emptied(&mut self.trees, self.ewma_trees_len);
+            contract_emptied(&mut self.locked, self.ewma_locked_len);
+            let retained = self
+                .reads
+                .capacity_bytes()
+                .saturating_add(capacity_bytes(&self.trees))
+                .saturating_add(capacity_bytes(&self.locked));
+            let retained_charged = {
+                let mut payer = CreditPayer {
+                    lease: &mut lease_slot,
+                    budget: cb,
+                };
+                let covered = match retained.checked_sub(read_bytes) {
+                    None | Some(0) => true,
+                    Some(short) => payer
+                        .reserve_u64("a transaction's pooled buffers", short)
+                        .is_ok(),
+                };
+                if covered {
+                    payer.release(read_bytes.saturating_sub(retained));
+                    retained
+                } else {
+                    self.reads = Reads::default();
+                    self.trees = Vec::new();
+                    self.locked = Vec::new();
+                    payer.release(read_bytes);
+                    0
+                }
+            };
+
             let mut lease = lease_slot?;
             lease.park();
 
@@ -2638,11 +2727,13 @@ impl Txn {
                 trees,
                 locked,
                 reads,
+                retained_charged,
                 ewma_redo_bytes: self.ewma_redo_bytes,
                 ewma_changed_len: self.ewma_changed_len,
                 ewma_key_bytes: self.ewma_key_bytes,
                 ewma_trees_len: self.ewma_trees_len,
                 ewma_locked_len: self.ewma_locked_len,
+                ewma_reads_len: self.ewma_reads_len,
             });
         }
 
@@ -2869,11 +2960,13 @@ impl Clock {
             trees,
             locked,
             reads,
+            read_bytes,
             ewma_redo_bytes,
             ewma_changed_len,
             ewma_key_bytes,
             ewma_trees_len,
             ewma_locked_len,
+            ewma_reads_len,
         ) = match scratch {
             Some(s) => {
                 let mut parts = s.into_parts();
@@ -2894,11 +2987,13 @@ impl Clock {
                     parts.trees,
                     parts.locked,
                     parts.reads,
+                    parts.retained_charged,
                     parts.ewma_redo_bytes,
                     parts.ewma_changed_len,
                     parts.ewma_key_bytes,
                     parts.ewma_trees_len,
                     parts.ewma_locked_len,
+                    parts.ewma_reads_len,
                 )
             }
             None => (
@@ -2913,6 +3008,8 @@ impl Clock {
                 Vec::new(),
                 Vec::new(),
                 Reads::default(),
+                0,
+                0,
                 0,
                 0,
                 0,
@@ -2948,6 +3045,7 @@ impl Clock {
             ewma_key_bytes,
             ewma_trees_len,
             ewma_locked_len,
+            ewma_reads_len,
             started_at,
             trees,
             writer: None,
@@ -2958,7 +3056,7 @@ impl Clock {
             arena,
             pg_next_oid_high_water: 0,
             charged,
-            read_bytes: 0,
+            read_bytes,
             rules: Rules::default(),
             siread: false,
             reading: None,
@@ -3138,11 +3236,20 @@ impl Clock {
                 map.lock().insert(raw, ts);
             }
         } else {
-            self.statuses.commit(raw, ts)?;
+            self.statuses.commit_pending(raw, ts)?;
         }
         *last = ts;
         self.visible.store(ts, Ordering::Release);
         Ok(ts)
+    }
+
+    /// Lets `txn`'s status slab retire once its rows name its commit timestamp, not its id: the
+    /// end of what [`Clock::commit`] began.
+    fn stamped(&self, txn: &Txn) -> Result<()> {
+        if txn.in_overflow {
+            return Ok(());
+        }
+        self.statuses.release_committed(txn.id ^ TX)
     }
 
     /// `f` with the last commit's timestamp, while no commit can be published: a checkpoint's
@@ -4586,9 +4693,10 @@ impl VTree {
         if let Some(Some(v)) = value {
             Tree::check_row(key, v)?;
         }
-        self.tree.modify(pool, d, key, |cell| {
-            let mut heads = self.heads(key)?.lock();
-            let Some(head) = heads.get_mut(key).filter(|h| h.writer == txn.id) else {
+        // The head's `removed` follows the leaf only once the leaf has taken the change.
+        let removed = self.tree.modify(pool, d, key, |cell| {
+            let heads = self.heads(key)?.lock();
+            let Some(head) = heads.get(key).filter(|h| h.writer == txn.id) else {
                 return Err(LimboError::InternalError(
                     "versioned storage: a savepoint's row its transaction doesn't hold".into(),
                 ));
@@ -4597,7 +4705,7 @@ impl VTree {
                 Some(value) => value.map(Cow::Borrowed),
                 None => self.resolve_undo_top_value(head.undo_head)?.map(Cow::Owned),
             };
-            head.removed = value.is_none();
+            let removed = value.is_none();
             let change = match (value, cell) {
                 (Some(v), _) => Change::Put(
                     v,
@@ -4612,8 +4720,13 @@ impl VTree {
                 }),
                 (None, None) => Change::Keep,
             };
-            Ok((change, ()))
-        })
+            Ok((change, removed))
+        })?;
+        let mut heads = self.heads(key)?.lock();
+        if let Some(head) = heads.get_mut(key).filter(|h| h.writer == txn.id) {
+            head.removed = removed;
+        }
+        Ok(())
     }
 
     /// Puts back the version `txn` replaced under `key` (its rollback).
@@ -4627,59 +4740,25 @@ impl VTree {
     ) -> Result<()> {
         txn.check_budget(&clock.budget)?;
         self.check_budget(&clock.budget)?;
-        let mut detached = DetachedCharges::new(&clock.budget);
-        let res = self.tree.modify(pool, d, key, |cell| {
-            let mut heads = self.heads(key)?.lock();
-            let Some(head) = heads.get_mut(key) else {
-                return Ok((Change::Keep, ()));
+        // The leaf takes the prior version first and the head follows only once it has: a leaf
+        // change refused (a split without a page) leaves the head naming `txn`, its undo record
+        // in place, so readers still find the prior version and nothing is released.
+        let undone = self.tree.modify(pool, d, key, |cell| {
+            let heads = self.heads(key)?.lock();
+            let Some(head) = heads.get(key).filter(|h| h.writer == txn.id) else {
+                return Ok((Change::Keep, false));
             };
-            if head.writer != txn.id {
-                return Ok((Change::Keep, ()));
-            }
             if head.undo_head.is_none() {
                 // Brand-new key inserted by `txn` with no prior version: remove head and leaf cell.
-                if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
-                    detached.bytes = detached.bytes.saturating_add(
-                        u64::try_from(head_entry_bytes(removed_key.len())).unwrap_or(u64::MAX),
-                    );
-                    detached.detached = Some((removed_key, removed_head));
-                }
                 let change = match cell {
                     Some(_) => Change::Remove,
                     None => Change::Keep,
                 };
-                return Ok((change, ()));
+                return Ok((change, true));
             }
-            let popped_undo = head.undo_head;
-            let (prior_ts, prior_prev, prior_value) = {
-                let Some(undo) = self.undo.get() else {
-                    return Err(LimboError::Corrupt(
-                        "versioned storage: undo handle present without undo slab bank".into(),
-                    ));
-                };
-                let bank = undo.bank.read();
-                let delta = bank.get(popped_undo)?;
-                let val = if delta.is_removed() {
-                    None
-                } else {
-                    Some(delta.payload.to_vec()?)
-                };
-                (delta.commit_ts, delta.prev, val)
-            };
-            head.writer = prior_ts;
-            head.undo_head = prior_prev;
-            head.older_len = head.older_len.saturating_sub(1);
-            head.removed = prior_value.is_none();
-            detached.undo = self.undo.get();
-            detached.undo_handle = Some(popped_undo);
-            let change = if head.undo_head.is_none() && prior_ts == 0 {
+            let (prior_ts, prior_prev, prior_value) = self.undo_top(head.undo_head)?;
+            let change = if prior_prev.is_none() && prior_ts == 0 {
                 // No snapshot needs anything older: the row is as it was before any.
-                if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
-                    detached.bytes = detached.bytes.saturating_add(
-                        u64::try_from(head_entry_bytes(removed_key.len())).unwrap_or(u64::MAX),
-                    );
-                    detached.detached = Some((removed_key, removed_head));
-                }
                 match (prior_value, cell) {
                     (Some(v), _) => Change::Put(Cow::Owned(v), Flags::default()),
                     (None, Some(_)) => Change::Remove,
@@ -4700,10 +4779,60 @@ impl VTree {
                     }),
                 }
             };
-            Ok((change, ()))
-        });
+            Ok((change, true))
+        })?;
+        if !undone {
+            return Ok(());
+        }
+        let mut detached = DetachedCharges::new(&clock.budget);
+        let res = (|| -> Result<()> {
+            let mut heads = self.heads(key)?.lock();
+            let Some(head) = heads.get_mut(key).filter(|h| h.writer == txn.id) else {
+                return Ok(());
+            };
+            let forget = if head.undo_head.is_none() {
+                true
+            } else {
+                let popped_undo = head.undo_head;
+                let (prior_ts, prior_prev, prior_value) = self.undo_top(popped_undo)?;
+                head.writer = prior_ts;
+                head.undo_head = prior_prev;
+                head.older_len = head.older_len.saturating_sub(1);
+                head.removed = prior_value.is_none();
+                detached.undo = self.undo.get();
+                detached.undo_handle = Some(popped_undo);
+                head.undo_head.is_none() && prior_ts == 0
+            };
+            if forget {
+                if let Some((removed_key, removed_head)) = heads.remove_entry(key) {
+                    detached.bytes = detached.bytes.saturating_add(
+                        u64::try_from(head_entry_bytes(removed_key.len())).unwrap_or(u64::MAX),
+                    );
+                    detached.detached = Some((removed_key, removed_head));
+                }
+            }
+            Ok(())
+        })();
         drop(detached);
         res
+    }
+
+    /// The undo record `handle` names: its commit timestamp, the record before it, and its value
+    /// (`None`: the row was removed).
+    fn undo_top(&self, handle: VersionHandle) -> Result<(Ts, VersionHandle, Option<Vec<u8>>)> {
+        let Some(undo) = self.undo.get() else {
+            return Err(LimboError::Corrupt(
+                "versioned storage: undo handle present without undo slab bank".into(),
+            ));
+        };
+        let bank = undo.bank.read();
+        let delta = bank.get(handle)?;
+        let value = if delta.is_removed() {
+            None
+        } else {
+            Some(delta.payload.to_vec()?)
+        };
+        Ok((delta.commit_ts, delta.prev, value))
     }
 }
 
@@ -4903,7 +5032,12 @@ impl TxnEscrow<'_> {
 
     fn commit_all(mut self) -> Result<Vec<(EscrowSlotId, i64)>> {
         let mut committed = Vec::new();
-        let _ = committed.try_reserve_exact(self.reservations.len());
+        if committed
+            .try_reserve_exact(self.reservations.len())
+            .is_err()
+        {
+            return Err(LimboError::OutOfMemory);
+        }
         for (slot, res) in self.reservations.drain(..) {
             let value = res.commit()?;
             committed.push((slot, value));
@@ -5301,6 +5435,9 @@ impl Versioned {
         if !txn.arena.as_ref().is_some_and(|a| !a.writes().is_empty()) {
             return Ok(());
         }
+        // A header buffered before a savepoint rolled back carries an OID older than one the
+        // transaction already handed out (S1.5.4): the flushed `Op::Header` never goes below it.
+        let oid_floor = txn.pg_next_oid_high_water();
         let Some(arena) = txn.arena.take() else {
             return Ok(());
         };
@@ -5325,7 +5462,7 @@ impl Versioned {
                         })?;
                     }
                     WriteKind::HeaderUpdate => {
-                        let meta = HeaderMetadata::decode(val)?;
+                        let meta = HeaderMetadata::decode(val)?.with_monotonic_oid(oid_floor);
                         let op_len = redo::header_encoded_len();
                         let cb = self.clock.budget.credit_budget();
                         let mut payer = CreditPayer {
@@ -5416,9 +5553,7 @@ impl Versioned {
             if !txn.changed.is_empty()
                 && self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen
             {
-                reads.points.clear();
-                reads.spans.clear();
-                reads.lost = false;
+                reads.clear();
                 self.clock.budget.credit_budget().give(read_bytes);
                 return Err(LimboError::SchemaConflict);
             }
@@ -5441,9 +5576,7 @@ impl Versioned {
                             }
                         }
                     }
-                    reads.points.clear();
-                    reads.spans.clear();
-                    reads.lost = false;
+                    reads.clear();
                     self.clock.budget.credit_budget().give(read_bytes);
                     return Err(e);
                 }
@@ -5482,7 +5615,7 @@ impl Versioned {
             }
         };
         let track_hot_keys = self.clock.hot_keys().is_some();
-        for (tree, key) in &txn.changed {
+        let stamping = txn.changed.iter().try_for_each(|(tree, key)| {
             self.with_tree(*tree, |t| {
                 let mut heads = t.heads(key)?.lock();
                 if let Some(head) = heads.get_mut(key) {
@@ -5495,7 +5628,11 @@ impl Versioned {
             if track_hot_keys {
                 self.clock.observe_hot_key_commit(*tree, key);
             }
-        }
+            Ok::<(), LimboError>(())
+        });
+        let released = self.clock.stamped(&txn);
+        stamping?;
+        released?;
         let scratch = self.clock.forget(&mut txn, keep_scratch)?;
         Ok((ts, scratch))
     }
@@ -5726,11 +5863,15 @@ impl Versioned {
                         }
                         out_first = Some(out_first.map_or(c.ts, |o| o.min(c.ts)));
                     }
+                    let mut came_in = c.reads_unkept && !read_only;
                     for (tree, key) in &txn.changed {
-                        if c.reads.covers(self, *tree, key)? {
-                            in_last = Some(in_last.map_or(c.in_at, |i| i.max(c.in_at)));
+                        if came_in {
                             break;
                         }
+                        came_in = c.reads.covers(self, *tree, key)?;
+                    }
+                    if came_in {
+                        in_last = Some(in_last.map_or(c.in_at, |i| i.max(c.in_at)));
                     }
                 }
                 // `c -> txn -> o` with `o` committed no later than `c` (the same, a two-cycle).
@@ -5851,10 +5992,14 @@ impl Versioned {
         let keeps_writes =
             ssi || matches!(self.validation, Validation::Precision | Validation::Ssi);
         let keep_reads = ssi && !reads.is_empty();
+        let reads_unkept = !ssi
+            && !reads.is_empty()
+            && matches!(
+                self.validation_of(txn),
+                Validation::Precision | Validation::Occ
+            );
         if !keep_reads {
-            reads.points.clear();
-            reads.spans.clear();
-            reads.lost = false;
+            reads.clear();
         }
         let keep = (keeps_writes && !txn.changed.is_empty()) || keep_reads;
         let read_bytes = if keep_reads {
@@ -5880,9 +6025,7 @@ impl Versioned {
             .credit_budget()
             .take("a commit kept for validation", size_u64)
         {
-            reads.points.clear();
-            reads.spans.clear();
-            reads.lost = false;
+            reads.clear();
             self.clock.budget.credit_budget().give(read_bytes);
             return Err(e);
         }
@@ -5900,6 +6043,7 @@ impl Versioned {
             },
             writes: txn.changed.clone(),
             reads: kept_reads,
+            reads_unkept,
             out_first,
             charge_bytes: size_u64.saturating_add(read_bytes),
         }))
@@ -6539,6 +6683,42 @@ mod tests {
 
     fn db() -> Versioned {
         Versioned::new(20_000, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap()
+    }
+
+    /// S1.5.4 (v1-gemini P1 #5b): buffer a header with OID 100, take a savepoint, buffer one with
+    /// OID 200, roll back to the savepoint and commit. Expect the logged `Op::Header` to carry
+    /// OID 200, the transaction's high water, never the rolled-back-to 100.
+    #[test]
+    fn a_header_flushed_after_a_savepoint_rollback_keeps_the_oid_high_water() {
+        let v = db();
+        let mut d = Descender::new();
+        let header = |pg_next_oid| HeaderMetadata {
+            schema_cookie: 1,
+            user_version: 0,
+            application_id: 0,
+            pg_next_oid,
+        };
+        let mut txn = v.clock.begin().unwrap();
+        txn.set_header(header(100)).unwrap();
+        let sp = txn.savepoint();
+        txn.set_header(header(200)).unwrap();
+        v.rollback_to(&mut txn, sp, &mut d).unwrap();
+        let mut logged = Vec::new();
+        v.commit_logged(
+            txn,
+            &mut d,
+            |_| Ok(()),
+            |_, redo, ()| {
+                for op in OpIter::new(redo.as_bytes()) {
+                    if let OpRef::Header(meta) = op? {
+                        logged.push(meta.pg_next_oid);
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(logged, vec![200]);
     }
 
     /// Do: a transaction changes a row and adds one while another, begun before, reads; then it
@@ -7210,6 +7390,34 @@ mod tests {
                 .unwrap();
             let r = v.commit(a, &mut d);
             assert_eq!(refused(r), validation.is_none(), "{validation:?}");
+        }
+    }
+
+    /// S2.4.1 (T-G8.1.2, v2-claude P3 #2): on the default database (precision locking), do `s`
+    /// read `y` under its own SSI; `p`, on the database's validation, read `x` (or, as the
+    /// control, nothing), write `y` and commit; then `s` write `x` and commit. Expect: `p`
+    /// commits; `s` is refused where `p` read `x` (the cycle `p -> s -> p`) and commits where
+    /// `p` read nothing (the lone antidependency `s -> p`).
+    #[test]
+    fn s2_4_1_own_ssi_beside_a_precision_writer_never_commits_write_skew() {
+        for p_reads_x in [true, false] {
+            let v = xy(Validation::Precision);
+            let t = v.tree(0).unwrap();
+            let mut d = Descender::new();
+            let mut s = v.clock.begin().unwrap();
+            s.isolate(own(Some(Validation::Ssi)));
+            t.read(&v.pool, &mut d, &v.clock, &mut s, b"y").unwrap();
+            let mut p = v.clock.begin().unwrap();
+            if p_reads_x {
+                t.read(&v.pool, &mut d, &v.clock, &mut p, b"x").unwrap();
+            }
+            t.put(&v.pool, &mut d, &v.clock, &mut p, b"y", b"1")
+                .unwrap();
+            v.commit(p, &mut d).unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut s, b"x", b"1")
+                .unwrap();
+            let r = v.commit(s, &mut d);
+            assert_eq!(refused(r), p_reads_x, "p read x: {p_reads_x}");
         }
     }
 

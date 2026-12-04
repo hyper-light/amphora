@@ -944,6 +944,8 @@ impl Tree {
         flags: page::Flags,
     ) -> Result<Split> {
         let cmp = self.compare();
+        let level = page::level(w)?;
+        let root = self.reserve_root(pool, no, level)?;
         let right_no = pool.allocate()?;
         let mut right = pool.write(right_no)?;
         let separator = page::split(
@@ -953,13 +955,29 @@ impl Tree {
             (key, Tail::Value(value), flags),
             cmp,
         )?;
-        let level = page::level(w)?;
         Ok(Split {
             left: no,
             right: right_no,
             separator,
             level,
+            root,
         })
+    }
+
+    /// The page a split of page `no` at `level` makes the new root, taken before the split
+    /// changes anything when `no` is the root, so [`Tree::grow`] can't be refused after it: a
+    /// tree too tall, or a pool without a page, refuses the split with every page as it was. A
+    /// page taken for a split refused after it is never named and never read: its number is
+    /// skipped, as [`Pool::allocate`] skips one whose frame can't be had.
+    fn reserve_root(&self, pool: &Pool, no: u64, level: u8) -> Result<Option<u64>> {
+        if self.root() != no {
+            return Ok(None);
+        }
+        let above = level.checked_add(1).ok_or_else(too_tall)?;
+        if usize::from(above) >= MAX_LEVELS {
+            return Err(too_tall());
+        }
+        pool.allocate().map(Some)
     }
 
     /// Posts a split to the level above: the separator and the new page into the parent, which may
@@ -1006,6 +1024,8 @@ impl Tree {
     /// Splits the full inner page `w` (page `no`) and posts `child`'s separator into its half.
     fn split_inner(&self, pool: &Pool, w: &mut [u8], no: u64, child: &Split) -> Result<Split> {
         let cmp = self.compare();
+        let level = page::level(w)?;
+        let root = self.reserve_root(pool, no, level)?;
         let right_no = pool.allocate()?;
         let mut right = pool.write(right_no)?;
         let separator = page::split(
@@ -1019,27 +1039,26 @@ impl Tree {
             ),
             cmp,
         )?;
-        let level = page::level(w)?;
         Ok(Split {
             left: no,
             right: right_no,
             separator,
             level,
+            root,
         })
     }
 
-    /// Makes a new root over `split` if its page is the root: true once made. Called under the
-    /// latch of the page that split, so the root it compares with can't change meanwhile: only
-    /// this, under the root's latch, replaces the root.
+    /// Makes the page [`Tree::reserve_root`] took the new root over `split` if its page is the
+    /// root: true once made. Called under the latch of the page that split, so the root it
+    /// compares with can't change meanwhile: only this, under the root's latch, replaces the root.
     fn grow(&self, pool: &Pool, split: &Split) -> Result<bool> {
+        let Some(root) = split.root else {
+            return Ok(false);
+        };
         if self.root() != split.left {
             return Ok(false);
         }
         let level = split.level.checked_add(1).ok_or_else(too_tall)?;
-        if usize::from(level) >= MAX_LEVELS {
-            return Err(too_tall());
-        }
-        let root = pool.allocate()?;
         {
             let mut w = pool.write(root)?;
             page::init(&mut w, Kind::Inner, split.left)?;
@@ -1407,6 +1426,8 @@ struct Split {
     right: u64,
     separator: Vec<u8>,
     level: u8,
+    /// The page taken to become the new root when `left` was the root ([`Tree::reserve_root`]).
+    root: Option<u64>,
 }
 
 #[cfg(test)]

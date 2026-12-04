@@ -34,6 +34,7 @@ struct Counting;
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
     static COUNT: Cell<u64> = const { Cell::new(0) };
+    static FREED: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 // SAFETY: delegates directly to `System`; const-initialized thread-locals have no destructors
@@ -49,6 +50,11 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let _ = FREED.try_with(|freed| {
+            if let Some(n) = freed.get() {
+                freed.set(Some(n + layout.size() as u64));
+            }
+        });
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -62,6 +68,13 @@ fn allocations_in(work: impl FnOnce()) -> u64 {
     work();
     COUNTING.with(|on| on.set(false));
     COUNT.with(Cell::get)
+}
+
+/// Heap bytes this thread frees while `work` runs.
+fn bytes_freed_in(work: impl FnOnce()) -> u64 {
+    FREED.with(|freed| freed.set(Some(0)));
+    work();
+    FREED.with(|freed| freed.replace(None)).unwrap_or(0)
 }
 
 fn cmp(_: usize) -> Comparator {
@@ -1219,15 +1232,17 @@ fn w4_c3_r2_retained_pair_trees_keep_reclaimer_registered_past_versioned_drop() 
     assert_eq!(source.held(), 0);
 }
 
-/// W4-C3 R3 (`restore_leak`, P2): when `VTree::restore` detaches `prior` and/or `Head` inside
-/// `Tree::modify` and `modify` subsequently fails (e.g. `DatabaseFull` on a refused leaf split),
-/// all detached charges MUST still be released after the detached payloads drop and locks release,
-/// leaving zero leaked bytes in `Budget::held()`, `Budget::taken()`, and `Source::held()`.
+/// W4-C3 R3 (`restore_leak`, P2) and v1-gemini P0 #2: when `VTree::restore`'s leaf change is
+/// refused (`DatabaseFull` on a leaf split it needs), the rollback undoes nothing: the prior
+/// version stays in the undo chain, still charged, and `b"k"` reads back as committed
+/// (`[7u8; 900]`, never the aborted `b"s"`, never an error), both where that version's commit
+/// timestamp is known (`prior_ts > 0`) and where it was collected (`prior_ts == 0`). Teardown
+/// leaves zero bytes in `Source::held()`.
 #[test]
 fn w4_c3_r3_restore_refused_split_releases_detached_charges_zero_leak() {
     const BIG: usize = 900;
 
-    fn run_case(fill: bool) -> (u64, u64, Option<LimboError>, u64) {
+    fn run_case(fill: bool, collected: bool) -> (u64, u64, Option<LimboError>, u64) {
         let cap: u64 = 16 << 20;
         let source = Arc::new(CheckedSource::new(cap));
         // One-frame pool with no disk so any leaf split is refused with `DatabaseFull`.
@@ -1240,9 +1255,11 @@ fn w4_c3_r3_restore_refused_split_releases_detached_charges_zero_leak() {
         t.put(&v.pool, &mut d, &v.clock, &mut t0, b"k", &vec![7u8; BIG])
             .unwrap();
         v.commit(t0, &mut d).unwrap();
-        v.collect(&mut d).unwrap();
-        v.commit(v.clock.begin().unwrap(), &mut d).unwrap();
-        assert_eq!(v.budget_held(), 0);
+        if collected {
+            v.collect(&mut d).unwrap();
+            v.commit(v.clock.begin().unwrap(), &mut d).unwrap();
+            assert_eq!(v.budget_held(), 0);
+        }
 
         // T1 shrinks `k` so the 900-byte original value moves into `head.older`.
         let mut t1 = v.clock.begin().unwrap();
@@ -1277,6 +1294,14 @@ fn w4_c3_r3_restore_refused_split_releases_detached_charges_zero_leak() {
         let abort_err = v.abort(t1, &mut d).err();
         let after = v.budget_held();
 
+        let snap = v.clock.snapshot().unwrap();
+        assert_eq!(
+            t.get(&v.pool, &mut d, &v.clock, &snap, b"k").unwrap(),
+            Some(vec![7u8; BIG]),
+            "after the rollback (refused: {abort_err:?}) `k` must read back as committed"
+        );
+        v.clock.close(snap.start);
+
         // Keep an empty `Txn` (0 charged bytes) alive past `drop(v)` so `BudgetInner` stays alive
         // after `Versioned::drop` frees `recent` and `trees`: any leaked charge in `BudgetInner`
         // remains visible in `source.held()` instead of being masked by `BudgetInner::drop`.
@@ -1289,27 +1314,29 @@ fn w4_c3_r3_restore_refused_split_releases_detached_charges_zero_leak() {
         (before, after, abort_err, source_after_teardown)
     }
 
-    let (cb, ca, ce, c_src) = run_case(false);
-    assert!(ce.is_none(), "control abort must succeed, got {ce:?}");
-    assert_eq!(c_src, 0, "control teardown must leave 0 bytes in Source");
-    let control_freed = cb - ca;
-    assert!(control_freed > BIG as u64);
+    for collected in [true, false] {
+        let (cb, ca, ce, c_src) = run_case(false, collected);
+        assert!(ce.is_none(), "control abort must succeed, got {ce:?}");
+        assert_eq!(c_src, 0, "control teardown must leave 0 bytes in Source");
+        let control_freed = cb - ca;
+        assert!(control_freed > BIG as u64);
 
-    let (fb, fa, fe, f_src) = run_case(true);
-    assert!(
-        matches!(fe, Some(LimboError::DatabaseFull)),
-        "fault abort must surface DatabaseFull on refused split, got {fe:?}"
-    );
-    let fault_freed = fb - fa;
-    assert_eq!(
-        fault_freed, control_freed,
-        "failed restore leaked {} budget bytes (control_freed={control_freed}, fault_freed={fault_freed})",
-        control_freed.saturating_sub(fault_freed)
-    );
-    assert_eq!(
-        f_src, 0,
-        "failed restore must leave 0 bytes in Source after teardown while BudgetInner is still alive"
-    );
+        let (fb, fa, fe, f_src) = run_case(true, collected);
+        assert!(
+            matches!(fe, Some(LimboError::DatabaseFull)),
+            "fault abort must surface DatabaseFull on refused split, got {fe:?}"
+        );
+        let fault_freed = fb - fa;
+        assert!(
+            fault_freed + BIG as u64 <= control_freed,
+            "a refused restore keeps the prior version and its charge \
+             (control_freed={control_freed}, fault_freed={fault_freed})"
+        );
+        assert_eq!(
+            f_src, 0,
+            "failed restore must leave 0 bytes in Source after teardown while BudgetInner is still alive"
+        );
+    }
 }
 
 /// W4-C3 R3 (`frame_run_race`, P3): concurrent misses crossing into the same unmade run (run 8,
@@ -1966,5 +1993,97 @@ fn cc1_escrow_and_hot_key_hooks_concurrent_conservation_bounded_budget_zero_dead
         source.held(),
         0,
         "dropping Versioned must refund 100% of hot-key sketch, escrow table, and version bytes"
+    );
+}
+
+/// Seeds `rows` keys, then commits one transaction from a fresh [`TxnScratch`] that reads every
+/// key and changes one, returning the scratch the commit hands back.
+fn scratch_after_wide_read(v: &Versioned, d: &mut Descender, rows: u32) -> TxnScratch {
+    let t = v.tree(0).unwrap();
+    let key = |i: u32| format!("k{i:08}").into_bytes();
+    let mut seed = v.clock.begin().unwrap();
+    for i in 0..rows {
+        t.put(&v.pool, d, &v.clock, &mut seed, &key(i), b"v")
+            .unwrap();
+    }
+    v.commit(seed, d).unwrap();
+    let mut txn = v
+        .clock
+        .begin_with_scratch(TxnScratch::new(v.clock.budget()))
+        .unwrap();
+    for i in 0..rows {
+        let row = t.read(&v.pool, d, &v.clock, &mut txn, &key(i)).unwrap();
+        assert_eq!(row.as_deref(), Some(&b"v"[..]));
+    }
+    t.put(&v.pool, d, &v.clock, &mut txn, &key(0), b"w")
+        .unwrap();
+    let (_, back) = v
+        .commit_logged_returning_scratch(txn, d, |_| Ok(()), |_, _, ()| Ok(()))
+        .unwrap();
+    back.expect("scratch returned on commit")
+}
+
+/// Drops `scratch` and returns `(heap bytes freed, budget bytes released)`.
+fn drop_scratch(v: &Versioned, scratch: TxnScratch) -> (u64, u64) {
+    let budget = Arc::clone(v.clock.budget().credit_budget());
+    let used_with = budget.live_used();
+    let freed = bytes_freed_in(|| drop(scratch));
+    let released = used_with - budget.live_used();
+    (freed, released)
+}
+
+/// CLAUDE.md rule 2 (`AC-T1.2.1`, v1-claude P2): commit a 40,000-row read from a pooled
+/// [`TxnScratch`] under the default `Precision` validation; expect every heap byte the returned
+/// scratch keeps to be charged to the budget, so dropping it releases at least what it frees.
+#[test]
+fn p2_scratch_keeps_no_uncharged_read_set_capacity_after_a_wide_read() {
+    const ROWS: u32 = 40_000;
+    let mut v = Versioned::new(4096, 1, cmp)
+        .unwrap()
+        .with_validation(Validation::Precision);
+    v.clock = Clock::within(VersionBudget::shared(Arc::new(Capped::new(256 << 20))));
+    let mut d = Descender::new();
+    let scratch = scratch_after_wide_read(&v, &mut d, ROWS);
+    let (freed, released) = drop_scratch(&v, scratch);
+    assert_eq!(
+        freed.saturating_sub(released),
+        0,
+        "TxnScratch held {freed} B of heap but its drop released only {released} B of charge"
+    );
+}
+
+/// CLAUDE.md rule 2 and the CLRS §17.4 contraction (`AC-T1.2.1`, v1-claude P2): after one
+/// 40,000-row read, run 32 single-row read-and-write commits through the same scratch; expect the
+/// read set's buffer contracted back toward what they use, and nothing it keeps uncharged.
+#[test]
+fn p2_scratch_contracts_read_set_capacity_after_small_transactions() {
+    const ROWS: u32 = 40_000;
+    let mut v = Versioned::new(4096, 1, cmp)
+        .unwrap()
+        .with_validation(Validation::Precision);
+    v.clock = Clock::within(VersionBudget::shared(Arc::new(Capped::new(256 << 20))));
+    let t = v.tree(0).unwrap();
+    let mut d = Descender::new();
+    let mut scratch = Some(scratch_after_wide_read(&v, &mut d, ROWS));
+    for i in 0..32u32 {
+        let key = format!("k{i:08}").into_bytes();
+        let mut txn = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+        t.read(&v.pool, &mut d, &v.clock, &mut txn, &key).unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut txn, &key, b"x")
+            .unwrap();
+        let (_, back) = v
+            .commit_logged_returning_scratch(txn, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+            .unwrap();
+        scratch = back;
+    }
+    let (freed, released) = drop_scratch(&v, scratch.unwrap());
+    assert!(
+        freed < u64::from(ROWS) * 32 / 8,
+        "the 40,000-row read set's buffer must be contracted: the scratch still frees {freed} B"
+    );
+    assert_eq!(
+        freed.saturating_sub(released),
+        0,
+        "TxnScratch held {freed} B of heap but its drop released only {released} B of charge"
     );
 }

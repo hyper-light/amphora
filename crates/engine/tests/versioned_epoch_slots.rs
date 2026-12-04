@@ -71,6 +71,29 @@ impl VersionedOracleStore {
         pruned
     }
 
+    /// Steam pruning: keeps, per key, each version some open start in `starts` reads, the newest
+    /// version at or below `vis`, and every version above `vis`; drops the rest.
+    fn prune_steam(&self, starts: &[u64], vis: u64) -> usize {
+        let mut pruned = 0usize;
+        for lock in &self.keys {
+            let mut chain = lock.write().unwrap();
+            let kept: Vec<(u64, u64)> = chain
+                .iter()
+                .enumerate()
+                .filter(|&(i, &(ts, _))| {
+                    let superseded_at = chain.get(i + 1).map_or(u64::MAX, |&(next, _)| next);
+                    ts > vis
+                        || superseded_at > vis
+                        || starts.iter().any(|&s| ts <= s && s < superseded_at)
+                })
+                .map(|(_, &v)| v)
+                .collect();
+            pruned += chain.len() - kept.len();
+            *chain = kept;
+        }
+        pruned
+    }
+
     fn total_versions(&self) -> usize {
         self.keys
             .iter()
@@ -320,6 +343,149 @@ fn s1_1_1_concurrent_snapshot_vs_aggressive_gc() {
     let final_pruned = store.prune(final_wm.low_watermark);
     assert!(total_pruned.load(Ordering::Acquire) + final_pruned > 0);
     assert_eq!(store.total_versions(), KEY_COUNT);
+}
+
+/// S1.1.1 under Steam pruning: pin snapshots (read pins, txn pins and guards) while one
+/// committer advances `visible` on every key in turn and a GC thread prunes to exactly the
+/// versions `open_starts` names; expect every pinned reader to find the newest version at or
+/// below its snapshot, never an older survivor or nothing.
+#[test]
+fn s1_1_1_steam_open_starts_never_prunes_a_version_a_pinned_snapshot_reads() {
+    const READERS: usize = 6;
+    const KEY_COUNT: usize = 8;
+    const COMMITS: u64 = 20_000;
+    const PINS_PER_READER: usize = 1_500;
+
+    fn newest_at(key: usize, snap: u64) -> u64 {
+        let back = (snap % KEY_COUNT as u64 + KEY_COUNT as u64 - key as u64) % KEY_COUNT as u64;
+        snap.saturating_sub(back)
+    }
+
+    let workers = WorkerTable::new(READERS * 2).unwrap();
+    let visible = AtomicU64::new(0);
+    let store = VersionedOracleStore::new(KEY_COUNT);
+    let readers_done = AtomicUsize::new(0);
+    let reads_checked = AtomicUsize::new(0);
+    let pruned = AtomicUsize::new(0);
+    let start = Barrier::new(READERS + 2);
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for ts in 1..=COMMITS {
+                store.write(ts as usize % KEY_COUNT, ts);
+                visible.store(ts, Ordering::Release);
+                if readers_done.load(Ordering::Acquire) == READERS {
+                    break;
+                }
+            }
+        });
+        scope.spawn(|| {
+            start.wait();
+            while readers_done.load(Ordering::Acquire) < READERS {
+                let (starts, vis) = workers.open_starts(&visible);
+                pruned.fetch_add(store.prune_steam(&starts, vis), Ordering::Relaxed);
+            }
+        });
+        for r in 0..READERS {
+            let (workers, visible, store, start) = (&workers, &visible, &store, &start);
+            let (readers_done, reads_checked) = (&readers_done, &reads_checked);
+            scope.spawn(move || {
+                let check = |snap: u64| {
+                    for key in 0..KEY_COUNT {
+                        let want = newest_at(key, snap);
+                        assert_eq!(
+                            store.read_at(key, snap),
+                            Some((want, encode_version_value(key, want))),
+                            "Steam GC pruned key={key}'s version for pinned snap={snap}"
+                        );
+                        reads_checked.fetch_add(1, Ordering::Relaxed);
+                    }
+                };
+                let mut lease = workers.acquire().unwrap();
+                start.wait();
+                for step in 0..PINS_PER_READER {
+                    match (r + step) % 3 {
+                        0 => {
+                            let snap = workers.pin_read_snapshot(visible).unwrap();
+                            check(snap);
+                            workers.close_read_snapshot(snap);
+                        }
+                        1 => {
+                            let (slot, snap) = workers.pin_txn_snapshot(visible).unwrap();
+                            check(snap);
+                            let renewed = workers.renew_txn_snapshot(slot, visible).unwrap();
+                            check(renewed);
+                            workers.release_txn_slot(slot);
+                        }
+                        _ => {
+                            let mut guard = lease.enter(visible).unwrap();
+                            check(guard.snap_ts());
+                            let epq = guard.pin_epq(visible).unwrap();
+                            check(epq);
+                            let renewed = guard.renew(visible).unwrap();
+                            check(renewed);
+                        }
+                    }
+                }
+                readers_done.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+    });
+
+    assert!(reads_checked.load(Ordering::Acquire) >= READERS * PINS_PER_READER * KEY_COUNT);
+    assert!(
+        pruned.load(Ordering::Acquire) > 0,
+        "GC never pruned: the race was not exercised"
+    );
+}
+
+/// S1.1.4 (v1-gemini P1 #3): commit ids `0..4095` of a 4,096-entry slab, then id 4,095 with
+/// `commit_pending` (the committer still stamping its rows), and begin id 4,096 in the next slab
+/// while a reader keeps resolving 4,095 and the begin path retires and reclaims slabs. Expect the
+/// reader to see `Committed` throughout and the full slab to stay put until `release_committed`,
+/// after which it retires and is reclaimed.
+#[test]
+fn s1_1_4_a_commit_still_stamping_keeps_its_full_status_slab_resolvable() {
+    const SLAB: u64 = 4096;
+    let table = TxnStatusTable::new(SLAB as usize, 2).unwrap();
+    for id in 0..SLAB {
+        table.begin(id).unwrap();
+    }
+    for id in 0..SLAB - 1 {
+        table.commit(id, id + 1).unwrap();
+    }
+    table.commit_pending(SLAB - 1, SLAB).unwrap();
+
+    let stamping = AtomicBool::new(true);
+    let resolved = AtomicUsize::new(0);
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            while stamping.load(Ordering::Acquire) {
+                assert_eq!(table.resolve(SLAB - 1), TxnStatus::Committed(SLAB));
+                resolved.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        start.wait();
+        table.begin(SLAB).unwrap();
+        for epoch in 1..=8 {
+            assert_eq!(table.retire_completed(epoch).unwrap(), 0);
+            assert_eq!(table.reclaim(epoch + 1), 0);
+        }
+        while resolved.load(Ordering::Relaxed) == 0 {
+            thread::yield_now();
+        }
+        stamping.store(false, Ordering::Release);
+    });
+
+    assert_eq!(table.resolve(SLAB - 1), TxnStatus::Committed(SLAB));
+    table.release_committed(SLAB - 1).unwrap();
+    assert_eq!(table.retire_completed(9).unwrap(), 1);
+    assert_eq!(table.reclaim(10), 1);
+    assert_eq!(table.resolve(SLAB - 1), TxnStatus::Unknown);
+    assert_eq!(table.resolve(SLAB), TxnStatus::Open);
 }
 
 #[test]
