@@ -39,6 +39,7 @@ pub mod escrow_bamboo;
 #[cfg(test)]
 mod evict;
 pub mod hdcc_caracal;
+pub mod io_ring;
 pub mod log_overlay;
 #[cfg(test)]
 mod many_writers;
