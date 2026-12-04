@@ -572,8 +572,9 @@ impl SlabPool {
         Ok(Some(id))
     }
 
-    /// The frame of the page the policy evicts, out of the residency map; refused when every
-    /// frame is pinned.
+    /// The frame of the page the policy evicts, out of the residency map and holding no page, so
+    /// a reader still holding the page's old frame index is told it is not resident whatever
+    /// the frame does next; refused when every frame is pinned.
     fn evict(&self, residency: &mut Residency, unseen: bool) -> crate::Result<FrameId> {
         let victim = residency.policy.replace(|id| match self.frame(id) {
             Some(frame) if !frame.pinned() => {
@@ -597,6 +598,14 @@ impl SlabPool {
         if unseen {
             residency.policy.trim_ghosts();
         }
+        // Unpinned, so no writer holds it: only pinned frames are latched, and pins are taken
+        // under this lock.
+        let latch = self
+            .frame(victim.frame)
+            .and_then(OptimisticFrame::try_write_lock)
+            .ok_or_else(|| lost(victim.frame))?;
+        latch.retag(None);
+        drop(latch);
         Ok(victim.frame)
     }
 }

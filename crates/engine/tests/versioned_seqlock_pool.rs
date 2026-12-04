@@ -624,6 +624,15 @@ fn s1_4_3_c_every_frame_pinned_refuses_a_new_page_with_memory_budget() {
     });
     assert!(matches!(failed, Err(LimboError::InternalError(_))));
     assert_eq!(pool.resident(page(10)), None);
+    let mut word = [0u64; 1];
+    for evicted in [page(9), page(10)] {
+        assert_eq!(
+            pool.read_cell_words(freed_frame, evicted, 0..1, &mut word),
+            Err(ReadRefused::NotResident),
+            "a free frame answered for page {}",
+            evicted.get()
+        );
+    }
     let ten = pool.fix(page(10), loader(10, &loads)).unwrap();
     assert_eq!(ten.frame_id(), freed_frame);
     for pin in &pinned {
