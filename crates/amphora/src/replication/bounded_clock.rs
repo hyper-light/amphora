@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use amphora_engine::storage::versioned::shm_clock::{
     SHM_CLOCK_CELL_BYTES, ShmClockCell, ShmClockMap, ShmClockSample, ShmClockStatus,
@@ -32,6 +32,11 @@ const CAL_SEQLOCK_BUDGET: usize = SHM_CLOCK_CELL_BYTES;
 
 /// Parts-per-million denominator (`10^6`) for deterministic clock drift math.
 const PPM_DENOM: i128 = 1_000_000;
+
+/// Maximum accepted physical or remote nanosecond timestamp (`i64::MAX`, POSIX signed 64-bit
+/// nanosecond epoch horizon). Rejecting inputs above this ceiling leaves `2^63` strictly monotonic
+/// logical steps before `u64::MAX`, preventing hostile remote timestamps from freezing an HLC.
+const MAX_HLC_OBSERVE_NS: u64 = i64::MAX.cast_unsigned();
 
 /// Lock-free bounded time interval `[earliest_ns, latest_ns]` in nanoseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,10 +104,35 @@ pub trait BoundedClock: Send + Sync {
     fn now_bounds(&self) -> TimeInterval;
 }
 
+/// Validates a remote or physical nanosecond timestamp against the POSIX signed-64-bit horizon so
+/// `u64::MAX` saturation can never silently freeze monotonic progression.
+#[inline]
+fn validate_remote_ns(ts_ns: u64) -> Result<u64> {
+    if ts_ns > MAX_HLC_OBSERVE_NS {
+        return Err(LimboError::IntegerOverflow);
+    }
+    Ok(ts_ns)
+}
+
 /// Advances an atomic monotonic floor to at least `candidate`, returning the resulting floor.
 #[inline]
 fn atomic_raise_floor(floor: &AtomicU64, candidate: u64) -> u64 {
     floor.fetch_max(candidate, Ordering::AcqRel).max(candidate)
+}
+
+/// Advances an atomic monotonic floor strictly past its current value (`max(prev + 1, candidate)`),
+/// returning [`LimboError::IntegerOverflow`] if `prev == u64::MAX`.
+#[inline]
+fn atomic_try_next_strict(floor: &AtomicU64, candidate: u64) -> Result<u64> {
+    let mut prev = floor.load(Ordering::Acquire);
+    loop {
+        let stepped = prev.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        let next = stepped.max(candidate);
+        match floor.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(next),
+            Err(observed) => prev = observed,
+        }
+    }
 }
 
 /// Advances an atomic monotonic floor strictly past its current value (`max(prev + 1, candidate)`).
@@ -136,10 +166,10 @@ impl ShmClockSource {
 /// Lock-free bounded clock backed by a [`ShmClockCell`] or read-only OS-mapped [`ShmClockMap`].
 ///
 /// Automatically detects `Disrupted` status, expired leases (`latest_ns >= lease_expiry_ns` or
-/// `hlc_floor >= lease_expiry_ns`), backward steps, and sudden single-tick forward jumps past the
-/// prior lease horizon (`seq == prev_seq + 2 && latest_ns > prev_lease_expiry_ns`), widening
-/// uncertainty and maintaining a strictly monotonic HLC floor without locks, syscalls, or
-/// allocations.
+/// `hlc_floor >= lease_expiry_ns`), backward steps, and forward leaps past the prior lease horizon
+/// (`seq != prev_seq && latest_ns > prev_lease_expiry_ns`, catching steps even across multiple
+/// daemon publications between polls), widening uncertainty and maintaining a strictly monotonic
+/// HLC floor without locks, syscalls, or allocations.
 pub struct ShmBoundedClock {
     source: ShmClockSource,
     hlc_floor_ns: AtomicU64,
@@ -182,9 +212,18 @@ impl ShmBoundedClock {
         Self::from_map(ShmClockMap::open_readonly(path))
     }
 
-    /// Kulkarni's HLC receive rule: raises the monotonic floor to at least `remote_ts_ns`.
-    pub fn observe_remote_ns(&self, remote_ts_ns: u64) -> u64 {
-        atomic_raise_floor(&self.hlc_floor_ns, remote_ts_ns)
+    /// Kulkarni's HLC receive rule: raises the monotonic floor to at least `remote_ts_ns`,
+    /// refusing values past [`MAX_HLC_OBSERVE_NS`] with [`LimboError::IntegerOverflow`].
+    pub fn observe_remote_ns(&self, remote_ts_ns: u64) -> Result<u64> {
+        let valid = validate_remote_ns(remote_ts_ns)?;
+        Ok(atomic_raise_floor(&self.hlc_floor_ns, valid))
+    }
+
+    /// Issues a strictly increasing monotonic commit timestamp (`ts > every prior timestamp`),
+    /// returning [`LimboError::IntegerOverflow`] if the clock floor has exhausted `u64`.
+    pub fn try_next_monotonic_ts(&self) -> Result<u64> {
+        let bounds = self.now_bounds();
+        atomic_try_next_strict(&self.hlc_floor_ns, bounds.latest_ns)
     }
 
     /// Issues a strictly increasing monotonic commit timestamp (`ts > every prior timestamp`),
@@ -222,6 +261,7 @@ impl BoundedClock for ShmBoundedClock {
 
         let sample_invalid = sample.status != ShmClockStatus::Synchronized
             || sample.earliest_ns > sample.latest_ns
+            || sample.latest_ns > MAX_HLC_OBSERVE_NS
             || sample.lease_expiry_ns == 0
             || sample.latest_ns >= sample.lease_expiry_ns
             || prev_floor >= sample.lease_expiry_ns;
@@ -247,28 +287,31 @@ impl BoundedClock for ShmBoundedClock {
             };
         }
 
-        // A healthy shm daemon refreshes before its prior lease expires; a single publication
-        // (`seq == prev_seq + 2`) leaping past `prev_lease` proves a discontinuous forward step.
-        let single_tick_forward_jump = initialized
-            && sample.seq == prev_seq.wrapping_add(2)
+        // Any newly observed publication whose time horizon passed `prev_lease` cannot prove
+        // continuity from the prior certified lease (even if 2+ daemon updates landed between
+        // polls); widen uncertainty conservatively until the next in-lease refresh stabilizes.
+        let forward_step = initialized
+            && sample.seq != prev_seq
             && prev_lease > 0
             && sample.latest_ns > prev_lease;
         let backward_step =
             initialized && (sample.latest_ns < prev_floor || sample.earliest_ns < prev_earliest);
 
-        if single_tick_forward_jump {
+        if forward_step {
             if self
                 .last_seq
                 .compare_exchange(prev_seq, sample.seq, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                self.disrupted.store(true, Ordering::Release);
                 self.last_lease_expiry_ns
                     .store(sample.lease_expiry_ns, Ordering::Release);
-                self.disrupted.store(true, Ordering::Release);
                 self.detected_steps.fetch_add(1, Ordering::AcqRel);
             }
             let latest_ns = atomic_raise_floor(&self.hlc_floor_ns, sample.latest_ns);
             let earliest_ns = prev_earliest.min(sample.earliest_ns).min(latest_ns);
+            self.safe_earliest_ns
+                .fetch_min(earliest_ns, Ordering::AcqRel);
             return TimeInterval {
                 earliest_ns,
                 latest_ns,
@@ -480,8 +523,6 @@ impl HuygensClock {
                 rejected = rejected.saturating_add(1);
             }
         }
-        drop(ring);
-
         if accepted == 0 || min_lo > max_hi {
             return Err(LimboError::InternalError(
                 "huygens clock: calibration produced empty interval".into(),
@@ -493,7 +534,8 @@ impl HuygensClock {
         let max_i64 = i64::try_from(max_hi.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
             .map_err(|_| LimboError::IntegerOverflow)?;
 
-        self.publish_calibration(min_i64, max_i64);
+        self.publish_calibration(&ring, min_i64, max_i64);
+        drop(ring);
 
         let midpoint = min_lo.midpoint(max_hi);
         let offset_ns = i64::try_from(midpoint.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
@@ -509,8 +551,14 @@ impl HuygensClock {
         })
     }
 
-    fn publish_calibration(&self, min_offset: i64, max_offset: i64) {
-        let prev = self.cal_seq.fetch_add(1, Ordering::Acquire);
+    fn publish_calibration(
+        &self,
+        _guard: &MutexGuard<'_, VecDeque<ParsedProbe>>,
+        min_offset: i64,
+        max_offset: i64,
+    ) {
+        let prev = self.cal_seq.load(Ordering::Relaxed);
+        self.cal_seq.store(prev.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
         self.min_offset_ns.store(min_offset, Ordering::Relaxed);
         self.max_offset_ns.store(max_offset, Ordering::Relaxed);
@@ -537,14 +585,26 @@ impl HuygensClock {
         None
     }
 
-    /// Advances the local sans-IO physical clock reference monotonically.
+    /// Advances the local sans-IO physical clock reference monotonically, ignoring inputs past
+    /// [`MAX_HLC_OBSERVE_NS`].
     pub fn advance_local_ns(&self, local_ns: u64) {
-        self.local_now_ns.fetch_max(local_ns, Ordering::AcqRel);
+        if local_ns <= MAX_HLC_OBSERVE_NS {
+            self.local_now_ns.fetch_max(local_ns, Ordering::AcqRel);
+        }
     }
 
-    /// Kulkarni's HLC receive rule: advances the monotonic floor to at least `remote_ts_ns`.
-    pub fn observe_remote_ns(&self, remote_ts_ns: u64) -> u64 {
-        atomic_raise_floor(&self.hlc_floor_ns, remote_ts_ns)
+    /// Kulkarni's HLC receive rule: advances the monotonic floor to at least `remote_ts_ns`,
+    /// refusing values past [`MAX_HLC_OBSERVE_NS`] with [`LimboError::IntegerOverflow`].
+    pub fn observe_remote_ns(&self, remote_ts_ns: u64) -> Result<u64> {
+        let valid = validate_remote_ns(remote_ts_ns)?;
+        Ok(atomic_raise_floor(&self.hlc_floor_ns, valid))
+    }
+
+    /// Issues a strictly increasing monotonic commit timestamp, returning
+    /// [`LimboError::IntegerOverflow`] if the HLC floor has exhausted `u64`.
+    pub fn try_next_monotonic_ts(&self) -> Result<u64> {
+        let bounds = self.now_bounds();
+        atomic_try_next_strict(&self.hlc_floor_ns, bounds.latest_ns)
     }
 
     /// Issues a strictly increasing monotonic commit timestamp.
@@ -561,7 +621,9 @@ fn apply_signed_offset(base_ns: u64, offset_ns: i64) -> u64 {
     if shifted <= 0 {
         0
     } else {
-        u64::try_from(shifted).unwrap_or(u64::MAX)
+        u64::try_from(shifted)
+            .unwrap_or(MAX_HLC_OBSERVE_NS)
+            .min(MAX_HLC_OBSERVE_NS)
     }
 }
 
@@ -607,14 +669,25 @@ impl LocalHlcClock {
         }
     }
 
-    /// Advances the physical clock input; backward values are ignored cleanly.
+    /// Advances the physical clock input; backward values and inputs past [`MAX_HLC_OBSERVE_NS`]
+    /// are ignored cleanly.
     pub fn advance_ns(&self, physical_ns: u64) {
-        let _ = atomic_raise_floor(&self.floor_ns, physical_ns);
+        if physical_ns <= MAX_HLC_OBSERVE_NS {
+            let _ = atomic_raise_floor(&self.floor_ns, physical_ns);
+        }
     }
 
-    /// Kulkarni's HLC receive rule.
-    pub fn observe_ns(&self, remote_ns: u64) -> u64 {
-        atomic_raise_floor(&self.floor_ns, remote_ns)
+    /// Kulkarni's HLC receive rule, refusing values past [`MAX_HLC_OBSERVE_NS`] with
+    /// [`LimboError::IntegerOverflow`].
+    pub fn observe_ns(&self, remote_ns: u64) -> Result<u64> {
+        let valid = validate_remote_ns(remote_ns)?;
+        Ok(atomic_raise_floor(&self.floor_ns, valid))
+    }
+
+    /// Issues a strictly increasing monotonic timestamp, returning
+    /// [`LimboError::IntegerOverflow`] if the clock floor has reached `u64::MAX`.
+    pub fn try_next_monotonic_ts(&self) -> Result<u64> {
+        atomic_try_next_strict(&self.floor_ns, 0)
     }
 
     /// Issues a strictly increasing monotonic timestamp.
@@ -701,9 +774,7 @@ impl SimulatedBoundedClock {
         let _ = self.cell.publish(earliest, latest, lease_expiry, status);
     }
 
-    /// Advances simulated physical time normally (applying configured `drift_ppm`). If `delta_ns`
-    /// spans more than half a lease period, publishes one intermediate lease renewal so normal
-    /// elapsed time is distinguished from a single-tick clock step.
+    /// Advances simulated physical time normally (applying configured `drift_ppm`).
     pub fn advance_ns(&self, delta_ns: u64) {
         let Ok(mut st) = self.state.lock() else {
             return;
@@ -718,25 +789,13 @@ impl SimulatedBoundedClock {
             if scaled <= 0 {
                 0
             } else {
-                u64::try_from(scaled).unwrap_or(u64::MAX)
+                u64::try_from(scaled).unwrap_or(MAX_HLC_OBSERVE_NS)
             }
         };
-        let half_lease = st.lease_duration_ns.checked_div(2).unwrap_or(1).max(1);
-        if drifted_delta > half_lease && !st.forced_disrupted && !st.lease_expired {
-            let mid = st
-                .physical_ns
-                .saturating_add(drifted_delta.checked_div(2).unwrap_or(0));
-            let mut mid_state = SimClockState {
-                physical_ns: mid,
-                ..*st
-            };
-            self.publish_state(&mid_state);
-            mid_state.physical_ns = st.physical_ns.saturating_add(drifted_delta);
-            st.physical_ns = mid_state.physical_ns;
-            self.publish_state(&st);
-            return;
-        }
-        st.physical_ns = st.physical_ns.saturating_add(drifted_delta);
+        st.physical_ns = st
+            .physical_ns
+            .saturating_add(drifted_delta)
+            .min(MAX_HLC_OBSERVE_NS);
         self.publish_state(&st);
     }
 
@@ -784,9 +843,16 @@ impl SimulatedBoundedClock {
         }
     }
 
-    /// Kulkarni's HLC receive rule.
-    pub fn observe_remote_ns(&self, remote_ts_ns: u64) -> u64 {
+    /// Kulkarni's HLC receive rule, refusing values past [`MAX_HLC_OBSERVE_NS`] with
+    /// [`LimboError::IntegerOverflow`].
+    pub fn observe_remote_ns(&self, remote_ts_ns: u64) -> Result<u64> {
         self.reader.observe_remote_ns(remote_ts_ns)
+    }
+
+    /// Issues a strictly increasing monotonic commit timestamp, returning
+    /// [`LimboError::IntegerOverflow`] if the HLC floor has exhausted `u64`.
+    pub fn try_next_monotonic_ts(&self) -> Result<u64> {
+        self.reader.try_next_monotonic_ts()
     }
 
     /// Issues a strictly increasing monotonic commit timestamp.

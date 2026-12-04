@@ -36,10 +36,13 @@ use amphora::replication::bounded_clock::{
     BoundedClock, HuygensClock, LocalHlcClock, PeerProbeSample, ShmBoundedClock,
     SimulatedBoundedClock, TimeInterval,
 };
-use amphora::replication::fast_path_log::{CommitPath, FastPathConfig, FastPathLoglet, LinkFault};
+use amphora::replication::fast_path_log::{
+    CommitPath, FastPathConfig, FastPathLoglet, LinkFault, ProposalId,
+};
 use amphora::replication::lazy_log::{LazyLogConfig, LazyOrderLoglet, LogOrderingMode};
 use amphora_engine::LimboError;
 use amphora_engine::storage::versioned::disk::Simulated;
+use amphora_engine::storage::versioned::resolver::EventBell;
 use amphora_engine::storage::versioned::shm_clock::{
     SHM_CLOCK_CELL_BYTES, STATUS_SYNCHRONIZED, ShmClockCell, ShmClockMap, ShmClockStatus,
 };
@@ -870,14 +873,31 @@ fn s8_2_3_live_virtual_log_hot_swap_under_continuous_appends() {
 
     let chain = VirtualLogChain::new(&eager_start, 4).unwrap();
     let written_count = AtomicU64::new(0);
+    let swap_stage = AtomicU64::new(0);
+    let progress_bell = EventBell::new();
     let hlc_gen = AtomicU64::new(1000);
     let stop = AtomicBool::new(false);
 
     let (expected, boundaries): (BTreeMap<u64, Vec<u8>>, [LogPos; 3]) = std::thread::scope(|s| {
         // Continuous writer appending monotonically stamped payloads across every live hot-swap.
+        // Stage fences keep each reconfigure racing concurrently with 40 in-flight appends while
+        // preventing fast scheduling from finishing all 400 appends before a swap runs.
         let writer = s.spawn(|| {
             let mut map = BTreeMap::new();
             for seq in 1..=400u64 {
+                let required_stage = match seq {
+                    121..=220 => 1,
+                    221..=320 => 2,
+                    321..=400 => 3,
+                    _ => 0,
+                };
+                while swap_stage.load(Ordering::Acquire) < required_stage {
+                    let epoch = progress_bell.epoch();
+                    if swap_stage.load(Ordering::Acquire) >= required_stage {
+                        break;
+                    }
+                    let _ = progress_bell.wait_until(epoch, hang_guard());
+                }
                 let payload = format!("hot-swap-entry-{seq:04}").into_bytes();
                 let hlc = hlc_gen.fetch_add(10, Ordering::SeqCst);
                 let ticket = chain.append(&payload, hlc).unwrap();
@@ -887,28 +907,40 @@ fn s8_2_3_live_virtual_log_hot_swap_under_continuous_appends() {
                     "duplicate LogPos assigned across hot-swap: {pos:?}"
                 );
                 written_count.store(seq, Ordering::Release);
+                let _ = progress_bell.ring_all();
             }
             stop.store(true, Ordering::Release);
+            let _ = progress_bell.ring_all();
             map
         });
 
         let wait_written = |target: u64| {
             while written_count.load(Ordering::Acquire) < target && !stop.load(Ordering::Acquire) {
-                std::thread::yield_now();
+                let epoch = progress_bell.epoch();
+                if written_count.load(Ordering::Acquire) >= target || stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = progress_bell.wait_until(epoch, hang_guard());
             }
         };
 
         // Swap 1: Eager -> FastPathLoglet
         wait_written(80);
         let l1 = chain.reconfigure(&fast_loglet).unwrap();
+        swap_stage.store(1, Ordering::Release);
+        let _ = progress_bell.ring_all();
 
         // Swap 2: FastPathLoglet -> LazyOrderLoglet (LazyOnRead)
         wait_written(180);
         let l2 = chain.reconfigure(&lazy_loglet).unwrap();
+        swap_stage.store(2, Ordering::Release);
+        let _ = progress_bell.ring_all();
 
         // Swap 3: LazyOrderLoglet -> Eager
         wait_written(280);
         let l3 = chain.reconfigure(&eager_end).unwrap();
+        swap_stage.store(3, Ordering::Release);
+        let _ = progress_bell.ring_all();
 
         let map = writer.join().unwrap();
         (map, [l1, l2, l3])
@@ -1079,4 +1111,382 @@ fn lazy_and_fastpath_bounds_conflicts_and_compaction_recovery() {
     let i1 = missing_clock.now_bounds();
     assert!(missing_clock.is_disrupted());
     assert!(i1.latest_ns > i0.latest_ns);
+}
+
+#[test]
+fn r1_lazy_on_read_real_time_order_ticket_positions_and_rising_hlc() {
+    // 1. VirtualLog::append in LazyOnRead enforces strictly rising hlc_ts (matching virtual_log.rs
+    //    and Eager mode) and refuses non-rising timestamps without mutating durable state.
+    let log = LazyOrderLoglet::new(LazyLogConfig {
+        mode: LogOrderingMode::LazyOnRead,
+        shard_count: 2,
+        replicas_per_shard: 3,
+        memory_budget_bytes: 1 << 20,
+        target_seal_ns: 1_000_000,
+        initial_seal_bytes_per_sec: None,
+    })
+    .unwrap();
+    let t_w2 = log.append(b"W2", 101).unwrap();
+    let p_w2 = log.await_durable(t_w2, hang_guard()).unwrap();
+    assert_eq!(p_w2, LogPos(1));
+
+    let non_rising = log.append(b"W1", 100);
+    assert!(
+        matches!(non_rising, Err(LimboError::InvalidArgument(_))),
+        "LazyOnRead VirtualLog::append must refuse non-rising HLC; got {non_rising:?}"
+    );
+    assert_eq!(log.durable_pos(), LogPos(1));
+
+    let t_w3 = log.append(b"W3", 102).unwrap();
+    let p_w3 = log.await_durable(t_w3, hang_guard()).unwrap();
+    assert_eq!(p_w3, LogPos(2));
+
+    let recs = log.read_durable(LogPos(0)).unwrap();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0].pos, p_w2);
+    assert_eq!(recs[0].payload, b"W2");
+    assert_eq!(recs[1].pos, p_w3);
+    assert_eq!(recs[1].payload, b"W3");
+    assert!(recs[0].hlc_ts < recs[1].hlc_ts);
+
+    // 2. append_unordered across shards with out-of-order HLCs still seals in real-time ingest
+    //    (durable_seq) order so a write that completed first is NEVER ordered after a later write.
+    let unordered = LazyOrderLoglet::new(LazyLogConfig {
+        mode: LogOrderingMode::LazyOnRead,
+        shard_count: 2,
+        replicas_per_shard: 3,
+        memory_budget_bytes: 1 << 20,
+        target_seal_ns: 1_000_000,
+        initial_seal_bytes_per_sec: None,
+    })
+    .unwrap();
+    unordered.append_unordered(0, b"W2", 101).unwrap();
+    unordered.append_unordered(1, b"W1", 100).unwrap();
+    let sealed = unordered.read_durable(LogPos(0)).unwrap();
+    assert_eq!(sealed.len(), 2);
+    assert_eq!(sealed[0].pos, LogPos(1));
+    assert_eq!(sealed[0].payload, b"W2");
+    assert_eq!(sealed[1].pos, LogPos(2));
+    assert_eq!(sealed[1].payload, b"W1");
+    assert!(
+        sealed[0].hlc_ts < sealed[1].hlc_ts,
+        "sealed HLC timestamps must stay strictly rising: {sealed:?}"
+    );
+
+    // 3. Multi-shard VirtualLog::append across interleaved seals: every returned LogPos ticket
+    //    must always point to its exact own payload.
+    let multi = LazyOrderLoglet::new(LazyLogConfig {
+        mode: LogOrderingMode::LazyOnRead,
+        shard_count: 4,
+        replicas_per_shard: 3,
+        memory_budget_bytes: 1 << 20,
+        target_seal_ns: 1_000_000,
+        initial_seal_bytes_per_sec: None,
+    })
+    .unwrap();
+    let mut ticket_map = BTreeMap::new();
+    for seq in 1..=64u64 {
+        let payload = format!("ticket-owned-{seq:03}").into_bytes();
+        let ticket = multi.append(&payload, seq * 10).unwrap();
+        let pos = multi.await_durable(ticket, hang_guard()).unwrap();
+        assert_eq!(pos, LogPos(seq));
+        assert!(ticket_map.insert(pos.0, payload).is_none());
+        if seq % 11 == 0 {
+            let _ = multi.seal_barrier().unwrap();
+        }
+    }
+    let all = multi.read_durable(LogPos(0)).unwrap();
+    assert_eq!(all.len(), 64);
+    for rec in all {
+        assert_eq!(
+            ticket_map.get(&rec.pos.0).map(Vec::as_slice),
+            Some(rec.payload.as_slice()),
+            "ticket position {:?} held wrong record",
+            rec.pos
+        );
+    }
+}
+
+#[test]
+fn r2_eager_quorum_loss_refuses_atomically_without_durable_leak() {
+    let eager = LazyOrderLoglet::new(LazyLogConfig {
+        mode: LogOrderingMode::Eager,
+        shard_count: 2,
+        replicas_per_shard: 3,
+        memory_budget_bytes: 1 << 20,
+        target_seal_ns: 1_000_000,
+        initial_seal_bytes_per_sec: None,
+    })
+    .unwrap();
+    eager.kill_shard_replica(1, 0).unwrap();
+    eager.kill_shard_replica(1, 1).unwrap();
+
+    let before = eager.durable_pos();
+    let first = eager.append(b"X", 10);
+    assert!(
+        matches!(first, Err(LimboError::Busy)),
+        "Eager append with a quorum-less shard must return Busy; got {first:?}"
+    );
+    assert_eq!(
+        eager.durable_pos(),
+        before,
+        "refused Eager append must NOT advance durable_pos"
+    );
+    assert_eq!(eager.stats().unordered_entries, 0);
+    assert_eq!(eager.last_hlc().unwrap(), 0);
+
+    // Retrying with the exact same HLC must also fail cleanly with Busy (not InvalidArgument).
+    let retry = eager.append(b"X", 10);
+    assert!(
+        matches!(retry, Err(LimboError::Busy)),
+        "retry after atomic Busy refusal must also see Busy; got {retry:?}"
+    );
+    assert_eq!(eager.durable_pos(), before);
+    assert_eq!(eager.stats().unordered_entries, 0);
+
+    // In LazyOnRead mode, if auto-seal hits Busy on another shard AFTER shard 0 durably ingested,
+    // the caller must still receive its durable ticket (never a false refusal that invites retry).
+    let lazy = LazyOrderLoglet::new(LazyLogConfig {
+        mode: LogOrderingMode::LazyOnRead,
+        shard_count: 2,
+        replicas_per_shard: 3,
+        memory_budget_bytes: 1024,
+        target_seal_ns: 1_000,
+        initial_seal_bytes_per_sec: Some(1_000_000), // max_unordered_bytes = 1
+    })
+    .unwrap();
+    lazy.kill_shard_replica(1, 0).unwrap();
+    lazy.kill_shard_replica(1, 1).unwrap();
+    let ticket = lazy.append_unordered(0, b"durable-on-s0", 10).unwrap();
+    assert_eq!(ticket.shard, 0);
+    assert_eq!(lazy.durable_pos(), LogPos(1));
+    assert!(matches!(lazy.seal_barrier(), Err(LimboError::Busy)));
+}
+
+#[test]
+fn r3_shm_clock_detects_multi_publication_forward_step_past_lease() {
+    const MS: u64 = 1_000_000;
+    const BASE: u64 = 1_000_000_000_000;
+    const HALF_EPS: u64 = 50_000;
+    const LEASE: u64 = 100 * MS;
+
+    let publish = |cell: &ShmClockCell, t: u64| {
+        cell.publish(
+            t - HALF_EPS,
+            t + HALF_EPS,
+            t + HALF_EPS + LEASE,
+            ShmClockStatus::Synchronized,
+        )
+        .unwrap();
+    };
+
+    let cell = Arc::new(ShmClockCell::new_local(
+        BASE - HALF_EPS,
+        BASE + HALF_EPS,
+        BASE + HALF_EPS + LEASE,
+        ShmClockStatus::Synchronized,
+    ));
+    let clock = ShmBoundedClock::from_cell(Arc::clone(&cell));
+    let b0 = clock.now_bounds();
+    assert_eq!(b0.earliest_ns, BASE - HALF_EPS);
+    assert_eq!(clock.detected_steps(), 0);
+    assert!(!clock.is_disrupted());
+
+    // Multiple healthy publications within the prior lease horizon must NOT trigger a false step.
+    publish(&cell, BASE + 10 * MS);
+    publish(&cell, BASE + 20 * MS);
+    let b_ok = clock.now_bounds();
+    assert_eq!(clock.detected_steps(), 0);
+    assert!(!clock.is_disrupted());
+    assert_eq!(b_ok.earliest_ns, BASE + 20 * MS - HALF_EPS);
+
+    // One healthy refresh + one +500 ms jump between polls (seq advances by +4) MUST be caught.
+    let t1 = BASE + 30 * MS;
+    publish(&cell, t1);
+    let t2 = t1 + 500 * MS;
+    publish(&cell, t2);
+    let jumped = clock.now_bounds();
+    assert!(
+        clock.detected_steps() >= 1,
+        "multi-publication +500 ms step must be detected"
+    );
+    assert!(clock.is_disrupted());
+    assert!(
+        jumped.earliest_ns <= b_ok.earliest_ns,
+        "earliest_ns must remain conservatively widened; got {}",
+        jumped.earliest_ns
+    );
+    assert!(jumped.uncertainty_ns() >= 500 * MS);
+
+    // Next healthy refresh within the new lease restores tight uncertainty.
+    publish(&cell, t2 + 10 * MS);
+    let recovered = clock.now_bounds();
+    assert!(!clock.is_disrupted());
+    assert_eq!(recovered.uncertainty_ns(), 2 * HALF_EPS);
+}
+
+#[test]
+fn r4_huygens_concurrent_record_probe_preserves_seqlock_integrity() {
+    const BASE: u64 = 1_000_000_000_000;
+    let clock = Arc::new(HuygensClock::new(BASE, 8).unwrap());
+    let mk = |t: u64| PeerProbeSample::new(t, t + 1_000, t + 1_500, t + 3_000).unwrap();
+    clock.record_probe(mk(BASE)).unwrap();
+    assert!(clock.now_bounds().earliest_ns > 0);
+
+    let writers = 16usize;
+    let readers = 4usize;
+    let iters = 10_000u64;
+    let barrier = Arc::new(Barrier::new(writers + readers));
+    let done = Arc::new(AtomicBool::new(false));
+
+    std::thread::scope(|s| {
+        let mut wh = Vec::with_capacity(writers);
+        for i in 0..writers {
+            let c = Arc::clone(&clock);
+            let b = Arc::clone(&barrier);
+            wh.push(s.spawn(move || {
+                b.wait();
+                for k in 0..iters {
+                    let t = BASE + k * 10_000 + (i as u64);
+                    c.record_probe(mk(t)).unwrap();
+                }
+            }));
+        }
+        let mut rh = Vec::with_capacity(readers);
+        for _ in 0..readers {
+            let c = Arc::clone(&clock);
+            let b = Arc::clone(&barrier);
+            let d = Arc::clone(&done);
+            rh.push(s.spawn(move || {
+                b.wait();
+                let mut prev_latest = 0u64;
+                while !d.load(Ordering::Acquire) {
+                    let iv = c.now_bounds();
+                    assert!(iv.earliest_ns <= iv.latest_ns);
+                    assert!(iv.latest_ns >= prev_latest);
+                    prev_latest = iv.latest_ns;
+                }
+            }));
+        }
+        for h in wh {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for h in rh {
+            h.join().unwrap();
+        }
+    });
+
+    clock.record_probe(mk(BASE + iters * 10_000 + 1)).unwrap();
+    for _ in 0..1_000 {
+        let iv = clock.now_bounds();
+        assert!(
+            iv.earliest_ns > 0,
+            "calibration seqlock fell back to earliest=0 after concurrent record_probe: {iv:?}"
+        );
+    }
+}
+
+#[test]
+fn r6_hlc_guards_u64_max_without_freezing() {
+    const BASE: u64 = 1_000_000_000_000;
+
+    let local = LocalHlcClock::new(BASE);
+    let a = local.next_monotonic_ts();
+    assert!(matches!(
+        local.observe_ns(u64::MAX),
+        Err(LimboError::IntegerOverflow)
+    ));
+    assert!(matches!(
+        local.observe_ns(u64::MAX - 1),
+        Err(LimboError::IntegerOverflow)
+    ));
+    let b = local.next_monotonic_ts();
+    let d = local.next_monotonic_ts();
+    assert!(
+        a < b && b < d,
+        "LocalHlcClock must remain strictly increasing after observe_ns(u64::MAX): a={a} b={b} d={d}"
+    );
+    assert_eq!(local.observe_ns(BASE + 10_000).unwrap(), BASE + 10_000);
+    assert!(local.try_next_monotonic_ts().unwrap() > BASE + 10_000);
+    assert!(matches!(
+        LocalHlcClock::new(u64::MAX).try_next_monotonic_ts(),
+        Err(LimboError::IntegerOverflow)
+    ));
+
+    let cell = Arc::new(ShmClockCell::new_local(
+        BASE - 50_000,
+        BASE + 50_000,
+        BASE + 100_050_000,
+        ShmClockStatus::Synchronized,
+    ));
+    let shm = ShmBoundedClock::from_cell(cell);
+    let sa = shm.next_monotonic_ts();
+    assert!(matches!(
+        shm.observe_remote_ns(u64::MAX),
+        Err(LimboError::IntegerOverflow)
+    ));
+    let sb = shm.next_monotonic_ts();
+    let sd = shm.next_monotonic_ts();
+    assert!(
+        sa < sb && sb < sd,
+        "ShmBoundedClock must remain strictly increasing after observe_remote_ns(u64::MAX)"
+    );
+
+    let huygens = HuygensClock::new(BASE, 4).unwrap();
+    let ha = huygens.next_monotonic_ts();
+    assert!(matches!(
+        huygens.observe_remote_ns(u64::MAX),
+        Err(LimboError::IntegerOverflow)
+    ));
+    let hb = huygens.next_monotonic_ts();
+    let hd = huygens.next_monotonic_ts();
+    assert!(
+        ha < hb && hb < hd,
+        "HuygensClock must remain strictly increasing after observe_remote_ns(u64::MAX)"
+    );
+
+    let sim = SimulatedBoundedClock::new(BASE, 20_000, 10_000_000).unwrap();
+    let ma = sim.next_monotonic_ts();
+    assert!(matches!(
+        sim.observe_remote_ns(u64::MAX),
+        Err(LimboError::IntegerOverflow)
+    ));
+    let mb = sim.next_monotonic_ts();
+    let md = sim.next_monotonic_ts();
+    assert!(ma < mb && mb < md);
+}
+
+#[test]
+fn p5_fast_path_commit_proposal_after_seal_returns_read_only() {
+    let clock = Arc::new(SimulatedBoundedClock::new(10_000_000, 10_000, 10_000_000).unwrap());
+    let fast = FastPathLoglet::new(
+        FastPathConfig {
+            replica_count: 3,
+            local_replica: 1,
+            memory_budget_bytes: 1 << 20,
+            max_in_flight_proposals: 16,
+        },
+        Arc::clone(&clock) as Arc<dyn BoundedClock>,
+    )
+    .unwrap();
+
+    // Unknown proposal while open still returns InvalidArgument.
+    let unknown = fast.commit_proposal(ProposalId(999));
+    assert!(
+        matches!(unknown, Err(LimboError::InvalidArgument(_))),
+        "unknown proposal on open loglet must return InvalidArgument; got {unknown:?}"
+    );
+
+    let pending = fast
+        .propose_from_replica(1, Some(b"k"), b"in-flight-payload")
+        .unwrap();
+    let sealed_at = fast.seal_for_reconfig().unwrap();
+    assert_eq!(sealed_at, LogPos(0));
+
+    let after_seal = fast.commit_proposal(pending);
+    assert!(
+        matches!(after_seal, Err(LimboError::ReadOnly)),
+        "commit_proposal after seal_for_reconfig must return ReadOnly; got {after_seal:?}"
+    );
 }

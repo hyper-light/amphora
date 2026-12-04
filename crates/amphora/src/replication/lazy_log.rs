@@ -114,10 +114,26 @@ fn bytes_per_sec_sample(sealed_bytes: u64, elapsed_ns: u64) -> Option<u64> {
 
 #[derive(Clone, Debug)]
 struct ShardEntry {
-    shard: u16,
-    local_seq: u64,
+    durable_seq: u64,
     hlc_ts: u64,
     payload: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HlcPolicy {
+    StrictRising,
+    Unordered,
+}
+
+struct AppendRequest<'a> {
+    shard: u16,
+    conflict_key: Option<&'a [u8]>,
+    payload: &'a [u8],
+    hlc_ts: u64,
+    payload_bytes: u64,
+    key_bytes: u64,
+    entry_bytes: u64,
+    hlc_policy: HlcPolicy,
 }
 
 struct ShardReplica {
@@ -358,7 +374,13 @@ impl LazyOrderLoglet {
         payload: &[u8],
         hlc_ts: u64,
     ) -> Result<UnorderedTicket> {
-        let (ticket, _) = self.append_unordered_inner(shard, conflict_key, payload, hlc_ts)?;
+        let (ticket, _) = self.append_unordered_inner(
+            shard,
+            conflict_key,
+            payload,
+            hlc_ts,
+            HlcPolicy::Unordered,
+        )?;
         Ok(ticket)
     }
 
@@ -368,11 +390,20 @@ impl LazyOrderLoglet {
         conflict_key: Option<&[u8]>,
         payload: &[u8],
         hlc_ts: u64,
+        hlc_policy: HlcPolicy,
     ) -> Result<(UnorderedTicket, u64)> {
         if hlc_ts == 0 {
             return Err(LimboError::InvalidArgument(
                 "lazy log: hlc_ts must be non-zero".into(),
             ));
+        }
+        if hlc_policy == HlcPolicy::StrictRising {
+            let prev = self.max_hlc.load(Ordering::Acquire);
+            if hlc_ts <= prev {
+                return Err(LimboError::InvalidArgument(format!(
+                    "lazy log: hlc {hlc_ts} does not follow {prev}"
+                )));
+            }
         }
         let key_bytes = conflict_key.map_or(Ok(0u64), |k| to_u64(k.len()))?;
         let payload_bytes = to_u64(payload.len())?;
@@ -391,35 +422,173 @@ impl LazyOrderLoglet {
             })));
         }
 
-        if let Some(key) = conflict_key
-            && self.other_shard_holds_key(shard, key)?
-        {
-            let _ = self.seal_barrier()?;
-        }
-
-        let (ticket, durable_seq) = self.ingest_into_shard(
+        let req = AppendRequest {
             shard,
             conflict_key,
             payload,
             hlc_ts,
             payload_bytes,
             key_bytes,
-        )?;
-        let now_unordered = self.unordered_bytes.load(Ordering::Acquire);
-        self.peak_unordered_bytes
-            .fetch_max(now_unordered, Ordering::AcqRel);
+            entry_bytes,
+            hlc_policy,
+        };
 
         match self.mode {
-            LogOrderingMode::Eager => {
-                let _ = self.run_seal_barrier(false, false)?;
-            }
+            LogOrderingMode::Eager => self.append_eager_atomic(&req),
             LogOrderingMode::LazyOnRead => {
-                if now_unordered >= self.max_unordered_bytes() {
-                    let _ = self.run_seal_barrier(true, false)?;
+                if let Some(key) = conflict_key
+                    && self.other_shard_holds_key(shard, key)?
+                {
+                    let _ = self.seal_barrier()?;
                 }
+
+                let (ticket, durable_seq) = self.ingest_into_shard(&req)?;
+                let now_unordered = self.unordered_bytes.load(Ordering::Acquire);
+                self.peak_unordered_bytes
+                    .fetch_max(now_unordered, Ordering::AcqRel);
+
+                if now_unordered >= self.max_unordered_bytes() {
+                    // Entry is already durable on its shard quorum; do not report a false refusal
+                    // if another shard temporarily lacks quorum during opportunistic auto-sealing.
+                    match self.run_seal_barrier(true, false) {
+                        Ok(_) | Err(LimboError::Busy) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok((ticket, durable_seq))
             }
         }
-        Ok((ticket, durable_seq))
+    }
+
+    fn append_eager_atomic(&self, req: &AppendRequest<'_>) -> Result<(UnorderedTicket, u64)> {
+        let started = Instant::now();
+        let ord = self.lock_ordered()?;
+        if ord.lifecycle != Lifecycle::Open {
+            return Err(LimboError::ReadOnly);
+        }
+
+        let mut shard_guards: Vec<MutexGuard<'_, ShardState>> =
+            Vec::with_capacity(self.shards.len());
+        for shard_lock in &self.shards {
+            shard_guards.push(shard_lock.lock().map_err(|_| poisoned())?);
+        }
+
+        let target_idx = usize::from(req.shard);
+        if target_idx >= shard_guards.len() {
+            return Err(LimboError::InvalidArgument(format!(
+                "lazy log: shard {} out of range (shards = {})",
+                req.shard, self.shard_count
+            )));
+        }
+
+        for st in &shard_guards {
+            if st.closed_for_reconfig {
+                return Err(LimboError::ReadOnly);
+            }
+            if st.surviving_count() < self.quorum {
+                return Err(LimboError::Busy);
+            }
+        }
+
+        let held_total = ord
+            .retained_bytes
+            .saturating_add(self.unordered_bytes.load(Ordering::Acquire));
+        let projected = held_total
+            .checked_add(req.entry_bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if projected > self.memory_budget_bytes {
+            return Err(LimboError::MemoryBudget(Box::new(BudgetFull {
+                what: "lazy log memory budget",
+                asked: req.entry_bytes,
+                held: held_total,
+                limit: self.memory_budget_bytes,
+            })));
+        }
+
+        if req.hlc_policy == HlcPolicy::StrictRising {
+            let prev = self
+                .max_hlc
+                .load(Ordering::Acquire)
+                .max(ord.last_ordered_hlc);
+            if req.hlc_ts <= prev {
+                return Err(LimboError::InvalidArgument(format!(
+                    "lazy log: hlc {} does not follow {prev}",
+                    req.hlc_ts
+                )));
+            }
+        }
+
+        let local_seq = shard_guards
+            .get(target_idx)
+            .ok_or(LimboError::IntegerOverflow)?
+            .next_local_seq;
+        let next_seq = local_seq
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let _ = self
+            .durable_total
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let _ = ord
+            .ordered_frontier
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if req.hlc_ts <= ord.last_ordered_hlc {
+            let _ = ord
+                .last_ordered_hlc
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+
+        let prev_durable = self
+            .durable_total
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(1)
+            })
+            .map_err(|_| LimboError::IntegerOverflow)?;
+        let durable_seq = prev_durable
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let entry = ShardEntry {
+            durable_seq,
+            hlc_ts: req.hlc_ts,
+            payload: req.payload.to_vec(),
+        };
+
+        let target = shard_guards
+            .get_mut(target_idx)
+            .ok_or(LimboError::IntegerOverflow)?;
+        for replica in &mut target.replicas {
+            if replica.alive {
+                replica.entries.insert(local_seq, entry.clone());
+            }
+        }
+        target.next_local_seq = next_seq;
+        let mut added_key_bytes = 0u64;
+        if let Some(key) = req.conflict_key
+            && target.unsealed_keys.insert(key.to_vec())
+        {
+            added_key_bytes = req.key_bytes;
+        }
+        self.unordered_entries.fetch_add(1, Ordering::AcqRel);
+        let added_bytes = req.payload_bytes.saturating_add(added_key_bytes);
+        let now_unordered = self
+            .unordered_bytes
+            .fetch_add(added_bytes, Ordering::AcqRel)
+            .saturating_add(added_bytes);
+        self.peak_unordered_bytes
+            .fetch_max(now_unordered, Ordering::AcqRel);
+        self.max_hlc.fetch_max(req.hlc_ts, Ordering::AcqRel);
+
+        let _ = self.seal_with_locks(started, ord, shard_guards, false, false)?;
+        Ok((
+            UnorderedTicket {
+                shard: req.shard,
+                local_seq,
+            },
+            durable_seq,
+        ))
     }
 
     fn other_shard_holds_key(&self, target_shard: u16, key: &[u8]) -> Result<bool> {
@@ -436,19 +605,8 @@ impl LazyOrderLoglet {
         Ok(false)
     }
 
-    fn ingest_into_shard(
-        &self,
-        shard: u16,
-        conflict_key: Option<&[u8]>,
-        payload: &[u8],
-        hlc_ts: u64,
-        payload_bytes: u64,
-        key_bytes: u64,
-    ) -> Result<(UnorderedTicket, u64)> {
-        let entry_bytes = payload_bytes
-            .checked_add(key_bytes)
-            .ok_or(LimboError::IntegerOverflow)?;
-        let mut st = self.lock_shard(shard)?;
+    fn ingest_into_shard(&self, req: &AppendRequest<'_>) -> Result<(UnorderedTicket, u64)> {
+        let mut st = self.lock_shard(req.shard)?;
         if st.closed_for_reconfig {
             return Err(LimboError::ReadOnly);
         }
@@ -461,12 +619,12 @@ impl LazyOrderLoglet {
             .load(Ordering::Acquire)
             .saturating_add(self.unordered_bytes.load(Ordering::Acquire));
         let projected = held_total
-            .checked_add(entry_bytes)
+            .checked_add(req.entry_bytes)
             .ok_or(LimboError::IntegerOverflow)?;
         if projected > self.memory_budget_bytes {
             return Err(LimboError::MemoryBudget(Box::new(BudgetFull {
                 what: "lazy log memory budget",
-                asked: entry_bytes,
+                asked: req.entry_bytes,
                 held: held_total,
                 limit: self.memory_budget_bytes,
             })));
@@ -476,45 +634,78 @@ impl LazyOrderLoglet {
         let next_seq = local_seq
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
+        let _ = self
+            .durable_total
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+
+        if req.hlc_policy == HlcPolicy::StrictRising {
+            let mut prev = self.max_hlc.load(Ordering::Acquire);
+            loop {
+                if req.hlc_ts <= prev {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "lazy log: hlc {} does not follow {prev}",
+                        req.hlc_ts
+                    )));
+                }
+                match self.max_hlc.compare_exchange_weak(
+                    prev,
+                    req.hlc_ts,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => prev = observed,
+                }
+            }
+        }
+
+        let prev_durable = self
+            .durable_total
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(1)
+            })
+            .map_err(|_| LimboError::IntegerOverflow)?;
+        let durable_seq = prev_durable
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
         let entry = ShardEntry {
-            shard,
-            local_seq,
-            hlc_ts,
-            payload: payload.to_vec(),
+            durable_seq,
+            hlc_ts: req.hlc_ts,
+            payload: req.payload.to_vec(),
         };
 
-        let mut replicated = 0usize;
         for replica in &mut st.replicas {
             if replica.alive {
                 replica.entries.insert(local_seq, entry.clone());
-                replicated = replicated.saturating_add(1);
             }
-        }
-        if replicated < self.quorum {
-            return Err(LimboError::Busy);
         }
         st.next_local_seq = next_seq;
         let mut added_key_bytes = 0u64;
-        if let Some(key) = conflict_key
+        if let Some(key) = req.conflict_key
             && st.unsealed_keys.insert(key.to_vec())
         {
-            added_key_bytes = key_bytes;
+            added_key_bytes = req.key_bytes;
         }
-        let durable_seq = self
-            .durable_total
-            .fetch_add(1, Ordering::AcqRel)
-            .checked_add(1)
-            .ok_or(LimboError::IntegerOverflow)?;
         self.unordered_entries.fetch_add(1, Ordering::AcqRel);
         self.unordered_bytes.fetch_add(
-            payload_bytes.saturating_add(added_key_bytes),
+            req.payload_bytes.saturating_add(added_key_bytes),
             Ordering::AcqRel,
         );
-        self.max_hlc.fetch_max(hlc_ts, Ordering::AcqRel);
+        if req.hlc_policy == HlcPolicy::Unordered {
+            self.max_hlc.fetch_max(req.hlc_ts, Ordering::AcqRel);
+        }
         drop(st);
 
         let _ = self.durable_bell.ring_all();
-        Ok((UnorderedTicket { shard, local_seq }, durable_seq))
+        Ok((
+            UnorderedTicket {
+                shard: req.shard,
+                local_seq,
+            },
+            durable_seq,
+        ))
     }
 
     /// Runs the deterministic lazy-seal barrier, binding all durable unordered entries across all
@@ -525,7 +716,7 @@ impl LazyOrderLoglet {
 
     fn run_seal_barrier(&self, is_auto_seal: bool, close_for_reconfig: bool) -> Result<LogPos> {
         let started = Instant::now();
-        let mut ord = self.lock_ordered()?;
+        let ord = self.lock_ordered()?;
         if let Lifecycle::Sealed { at } = ord.lifecycle {
             return Ok(LogPos(at));
         }
@@ -539,6 +730,17 @@ impl LazyOrderLoglet {
             shard_guards.push(shard_lock.lock().map_err(|_| poisoned())?);
         }
 
+        self.seal_with_locks(started, ord, shard_guards, is_auto_seal, close_for_reconfig)
+    }
+
+    fn seal_with_locks(
+        &self,
+        started: Instant,
+        mut ord: MutexGuard<'_, OrderedState>,
+        mut shard_guards: Vec<MutexGuard<'_, ShardState>>,
+        is_auto_seal: bool,
+        close_for_reconfig: bool,
+    ) -> Result<LogPos> {
         // Validate quorum on every shard before mutating any state (safe-to-rerun).
         for st in &shard_guards {
             if st.surviving_count() < self.quorum {
@@ -547,10 +749,11 @@ impl LazyOrderLoglet {
         }
 
         let mut gathered: Vec<ShardEntry> = Vec::new();
+        let mut per_shard_max_seq: Vec<u64> = Vec::with_capacity(shard_guards.len());
         let mut sealed_payload_bytes = 0u64;
         let mut cleared_key_bytes = 0u64;
 
-        for st in &mut shard_guards {
+        for st in &shard_guards {
             let mut union: BTreeMap<u64, ShardEntry> = BTreeMap::new();
             for replica in &st.replicas {
                 if !replica.alive {
@@ -571,14 +774,37 @@ impl LazyOrderLoglet {
                     .ok_or(LimboError::IntegerOverflow)?;
                 gathered.push(entry);
             }
+            if max_seq > st.sealed_through_seq {
+                for key in &st.unsealed_keys {
+                    cleared_key_bytes = cleared_key_bytes.saturating_add(to_u64(key.len())?);
+                }
+            }
+            per_shard_max_seq.push(max_seq);
+        }
+
+        // Order strictly by contiguous ingest sequence so every returned `LogPos` ticket points
+        // to its own record and real-time completion order is preserved.
+        gathered.sort_by_key(|e| e.durable_seq);
+        let count = to_u64(gathered.len())?;
+
+        // Pre-validate position and HLC progression before mutating any shard or ordered state.
+        let mut sim_pos = ord.ordered_frontier;
+        let mut sim_hlc = ord.last_ordered_hlc;
+        for entry in &gathered {
+            sim_pos = sim_pos.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            sim_hlc = if entry.hlc_ts > sim_hlc {
+                entry.hlc_ts
+            } else {
+                sim_hlc.checked_add(1).ok_or(LimboError::IntegerOverflow)?
+            };
+        }
+
+        for (st, max_seq) in shard_guards.iter_mut().zip(per_shard_max_seq) {
             if close_for_reconfig {
                 st.closed_for_reconfig = true;
             }
             if max_seq > st.sealed_through_seq {
                 st.sealed_through_seq = max_seq;
-                for key in &st.unsealed_keys {
-                    cleared_key_bytes = cleared_key_bytes.saturating_add(to_u64(key.len())?);
-                }
                 st.unsealed_keys.clear();
                 for replica in &mut st.replicas {
                     if replica.alive {
@@ -589,10 +815,6 @@ impl LazyOrderLoglet {
         }
         drop(shard_guards);
 
-        gathered.sort_by_key(|e| (e.hlc_ts, e.shard, e.local_seq));
-        let count = to_u64(gathered.len())?;
-
-        // Phase 4: Append deterministically bound records to canonical log & every replica view.
         for entry in gathered {
             let next_pos = ord
                 .ordered_frontier
@@ -729,26 +951,14 @@ impl LazyOrderLoglet {
 
 impl VirtualLog for LazyOrderLoglet {
     fn append(&self, payload: &[u8], hlc_ts: u64) -> Result<LogTicket> {
-        if hlc_ts == 0 {
-            return Err(LimboError::InvalidArgument(
-                "lazy log: hlc_ts must be non-zero".into(),
-            ));
-        }
-        if self.mode == LogOrderingMode::Eager {
-            let prev = self.max_hlc.load(Ordering::Acquire);
-            if hlc_ts <= prev {
-                return Err(LimboError::InvalidArgument(format!(
-                    "lazy log: hlc {hlc_ts} does not follow {prev}"
-                )));
-            }
-        }
         let shard_idx = self
             .rr_shard
             .fetch_add(1, Ordering::Relaxed)
             .checked_rem(usize::from(self.shard_count))
             .unwrap_or(0);
         let shard = u16::try_from(shard_idx).map_err(|_| LimboError::IntegerOverflow)?;
-        let (_ticket, pos) = self.append_unordered_inner(shard, None, payload, hlc_ts)?;
+        let (_ticket, pos) =
+            self.append_unordered_inner(shard, None, payload, hlc_ts, HlcPolicy::StrictRising)?;
         Ok(LogTicket::new(LogPos(pos)))
     }
 

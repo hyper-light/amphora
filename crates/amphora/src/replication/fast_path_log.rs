@@ -498,15 +498,13 @@ impl FastPathLoglet {
     pub fn commit_proposal(&self, id: ProposalId) -> Result<FastPathReceipt> {
         let now_interval = self.clock.now_bounds();
         let mut st = self.lock()?;
+        if st.lifecycle != Lifecycle::Open {
+            return Err(LimboError::ReadOnly);
+        }
         let proposal = st.in_flight.remove(&id.0).ok_or_else(|| {
             LimboError::InvalidArgument(format!("fast path log: unknown proposal {}", id.0))
         })?;
         let _ = st.refresh_and_catchup(now_interval.latest_ns);
-
-        if st.lifecycle != Lifecycle::Open {
-            st.held_bytes = st.held_bytes.saturating_sub(proposal.payload_bytes);
-            return Err(LimboError::ReadOnly);
-        }
 
         // Check if another conflicting proposal committed while this proposal was in flight.
         let mut needs_slow_path = proposal.conflicted;
