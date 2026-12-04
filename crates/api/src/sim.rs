@@ -116,7 +116,7 @@ enum CompactionCycle {
     Running {
         target: Rev,
         cursor: Option<At>,
-        rescan_pending: bool,
+        rescan_floor: Option<Rev>,
     },
 }
 
@@ -153,20 +153,20 @@ impl Compaction {
         }
         match &mut self.cycle {
             CompactionCycle::Idle => {
-                self.completed = self.completed.min(horizon.saturating_sub(1));
+                self.completed = self.completed.min(fork_rev);
                 self.cycle = CompactionCycle::Running {
                     target: horizon,
                     cursor: None,
-                    rescan_pending: false,
+                    rescan_floor: None,
                 };
             }
             CompactionCycle::Running {
                 target,
                 cursor,
-                rescan_pending,
+                rescan_floor,
             } => {
                 if fork_rev < *target && cursor.is_some() {
-                    *rescan_pending = true;
+                    *rescan_floor = Some(rescan_floor.map_or(fork_rev, |prev| prev.min(fork_rev)));
                 }
             }
         }
@@ -177,7 +177,7 @@ impl Compaction {
             self.cycle = CompactionCycle::Running {
                 target: horizon,
                 cursor: None,
-                rescan_pending: false,
+                rescan_floor: None,
             };
         }
     }
@@ -187,27 +187,33 @@ impl Compaction {
             CompactionCycle::Idle => {}
             CompactionCycle::Running {
                 target,
-                rescan_pending,
+                rescan_floor: Some(floor),
                 ..
             } => {
-                if rescan_pending {
-                    self.completed = self.completed.min(horizon.saturating_sub(1));
+                // Any version retained solely by a released child forked at `F >= floor` is the
+                // newest at or before `F`, so it is not obsolete at any cutoff `<= floor`; this
+                // sweep already reclaimed every version obsolete at `<= min(target, floor)`.
+                self.completed = self.completed.max(target.min(floor));
+                self.cycle = CompactionCycle::Running {
+                    target: horizon,
+                    cursor: None,
+                    rescan_floor: None,
+                };
+            }
+            CompactionCycle::Running {
+                target,
+                rescan_floor: None,
+                ..
+            } => {
+                self.completed = self.completed.max(target);
+                if self.completed < horizon {
                     self.cycle = CompactionCycle::Running {
                         target: horizon,
                         cursor: None,
-                        rescan_pending: false,
+                        rescan_floor: None,
                     };
                 } else {
-                    self.completed = target;
-                    if self.completed < horizon {
-                        self.cycle = CompactionCycle::Running {
-                            target: horizon,
-                            cursor: None,
-                            rescan_pending: false,
-                        };
-                    } else {
-                        self.cycle = CompactionCycle::Idle;
-                    }
+                    self.cycle = CompactionCycle::Idle;
                 }
             }
         }
@@ -2980,6 +2986,245 @@ mod tests {
         }
         assert_eq!(pdeleted, 3000);
         assert_eq!(plast, Some((phead, phead, false)));
+    }
+
+    /// CP-T1.5: under sustained sliding-window branch churn (where direct `main` children outlive
+    /// one sweep and are released mid-sweep while the horizon rises), `completed` advances steadily
+    /// instead of freezing at 0, `crate::compact` returns `Ok(())` in bounded steps, and
+    /// out-of-order mid-sweep drops advance `completed` to the minimum released `fork_rev`.
+    #[test]
+    fn compaction_advances_under_sliding_window_branch_churn() {
+        use std::collections::VecDeque;
+
+        const WINDOW: usize = 8;
+
+        // Part 1: direct `compact_step` under window-8 sliding-window churn advances `completed`
+        // monotonically past an earlier accepted horizon while reclaiming obsolete versions.
+        let sim = SimRecords::new(SimLimits {
+            rows: 20_000,
+            versions: 20_000,
+        });
+        for batch in 0..3usize {
+            let writes = (0..TX_MAX)
+                .map(|i| put(&format!("k{:05}", batch * TX_MAX + i), "v"))
+                .collect();
+            sim.commit(tx(writes), until()).unwrap();
+        }
+        let mut live: VecDeque<(String, String)> = VecDeque::new();
+        for j in 0..WINDOW {
+            let val = format!("pre{j}");
+            sim.commit(tx(vec![put("hot", &val)]), until()).unwrap();
+            let name = format!("pre{j}");
+            sim.create_branch(&name, None, None, until()).unwrap();
+            live.push_back((name, val));
+        }
+        let mut accepted_horizon = 0;
+        let mut prev_completed = 0;
+        let mut advances = 0usize;
+        let mut total_deleted = 0usize;
+        for i in 0..80usize {
+            let val = format!("v{i}");
+            let h = sim.commit(tx(vec![put("hot", &val)]), until()).unwrap();
+            let name = format!("b{i}");
+            sim.create_branch(&name, None, None, until()).unwrap();
+            live.push_back((name, val));
+            let p = sim.compact_step(h, until()).unwrap();
+            assert!(
+                p.completed >= prev_completed,
+                "completed regressed from {prev_completed} to {} at iter {i}",
+                p.completed
+            );
+            if p.completed > prev_completed {
+                advances += 1;
+            }
+            prev_completed = p.completed;
+            total_deleted += p.deleted;
+            if i == 10 {
+                accepted_horizon = p.horizon;
+            }
+            while live.len() > WINDOW {
+                let (old, _) = live.pop_front().unwrap();
+                sim.drop_branch(&old, until()).unwrap();
+            }
+        }
+        assert!(
+            prev_completed >= accepted_horizon,
+            "completed {prev_completed} failed to reach accepted horizon {accepted_horizon}"
+        );
+        assert!(advances >= 10, "expected steady progress, got {advances}");
+        assert!(
+            total_deleted > 0,
+            "expected non-vacuous deletion under churn"
+        );
+        for (name, expected) in &live {
+            let got = sim.branch_get(name, "f", b"hot", until()).unwrap().unwrap();
+            assert_eq!(got.value, expected.as_bytes());
+        }
+
+        // Part 2: `crate::compact(&r, target_rev, deadline)` completes with `Ok(())` in bounded
+        // steps under window-8 sliding-window churn + concurrent horizon advancement.
+        struct SlidingWindowChurn {
+            sim: SimRecords,
+            step_cap: usize,
+            state: Mutex<(VecDeque<(String, String)>, usize)>,
+        }
+
+        impl Records for SlidingWindowChurn {
+            fn get(
+                &self,
+                f: &str,
+                k: &[u8],
+                at: Consistency,
+                u: Instant,
+            ) -> Result<Option<Row>, Refusal> {
+                self.sim.get(f, k, at, u)
+            }
+            fn scan(&self, f: &str, s: Scan, u: Instant) -> Result<Page, Refusal> {
+                self.sim.scan(f, s, u)
+            }
+            fn commit(&self, t: Tx, u: Instant) -> Result<Rev, Refusal> {
+                self.sim.commit(t, u)
+            }
+            fn changes(&self, f: &str, a: Rev, l: usize, u: Instant) -> Result<Changes, Refusal> {
+                self.sim.changes(f, a, l, u)
+            }
+            fn wait(&self, f: &str, a: Rev, u: Instant) -> Result<Rev, Refusal> {
+                self.sim.wait(f, a, u)
+            }
+            fn changed(&self, f: &str, a: Rev, u: Instant) -> Result<Option<Rev>, Refusal> {
+                self.sim.changed(f, a, u)
+            }
+            fn head(&self, u: Instant) -> Result<Rev, Refusal> {
+                self.sim.head(u)
+            }
+            fn compact(&self, b: Rev, u: Instant) -> Result<(), Refusal> {
+                crate::compact(self, b, u)
+            }
+            fn compact_step(&self, b: Rev, u: Instant) -> Result<CompactionProgress, Refusal> {
+                let p = self.sim.compact_step(b, u)?;
+                let mut g = self.state.lock().unwrap();
+                if g.1 >= self.step_cap {
+                    return Err(Refusal::Timeout);
+                }
+                let i = g.1;
+                g.1 += 1;
+                let val = format!("c{i}");
+                let h = self.sim.commit(tx(vec![put("hot", &val)]), u)?;
+                let name = format!("cb{i}");
+                self.sim.create_branch(&name, None, None, u)?;
+                g.0.push_back((name, val));
+                self.sim.compact_step(h, u)?;
+                while g.0.len() > WINDOW {
+                    let (old, _) = g.0.pop_front().unwrap();
+                    self.sim.drop_branch(&old, u)?;
+                }
+                Ok(p)
+            }
+        }
+
+        let sim2 = SimRecords::new(SimLimits {
+            rows: 20_000,
+            versions: 20_000,
+        });
+        for batch in 0..3usize {
+            let writes = (0..TX_MAX)
+                .map(|i| put(&format!("k{:05}", batch * TX_MAX + i), "v"))
+                .collect();
+            sim2.commit(tx(writes), until()).unwrap();
+        }
+        let mut live2 = VecDeque::new();
+        for j in 0..WINDOW {
+            let val = format!("pre{j}");
+            sim2.commit(tx(vec![put("hot", &val)]), until()).unwrap();
+            let name = format!("pre{j}");
+            sim2.create_branch(&name, None, None, until()).unwrap();
+            live2.push_back((name, val));
+        }
+        let target_rev = sim2.head(until()).unwrap();
+        let churning = SlidingWindowChurn {
+            sim: sim2,
+            step_cap: 200,
+            state: Mutex::new((live2, 0)),
+        };
+        let res = crate::compact(&churning, target_rev, until());
+        let (remaining, steps) = {
+            let g = churning.state.lock().unwrap();
+            (g.0.clone(), g.1)
+        };
+        assert_eq!(res, Ok(()), "compact failed after {steps} steps");
+        assert!(
+            steps <= 40,
+            "expected bounded compact completion, took {steps} steps"
+        );
+        for (name, expected) in &remaining {
+            let got = churning
+                .sim
+                .branch_get(name, "f", b"hot", until())
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.value, expected.as_bytes());
+        }
+
+        // Part 3: out-of-order mid-sweep drops (fork_revs 8, 4, 6) advance `completed` to the
+        // minimum released floor (4) while scheduling the rescan that reclaims all 6 old versions.
+        let sim3 = SimRecords::new(SimLimits {
+            rows: 10_000,
+            versions: 10_000,
+        });
+        for batch in 0..3usize {
+            let writes = (0..TX_MAX)
+                .map(|i| put(&format!("k{:05}", batch * TX_MAX + i), "v"))
+                .collect();
+            sim3.commit(tx(writes), until()).unwrap();
+        }
+        for rev in 4..=10u64 {
+            let got = sim3
+                .commit(tx(vec![put("hot", &format!("r{rev}"))]), until())
+                .unwrap();
+            assert_eq!(got, rev);
+            if matches!(rev, 4 | 6 | 8) {
+                sim3.create_branch(&format!("f{rev}"), None, None, until())
+                    .unwrap();
+            }
+        }
+        let p1 = sim3.compact_step(10, until()).unwrap();
+        assert_eq!(p1.completed, 0);
+        assert_eq!(p1.target, Some(10));
+        assert!(p1.more);
+        // Step 1 visited "hot" (lexicographically before "k00000"), deleting unpinned r5, r7, r9.
+        assert_eq!(p1.deleted, 3);
+        // Release mid-sweep out of order: 8, then 4, then 6 -> rescan floor must be 4.
+        sim3.drop_branch("f8", until()).unwrap();
+        sim3.drop_branch("f4", until()).unwrap();
+        sim3.drop_branch("f6", until()).unwrap();
+        let mut sweep1_end = None;
+        for _ in 0..10 {
+            let p = sim3.compact_step(10, until()).unwrap();
+            if p.completed > 0 {
+                sweep1_end = Some(p);
+                break;
+            }
+        }
+        let s1 = sweep1_end.expect("sweep 1 must advance completed to rescan_floor");
+        assert_eq!(s1.completed, 4);
+        assert_eq!(s1.target, Some(10));
+        assert!(s1.more);
+
+        let mut sweep2_deleted = 0usize;
+        let mut final_progress = None;
+        for _ in 0..10 {
+            let p = sim3.compact_step(10, until()).unwrap();
+            sweep2_deleted += p.deleted;
+            if !p.more {
+                final_progress = Some(p);
+                break;
+            }
+        }
+        let s2 = final_progress.expect("follow-up rescan must finish");
+        assert_eq!(s2.completed, 10);
+        assert_eq!(s2.target, None);
+        assert!(!s2.more);
+        assert_eq!(sweep2_deleted, 3);
     }
 
     /// An idle direct child of `main` never pins post-fork tombstones on `main`, so continuous
