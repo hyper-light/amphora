@@ -20,8 +20,10 @@ use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Barrier, Mutex};
 use std::thread;
+use std::time::Duration;
 
 const ONE_SHOT: TxShape = TxShape::OneShotKnownKeys {
     multi_region: false,
@@ -29,6 +31,21 @@ const ONE_SHOT: TxShape = TxShape::OneShotKnownKeys {
 
 /// Stops a livelocked retry loop; never reached by a passing run.
 const ATTEMPT_GUARD: usize = 10_000_000;
+
+/// Runs a scenario that waits on Lane B pieces so a lost wakeup fails instead of hanging the
+/// suite; no assertion depends on this deadline.
+fn guarded(scenario: impl FnOnce() + Send + 'static) {
+    let (finished, outcome) = channel();
+    thread::spawn(move || {
+        scenario();
+        finished.send(()).unwrap();
+    });
+    match outcome.recv_timeout(Duration::from_secs(120)) {
+        Ok(()) => {}
+        Err(RecvTimeoutError::Timeout) => panic!("the scenario hung past its guard"),
+        Err(RecvTimeoutError::Disconnected) => panic!("the scenario panicked; see its message"),
+    }
+}
 
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
@@ -82,58 +99,60 @@ fn replay_serially(initial: &BTreeMap<u64, i64>, records: &mut [Record]) -> BTre
 /// keys; every commit replays serially in timestamp order, nothing is lost, the total holds.
 #[test]
 fn s4_1_1_cross_lane_transfers_on_ten_hot_keys_replay_serially_with_exact_balances() {
-    let keys: Vec<u64> = (0..10).collect();
-    let initial: BTreeMap<u64, i64> = keys.iter().map(|&k| (k, 1_000)).collect();
-    let rows: Vec<(u64, i64)> = initial.iter().map(|(&k, &v)| (k, v)).collect();
-    let lane_a_threads = 6;
-    let lane_b_threads = 6;
-    let ops_per_thread = 400;
-    let timeline = Timeline::new(&rows, nz(lane_a_threads + lane_b_threads)).unwrap();
-    let records = Mutex::new(Vec::new());
-    let (lane_a_commits, lane_b_commits, conflicts) =
-        (Mutex::new(0usize), Mutex::new(0usize), Mutex::new(0usize));
-    let start = Barrier::new(lane_a_threads + lane_b_threads);
-    thread::scope(|scope| {
-        for thread_id in 0..lane_a_threads + lane_b_threads {
-            let (timeline, records, start) = (&timeline, &records, &start);
-            let (lane_a_commits, lane_b_commits, conflicts) =
-                (&lane_a_commits, &lane_b_commits, &conflicts);
-            scope.spawn(move || {
-                let mut rng = ChaCha8Rng::seed_from_u64(0x5411 + thread_id as u64);
-                let lane_b = thread_id >= lane_a_threads;
-                start.wait();
-                for _ in 0..ops_per_thread {
-                    let from = rng.random_range(0..10u64);
-                    let to = (from + rng.random_range(1..10u64)) % 10;
-                    let amount = rng.random_range(1..=50i64);
-                    for attempt in 0.. {
-                        assert!(attempt < ATTEMPT_GUARD, "transfer never settled");
-                        let settled = if lane_b {
-                            lane_b_transfer(timeline, from, to, amount, records, lane_b_commits)
-                        } else {
-                            lane_a_transfer(timeline, from, to, amount, records, lane_a_commits)
-                        };
-                        if settled {
-                            break;
+    guarded(|| {
+        let keys: Vec<u64> = (0..10).collect();
+        let initial: BTreeMap<u64, i64> = keys.iter().map(|&k| (k, 1_000)).collect();
+        let rows: Vec<(u64, i64)> = initial.iter().map(|(&k, &v)| (k, v)).collect();
+        let lane_a_threads = 6;
+        let lane_b_threads = 6;
+        let ops_per_thread = 400;
+        let timeline = Timeline::new(&rows, nz(lane_a_threads + lane_b_threads)).unwrap();
+        let records = Mutex::new(Vec::new());
+        let (lane_a_commits, lane_b_commits, conflicts) =
+            (Mutex::new(0usize), Mutex::new(0usize), Mutex::new(0usize));
+        let start = Barrier::new(lane_a_threads + lane_b_threads);
+        thread::scope(|scope| {
+            for thread_id in 0..lane_a_threads + lane_b_threads {
+                let (timeline, records, start) = (&timeline, &records, &start);
+                let (lane_a_commits, lane_b_commits, conflicts) =
+                    (&lane_a_commits, &lane_b_commits, &conflicts);
+                scope.spawn(move || {
+                    let mut rng = ChaCha8Rng::seed_from_u64(0x5411 + thread_id as u64);
+                    let lane_b = thread_id >= lane_a_threads;
+                    start.wait();
+                    for _ in 0..ops_per_thread {
+                        let from = rng.random_range(0..10u64);
+                        let to = (from + rng.random_range(1..10u64)) % 10;
+                        let amount = rng.random_range(1..=50i64);
+                        for attempt in 0.. {
+                            assert!(attempt < ATTEMPT_GUARD, "transfer never settled");
+                            let settled = if lane_b {
+                                lane_b_transfer(timeline, from, to, amount, records, lane_b_commits)
+                            } else {
+                                lane_a_transfer(timeline, from, to, amount, records, lane_a_commits)
+                            };
+                            if settled {
+                                break;
+                            }
+                            *conflicts.lock().unwrap() += 1;
                         }
-                        *conflicts.lock().unwrap() += 1;
                     }
-                }
-            });
+                });
+            }
+        });
+        let mut records = records.into_inner().unwrap();
+        assert!(*lane_a_commits.lock().unwrap() > 0, "no Lane A commit ran");
+        assert!(*lane_b_commits.lock().unwrap() > 0, "no Lane B commit ran");
+        let replayed = replay_serially(&initial, &mut records);
+        let mut total = 0;
+        for &key in &keys {
+            let (value, _) = timeline.read_committed(key).unwrap();
+            assert_eq!(value, replayed[&key], "key {key} lost or gained an update");
+            assert!(value >= 0, "key {key} went negative: {value}");
+            total += value;
         }
+        assert_eq!(total, 10_000, "transfers created or destroyed money");
     });
-    let mut records = records.into_inner().unwrap();
-    assert!(*lane_a_commits.lock().unwrap() > 0, "no Lane A commit ran");
-    assert!(*lane_b_commits.lock().unwrap() > 0, "no Lane B commit ran");
-    let replayed = replay_serially(&initial, &mut records);
-    let mut total = 0;
-    for &key in &keys {
-        let (value, _) = timeline.read_committed(key).unwrap();
-        assert_eq!(value, replayed[&key], "key {key} lost or gained an update");
-        assert!(value >= 0, "key {key} went negative: {value}");
-        total += value;
-    }
-    assert_eq!(total, 10_000, "transfers created or destroyed money");
 }
 
 /// Lane A: read both, refuse an overdraft, write both, commit. `false` on conflict.
@@ -224,295 +243,301 @@ fn lane_b_transfer(
 /// where aborts stop; once the spike ends the key returns to Lane A and stays there.
 #[test]
 fn s4_1_2_spike_escalates_hot_key_and_cooldown_returns_it_to_lane_a() {
-    let workers = 8usize;
-    let keys = 200u64;
-    let hot = 7u64;
-    let rows: Vec<(u64, i64)> = (0..keys).map(|k| (k, 0)).collect();
-    let timeline = Timeline::new(&rows, nz(workers)).unwrap();
-    let controller = HotKeyController::new(nz(256), nz(4), nz(workers)).unwrap();
-    let piece_ns = 1_000u64;
-    let handoff_ns = 50u64;
-    let mut expected_hot = 0i64;
+    guarded(|| {
+        let workers = 8usize;
+        let keys = 200u64;
+        let hot = 7u64;
+        let rows: Vec<(u64, i64)> = (0..keys).map(|k| (k, 0)).collect();
+        let timeline = Timeline::new(&rows, nz(workers)).unwrap();
+        let controller = HotKeyController::new(nz(256), nz(4), nz(workers)).unwrap();
+        let piece_ns = 1_000u64;
+        let handoff_ns = 50u64;
+        let mut expected_hot = 0i64;
 
-    for _ in 0..3 {
-        for key in 0..keys {
-            assert_eq!(
-                controller.route(ONE_SHOT, &[key]),
-                LaneDecision::LaneAOptimistic
-            );
-            let mut txn = timeline.begin();
-            let value = txn.read(key).unwrap();
-            txn.write(key, value + 1).unwrap();
-            txn.commit().unwrap();
-            controller.observe_attempt(key, 0);
+        for _ in 0..3 {
+            for key in 0..keys {
+                assert_eq!(
+                    controller.route(ONE_SHOT, &[key]),
+                    LaneDecision::LaneAOptimistic
+                );
+                let mut txn = timeline.begin();
+                let value = txn.read(key).unwrap();
+                txn.write(key, value + 1).unwrap();
+                txn.commit().unwrap();
+                controller.observe_attempt(key, 0);
+            }
+            expected_hot += 1;
         }
-        expected_hot += 1;
-    }
-    assert!((0..keys).all(|key| !controller.is_hot(key)));
+        assert!((0..keys).all(|key| !controller.is_hot(key)));
 
-    let mut spike_aborts = Vec::new();
-    let mut lane_b_rounds = 0;
-    for _ in 0..20 {
-        match controller.route(ONE_SHOT, &[hot]) {
-            LaneDecision::LaneAOptimistic => {
-                let mut txns: Vec<_> = (0..workers).map(|_| timeline.begin()).collect();
-                for txn in &mut txns {
+        let mut spike_aborts = Vec::new();
+        let mut lane_b_rounds = 0;
+        for _ in 0..20 {
+            match controller.route(ONE_SHOT, &[hot]) {
+                LaneDecision::LaneAOptimistic => {
+                    let mut txns: Vec<_> = (0..workers).map(|_| timeline.begin()).collect();
+                    for txn in &mut txns {
+                        let value = txn.read(hot).unwrap();
+                        txn.write(hot, value + 1).unwrap();
+                    }
+                    let mut aborts = 0;
+                    for txn in txns {
+                        match txn.commit() {
+                            Ok(_) => {
+                                expected_hot += 1;
+                                controller.observe_attempt(hot, 0);
+                            }
+                            Err(HdccError::Conflict { key }) => {
+                                assert_eq!(key, hot);
+                                aborts += 1;
+                                controller.observe_attempt(hot, piece_ns);
+                            }
+                            Err(other) => panic!("unexpected refusal {other:?}"),
+                        }
+                    }
+                    spike_aborts.push(aborts);
+                }
+                LaneDecision::LaneBCaracal { hot_key_hash } => {
+                    assert_eq!(hot_key_hash, hot);
+                    lane_b_rounds += 1;
+                    let tickets: Vec<_> = (0..workers)
+                        .map(|_| timeline.submit(hot, add(1)).unwrap())
+                        .collect();
+                    for (place, ticket) in tickets.into_iter().enumerate() {
+                        let batched = ticket.wait().unwrap();
+                        assert!(matches!(batched.outcome, HotOutcome::Applied { .. }));
+                        assert_eq!(batched.wave_len, workers);
+                        expected_hot += 1;
+                        controller.observe_batched(
+                            hot,
+                            place as u64 * piece_ns,
+                            batched.wave_len,
+                            workers as u64 * piece_ns,
+                        );
+                    }
+                    spike_aborts.push(0);
+                }
+                other => panic!("unexpected lane {other:?}"),
+            }
+        }
+        assert_eq!(
+            spike_aborts[0],
+            workers - 1,
+            "the spike's first round is optimistic and loses all but one attempt"
+        );
+        assert!(
+            spike_aborts[1..].iter().all(|&aborts| aborts == 0),
+            "after escalation the spike aborted: {spike_aborts:?}"
+        );
+        assert_eq!(lane_b_rounds, 19, "the spike did not stay escalated");
+        assert_eq!(timeline.read_committed(hot).unwrap().0, expected_hot);
+        assert!((0..keys)
+            .filter(|&k| k != hot)
+            .all(|k| !controller.is_hot(k)));
+
+        let mut demoted_after = None;
+        for op in 0..1_000 {
+            match controller.route(ONE_SHOT, &[hot]) {
+                LaneDecision::LaneBCaracal { .. } => {
+                    let batched = timeline.submit(hot, add(1)).unwrap().wait().unwrap();
+                    assert_eq!(batched.wave_len, 1);
+                    controller.observe_batched(hot, handoff_ns, 1, piece_ns);
+                }
+                LaneDecision::LaneAOptimistic => {
+                    demoted_after.get_or_insert(op);
+                    let mut txn = timeline.begin();
                     let value = txn.read(hot).unwrap();
                     txn.write(hot, value + 1).unwrap();
+                    txn.commit().unwrap();
+                    controller.observe_attempt(hot, 0);
                 }
-                let mut aborts = 0;
-                for txn in txns {
-                    match txn.commit() {
-                        Ok(_) => {
-                            expected_hot += 1;
-                            controller.observe_attempt(hot, 0);
-                        }
-                        Err(HdccError::Conflict { key }) => {
-                            assert_eq!(key, hot);
-                            aborts += 1;
-                            controller.observe_attempt(hot, piece_ns);
-                        }
-                        Err(other) => panic!("unexpected refusal {other:?}"),
-                    }
-                }
-                spike_aborts.push(aborts);
+                other => panic!("unexpected lane {other:?}"),
             }
-            LaneDecision::LaneBCaracal { hot_key_hash } => {
-                assert_eq!(hot_key_hash, hot);
-                lane_b_rounds += 1;
-                let tickets: Vec<_> = (0..workers)
-                    .map(|_| timeline.submit(hot, add(1)).unwrap())
-                    .collect();
-                for (place, ticket) in tickets.into_iter().enumerate() {
-                    let batched = ticket.wait().unwrap();
-                    assert!(matches!(batched.outcome, HotOutcome::Applied { .. }));
-                    assert_eq!(batched.wave_len, workers);
-                    expected_hot += 1;
-                    controller.observe_batched(
-                        hot,
-                        place as u64 * piece_ns,
-                        batched.wave_len,
-                        workers as u64 * piece_ns,
-                    );
-                }
-                spike_aborts.push(0);
-            }
-            other => panic!("unexpected lane {other:?}"),
+            expected_hot += 1;
         }
-    }
-    assert_eq!(
-        spike_aborts[0],
-        workers - 1,
-        "the spike's first round is optimistic and loses all but one attempt"
-    );
-    assert!(
-        spike_aborts[1..].iter().all(|&aborts| aborts == 0),
-        "after escalation the spike aborted: {spike_aborts:?}"
-    );
-    assert_eq!(lane_b_rounds, 19, "the spike did not stay escalated");
-    assert_eq!(timeline.read_committed(hot).unwrap().0, expected_hot);
-    assert!((0..keys)
-        .filter(|&k| k != hot)
-        .all(|k| !controller.is_hot(k)));
-
-    let mut demoted_after = None;
-    for op in 0..1_000 {
-        match controller.route(ONE_SHOT, &[hot]) {
-            LaneDecision::LaneBCaracal { .. } => {
-                let batched = timeline.submit(hot, add(1)).unwrap().wait().unwrap();
-                assert_eq!(batched.wave_len, 1);
-                controller.observe_batched(hot, handoff_ns, 1, piece_ns);
-            }
-            LaneDecision::LaneAOptimistic => {
-                demoted_after.get_or_insert(op);
-                let mut txn = timeline.begin();
-                let value = txn.read(hot).unwrap();
-                txn.write(hot, value + 1).unwrap();
-                txn.commit().unwrap();
-                controller.observe_attempt(hot, 0);
-            }
-            other => panic!("unexpected lane {other:?}"),
-        }
-        expected_hot += 1;
-    }
-    let demoted_after = demoted_after.expect("the hot key never returned to Lane A");
-    assert!(
-        demoted_after > 0,
-        "the key left Lane B with no uncontended wave"
-    );
-    assert!(!controller.is_hot(hot));
-    assert_eq!(timeline.read_committed(hot).unwrap().0, expected_hot);
+        let demoted_after = demoted_after.expect("the hot key never returned to Lane A");
+        assert!(
+            demoted_after > 0,
+            "the key left Lane B with no uncontended wave"
+        );
+        assert!(!controller.is_hot(hot));
+        assert_eq!(timeline.read_committed(hot).unwrap().0, expected_hot);
+    });
 }
 
 /// S4.2.1: 10,000 agents across 32 threads pop one shared queue through the head key's waves;
 /// every task is claimed exactly once and concurrency aborts stay under 0.5%.
 #[test]
 fn s4_2_1_ten_thousand_agents_pop_each_task_exactly_once() {
-    let threads = 32usize;
-    let agents = 10_000u64;
-    let head = 0u64;
-    let rows: Vec<(u64, i64)> = std::iter::once((head, 0))
-        .chain((1..=agents).map(|task| (task, 0)))
-        .collect();
-    let timeline = Timeline::new(&rows, nz(threads)).unwrap();
-    let controller = HotKeyController::new(nz(64), nz(4), nz(threads)).unwrap();
+    guarded(|| {
+        let threads = 32usize;
+        let agents = 10_000u64;
+        let head = 0u64;
+        let rows: Vec<(u64, i64)> = std::iter::once((head, 0))
+            .chain((1..=agents).map(|task| (task, 0)))
+            .collect();
+        let timeline = Timeline::new(&rows, nz(threads)).unwrap();
+        let controller = HotKeyController::new(nz(64), nz(4), nz(threads)).unwrap();
 
-    let mut renewals: Vec<_> = (0..threads).map(|_| timeline.begin()).collect();
-    for txn in &mut renewals {
-        let value = txn.read(head).unwrap();
-        txn.write(head, value).unwrap();
-    }
-    for txn in renewals {
-        let wasted = if txn.commit().is_ok() { 0 } else { 1_000 };
-        controller.observe_attempt(head, wasted);
-    }
-    assert_eq!(
-        controller.route(ONE_SHOT, &[head]),
-        LaneDecision::LaneBCaracal { hot_key_hash: head }
-    );
+        let mut renewals: Vec<_> = (0..threads).map(|_| timeline.begin()).collect();
+        for txn in &mut renewals {
+            let value = txn.read(head).unwrap();
+            txn.write(head, value).unwrap();
+        }
+        for txn in renewals {
+            let wasted = if txn.commit().is_ok() { 0 } else { 1_000 };
+            controller.observe_attempt(head, wasted);
+        }
+        assert_eq!(
+            controller.route(ONE_SHOT, &[head]),
+            LaneDecision::LaneBCaracal { hot_key_hash: head }
+        );
 
-    let pop = HotOp {
-        delta: 1,
-        min: None,
-        max: Some(agents as i64),
-    };
-    let aborts = Mutex::new(0usize);
-    let claims = Mutex::new(Vec::with_capacity(agents as usize));
-    let start = Barrier::new(threads);
-    thread::scope(|scope| {
-        for thread_id in 0..threads {
-            let (timeline, controller, aborts, claims, start) =
-                (&timeline, &controller, &aborts, &claims, &start);
-            scope.spawn(move || {
-                start.wait();
-                for agent in (thread_id as u64..agents).step_by(threads) {
-                    assert_eq!(
-                        controller.route(ONE_SHOT, &[head]),
-                        LaneDecision::LaneBCaracal { hot_key_hash: head }
-                    );
-                    let task = loop {
-                        match timeline.submit(head, pop).unwrap().wait().unwrap().outcome {
-                            HotOutcome::Applied { before, .. } => break before as u64 + 1,
-                            HotOutcome::Conflict { .. } => *aborts.lock().unwrap() += 1,
-                            other => panic!("agent {agent} pop ended {other:?}"),
+        let pop = HotOp {
+            delta: 1,
+            min: None,
+            max: Some(agents as i64),
+        };
+        let aborts = Mutex::new(0usize);
+        let claims = Mutex::new(Vec::with_capacity(agents as usize));
+        let start = Barrier::new(threads);
+        thread::scope(|scope| {
+            for thread_id in 0..threads {
+                let (timeline, controller, aborts, claims, start) =
+                    (&timeline, &controller, &aborts, &claims, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for agent in (thread_id as u64..agents).step_by(threads) {
+                        assert_eq!(
+                            controller.route(ONE_SHOT, &[head]),
+                            LaneDecision::LaneBCaracal { hot_key_hash: head }
+                        );
+                        let task = loop {
+                            match timeline.submit(head, pop).unwrap().wait().unwrap().outcome {
+                                HotOutcome::Applied { before, .. } => break before as u64 + 1,
+                                HotOutcome::Conflict { .. } => *aborts.lock().unwrap() += 1,
+                                other => panic!("agent {agent} pop ended {other:?}"),
+                            }
+                        };
+                        for attempt in 0.. {
+                            assert!(attempt < ATTEMPT_GUARD, "claim never committed");
+                            let mut txn = timeline.begin();
+                            assert_eq!(txn.read(task).unwrap(), 0, "task {task} claimed twice");
+                            txn.write(task, agent as i64 + 1).unwrap();
+                            match txn.commit() {
+                                Ok(_) => break,
+                                Err(HdccError::Conflict { .. }) => *aborts.lock().unwrap() += 1,
+                                Err(other) => panic!("unexpected refusal {other:?}"),
+                            }
                         }
-                    };
-                    for attempt in 0.. {
-                        assert!(attempt < ATTEMPT_GUARD, "claim never committed");
-                        let mut txn = timeline.begin();
-                        assert_eq!(txn.read(task).unwrap(), 0, "task {task} claimed twice");
-                        txn.write(task, agent as i64 + 1).unwrap();
-                        match txn.commit() {
-                            Ok(_) => break,
-                            Err(HdccError::Conflict { .. }) => *aborts.lock().unwrap() += 1,
-                            Err(other) => panic!("unexpected refusal {other:?}"),
-                        }
+                        claims.lock().unwrap().push((agent, task));
                     }
-                    claims.lock().unwrap().push((agent, task));
-                }
-            });
-        }
-    });
+                });
+            }
+        });
 
-    let claims = claims.into_inner().unwrap();
-    assert_eq!(claims.len(), agents as usize);
-    let tasks: HashSet<u64> = claims.iter().map(|&(_, task)| task).collect();
-    assert_eq!(tasks.len(), agents as usize, "a task was claimed twice");
-    assert_eq!(
-        tasks,
-        (1..=agents).collect::<HashSet<_>>(),
-        "a task was lost"
-    );
-    for (agent, task) in &claims {
-        assert_eq!(timeline.read_committed(*task).unwrap().0, *agent as i64 + 1);
-    }
-    assert_eq!(timeline.read_committed(head).unwrap().0, agents as i64);
-    let aborts = aborts.into_inner().unwrap();
-    assert!(
-        aborts * 200 < agents as usize,
-        "{aborts} concurrency aborts over {agents} pops is not under 0.5%"
-    );
-    let empty = timeline.submit(head, pop).unwrap().wait().unwrap();
-    assert_eq!(
-        empty.outcome,
-        HotOutcome::Refused {
-            value: agents as i64
+        let claims = claims.into_inner().unwrap();
+        assert_eq!(claims.len(), agents as usize);
+        let tasks: HashSet<u64> = claims.iter().map(|&(_, task)| task).collect();
+        assert_eq!(tasks.len(), agents as usize, "a task was claimed twice");
+        assert_eq!(
+            tasks,
+            (1..=agents).collect::<HashSet<_>>(),
+            "a task was lost"
+        );
+        for (agent, task) in &claims {
+            assert_eq!(timeline.read_committed(*task).unwrap().0, *agent as i64 + 1);
         }
-    );
+        assert_eq!(timeline.read_committed(head).unwrap().0, agents as i64);
+        let aborts = aborts.into_inner().unwrap();
+        assert!(
+            aborts * 200 < agents as usize,
+            "{aborts} concurrency aborts over {agents} pops is not under 0.5%"
+        );
+        let empty = timeline.submit(head, pop).unwrap().wait().unwrap();
+        assert_eq!(
+            empty.outcome,
+            HotOutcome::Refused {
+                value: agents as i64
+            }
+        );
+    });
 }
 
 /// S4.2.2: a split's cold piece fails its constraint after the hot piece was queued, and neither
 /// half commits; likewise a refused hot piece or a conflicted cold piece commits neither half.
 #[test]
 fn s4_2_2_split_commits_both_halves_or_neither() {
-    let (hot, cold) = (1u64, 2u64);
-    let timeline = Timeline::new(&[(hot, 100), (cold, 5)], nz(4)).unwrap();
+    guarded(|| {
+        let (hot, cold) = (1u64, 2u64);
+        let timeline = Timeline::new(&[(hot, 100), (cold, 5)], nz(4)).unwrap();
 
-    let mut split = timeline.submit_split(hot, add(1)).unwrap();
-    let behind = timeline.submit(hot, add(10)).unwrap();
-    let balance = split.cold().read(cold).unwrap();
-    assert!(balance - 10 < 0, "the cold debit must fail its constraint");
-    assert_eq!(split.withdraw().unwrap().outcome, HotOutcome::Withdrawn);
-    assert!(matches!(
-        behind.wait().unwrap().outcome,
-        HotOutcome::Applied {
-            before: 100,
-            after: 110,
-            ..
-        }
-    ));
-    assert_eq!(timeline.read_committed(hot).unwrap().0, 110);
-    assert_eq!(timeline.read_committed(cold).unwrap(), (5, 0));
+        let mut split = timeline.submit_split(hot, add(1)).unwrap();
+        let behind = timeline.submit(hot, add(10)).unwrap();
+        let balance = split.cold().read(cold).unwrap();
+        assert!(balance - 10 < 0, "the cold debit must fail its constraint");
+        assert_eq!(split.withdraw().unwrap().outcome, HotOutcome::Withdrawn);
+        assert!(matches!(
+            behind.wait().unwrap().outcome,
+            HotOutcome::Applied {
+                before: 100,
+                after: 110,
+                ..
+            }
+        ));
+        assert_eq!(timeline.read_committed(hot).unwrap().0, 110);
+        assert_eq!(timeline.read_committed(cold).unwrap(), (5, 0));
 
-    let refuse = HotOp {
-        delta: -1_000,
-        min: Some(0),
-        max: None,
-    };
-    let mut split = timeline.submit_split(hot, refuse).unwrap();
-    let balance = split.cold().read(cold).unwrap();
-    split.cold().write(cold, balance + 1_000).unwrap();
-    assert_eq!(
-        split.commit().unwrap().outcome,
-        HotOutcome::Refused { value: 110 }
-    );
-    assert_eq!(timeline.read_committed(cold).unwrap(), (5, 0));
-    assert_eq!(timeline.read_committed(hot).unwrap().0, 110);
+        let refuse = HotOp {
+            delta: -1_000,
+            min: Some(0),
+            max: None,
+        };
+        let mut split = timeline.submit_split(hot, refuse).unwrap();
+        let balance = split.cold().read(cold).unwrap();
+        split.cold().write(cold, balance + 1_000).unwrap();
+        assert_eq!(
+            split.commit().unwrap().outcome,
+            HotOutcome::Refused { value: 110 }
+        );
+        assert_eq!(timeline.read_committed(cold).unwrap(), (5, 0));
+        assert_eq!(timeline.read_committed(hot).unwrap().0, 110);
 
-    let mut split = timeline.submit_split(hot, add(1)).unwrap();
-    let balance = split.cold().read(cold).unwrap();
-    let mut other = timeline.begin();
-    let seen = other.read(cold).unwrap();
-    other.write(cold, seen + 1).unwrap();
-    let other_ts = other.commit().unwrap();
-    split.cold().write(cold, balance - 1).unwrap();
-    assert_eq!(
-        split.commit().unwrap().outcome,
-        HotOutcome::Conflict { key: cold }
-    );
-    assert_eq!(timeline.read_committed(cold).unwrap(), (6, other_ts));
-    assert_eq!(timeline.read_committed(hot).unwrap().0, 110);
+        let mut split = timeline.submit_split(hot, add(1)).unwrap();
+        let balance = split.cold().read(cold).unwrap();
+        let mut other = timeline.begin();
+        let seen = other.read(cold).unwrap();
+        other.write(cold, seen + 1).unwrap();
+        let other_ts = other.commit().unwrap();
+        split.cold().write(cold, balance - 1).unwrap();
+        assert_eq!(
+            split.commit().unwrap().outcome,
+            HotOutcome::Conflict { key: cold }
+        );
+        assert_eq!(timeline.read_committed(cold).unwrap(), (6, other_ts));
+        assert_eq!(timeline.read_committed(hot).unwrap().0, 110);
 
-    let split = timeline.submit_split(hot, add(1)).unwrap();
-    let behind = timeline.submit(hot, add(2)).unwrap();
-    drop(split);
-    assert!(matches!(
-        behind.wait().unwrap().outcome,
-        HotOutcome::Applied {
-            before: 110,
-            after: 112,
-            ..
-        }
-    ));
+        let split = timeline.submit_split(hot, add(1)).unwrap();
+        let behind = timeline.submit(hot, add(2)).unwrap();
+        drop(split);
+        assert!(matches!(
+            behind.wait().unwrap().outcome,
+            HotOutcome::Applied {
+                before: 110,
+                after: 112,
+                ..
+            }
+        ));
 
-    let mut split = timeline.submit_split(hot, add(1)).unwrap();
-    let balance = split.cold().read(cold).unwrap();
-    split.cold().write(cold, balance - 1).unwrap();
-    let HotOutcome::Applied { commit_ts, .. } = split.commit().unwrap().outcome else {
-        panic!("an unopposed split must commit");
-    };
-    assert_eq!(timeline.read_committed(hot).unwrap(), (113, commit_ts));
-    assert_eq!(timeline.read_committed(cold).unwrap(), (5, commit_ts));
+        let mut split = timeline.submit_split(hot, add(1)).unwrap();
+        let balance = split.cold().read(cold).unwrap();
+        split.cold().write(cold, balance - 1).unwrap();
+        let HotOutcome::Applied { commit_ts, .. } = split.commit().unwrap().outcome else {
+            panic!("an unopposed split must commit");
+        };
+        assert_eq!(timeline.read_committed(hot).unwrap(), (113, commit_ts));
+        assert_eq!(timeline.read_committed(cold).unwrap(), (5, commit_ts));
+    });
 }
 
 /// Routing is decided by shape and the keys' costs alone, the same for every dialect.
@@ -569,42 +594,46 @@ fn sketch_memory_stays_fixed_across_a_million_distinct_keys() {
 /// The ring refuses a piece past its bound with a typed error, and frees the slot once collected.
 #[test]
 fn ring_refuses_past_its_bound_and_frees_on_collect() {
-    let timeline = Timeline::new(&[(1, 0)], nz(1)).unwrap();
-    let first = timeline.submit(1, add(1)).unwrap();
-    assert_eq!(
-        timeline.submit(1, add(1)).unwrap_err(),
-        HdccError::RingFull {
-            key: 1,
-            capacity: 1
-        }
-    );
-    first.wait().unwrap();
-    assert!(timeline.submit(1, add(1)).unwrap().wait().is_ok());
-    assert_eq!(timeline.read_committed(1).unwrap().0, 2);
+    guarded(|| {
+        let timeline = Timeline::new(&[(1, 0)], nz(1)).unwrap();
+        let first = timeline.submit(1, add(1)).unwrap();
+        assert_eq!(
+            timeline.submit(1, add(1)).unwrap_err(),
+            HdccError::RingFull {
+                key: 1,
+                capacity: 1
+            }
+        );
+        first.wait().unwrap();
+        assert!(timeline.submit(1, add(1)).unwrap().wait().is_ok());
+        assert_eq!(timeline.read_committed(1).unwrap().0, 2);
+    });
 }
 
 /// A ticket dropped before any wave took its piece withdraws it: the piece never applies and its
 /// slot is reused.
 #[test]
 fn dropped_ticket_withdraws_its_queued_piece() {
-    let timeline = Timeline::new(&[(1, 0)], nz(2)).unwrap();
-    drop(timeline.submit(1, add(5)).unwrap());
-    let after = timeline.submit(1, add(1)).unwrap().wait().unwrap();
-    assert!(matches!(
-        after.outcome,
-        HotOutcome::Applied {
-            before: 0,
-            after: 1,
-            ..
-        }
-    ));
-    assert_eq!(timeline.read_committed(1).unwrap().0, 1);
-    let a = timeline.submit(1, add(1)).unwrap();
-    let b = timeline.submit(1, add(1)).unwrap();
-    assert!(
-        a.wait().is_ok() && b.wait().is_ok(),
-        "both slots are free again"
-    );
+    guarded(|| {
+        let timeline = Timeline::new(&[(1, 0)], nz(2)).unwrap();
+        drop(timeline.submit(1, add(5)).unwrap());
+        let after = timeline.submit(1, add(1)).unwrap().wait().unwrap();
+        assert!(matches!(
+            after.outcome,
+            HotOutcome::Applied {
+                before: 0,
+                after: 1,
+                ..
+            }
+        ));
+        assert_eq!(timeline.read_committed(1).unwrap().0, 1);
+        let a = timeline.submit(1, add(1)).unwrap();
+        let b = timeline.submit(1, add(1)).unwrap();
+        assert!(
+            a.wait().is_ok() && b.wait().is_ok(),
+            "both slots are free again"
+        );
+    });
 }
 
 /// Unknown and duplicate keys are refused at the boundary.
