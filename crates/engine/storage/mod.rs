@@ -22,6 +22,7 @@ pub(crate) mod journal_mode;
 pub(crate) mod key_heads;
 pub mod log_index;
 pub mod log_segments;
+pub mod machine_profile;
 pub mod optimistic_pages;
 pub(crate) mod packed;
 #[cfg(feature = "aristo-instr")]
@@ -45,6 +46,8 @@ pub mod versioned;
 #[allow(clippy::arc_with_non_send_sync)]
 pub(crate) mod wal;
 pub(crate) mod write_back;
+
+pub use machine_profile::{DurabilityKind, MachineProfile};
 
 /// Amphora: a new database file in WAL mode, its first page written and its log empty, made by the
 /// engine itself, as Turso's tests made it with SQLite through rusqlite (which compiles C; Amphora's
