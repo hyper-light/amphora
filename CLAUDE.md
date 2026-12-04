@@ -98,7 +98,9 @@ for default budgets and VM alignment: `sysconf` on Unix, `GlobalMemoryStatusEx`/
 on Windows); `crates/engine/storage/buffer_pool.rs` (`mod arena`: page-aligned virtual-memory
 slab allocation via `mmap`/`VirtualAlloc`, OS page reclamation via
 `madvise`/`DiscardVirtualMemory`/`MEM_RESET`, unmapping via `munmap`/`VirtualFree`, and pooled
-slot slice access).
+slot slice access); `crates/engine/storage/machine_profile.rs` (the machine's cache topology,
+which macOS and Windows give only through their C interfaces: `sysctlbyname` on macOS,
+`GetLogicalProcessorInformation`/`GetLargePageMinimum` on Windows; Linux reads files).
 
 ## 13. Lean code
 

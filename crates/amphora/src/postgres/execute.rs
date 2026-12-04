@@ -14,6 +14,7 @@ use std::thread;
 use amphora_engine::dialect::postgres::{from_engine, to_engine};
 use amphora_engine::storage::versioned::memory::Source;
 use amphora_engine::storage::versioned::switch::Level;
+use amphora_engine::storage::versioned::txn_policy::TxnPolicy;
 use amphora_engine::{
     BulkInsertOpts, ConnectOpts, Connection, FkCheckMode, LimboError, PlatformIO, PostgresDialect,
     Statement, StepResult, Value,
@@ -39,7 +40,7 @@ use super::copy::{CopyIn, Then};
 use super::extended::{Formats, Message, Object, Values};
 use super::portal::{FusedInsertPlan, Portal, Prepared, collect, setting_field, stored_row_bytes};
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
-use super::settings::{Settings, Transactional};
+use super::settings::{Settings, Transactional, level_name, level_named};
 use super::wire::{self, PgError, Severity, SqlState};
 use crate::memory::{Budget, Charge, Use};
 
@@ -1702,7 +1703,7 @@ impl Executor {
                         running: None,
                     });
                 }
-                LimboError::RowTaken(None) if self.level.statement_snapshots() => {
+                LimboError::RowTaken(None) if policy(self.level).needs_epq() => {
                     conn.renew_snapshot().map_err(engine)?;
                     running = self.begin_change_source(command, source)?;
                 }
@@ -1767,13 +1768,7 @@ impl Executor {
     /// transaction (READ COMMITTED out of one), and [`Settings`].
     pub(super) fn shown(&self, name: &str) -> Result<(String, String), PgError> {
         if name == "transaction_isolation" {
-            let level = match self.level {
-                Level::ReadUncommitted => "read uncommitted",
-                Level::ReadCommitted => "read committed",
-                Level::RepeatableRead => "repeatable read",
-                Level::Serializable => "serializable",
-            };
-            return Ok((name.to_owned(), level.to_owned()));
+            return Ok((name.to_owned(), level_name(self.level).to_owned()));
         }
         if !Settings::has(name) {
             return Err(unsupported("this statement"));
@@ -1851,6 +1846,7 @@ impl Executor {
         if self.block == Block::None {
             if !local {
                 self.settings.set(changed);
+                self.set_level(changed.default_isolation());
             }
         } else if local {
             self.settings.set_local(changed);
@@ -1908,13 +1904,13 @@ impl Executor {
         };
         match (kind, self.block) {
             (TransactionStmtKind::Begin | TransactionStmtKind::Start, Block::None) => {
-                self.set_level(level.unwrap_or(Level::ReadCommitted));
+                self.set_level(level.unwrap_or(self.settings.current().default_isolation()));
                 self.begin()?;
                 self.block = Block::Explicit;
                 Ok(complete(out, tag)?)
             }
             (TransactionStmtKind::Begin | TransactionStmtKind::Start, Block::Started) => {
-                self.set_level(level.unwrap_or(Level::ReadCommitted));
+                self.set_level(level.unwrap_or(self.settings.current().default_isolation()));
                 self.ensure_transaction()?;
                 self.block = Block::Explicit;
                 Ok(complete(out, tag)?)
@@ -2002,7 +1998,7 @@ impl Executor {
         self.portals.clear();
         self.fresh.clear();
         self.abandon();
-        self.set_level(Level::ReadCommitted);
+        self.set_level(self.settings.current().default_isolation());
     }
 
     /// Ends the engine's transaction if one is open, without its writes, and what it set
@@ -2050,7 +2046,7 @@ impl Executor {
                 Some(running) => self.change(running, out)?,
                 None => {
                     if query.statements.len() > 1 && self.block == Block::None {
-                        self.set_level(Level::ReadCommitted);
+                        self.set_level(self.settings.current().default_isolation());
                         self.begin()?;
                         self.block = Block::Implicit;
                     }
@@ -3954,6 +3950,16 @@ fn pad(text: &mut String, typmod: i32) {
     text.extend(std::iter::repeat_n(' ', missing));
 }
 
+/// How the engine runs a transaction at `level` (`docs/CONCURRENCY_DESIGN.md` Item 2.1); READ
+/// UNCOMMITTED runs as READ COMMITTED, as 19's does.
+fn policy(level: Level) -> TxnPolicy {
+    match level {
+        Level::ReadUncommitted | Level::ReadCommitted => TxnPolicy::pg_read_committed(),
+        Level::RepeatableRead => TxnPolicy::pg_repeatable_read(),
+        Level::Serializable => TxnPolicy::pg_serializable(),
+    }
+}
+
 /// The level a transaction's modes name, none when they name none. Their other modes refuse `0A000`
 /// here, as their grammar actions aren't ported: only ISOLATION LEVEL's is.
 fn isolation_level(tree: &Tree, modes: &[NodeId]) -> Result<Option<Level>, PgError> {
@@ -3974,11 +3980,8 @@ fn isolation_level(tree: &Tree, modes: &[NodeId]) -> Result<Option<Level>, PgErr
         else {
             return Err(unsupported("this transaction mode"));
         };
-        level = match (defname.as_str(), name.as_str()) {
-            ("transaction_isolation", "read uncommitted") => Some(Level::ReadUncommitted),
-            ("transaction_isolation", "read committed") => Some(Level::ReadCommitted),
-            ("transaction_isolation", "repeatable read") => Some(Level::RepeatableRead),
-            ("transaction_isolation", "serializable") => Some(Level::Serializable),
+        level = match (defname.as_str(), level_named(name)) {
+            ("transaction_isolation", Some(level)) => Some(level),
             _ => return Err(unsupported("this transaction mode")),
         };
     }
@@ -4250,5 +4253,22 @@ mod tests {
             "finished worker handles must be reaped rather than growing unbounded"
         );
         drop(committer);
+    }
+
+    /// Item 2.2 (`docs/CONCURRENCY_DESIGN.md`): a row lock's refusals and the engine's write
+    /// conflicts reach the client as 19's SQLSTATEs (`src/backend/utils/errcodes.txt`): a lock
+    /// timeout `55P03`, a deadlock `40P01`, a serialization failure `40001`.
+    #[test]
+    fn item_2_2_lock_refusals_answer_19s_sqlstates() {
+        use amphora_engine::storage::versioned::row_locks::LockError;
+        let code = |error: LimboError| engine(error).code.code();
+        assert_eq!(code(LockError::TimedOut.postgres_error()), "55P03");
+        assert_eq!(code(LockError::Deadlock.postgres_error()), "40P01");
+        assert_eq!(code(LimboError::SerializationFailure), "40001");
+        assert_eq!(code(LimboError::RowTaken(None)), "40001");
+        assert_eq!(
+            code(LockError::Poisoned.postgres_error()),
+            SqlState::INTERNAL_ERROR.code()
+        );
     }
 }

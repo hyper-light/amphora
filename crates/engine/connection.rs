@@ -1126,7 +1126,11 @@ fn resolve_branch_pc(offset: crate::vdbe::BranchOffset, insns_len: usize) -> Opt
     match offset {
         crate::vdbe::BranchOffset::Offset(target) => {
             let pc = usize::try_from(target).ok()?;
-            (pc < insns_len).then_some(pc)
+            if pc < insns_len {
+                Some(pc)
+            } else {
+                None
+            }
         }
         crate::vdbe::BranchOffset::Label(_) | crate::vdbe::BranchOffset::Placeholder => None,
     }
@@ -1558,7 +1562,11 @@ fn analyze_direct_register_binding(
     let init_pc = match insns.first() {
         Some((Insn::Init { target_pc }, _)) => {
             let pc = resolve_branch_pc(*target_pc, insns.len())?;
-            (pc > 0).then_some(pc)?
+            if pc > 0 {
+                pc
+            } else {
+                return None;
+            }
         }
         _ => return None,
     };
@@ -1767,7 +1775,11 @@ fn install_dead_reg_null_trampoline(
                 insns.push((
                     Insn::Null {
                         dest: run_start,
-                        dest_end: (run_end > run_start).then_some(run_end),
+                        dest_end: if run_end > run_start {
+                            Some(run_end)
+                        } else {
+                            None
+                        },
                     },
                     orig_idx,
                 ));
@@ -1778,7 +1790,11 @@ fn install_dead_reg_null_trampoline(
         insns.push((
             Insn::Null {
                 dest: run_start,
-                dest_end: (run_end > run_start).then_some(run_end),
+                dest_end: if run_end > run_start {
+                    Some(run_end)
+                } else {
+                    None
+                },
             },
             orig_idx,
         ));

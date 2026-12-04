@@ -1,0 +1,497 @@
+//! Phase 2 concurrency through the PostgreSQL frontend (`docs/CONCURRENCY_DESIGN.md` Items 2.1, 2.2,
+//! 2.4): sessions' interleaved statements on one database, each waiting statement woken by its
+//! holder's end alone (T-PG.14.1, T-PG.15.1). Every deadline is driven by the test, never a clock:
+//! the listener arms `deadlock_timeout` and `lock_timeout`, here the test says when one passes.
+
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
+
+use amphora::postgres::execute::{Database, Executor, SessionRole};
+use amphora::postgres::session::{Flow, Statements, TxStatus};
+
+#[derive(Default)]
+struct Woken(AtomicUsize);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// What a Query answered: each refusal's SQLSTATE, each command tag, each row's text cells.
+#[derive(Debug, Default)]
+struct Answer {
+    sqlstates: Vec<String>,
+    tags: Vec<String>,
+    rows: Vec<Vec<Option<String>>>,
+}
+
+fn answer(out: &[u8]) -> Answer {
+    let mut found = Answer::default();
+    let mut at = 0;
+    while at < out.len() {
+        let length = i32::from_be_bytes(out[at + 1..at + 5].try_into().unwrap());
+        let end = at + 1 + usize::try_from(length).unwrap();
+        let body = &out[at + 5..end];
+        match out[at] {
+            b'E' => {
+                let code = body
+                    .split(|b| *b == 0)
+                    .find(|field| field.first() == Some(&b'C'))
+                    .map(|field| String::from_utf8_lossy(&field[1..]).into_owned())
+                    .unwrap();
+                found.sqlstates.push(code);
+            }
+            b'C' => {
+                let tag = body.split(|b| *b == 0).next().unwrap();
+                found.tags.push(String::from_utf8_lossy(tag).into_owned());
+            }
+            b'D' => {
+                let columns = i16::from_be_bytes(body[..2].try_into().unwrap());
+                let mut cell_at = 2;
+                let mut row = Vec::new();
+                for _ in 0..columns {
+                    let len = i32::from_be_bytes(body[cell_at..cell_at + 4].try_into().unwrap());
+                    cell_at += 4;
+                    if len < 0 {
+                        row.push(None);
+                        continue;
+                    }
+                    let len = usize::try_from(len).unwrap();
+                    row.push(Some(
+                        String::from_utf8_lossy(&body[cell_at..cell_at + len]).into_owned(),
+                    ));
+                    cell_at += len;
+                }
+                found.rows.push(row);
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    found
+}
+
+struct Session {
+    executor: Executor,
+    woken: Arc<Woken>,
+    answered: Vec<u8>,
+}
+
+impl Session {
+    /// Sends a statement that is answered without waiting.
+    fn run(&mut self, sql: &str) -> Answer {
+        let mut out = Vec::new();
+        let flow = self.executor.simple_query(sql, &mut out).unwrap();
+        assert_eq!(flow, Flow::Done, "{sql}");
+        answer(&out)
+    }
+
+    /// Sends a statement that is answered without waiting or refusal.
+    fn ok(&mut self, sql: &str) -> Answer {
+        let answered = self.run(sql);
+        assert!(answered.sqlstates.is_empty(), "{sql}: {answered:?}");
+        answered
+    }
+
+    /// Sends a statement that waits for a row another session's open transaction holds, and
+    /// registers its wait as the listener does.
+    fn waits(&mut self, sql: &str) {
+        let mut out = Vec::new();
+        let flow = self.executor.simple_query(sql, &mut out).unwrap();
+        assert_eq!(flow, Flow::Waiting, "{sql}: {:?}", answer(&out));
+        self.answered = out;
+        self.registers();
+    }
+
+    fn registers(&mut self) {
+        let waker = Waker::from(Arc::clone(&self.woken));
+        let mut context = Context::from_waker(&waker);
+        assert_eq!(self.executor.poll_wait(&mut context), Poll::Pending);
+    }
+
+    fn was_woken(&self) -> bool {
+        self.woken.0.swap(0, Ordering::SeqCst) > 0
+    }
+
+    /// Goes on after its wake: answered, or waiting again (registered) for the row's next holder.
+    fn goes_on(&mut self) -> (Flow, Answer) {
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(self.executor.poll_wait(&mut context), Poll::Ready(()));
+        let mut out = std::mem::take(&mut self.answered);
+        let flow = self.executor.resume(&mut out).unwrap();
+        if flow == Flow::Waiting {
+            self.answered = out;
+            self.registers();
+            return (flow, Answer::default());
+        }
+        (flow, answer(&out))
+    }
+
+    /// Ends a wait by the test's word that its deadline passed.
+    fn times_out(&mut self) -> Answer {
+        assert!(!self.executor.check_deadlock());
+        self.executor.lock_timed_out();
+        let mut out = std::mem::take(&mut self.answered);
+        assert_eq!(self.executor.resume(&mut out).unwrap(), Flow::Done);
+        answer(&out)
+    }
+}
+
+fn sessions(dir: &tempfile::TempDir, count: i32) -> Vec<Session> {
+    let path = dir.path().join("postgres.db");
+    let database = Database::open(
+        path.to_str().unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    let role = SessionRole {
+        name: "ada",
+        superuser: true,
+    };
+    (0..count)
+        .map(|n| Session {
+            executor: database.session(role, "UTC", 2000 + n).unwrap(),
+            woken: Arc::new(Woken::default()),
+            answered: Vec::new(),
+        })
+        .collect()
+}
+
+fn cell(answer: &Answer) -> String {
+    assert_eq!(answer.rows.len(), 1, "{answer:?}");
+    answer.rows[0][0].clone().unwrap()
+}
+
+/// S2.2 / T-PG.15.1: sixteen READ COMMITTED sessions increment one row at once. Each waits for
+/// the row's holder, is woken by its commit alone, and re-runs on the committed version: no
+/// session is refused `40001`, and every increment is kept.
+#[test]
+fn s2_2_read_committed_hot_row_storm_refuses_none_and_keeps_every_increment() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 17);
+    s[0].ok("create table acct(id int not null, balance int not null)");
+    s[0].ok("alter table acct add primary key (id)");
+    s[0].ok("insert into acct(id, balance) values (1, 0)");
+    for session in &mut s[1..=16] {
+        session.ok("begin isolation level read committed");
+    }
+    let increment = "update acct set balance = balance + 1 where id = 1";
+    assert_eq!(s[1].run(increment).tags, ["UPDATE 1"]);
+    for session in &mut s[2..=16] {
+        session.waits(increment);
+    }
+    let mut refused = Vec::new();
+    let mut holder = 1;
+    let mut waiting: Vec<usize> = (2..=16).collect();
+    let mut commits = 0;
+    loop {
+        let ended = s[holder].run("commit");
+        refused.extend(ended.sqlstates);
+        commits += 1;
+        if waiting.is_empty() {
+            break;
+        }
+        let mut next = None;
+        let mut still = Vec::new();
+        for n in waiting {
+            if !s[n].was_woken() {
+                still.push(n);
+                continue;
+            }
+            let (flow, answered) = s[n].goes_on();
+            refused.extend(answered.sqlstates.iter().cloned());
+            match flow {
+                Flow::Done => {
+                    assert_eq!(answered.tags, ["UPDATE 1"]);
+                    assert!(next.replace(n).is_none(), "two sessions took one row");
+                }
+                Flow::Waiting => still.push(n),
+                other => panic!("session {n} went on as {other:?}"),
+            }
+        }
+        holder = next.expect("the holder's commit hands the row to one waiter");
+        waiting = still;
+    }
+    assert_eq!(commits, 16);
+    assert!(refused.is_empty(), "refused: {refused:?}");
+    let total = s[0].run("select balance from acct where id = 1");
+    assert_eq!(cell(&total), "16");
+}
+
+/// S2.2.3 / T-PG.15.1: a READ COMMITTED statement that waited re-evaluates its `WHERE` on the
+/// version its holder committed: still matching, it changes that version; no longer matching
+/// (`balance >= 100` became false), it changes nothing and is not refused.
+#[test]
+fn s2_2_3_read_committed_recheck_applies_or_skips_on_the_committed_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    s[0].ok("create table acct(id int not null, balance int not null)");
+    s[0].ok("alter table acct add primary key (id)");
+    s[0].ok("insert into acct(id, balance) values (1, 150)");
+    let debit = "update acct set balance = balance - 100 where id = 1 and balance >= 100";
+
+    s[1].run("begin isolation level read committed");
+    s[2].run("begin isolation level read committed");
+    assert_eq!(
+        s[1].run("update acct set balance = balance - 30 where id = 1")
+            .tags,
+        ["UPDATE 1"]
+    );
+    s[2].waits(debit);
+    s[1].run("commit");
+    assert!(s[2].was_woken());
+    let (flow, matched) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert!(matched.sqlstates.is_empty(), "{matched:?}");
+    assert_eq!(matched.tags, ["UPDATE 1"]);
+    s[2].run("commit");
+    assert_eq!(
+        cell(&s[0].run("select balance from acct where id = 1")),
+        "20"
+    );
+
+    s[0].run("update acct set balance = 150 where id = 1");
+    s[1].run("begin isolation level read committed");
+    s[2].run("begin isolation level read committed");
+    assert_eq!(
+        s[1].run("update acct set balance = balance - 60 where id = 1")
+            .tags,
+        ["UPDATE 1"]
+    );
+    s[2].waits(debit);
+    s[1].run("commit");
+    assert!(s[2].was_woken());
+    let (flow, flipped) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert!(flipped.sqlstates.is_empty(), "{flipped:?}");
+    assert_eq!(flipped.tags, ["UPDATE 0"]);
+    assert_eq!(s[2].executor.status(), TxStatus::InTransaction);
+    s[2].run("commit");
+    assert_eq!(
+        cell(&s[0].run("select balance from acct where id = 1")),
+        "90"
+    );
+}
+
+/// S2.2.1 / S2.2.2 / T-PG.14.1: a REPEATABLE READ statement waits for the row's holder; the
+/// holder's commit refuses it `40001`, its rollback lets it change the row.
+#[test]
+fn s2_2_1_and_2_repeatable_read_waits_then_fails_on_commit_and_goes_on_after_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    s[0].ok("create table acct(id int not null, balance int not null)");
+    s[0].ok("alter table acct add primary key (id)");
+    s[0].ok("insert into acct(id, balance) values (1, 100)");
+    let credit = "update acct set balance = balance + 10 where id = 1";
+
+    s[1].run("begin isolation level repeatable read");
+    s[2].run("begin isolation level repeatable read");
+    s[1].run("update acct set balance = balance + 1 where id = 1");
+    s[2].waits(credit);
+    s[1].run("commit");
+    assert!(s[2].was_woken());
+    let (flow, refused) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert_eq!(refused.sqlstates, ["40001"]);
+    assert_eq!(s[2].executor.status(), TxStatus::Failed);
+    s[2].run("rollback");
+    assert_eq!(
+        cell(&s[0].run("select balance from acct where id = 1")),
+        "101"
+    );
+
+    s[1].run("begin isolation level repeatable read");
+    s[2].run("begin isolation level repeatable read");
+    s[1].run("update acct set balance = balance + 1 where id = 1");
+    s[2].waits(credit);
+    s[1].run("rollback");
+    assert!(s[2].was_woken());
+    let (flow, went_on) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert!(went_on.sqlstates.is_empty(), "{went_on:?}");
+    assert_eq!(went_on.tags, ["UPDATE 1"]);
+    assert!(s[2].run("commit").sqlstates.is_empty());
+    assert_eq!(
+        cell(&s[0].run("select balance from acct where id = 1")),
+        "111"
+    );
+}
+
+/// S2.2.5 / T-PG.15.3: `SET lock_timeout = '50ms'` bounds a wait; once it passes the statement is
+/// refused `55P03`, and the holder's row is untouched by it.
+#[test]
+fn s2_2_5_lock_timeout_refuses_55p03() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    s[0].ok("create table acct(id int not null, balance int not null)");
+    s[0].ok("alter table acct add primary key (id)");
+    s[0].ok("insert into acct(id, balance) values (1, 100)");
+    s[1].run("begin");
+    s[1].run("update acct set balance = 0 where id = 1");
+    assert!(s[2].run("set lock_timeout = '50ms'").sqlstates.is_empty());
+    s[2].run("begin");
+    s[2].waits("update acct set balance = 1 where id = 1");
+    let limits = s[2].executor.wait_limits();
+    assert_eq!(limits.lock, Some(Duration::from_millis(50)));
+    let refused = s[2].times_out();
+    assert_eq!(refused.sqlstates, ["55P03"]);
+    assert_eq!(s[2].executor.status(), TxStatus::Failed);
+    s[2].run("rollback");
+    s[1].run("commit");
+    assert_eq!(
+        cell(&s[0].run("select balance from acct where id = 1")),
+        "0"
+    );
+}
+
+/// S2.2.4 / T-PG.15.1: two sessions take rows in opposite orders; the one whose deadlock check
+/// finds the ring (here the younger, whose wait closed it) is refused `40P01`, which ends its
+/// transaction's hold, and the other goes on and commits.
+#[test]
+fn s2_2_4_ab_ba_deadlock_refuses_40p01_and_the_survivor_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    s[0].ok("create table acct(id int not null, balance int not null)");
+    s[0].ok("alter table acct add primary key (id)");
+    s[0].ok("insert into acct(id, balance) values (1, 100)");
+    s[0].ok("insert into acct(id, balance) values (2, 100)");
+    s[1].run("begin");
+    s[2].run("begin");
+    s[1].run("update acct set balance = balance - 10 where id = 1");
+    s[2].run("update acct set balance = balance - 20 where id = 2");
+    s[1].waits("update acct set balance = balance + 10 where id = 2");
+    s[2].waits("update acct set balance = balance + 20 where id = 1");
+    assert!(s[2].executor.check_deadlock());
+    let mut out = std::mem::take(&mut s[2].answered);
+    assert_eq!(s[2].executor.resume(&mut out).unwrap(), Flow::Done);
+    assert_eq!(answer(&out).sqlstates, ["40P01"]);
+    assert_eq!(s[2].executor.status(), TxStatus::Failed);
+    s[2].run("rollback");
+    assert!(s[1].was_woken());
+    let (flow, survived) = s[1].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert!(survived.sqlstates.is_empty(), "{survived:?}");
+    assert_eq!(survived.tags, ["UPDATE 1"]);
+    assert!(s[1].run("commit").sqlstates.is_empty());
+    assert_eq!(
+        cell(&s[0].ok("select balance from acct where id = 1")),
+        "90"
+    );
+    assert_eq!(
+        cell(&s[0].ok("select balance from acct where id = 2")),
+        "110"
+    );
+}
+
+/// S2.4.1: two SERIALIZABLE doctors each see both on call and each takes themself off; one
+/// commits, the other is refused `40001`, and a doctor stays on call.
+#[test]
+fn s2_4_1_serializable_write_skew_refuses_one_doctor_40001() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    s[0].ok("create table doctors(doctor char(8) not null, on_call int not null)");
+    s[0].ok("alter table doctors add primary key (doctor)");
+    s[0].ok("insert into doctors(doctor, on_call) values ('alice', 1)");
+    s[0].ok("insert into doctors(doctor, on_call) values ('bob', 1)");
+    let count = "select count(*) from doctors where on_call = 1";
+    s[1].run("begin isolation level serializable");
+    s[2].run("begin isolation level serializable");
+    assert_eq!(cell(&s[1].run(count)), "2");
+    assert_eq!(cell(&s[2].run(count)), "2");
+    let mut refused = Vec::new();
+    refused.extend(
+        s[1].run("update doctors set on_call = 0 where doctor = 'alice'")
+            .sqlstates,
+    );
+    refused.extend(
+        s[2].run("update doctors set on_call = 0 where doctor = 'bob'")
+            .sqlstates,
+    );
+    refused.extend(s[1].run("commit").sqlstates);
+    let second = s[2].run("commit");
+    refused.extend(second.sqlstates);
+    assert_eq!(refused, ["40001"]);
+    assert_eq!(cell(&s[0].run(count)), "1");
+}
+
+/// Item 2.1: `default_transaction_isolation` is the level a transaction that names none begins at:
+/// set to REPEATABLE READ, a plain `BEGIN` waits for a row's holder and is refused `40001` by its
+/// commit; a value 19 doesn't name is refused `22023`; a `SET` in a block that rolls back is undone,
+/// and `RESET` brings back READ COMMITTED, whose recheck changes the committed version.
+#[test]
+fn item_2_1_default_transaction_isolation_is_the_level_a_begin_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    s[0].ok("create table acct(id int not null, balance int not null)");
+    s[0].ok("alter table acct add primary key (id)");
+    s[0].ok("insert into acct(id, balance) values (1, 100)");
+    let shown = |session: &mut Session, name: &str| cell(&session.ok(&format!("show {name}")));
+    assert_eq!(
+        shown(&mut s[2], "default_transaction_isolation"),
+        "read committed"
+    );
+
+    assert_eq!(
+        s[2].run("set default_transaction_isolation = 'snapshot'")
+            .sqlstates,
+        ["22023"]
+    );
+    s[2].ok("set default_transaction_isolation = 'Repeatable Read'");
+    assert_eq!(
+        shown(&mut s[2], "default_transaction_isolation"),
+        "repeatable read"
+    );
+    assert_eq!(shown(&mut s[2], "transaction_isolation"), "repeatable read");
+    s[1].ok("begin");
+    s[2].ok("begin");
+    assert_eq!(shown(&mut s[2], "transaction_isolation"), "repeatable read");
+    s[1].ok("update acct set balance = balance + 1 where id = 1");
+    s[2].waits("update acct set balance = balance + 10 where id = 1");
+    s[1].ok("commit");
+    assert!(s[2].was_woken());
+    let (flow, refused) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert_eq!(refused.sqlstates, ["40001"]);
+    s[2].run("rollback");
+
+    s[2].ok("begin");
+    s[2].ok("set default_transaction_isolation = 'serializable'");
+    s[2].ok("rollback");
+    assert_eq!(
+        shown(&mut s[2], "default_transaction_isolation"),
+        "repeatable read"
+    );
+
+    s[2].ok("reset default_transaction_isolation");
+    assert_eq!(shown(&mut s[2], "transaction_isolation"), "read committed");
+    s[1].ok("begin");
+    s[2].ok("begin");
+    s[1].ok("update acct set balance = balance + 1 where id = 1");
+    s[2].waits("update acct set balance = balance + 10 where id = 1");
+    s[1].ok("commit");
+    assert!(s[2].was_woken());
+    let (flow, rechecked) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert!(rechecked.sqlstates.is_empty(), "{rechecked:?}");
+    assert_eq!(rechecked.tags, ["UPDATE 1"]);
+    s[2].ok("commit");
+    assert_eq!(
+        cell(&s[0].ok("select balance from acct where id = 1")),
+        "112"
+    );
+}

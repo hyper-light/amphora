@@ -1,17 +1,21 @@
-//! The settings a wait for a row obeys, `deadlock_timeout` and `lock_timeout` (REL_19_0
-//! src/backend/utils/misc/guc_parameters.dat), their values read and shown as guc.c's `parse_int` and
-//! `ShowGUCOption` do, and the values a transaction that rolls back undoes.
+//! The settings a wait for a row obeys, `deadlock_timeout` and `lock_timeout`, and the level a
+//! transaction begins at, `default_transaction_isolation` (REL_19_0
+//! src/backend/utils/misc/guc_parameters.dat), their values read and shown as guc.c's `parse_int`,
+//! `parse_enum` and `ShowGUCOption` do, and the values a transaction that rolls back undoes.
 
 use std::time::Duration;
+
+use amphora_engine::storage::versioned::switch::Level;
 
 use super::session::WaitLimits;
 use super::wire::{PgError, SqlState};
 
-/// A session's values, in milliseconds.
+/// A session's values: the timeouts in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     deadlock_timeout: i32,
     lock_timeout: i32,
+    default_transaction_isolation: Level,
 }
 
 /// The values 19 boots with.
@@ -20,33 +24,85 @@ impl Default for Settings {
         Self {
             deadlock_timeout: 1000,
             lock_timeout: 0,
+            default_transaction_isolation: Level::ReadCommitted,
         }
     }
 }
 
-/// One of them: its least value (the greatest is `INT_MAX`), and whether only a superuser sets it
-/// (`PGC_SUSET`).
+/// One of them: what its value is, and whether only a superuser sets it (`PGC_SUSET`).
 struct Setting {
     name: &'static str,
-    least: i32,
     superuser: bool,
-    value: fn(&mut Settings) -> &mut i32,
+    kind: Kind,
 }
 
-const SETTINGS: [Setting; 2] = [
+/// A value's kind, as guc.c's `config_int` and `config_enum`.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// A `GUC_UNIT_MS` integer: its least value (the greatest is `INT_MAX`).
+    Milliseconds {
+        least: i32,
+        value: fn(&mut Settings) -> &mut i32,
+    },
+    /// An isolation level, one of [`LEVELS`].
+    Isolation {
+        value: fn(&mut Settings) -> &mut Level,
+    },
+}
+
+const SETTINGS: [Setting; 3] = [
     Setting {
         name: "deadlock_timeout",
-        least: 1,
         superuser: true,
-        value: |s| &mut s.deadlock_timeout,
+        kind: Kind::Milliseconds {
+            least: 1,
+            value: |s| &mut s.deadlock_timeout,
+        },
     },
     Setting {
         name: "lock_timeout",
-        least: 0,
         superuser: false,
-        value: |s| &mut s.lock_timeout,
+        kind: Kind::Milliseconds {
+            least: 0,
+            value: |s| &mut s.lock_timeout,
+        },
+    },
+    Setting {
+        name: "default_transaction_isolation",
+        superuser: false,
+        kind: Kind::Isolation {
+            value: |s| &mut s.default_transaction_isolation,
+        },
     },
 ];
+
+/// The levels in `isolation_level_options`' order (REL_19_0 src/backend/utils/misc/guc_tables.c),
+/// which a refused value's hint lists.
+const LEVELS: [Level; 4] = [
+    Level::Serializable,
+    Level::RepeatableRead,
+    Level::ReadCommitted,
+    Level::ReadUncommitted,
+];
+
+/// The name 19 gives `level`.
+#[must_use]
+pub const fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Serializable => "serializable",
+        Level::RepeatableRead => "repeatable read",
+        Level::ReadCommitted => "read committed",
+        Level::ReadUncommitted => "read uncommitted",
+    }
+}
+
+/// The level `name` names, its case folded as `config_enum_lookup_by_name` folds it.
+#[must_use]
+pub fn level_named(name: &str) -> Option<Level> {
+    LEVELS
+        .into_iter()
+        .find(|level| level_name(*level).eq_ignore_ascii_case(name))
+}
 
 /// `convert_to_base_unit`'s time units (guc.c's `time_unit_conversion_table`) in milliseconds, largest
 /// first.
@@ -93,27 +149,52 @@ impl Settings {
                 format!("permission denied to set parameter \"{}\"", setting.name),
             ));
         }
-        *(setting.value)(&mut self) = match value {
-            Some(text) => milliseconds(setting, text)?,
-            None => *(setting.value)(&mut Self::default()),
-        };
+        let mut boot = Self::default();
+        match setting.kind {
+            Kind::Milliseconds {
+                least,
+                value: field,
+            } => {
+                *field(&mut self) = match value {
+                    Some(text) => milliseconds(setting.name, least, text)?,
+                    None => *field(&mut boot),
+                };
+            }
+            Kind::Isolation { value: field } => {
+                *field(&mut self) = match value {
+                    Some(text) => isolation(setting.name, text)?,
+                    None => *field(&mut boot),
+                };
+            }
+        }
         Ok(self)
     }
 
-    /// `name`'s canonical name and its value as SHOW gives it: in the largest unit that holds it
-    /// exactly (`convert_int_from_base_unit`).
+    /// `name`'s canonical name and its value as SHOW gives it: a time in the largest unit that holds
+    /// it exactly (`convert_int_from_base_unit`), a level by its name.
     pub fn show(mut self, name: &str) -> Result<(&'static str, String), PgError> {
         let setting = Self::known(name)?;
-        let value = *(setting.value)(&mut self);
-        let shown = UNITS
-            .iter()
-            .filter(|(_, size)| *size >= 1.0)
-            .find(|(_, size)| value > 0 && f64::from(value) % size == 0.0)
-            .map_or_else(
-                || value.to_string(),
-                |(unit, size)| format!("{}{unit}", f64::from(value) / size),
-            );
+        let shown = match setting.kind {
+            Kind::Milliseconds { value, .. } => {
+                let value = *value(&mut self);
+                UNITS
+                    .iter()
+                    .filter(|(_, size)| *size >= 1.0)
+                    .find(|(_, size)| value > 0 && f64::from(value) % size == 0.0)
+                    .map_or_else(
+                        || value.to_string(),
+                        |(unit, size)| format!("{}{unit}", f64::from(value) / size),
+                    )
+            }
+            Kind::Isolation { value } => level_name(*value(&mut self)).to_owned(),
+        };
         Ok((setting.name, shown))
+    }
+
+    /// The level a transaction begins at when it names none (`DefaultXactIsoLevel`).
+    #[must_use]
+    pub fn default_isolation(self) -> Level {
+        self.default_transaction_isolation
     }
 
     /// The deadlines of a wait that begins now.
@@ -129,7 +210,7 @@ impl Settings {
 
 /// `parse_int` of a `GUC_UNIT_MS` value (guc.c): a number, a fraction rounded to even, and a unit if
 /// any; then the range `parse_and_validate_value` holds it to.
-fn milliseconds(setting: &Setting, text: &str) -> Result<i32, PgError> {
+fn milliseconds(name: &str, least: i32, text: &str) -> Result<i32, PgError> {
     let trimmed = text.trim();
     let at = trimmed
         .find(|c: char| c.is_ascii_alphabetic())
@@ -145,10 +226,7 @@ fn milliseconds(setting: &Setting, text: &str) -> Result<i32, PgError> {
     let invalid = || {
         PgError::error(
             SqlState::new("22023"),
-            format!(
-                "invalid value for parameter \"{}\": \"{text}\"",
-                setting.name
-            ),
+            format!("invalid value for parameter \"{name}\": \"{text}\""),
         )
     };
     let Ok(number) = number.trim_end().parse::<f64>() else {
@@ -163,19 +241,29 @@ fn milliseconds(setting: &Setting, text: &str) -> Result<i32, PgError> {
     if value.is_nan() || value > f64::from(i32::MAX) || value < f64::from(i32::MIN) {
         return Err(invalid().with_hint("Value exceeds integer range."));
     }
-    if value < f64::from(setting.least) {
+    if value < f64::from(least) {
         return Err(PgError::error(
             SqlState::new("22023"),
             format!(
-                "{value} ms is outside the valid range for parameter \"{}\" ({} ms .. {} ms)",
-                setting.name,
-                setting.least,
+                "{value} ms is outside the valid range for parameter \"{name}\" ({least} ms .. {} ms)",
                 i32::MAX
             ),
         ));
     }
     // Within i32's range, and whole.
     format!("{value}").parse().map_err(|_| invalid())
+}
+
+/// `parse_enum` of a level (guc.c): one of [`LEVELS`] by name, or `22023` with the names it takes.
+fn isolation(name: &str, text: &str) -> Result<Level, PgError> {
+    level_named(text).ok_or_else(|| {
+        let names: Vec<&str> = LEVELS.into_iter().map(level_name).collect();
+        PgError::error(
+            SqlState::new("22023"),
+            format!("invalid value for parameter \"{name}\": \"{text}\""),
+        )
+        .with_hint(format!("Available values: {}.", names.join(", ")))
+    })
 }
 
 /// A session's value that a transaction may change: what it is now, what it becomes if the transaction
