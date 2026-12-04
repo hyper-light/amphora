@@ -15,8 +15,9 @@
 use std::collections::BTreeMap;
 
 use amphora_engine::storage::versioned::branching::{
-    prolly_diff, recover_frames, BranchId, BranchJournal, BranchKey, BranchRegistry, BranchState,
-    ForkSpec, MemorySpillSink, MergeOutcome, ProllyConfig, ProllyTree, MAX_BRANCH_DEPTH,
+    prolly_diff, recover_frames, BranchId, BranchJournal, BranchKey, BranchRegistry,
+    BranchSpillSink, BranchState, ForkSpec, MemorySpillSink, MergeOutcome, ProllyConfig,
+    ProllyTree, SpillRef, MAX_BRANCH_DEPTH,
 };
 use amphora_engine::storage::versioned::commit_envelope::{EnvelopeOp, EnvelopeSlabPool};
 use amphora_engine::storage::versioned::txn_policy::ValidationMode;
@@ -516,6 +517,98 @@ fn s10_1_3_a_cold_branch_spills_and_reloads_its_exact_view() {
         },
         "the reload lost B's write set or read set"
     );
+}
+
+/// S10.1.3 (budget, merge): a merge whose commit would pin more than the shared budget holds
+/// is refused with `MemoryBudget`; expect the parent, the branch and its sibling unchanged, the
+/// bytes held unchanged, and the same merge to commit once the sibling is gone.
+#[test]
+fn s10_1_3_a_merge_the_budget_cannot_hold_changes_nothing() {
+    let mut reg = BranchRegistry::new(64 * KIB).unwrap();
+    let main = reg.main();
+    reg.put(main, TREE, b"base", b"v").unwrap();
+    let b = reg.fork(main, spec("b", u64::MAX, 64 * KIB)).unwrap();
+    let sibling = reg.fork(main, spec("sibling", u64::MAX, 64 * KIB)).unwrap();
+    let mut written = 0u32;
+    let full = loop {
+        match reg.put(b, TREE, &key(written), &[9; 64]) {
+            Ok(_) => written += 1,
+            Err(err) => break err,
+        }
+    };
+    assert!(is_budget(&full), "{full:?}");
+    assert!(written > 0);
+    let held = reg.budget().held();
+    let b_charged = reg.charged(b).unwrap();
+    let sibling_charged = reg.charged(sibling).unwrap();
+    let main_charged = reg.charged(main).unwrap();
+    let mut pool = envelope_pool();
+    let err = reg
+        .merge(b, ValidationMode::ResolverRange, &mut pool)
+        .unwrap_err();
+    assert!(is_budget(&err), "{err:?}");
+    assert_eq!(reg.budget().held(), held);
+    assert_eq!(reg.charged(b).unwrap(), b_charged);
+    assert_eq!(reg.charged(sibling).unwrap(), sibling_charged);
+    assert_eq!(reg.charged(main).unwrap(), main_charged);
+    for i in 0..written {
+        assert_eq!(view(&reg, b, &key(i)), Some(vec![9; 64]));
+        assert_eq!(view(&reg, main, &key(i)), None);
+        assert_eq!(view(&reg, sibling, &key(i)), None);
+    }
+
+    reg.drop_branch(sibling).unwrap();
+    let outcome = reg
+        .merge(b, ValidationMode::ResolverRange, &mut pool)
+        .unwrap();
+    assert!(
+        matches!(outcome, MergeOutcome::Committed { .. }),
+        "{outcome:?}"
+    );
+    for i in 0..written {
+        assert_eq!(view(&reg, main, &key(i)), Some(vec![9; 64]));
+    }
+}
+
+/// A sink that hands back all but the last byte it stored: a torn graveyard read.
+struct TornSink(MemorySpillSink);
+
+impl BranchSpillSink for TornSink {
+    fn append(&mut self, bytes: &[u8]) -> amphora_engine::Result<SpillRef> {
+        self.0.append(bytes)
+    }
+
+    fn read(&self, at: SpillRef) -> amphora_engine::Result<&[u8]> {
+        let bytes = self.0.read(at)?;
+        Ok(&bytes[..bytes.len() - 1])
+    }
+}
+
+/// S10.1.3 (spill): reloading a spilled payload that comes back torn is refused as `Corrupt`;
+/// expect the branch to stay spilled with its charge unchanged, and a whole payload to reload.
+#[test]
+fn s10_1_3_a_torn_spill_payload_fails_reload_closed() {
+    let mut reg = BranchRegistry::new(MIB).unwrap();
+    let main = reg.main();
+    let b = reg.fork(main, spec("cold", u64::MAX, MIB)).unwrap();
+    reg.put(b, TREE, b"a", b"1").unwrap();
+    reg.put(b, TREE, b"b", b"2").unwrap();
+    let mut journal = BranchJournal::new(EnvelopeSlabPool::new(4 * 1024, 1).unwrap());
+    let mut torn = TornSink(MemorySpillSink::new(MIB));
+    reg.spill(b, &mut journal, &mut torn).unwrap();
+    let held = reg.budget().held();
+    let charged = reg.charged(b).unwrap();
+    let err = reg.reload(b, &torn).unwrap_err();
+    assert!(matches!(err, LimboError::Corrupt(_)), "{err:?}");
+    assert!(matches!(
+        reg.descriptor(b).unwrap().state,
+        BranchState::Spilled(_)
+    ));
+    assert_eq!(reg.budget().held(), held);
+    assert_eq!(reg.charged(b).unwrap(), charged);
+    reg.reload(b, &torn.0).unwrap();
+    assert_eq!(view(&reg, b, b"a"), Some(b"1".to_vec()));
+    assert_eq!(view(&reg, b, b"b"), Some(b"2".to_vec()));
 }
 
 /// S10.1.4: journal a branch's writes as checksummed envelope frames, cut the log at a seeded
