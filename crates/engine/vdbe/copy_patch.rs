@@ -1595,6 +1595,27 @@ fn integral_to_i128(f: f64) -> Option<i128> {
     })
 }
 
+/// Converts `i` to IEEE-754 binary64 iff `i` is representable with zero rounding error.
+///
+/// A non-zero magnitude `m = |i|` is exact in binary64 iff stripping its trailing zero bits leaves
+/// a significand `< 2^53` (`f64::MANTISSA_DIGITS`); `0..=63` trailing zeros always fit in binary64's
+/// normal exponent range. Accepts `±2^53`, `i64::MIN` (`-2^63`), and exact multiples of powers of
+/// two while rejecting `±(2^53 + 1)`, `i64::MAX`, and every other rounded integer.
+#[inline]
+fn exact_i64_to_f64(i: i64) -> Option<f64> {
+    const SIGNIFICAND_LIMIT: u64 = 1u64 << f64::MANTISSA_DIGITS;
+    let mag = i.unsigned_abs();
+    if mag == 0 {
+        return Some(0.0);
+    }
+    let sig = mag.checked_shr(mag.trailing_zeros())?;
+    if sig < SIGNIFICAND_LIMIT {
+        Some(i as f64)
+    } else {
+        None
+    }
+}
+
 /// SQLite's exact integer-to-real comparison; `None` for a NaN. Where `i` rounds to `f`, `f` is
 /// an integer in `[-2^63, 2^63]` and both compare exactly as `i128`.
 fn int_real_cmp(i: i64, f: f64) -> Option<Ordering> {
@@ -2751,9 +2772,9 @@ impl PinnedKernel<'_> {
 /// shapes.
 pub(crate) mod vdbe_loop {
     use super::{
-        eval_tier0_row, truthy, AggState, AggValues, AggWhere, ArithOp, Batch, Cell, CmpOp,
-        ColumnType, CompiledKernel, Dialect, Executor, KernelError, KernelPlan, Op, ScanSession,
-        Sum,
+        eval_tier0_row, exact_i64_to_f64, truthy, AggState, AggValues, AggWhere, ArithOp, Batch,
+        Cell, CmpOp, ColumnType, CompiledKernel, Dialect, Executor, KernelError, KernelPlan, Op,
+        ScanSession, Sum,
     };
     use crate::error::LimboError;
     use crate::function::{AccumulatorFunc, AggFunc, Func};
@@ -2773,9 +2794,6 @@ pub(crate) mod vdbe_loop {
     use rustc_hash::FxHashMap;
     use std::collections::VecDeque;
     use std::num::NonZeroUsize;
-
-    /// Integers representable exactly in IEEE-754 binary64 (`|v| < 2^53`).
-    const DOUBLE_EXACT_INT: u64 = 1u64 << 53;
 
     #[derive(Debug, Clone, PartialEq)]
     pub(crate) enum InputSource {
@@ -3164,8 +3182,9 @@ pub(crate) mod vdbe_loop {
                     let idx = self.add_input(InputSource::ConstReal(*v), ColumnType::Real);
                     Some(RefSlot::Input(idx))
                 }
-                SymVal::ConstInt(v) if v.unsigned_abs() < DOUBLE_EXACT_INT => {
-                    let idx = self.add_input(InputSource::ConstReal(*v as f64), ColumnType::Real);
+                SymVal::ConstInt(v) => {
+                    let f = exact_i64_to_f64(*v)?;
+                    let idx = self.add_input(InputSource::ConstReal(f), ColumnType::Real);
                     Some(RefSlot::Input(idx))
                 }
                 SymVal::InvariantReg(r) => {
@@ -3195,10 +3214,10 @@ pub(crate) mod vdbe_loop {
             }
             match (known(a), known(b)) {
                 (Some(ColumnType::Real), Some(ColumnType::Real)) => Some(ColumnType::Real),
-                (Some(ColumnType::Real), Some(ColumnType::Int)) if matches!(b, SymVal::ConstInt(v) if v.unsigned_abs() < DOUBLE_EXACT_INT) => {
+                (Some(ColumnType::Real), Some(ColumnType::Int)) if matches!(b, SymVal::ConstInt(v) if exact_i64_to_f64(*v).is_some()) => {
                     Some(ColumnType::Real)
                 }
-                (Some(ColumnType::Int), Some(ColumnType::Real)) if matches!(a, SymVal::ConstInt(v) if v.unsigned_abs() < DOUBLE_EXACT_INT) => {
+                (Some(ColumnType::Int), Some(ColumnType::Real)) if matches!(a, SymVal::ConstInt(v) if exact_i64_to_f64(*v).is_some()) => {
                     Some(ColumnType::Real)
                 }
                 (Some(ColumnType::Real), None) | (None, Some(ColumnType::Real)) => {
@@ -4118,6 +4137,28 @@ pub(crate) mod vdbe_loop {
         }
     }
 
+    fn input_is_shared(
+        ops: &[RawOp],
+        reg_state: &FxHashMap<usize, SymVal>,
+        register: usize,
+        input_idx: usize,
+    ) -> bool {
+        let is_idx = |r: RefSlot| matches!(r, RefSlot::Input(i) if i == input_idx);
+        let used_by_op = ops.iter().any(|op| match *op {
+            RawOp::Imm(_) => false,
+            RawOp::Neg(a) => is_idx(a),
+            RawOp::IntArith(_, a, b)
+            | RawOp::RealArith(_, a, b)
+            | RawOp::IntCmp(_, a, b)
+            | RawOp::RealCmp(_, a, b)
+            | RawOp::And(a, b) => is_idx(a) || is_idx(b),
+        });
+        used_by_op
+            || reg_state.iter().any(|(&r, sym)| {
+                r != register && matches!(sym, SymVal::Input(i, _) if *i == input_idx)
+            })
+    }
+
     struct LowerCtx<'a> {
         insns: &'a [(Insn, usize)],
         end: usize,
@@ -4160,8 +4201,10 @@ pub(crate) mod vdbe_loop {
                             Some((Insn::RealAffinity { register }, _)) if *register == *dest
                         )
                 });
-                let (ty, real_affinity) = if next_is_real_aff || col_aff == Affinity::Real {
+                let (ty, real_affinity) = if next_is_real_aff {
                     (ColumnType::Real, true)
+                } else if col_aff == Affinity::Real {
+                    (ColumnType::Real, false)
                 } else if matches!(
                     col_aff,
                     Affinity::Integer | Affinity::Numeric | Affinity::None
@@ -4196,7 +4239,7 @@ pub(crate) mod vdbe_loop {
                     let reg = dest.checked_add(offset)?;
                     let col_aff = table.columns().get(column)?.affinity();
                     let (ty, real_affinity) = if col_aff == Affinity::Real {
-                        (ColumnType::Real, true)
+                        (ColumnType::Real, false)
                     } else if matches!(
                         col_aff,
                         Affinity::Integer | Affinity::Numeric | Affinity::None
@@ -4220,14 +4263,33 @@ pub(crate) mod vdbe_loop {
             }
             Insn::RealAffinity { register } => match reg_state.get(register).cloned() {
                 Some(SymVal::Input(idx, ColumnType::Real)) => {
+                    match builder.inputs.get(idx) {
+                        Some((
+                            InputSource::Column {
+                                real_affinity: true,
+                                ..
+                            },
+                            ColumnType::Real,
+                        )) => return Some(1),
+                        Some((InputSource::Column { .. }, ColumnType::Real)) => {}
+                        _ => return None,
+                    }
+                    if input_is_shared(&builder.ops, reg_state, *register, idx) {
+                        return None;
+                    }
                     if let Some((InputSource::Column { real_affinity, .. }, _)) =
                         builder.inputs.get_mut(idx)
                     {
                         *real_affinity = true;
+                        Some(1)
+                    } else {
+                        None
                     }
-                    Some(1)
                 }
                 Some(SymVal::Input(idx, ColumnType::Int)) => {
+                    if input_is_shared(&builder.ops, reg_state, *register, idx) {
+                        return None;
+                    }
                     let (src, ty) = builder.inputs.get_mut(idx)?;
                     if let InputSource::Column { real_affinity, .. } = src {
                         *real_affinity = true;
@@ -4626,7 +4688,19 @@ pub(crate) mod vdbe_loop {
         Real(Option<f64>),
     }
 
-    fn encode_value(val: &Value, ty: ColumnType, real_affinity: bool) -> Option<EncodedCell> {
+    /// How `ColumnType::Real` handles a `Numeric::Integer(i)` value at runtime.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum IntToReal {
+        /// Refuse integer values (bail to VDBE): VDBE did not apply `RealAffinity` to this slot.
+        Forbid,
+        /// Convert only integers exact in IEEE-754 binary64 (no rounding), preserving exact
+        /// int-vs-real ordering for bound parameters and loop-invariant registers.
+        ExactOnly,
+        /// Convert any integer via `i as f64`, matching VDBE's `Insn::RealAffinity`.
+        LossyAffinity,
+    }
+
+    fn encode_value(val: &Value, ty: ColumnType, int_to_real: IntToReal) -> Option<EncodedCell> {
         match (ty, val) {
             (ColumnType::Int, Value::Null) => Some(EncodedCell::Int(None)),
             (ColumnType::Int, Value::Numeric(Numeric::Integer(i))) => {
@@ -4636,9 +4710,11 @@ pub(crate) mod vdbe_loop {
             (ColumnType::Real, Value::Numeric(Numeric::Float(f))) => {
                 Some(EncodedCell::Real(Some(f64::from(*f))))
             }
-            (ColumnType::Real, Value::Numeric(Numeric::Integer(i))) if real_affinity => {
-                Some(EncodedCell::Real(Some(*i as f64)))
-            }
+            (ColumnType::Real, Value::Numeric(Numeric::Integer(i))) => match int_to_real {
+                IntToReal::Forbid => None,
+                IntToReal::ExactOnly => exact_i64_to_f64(*i).map(|f| EncodedCell::Real(Some(f))),
+                IntToReal::LossyAffinity => Some(EncodedCell::Real(Some(*i as f64))),
+            },
             _ => None,
         }
     }
@@ -4666,7 +4742,12 @@ pub(crate) mod vdbe_loop {
                             None => &Value::Null,
                         },
                     };
-                    encode_value(val, *ty, *real_affinity)
+                    let mode = if *real_affinity {
+                        IntToReal::LossyAffinity
+                    } else {
+                        IntToReal::Forbid
+                    };
+                    encode_value(val, *ty, mode)
                 }
                 InputSource::RowId => match (*ty, rowid) {
                     (ColumnType::Int, Some(id)) => Some(EncodedCell::Int(Some(id))),
@@ -4674,7 +4755,7 @@ pub(crate) mod vdbe_loop {
                     _ => None,
                 },
                 InputSource::InvariantReg(reg) => match registers.get(*reg) {
-                    Some(Register::Value(val)) => encode_value(val, *ty, true),
+                    Some(Register::Value(val)) => encode_value(val, *ty, IntToReal::ExactOnly),
                     _ => None,
                 },
                 InputSource::Param(index) => {
@@ -4683,7 +4764,7 @@ pub(crate) mod vdbe_loop {
                         .checked_sub(1)
                         .and_then(|i| parameters.get(i))
                         .unwrap_or(&Value::Null);
-                    encode_value(val, *ty, true)
+                    encode_value(val, *ty, IntToReal::ExactOnly)
                 }
                 InputSource::ConstReal(v) => match *ty {
                     ColumnType::Real => Some(EncodedCell::Real(Some(*v))),
@@ -5746,6 +5827,57 @@ mod tests {
         assert_eq!(int_real_cmp(0, f64::NAN), None);
         assert_eq!(int_real_cmp(i64::MAX, f64::NAN), None);
         assert_eq!(numeric_cmp(Cell::Real(f64::NAN), Cell::Int(0)), None);
+    }
+
+    /// Do: check `exact_i64_to_f64` at every IEEE-754 binary64 precision boundary (`0`, `±2^53`,
+    /// `±(2^53 + 1)`, `±(2^53 + 2)`, `2^63 - 1024`, `2^63 - 1023`, `i64::MAX`, `i64::MIN`,
+    /// `i64::MIN + 1`) against independent `integral_to_i128` round-trip verification.
+    /// Expect: `Some(f)` iff `integral_to_i128(i as f64) == Some(i128::from(i))`.
+    /// Serves: `CLAUDE.md` §4/§6, `T-T1.3.2`.
+    #[test]
+    fn exact_i64_to_f64_matches_binary64_roundtrip_boundaries() {
+        const TWO_POW_53: i64 = 1i64 << 53;
+        let cases: &[(i64, bool)] = &[
+            (0, true),
+            (1, true),
+            (-1, true),
+            (TWO_POW_53 - 2, true),
+            (TWO_POW_53 - 1, true),
+            (TWO_POW_53, true),
+            (TWO_POW_53 + 1, false),
+            (TWO_POW_53 + 2, true),
+            (TWO_POW_53 + 3, false),
+            (-(TWO_POW_53 - 2), true),
+            (-(TWO_POW_53 - 1), true),
+            (-TWO_POW_53, true),
+            (-(TWO_POW_53 + 1), false),
+            (-(TWO_POW_53 + 2), true),
+            (-(TWO_POW_53 + 3), false),
+            (i64::MAX - 1024, false),
+            (i64::MAX - 1023, true), // (2^53 - 1) * 2^10 = largest exact i64 in f64
+            (i64::MAX - 1022, false),
+            (i64::MAX - 1, false),
+            (i64::MAX, false),
+            (i64::MIN, true),        // -2^63 is exact in f64
+            (i64::MIN + 1, false),   // -(2^63 - 1)
+            (i64::MIN + 512, false), // -(2^54 - 1) * 2^9
+            (i64::MIN + 1023, false),
+            (i64::MIN + 1024, true), // -(2^53 - 1) * 2^10 is exact in f64
+            (i64::MIN + 2048, true), // -(2^52 - 1) * 2^11 is exact in f64
+        ];
+        for &(i, want_exact) in cases {
+            let roundtrips = integral_to_i128(i as f64) == Some(i128::from(i));
+            assert_eq!(roundtrips, want_exact, "oracle sanity check for {i}");
+            match exact_i64_to_f64(i) {
+                Some(f) => {
+                    assert!(want_exact, "expected None for inexact {i}, got {f}");
+                    assert_eq!(integral_to_i128(f), Some(i128::from(i)));
+                }
+                None => {
+                    assert!(!want_exact, "expected Some for exact {i}, got None");
+                }
+            }
+        }
     }
 
     fn executor_of(slots: usize) -> Executor {

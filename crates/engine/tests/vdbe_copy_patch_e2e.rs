@@ -1815,3 +1815,477 @@ fn jit_scans_honor_query_timeout_deterministically() {
         }
     }
 }
+
+fn query_stream_bound(conn: &Arc<Connection>, sql: &str, params: &[Value]) -> StreamResult {
+    let mut stmt = match conn.prepare(sql) {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            return StreamResult {
+                rows: Vec::new(),
+                error: Some(ExactError::from(err)),
+            };
+        }
+    };
+    for (idx, val) in params.iter().enumerate() {
+        stmt.bind_at(NonZeroUsize::new(idx + 1).unwrap(), val.clone())
+            .unwrap();
+    }
+    run_stmt_stream(&mut stmt)
+}
+
+fn seed_real_precision_table(conn: &Arc<Connection>, create_sql: &str) {
+    exec_all(conn, create_sql);
+    let rows: &[(i64, i64, Value)] = &[
+        (1, 1, Value::from_f64(-9_223_372_036_854_777_856.0)), // next_down(-2^63)
+        (2, 2, Value::from_f64(-9_223_372_036_854_775_808.0)), // -2^63 (exact i64::MIN)
+        (3, 3, Value::from_f64(-9_007_199_254_740_994.0)),     // -(2^53 + 2)
+        (4, 4, Value::from_f64(-9_007_199_254_740_992.0)),     // -2^53
+        (5, 5, Value::from_f64(-9_007_199_254_740_991.0)),     // -(2^53 - 1)
+        (6, 6, Value::from_f64(-0.0)),
+        (7, 7, Value::from_f64(0.0)),
+        (8, 8, Value::from_f64(1.5)),
+        (9, 9, Value::from_f64(9_007_199_254_740_991.0)), // 2^53 - 1
+        (10, 10, Value::from_f64(9_007_199_254_740_992.0)), // 2^53
+        (11, 11, Value::from_f64(9_007_199_254_740_994.0)), // 2^53 + 2
+        (12, 12, Value::from_f64(9_223_372_036_854_774_784.0)), // 2^63 - 1024 (max exact i64)
+        (13, 13, Value::from_f64(9_223_372_036_854_775_808.0)), // +2^63 (> i64::MAX)
+        (14, 14, Value::Null),
+    ];
+    let mut stmt = conn
+        .prepare("INSERT INTO real_prec VALUES ($1, $2, $3)")
+        .unwrap();
+    for (id, q, p) in rows {
+        stmt.reset().unwrap();
+        stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(*id))
+            .unwrap();
+        stmt.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(*q))
+            .unwrap();
+        stmt.bind_at(NonZeroUsize::new(3).unwrap(), p.clone())
+            .unwrap();
+        let res = run_stmt_stream(&mut stmt);
+        assert_eq!(res.error, None, "insert row {id} failed");
+    }
+}
+
+/// Do: compare a `REAL` column against exact and inexact 64-bit integer operands (`2^53`,
+/// `2^53 + 1`, `-(2^53 + 1)`, `i64::MAX`, `i64::MIN`, `i64::MIN + 1`, `2^63 - 1024`,
+/// `2^63 - 1023`) across `<`, `<=`, `=`, `>`, `>=`, `!=`, reversed operands, `BETWEEN`, `IN`,
+/// projected comparisons, arithmetic, aggregates, literals, and prepared-statement rebinding under
+/// SQLite `ForceTier1`, `Adaptive` (default), and `ForceTier0`.
+/// Expect: every answer matches the plain-VDBE oracle (`jit_delta == 0`) and hand-worked exact
+/// integer-vs-real counts; exact operands (`2^53`, `-2^53`, `i64::MIN`) still execute on Tier 1.
+/// Serves: `CLAUDE.md` §4/§6, `T-T1.3.2`.
+#[test]
+fn sqlite_real_vs_inexact_int_precision_parity_tier1_and_default() {
+    let (db, conn) = open_sqlite_mem();
+    conn.set_parallel_mode(ParallelMode::Off);
+    seed_real_precision_table(
+        &conn,
+        "CREATE TABLE real_prec (id INTEGER PRIMARY KEY, q INTEGER, p REAL)",
+    );
+    // Also store integers directly through REAL affinity (whole-number integer storage).
+    exec_all(
+        &conn,
+        "INSERT INTO real_prec VALUES (15, 15, 9007199254740993), (16, 16, 9223372036854775807), (17, 17, -9223372036854775808)",
+    );
+
+    let boundary_ints: &[i64] = &[
+        9_007_199_254_740_992,     // 2^53 (exact)
+        9_007_199_254_740_993,     // 2^53 + 1 (inexact)
+        -9_007_199_254_740_992,    // -2^53 (exact)
+        -9_007_199_254_740_993,    // -(2^53 + 1) (inexact)
+        i64::MAX,                  // 2^63 - 1 (inexact)
+        i64::MIN,                  // -2^63 (exact)
+        i64::MIN + 1,              // -2^63 + 1 (inexact)
+        9_223_372_036_854_774_784, // 2^63 - 1024 (exact)
+        9_223_372_036_854_774_785, // 2^63 - 1023 (inexact)
+    ];
+    let ops = ["<", "<=", "=", ">", ">=", "!="];
+
+    for op in ops {
+        let param_queries = [
+            format!("SELECT COUNT(*) FROM real_prec WHERE p {op} ?"),
+            format!("SELECT COUNT(*) FROM real_prec WHERE ? {op} p"),
+            format!("SELECT id FROM real_prec WHERE p {op} ?"),
+            format!("SELECT p {op} ? FROM real_prec"),
+            format!("SELECT SUM(q), COUNT(*), MIN(q), MAX(q) FROM real_prec WHERE p {op} ?"),
+        ];
+        for sql in &param_queries {
+            let oracle_sql = plain_vdbe_oracle_sql(sql);
+            for &bound in boundary_ints {
+                let params = [Value::from_i64(bound)];
+                db.set_jit_tier_policy(TierPolicy::ForceTier1);
+                let ob = db.jit_stats();
+                let expected = query_stream_bound(&conn, &oracle_sql, &params);
+                let oa = db.jit_stats();
+                assert_eq!(
+                    (oa.tier0_execs + oa.tier1_execs) - (ob.tier0_execs + ob.tier1_execs),
+                    0,
+                    "oracle must bypass JIT: {oracle_sql}"
+                );
+                assert_eq!(expected.error, None, "oracle error for {sql} [{bound}]");
+
+                for policy in [
+                    TierPolicy::ForceTier1,
+                    TierPolicy::Adaptive,
+                    TierPolicy::ForceTier0,
+                ] {
+                    db.set_jit_tier_policy(policy);
+                    let got = query_stream_bound(&conn, sql, &params);
+                    assert_eq!(
+                        got, expected,
+                        "SQLite {policy:?} mismatch for `{sql}` with param {bound}"
+                    );
+                }
+            }
+        }
+
+        // Literal constants (both in-loop `ConstInt` and hoisted `InvariantReg`).
+        for &lit in &[
+            9_007_199_254_740_992i64,
+            9_007_199_254_740_993,
+            -9_007_199_254_740_993,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM real_prec WHERE p {op} {lit}");
+            let oracle_sql = plain_vdbe_oracle_sql(&sql);
+            let expected = query_stream(&conn, &oracle_sql);
+            for policy in [TierPolicy::ForceTier1, TierPolicy::Adaptive] {
+                db.set_jit_tier_policy(policy);
+                let got = query_stream(&conn, &sql);
+                assert_eq!(
+                    got, expected,
+                    "SQLite literal {policy:?} mismatch for `{sql}`"
+                );
+            }
+        }
+    }
+
+    // BETWEEN, IN, and REAL + ? arithmetic with inexact/exact integer params.
+    let compound_cases: &[(&str, Vec<Value>)] = &[
+        (
+            "SELECT COUNT(*) FROM real_prec WHERE p BETWEEN ? AND ?",
+            vec![
+                Value::from_i64(9_007_199_254_740_992),
+                Value::from_i64(9_007_199_254_740_993),
+            ],
+        ),
+        (
+            "SELECT COUNT(*) FROM real_prec WHERE p BETWEEN ? AND ?",
+            vec![
+                Value::from_i64(-9_007_199_254_740_993),
+                Value::from_i64(9_007_199_254_740_993),
+            ],
+        ),
+        (
+            "SELECT COUNT(*) FROM real_prec WHERE p IN (?, ?)",
+            vec![
+                Value::from_i64(9_007_199_254_740_993),
+                Value::from_i64(i64::MAX),
+            ],
+        ),
+        (
+            "SELECT COUNT(*) FROM real_prec WHERE p IN (?, ?)",
+            vec![
+                Value::from_i64(9_007_199_254_740_992),
+                Value::from_i64(i64::MIN),
+            ],
+        ),
+        (
+            "SELECT p + ? FROM real_prec",
+            vec![Value::from_i64(9_007_199_254_740_993)],
+        ),
+        (
+            "SELECT p + ? FROM real_prec",
+            vec![Value::from_i64(9_007_199_254_740_992)],
+        ),
+    ];
+    for (sql, params) in compound_cases {
+        let oracle_sql = plain_vdbe_oracle_sql(sql);
+        let expected = query_stream_bound(&conn, &oracle_sql, params);
+        for policy in [TierPolicy::ForceTier1, TierPolicy::Adaptive] {
+            db.set_jit_tier_policy(policy);
+            let got = query_stream_bound(&conn, sql, params);
+            assert_eq!(got, expected, "SQLite compound {policy:?} mismatch: {sql}");
+        }
+    }
+
+    // Hand-worked exact counts on `real_prec` (16 non-NULL rows:
+    //   p < 2^53: ids 1..9, 17 -> 10 rows;
+    //   p == 2^53: ids 10, 15 -> 2 rows;
+    //   p == 2^53+2: id 11 -> 1 row;
+    //   p == 2^63-1024: id 12 -> 1 row;
+    //   p == +2^63: ids 13, 16 -> 2 rows).
+    db.set_jit_tier_policy(TierPolicy::ForceTier1);
+    assert_eq!(
+        query_stream_bound(
+            &conn,
+            "SELECT COUNT(*) FROM real_prec WHERE p < ?",
+            &[Value::from_i64(9_007_199_254_740_992)]
+        )
+        .rows,
+        vec![vec![ExactValue::Int(10)]]
+    );
+    assert_eq!(
+        query_stream_bound(
+            &conn,
+            "SELECT COUNT(*) FROM real_prec WHERE p < ?",
+            &[Value::from_i64(9_007_199_254_740_993)]
+        )
+        .rows,
+        vec![vec![ExactValue::Int(12)]]
+    );
+    assert_eq!(
+        query_stream_bound(
+            &conn,
+            "SELECT COUNT(*) FROM real_prec WHERE p = ?",
+            &[Value::from_i64(9_007_199_254_740_993)]
+        )
+        .rows,
+        vec![vec![ExactValue::Int(0)]]
+    );
+    assert_eq!(
+        query_stream_bound(
+            &conn,
+            "SELECT COUNT(*) FROM real_prec WHERE p = ?",
+            &[Value::from_i64(i64::MAX)]
+        )
+        .rows,
+        vec![vec![ExactValue::Int(0)]]
+    );
+    assert_eq!(
+        query_stream_bound(
+            &conn,
+            "SELECT COUNT(*) FROM real_prec WHERE p < ?",
+            &[Value::from_i64(i64::MAX)]
+        )
+        .rows,
+        vec![vec![ExactValue::Int(14)]]
+    );
+    assert_eq!(
+        query_stream_bound(
+            &conn,
+            "SELECT COUNT(*) FROM real_prec WHERE p = ?",
+            &[Value::from_i64(i64::MIN)]
+        )
+        .rows,
+        vec![vec![ExactValue::Int(2)]]
+    );
+
+    // Reusing one prepared statement across exact -> inexact -> exact -> inexact bindings must
+    // preserve exact answers and still run Tier-1 on exact bindings.
+    db.set_jit_tier_policy(TierPolicy::ForceTier1);
+    let mut reused_lt = conn
+        .prepare("SELECT COUNT(*) FROM real_prec WHERE p < ?")
+        .unwrap();
+    // Exact counts for `p < ?`:
+    //   2^53: ids 1..9, 17 = 10
+    //   2^53 + 1: ids 1..10, 15, 17 = 12
+    //   i64::MIN (-2^63): id 1 = 1
+    //   i64::MAX (2^63 - 1): ids 1..12, 15, 17 = 14
+    //   -(2^53 + 1): ids 1, 2, 3, 17 = 4
+    //   -2^53: ids 1, 2, 3, 17 = 4
+    let rebind_lt: &[(i64, i64, bool)] = &[
+        (9_007_199_254_740_992, 10, true),
+        (9_007_199_254_740_993, 12, false),
+        (i64::MIN, 1, true),
+        (i64::MAX, 14, false),
+        (-9_007_199_254_740_993, 4, false),
+        (-9_007_199_254_740_992, 4, true),
+    ];
+    for &(param, expected_count, expect_tier1) in rebind_lt {
+        reused_lt.reset().unwrap();
+        reused_lt
+            .bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(param))
+            .unwrap();
+        let before = db.jit_stats();
+        let got = run_stmt_stream(&mut reused_lt);
+        let after = db.jit_stats();
+        assert_eq!(got.error, None);
+        assert_eq!(
+            got.rows,
+            vec![vec![ExactValue::Int(expected_count)]],
+            "rebound `<` statement mismatch for {param}"
+        );
+        if expect_tier1 && Isa::native().is_some() {
+            assert!(
+                after.tier1_execs > before.tier1_execs,
+                "exact integer param {param} must still execute on Tier 1"
+            );
+        }
+    }
+
+    // Reusing `p <= ?` distinguishes `-2^53` (5 rows: ids 1, 2, 3, 4, 17) from `-(2^53 + 1)`
+    // (4 rows: ids 1, 2, 3, 17) and `2^53` (12 rows) from `2^53 + 1` (12 rows).
+    let mut reused_le = conn
+        .prepare("SELECT COUNT(*) FROM real_prec WHERE p <= ?")
+        .unwrap();
+    let rebind_le: &[(i64, i64, bool)] = &[
+        (-9_007_199_254_740_992, 5, true),
+        (-9_007_199_254_740_993, 4, false),
+        (i64::MIN, 3, true),
+        (i64::MAX, 14, false),
+    ];
+    for &(param, expected_count, expect_tier1) in rebind_le {
+        reused_le.reset().unwrap();
+        reused_le
+            .bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(param))
+            .unwrap();
+        let before = db.jit_stats();
+        let got = run_stmt_stream(&mut reused_le);
+        let after = db.jit_stats();
+        assert_eq!(got.error, None);
+        assert_eq!(
+            got.rows,
+            vec![vec![ExactValue::Int(expected_count)]],
+            "rebound `<=` statement mismatch for {param}"
+        );
+        if expect_tier1 && Isa::native().is_some() {
+            assert!(
+                after.tier1_execs > before.tier1_execs,
+                "exact integer param {param} must still execute on Tier 1 (`<=`)"
+            );
+        }
+    }
+}
+
+/// Do: compare a PostgreSQL `DOUBLE PRECISION` column against exact and inexact 64-bit integer
+/// parameters (`2^53`, `2^53 + 1`, `-(2^53 + 1)`, `i64::MAX`, `i64::MIN`) across `<`, `<=`, `=`,
+/// `>`, `>=`, `!=`, reversed operands, `BETWEEN`, `IN`, literals, projected comparisons,
+/// aggregates, and reused prepared statements under `ForceTier1` and `Adaptive` (default).
+/// Expect: every answer matches the plain-VDBE oracle (`jit_delta == 0`), and exact integer
+/// parameters still execute on Tier 1.
+/// Serves: `CLAUDE.md` §4/§6, `T-T1.3.2`.
+#[test]
+fn postgres_real_vs_inexact_int_precision_parity_tier1_and_default() {
+    let (db, conn) = open_postgres_mem();
+    conn.set_parallel_mode(ParallelMode::Off);
+    seed_real_precision_table(
+        &conn,
+        "CREATE TABLE real_prec (id BIGINT PRIMARY KEY, q BIGINT, p DOUBLE PRECISION)",
+    );
+
+    let boundary_ints: &[i64] = &[
+        9_007_199_254_740_992,
+        9_007_199_254_740_993,
+        -9_007_199_254_740_992,
+        -9_007_199_254_740_993,
+        i64::MAX,
+        i64::MIN,
+        i64::MIN + 1,
+    ];
+    let ops = ["<", "<=", "=", ">", ">=", "!="];
+
+    for op in ops {
+        let queries = [
+            format!("SELECT COUNT(*) FROM real_prec WHERE p {op} $1"),
+            format!("SELECT COUNT(*) FROM real_prec WHERE $1 {op} p"),
+            format!("SELECT id FROM real_prec WHERE p {op} $1"),
+            format!("SELECT p {op} $1 FROM real_prec"),
+            format!("SELECT SUM(q), COUNT(*), MIN(q), MAX(q) FROM real_prec WHERE p {op} $1"),
+        ];
+        for sql in &queries {
+            let oracle_sql = plain_vdbe_oracle_sql(sql);
+            for &bound in boundary_ints {
+                let params = [Value::from_i64(bound)];
+                db.set_jit_tier_policy(TierPolicy::ForceTier1);
+                let ob = db.jit_stats();
+                let expected = query_stream_bound(&conn, &oracle_sql, &params);
+                let oa = db.jit_stats();
+                assert_eq!(
+                    (oa.tier0_execs + oa.tier1_execs) - (ob.tier0_execs + ob.tier1_execs),
+                    0,
+                    "PG oracle must bypass JIT: {oracle_sql}"
+                );
+                assert_eq!(expected.error, None, "PG oracle error for {sql} [{bound}]");
+
+                for policy in [TierPolicy::ForceTier1, TierPolicy::Adaptive] {
+                    db.set_jit_tier_policy(policy);
+                    let got = query_stream_bound(&conn, sql, &params);
+                    assert_eq!(
+                        got, expected,
+                        "PG {policy:?} mismatch for `{sql}` with param {bound}"
+                    );
+                }
+            }
+        }
+
+        for &lit in &[
+            9_007_199_254_740_992i64,
+            9_007_199_254_740_993,
+            -9_007_199_254_740_993,
+            i64::MAX,
+            i64::MIN,
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM real_prec WHERE p {op} {lit}");
+            let oracle_sql = plain_vdbe_oracle_sql(&sql);
+            let expected = query_stream(&conn, &oracle_sql);
+            for policy in [TierPolicy::ForceTier1, TierPolicy::Adaptive] {
+                db.set_jit_tier_policy(policy);
+                let got = query_stream(&conn, &sql);
+                assert_eq!(got, expected, "PG literal {policy:?} mismatch for `{sql}`");
+            }
+        }
+    }
+
+    // BETWEEN and IN with boundary integer params in PG dialect.
+    for (sql, params) in [
+        (
+            "SELECT COUNT(*) FROM real_prec WHERE p BETWEEN $1 AND $2",
+            vec![
+                Value::from_i64(9_007_199_254_740_992),
+                Value::from_i64(9_007_199_254_740_993),
+            ],
+        ),
+        (
+            "SELECT COUNT(*) FROM real_prec WHERE p IN ($1, $2)",
+            vec![
+                Value::from_i64(9_007_199_254_740_993),
+                Value::from_i64(i64::MAX),
+            ],
+        ),
+    ] {
+        let oracle_sql = plain_vdbe_oracle_sql(sql);
+        let expected = query_stream_bound(&conn, &oracle_sql, &params);
+        for policy in [TierPolicy::ForceTier1, TierPolicy::Adaptive] {
+            db.set_jit_tier_policy(policy);
+            let got = query_stream_bound(&conn, sql, &params);
+            assert_eq!(got, expected, "PG compound {policy:?} mismatch: {sql}");
+        }
+    }
+
+    // Reused prepared statement across exact & inexact bindings in PG dialect, confirming Tier 1
+    // still executes for exact integers (`2^53`, `-2^53`, `i64::MIN`).
+    db.set_jit_tier_policy(TierPolicy::ForceTier1);
+    let sql = "SELECT COUNT(*) FROM real_prec WHERE p < $1";
+    let oracle_sql = plain_vdbe_oracle_sql(sql);
+    let mut reused = conn.prepare(sql).unwrap();
+    for &(bound, expect_tier1) in &[
+        (9_007_199_254_740_992, true),
+        (9_007_199_254_740_993, false),
+        (i64::MIN, true),
+        (i64::MAX, false),
+        (-9_007_199_254_740_993, false),
+        (-9_007_199_254_740_992, true),
+    ] {
+        let expected = query_stream_bound(&conn, &oracle_sql, &[Value::from_i64(bound)]);
+        reused.reset().unwrap();
+        reused
+            .bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(bound))
+            .unwrap();
+        let before = db.jit_stats();
+        let got = run_stmt_stream(&mut reused);
+        let after = db.jit_stats();
+        assert_eq!(
+            got, expected,
+            "PG reused statement mismatch for param {bound}"
+        );
+        if expect_tier1 && Isa::native().is_some() {
+            assert!(
+                after.tier1_execs > before.tier1_execs,
+                "PG exact integer param {bound} must still execute on Tier 1"
+            );
+        }
+    }
+}
