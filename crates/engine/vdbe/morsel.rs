@@ -1086,9 +1086,13 @@ pub(crate) const DOUBLE_EXACT: u128 = 1 << 53;
 enum Accumulator {
     Count(u64),
     /// Integers summed in 128 bits (no overflow before 2^64 rows), REALs exactly; `seen` is false
-    /// while only NULLs have come.
+    /// while only NULLs have come. `pos_bound` and `neg_bound` upper-bound the sum of positive
+    /// and negative integer magnitudes respectively so `finish` can prove no prefix sum in any
+    /// row order could leave `i64` range (and fall back to serial VDBE otherwise).
     Sum {
         integers: i128,
+        pos_bound: u128,
+        neg_bound: u128,
         reals: ExactSum,
         any_real: bool,
         seen: bool,
@@ -1137,6 +1141,8 @@ impl Accumulator {
             // `step` declines it before folding a row.
             Aggregate::Sum(_) | Aggregate::SumCase(_) => Accumulator::Sum {
                 integers: 0,
+                pos_bound: 0,
+                neg_bound: 0,
                 reals: ExactSum::default(),
                 any_real: false,
                 seen: false,
@@ -1194,6 +1200,8 @@ impl Accumulator {
             (
                 Accumulator::Sum {
                     integers,
+                    pos_bound,
+                    neg_bound,
                     reals,
                     any_real,
                     seen,
@@ -1208,6 +1216,11 @@ impl Accumulator {
                             .ok_or(MorselError::Overflow {
                                 what: "an integer sum",
                             })?;
+                    if *i > 0 {
+                        *pos_bound = pos_bound.saturating_add(u128::from(i.unsigned_abs()));
+                    } else if *i < 0 {
+                        *neg_bound = neg_bound.saturating_add(u128::from(i.unsigned_abs()));
+                    }
                     *seen = true;
                 }
                 Value::Numeric(Numeric::Float(f)) => {
@@ -1292,12 +1305,16 @@ impl Accumulator {
             (
                 Accumulator::Sum {
                     integers,
+                    pos_bound,
+                    neg_bound,
                     reals,
                     any_real,
                     seen,
                 },
                 Accumulator::Sum {
                     integers: more,
+                    pos_bound: more_pos,
+                    neg_bound: more_neg,
                     reals: more_reals,
                     any_real: more_real,
                     seen: more_seen,
@@ -1306,6 +1323,8 @@ impl Accumulator {
                 *integers = integers.checked_add(more).ok_or(MorselError::Overflow {
                     what: "an integer sum",
                 })?;
+                *pos_bound = pos_bound.saturating_add(more_pos);
+                *neg_bound = neg_bound.saturating_add(more_neg);
                 reals.merge(&more_reals)?;
                 *any_real |= more_real;
                 *seen |= more_seen;
@@ -1391,10 +1410,20 @@ impl Accumulator {
             Accumulator::Sum { seen: false, .. } => Value::Null,
             Accumulator::Sum {
                 integers,
+                pos_bound,
+                neg_bound,
                 any_real: false,
                 ..
             } => {
-                Value::from_i64(i64::try_from(integers).map_err(|_| MorselError::IntegerOverflow)?)
+                let value = i64::try_from(integers).map_err(|_| MorselError::IntegerOverflow)?;
+                if pos_bound > u128::from(i64::MAX.unsigned_abs())
+                    || neg_bound > u128::from(i64::MIN.unsigned_abs())
+                {
+                    return Err(MorselError::Unsupported {
+                        kind: "an integer sum whose partials may overflow",
+                    });
+                }
+                Value::from_i64(value)
             }
             Accumulator::Sum {
                 integers,
@@ -1654,6 +1683,8 @@ impl ScanAggregate<'_> {
                 (
                     Accumulator::Sum {
                         integers,
+                        pos_bound,
+                        neg_bound,
                         reals,
                         any_real,
                         seen,
@@ -1662,18 +1693,36 @@ impl ScanAggregate<'_> {
                 ) => match agg.sum {
                     Sum::Null => {}
                     Sum::Int(v) => {
-                        *integers =
-                            integers
-                                .checked_add(i128::from(v))
-                                .ok_or(MorselError::Overflow {
-                                    what: "an integer sum",
-                                })?;
+                        let total = i128::from(v);
+                        *integers = integers.checked_add(total).ok_or(MorselError::Overflow {
+                            what: "an integer sum",
+                        })?;
+                        let (batch_pos, batch_neg) = match (agg.min, agg.max) {
+                            (Cell::Int(min_v), Cell::Int(_)) if min_v >= 0 => {
+                                (u128::try_from(total).unwrap_or(u128::MAX), 0u128)
+                            }
+                            (Cell::Int(_), Cell::Int(max_v)) if max_v <= 0 => {
+                                (0u128, total.unsigned_abs())
+                            }
+                            (Cell::Int(min_v), Cell::Int(max_v)) => {
+                                let max_each = u128::from(agg.count.saturating_sub(1));
+                                (
+                                    max_each.saturating_mul(u128::from(max_v.unsigned_abs())),
+                                    max_each.saturating_mul(u128::from(min_v.unsigned_abs())),
+                                )
+                            }
+                            _ => (u128::MAX, u128::MAX),
+                        };
+                        *pos_bound = pos_bound.saturating_add(batch_pos);
+                        *neg_bound = neg_bound.saturating_add(batch_neg);
                         *seen = true;
                     }
                     Sum::Numeric(v) => {
                         *integers = integers.checked_add(v).ok_or(MorselError::Overflow {
                             what: "an integer sum",
                         })?;
+                        *pos_bound = u128::MAX;
+                        *neg_bound = u128::MAX;
                         *seen = true;
                     }
                     Sum::Real(f) => {
@@ -2262,8 +2311,10 @@ impl<'a> JitMorselDriver<'a> {
                             .merge_jit_agg(&finished, first_pos, partial, budget)?;
                     }
                     Err(KernelError::IntegerOverflow) => {
-                        // Replay into 128-bit `Accumulator::Sum` so `[i64::MAX, 1, 0.5]` preserves
-                        // SQLite float promotion while all-int `[i64::MAX, 1]` fails at `finish()`.
+                        // Replay into 128-bit `Accumulator::Sum` with exact per-row sign bounds so
+                        // `[i64::MAX, 1, 0.5]` preserves SQLite float promotion, all-int overflow
+                        // `[i64::MAX, 1]` fails at `finish()`, and order-sensitive cancelling sums
+                        // `[i64::MAX, 1, -10]` delegate via `Unsupported` to serial VDBE.
                         let agg_where = self
                             .lowered
                             .plan
@@ -2281,17 +2332,16 @@ impl<'a> JitMorselDriver<'a> {
                                 &mut regs,
                             )
                             .map_err(|_| MorselError::IntegerOverflow)?;
-                            let pred = regs
-                                .get(usize::from(agg_where.pred))
-                                .copied()
-                                .unwrap_or(Cell::Null);
+                            let pred = regs.get(usize::from(agg_where.pred)).copied().ok_or(
+                                MorselError::Corrupt("jit agg predicate slot out of range"),
+                            )?;
                             if !truthy(pred) {
                                 continue;
                             }
                             let val = regs
                                 .get(usize::from(agg_where.val))
                                 .copied()
-                                .unwrap_or(Cell::Null);
+                                .ok_or(MorselError::Corrupt("jit agg value slot out of range"))?;
                             let single = AggValues {
                                 count_star: 1,
                                 count: u64::from(val != Cell::Null),
@@ -3182,5 +3232,36 @@ mod tests {
             mixed_shape.fold(row, pos, &mut mixed_ref, &budget).unwrap();
         }
         assert_eq!(mixed, mixed_shape.finish(mixed_ref).unwrap());
+
+        // Order-sensitive cancelling overflow (`[i64::MAX, 1, -10]`) must refuse with Unsupported
+        // so `op_morsel_aggregate` delegates to serial VDBE in exact row order.
+        let cancel_rows = vec![
+            vec![Value::from_i64(i64::MAX)],
+            vec![Value::from_i64(1)],
+            vec![Value::from_i64(-10)],
+        ];
+        let cancel_shape = ScanAggregate {
+            rows: &cancel_rows,
+            filter: &[],
+            group_by: &[],
+            aggregates: &sum_agg,
+            sums: RealSums::Serial,
+        };
+        let mut cancel_ref = cancel_shape.empty();
+        for (pos, row) in cancel_rows.iter().enumerate() {
+            cancel_shape
+                .fold(row, pos, &mut cancel_ref, &budget)
+                .unwrap();
+        }
+        let fold_res = cancel_shape.finish(cancel_ref);
+        assert!(
+            matches!(fold_res, Err(MorselError::Unsupported { .. })),
+            "{fold_res:?}"
+        );
+        let jit_res = cancel_shape.run_with_jit(&exec_t1, Dialect::Sqlite, &[], &budget);
+        assert!(
+            matches!(jit_res, Err(MorselError::Unsupported { .. })),
+            "{jit_res:?}"
+        );
     }
 }

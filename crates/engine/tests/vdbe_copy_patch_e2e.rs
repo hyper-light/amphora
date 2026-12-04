@@ -14,14 +14,17 @@
 )]
 
 use amphora_engine::copy_patch::{Executor, Isa, TierPolicy};
+use amphora_engine::io::{FileId, FileSyncType};
 use amphora_engine::jit_mem::{CodeArenaError, ExecPolicy};
 use amphora_engine::morsel::ParallelMode;
 use amphora_engine::{
-    ConnectOpts, Connection, Database, LimboError, MemoryIO, Numeric, OpenOptions, PostgresDialect,
-    SqliteDialect, Statement, StepResult, Value, IO,
+    Buffer, Clock, Completion, ConnectOpts, Connection, Database, File, LimboError, MemoryIO,
+    MonotonicInstant, Numeric, OpenFlags, OpenOptions, PostgresDialect, SqliteDialect, Statement,
+    StepResult, Value, WallClockInstant, IO,
 };
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq)]
 enum ExactValue {
@@ -90,8 +93,9 @@ fn exec_all(conn: &Arc<Connection>, sql: &str) {
     conn.execute(sql).unwrap();
 }
 
-fn run_stmt_stream(stmt: &mut Statement) -> StreamResult {
+fn run_stmt_stream_counting_io(stmt: &mut Statement) -> (StreamResult, usize) {
     let mut rows = Vec::new();
+    let mut io_suspends = 0usize;
     loop {
         match stmt.step() {
             Ok(StepResult::Row) => {
@@ -100,34 +104,60 @@ fn run_stmt_stream(stmt: &mut Statement) -> StreamResult {
                 rows.push(values);
             }
             Ok(StepResult::Done) => {
-                return StreamResult { rows, error: None };
+                return (StreamResult { rows, error: None }, io_suspends);
             }
             Ok(StepResult::IO) => {
+                io_suspends += 1;
                 stmt._io().step().unwrap();
             }
             Ok(StepResult::Yield) => {}
             Ok(other) => panic!("unexpected step result: {other:?}"),
             Err(err) => {
-                return StreamResult {
-                    rows,
-                    error: Some(ExactError::from(err)),
-                };
+                return (
+                    StreamResult {
+                        rows,
+                        error: Some(ExactError::from(err)),
+                    },
+                    io_suspends,
+                );
             }
         }
     }
 }
 
-fn query_stream(conn: &Arc<Connection>, sql: &str) -> StreamResult {
+fn run_stmt_stream(stmt: &mut Statement) -> StreamResult {
+    run_stmt_stream_counting_io(stmt).0
+}
+
+fn query_stream_counting_io(conn: &Arc<Connection>, sql: &str) -> (StreamResult, usize) {
     let mut stmt = match conn.prepare(sql) {
         Ok(stmt) => stmt,
         Err(err) => {
-            return StreamResult {
-                rows: Vec::new(),
-                error: Some(ExactError::from(err)),
-            };
+            return (
+                StreamResult {
+                    rows: Vec::new(),
+                    error: Some(ExactError::from(err)),
+                },
+                0,
+            );
         }
     };
-    run_stmt_stream(&mut stmt)
+    run_stmt_stream_counting_io(&mut stmt)
+}
+
+fn query_stream(conn: &Arc<Connection>, sql: &str) -> StreamResult {
+    query_stream_counting_io(conn, sql).0
+}
+
+/// Rewrites a single-table `SELECT ... FROM t [WHERE cond]` into an equivalent rowid-seek query
+/// (`WHERE id > -100000 [AND (cond)]`) that plans `SeekGT` instead of `Rewind`, bypassing the
+/// Rewind JIT hook so it serves as an independent plain-VDBE oracle.
+fn plain_vdbe_oracle_sql(sql: &str) -> String {
+    if let Some((head, tail)) = sql.split_once(" WHERE ") {
+        format!("{head} WHERE id > -100000 AND ({tail})")
+    } else {
+        format!("{sql} WHERE id > -100000")
+    }
 }
 
 fn pg_proc_name(src: &str, arity: usize) -> String {
@@ -280,9 +310,29 @@ fn s9_1_1_sqlite_differential_tier0_vs_tier1_parity() {
         conn1.set_parallel_mode(parallel);
         let before = db1.jit_stats();
         for sql in &queries {
+            let oracle_sql = plain_vdbe_oracle_sql(sql);
+            conn0.set_parallel_mode(ParallelMode::Off);
+            let oracle_before = db0.jit_stats();
+            let r_plain = query_stream(&conn0, &oracle_sql);
+            let oracle_after = db0.jit_stats();
+            assert_eq!(
+                (oracle_after.tier0_execs + oracle_after.tier1_execs)
+                    - (oracle_before.tier0_execs + oracle_before.tier1_execs),
+                0,
+                "plain-VDBE oracle must bypass JIT for: {oracle_sql}"
+            );
+            conn0.set_parallel_mode(parallel);
+
             let r0 = query_stream(&conn0, sql);
             let r1 = query_stream(&conn1, sql);
-            assert_eq!(r1, r0, "SQLite mismatch (parallel={parallel:?}) for: {sql}");
+            assert_eq!(
+                r0, r_plain,
+                "SQLite Tier-0 vs plain-VDBE mismatch (parallel={parallel:?}) for: {sql}"
+            );
+            assert_eq!(
+                r1, r_plain,
+                "SQLite Tier-1 vs plain-VDBE mismatch (parallel={parallel:?}) for: {sql}"
+            );
         }
         let delta = db1
             .jit_stats()
@@ -487,9 +537,26 @@ fn s9_1_1_postgres19_differential_tier0_vs_tier1_parity() {
     ];
 
     for sql in &queries {
+        let oracle_sql = plain_vdbe_oracle_sql(sql);
+        let oracle_before = db0.jit_stats();
+        let r_plain = query_stream(&conn0, &oracle_sql);
+        let oracle_after = db0.jit_stats();
+        assert_eq!(
+            (oracle_after.tier0_execs + oracle_after.tier1_execs)
+                - (oracle_before.tier0_execs + oracle_before.tier1_execs),
+            0,
+            "PG19 plain-VDBE oracle must bypass JIT for: {oracle_sql}"
+        );
         let r0 = query_stream(&conn0, sql);
         let r1 = query_stream(&conn1, sql);
-        assert_eq!(r1, r0, "PostgreSQL 19 mismatch for: {sql}");
+        assert_eq!(
+            r0, r_plain,
+            "PostgreSQL 19 Tier-0 vs plain-VDBE mismatch for: {sql}"
+        );
+        assert_eq!(
+            r1, r_plain,
+            "PostgreSQL 19 Tier-1 vs plain-VDBE mismatch for: {sql}"
+        );
     }
 
     // Independently verify exact SQLSTATEs and streaming row-before-error fidelity on Tier 1
@@ -816,5 +883,437 @@ fn bounded_arena_eviction_and_recompilation_under_live_sql() {
             stats.tier1_execs >= 16,
             "both queries must run on Tier 1: {stats:?}"
         );
+    }
+}
+
+/// Deterministic in-memory `IO` that defers every read/write/sync/truncate completion until the
+/// next `IO::step()`, forcing genuine `StepResult::IO` yields to the caller on cold-cache misses.
+struct DeferredMemoryIO {
+    clock: MemoryIO,
+    files: Mutex<HashMap<String, (FileId, Arc<DeferredMemoryFile>)>>,
+    pending: Arc<Mutex<VecDeque<(Completion, i32)>>>,
+}
+
+struct DeferredMemoryFile {
+    data: Mutex<Vec<u8>>,
+    pending: Arc<Mutex<VecDeque<(Completion, i32)>>>,
+}
+
+impl DeferredMemoryIO {
+    fn new() -> Self {
+        Self {
+            clock: MemoryIO::new(),
+            files: Mutex::new(HashMap::new()),
+            pending: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+}
+
+impl Clock for DeferredMemoryIO {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        self.clock.current_time_monotonic()
+    }
+
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        self.clock.current_time_wall_clock()
+    }
+}
+
+impl IO for DeferredMemoryIO {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        _direct: bool,
+    ) -> amphora_engine::Result<Arc<dyn File>> {
+        let mut files = self.files.lock().unwrap();
+        if let Some((_, f)) = files.get(path) {
+            return Ok(f.clone());
+        }
+        if !flags.contains(OpenFlags::Create) {
+            return Err(amphora_engine::CompletionError::IOError(
+                std::io::ErrorKind::NotFound,
+                "open",
+            )
+            .into());
+        }
+        let id = FileId::from_path_hash(path);
+        let file = Arc::new(DeferredMemoryFile {
+            data: Mutex::new(Vec::new()),
+            pending: self.pending.clone(),
+        });
+        files.insert(path.to_string(), (id, file.clone()));
+        Ok(file)
+    }
+
+    fn remove_file(&self, path: &str) -> amphora_engine::Result<()> {
+        self.files.lock().unwrap().remove(path);
+        Ok(())
+    }
+
+    fn file_id(&self, path: &str) -> amphora_engine::Result<FileId> {
+        self.files
+            .lock()
+            .unwrap()
+            .get(path)
+            .map(|(id, _)| *id)
+            .ok_or_else(|| {
+                amphora_engine::CompletionError::IOError(std::io::ErrorKind::NotFound, "file_id")
+                    .into()
+            })
+    }
+
+    fn supports_shared_wal_coordination(&self) -> bool {
+        false
+    }
+
+    fn step(&self) -> amphora_engine::Result<()> {
+        let drained = {
+            let mut q = self.pending.lock().unwrap();
+            std::mem::take(&mut *q)
+        };
+        for (c, res) in drained {
+            c.complete(res);
+        }
+        Ok(())
+    }
+}
+
+impl File for DeferredMemoryFile {
+    fn lock_file(&self, _exclusive: bool) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+
+    fn unlock_file(&self) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+
+    fn pread(&self, pos: u64, c: Completion) -> amphora_engine::Result<Completion> {
+        let data = self.data.lock().unwrap();
+        let buf = c.as_read().buf();
+        let slice = buf.as_mut_slice();
+        let start = pos as usize;
+        let n = if start >= data.len() {
+            0
+        } else {
+            let avail = (data.len() - start).min(slice.len());
+            slice[..avail].copy_from_slice(&data[start..start + avail]);
+            avail
+        };
+        self.pending
+            .lock()
+            .unwrap()
+            .push_back((c.clone(), n as i32));
+        Ok(c)
+    }
+
+    fn pwrite(
+        &self,
+        pos: u64,
+        buffer: Arc<Buffer>,
+        c: Completion,
+    ) -> amphora_engine::Result<Completion> {
+        let mut data = self.data.lock().unwrap();
+        let start = pos as usize;
+        let src = buffer.as_slice();
+        let end = start + src.len();
+        if data.len() < end {
+            data.resize(end, 0);
+        }
+        data[start..end].copy_from_slice(src);
+        self.pending
+            .lock()
+            .unwrap()
+            .push_back((c.clone(), src.len() as i32));
+        Ok(c)
+    }
+
+    fn pwritev(
+        &self,
+        pos: u64,
+        buffers: Vec<Arc<Buffer>>,
+        c: Completion,
+    ) -> amphora_engine::Result<Completion> {
+        let mut data = self.data.lock().unwrap();
+        let mut offset = pos as usize;
+        let mut total = 0usize;
+        for b in &buffers {
+            let src = b.as_slice();
+            let end = offset + src.len();
+            if data.len() < end {
+                data.resize(end, 0);
+            }
+            data[offset..end].copy_from_slice(src);
+            offset = end;
+            total += src.len();
+        }
+        self.pending
+            .lock()
+            .unwrap()
+            .push_back((c.clone(), total as i32));
+        Ok(c)
+    }
+
+    fn sync(&self, c: Completion, _sync_type: FileSyncType) -> amphora_engine::Result<Completion> {
+        self.pending.lock().unwrap().push_back((c.clone(), 0));
+        Ok(c)
+    }
+
+    fn size(&self) -> amphora_engine::Result<u64> {
+        Ok(self.data.lock().unwrap().len() as u64)
+    }
+
+    fn truncate(&self, len: u64, c: Completion) -> amphora_engine::Result<Completion> {
+        self.data.lock().unwrap().resize(len as usize, 0);
+        self.pending.lock().unwrap().push_back((c.clone(), 0));
+        Ok(c)
+    }
+}
+
+/// Regression test for FusedAgg SUM overflow handoff during cold-cache overflow-page I/O
+/// suspension (ReadingCurrentRow / AdvancingNextRow) under both inline-completed (`MemoryIO`) and
+/// genuinely deferred async (`DeferredMemoryIO`, `StepResult::IO` > 0) I/O. Verifies exact
+/// `COUNT = 400` and bit-identical `SUM` across an independent plain-VDBE oracle
+/// (`WHERE id > -100000`, `jit_execs == 0`), `ForceTier0`, `ForceTier1`, and default `Adaptive`.
+#[test]
+fn fused_agg_sum_overflow_across_cold_cache_io_matches_plain_vdbe() {
+    let seed_big = |conn: &Arc<Connection>, variant: &str| {
+        exec_all(
+            conn,
+            "CREATE TABLE big (id INTEGER PRIMARY KEY, v INTEGER, pad TEXT)",
+        );
+        let mut ins = conn.prepare("INSERT INTO big VALUES (?1, ?2, ?3)").unwrap();
+        let pad = "x".repeat(9000);
+        for i in 1..=400i64 {
+            let v = match (variant, i) {
+                ("ovf_then_real", 3) => Value::from_i64(i64::MAX),
+                ("ovf_then_real", 390) => Value::from_f64(0.5),
+                ("ovf_then_real", _) => Value::from_i64(1),
+                ("ovf_all_int", 3) => Value::from_i64(i64::MAX),
+                ("ovf_all_int", _) => Value::from_i64(1),
+                ("ovf_then_cancel", 3) => Value::from_i64(i64::MAX),
+                ("ovf_then_cancel", 4) => Value::from_i64(1),
+                ("ovf_then_cancel", 390) => Value::from_i64(-10),
+                ("ovf_then_cancel", _) => Value::from_i64(0),
+                ("sub_then_add_in_range", 3) => Value::from_i64(i64::MAX),
+                ("sub_then_add_in_range", 4) => Value::from_i64(-10),
+                ("sub_then_add_in_range", 390) => Value::from_i64(1),
+                ("sub_then_add_in_range", _) => Value::from_i64(0),
+                _ => unreachable!("unknown variant"),
+            };
+            ins.reset().unwrap();
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(2).unwrap(), v).unwrap();
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::from_text(pad.clone()))
+                .unwrap();
+            assert_eq!(run_stmt_stream(&mut ins).error, None);
+        }
+        let cs = query_stream(conn, "PRAGMA cache_size = 10");
+        assert_eq!(cs.error, None);
+    };
+
+    let queries = [
+        "SELECT SUM(v), COUNT(v), COUNT(*), MIN(v), MAX(v) FROM big",
+        "SELECT SUM(v), COUNT(v) FROM big",
+        "SELECT SUM(v) FROM big",
+    ];
+
+    for deferred_io in [false, true] {
+        for variant in [
+            "ovf_then_real",
+            "ovf_all_int",
+            "ovf_then_cancel",
+            "sub_then_add_in_range",
+        ] {
+            let io: Arc<dyn IO> = if deferred_io {
+                Arc::new(DeferredMemoryIO::new())
+            } else {
+                Arc::new(MemoryIO::new())
+            };
+            let db_path = format!("cold_cache_{deferred_io}_{variant}.db");
+            let db =
+                Database::open(io, &db_path, OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
+            let conn = db.connect(ConnectOpts::new()).unwrap();
+            seed_big(&conn, variant);
+
+            for sql in &queries {
+                let oracle_sql = plain_vdbe_oracle_sql(sql);
+                conn.set_parallel_mode(ParallelMode::Off);
+                db.set_jit_tier_policy(TierPolicy::ForceTier1);
+                let s_before_oracle = db.jit_stats();
+                let (plain, plain_io) = query_stream_counting_io(&conn, &oracle_sql);
+                let s_after_oracle = db.jit_stats();
+                assert_eq!(
+                    (s_after_oracle.tier0_execs + s_after_oracle.tier1_execs)
+                        - (s_before_oracle.tier0_execs + s_before_oracle.tier1_execs),
+                    0,
+                    "plain-VDBE oracle must not invoke JIT (deferred={deferred_io}, {variant}, {oracle_sql})"
+                );
+                if deferred_io {
+                    assert!(
+                        plain_io > 0,
+                        "deferred cold-cache scan must yield StepResult::IO ({variant}, {oracle_sql})"
+                    );
+                }
+
+                // Independently verify hand-computed SQLite semantics on the oracle too.
+                match variant {
+                    "ovf_then_real" => {
+                        assert_eq!(plain.error, None, "{variant}: {sql}");
+                        assert_eq!(plain.rows.len(), 1);
+                        if *sql == queries[0] {
+                            assert_eq!(
+                                plain.rows[0],
+                                vec![
+                                    ExactValue::FloatBits(9.223372036854776e18f64.to_bits()),
+                                    ExactValue::Int(400),
+                                    ExactValue::Int(400),
+                                    ExactValue::FloatBits(0.5f64.to_bits()),
+                                    ExactValue::Int(i64::MAX),
+                                ]
+                            );
+                        } else if *sql == queries[1] {
+                            assert_eq!(
+                                plain.rows[0],
+                                vec![
+                                    ExactValue::FloatBits(9.223372036854776e18f64.to_bits()),
+                                    ExactValue::Int(400),
+                                ]
+                            );
+                        }
+                    }
+                    "ovf_all_int" | "ovf_then_cancel" => {
+                        assert_eq!(
+                            plain.error,
+                            Some(ExactError::IntegerOverflow),
+                            "{variant}: {sql}"
+                        );
+                    }
+                    "sub_then_add_in_range" => {
+                        assert_eq!(plain.error, None, "{variant}: {sql}");
+                        assert_eq!(plain.rows.len(), 1);
+                        assert_eq!(plain.rows[0][0], ExactValue::Int(i64::MAX - 9));
+                        if sql.contains("COUNT(v)") {
+                            assert_eq!(plain.rows[0][1], ExactValue::Int(400));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+
+                for parallel in [ParallelMode::Off, ParallelMode::On] {
+                    conn.set_parallel_mode(parallel);
+                    for policy in [
+                        TierPolicy::ForceTier0,
+                        TierPolicy::ForceTier1,
+                        TierPolicy::Adaptive,
+                    ] {
+                        db.set_jit_tier_policy(policy);
+                        let s0 = db.jit_stats();
+                        let (got, io_count) = query_stream_counting_io(&conn, sql);
+                        let s1 = db.jit_stats();
+                        let jit_delta = (s1.tier0_execs + s1.tier1_execs)
+                            .saturating_sub(s0.tier0_execs + s0.tier1_execs);
+                        if deferred_io && parallel == ParallelMode::Off {
+                            assert!(
+                                io_count > 0,
+                                "deferred VDBE JIT scan must yield StepResult::IO ({variant}, {parallel:?}, {policy:?}, {sql})"
+                            );
+                        }
+                        assert!(
+                            jit_delta > 0,
+                            "JIT must engage before handoff (deferred={deferred_io}, {variant}, {parallel:?}, {policy:?}, {sql})"
+                        );
+                        assert_eq!(
+                            got, plain,
+                            "cold-cache overflow mismatch (deferred={deferred_io}, {variant}, parallel={parallel:?}, policy={policy:?}): {sql}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parallel morsel SUM with intermediate i64 overflow that cancels back into range (`[MAX, 1, -10]`)
+/// must match serial SQLite (`IntegerOverflow`), while `[MAX, -10, 1]` must return `Int(MAX - 9)`,
+/// across both `ParallelMode::Off` and `ParallelMode::On` and all JIT policies.
+#[test]
+fn morsel_sum_intermediate_overflow_matches_plain_vdbe() {
+    let (db, conn) = open_sqlite_mem();
+    exec_all(
+        &conn,
+        "CREATE TABLE ovf_cancel (id INTEGER PRIMARY KEY, v INTEGER)",
+    );
+    exec_all(
+        &conn,
+        "CREATE TABLE in_range (id INTEGER PRIMARY KEY, v INTEGER)",
+    );
+    exec_all(&conn, "BEGIN");
+    let mut ins_ovf = conn
+        .prepare("INSERT INTO ovf_cancel VALUES (?1, ?2)")
+        .unwrap();
+    let mut ins_ok = conn
+        .prepare("INSERT INTO in_range VALUES (?1, ?2)")
+        .unwrap();
+    for i in 1..=3000i64 {
+        let v_ovf = match i {
+            10 => i64::MAX,
+            11 => 1,
+            12 => -10,
+            _ => 0,
+        };
+        let v_ok = match i {
+            10 => i64::MAX,
+            11 => -10,
+            12 => 1,
+            _ => 0,
+        };
+        for (stmt, val) in [(&mut ins_ovf, v_ovf), (&mut ins_ok, v_ok)] {
+            stmt.reset().unwrap();
+            stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            stmt.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(val))
+                .unwrap();
+            assert_eq!(run_stmt_stream(stmt).error, None);
+        }
+    }
+    exec_all(&conn, "COMMIT");
+
+    for (sql, expected) in [
+        (
+            "SELECT SUM(v) FROM ovf_cancel",
+            StreamResult {
+                rows: vec![],
+                error: Some(ExactError::IntegerOverflow),
+            },
+        ),
+        (
+            "SELECT SUM(v) FROM in_range",
+            StreamResult {
+                rows: vec![vec![ExactValue::Int(i64::MAX - 9)]],
+                error: None,
+            },
+        ),
+    ] {
+        conn.set_parallel_mode(ParallelMode::Off);
+        let plain = query_stream(&conn, &plain_vdbe_oracle_sql(sql));
+        assert_eq!(plain, expected, "plain VDBE oracle mismatch for {sql}");
+
+        for parallel in [ParallelMode::Off, ParallelMode::On] {
+            conn.set_parallel_mode(parallel);
+            for policy in [
+                TierPolicy::ForceTier0,
+                TierPolicy::ForceTier1,
+                TierPolicy::Adaptive,
+            ] {
+                db.set_jit_tier_policy(policy);
+                let got = query_stream(&conn, sql);
+                assert_eq!(
+                    got, plain,
+                    "morsel/JIT mismatch (parallel={parallel:?}, policy={policy:?}) for {sql}"
+                );
+            }
+        }
     }
 }

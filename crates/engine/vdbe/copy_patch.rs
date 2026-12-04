@@ -2211,7 +2211,12 @@ impl<'a> ScanSession<'a> {
                     SessionMode::Fallback
                 } else {
                     if calibrate_if_adaptive {
-                        let _ = executor.calibrate_stitch_if_unmeasured();
+                        if let Err(err) = executor.calibrate_stitch_if_unmeasured() {
+                            tracing::debug!(
+                                error = ?err,
+                                "jit stitch calibration unavailable; keeping Tier 0 fallback"
+                            );
+                        }
                     }
                     if let Some(k) = cached_kernel.filter(|k| k.plan == plan.id) {
                         SessionMode::Compiled(k)
@@ -2757,13 +2762,13 @@ pub(crate) mod vdbe_loop {
     use crate::storage::pager::Pager;
     use crate::sync::Arc;
     use crate::translate::collate::CollationSeq;
-    use crate::types::{AggContext, Cursor, IOResult, Value};
+    use crate::types::{AggContext, Cursor, IOCompletions, IOResult, Value};
     use crate::vdbe::affinity::Affinity;
     use crate::vdbe::builder::CursorType;
     use crate::vdbe::execute::{
         agg_step_fast, init_agg_payload, op_agg_step_slow, InsnFunctionStepResult, InsnResult,
     };
-    use crate::vdbe::insn::{CmpInsFlags, Insn};
+    use crate::vdbe::insn::{AggStepData, CmpInsFlags, Insn};
     use crate::vdbe::{BranchOffset, Program, ProgramState, Register, Row};
     use rustc_hash::FxHashMap;
     use std::collections::VecDeque;
@@ -2864,7 +2869,6 @@ pub(crate) mod vdbe_loop {
         ReadingCurrentRow,
         AdvancingNextRow,
         BailedAtCurrentCursor,
-        BailedAtNextPc,
         Eof,
     }
 
@@ -2882,12 +2886,12 @@ pub(crate) mod vdbe_loop {
         eval_batch: Batch,
         batch_rows: usize,
         fused_agg: AggState,
-        fused_agg_handed_to_vdbe: bool,
         filter_batches_run: usize,
         eval_batches_run: usize,
         phase: ScanPhase,
         ready_rows: VecDeque<Vec<Value>>,
         pending_error: Option<LimboError>,
+        pending_io: Option<IOCompletions>,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -4793,7 +4797,9 @@ pub(crate) mod vdbe_loop {
         let exact_sums = program.connection.real_sums() == crate::RealSums::Exact;
         for &(agg_pc, _) in steps {
             let Some((Insn::AggStep { data }, _)) = program.insns.get(agg_pc) else {
-                continue;
+                return Err(LimboError::InternalError(
+                    "jit expr agg target pc is not AggStep".into(),
+                ));
             };
             let reg = state
                 .registers
@@ -4813,6 +4819,28 @@ pub(crate) mod vdbe_loop {
             }
         }
         Ok(())
+    }
+
+    fn step_vdbe_agg_slow(
+        program: &Program,
+        state: &mut ProgramState,
+        data: &AggStepData,
+    ) -> Result<(), Box<LimboError>> {
+        let saved_pc = state.pc;
+        let res = op_agg_step_slow(program, state, data);
+        state.pc = saved_pc;
+        match res? {
+            InsnFunctionStepResult::Step => Ok(()),
+            InsnFunctionStepResult::IO => Err(Box::new(LimboError::InternalError(
+                "jit agg step suspended on unexpected IO".into(),
+            ))),
+            InsnFunctionStepResult::Row => Err(Box::new(LimboError::InternalError(
+                "jit agg step yielded unexpected row".into(),
+            ))),
+            InsnFunctionStepResult::Done => Err(Box::new(LimboError::InternalError(
+                "jit agg step halted unexpectedly".into(),
+            ))),
+        }
     }
 
     /// Entry hook called from [`crate::vdbe::execute::op_rewind`] right after `Rewind` positions
@@ -4897,12 +4925,12 @@ pub(crate) mod vdbe_loop {
             eval_batch,
             batch_rows,
             fused_agg: AggState::default(),
-            fused_agg_handed_to_vdbe: false,
             filter_batches_run: 0,
             eval_batches_run: 0,
             phase: ScanPhase::ReadingCurrentRow,
             ready_rows: VecDeque::new(),
             pending_error: None,
+            pending_io: None,
         }));
 
         step_active_jit(program, state, pager).map(Some)
@@ -4981,35 +5009,38 @@ pub(crate) mod vdbe_loop {
                 state.jit_active = Some(active);
                 emit_ready_row(state, result_start, result_count, row_values)
             }
-            Ok(PumpOutcome::SuspendIo) => {
+            Ok(PumpOutcome::SuspendIo(io)) => {
                 state.jit_active = Some(active);
-                Ok(InsnFunctionStepResult::IO)
+                Ok(state.suspend_on_io(io))
             }
-            Ok(PumpOutcome::FinishedToNextPc) => {
+            Ok(PumpOutcome::HandOffToVdbe { target, pending_io }) => {
                 save_back_loop_state(state, &active);
-                let after = active
-                    .loop_plan
-                    .next_pc
-                    .checked_add(1)
-                    .and_then(|pc| u32::try_from(pc).ok())
-                    .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
-                state.pc = after;
-                Ok(InsnFunctionStepResult::Step)
-            }
-            Ok(PumpOutcome::BailToVdbeHead) => {
-                save_back_loop_state(state, &active);
-                let head = u32::try_from(active.loop_plan.head_pc)
-                    .map_err(|_| Box::new(LimboError::IntegerOverflow))?;
-                state.record_rows_read(1);
-                state.pc = head;
-                Ok(InsnFunctionStepResult::Step)
-            }
-            Ok(PumpOutcome::BailToVdbeNext) => {
-                save_back_loop_state(state, &active);
-                let next = u32::try_from(active.loop_plan.next_pc)
-                    .map_err(|_| Box::new(LimboError::IntegerOverflow))?;
-                state.pc = next;
-                Ok(InsnFunctionStepResult::Step)
+                match target {
+                    VdbeResume::Head => {
+                        let head = u32::try_from(active.loop_plan.head_pc)
+                            .map_err(|_| Box::new(LimboError::IntegerOverflow))?;
+                        state.record_rows_read(1);
+                        state.pc = head;
+                    }
+                    VdbeResume::Next => {
+                        let next = u32::try_from(active.loop_plan.next_pc)
+                            .map_err(|_| Box::new(LimboError::IntegerOverflow))?;
+                        state.pc = next;
+                    }
+                    VdbeResume::AfterNext => {
+                        let after = active
+                            .loop_plan
+                            .next_pc
+                            .checked_add(1)
+                            .and_then(|pc| u32::try_from(pc).ok())
+                            .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
+                        state.pc = after;
+                    }
+                }
+                match pending_io {
+                    Some(io) => Ok(state.suspend_on_io(io)),
+                    None => Ok(InsnFunctionStepResult::Step),
+                }
             }
             Err(err) => {
                 save_back_loop_state(state, &active);
@@ -5018,12 +5049,24 @@ pub(crate) mod vdbe_loop {
         }
     }
 
+    enum VdbeResume {
+        Head,
+        Next,
+        AfterNext,
+    }
+
     enum PumpOutcome {
         YieldRow(Vec<Value>),
-        SuspendIo,
-        FinishedToNextPc,
-        BailToVdbeHead,
-        BailToVdbeNext,
+        SuspendIo(IOCompletions),
+        HandOffToVdbe {
+            target: VdbeResume,
+            pending_io: Option<IOCompletions>,
+        },
+    }
+
+    enum BatchOutcome {
+        Continue,
+        HandedFusedAggToVdbe,
     }
 
     fn pump_active_jit(
@@ -5041,33 +5084,35 @@ pub(crate) mod vdbe_loop {
             if let Some(err) = active.pending_error.take() {
                 return Err(Box::new(err));
             }
+            if let Some(io) = active.pending_io.take() {
+                return Ok(PumpOutcome::SuspendIo(io));
+            }
             match active.phase {
                 ScanPhase::BailedAtCurrentCursor => {
-                    if !active.fused_agg_handed_to_vdbe {
-                        if let LoopKind::FusedAgg { targets } = &active.loop_plan.kind {
-                            let finished = active.fused_agg.finish(active.loop_plan.dialect);
-                            write_fused_agg_registers(program, state, targets, &finished)?;
-                        }
+                    if let LoopKind::FusedAgg { targets } = &active.loop_plan.kind {
+                        let finished = active.fused_agg.finish(active.loop_plan.dialect);
+                        write_fused_agg_registers(program, state, targets, &finished)?;
                     }
-                    return Ok(PumpOutcome::BailToVdbeHead);
-                }
-                ScanPhase::BailedAtNextPc => {
-                    return Ok(PumpOutcome::BailToVdbeNext);
+                    return Ok(PumpOutcome::HandOffToVdbe {
+                        target: VdbeResume::Head,
+                        pending_io: None,
+                    });
                 }
                 ScanPhase::Eof => {
                     match &active.loop_plan.kind {
                         LoopKind::FusedAgg { targets } => {
-                            if !active.fused_agg_handed_to_vdbe {
-                                let finished = active.fused_agg.finish(active.loop_plan.dialect);
-                                write_fused_agg_registers(program, state, targets, &finished)?;
-                            }
+                            let finished = active.fused_agg.finish(active.loop_plan.dialect);
+                            write_fused_agg_registers(program, state, targets, &finished)?;
                         }
                         LoopKind::ExprAgg { steps, .. } => {
                             init_empty_expr_agg_registers(program, state, steps)?;
                         }
                         LoopKind::Project { .. } => {}
                     }
-                    return Ok(PumpOutcome::FinishedToNextPc);
+                    return Ok(PumpOutcome::HandOffToVdbe {
+                        target: VdbeResume::AfterNext,
+                        pending_io: None,
+                    });
                 }
                 ScanPhase::AdvancingNextRow | ScanPhase::ReadingCurrentRow => {}
             }
@@ -5084,7 +5129,7 @@ pub(crate) mod vdbe_loop {
                 .map_err(|e| Box::new(LimboError::InternalError(format!("jit batch: {e:?}"))))?;
 
             let mut filled = 0usize;
-            let mut suspended_io = false;
+            let mut batch_io: Option<IOCompletions> = None;
             while filled < active.batch_rows {
                 if active.phase == ScanPhase::AdvancingNextRow {
                     let cursor = state
@@ -5114,8 +5159,7 @@ pub(crate) mod vdbe_loop {
                             break;
                         }
                         CursorStep::IO(io) => {
-                            let _ = state.suspend_on_io(io);
-                            suspended_io = true;
+                            batch_io = Some(io);
                             break;
                         }
                         CursorStep::Error(err) => return Err(err),
@@ -5137,16 +5181,14 @@ pub(crate) mod vdbe_loop {
                         IOResult::Done(Some(rec)) => Some(rec.get_values_owned()?),
                         IOResult::Done(None) => None,
                         IOResult::IO(io) => {
-                            let _ = state.suspend_on_io(io);
-                            suspended_io = true;
+                            batch_io = Some(io);
                             break;
                         }
                     };
                     let rowid = match btree.rowid()? {
                         IOResult::Done(id) => id,
                         IOResult::IO(io) => {
-                            let _ = state.suspend_on_io(io);
-                            suspended_io = true;
+                            batch_io = Some(io);
                             break;
                         }
                     };
@@ -5204,15 +5246,26 @@ pub(crate) mod vdbe_loop {
                 active.eval_batch.compact_rows(filled).map_err(|e| {
                     Box::new(LimboError::InternalError(format!("jit compact: {e:?}")))
                 })?;
-                execute_filled_batch(program, state, active, filled, pager)?;
+                match execute_filled_batch(program, state, active, filled, pager)? {
+                    BatchOutcome::Continue => {}
+                    BatchOutcome::HandedFusedAggToVdbe => {
+                        let target = match active.phase {
+                            ScanPhase::ReadingCurrentRow | ScanPhase::BailedAtCurrentCursor => {
+                                VdbeResume::Head
+                            }
+                            ScanPhase::AdvancingNextRow => VdbeResume::Next,
+                            ScanPhase::Eof => VdbeResume::AfterNext,
+                        };
+                        return Ok(PumpOutcome::HandOffToVdbe {
+                            target,
+                            pending_io: batch_io,
+                        });
+                    }
+                }
             }
 
-            if suspended_io {
-                if let Some(row) = active.ready_rows.pop_front() {
-                    // Yield already-computed rows before surfacing IO on next step.
-                    return Ok(PumpOutcome::YieldRow(row));
-                }
-                return Ok(PumpOutcome::SuspendIo);
+            if let Some(io) = batch_io {
+                active.pending_io = Some(io);
             }
         }
     }
@@ -5223,7 +5276,7 @@ pub(crate) mod vdbe_loop {
         active: &mut ActiveVdbeJitScan,
         filled: usize,
         _pager: &Arc<Pager>,
-    ) -> Result<(), Box<LimboError>> {
+    ) -> Result<BatchOutcome, Box<LimboError>> {
         let dialect = active.loop_plan.dialect;
         // Stage 1 (split filter for Postgres short-circuit safety): compact only passing rows.
         let active_rows = if let (Some(f_stage), Some(fb)) = (
@@ -5256,7 +5309,7 @@ pub(crate) mod vdbe_loop {
                 }
             }
             if kept == 0 {
-                return Ok(());
+                return Ok(BatchOutcome::Continue);
             }
             compacted
                 .compact_rows(kept)
@@ -5288,14 +5341,14 @@ pub(crate) mod vdbe_loop {
                 match run_res {
                     Ok(()) => {
                         active.fused_agg = e_session.agg;
-                        Ok(())
+                        Ok(BatchOutcome::Continue)
                     }
                     Err(KernelError::IntegerOverflow) if dialect == Dialect::Sqlite => {
                         // Preserve exact SQLite SUM overflow semantics (including `[i64::MAX, 1, 0.5]`
                         // promoting to float if a later row is REAL, or raising IntegerOverflow at
                         // AggFinal if all rows were integers): flush prior `fused_agg` into VDBE
                         // registers, replay this batch's rows through VDBE `op_agg_step_slow`, and
-                        // hand remaining rows off to VDBE.
+                        // immediately deactivate JIT so VDBE processes every remaining row.
                         let finished = active.fused_agg.finish(dialect);
                         write_fused_agg_registers(program, state, targets, &finished)?;
                         let plan = &active.loop_plan.eval_stage.plan;
@@ -5314,35 +5367,50 @@ pub(crate) mod vdbe_loop {
                                 &mut regs,
                             )
                             .map_err(|e| Box::new(kernel_error_to_limbo(e, dialect)))?;
-                            let pred = regs
-                                .get(usize::from(agg_where.pred))
-                                .copied()
-                                .unwrap_or(Cell::Null);
+                            let pred = regs.get(usize::from(agg_where.pred)).copied().ok_or_else(
+                                || {
+                                    Box::new(LimboError::InternalError(
+                                        "jit fused agg predicate slot out of range".into(),
+                                    ))
+                                },
+                            )?;
                             if !truthy(pred) {
                                 continue;
                             }
                             let val = cell_to_value(
                                 regs.get(usize::from(agg_where.val))
                                     .copied()
-                                    .unwrap_or(Cell::Null),
+                                    .ok_or_else(|| {
+                                        Box::new(LimboError::InternalError(
+                                            "jit fused agg value slot out of range".into(),
+                                        ))
+                                    })?,
                             );
                             for target in targets {
                                 let Some((Insn::AggStep { data }, _)) =
                                     program.insns.get(target.agg_pc)
                                 else {
-                                    continue;
+                                    return Err(Box::new(LimboError::InternalError(
+                                        "jit fused agg target pc is not AggStep".into(),
+                                    )));
                                 };
-                                if let Some(col_reg) = state.registers.get_mut(data.col) {
+                                if target.kind != AggTargetKind::CountStar {
+                                    let col_reg =
+                                        state.registers.get_mut(data.col).ok_or_else(|| {
+                                            Box::new(LimboError::InternalError(
+                                                "jit agg input register out of range".into(),
+                                            ))
+                                        })?;
                                     *col_reg = Register::Value(val.clone());
+                                } else if state.registers.get(data.col).is_none() {
+                                    return Err(Box::new(LimboError::InternalError(
+                                        "jit agg input register out of range".into(),
+                                    )));
                                 }
-                                let _ = op_agg_step_slow(program, state, data)?;
+                                step_vdbe_agg_slow(program, state, data)?;
                             }
                         }
-                        active.fused_agg_handed_to_vdbe = true;
-                        if active.phase == ScanPhase::AdvancingNextRow {
-                            active.phase = ScanPhase::BailedAtNextPc;
-                        }
-                        Ok(())
+                        Ok(BatchOutcome::HandedFusedAggToVdbe)
                     }
                     Err(kerr) => Err(Box::new(kernel_error_to_limbo(kerr, dialect))),
                 }
@@ -5365,43 +5433,63 @@ pub(crate) mod vdbe_loop {
                         .checked_mul(stride)
                         .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
                     if let Some(pidx) = *pred_out_idx {
-                        let p = cells
-                            .get(base.saturating_add(pidx))
-                            .copied()
-                            .unwrap_or(Cell::Null);
+                        let idx = base
+                            .checked_add(pidx)
+                            .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
+                        let p = cells.get(idx).copied().ok_or_else(|| {
+                            Box::new(LimboError::InternalError(
+                                "jit expr agg predicate output out of range".into(),
+                            ))
+                        })?;
                         if !truthy(p) {
                             continue;
                         }
                     }
                     for &(agg_pc, arg_idx) in steps {
                         let Some((Insn::AggStep { data }, _)) = program.insns.get(agg_pc) else {
-                            continue;
+                            return Err(Box::new(LimboError::InternalError(
+                                "jit expr agg target pc is not AggStep".into(),
+                            )));
                         };
                         let val = match arg_idx {
-                            Some(aidx) => cell_to_value(
-                                cells
-                                    .get(base.saturating_add(aidx))
-                                    .copied()
-                                    .unwrap_or(Cell::Null),
-                            ),
-                            None => Value::Null,
+                            Some(aidx) => {
+                                let idx = base
+                                    .checked_add(aidx)
+                                    .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
+                                Some(cell_to_value(cells.get(idx).copied().ok_or_else(|| {
+                                    Box::new(LimboError::InternalError(
+                                        "jit expr agg argument output out of range".into(),
+                                    ))
+                                })?))
+                            }
+                            None => None,
                         };
-                        let num = match &val {
-                            Value::Numeric(n) => Some(*n),
+                        let num = match val.as_ref() {
+                            Some(Value::Numeric(n)) => Some(*n),
                             _ => None,
                         };
                         let acc_reg = state.registers.get_mut(data.acc_reg).ok_or_else(|| {
                             Box::new(LimboError::InternalError("jit agg reg out of range".into()))
                         })?;
                         if !agg_step_fast(data, num, acc_reg) {
-                            if let Some(col_reg) = state.registers.get_mut(data.col) {
-                                *col_reg = Register::Value(val);
+                            if let Some(arg_val) = val {
+                                let col_reg =
+                                    state.registers.get_mut(data.col).ok_or_else(|| {
+                                        Box::new(LimboError::InternalError(
+                                            "jit agg input register out of range".into(),
+                                        ))
+                                    })?;
+                                *col_reg = Register::Value(arg_val);
+                            } else if state.registers.get(data.col).is_none() {
+                                return Err(Box::new(LimboError::InternalError(
+                                    "jit agg input register out of range".into(),
+                                )));
                             }
-                            let _ = op_agg_step_slow(program, state, data)?;
+                            step_vdbe_agg_slow(program, state, data)?;
                         }
                     }
                 }
-                Ok(())
+                Ok(BatchOutcome::Continue)
             }
             LoopKind::Project {
                 pred_out_idx,
@@ -5421,10 +5509,14 @@ pub(crate) mod vdbe_loop {
                                 .checked_mul(stride)
                                 .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
                             if let Some(pidx) = *pred_out_idx {
-                                let p = cells
-                                    .get(base.saturating_add(pidx))
-                                    .copied()
-                                    .unwrap_or(Cell::Null);
+                                let idx = base
+                                    .checked_add(pidx)
+                                    .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
+                                let p = cells.get(idx).copied().ok_or_else(|| {
+                                    Box::new(LimboError::InternalError(
+                                        "jit project predicate output out of range".into(),
+                                    ))
+                                })?;
                                 if !truthy(p) {
                                     continue;
                                 }
@@ -5435,12 +5527,18 @@ pub(crate) mod vdbe_loop {
                                 .map_err(|_| Box::new(LimboError::OutOfMemory))?;
                             for item in outputs {
                                 let v = match *item {
-                                    ProjectOutput::Slot(idx) => cell_to_value(
-                                        cells
-                                            .get(base.saturating_add(idx))
-                                            .copied()
-                                            .unwrap_or(Cell::Null),
-                                    ),
+                                    ProjectOutput::Slot(idx) => {
+                                        let cell_idx = base
+                                            .checked_add(idx)
+                                            .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
+                                        cell_to_value(cells.get(cell_idx).copied().ok_or_else(
+                                            || {
+                                                Box::new(LimboError::InternalError(
+                                                    "jit project output cell out of range".into(),
+                                                ))
+                                            },
+                                        )?)
+                                    }
                                     ProjectOutput::ConstNull => Value::Null,
                                     ProjectOutput::ConstInt(i) => Value::from_i64(i),
                                     ProjectOutput::ConstReal(f) => Value::from_f64(f),
@@ -5449,7 +5547,7 @@ pub(crate) mod vdbe_loop {
                             }
                             active.ready_rows.push_back(out_row);
                         }
-                        Ok(())
+                        Ok(BatchOutcome::Continue)
                     }
                     Err(_) => {
                         // Streaming row-before-error fidelity: evaluate row-by-row on Tier 0 so
@@ -5468,8 +5566,18 @@ pub(crate) mod vdbe_loop {
                             ) {
                                 Ok(()) => {
                                     if let Some(pidx) = *pred_out_idx {
-                                        let slot = out_slots.get(pidx).copied().unwrap_or(0);
-                                        let p = regs.get(slot).copied().unwrap_or(Cell::Null);
+                                        let slot =
+                                            out_slots.get(pidx).copied().ok_or_else(|| {
+                                                Box::new(LimboError::InternalError(
+                                                    "jit project predicate slot out of range"
+                                                        .into(),
+                                                ))
+                                            })?;
+                                        let p = regs.get(slot).copied().ok_or_else(|| {
+                                            Box::new(LimboError::InternalError(
+                                                "jit project predicate reg out of range".into(),
+                                            ))
+                                        })?;
                                         if !truthy(p) {
                                             continue;
                                         }
@@ -5481,10 +5589,22 @@ pub(crate) mod vdbe_loop {
                                     for item in outputs {
                                         let v = match *item {
                                             ProjectOutput::Slot(idx) => {
-                                                let slot = out_slots.get(idx).copied().unwrap_or(0);
-                                                cell_to_value(
-                                                    regs.get(slot).copied().unwrap_or(Cell::Null),
-                                                )
+                                                let slot = out_slots.get(idx).copied().ok_or_else(
+                                                    || {
+                                                        Box::new(LimboError::InternalError(
+                                                            "jit project output slot out of range"
+                                                                .into(),
+                                                        ))
+                                                    },
+                                                )?;
+                                                cell_to_value(regs.get(slot).copied().ok_or_else(
+                                                    || {
+                                                        Box::new(LimboError::InternalError(
+                                                            "jit project output reg out of range"
+                                                                .into(),
+                                                        ))
+                                                    },
+                                                )?)
                                             }
                                             ProjectOutput::ConstNull => Value::Null,
                                             ProjectOutput::ConstInt(i) => Value::from_i64(i),
@@ -5501,7 +5621,7 @@ pub(crate) mod vdbe_loop {
                                 }
                             }
                         }
-                        Ok(())
+                        Ok(BatchOutcome::Continue)
                     }
                 }
             }

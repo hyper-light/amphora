@@ -950,7 +950,12 @@ impl Database {
             budget,
             crate::vdbe::jit_mem::ExecPolicy::Os,
         ));
-        let _ = executor.calibrate_stitch_if_unmeasured();
+        if let Err(err) = executor.calibrate_stitch_if_unmeasured() {
+            tracing::debug!(
+                error = ?err,
+                "jit stitch calibration unavailable; keeping Tier 0 fallback"
+            );
+        }
         self.jit_executor.store(Some(Arc::clone(&executor)));
         executor
     }
@@ -969,7 +974,12 @@ impl Database {
         let executor = self.jit_executor();
         executor.set_tier_policy(policy);
         if policy != crate::vdbe::copy_patch::TierPolicy::ForceTier0 {
-            let _ = executor.calibrate_stitch_if_unmeasured();
+            if let Err(err) = executor.calibrate_stitch_if_unmeasured() {
+                tracing::debug!(
+                    error = ?err,
+                    "jit stitch calibration unavailable; keeping Tier 0 fallback"
+                );
+            }
         }
     }
 
