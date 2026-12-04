@@ -42,6 +42,7 @@ pub mod log_overlay;
 #[cfg(test)]
 mod many_writers;
 pub mod memory;
+pub mod mv3c_repair;
 pub mod overflow;
 pub mod page;
 pub mod pool;
