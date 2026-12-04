@@ -2,10 +2,10 @@ Subject: CP-T2.2 frame connection provenance and exact TLS exporter
 Why: Authenticate queued control frames by their actual transport epoch rather than a certificate-stable peer replacement, retaining the existing connection owner and wire protocol
 
 diff --git a/crates/hyper-transport/src/endpoint.rs b/crates/hyper-transport/src/endpoint.rs
-index 977c8fdc690bec95762f13159aecb77249740966..bea6a887484efde327527fe35d67ca950abeaf76 100644
+index 47a06f8355e393a113d5fbbd16ad7eac5614c134..0939b4dde8cbe8a28b552c0e4236a56ea4c91a88 100644
 --- a/crates/hyper-transport/src/endpoint.rs
 +++ b/crates/hyper-transport/src/endpoint.rs
-@@ -1875,14 +1875,36 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C,
+@@ -1897,14 +1897,36 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C,
          ))
      }
  
@@ -44,7 +44,7 @@ index 977c8fdc690bec95762f13159aecb77249740966..bea6a887484efde327527fe35d67ca95
      }
  
      /// What the path to `peer` measures now.
-@@ -5270,6 +5292,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
+@@ -5397,6 +5419,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
                  self.events.push_back(Waiting {
                      event: Event::Frame {
                          peer,
@@ -53,10 +53,10 @@ index 977c8fdc690bec95762f13159aecb77249740966..bea6a887484efde327527fe35d67ca95
                          kind,
                          frame,
 diff --git a/crates/hyper-transport/src/lib.rs b/crates/hyper-transport/src/lib.rs
-index ad26ff927ccea885e8416299a7fa559eb178737a..ada6ebe49bcd713e0b53e5aaafb949bc2c5acaca 100644
+index 82c52e1ec778510ac2bbca816bd87b54ad1953f9..98f02df30b0fdf7834fc5df5bcc37d719b0ada33 100644
 --- a/crates/hyper-transport/src/lib.rs
 +++ b/crates/hyper-transport/src/lib.rs
-@@ -264,6 +264,8 @@ pub enum Event<C: Classes> {
+@@ -266,6 +266,8 @@ pub enum Event<C: Classes> {
      Frame {
          /// The peer.
          peer: PeerId,
@@ -65,7 +65,7 @@ index ad26ff927ccea885e8416299a7fa559eb178737a..ada6ebe49bcd713e0b53e5aaafb949bc
          /// The lane.
          lane: LaneId,
          /// The frame's kind.
-@@ -370,12 +372,13 @@ impl<C: Classes> Debug for Event<C> {
+@@ -372,12 +374,13 @@ impl<C: Classes> Debug for Event<C> {
              }
              Self::Frame {
                  peer,
@@ -81,7 +81,7 @@ index ad26ff927ccea885e8416299a7fa559eb178737a..ada6ebe49bcd713e0b53e5aaafb949bc
              ),
              Self::Refused {
 diff --git a/crates/hyper-transport/tests/exchange.rs b/crates/hyper-transport/tests/exchange.rs
-index 1a54f6ab6c6c18dda8ea98ab287ec7165abe31eb..62c58f6e97f36bb67dfb31bbe9cee737572c07b4 100644
+index 8e4addfd55e898342d60b43fe21f8ffd334eee8a..2eac4d456c60461e65cbefc1642796806d1dcf6d 100644
 --- a/crates/hyper-transport/tests/exchange.rs
 +++ b/crates/hyper-transport/tests/exchange.rs
 @@ -2773,16 +2773,19 @@ fn a_peer_is_held_to_its_lanes_windows_across_its_connections() {

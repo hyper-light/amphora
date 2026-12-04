@@ -294,6 +294,12 @@ pub struct Progress {
     /// member holds less, a resend is out, and a beat with no answer for it
     /// probes the member, as a full window does: the resend may be lost.
     pub repaired: u64,
+    /// Caller-supplied monotonic send timestamp (`request_send_ns`) last confirmed by a
+    /// current-term acknowledgment from this member when `lease_read` is enabled, or `0` when
+    /// unset/invalidated.
+    pub lease_anchor_ns: u64,
+    /// Distinguishes an acknowledged anchor at `0` from an unacknowledged/invalidated anchor.
+    pub(crate) has_lease_anchor: bool,
 }
 impl Progress {
     /// A member probed from `next_index`, with a window of `window`
@@ -313,6 +319,8 @@ impl Progress {
             committed_index: 0,
             stalled: 0,
             repaired: 0,
+            lease_anchor_ns: 0,
+            has_lease_anchor: false,
         }
     }
     fn reset_state(&mut self, state: ProgressState) {
@@ -335,7 +343,23 @@ impl Progress {
         self.recent_active = false;
         self.stalled = 0;
         self.repaired = 0;
+        self.lease_anchor_ns = 0;
+        self.has_lease_anchor = false;
         self.inflights.reset();
+    }
+    /// Clears this member's lease anchor.
+    pub(crate) fn clear_lease_anchor(&mut self) {
+        self.lease_anchor_ns = 0;
+        self.has_lease_anchor = false;
+    }
+    /// Advances this member's lease anchor to `send_ns` if unset or strictly newer.
+    pub(crate) fn promote_lease_anchor(&mut self, send_ns: u64) -> bool {
+        if !self.has_lease_anchor || send_ns > self.lease_anchor_ns {
+            self.lease_anchor_ns = send_ns;
+            self.has_lease_anchor = true;
+            return true;
+        }
+        false
     }
     /// Probes again from past what the member is known to hold, or past
     /// the snapshot it was sent.
@@ -386,6 +410,7 @@ impl Progress {
         self.matched = held;
         self.committed_index = committed;
         self.pending_request_snapshot = 0;
+        self.clear_lease_anchor();
         self.reset_state(ProgressState::Probe);
         self.next_index = held.saturating_add(1);
     }
@@ -609,6 +634,40 @@ impl Tracker {
     /// Raises the most members a configuration may name ([`crate::Raft::grow_members`]).
     pub fn grow_members(&mut self, members: usize) {
         self.members = self.members.max(members);
+    }
+    /// Computes the quorum-th earliest expiration timestamp across every voting half (including
+    /// witness voters, excluding learners). Unacknowledged voters contribute `0`.
+    pub(crate) fn quorum_lease_until(
+        &mut self,
+        leader: NodeId,
+        now_ns: u64,
+        duration_ns: u64,
+    ) -> u64 {
+        let progress = &self.progress;
+        let voter_until = |member: NodeId| {
+            if member == leader {
+                return now_ns.saturating_add(duration_ns);
+            }
+            progress
+                .binary_search_by_key(&member, |(id, _)| *id)
+                .ok()
+                .and_then(|pos| progress.get(pos))
+                .filter(|(_, p)| p.has_lease_anchor)
+                .map_or(0, |(_, p)| p.lease_anchor_ns.saturating_add(duration_ns))
+        };
+        let incoming = quorum::reached(
+            self.configuration.voters(),
+            Quorum::Classic,
+            &mut self.scratch,
+            voter_until,
+        );
+        let outgoing = quorum::reached(
+            self.configuration.outgoing(),
+            Quorum::Classic,
+            &mut self.scratch,
+            voter_until,
+        );
+        incoming.min(outgoing)
     }
     /// What a whole append costs every member's window, now and as members
     /// join: its fixed bytes and `max_size_per_msg` of entries.

@@ -1060,7 +1060,8 @@ impl<F: BlockFile + 'static> Log<F> {
         let device = device::Device::new(file, pool, config.segment_bytes, told)
             .steady(config.waits == Waits::Told)
             .quarantining(p.quarantining)
-            .sealed(sealer.as_ref().map(seal::Sealer::frame_mac));
+            .sealed(sealer.as_ref().map(seal::Sealer::frame_mac))
+            .with_aio();
         let wiring = owner::Wiring {
             device,
             more,

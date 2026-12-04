@@ -309,11 +309,19 @@ impl Lagged {
             .map(|index| log.term(index).unwrap())
             .collect();
         let vote = (raw.raft.term(), raw.raft.vote());
-        let (snapshot, entries) = if in_place {
+        let (snapshot, entries, proposals) = if in_place {
             let persist = raw.to_persist();
-            (persist.snapshot.cloned(), persist.entries.to_vec())
+            (
+                persist.snapshot.cloned(),
+                persist.entries.to_vec(),
+                persist.proposals.to_vec(),
+            )
         } else {
-            (ready.snapshot().cloned(), ready.entries().to_vec())
+            (
+                ready.snapshot().cloned(),
+                ready.entries().to_vec(),
+                ready.proposals().to_vec(),
+            )
         };
         let id = raw.raft.id();
         let disk = &raw.store().0;
@@ -339,7 +347,7 @@ impl Lagged {
             number: ready.number(),
             snapshot,
             entries,
-            proposals: ready.proposals().to_vec(),
+            proposals,
             released: ready.released(),
             hard_state: ready.hard_state().copied(),
             messages: ready.take_persisted_messages(),

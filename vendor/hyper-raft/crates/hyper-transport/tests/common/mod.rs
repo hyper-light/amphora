@@ -359,6 +359,7 @@ pub fn limits() -> Limits {
         exchanges: 64,
         lanes_per_peer: 4,
         lane_window: 128,
+        lossless_lane_window: 1,
         max_head: 16 << 10,
         window_ceiling: 16 << 20,
         serve_period: Duration::from_secs(2),

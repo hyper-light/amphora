@@ -120,6 +120,7 @@ fn transport_limits() -> Limits {
         exchanges: 32,
         lanes_per_peer: 4,
         lane_window: 8,
+        lossless_lane_window: 1,
         max_head: 4_096,
         window_ceiling: 1 << 20,
         serve_period: Duration::from_secs(2),

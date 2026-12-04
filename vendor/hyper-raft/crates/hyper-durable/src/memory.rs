@@ -12,7 +12,9 @@ use std::task::Waker;
 use hyper_raft::StorageError;
 use hyper_raft::proto::{Entry, HardState};
 
-use crate::store::{EntryRef, Fault, Health, LogStore, Point, StoreView, Write};
+use crate::store::{
+    EntryRef, Fault, Health, LogStore, Point, StoreView, Write, visit_entries_in_batches,
+};
 
 /// A group's log held in memory, each write durable as it is submitted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -177,6 +179,39 @@ impl LogStore for RamStore {
                 break;
             }
         }
+        Ok(())
+    }
+
+    fn visit_batches(
+        &self,
+        low: u64,
+        high: u64,
+        _page: u64,
+        visit: &mut dyn FnMut(&[EntryRef<'_>]) -> bool,
+    ) -> Result<(), StorageError> {
+        if low <= self.start.index {
+            return Err(StorageError::Compacted);
+        }
+        if high > self.last().saturating_add(1) {
+            return Err(StorageError::Unavailable);
+        }
+        let Some(from) = self.at(low) else {
+            return Ok(());
+        };
+        let count = usize::try_from(high.saturating_sub(low)).unwrap_or(usize::MAX);
+        let (front, back) = self.entries.as_slices();
+        let first = front
+            .get(from..from.saturating_add(count).min(front.len()))
+            .unwrap_or(&[]);
+        if visit_entries_in_batches(first, visit)? {
+            return Ok(());
+        }
+        let rem = count.saturating_sub(first.len());
+        let bfrom = from.saturating_sub(front.len());
+        let second = back
+            .get(bfrom..bfrom.saturating_add(rem).min(back.len()))
+            .unwrap_or(&[]);
+        let _ = visit_entries_in_batches(second, visit)?;
         Ok(())
     }
 

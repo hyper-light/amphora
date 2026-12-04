@@ -17,6 +17,13 @@ use crate::file::sync_dir;
 /// The checksum after the record's bytes: a CRC-32C, little-endian.
 const CHECKSUM_BYTES: usize = 4;
 
+fn crc32c(bytes: &[u8]) -> u32 {
+    u32::try_from(
+        crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, bytes) & u64::from(u32::MAX),
+    )
+    .unwrap_or(u32::MAX)
+}
+
 fn io(op: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> DiskError {
     let path = path.to_path_buf();
     move |source| DiskError::Io { op, path, source }
@@ -58,7 +65,7 @@ pub fn read(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, DiskError> {
         .ok_or_else(corrupt)?;
     let (record, checksum) = bytes.split_at(body);
     let stated = <[u8; CHECKSUM_BYTES]>::try_from(checksum).map_err(|_| corrupt())?;
-    if u32::from_le_bytes(stated) != crc32c::crc32c(record) {
+    if u32::from_le_bytes(stated) != crc32c(record) {
         return Err(corrupt());
     }
     bytes.truncate(body);
@@ -77,7 +84,7 @@ pub fn write(path: &Path, record: &[u8]) -> Result<(), DiskError> {
     {
         let mut file = File::create(&temporary).map_err(io("create", &temporary))?;
         file.write_all(record).map_err(io("write", &temporary))?;
-        file.write_all(&crc32c::crc32c(record).to_le_bytes())
+        file.write_all(&crc32c(record).to_le_bytes())
             .map_err(io("write", &temporary))?;
         file.sync_data().map_err(io("sync_data", &temporary))?;
     }

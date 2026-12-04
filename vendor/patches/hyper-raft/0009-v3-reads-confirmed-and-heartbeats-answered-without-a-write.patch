@@ -2,10 +2,10 @@ Subject: v3 reads confirmed and heartbeats answered without a write
 Why: A write's ReadIndex barrier waited on two log flushes (Amphora lanes V3-V5, AC-T1.8.3)
 
 diff --git a/crates/hyper-durable/src/replica.rs b/crates/hyper-durable/src/replica.rs
-index 16c8a3aa4cdf848dad9c187e27fd843c532d777f..cf1cd7632f58bca4e16d3efa2089e43566274c1d 100644
+index b2691f9..0ab3be8 100644
 --- a/crates/hyper-durable/src/replica.rs
 +++ b/crates/hyper-durable/src/replica.rs
-@@ -1955,12 +1955,16 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
+@@ -2082,12 +2082,16 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
  
      /// What the core may apply and send without a write, whatever the writes out
      /// (`RawNode::light_now`): a leader's appends when it proposes and what it commits when it
@@ -25,7 +25,7 @@ index 16c8a3aa4cdf848dad9c187e27fd843c532d777f..cf1cd7632f58bca4e16d3efa2089e435
              self.apply_range(first, last, out)?;
          }
 diff --git a/crates/hyper-raft/src/node.rs b/crates/hyper-raft/src/node.rs
-index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc41998613b4c8f6e 100644
+index 8f1c8f3..9cba031 100644
 --- a/crates/hyper-raft/src/node.rs
 +++ b/crates/hyper-raft/src/node.rs
 @@ -139,6 +139,8 @@ pub struct LightReady {
@@ -75,7 +75,7 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
      pub fn held_messages(&self) -> &[Message] {
          &self.held
      }
-@@ -450,9 +463,6 @@ pub struct RawNode<S> {
+@@ -452,9 +465,6 @@ pub struct RawNode<S> {
      /// The `Ready`s whose writes are out, oldest first; at most
      /// [`crate::Limits::readies_in_flight`].
      issued: VecDeque<Given>,
@@ -85,7 +85,7 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
      /// What was given to apply reaches this index.
      commit_since: u64,
      /// The owner holds what it was given to apply and is given no more
-@@ -484,7 +494,8 @@ impl<S> RawNode<S> {
+@@ -486,7 +496,8 @@ impl<S> RawNode<S> {
  impl<S: Storage> RawNode<S> {
      /// The member `config` names, opened on what `store` holds.
      pub fn new(config: &Config, store: S) -> Result<Self> {
@@ -95,7 +95,7 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
          let mut issued = VecDeque::new();
          // Reserved once: a write issued never grows the queue.
          issued
-@@ -493,7 +504,6 @@ impl<S: Storage> RawNode<S> {
+@@ -495,7 +506,6 @@ impl<S: Storage> RawNode<S> {
          Ok(Self {
              previous_soft: raft.soft_state(),
              previous_hard: raft.hard_state(),
@@ -103,7 +103,34 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
              released: raft.classic,
              raft,
              number: 0,
-@@ -906,6 +916,7 @@ impl<S: Storage> RawNode<S> {
+@@ -576,14 +586,25 @@ impl<S: Storage> RawNode<S> {
+         let limits = &self.raft.config.limits;
+         let (most, keep) = (limits.pending_messages, limits.readies_in_flight);
+         self.raft.msgs.salvage_entry_bufs(&mut emptied, bounds);
++        let spare_cap = crate::raft::Outgoing::SMALLEST
++            .saturating_mul(2)
++            .min(most);
+         if self.raft.config.fates.is_some()
+             && self.raft.held_commit.spare.capacity() == 0
+             && emptied.capacity() > 0
+-            && emptied.capacity() <= crate::raft::Outgoing::SMALLEST.min(most)
++            && emptied.capacity() <= spare_cap
+         {
+             self.raft.held_commit.spare = emptied;
+             return;
+         }
++        if self.raft.config.answer_beats_now
++            && self.raft.beat_spare.capacity() == 0
++            && emptied.capacity() > 0
++            && emptied.capacity() <= spare_cap
++        {
++            self.raft.beat_spare = emptied;
++            return;
++        }
+         self.raft.msgs.recycle_emptied(emptied, most, keep);
+     }
+     /// The owner holds what it was given to apply and takes no more until
+@@ -1014,6 +1035,7 @@ impl<S: Storage> RawNode<S> {
              committed_entries,
              committed_range: None,
              messages: self.messages(release),
@@ -111,7 +138,7 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
          })
      }
      /// As [`RawNode::light`] while the owner holds what it was given to
-@@ -939,6 +950,7 @@ impl<S: Storage> RawNode<S> {
+@@ -1047,6 +1069,7 @@ impl<S: Storage> RawNode<S> {
              committed_entries: Vec::new(),
              committed_range,
              messages: self.messages(release),
@@ -119,7 +146,7 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
          })
      }
      fn messages(&mut self, release: bool) -> Vec<Message> {
-@@ -964,7 +976,7 @@ impl<S: Storage> RawNode<S> {
+@@ -1072,7 +1095,7 @@ impl<S: Storage> RawNode<S> {
      /// Whether the term and vote the member holds are durable.
      #[inline]
      fn vote_durable(&self) -> bool {
@@ -128,16 +155,29 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
      }
      /// Whether what a notice of durability made may be sent at once (I1,
      /// I2): a leader's while its term and vote are durable; any member's
-@@ -995,7 +1007,7 @@ impl<S: Storage> RawNode<S> {
+@@ -1103,14 +1126,16 @@ impl<S: Storage> RawNode<S> {
      /// follower's held answer when it takes the entries. What is left leaves with the next
      /// `Ready`, as before.
      pub fn messages_now(&mut self) -> Vec<Message> {
 -        let mut messages = self.raft.take_held_answers();
 +        let mut messages = self.raft.take_answers_now();
          if self.releases_now() && !self.raft.msgs.is_empty() {
-             let queued = self.raft.msgs.take();
+-            let mut queued = self.raft.msgs.take();
              if messages.is_empty() {
-@@ -1011,18 +1023,26 @@ impl<S: Storage> RawNode<S> {
+-                return queued;
++                return self.raft.msgs.take();
++            }
++            if messages.try_reserve(self.raft.msgs.len()).is_ok() {
++                let mut queued = self.raft.msgs.take();
++                messages.append(&mut queued);
++                self.recycle_messages(queued);
+             }
+-            messages.append(&mut queued);
+-            self.recycle_messages(queued);
+         }
+         messages
+     }
+@@ -1120,18 +1145,35 @@ impl<S: Storage> RawNode<S> {
      /// [`RawNode::messages_now`]. A leader whose writes fill its pipeline then applies what it
      /// commits when it commits, not when a write of its own frees a place for the next `Ready`.
      /// `in_place` as [`RawNode::ready_in_place`]. Refused while a `Ready` is taken and not issued.
@@ -159,15 +199,24 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
 -        let held = self.raft.take_held_answers();
 -        if !held.is_empty() {
 -            light.messages.extend(held);
-+        let now = self.raft.take_answers_now();
-+        if !now.is_empty() {
-+            light.messages.extend(now);
++        if self.raft.has_answers_now() {
++            if light.messages.is_empty() {
++                light.messages = self.raft.take_answers_now();
++            } else if light
++                .messages
++                .try_reserve(self.raft.answers_now_len())
++                .is_ok()
++            {
++                let mut now = self.raft.take_answers_now();
++                light.messages.append(&mut now);
++                self.recycle_messages(now);
++            }
          }
 +        light.read_states = std::mem::take(&mut self.raft.read_states);
          self.hold_released(&mut light);
          let hard = self.raft.hard_state();
          if hard.commit > self.previous_hard.commit {
-@@ -1036,7 +1056,7 @@ impl<S: Storage> RawNode<S> {
+@@ -1145,7 +1187,7 @@ impl<S: Storage> RawNode<S> {
          let raft = &self.raft;
          let unstable = raft.log().unstable();
          !raft.msgs.is_empty()
@@ -176,16 +225,16 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
              || raft.reads_unasked()
              || raft.soft_state() != self.previous_soft
              || raft.hard_state() != self.previous_hard
-@@ -1178,7 +1198,7 @@ impl<S: Storage> RawNode<S> {
+@@ -1287,7 +1329,7 @@ impl<S: Storage> RawNode<S> {
          // Taken, and not emptied: what the member holds when it rests is
          // what it held before.
          ready.read_states = std::mem::take(&mut self.raft.read_states);
 -        ready.held = self.raft.take_held_answers();
 +        ready.held = self.raft.take_answers_now();
          ready.displaced = self.raft.take_displaced();
-         if !ready.proposals.is_empty() || new_entries {
+         if new_proposals || new_entries {
              ready.must_sync = true;
-@@ -1354,12 +1374,7 @@ impl<S: Storage> RawNode<S> {
+@@ -1474,12 +1516,7 @@ impl<S: Storage> RawNode<S> {
          let keeps = keep.is_some();
          let mut kept = Kept::default();
          let mut in_place = false;
@@ -199,7 +248,7 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
          let term = raft.term();
          for given in issued
              .iter_mut()
-@@ -1368,7 +1383,7 @@ impl<S: Storage> RawNode<S> {
+@@ -1488,7 +1525,7 @@ impl<S: Storage> RawNode<S> {
              given.stable = stabilize(
                  &mut raft.log,
                  term,
@@ -208,7 +257,7 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
                  &given.mark,
                  &mut kept,
                  keeps,
-@@ -1393,7 +1408,7 @@ impl<S: Storage> RawNode<S> {
+@@ -1517,7 +1554,7 @@ impl<S: Storage> RawNode<S> {
          self.raft.settle_priority();
          // A candidate's vote for itself counts once it is durable, after what
          // the writes held is: the entries a leader it makes appends are not.
@@ -217,7 +266,7 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
          self.raft.on_vote_durable(term, vote)?;
          // The promise those writes stated is durable (R-8).
          self.raft.held_durable(number)?;
-@@ -1480,7 +1495,7 @@ impl<S: Storage> RawNode<S> {
+@@ -1614,7 +1651,7 @@ impl<S: Storage> RawNode<S> {
          }
          if let Some(hard) = ready.hard_state {
              self.previous_hard = hard;
@@ -226,7 +275,7 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
              self.raft.commit_durable(hard.commit);
          }
          let mut kept = Kept::default();
-@@ -1517,7 +1532,7 @@ impl<S: Storage> RawNode<S> {
+@@ -1655,7 +1692,7 @@ impl<S: Storage> RawNode<S> {
          self.raft.settle_priority();
          // A candidate's vote for itself counts once it is durable, after what
          // the write held is: the entries a leader it makes appends are not.
@@ -236,10 +285,10 @@ index 09531327a615b9f364d6ff124b694965ad9bf3af..eac5d8e12d66bb7186cbe31dc4199861
          self.raft.held_durable(taken.number)?;
          // Nothing is out and nothing is left to write: what follows leaves
 diff --git a/crates/hyper-raft/src/raft.rs b/crates/hyper-raft/src/raft.rs
-index 82d87cb080c6ff5f624cf667aef7f4f155c5feee..e4907c1f420ce99a5243657f38f4f9cf5425b189 100644
+index ba08370..bb74867 100644
 --- a/crates/hyper-raft/src/raft.rs
 +++ b/crates/hyper-raft/src/raft.rs
-@@ -288,6 +288,14 @@ pub struct Config {
+@@ -307,6 +307,14 @@ pub struct Config {
      /// What a member says when it answers a heartbeat, and what its leader
      /// makes of a full window.
      pub heartbeat_answers: HeartbeatAnswers,
@@ -254,7 +303,7 @@ index 82d87cb080c6ff5f624cf667aef7f4f155c5feee..e4907c1f420ce99a5243657f38f4f9cf
      /// What a member does with a leader's entries that arrive ahead of a
      /// hole in its log.
      pub ahead: Ahead,
-@@ -384,6 +392,7 @@ impl Config {
+@@ -406,6 +414,7 @@ impl Config {
              raft_rs_precedence: false,
              read_rounds: ReadRounds::Shared,
              heartbeat_answers: HeartbeatAnswers::Position,
@@ -262,7 +311,7 @@ index 82d87cb080c6ff5f624cf667aef7f4f155c5feee..e4907c1f420ce99a5243657f38f4f9cf
              ahead: Ahead::Kept,
              fast: false,
              skip_bcast_commit: false,
-@@ -784,6 +793,13 @@ pub struct Raft<S> {
+@@ -826,6 +835,16 @@ pub struct Raft<S> {
      /// with. Its answers state no more when they leave
      /// (`RawNode::durable_commit`).
      pub(crate) durable_commit: u64,
@@ -273,19 +322,76 @@ index 82d87cb080c6ff5f624cf667aef7f4f155c5feee..e4907c1f420ce99a5243657f38f4f9cf
 +    /// Heartbeats' answers that wait for no write ([`Raft::answer_beat_now`]): they leave at once,
 +    /// beside the held answers.
 +    beat_answers: Vec<Message>,
++    /// Single spare vector reused for `beat_answers` across steady-state answers, cleared on
++    /// [`Raft::trim`].
++    pub(crate) beat_spare: Vec<Message>,
      /// What this member's durable log may lack of what it acknowledged ([`Lost`]).
      lost: Option<Lost>,
      /// Commits on entries held in memory (core step R-8): what a member keeps for them, behind a
-@@ -1450,6 +1466,8 @@ impl<S: Storage> Raft<S> {
+@@ -1567,6 +1586,11 @@ impl<S: Storage> Raft<S> {
              priority: config.priority,
              priority_in_force: 0,
              durable_commit: 0,
++            // Bare `Raft::new` starts conservative until `RawNode::new` seeds it from persisted
++            // `HardState` (or `stabilize` / `advance_through` confirms a write).
 +            durable_vote: (0, 0),
 +            beat_answers: Vec::new(),
++            beat_spare: Vec::new(),
              lost: config.lost,
              held_commit: Box::default(),
              conf_before: Configuration::default(),
-@@ -4646,6 +4664,9 @@ impl<S: Storage> Raft<S> {
+@@ -1710,6 +1734,8 @@ impl<S: Storage> Raft<S> {
+         self.log.trim();
+         self.msgs.trim();
+         self.held_commit.trim();
++        self.beat_spare = Vec::new();
++        self.beat_answers.shrink_to_fit();
+         self.held.trim();
+         self.votes.trim();
+         self.decided.trim();
+@@ -2134,9 +2160,17 @@ impl<S: Storage> Raft<S> {
+         let reads = self.read_states.iter().fold(reads, |bytes, read| {
+             bytes.saturating_add(read.request_ctx.capacity())
+         });
++        let beat_answers = self.beat_answers.iter().fold(
++            self.beat_answers
++                .capacity()
++                .saturating_add(self.beat_spare.capacity())
++                .saturating_mul(std::mem::size_of::<Message>()),
++            |bytes, msg| bytes.saturating_add(msg.context.capacity()),
++        );
+         std::mem::size_of::<Self>()
+             .saturating_add(messages)
+             .saturating_add(reads)
++            .saturating_add(beat_answers)
+             .saturating_add(self.read_only.resident_bytes())
+             .saturating_add(self.held.resident_bytes())
+             .saturating_add(self.early.resident_bytes())
+@@ -2433,9 +2467,10 @@ impl<S: Storage> Raft<S> {
+             self.term = term;
+             self.vote = 0;
+         }
+-        // Held answers to an earlier leader are no one's to take, and what its log matches of the
+-        // leader's is this term's.
++        // Held answers and early heartbeat answers to an earlier leader are no one's to take, and
++        // what its log matches of the leader's is this term's.
+         self.held_commit.out.clear();
++        self.beat_answers.clear();
+         self.held_commit.through = 0;
+         self.leader_id = 0;
+         self.term_start = 0;
+@@ -3602,7 +3637,9 @@ impl<S: Storage> Raft<S> {
+ 
+     /// What arrived, or what the member asks of itself.
+     pub fn step(&mut self, message: Message) -> Result<()> {
+-        if self.msgs.len() >= self.config.limits.pending_messages {
++        if self.msgs.len().saturating_add(self.beat_answers.len())
++            >= self.config.limits.pending_messages
++        {
+             return Err(Error::Capacity("messages that wait to be taken"));
+         }
+         // Before the fast track's too: a fast vote of a later term deposes a leader as any
+@@ -4836,6 +4873,9 @@ impl<S: Storage> Raft<S> {
          }
          let mut answer = proto::message(message.from, MessageType::MsgHeartbeatResponse);
          answer.context = std::mem::take(&mut message.context);
@@ -295,7 +401,7 @@ index 82d87cb080c6ff5f624cf667aef7f4f155c5feee..e4907c1f420ce99a5243657f38f4f9cf
          answer.commit = self.log.committed();
          if self.config.heartbeat_answers == HeartbeatAnswers::Position {
              // How far this log goes. It is sent once what the log holds is
-@@ -4655,6 +4676,41 @@ impl<S: Storage> Raft<S> {
+@@ -4845,6 +4885,46 @@ impl<S: Storage> Raft<S> {
          }
          self.send(answer)
      }
@@ -313,6 +419,11 @@ index 82d87cb080c6ff5f624cf667aef7f4f155c5feee..e4907c1f420ce99a5243657f38f4f9cf
 +    /// out held its leader's read round, and with it the read barrier of the leader's next write,
 +    /// behind that write's flush (Amphora's lane V2, AC-T1.8.3).
 +    fn answer_beat_now(&mut self, mut answer: Message) -> Result<()> {
++        if self.msgs.len().saturating_add(self.beat_answers.len())
++            >= self.config.limits.pending_messages
++        {
++            return Err(Error::Capacity("messages that wait to be taken"));
++        }
 +        answer.from = self.id;
 +        answer.term = self.term;
 +        // As `Raft::send` states it on every answer: marked through a promise of its term, the
@@ -337,35 +448,78 @@ index 82d87cb080c6ff5f624cf667aef7f4f155c5feee..e4907c1f420ce99a5243657f38f4f9cf
      fn handle_snapshot(&mut self, mut message: Message) -> Result<()> {
          let snapshot = message
              .snapshot
-@@ -5422,13 +5478,20 @@ impl<S: Storage> Raft<S> {
-                 .iter()
-                 .all(|(_, promise, _)| promise.term == 0)
+@@ -4898,8 +4978,10 @@ impl<S: Storage> Raft<S> {
+         }
+         self.log.restore(snapshot)?;
+         // What was kept ahead of the old log's end follows a log no longer
+-        // held.
++        // held, and any early heartbeat answer queued before the restore named
++        // the pre-restore durable end.
+         self.early.clear();
++        self.beat_answers.clear();
+         let last = self.log.last_index()?;
+         self.tracker = Tracker::new(
+             configuration,
+@@ -5623,6 +5705,57 @@ impl<S: Storage> Raft<S> {
+     pub(crate) fn has_held_answers(&self) -> bool {
+         !self.held_commit.out.is_empty()
      }
--    /// The held answers waiting to be taken, to send at once (R-8).
--    pub(crate) fn take_held_answers(&mut self) -> Vec<Message> {
--        std::mem::take(&mut self.held_commit.out)
++    /// Takes the early heartbeat answers waiting to be sent, reusing `beat_spare` across
++    /// steady-state answers.
++    pub(crate) fn take_beat_answers(&mut self) -> Vec<Message> {
++        if self.beat_answers.is_empty() {
++            return Vec::new();
++        }
++        let spare = std::mem::take(&mut self.beat_spare);
++        std::mem::replace(&mut self.beat_answers, spare)
++    }
++    /// Retains `emptied` as `beat_spare` when none is held and its capacity fits within the
++    /// bounded steady-state cap.
++    pub(crate) fn recycle_beat_spare(&mut self, mut emptied: Vec<Message>) {
++        emptied.clear();
++        let cap = self
++            .config
++            .limits
++            .pending_messages
++            .min(Outgoing::SMALLEST.saturating_mul(2));
++        if self.beat_spare.capacity() == 0 && emptied.capacity() > 0 && emptied.capacity() <= cap {
++            self.beat_spare = emptied;
++        }
++    }
++    /// How many answers waiting to leave at once are queued.
++    pub(crate) fn answers_now_len(&self) -> usize {
++        self.held_commit
++            .out
++            .len()
++            .saturating_add(self.beat_answers.len())
++    }
 +    /// The answers waiting to be taken that leave at once, whatever the writes out: the held
 +    /// answers (R-8), then the heartbeats' answered on a durable term and vote
 +    /// ([`Raft::answer_beat_now`]).
 +    pub(crate) fn take_answers_now(&mut self) -> Vec<Message> {
-+        let mut answers = std::mem::take(&mut self.held_commit.out);
-+        if answers.is_empty() {
-+            return std::mem::take(&mut self.beat_answers);
++        let mut answers = self.take_held_answers();
++        if self.beat_answers.is_empty() {
++            return answers;
 +        }
-+        answers.append(&mut self.beat_answers);
++        if answers.is_empty() {
++            return self.take_beat_answers();
++        }
++        if answers.try_reserve(self.beat_answers.len()).is_ok() {
++            let mut beats = self.take_beat_answers();
++            answers.append(&mut beats);
++            self.recycle_beat_spare(beats);
++        }
 +        answers
-     }
--    /// Whether held answers wait to be taken.
--    pub(crate) fn has_held_answers(&self) -> bool {
--        !self.held_commit.out.is_empty()
++    }
 +    /// Whether answers that leave at once wait to be taken.
 +    pub(crate) fn has_answers_now(&self) -> bool {
-+        !self.held_commit.out.is_empty() || !self.beat_answers.is_empty()
-     }
- }
- 
++        self.has_held_answers() || !self.beat_answers.is_empty()
++    }
+     /// Feeds the monotonic clock `now_ns` (nanoseconds) for opt-in `LeaseRead`.
+     /// No-op when `Config::lease_read` is `None`. If `now_ns` regresses below a previously
+     /// observed reading, all leader lease state is immediately revoked until the clock catches up.
 diff --git a/crates/hyper-raft/src/tests.rs b/crates/hyper-raft/src/tests.rs
-index f68d4801558550b2a840c791b17ad47f859b6588..b0e48ff8a8a71d1bc5a91a7d9acba33f7617ece9 100644
+index c768161..4711e57 100644
 --- a/crates/hyper-raft/src/tests.rs
 +++ b/crates/hyper-raft/src/tests.rs
 @@ -47,6 +47,7 @@ fn drain(node: &mut RawNode<Memory>) -> Vec<Message> {
@@ -376,7 +530,7 @@ index f68d4801558550b2a840c791b17ad47f859b6588..b0e48ff8a8a71d1bc5a91a7d9acba33f
          messages.extend(ready.take_messages());
          messages.extend(ready.take_persisted_messages());
          let mut applied = ready.committed_entries().last().map(|entry| entry.index);
-@@ -1461,6 +1462,77 @@ fn a_followers_answer_waits_for_the_write_that_holds_what_it_says() {
+@@ -1461,6 +1462,259 @@ fn a_followers_answer_waits_for_the_write_that_holds_what_it_says() {
      assert_eq!(light.messages()[0].index, 5);
  }
  
@@ -451,10 +605,192 @@ index f68d4801558550b2a840c791b17ad47f859b6588..b0e48ff8a8a71d1bc5a91a7d9acba33f
 +    assert_eq!((said[0].index, said[0].log_term), (0, 0));
 +}
 +
++/// Early heartbeat answers (`beat_answers`) share `Limits::pending_messages` with `msgs`, so
++/// repeated heartbeats without draining cannot bypass the pending-message bound.
++#[test]
++fn early_heartbeat_answers_respect_pending_messages_capacity() {
++    let mut cfg = with_depth(2, 2);
++    cfg.answer_beats_now = true;
++    cfg.limits.pending_messages = 3;
++    let mut node = follower_with(cfg);
++    assert!(node.raft.vote_durable());
++
++    let mut beat = answer(MessageType::MsgHeartbeat, 1, 2, 1);
++    beat.commit = 2;
++    for round in 0..3 {
++        beat.context = vec![round];
++        node.step(beat.clone()).unwrap();
++    }
++    assert_eq!(node.raft.answers_now_len(), 3);
++    assert_eq!(
++        node.step(beat.clone()),
++        Err(Error::Capacity("messages that wait to be taken"))
++    );
++
++    // Draining answers frees capacity; queued `msgs` also count toward the combined bound.
++    let drained = node.messages_now();
++    assert_eq!(drained.len(), 3);
++    node.recycle_messages(drained);
++
++    // Queue 2 normal messages into `msgs` (from an election vote request or append with
++    // unpersisted vote — step a higher-term vote request? No, a vote request goes to `msgs`).
++    let mut append = answer(MessageType::MsgAppend, 1, 2, 1);
++    append.index = 3;
++    append.log_term = 1;
++    append.commit = 2;
++    append.entries = vec![entry(4, 1)];
++    node.step(append.clone()).unwrap();
++    append.index = 4;
++    append.entries = vec![entry(5, 1)];
++    node.step(append).unwrap();
++    assert_eq!(node.raft.messages().len(), 2);
++
++    // One early heartbeat fits (2 + 1 == 3); the second exceeds the combined bound.
++    node.step(beat.clone()).unwrap();
++    assert_eq!(
++        node.step(beat),
++        Err(Error::Capacity("messages that wait to be taken"))
++    );
++}
++
++/// Stale early heartbeat answers queued for a prior term or pre-snapshot log are cleared on
++/// `Raft::reset` and `Raft::restore`.
++#[test]
++fn stale_early_heartbeat_answers_are_cleared_on_reset_and_restore() {
++    let mut node = follower_with(Config {
++        answer_beats_now: true,
++        ..with_depth(2, 2)
++    });
++    let mut beat = answer(MessageType::MsgHeartbeat, 1, 2, 1);
++    beat.commit = 2;
++    node.step(beat).unwrap();
++    assert!(node.raft.has_answers_now());
++
++    // Advancing to term 2 triggers `reset(2)` before handling the new-term heartbeat; because the
++    // new term's vote is not yet durable, term 2's heartbeat queues into `msgs` and `beat_answers`
++    // must contain nothing stale from term 1.
++    let mut higher = answer(MessageType::MsgHeartbeat, 1, 2, 2);
++    higher.commit = 2;
++    node.step(higher).unwrap();
++    assert!(!node.raft.has_answers_now());
++    assert!(node.messages_now().is_empty());
++
++    // Snapshot restore replacing the log clears any queued pre-snapshot early heartbeat answers.
++    let mut snap_node = follower_with(Config {
++        answer_beats_now: true,
++        ..with_depth(2, 2)
++    });
++    let mut beat = answer(MessageType::MsgHeartbeat, 1, 2, 1);
++    beat.commit = 2;
++    snap_node.step(beat).unwrap();
++    assert!(snap_node.raft.has_answers_now());
++    assert!(snap_node
++        .raft
++        .restore(snapshot(7, 1, &[1, 2, 3]))
++        .unwrap());
++    assert!(!snap_node.raft.has_answers_now());
++    assert!(snap_node.messages_now().is_empty());
++}
++
++/// Early heartbeat answers reuse `beat_spare` across steady-state drains, combine fallibly with
++/// `held_commit` answers and `light_now` queued messages, and trim back to zero on `Raft::trim`.
++#[test]
++fn early_heartbeat_answers_reuse_beat_spare_and_preserve_held_spare() {
++    let mut cfg = with_depth(2, 2);
++    cfg.answer_beats_now = true;
++    cfg.fates = Some(crate::Fates {
++        of: vec![(1, 1), (2, 2), (3, 3)],
++        spanning: 2,
++    });
++    let mut follower = follower_with(cfg);
++    // Step/persist a first append so `held_commit.ahead` advances above 0, then a second write
++    // so a future-reaching durable promise is persisted in `held_commit.durable`.
++    let persist_step = |node: &mut RawNode<Memory>, prev_idx: u64, next_idx: u64| {
++        let mut append = answer(MessageType::MsgAppend, 1, 2, 1);
++        append.index = prev_idx;
++        append.log_term = 1;
++        append.commit = 2;
++        append.entries = vec![entry(next_idx, 1)];
++        node.step(append).unwrap();
++        let ready = node.ready().unwrap();
++        node.store_mut().append(ready.entries());
++        if let Some(hard) = ready.hard_state() {
++            node.store_mut().hard_state = *hard;
++        }
++        node.advance_append(ready).unwrap();
++    };
++    persist_step(&mut follower, 3, 4);
++    persist_step(&mut follower, 4, 5);
++
++    // Warm `held_commit.spare` via a genuine held answer + `messages_now` + `recycle_messages`.
++    let mut append3 = answer(MessageType::MsgAppend, 1, 2, 1);
++    append3.index = 5;
++    append3.log_term = 1;
++    append3.commit = 2;
++    append3.entries = vec![entry(6, 1)];
++    follower.step(append3).unwrap();
++    let held1 = follower.messages_now();
++    assert_eq!(held1.len(), 1);
++    assert!(held1[0].held);
++    let held_cap = held1.capacity();
++    follower.recycle_messages(held1);
++    assert!(follower.raft.held_commit.spare.capacity() >= held_cap);
++
++    // Warm `beat_spare` via `messages_now` + `recycle_messages` while `held_commit.spare` is kept.
++    let mut beat = answer(MessageType::MsgHeartbeat, 1, 2, 1);
++    beat.commit = 2;
++    follower.step(beat.clone()).unwrap();
++    let beats1 = follower.messages_now();
++    assert_eq!(beats1.len(), 1);
++    assert_eq!(beats1[0].msg_type, MessageType::MsgHeartbeatResponse);
++    let beat_cap = beats1.capacity();
++    follower.recycle_messages(beats1);
++    assert!(follower.raft.beat_spare.capacity() >= beat_cap);
++
++    // Persist entry 6 so `held_commit.durable` advances again (covering entry 7 via doubled
++    // `ahead`), then combine a held answer + an early heartbeat answer in one `messages_now`.
++    let ready3 = follower.ready().unwrap();
++    follower.store_mut().append(ready3.entries());
++    if let Some(hard) = ready3.hard_state() {
++        follower.store_mut().hard_state = *hard;
++    }
++    follower.advance_append(ready3).unwrap();
++
++    let mut append4 = answer(MessageType::MsgAppend, 1, 2, 1);
++    append4.index = 6;
++    append4.log_term = 1;
++    append4.commit = 2;
++    append4.entries = vec![entry(7, 1)];
++    follower.step(append4).unwrap();
++    follower.step(beat.clone()).unwrap();
++    let combined = follower.messages_now();
++    assert_eq!(combined.len(), 2);
++    assert!(combined[0].held);
++    assert_eq!(combined[1].msg_type, MessageType::MsgHeartbeatResponse);
++    assert_eq!(combined.capacity(), held_cap);
++    assert!(follower.raft.beat_spare.capacity() >= beat_cap);
++    follower.recycle_messages(combined);
++    assert!(follower.raft.held_commit.spare.capacity() >= held_cap);
++
++    // Next heartbeat-only drain receives the exact warm `beat_cap` from `beat_spare`.
++    follower.step(beat).unwrap();
++    let beats2 = follower.messages_now();
++    assert_eq!(beats2.len(), 1);
++    assert_eq!(beats2.capacity(), beat_cap);
++    follower.recycle_messages(beats2);
++
++    // `trim` reclaims both spare capacities and `resident_bytes` decreases accordingly.
++    let before_trim = follower.raft.resident_bytes();
++    follower.raft.trim();
++    assert_eq!(follower.raft.beat_spare.capacity(), 0);
++    assert_eq!(follower.raft.held_commit.spare.capacity(), 0);
++    assert!(follower.raft.resident_bytes() < before_trim);
++}
++
  /// Election Safety across a crash: a candidate counts its vote for itself only once the hard state
  /// naming it is durable, so a sole voter leads only from then. Counted at once, the sole voter led on
  /// a vote it could lose: hyper-durable's simulation, seed 206 of its first shape, had member 3 elected
-@@ -2673,6 +2745,7 @@ fn drain_applying(node: &mut RawNode<Memory>) -> Vec<Message> {
+@@ -2673,6 +2927,7 @@ fn drain_applying(node: &mut RawNode<Memory>) -> Vec<Message> {
              let hard = *hard;
              node.store_mut().hard_state = hard;
          }
@@ -463,7 +799,7 @@ index f68d4801558550b2a840c791b17ad47f859b6588..b0e48ff8a8a71d1bc5a91a7d9acba33f
          messages.extend(ready.take_persisted_messages());
          let mut committed = ready.take_committed_entries();
 diff --git a/crates/hyper-raft/tests/support/lagged.rs b/crates/hyper-raft/tests/support/lagged.rs
-index 2a9eea5568eb4133a92db8d400166baff73dc2be..f165a03b5ce19eee2265d5c5eea287f820d157b3 100644
+index fbd093e..9cde8b1 100644
 --- a/crates/hyper-raft/tests/support/lagged.rs
 +++ b/crates/hyper-raft/tests/support/lagged.rs
 @@ -199,6 +199,19 @@ fn check_message(disk: &Disk, message: &Message, member: u64) -> bool {
@@ -514,7 +850,7 @@ index 2a9eea5568eb4133a92db8d400166baff73dc2be..f165a03b5ce19eee2265d5c5eea287f8
          self.apply(committed);
          self.node
              .raw
-@@ -619,8 +638,14 @@ impl Lagged {
+@@ -627,8 +646,14 @@ impl Lagged {
  impl Replica for Lagged {
      const LAGGED: bool = true;
      fn open(id: u64, store: Store, settings: &Settings, seed: u64, members: usize) -> Self {
@@ -531,7 +867,7 @@ index 2a9eea5568eb4133a92db8d400166baff73dc2be..f165a03b5ce19eee2265d5c5eea287f8
              writes: Writes::new(settings.depth),
              output: Output::default(),
 diff --git a/crates/hyper-raft/tests/support/mod.rs b/crates/hyper-raft/tests/support/mod.rs
-index 9f8224553527c8e8c7342479ad507e31d442b7b4..8bfcb660c3e37daedbb6e72086700f91c6d51174 100644
+index 98043f6..e64c4bb 100644
 --- a/crates/hyper-raft/tests/support/mod.rs
 +++ b/crates/hyper-raft/tests/support/mod.rs
 @@ -656,6 +656,9 @@ pub struct Settings {

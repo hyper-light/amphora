@@ -857,22 +857,93 @@ pub(crate) fn frees(update: &Update, marks: Marks) -> bool {
         && update.entries.as_ref().is_none_or(|e| e.entries.is_empty())
 }
 
-/// Whether `s` may be written as the group stands, and whether it makes a new group.
-pub(crate) fn validate<F>(
+/// Per-group validation state carried across updates coalesced into one frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GroupOverlay {
+    /// Current start after all admitted updates for this group in the frame.
+    pub(crate) start: format::Start,
+    /// Last entry index (or `start.index` when empty) after prior updates in the frame.
+    pub(crate) last: u64,
+    /// Last entry index still backed by `state.groups` (strictly below `frame_entries_first`).
+    pub(crate) base_last: u64,
+    /// First entry index laid out in the current frame for this group, if any.
+    pub(crate) frame_entries_first: Option<u64>,
+    /// Retained entry count across `state.groups` (trimmed) and this frame's updates.
+    pub(crate) count: u64,
+    /// Retained entry bytes across `state.groups` (trimmed) and this frame's updates.
+    pub(crate) bytes: u64,
+    /// True once a barrier (`remove`, `damaged`, `uncertain`, refusal, overflow, or
+    /// intra-frame compaction/truncation) forbids further updates for this group in this frame.
+    pub(crate) blocked: bool,
+}
+
+impl GroupOverlay {
+    /// Marker overlay used when a group's first submission in a frame was blocked/refused.
+    pub(crate) const fn blocked_empty() -> Self {
+        Self {
+            start: format::Start { index: 0, term: 0 },
+            last: 0,
+            base_last: 0,
+            frame_entries_first: None,
+            count: 0,
+            bytes: 0,
+            blocked: true,
+        }
+    }
+}
+
+/// Outcome of validating one submission for the current frame against prior frame overlay state.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Admitted {
+    /// Valid to coalesce (`remove`, `damaged`, `uncertain`, or touches frame entries -> break).
+    HoldForNextFrame,
+    /// Valid to encode in this frame; `new` is whether this claims a new group slot.
+    Accept { new: bool, next: GroupOverlay },
+}
+
+/// Validates `s` for admission into the current frame, incrementally against `overlay` when
+/// earlier updates for the same group already entered the frame.
+pub(crate) fn validate_in_frame<F>(
     state: &State,
     config: &Config,
     s: &Submission<F>,
+    overlay: Option<&GroupOverlay>,
     new_groups: usize,
-) -> Result<bool, LogError> {
+) -> Result<Admitted, LogError> {
+    let group = s.group;
+    if let Some(early) = validate_special(state, config, s, overlay, new_groups)? {
+        return Ok(early);
+    }
+    let (new, current, mut next) = initial_overlay(state, config, group, overlay, new_groups)?;
+    if apply_overlay_start(current, group, &s.update, &mut next)? {
+        return Ok(Admitted::HoldForNextFrame);
+    }
+    if apply_overlay_entries(current, group, &s.update, &mut next)? {
+        return Ok(Admitted::HoldForNextFrame);
+    }
+    if next.count > config.group_entries || next.bytes > config.group_bytes {
+        return Err(LogError::Backlog(group));
+    }
+    if s.marks.uncertain.is_some() {
+        next.blocked = true;
+    }
+    Ok(Admitted::Accept { new, next })
+}
+
+fn validate_special<F>(
+    state: &State,
+    config: &Config,
+    s: &Submission<F>,
+    overlay: Option<&GroupOverlay>,
+    new_groups: usize,
+) -> Result<Option<Admitted>, LogError> {
     let (group, update) = (s.group, &s.update);
     let invalid = |reason| LogError::Invalid { group, reason };
-    // The fence recovery writes on a damaged group carries nothing else.
     if s.marks.damaged {
-        return if *update == Update::default() {
-            Ok(false)
-        } else {
-            Err(invalid("a damage mark carries nothing else"))
-        };
+        if *update != Update::default() {
+            return Err(invalid("a damage mark carries nothing else"));
+        }
+        return Ok(Some(barrier_or_accept(overlay.is_some(), false)));
     }
     // A damaged group takes nothing but its removal, which is how its replica leaves the
     // device to be rebuilt from its peers.
@@ -881,18 +952,70 @@ pub(crate) fn validate<F>(
             "the group's acknowledged records are damaged; it recovers from its peers",
         ));
     }
-    let current = state.groups.get(&group);
     if update.remove {
-        let alone = update.start.is_none()
-            && update.entries.is_none()
-            && update.hard_state.is_none()
-            && update.proposals.is_empty()
-            && update.released.is_none();
-        return if alone {
-            Ok(false)
-        } else {
-            Err(invalid("a removal carries nothing else"))
-        };
+        return validate_remove(state, config, s, overlay, new_groups).map(Some);
+    }
+    if overlay.is_some() && s.marks.uncertain.is_some() {
+        return Ok(Some(Admitted::HoldForNextFrame));
+    }
+    Ok(None)
+}
+
+fn validate_remove<F>(
+    state: &State,
+    config: &Config,
+    s: &Submission<F>,
+    overlay: Option<&GroupOverlay>,
+    new_groups: usize,
+) -> Result<Admitted, LogError> {
+    let group = s.group;
+    if !remove_alone(&s.update) {
+        return Err(LogError::Invalid {
+            group,
+            reason: "a removal carries nothing else",
+        });
+    }
+    let known = state.groups.contains_key(&group) || state.damaged.contains_key(&group);
+    if overlay.is_none() && !known {
+        // An unknown group's removal still emits a `format::Persisted` row into this frame's
+        // persist record, whose slot is bounded by `config.max_groups`.
+        let held = state.groups.len().saturating_add(state.damaged.len());
+        if held.saturating_add(new_groups) >= config.max_groups {
+            return Err(LogError::TooManyGroups(config.max_groups));
+        }
+    }
+    Ok(barrier_or_accept(overlay.is_some(), !known))
+}
+
+fn barrier_or_accept(has_prior: bool, new: bool) -> Admitted {
+    if has_prior {
+        Admitted::HoldForNextFrame
+    } else {
+        Admitted::Accept {
+            new,
+            next: GroupOverlay::blocked_empty(),
+        }
+    }
+}
+
+fn remove_alone(update: &Update) -> bool {
+    update.start.is_none()
+        && update.entries.is_none()
+        && update.hard_state.is_none()
+        && update.proposals.is_empty()
+        && update.released.is_none()
+}
+
+fn initial_overlay<'a>(
+    state: &'a State,
+    config: &Config,
+    group: u128,
+    overlay: Option<&GroupOverlay>,
+    new_groups: usize,
+) -> Result<(bool, Option<&'a Group>, GroupOverlay), LogError> {
+    let current = state.groups.get(&group);
+    if let Some(prev) = overlay {
+        return Ok((false, current, *prev));
     }
     let new = current.is_none();
     // A fenced group holds its place among the groups until it is removed.
@@ -902,54 +1025,106 @@ pub(crate) fn validate<F>(
     }
     let empty = Group::default();
     let g = current.unwrap_or(&empty);
-    let mut start = g.start;
-    let mut last = g.last().ok_or(invalid("an index past u64"))?;
-    let mut count = u64::try_from(g.entries.len()).unwrap_or(u64::MAX);
-    let mut bytes = g.bytes;
-    if let Some(s) = update.start {
-        if s.index < start.index {
-            return Err(invalid("the start moves back"));
-        }
-        for index in start.index.saturating_add(1)..=s.index.min(last) {
-            if let Some(slot) = g.slot(index) {
-                count = count.saturating_sub(1);
-                bytes = bytes.saturating_sub(u64::from(slot.len));
-            }
-        }
-        if s.index > last {
-            last = s.index;
-        }
-        start = s;
-    }
-    if let Some(e) = &update.entries {
-        if e.first <= start.index {
-            return Err(invalid("entries at or before the start"));
-        }
-        if e.first > last.saturating_add(1) {
-            return Err(invalid("entries past the last leave a gap"));
-        }
-        for index in e.first..=last {
-            if let Some(slot) = g.slot(index) {
-                count = count.saturating_sub(1);
-                bytes = bytes.saturating_sub(u64::from(slot.len));
-            }
-        }
-        let added = u64::try_from(e.entries.len()).unwrap_or(u64::MAX);
-        count = count.saturating_add(added);
-        bytes = e.entries.iter().fold(bytes, |sum, entry| {
-            sum.saturating_add(u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX))
+    let last = g.last().ok_or(LogError::Invalid {
+        group,
+        reason: "an index past u64",
+    })?;
+    let count = u64::try_from(g.entries.len()).unwrap_or(u64::MAX);
+    Ok((
+        new,
+        current,
+        GroupOverlay {
+            start: g.start,
+            last,
+            base_last: last,
+            frame_entries_first: None,
+            count,
+            bytes: g.bytes,
+            blocked: false,
+        },
+    ))
+}
+
+fn apply_overlay_start(
+    g: Option<&Group>,
+    group: u128,
+    update: &Update,
+    ov: &mut GroupOverlay,
+) -> Result<bool, LogError> {
+    let Some(s) = update.start else {
+        return Ok(false);
+    };
+    if s.index < ov.start.index {
+        return Err(LogError::Invalid {
+            group,
+            reason: "the start moves back",
         });
-        // The entries end at an index; a proposal may sit at or below it, for the log reaching
-        // a proposal ends nothing (`state::Replayed::reach`).
-        e.first
-            .checked_add(added)
-            .and_then(|end| end.checked_sub(1))
-            .ok_or(invalid("an index past u64"))?;
     }
-    if count > config.group_entries || bytes > config.group_bytes {
-        return Err(LogError::Backlog(group));
+    if ov.frame_entries_first.is_some_and(|ff| s.index >= ff) {
+        return Ok(true);
     }
-    Ok(new)
+    if let Some(g) = g {
+        for index in ov.start.index.saturating_add(1)..=s.index.min(ov.base_last) {
+            if let Some(slot) = g.slot(index) {
+                ov.count = ov.count.saturating_sub(1);
+                ov.bytes = ov.bytes.saturating_sub(u64::from(slot.len));
+            }
+        }
+    }
+    if s.index > ov.last {
+        ov.last = s.index;
+    }
+    ov.start = s;
+    Ok(false)
+}
+
+fn apply_overlay_entries(
+    g: Option<&Group>,
+    group: u128,
+    update: &Update,
+    ov: &mut GroupOverlay,
+) -> Result<bool, LogError> {
+    let invalid = |reason| LogError::Invalid { group, reason };
+    let Some(e) = &update.entries else {
+        return Ok(false);
+    };
+    if e.first <= ov.start.index {
+        return Err(invalid("entries at or before the start"));
+    }
+    if e.first > ov.last.saturating_add(1) {
+        return Err(invalid("entries past the last leave a gap"));
+    }
+    if ov.frame_entries_first.is_some() && e.first <= ov.last {
+        return Ok(true);
+    }
+    if let Some(g) = g {
+        for index in e.first..=ov.base_last {
+            if let Some(slot) = g.slot(index) {
+                ov.count = ov.count.saturating_sub(1);
+                ov.bytes = ov.bytes.saturating_sub(u64::from(slot.len));
+            }
+        }
+        ov.base_last = ov.base_last.min(e.first.saturating_sub(1));
+    }
+    let added = u64::try_from(e.entries.len()).unwrap_or(u64::MAX);
+    ov.count = ov.count.saturating_add(added);
+    ov.bytes = e.entries.iter().fold(ov.bytes, |sum, entry| {
+        sum.saturating_add(u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX))
+    });
+    let end = e
+        .first
+        .checked_add(added)
+        .and_then(|end| end.checked_sub(1))
+        .ok_or(invalid("an index past u64"))?;
+    ov.last = if added > 0 {
+        end
+    } else {
+        e.first.saturating_sub(1)
+    };
+    if added > 0 && ov.frame_entries_first.is_none() {
+        ov.frame_entries_first = Some(e.first);
+    }
+    Ok(false)
 }
 
 /// Bytes an update's records take in a payload.

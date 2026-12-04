@@ -17,7 +17,7 @@ mutants = []
 raft-rs-precedence = []
 
 [dependencies]
-crc32c.workspace = true
+crc-fast.workspace = true
 # The election law's draw (`election_delay`); a crate of this repository with no dependencies.
 hyper-timing = { path = "../hyper-timing" }
 thiserror.workspace = true

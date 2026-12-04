@@ -73,7 +73,7 @@ use crate::{
     NodeId,
     error::{Dropped, Error, Result},
     fast::{self, Votes, same},
-    log::{copy_entries_of, copy_entry},
+    log::{copy_entries_of, copy_entry, copy_entry_into},
     proto::{self, Entry, EntryType, Message},
     quorum,
     raft::{FastStats, LAST, Raft, StateRole},
@@ -130,6 +130,9 @@ impl<S: Storage> Raft<S> {
     /// A leader proposes as it always did: it is where the fast track
     /// leads.
     pub fn propose_fast(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<u64> {
+        if self.is_witness(self.id) {
+            return Err(Error::NotPromotable);
+        }
         if !self.config.fast {
             return Err(Error::Settings("the group has no fast track"));
         }
@@ -176,20 +179,15 @@ impl<S: Storage> Raft<S> {
         entry.index = index;
         entry.term = self.term;
         let mut voters = std::mem::take(&mut self.holders);
-        let sent = self.send_proposal(&entry, &mut voters);
+        let sent = self.send_proposal(entry, &mut voters);
         self.holders = voters;
         sent?;
         self.fast_stats.proposed = self.fast_stats.proposed.saturating_add(1);
         Ok(index)
     }
-    fn send_proposal(&mut self, entry: &Entry, voters: &mut Vec<NodeId>) -> Result<()> {
-        self.voters(voters)?;
-        // Everything that can refuse does before anything is sent.
-        let mut messages = Vec::new();
-        messages
-            .try_reserve_exact(voters.len())
-            .map_err(|_| Error::Capacity("a proposal"))?;
-        for voter in voters.iter().filter(|voter| **voter != self.id) {
+    fn queue_fast_proposals(&mut self, entry: &Entry, voters: &[NodeId]) -> Result<()> {
+        let self_id = self.id;
+        for voter in voters.iter().filter(|voter| **voter != self_id) {
             let mut message = Message {
                 msg_type: fast::FAST_PROPOSE,
                 to: *voter,
@@ -199,17 +197,28 @@ impl<S: Storage> Raft<S> {
                 .entries
                 .try_reserve_exact(1)
                 .map_err(|_| Error::Capacity("a proposal"))?;
-            message
-                .entries
-                .push(copy_entry(entry).map_err(|_| Error::Capacity("a proposal"))?);
-            messages.push(message);
-        }
-        if self.tracker.configuration().votes(self.id) {
-            let held = copy_entry(entry).map_err(|_| Error::Capacity("a proposal"))?;
-            self.held.hold(held, false, true)?;
-        }
-        for message in messages {
+            let copy = copy_entry_into(entry, Some(self.msgs.spare_bufs_mut()))
+                .map_err(|_| Error::Capacity("a proposal"))?;
+            message.entries.push(copy);
             self.send(message)?;
+        }
+        Ok(())
+    }
+    fn send_proposal(&mut self, entry: Entry, voters: &mut Vec<NodeId>) -> Result<()> {
+        self.voters(voters)?;
+        let own_votes = self.tracker.configuration().votes(self.id);
+        if own_votes {
+            self.held.can_hold(&entry)?;
+        }
+        let peers = voters.iter().filter(|voter| **voter != self.id).count();
+        self.msgs.reserve_slots(peers)?;
+        let checkpoint = self.msgs.checkpoint();
+        if let Err(err) = self.queue_fast_proposals(&entry, voters) {
+            self.msgs.rollback(checkpoint);
+            return Err(err);
+        }
+        if own_votes {
+            self.held.hold(entry, false, true)?;
         }
         Ok(())
     }
@@ -306,22 +315,50 @@ impl<S: Storage> Raft<S> {
         }
         Ok(())
     }
+    /// Storage holds the in-place proposals issued at or before `Ready` `number`: they may say so.
+    pub(crate) fn on_persist_proposals_for(&mut self, number: u64) -> Result<()> {
+        let mut indexes = std::mem::take(&mut self.holders);
+        let outcome = self.held.persist_through(number, &mut indexes);
+        let applied = outcome.and_then(|()| self.act_persisted_proposals(&indexes));
+        self.holders = indexes;
+        if applied? && self.maybe_commit()? {
+            self.bcast_append()?;
+        }
+        Ok(())
+    }
+    fn act_persisted_proposals(&mut self, indexes: &[u64]) -> Result<bool> {
+        let mut counted = false;
+        if self.state == StateRole::Leader {
+            let id = self.id;
+            let max_members = self.config.limits.members;
+            let Self {
+                held, log, decided, ..
+            } = self;
+            for &index in indexes {
+                if let Some(entry) = held.get(index) {
+                    counted |= holds_what_it_took_in(log, decided, id, max_members, entry)?;
+                }
+            }
+        } else if self.state == StateRole::Follower
+            && self.leader_id != 0
+            && self.voted_to == (self.term, self.leader_id)
+        {
+            for &index in indexes {
+                self.send_vote(index)?;
+            }
+        }
+        Ok(counted)
+    }
     /// A leader holds `entry` durably by itself: if it took that entry at its index and has not
     /// committed it, it counts itself among those that hold it. True when it does now.
     fn holds_what_it_took(&mut self, entry: &Entry) -> Result<bool> {
-        if entry.index <= self.log.committed() || !self.decided.knows(entry.index) {
-            return Ok(false);
-        }
-        let index = entry.index;
-        if !self
-            .log
-            .any_entry(index, index.saturating_add(1), |taken| same(taken, entry))?
-        {
-            return Ok(false);
-        }
-        self.decided
-            .holds(index, self.id, self.config.limits.members)?;
-        Ok(true)
+        holds_what_it_took_in(
+            &self.log,
+            &mut self.decided,
+            self.id,
+            self.config.limits.members,
+            entry,
+        )
     }
     /// A leader was heard from. One that was not yet told what this
     /// member holds is told.
@@ -468,6 +505,24 @@ impl<S: Storage> Raft<S> {
         }
         Ok(())
     }
+    fn can_take_entry(&self, index: u64, data_len: usize) -> Result<bool> {
+        if self.decided.knows(index) {
+            return Err(Error::Invariant("an index decided twice"));
+        }
+        if index > LAST {
+            return Err(Error::Capacity("the log's indexes"));
+        }
+        if self.decided.len() >= self.config.limits.unstable_entries {
+            return Err(Error::Capacity("indexes decided and not committed"));
+        }
+        if !self.can_admit_uncommitted(data_len) {
+            return Ok(false);
+        }
+        if !self.log.has_unstable_room() {
+            return Err(Error::Capacity("entries not yet durable"));
+        }
+        Ok(true)
+    }
     /// Takes for each next index of the log what is heard of for it.
     fn decide(&mut self) -> Result<()> {
         if self.state != StateRole::Leader || self.lead_transferee.is_some() {
@@ -480,24 +535,22 @@ impl<S: Storage> Raft<S> {
             if self.takes_through.is_some_and(|through| index > through) {
                 break;
             }
-            let Some((entry, holders)) = self.votes.most(index) else {
+            let Some((entry, _)) = self.votes.most(index) else {
                 break;
             };
-            let mut taken = copy_entry(entry)?;
+            if !self.can_take_entry(index, entry.data.len())? {
+                break;
+            }
+            let mut entries = Vec::new();
+            entries.try_reserve_exact(1).map_err(|_| Error::Memory)?;
+            let Some((mut taken, mut holders)) = self.votes.take_most(index) else {
+                break;
+            };
             taken.index = 0;
             taken.term = 0;
-            let mut holding = std::mem::take(&mut self.holders);
-            holding.clear();
-            let reserved = holding.try_reserve(holders.len());
-            // The leader holds what it took once its log is durable, and
-            // its progress says so.
-            holding.extend(holders.iter().filter(|holder| **holder != self.id));
-            let outcome = match reserved {
-                Err(_) => Err(Error::Memory),
-                Ok(()) => self.take(index, taken, &holding),
-            };
-            self.holders = holding;
-            if !outcome? {
+            holders.retain(|holder| *holder != self.id);
+            entries.push(taken);
+            if !self.take(index, entries, holders)? {
                 break;
             }
             took = true;
@@ -508,18 +561,12 @@ impl<S: Storage> Raft<S> {
         Ok(())
     }
     /// False when the leader may hold no more uncommitted.
-    fn take(&mut self, index: u64, entry: Entry, holders: &[NodeId]) -> Result<bool> {
-        if self.decided.knows(index) {
-            return Err(Error::Invariant("an index decided twice"));
-        }
-        let mut entries = Vec::new();
-        entries.try_reserve_exact(1).map_err(|_| Error::Memory)?;
-        entries.push(entry);
+    fn take(&mut self, index: u64, entries: Vec<Entry>, holders: Vec<NodeId>) -> Result<bool> {
         if !self.append_entry(entries)? {
             return Ok(false);
         }
         self.decided
-            .decide(index, holders, self.config.limits.unstable_entries)?;
+            .decide_owned(index, holders, self.config.limits.unstable_entries)?;
         self.votes.release(index);
         // What it held durably at the index before it took it, read where it is held.
         let Self { held, log, .. } = &*self;
@@ -734,4 +781,22 @@ impl<S: Storage> Raft<S> {
     pub(crate) fn unissued_proposals(&self, into: &mut Vec<Entry>) -> Result<()> {
         copy_entries_of(self.held.unissued(), into)
     }
+}
+
+fn holds_what_it_took_in<S: Storage>(
+    log: &crate::log::Log<S>,
+    decided: &mut fast::Decided,
+    id: NodeId,
+    max_members: usize,
+    entry: &Entry,
+) -> Result<bool> {
+    if entry.index <= log.committed() || !decided.knows(entry.index) {
+        return Ok(false);
+    }
+    let index = entry.index;
+    if !log.any_entry(index, index.saturating_add(1), |taken| same(taken, entry))? {
+        return Ok(false);
+    }
+    decided.holds(index, id, max_members)?;
+    Ok(true)
 }

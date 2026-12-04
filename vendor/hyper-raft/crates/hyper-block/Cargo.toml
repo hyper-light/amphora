@@ -13,8 +13,8 @@ repository.workspace = true
 sim = ["dep:hyper-sim"]
 
 [dependencies]
-# A kept record's checksum (`record`), the log's CRC-32C.
-crc32c.workspace = true
+# A kept record's checksum (`record`), the log's CRC-32C (`crc-fast`).
+crc-fast.workspace = true
 getrandom.workspace = true
 hyper-rt = { path = "../hyper-rt" }
 # The simulated device's model (`sim`, test support only): hyper-sim's block device.

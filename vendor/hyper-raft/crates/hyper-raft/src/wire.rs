@@ -25,6 +25,9 @@ pub const ENTRY_FIXED_BYTES: usize = 1 + 8 + 8 + 4 + 4;
 /// Bytes of a message's body besides its context, entries and snapshot: the kind, the flags,
 /// nine `u64`, the priority, the entry count and the context length.
 pub const MESSAGE_FIXED_BYTES: usize = 1 + 1 + 9 * 8 + 8 + 4 + 4;
+/// Bytes of a message's fixed header including the record prefix (`VERSION`, `Message::KIND`)
+/// and fixed body fields (`MESSAGE_FIXED_BYTES`).
+pub const MESSAGE_HEADER_BYTES: usize = HEADER_BYTES + MESSAGE_FIXED_BYTES;
 /// Bytes of a message's classic commit ([`Message::classic`]), after its body's other parts when
 /// it states one.
 pub const MESSAGE_CLASSIC_BYTES: usize = 8;
@@ -98,6 +101,51 @@ pub enum DecodeError {
     Length,
 }
 
+fn crc32c(bytes: &[u8]) -> u32 {
+    u32::try_from(
+        crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, bytes) & u64::from(u32::MAX),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// Cursor writing fixed-width fields sequentially into a stack buffer with bounds checks.
+struct StackWriter<'a> {
+    dst: &'a mut [u8],
+}
+
+impl<'a> StackWriter<'a> {
+    fn new(dst: &'a mut [u8]) -> Self {
+        Self { dst }
+    }
+    fn put_byte(&mut self, value: u8) {
+        let rest = std::mem::take(&mut self.dst);
+        if let Some((head, tail)) = rest.split_first_mut() {
+            *head = value;
+            self.dst = tail;
+        }
+    }
+    fn put_slice(&mut self, bytes: &[u8]) {
+        let rest = std::mem::take(&mut self.dst);
+        if let Some((head, tail)) = rest.split_at_mut_checked(bytes.len()) {
+            head.copy_from_slice(bytes);
+            self.dst = tail;
+        }
+    }
+    fn put_u32(&mut self, value: usize) {
+        self.put_slice(&u32::try_from(value).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    fn put_u64(&mut self, value: u64) {
+        self.put_slice(&value.to_le_bytes());
+    }
+    fn put_i64(&mut self, value: i64) {
+        self.put_slice(&value.to_le_bytes());
+    }
+    #[cfg(test)]
+    fn remaining(&self) -> usize {
+        self.dst.len()
+    }
+}
+
 /// A value the format writes as a record.
 pub trait Record: Sized {
     /// The record's kind byte.
@@ -119,10 +167,9 @@ pub trait Record: Sized {
     fn encode(&self, out: &mut Vec<u8>) {
         let start = out.len();
         out.reserve(self.encoded_len());
-        out.push(VERSION);
-        out.push(Self::KIND);
+        out.extend_from_slice(&[VERSION, Self::KIND]);
         self.put_body(out);
-        let crc = crc32c::crc32c(out.get(start..).unwrap_or(&[]));
+        let crc = crc32c(out.get(start..).unwrap_or(&[]));
         out.extend_from_slice(&crc.to_le_bytes());
     }
     /// The record in a buffer of its own.
@@ -145,7 +192,7 @@ pub trait Record: Sized {
         if kind != Self::KIND {
             return Err(DecodeError::Kind(kind));
         }
-        if crc32c::crc32c(covered) != u32::from_le_bytes(*crc) {
+        if crc32c(covered) != u32::from_le_bytes(*crc) {
             return Err(DecodeError::Corrupt);
         }
         let value = Self::take_body(&mut reader)?;
@@ -319,6 +366,14 @@ fn take_transition(value: u8) -> Result<ConfChangeTransition, DecodeError> {
     }
 }
 
+fn write_entry_fields(entry: &Entry, w: &mut StackWriter<'_>) {
+    w.put_byte(entry.entry_type.byte());
+    w.put_u64(entry.term);
+    w.put_u64(entry.index);
+    w.put_u32(entry.data.len());
+    w.put_u32(entry.context.len());
+}
+
 impl Record for Entry {
     /// The kind byte `docs/raft.md` §3.1 gives this record. Format.
     const KIND: u8 = 2;
@@ -328,11 +383,10 @@ impl Record for Entry {
             .saturating_add(self.context.len())
     }
     fn put_body(&self, out: &mut Vec<u8>) {
-        out.push(self.entry_type.byte());
-        out.extend_from_slice(&self.term.to_le_bytes());
-        out.extend_from_slice(&self.index.to_le_bytes());
-        put_length(out, self.data.len());
-        put_length(out, self.context.len());
+        let mut hdr = [0u8; ENTRY_FIXED_BYTES];
+        let mut w = StackWriter::new(&mut hdr);
+        write_entry_fields(self, &mut w);
+        out.extend_from_slice(&hdr);
         out.extend_from_slice(&self.data);
         out.extend_from_slice(&self.context);
     }
@@ -542,6 +596,44 @@ fn message_flags(message: &Message) -> u8 {
     .fold(0, |flags, (_, flag)| flags | flag)
 }
 
+fn write_message_fields(message: &Message, w: &mut StackWriter<'_>) {
+    w.put_byte(message_kind(message.msg_type));
+    w.put_byte(message_flags(message));
+    for field in [
+        message.to,
+        message.from,
+        message.term,
+        message.log_term,
+        message.index,
+        message.commit,
+        message.commit_term,
+        message.request_snapshot,
+        message.reject_hint,
+    ] {
+        w.put_u64(field);
+    }
+    w.put_i64(message.priority);
+    w.put_u32(message.entries.len());
+    w.put_u32(message.context.len());
+}
+
+fn put_message_tail(message: &Message, out: &mut Vec<u8>) {
+    out.extend_from_slice(&message.context);
+    for entry in &message.entries {
+        entry.put_body(out);
+    }
+    if let Some(snapshot) = &message.snapshot {
+        snapshot.put_body(out);
+    }
+    if let Some(classic) = message.classic {
+        out.extend_from_slice(&classic.to_le_bytes());
+    }
+    if message.incarnation != 0 {
+        out.extend_from_slice(&message.incarnation.to_le_bytes());
+        out.extend_from_slice(&message.end.to_le_bytes());
+    }
+}
+
 impl Record for Message {
     /// The kind byte `docs/raft.md` §3.1 gives this record. Format.
     const KIND: u8 = 1;
@@ -561,38 +653,24 @@ impl Record for Message {
             })
     }
     fn put_body(&self, out: &mut Vec<u8>) {
-        out.push(message_kind(self.msg_type));
-        out.push(message_flags(self));
-        for field in [
-            self.to,
-            self.from,
-            self.term,
-            self.log_term,
-            self.index,
-            self.commit,
-            self.commit_term,
-            self.request_snapshot,
-            self.reject_hint,
-        ] {
-            out.extend_from_slice(&field.to_le_bytes());
-        }
-        out.extend_from_slice(&self.priority.to_le_bytes());
-        put_length(out, self.entries.len());
-        put_length(out, self.context.len());
-        out.extend_from_slice(&self.context);
-        for entry in &self.entries {
-            entry.put_body(out);
-        }
-        if let Some(snapshot) = &self.snapshot {
-            snapshot.put_body(out);
-        }
-        if let Some(classic) = self.classic {
-            out.extend_from_slice(&classic.to_le_bytes());
-        }
-        if self.incarnation != 0 {
-            out.extend_from_slice(&self.incarnation.to_le_bytes());
-            out.extend_from_slice(&self.end.to_le_bytes());
-        }
+        let mut hdr = [0u8; MESSAGE_FIXED_BYTES];
+        let mut w = StackWriter::new(&mut hdr);
+        write_message_fields(self, &mut w);
+        out.extend_from_slice(&hdr);
+        put_message_tail(self, out);
+    }
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.reserve(self.encoded_len());
+        let mut hdr = [0u8; MESSAGE_HEADER_BYTES];
+        let mut w = StackWriter::new(&mut hdr);
+        w.put_byte(VERSION);
+        w.put_byte(Self::KIND);
+        write_message_fields(self, &mut w);
+        out.extend_from_slice(&hdr);
+        put_message_tail(self, out);
+        let crc = crc32c(out.get(start..).unwrap_or(&[]));
+        out.extend_from_slice(&crc.to_le_bytes());
     }
     fn take_body(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let msg_type = take_message_kind(reader.byte()?)?;
@@ -777,7 +855,7 @@ pub fn changes_stated(entry: &Entry) -> Result<ChangesStated<'_>, DecodeError> {
     if found != kind {
         return Err(DecodeError::Kind(found));
     }
-    if crc32c::crc32c(covered) != u32::from_le_bytes(*crc) {
+    if crc32c(covered) != u32::from_le_bytes(*crc) {
         return Err(DecodeError::Corrupt);
     }
     let count = if kind == ConfChange::KIND {
@@ -843,7 +921,7 @@ mod tests {
     fn sealed(kind: u8, body: &[u8]) -> Vec<u8> {
         let mut record = vec![VERSION, kind];
         record.extend_from_slice(body);
-        let crc = crc32c::crc32c(&record);
+        let crc = crc32c(&record);
         record.extend_from_slice(&crc.to_le_bytes());
         record
     }
@@ -1492,5 +1570,61 @@ mod tests {
             ),
             Err(DecodeError::Unknown { value: 9, .. })
         ));
+    }
+
+    #[test]
+    fn stack_writer_fills_exact_fixed_header_lengths() {
+        let entry = Entry {
+            entry_type: EntryType::EntryConfChangeV2,
+            term: 7,
+            index: 42,
+            data: b"payload".to_vec(),
+            context: b"ctx".to_vec(),
+        };
+        let mut entry_hdr = [0u8; ENTRY_FIXED_BYTES];
+        let mut ew = StackWriter::new(&mut entry_hdr);
+        write_entry_fields(&entry, &mut ew);
+        assert_eq!(ew.remaining(), 0);
+        let entry_rec = entry.encode_to_vec();
+        assert_eq!(
+            &entry_rec[HEADER_BYTES..HEADER_BYTES + ENTRY_FIXED_BYTES],
+            &entry_hdr
+        );
+
+        let message = Message {
+            msg_type: MessageType::MsgAppend,
+            to: 2,
+            from: 1,
+            term: 7,
+            log_term: 6,
+            index: 41,
+            commit: 40,
+            commit_term: 6,
+            request_snapshot: 0,
+            reject_hint: 0,
+            priority: -3,
+            entries: vec![entry],
+            context: b"mctx".to_vec(),
+            classic: Some(39),
+            held: false,
+            incarnation: 0,
+            end: 0,
+            ..Message::default()
+        };
+        let mut msg_body_hdr = [0u8; MESSAGE_FIXED_BYTES];
+        let mut bw = StackWriter::new(&mut msg_body_hdr);
+        write_message_fields(&message, &mut bw);
+        assert_eq!(bw.remaining(), 0);
+
+        let mut msg_hdr = [0u8; MESSAGE_HEADER_BYTES];
+        let mut hw = StackWriter::new(&mut msg_hdr);
+        hw.put_byte(VERSION);
+        hw.put_byte(Message::KIND);
+        write_message_fields(&message, &mut hw);
+        assert_eq!(hw.remaining(), 0);
+
+        let msg_rec = message.encode_to_vec();
+        assert_eq!(&msg_rec[..MESSAGE_HEADER_BYTES], &msg_hdr);
+        assert_eq!(Message::decode(&msg_rec), Ok(message));
     }
 }

@@ -53,9 +53,9 @@ pub(crate) struct LaneOut {
     pub(crate) queue: VecDeque<(u8, Reservation)>,
     /// What of the front frame was written.
     pub(crate) written: usize,
-    /// A frame was refused for the queue being full since it last had room: once it has, the
-    /// endpoint says so ([`crate::Event::LaneRoom`]).
-    pub(crate) refused: bool,
+    /// The tightest queue limit at which a frame was refused since the lane last had room: once
+    /// the queue drops below it, the endpoint says so ([`crate::Event::LaneRoom`]).
+    pub(crate) refused_limit: Option<usize>,
     /// A [`crate::Event::LaneRoom`] of this lane waits to be polled: another says nothing more.
     pub(crate) room_waiting: bool,
 }
@@ -68,7 +68,7 @@ impl LaneOut {
             opener_written: 0,
             queue: VecDeque::with_capacity(window),
             written: 0,
-            refused: false,
+            refused_limit: None,
             room_waiting: false,
         }
     }

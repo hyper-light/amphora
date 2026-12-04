@@ -43,6 +43,70 @@ use crate::{
 /// it may have beyond it (`room.rs`), past which the log would refuse it `Busy` too.
 const OUT: usize = GROUP_SUBMISSIONS.saturating_mul(2);
 
+/// Most spare entry buffers held by one group handle: `OUT` concurrent writes in flight at up to
+/// 64 entries per batch (`depth.rs` max concurrency), bounding idle header memory.
+const MAX_SPARE_ENTRIES: usize = OUT.saturating_mul(64);
+
+/// A bounded pool of cleared entry byte vectors fed by cache eviction and start advancement,
+/// reclaimed on group removal, explicit shrink, or drop.
+#[derive(Debug, Default)]
+struct SpareEntries {
+    bufs: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl SpareEntries {
+    fn give(&mut self, mut buf: Vec<u8>, max_bytes: usize, max_single: usize) {
+        let cap = buf.capacity();
+        if cap == 0
+            || cap > max_single
+            || self.bufs.len() >= MAX_SPARE_ENTRIES
+            || self.bytes.saturating_add(cap) > max_bytes
+        {
+            return;
+        }
+        if self.bufs.len() == self.bufs.capacity() {
+            let more = MAX_SPARE_ENTRIES.saturating_sub(self.bufs.len()).min(16);
+            if self.bufs.try_reserve(more).is_err() {
+                return;
+            }
+        }
+        buf.clear();
+        self.bytes = self.bytes.saturating_add(cap);
+        self.bufs.push(buf);
+    }
+
+    fn take(&mut self, min_cap: usize) -> Vec<u8> {
+        if min_cap == 0 {
+            return Vec::new();
+        }
+        let max_cap = min_cap.saturating_mul(2);
+        let best = self
+            .bufs
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| {
+                let cap = buf.capacity();
+                cap >= min_cap && cap <= max_cap
+            })
+            .min_by_key(|(_, buf)| buf.capacity())
+            .map(|(idx, _)| idx);
+        if let Some(idx) = best {
+            let buf = self.bufs.swap_remove(idx);
+            self.bytes = self.bytes.saturating_sub(buf.capacity());
+            return buf;
+        }
+        let mut buf = Vec::new();
+        let _ = buf.try_reserve_exact(min_cap);
+        buf
+    }
+
+    fn clear(&mut self) {
+        self.bufs = Vec::new();
+        self.bytes = 0;
+    }
+}
+
 /// A group's state as its answered writes left it.
 #[derive(Debug, Clone)]
 pub(crate) struct Mirror {
@@ -157,11 +221,12 @@ impl Mirror {
     }
 
     /// A new start drops the entries through it.
-    fn apply_start(&mut self, start: Start) {
+    fn apply_start(&mut self, start: Start, spares: &mut SpareEntries, bounds: (usize, usize)) {
         let first = start.index.saturating_add(1);
         while self.cache_from < first && !self.cache.is_empty() {
             if let Some(bytes) = self.cache.pop_front() {
                 self.forget(self.cache_from, &bytes);
+                spares.give(bytes, bounds.0, bounds.1);
             }
             self.cache_from = self.cache_from.saturating_add(1);
         }
@@ -180,11 +245,19 @@ impl Mirror {
     }
 
     /// Entries replace the suffix from `first`; their bytes are kept while recent.
-    fn apply_entries(&mut self, first: u64, entries: Vec<Entry>, budget: u64) {
+    fn apply_entries(
+        &mut self,
+        first: u64,
+        entries: Vec<Entry>,
+        budget: u64,
+        spares: &mut SpareEntries,
+        bounds: (usize, usize),
+    ) {
         let end = first.saturating_sub(1);
         while self.last > end && self.last >= self.cache_from && !self.cache.is_empty() {
             if let Some(bytes) = self.cache.pop_back() {
                 self.forget(self.last, &bytes);
+                spares.give(bytes, bounds.0, bounds.1);
             }
             self.last = self.last.saturating_sub(1);
         }
@@ -208,7 +281,7 @@ impl Mirror {
             self.cache.push_back(entry.bytes);
         }
         self.cache_from = self.cache_from.max(self.start.index.saturating_add(1));
-        self.evict(budget);
+        self.evict(budget, spares, bounds);
     }
 
     /// Whether the entry at `index` is one kept whatever the budget.
@@ -225,12 +298,13 @@ impl Mirror {
     }
 
     /// The oldest entries leave while the cache is past `budget`, except those kept whatever it.
-    fn evict(&mut self, budget: u64) {
+    fn evict(&mut self, budget: u64, spares: &mut SpareEntries, bounds: (usize, usize)) {
         while self.cached > budget && !self.keeps(self.cache_from) {
             let Some(bytes) = self.cache.pop_front() else {
                 break;
             };
             self.forget(self.cache_from, &bytes);
+            spares.give(bytes, bounds.0, bounds.1);
             self.cache_from = self.cache_from.saturating_add(1);
         }
     }
@@ -238,7 +312,13 @@ impl Mirror {
     /// Keeps the entries after `index` whatever the budget, and lets those at or before it go by the
     /// budget: `index` only rises. The first mark counts what the cache holds past it; a later one
     /// uncounts only the entries it passes.
-    fn keep_after(&mut self, index: u64, budget: u64) {
+    fn keep_after(
+        &mut self,
+        index: u64,
+        budget: u64,
+        spares: &mut SpareEntries,
+        bounds: (usize, usize),
+    ) {
         match self.kept_after {
             None => {
                 let mut kept = 0u64;
@@ -268,7 +348,7 @@ impl Mirror {
             }
             Some(_) => {}
         }
-        self.evict(budget);
+        self.evict(budget, spares, bounds);
     }
 
     /// What the log has reached is no longer uncertain (`writer::reach`); proposals outlive
@@ -284,17 +364,25 @@ impl Mirror {
     }
 
     /// An answered write, applied as the log applied it (`writer::apply`).
-    fn apply(&mut self, write: Written, entries: Vec<Entry>, budget: u64) {
+    fn apply(
+        &mut self,
+        write: Written,
+        entries: Vec<Entry>,
+        budget: u64,
+        spares: &mut SpareEntries,
+        bounds: (usize, usize),
+    ) {
         if write.remove {
             *self = Self::none();
+            spares.clear();
             return;
         }
         self.exists = true;
         if let Some(start) = write.start {
-            self.apply_start(start);
+            self.apply_start(start, spares, bounds);
         }
         if let Some(first) = write.first {
-            self.apply_entries(first, entries, budget);
+            self.apply_entries(first, entries, budget, spares, bounds);
         }
         self.reach();
         if let Some(hard) = write.hard {
@@ -353,6 +441,9 @@ pub struct GroupLog<F: BlockFile + 'static> {
     /// Refusals the handle has taken: each write carries it, and the log refuses a write sent
     /// before the handle took the refusal of an earlier one (`LogError::Behind`).
     epoch: u64,
+    /// Cleared entry byte buffers salvaged from evicted or replaced mirror cache slots for
+    /// zero-allocation steady-state encoding by callers (`GroupLog::take_entry_buf`).
+    spare_entries: SpareEntries,
 }
 
 impl<F: BlockFile + 'static> std::fmt::Debug for GroupLog<F> {
@@ -376,7 +467,29 @@ impl<F: BlockFile + 'static> GroupLog<F> {
             stale: false,
             asked: std::cell::Cell::new(0),
             epoch: 0,
+            spare_entries: SpareEntries::default(),
         }
+    }
+
+    fn spare_bounds(&self) -> (usize, usize) {
+        let max_bytes = usize::try_from(self.p.config.group_cache)
+            .unwrap_or(usize::MAX)
+            .max(self.p.frame_room);
+        (max_bytes, self.p.frame_room)
+    }
+
+    /// Takes a cleared entry byte buffer from the handle's spare pool when a warm spare fits
+    /// `[min_cap, 2 * min_cap]`, otherwise allocating a buffer of exact capacity `min_cap`.
+    /// Steady-state callers write into the returned buffer and submit it; cache eviction and
+    /// start advancement return buffers to the pool.
+    pub fn take_entry_buf(&mut self, min_cap: usize) -> Vec<u8> {
+        self.spare_entries.take(min_cap)
+    }
+
+    /// Drops all pooled spare entry buffers held by this handle, returning their memory to the
+    /// allocator immediately.
+    pub fn shrink_spares(&mut self) {
+        self.spare_entries.clear();
     }
 
     /// Reads this handle has asked the log's owner for, those it could not answer itself:
@@ -394,7 +507,9 @@ impl<F: BlockFile + 'static> GroupLog<F> {
     /// `index` only rises: a lower one changes nothing.
     pub fn keep_after(&mut self, index: u64) {
         let budget = self.p.config.group_cache;
-        self.mirror.keep_after(index, budget);
+        let bounds = self.spare_bounds();
+        self.mirror
+            .keep_after(index, budget, &mut self.spare_entries, bounds);
     }
 
     /// The bytes of the entries the handle keeps past [`GroupLog::keep_after`]'s mark: zero
@@ -546,7 +661,9 @@ impl<F: BlockFile + 'static> GroupLog<F> {
         match answer {
             Ok(Answer::Durable(entries)) => {
                 let budget = self.p.config.group_cache;
-                self.mirror.apply(write, entries, budget);
+                let bounds = self.spare_bounds();
+                self.mirror
+                    .apply(write, entries, budget, &mut self.spare_entries, bounds);
                 Ok(())
             }
             Ok(_) => {
@@ -789,4 +906,86 @@ pub(crate) fn given_back(update: &mut Update) -> Vec<Entry> {
         .as_mut()
         .map(|e: &mut Entries| std::mem::take(&mut e.entries))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_eviction_and_apply_start_feed_bounded_spare_entries() {
+        let mut mirror = Mirror::none();
+        let mut spares = SpareEntries::default();
+        let bounds = (512usize, 256usize);
+        let entry = |cap: usize| Entry {
+            term: 1,
+            bytes: vec![0xab; cap],
+        };
+        mirror.apply(
+            Written {
+                start: None,
+                first: Some(1),
+                hard: None,
+                proposals: Vec::new(),
+                released: None,
+                remove: false,
+            },
+            vec![entry(100), entry(100), entry(100)],
+            150,
+            &mut spares,
+            bounds,
+        );
+        assert_eq!(spares.bufs.len(), 2);
+        assert_eq!(spares.bytes, 200);
+
+        let reused = spares.take(100);
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= 100);
+        assert_eq!(spares.bufs.len(), 1);
+        assert_eq!(spares.bytes, 100);
+
+        mirror.apply(
+            Written {
+                start: Some(Start { index: 3, term: 1 }),
+                first: None,
+                hard: None,
+                proposals: Vec::new(),
+                released: None,
+                remove: false,
+            },
+            Vec::new(),
+            150,
+            &mut spares,
+            bounds,
+        );
+        assert_eq!(spares.bufs.len(), 2);
+        assert_eq!(spares.bytes, 200);
+
+        // Oversized single entry or past total byte cap is dropped rather than pooled.
+        spares.give(vec![0u8; 300], bounds.0, bounds.1);
+        assert_eq!(spares.bufs.len(), 2);
+        spares.give(vec![0u8; 250], 300, bounds.1);
+        assert_eq!(spares.bufs.len(), 2);
+
+        // 2x slack guard: a large pooled buffer (> 2 * min_cap) must NOT be handed to a small
+        // entry, keeping Mirror::cache memory proportional to encoded lengths.
+        spares.clear();
+        let mut big = Vec::with_capacity(256);
+        big.push(1);
+        spares.give(big, 512, 256);
+        assert_eq!(spares.bufs.len(), 1);
+        assert_eq!(spares.bytes, 256);
+        let small = spares.take(16);
+        assert!(
+            small.capacity() <= 32,
+            "16-byte entry must not receive 256-byte pooled slab (cap={})",
+            small.capacity()
+        );
+        assert_eq!(spares.bufs.len(), 1);
+        assert_eq!(spares.bytes, 256);
+
+        spares.clear();
+        assert_eq!(spares.bufs.len(), 0);
+        assert_eq!(spares.bytes, 0);
+    }
 }

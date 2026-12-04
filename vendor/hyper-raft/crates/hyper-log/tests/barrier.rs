@@ -429,9 +429,9 @@ fn barrier_unsupported_fallback_preserves_existing_confirm_path() {
     drop(reopened.close().unwrap());
 }
 
-/// Do: under `Waits::Told`, submit two updates for the same group so one cut deterministically
-/// lays frame 1 with `f.more == true` (unconfirmed, passing frame 1's caller as frame 2's
-/// `f.before`) followed immediately by solo frame 2 on the barriered path, then inject a fault on:
+/// Do: under `Waits::Told`, submit two updates for the same group sized so frame 1 takes only
+/// the first (`f.more == true`, passing frame 1's caller as frame 2's `f.before`) followed
+/// immediately by solo frame 2 on the barriered path, then inject a fault on:
 /// (1) frame 2's final `sync_data()` after `barrier_data()` succeeded,
 /// (2) frame 2's `write(confirm)` after `barrier_data()` succeeded, and
 /// (3) frame 2's `barrier_data()` itself.
@@ -464,11 +464,21 @@ fn failed_final_sync_after_barrier_never_answers_before_or_publishes_frame() {
             }
         }
 
-        // Two updates for group 1 before a single cut: a frame carries at most one update per
-        // group, so frame 1 leaves p2 in `held` (`f.more == true`, no barrier, no self-confirm)
-        // and hands p1 to solo frame 2 as `f.before`.
-        let p1 = log.submit(1, entry(1, 1, 11)).unwrap();
-        let p2 = log.submit(1, entry(2, 1, 22)).unwrap();
+        // Two large updates for group 1 before a single cut: p1 + p2 exceeds one frame's room,
+        // so frame 1 takes p1 and leaves p2 in `held` (`f.more == true`, no barrier, no
+        // self-confirm), handing p1 to solo frame 2 as `f.before`.
+        let big = |index: u64, byte: u8| Update {
+            entries: Some(Entries {
+                first: index,
+                entries: vec![Entry {
+                    term: 1,
+                    bytes: vec![byte; 32 * 1024],
+                }],
+            }),
+            ..Update::default()
+        };
+        let p1 = log.submit(1, big(1, 11)).unwrap();
+        let p2 = log.submit(1, big(2, 22)).unwrap();
         let cut = log.cut().unwrap().wait();
         assert!(
             matches!(cut, Err(LogError::Fenced)),

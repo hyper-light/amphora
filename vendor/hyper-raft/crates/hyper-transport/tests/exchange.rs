@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use hyper_transport::{
-    Event, ExchangeId, LEAST_PROGRESS, Limits, Progress, Refusal, RestartKey, Unprompted,
-    probes_within,
+    Budget, Config, Endpoint, Event, ExchangeId, Fixed, LEAST_PROGRESS, Lane, Limits, Progress,
+    Refusal, Reservation, RestartKey, Unprompted, probes_within,
 };
 
 const PERIOD: Duration = Duration::from_secs(2);
@@ -4424,4 +4424,686 @@ fn an_owner_that_holds_a_peers_lane_holds_the_peer_and_loses_nothing() {
         (0..sent).collect::<Vec<_>>(),
         "and goes on, in order"
     );
+}
+
+struct SpyBudget {
+    inner: Fixed,
+    class_reserves: u64,
+    releases: u64,
+    reserve_grants: u64,
+    release_grants: u64,
+    materializations: Vec<usize>,
+    fail_materializations_left: usize,
+    failed_materializations: u64,
+}
+
+impl SpyBudget {
+    fn new(capacity: u64, max_spare: usize) -> Self {
+        Self {
+            inner: Fixed::new(capacity, max_spare),
+            class_reserves: 0,
+            releases: 0,
+            reserve_grants: 0,
+            release_grants: 0,
+            materializations: Vec::new(),
+            fail_materializations_left: 0,
+            failed_materializations: 0,
+        }
+    }
+
+    fn failing_materializations(capacity: u64, max_spare: usize, failures: usize) -> Self {
+        Self {
+            fail_materializations_left: failures,
+            ..Self::new(capacity, max_spare)
+        }
+    }
+}
+
+impl<K> Budget<K> for SpyBudget {
+    fn reserve(&mut self, bytes: u64, lane: Lane<K>) -> Result<Reservation, Refusal> {
+        if matches!(lane, Lane::Class(_)) {
+            self.class_reserves += 1;
+        }
+        self.inner.reserve(bytes, lane)
+    }
+
+    fn release(&mut self, reservation: Reservation) {
+        self.releases += 1;
+        <Fixed as Budget<K>>::release(&mut self.inner, reservation);
+    }
+
+    fn reserve_grant(&mut self, bytes: u64, lane: Lane<K>) -> Result<Reservation, Refusal> {
+        self.reserve_grants += 1;
+        self.inner.reserve_grant(bytes, lane)
+    }
+
+    fn release_grant(&mut self, reservation: Reservation) {
+        self.release_grants += 1;
+        <Fixed as Budget<K>>::release_grant(&mut self.inner, reservation);
+    }
+
+    fn materialize_buffer(
+        &mut self,
+        reservation: Reservation,
+        needed_len: usize,
+    ) -> Result<Reservation, Refusal> {
+        if self.fail_materializations_left > 0 {
+            self.fail_materializations_left -= 1;
+            self.failed_materializations += 1;
+            <Fixed as Budget<K>>::release_grant(&mut self.inner, reservation);
+            return Err(Refusal::Budget);
+        }
+        self.materializations.push(needed_len);
+        <Fixed as Budget<K>>::materialize_buffer(&mut self.inner, reservation, needed_len)
+    }
+}
+
+fn connected_spy<A, B>(
+    pair: &Pair,
+    limits_a: Limits,
+    limits_b: Limits,
+    budget_a: SpyBudget,
+    budget_b: u64,
+) -> Net<Endpoint<A, SpyBudget, Book>, Node<B>>
+where
+    A: hyper_transport::Classes<Kind = Kind, Class = Class, Role = Role>,
+    B: hyper_transport::Classes<Kind = Kind, Class = Class, Role = Role>,
+{
+    let now = hyper_sim::Anchor::new().instant(0).unwrap();
+    let book = || pair.book(Role::Node, Role::Node);
+    let tls = |(cert, key): &(Vec<u8>, Vec<u8>)| {
+        hyper_transport::tls::Tls::mutual(&credentials(&pair.pki.root, cert, key), true).unwrap()
+    };
+    let mut a = Endpoint::new_seeded(
+        Config {
+            tls: tls(&pair.one),
+            role: Role::Node,
+            limits: limits_a,
+            congestion: Default::default(),
+        },
+        budget_a,
+        book(),
+        now,
+        seed_of(1),
+    )
+    .unwrap();
+    a.set_default_path_ceiling(u16::try_from(LINK_PAYLOAD).unwrap());
+    a.set_oracle(true);
+    let mut b = pair.node::<B>(2, Role::Node, book(), limits_b, budget_b, now);
+    b.set_oracle(true);
+    let mut net = Net::of(now, a, b, hyper_sim::Source::Seed(0));
+    let address = net.b_address;
+    net.a.connect(now, 2, address).unwrap();
+    let (mut one, mut two) = (false, false);
+    net.until(TURNS, |net| {
+        for event in events(&mut net.a) {
+            one |= matches!(event, Event::Connected { peer: 2, .. });
+        }
+        for event in events(&mut net.b) {
+            two |= matches!(event, Event::Connected { peer: 1, .. });
+        }
+        one && two
+    });
+    net
+}
+
+/// (a) Direct-send fast path acquires accounting-only grants and releases them with zero buffer
+/// materializations and zero buffer-pool churn for both coalesced (`<= 1 KiB`) and larger frames.
+#[test]
+fn direct_send_fast_path_avoids_buffer_materialization_and_pool_churn() {
+    let pair = Pair::new();
+    let mut net = connected_spy::<Kept, Kept>(
+        &pair,
+        limits(),
+        limits(),
+        SpyBudget::new(256 << 20, 8),
+        256 << 20,
+    );
+    // Seed a sentinel 256-byte buffer in Fixed::spare and remember its pointer.
+    let seeded = net.a.reserve(Class::Control, 256).unwrap();
+    let spare_ptr = seeded.bytes().as_ptr();
+    net.a.release(seeded);
+
+    // Warm up lane 0 so the unidirectional stream is open before measuring direct sends.
+    net.a.send_frame(2, 0, Kind::Append, b"warmup").unwrap();
+    let mut warmup = Vec::new();
+    net.until(TURNS, |net| {
+        while let Some(event) = net.b.poll_event() {
+            if let Event::Frame { frame, .. } = event {
+                warmup.push(frame.bytes().to_vec());
+                net.b.release(frame);
+            }
+        }
+        warmup.len() == 1
+    });
+    assert_eq!(warmup, vec![b"warmup".to_vec()]);
+    net.exchange();
+
+    let base_reserves = net.a.budget().class_reserves;
+    let base_grants = net.a.budget().reserve_grants;
+    let base_release_grants = net.a.budget().release_grants;
+    let base_mats = net.a.budget().materializations.len();
+    let base_direct = net.a.stats().frames_direct;
+
+    let mut received = Vec::new();
+    for seq in 0..40u32 {
+        // First 32 frames fit inside the 1 KiB stack coalescing path; last 8 exercise > 1 KiB.
+        let len = if seq < 32 { 256 } else { 1_536 };
+        let mut payload = vec![u8::try_from(seq).unwrap(); len];
+        payload[..4].copy_from_slice(&seq.to_be_bytes());
+        net.a.send_frame(2, 0, Kind::Append, &payload).unwrap();
+        net.until(TURNS, |net| {
+            while let Some(event) = net.b.poll_event() {
+                if let Event::Frame { frame, .. } = event {
+                    received.push(frame.bytes().to_vec());
+                    net.b.release(frame);
+                }
+            }
+            received.len() == seq as usize + 1
+        });
+        assert_eq!(received[seq as usize], payload);
+    }
+
+    assert_eq!(net.a.stats().frames_direct - base_direct, 40);
+    assert_eq!(net.a.budget().class_reserves, base_reserves);
+    assert_eq!(net.a.budget().reserve_grants - base_grants, 40);
+    assert_eq!(net.a.budget().release_grants - base_release_grants, 40);
+    assert_eq!(net.a.budget().materializations.len(), base_mats);
+
+    // Confirm the sentinel spare buffer was never popped or displaced during all 40 direct sends.
+    let reused = net.a.reserve(Class::Control, 256).unwrap();
+    assert_eq!(reused.bytes().as_ptr(), spare_ptr);
+    net.a.release(reused);
+}
+
+/// (b) Budget refusal happens BEFORE touching QUIC's `SendStream`, leaving framing untouched so
+/// subsequent frames after budget is freed verify and arrive in order.
+#[test]
+fn budget_refusal_on_send_frame_leaves_quic_stream_untouched_and_framing_intact() {
+    let pair = Pair::new();
+    let mut net = connected_spy::<Kept, Kept>(
+        &pair,
+        limits(),
+        limits(),
+        SpyBudget::new(8 << 20, 8),
+        256 << 20,
+    );
+    net.a.send_frame(2, 0, Kind::Append, b"warmup").unwrap();
+    let mut got = Vec::new();
+    net.until(TURNS, |net| {
+        while let Some(event) = net.b.poll_event() {
+            if let Event::Frame { frame, .. } = event {
+                got.push(frame.bytes().to_vec());
+                net.b.release(frame);
+            }
+        }
+        got.len() == 1
+    });
+    assert_eq!(got, vec![b"warmup".to_vec()]);
+    net.exchange();
+
+    // Drain all free budget down to < 64 bytes so subsequent send_frame calls fail Refusal::Budget
+    // right on the idle-lane fast path.
+    let mut held = Vec::new();
+    while let Ok(res) = net.a.reserve(Class::Control, 64) {
+        held.push(res);
+    }
+
+    let direct_before = net.a.stats().frames_direct;
+    let mat_before = net.a.budget().materializations.len();
+    assert_eq!(
+        net.a.send_frame(2, 0, Kind::Append, &[0xAA; 200]),
+        Err(Refusal::Budget)
+    );
+    assert_eq!(
+        net.a.send_frame(2, 0, Kind::Append, &[0xBB; 1_500]),
+        Err(Refusal::Budget)
+    );
+    assert_eq!(net.a.stats().frames_direct, direct_before);
+    assert_eq!(net.a.budget().materializations.len(), mat_before);
+
+    net.exchange();
+    if let Some(event) = net.b.poll_event() {
+        panic!("unexpected event after budget refusal: {event:?}");
+    }
+    assert_eq!(net.b.stats().lanes_refused, 0);
+
+    // Free budget and send subsequent frames across both size regimes on the same lane 0.
+    for res in held.drain(..) {
+        net.a.release(res);
+    }
+    let follow_ups = [vec![0xCCu8; 128], vec![0xDDu8; 1_600], vec![0xEEu8; 64]];
+    for frame in &follow_ups {
+        net.a.send_frame(2, 0, Kind::Append, frame).unwrap();
+    }
+    net.until(TURNS, |net| {
+        while let Some(event) = net.b.poll_event() {
+            if let Event::Frame { frame, .. } = event {
+                got.push(frame.bytes().to_vec());
+                net.b.release(frame);
+            }
+        }
+        got.len() == 1 + follow_ups.len()
+    });
+    assert_eq!(net.b.stats().lanes_refused, 0);
+    assert_eq!(&got[1..], &follow_ups);
+}
+
+/// (c) When `write_idle` pushes only a proper prefix (`0 < taken < total`) — whether inside the
+/// 20-byte prefix, inside a small coalesced payload (`<= 1 KiB`), or in a large split payload
+/// (`> 1 KiB`) — `send_frame` falls back cleanly to `materialize_buffer(total - taken)` with
+/// intact wire framing.
+#[test]
+fn partial_push_in_write_idle_materializes_tail_buffer_with_intact_framing() {
+    // Frame sizes crafted against remaining `first_window()` after a 40-byte warmup (`14_208` B):
+    // - 927 B payload (947 B wire) leaves `14_208 % 947 == 3` B (partial inside the 20 B prefix)
+    // - 500 B payload (520 B wire) leaves `14_208 % 520 == 168` B (partial inside coalesced body)
+    // - 2_000 B payload (2_020 B wire) leaves `14_208 % 2_020 == 68` B (partial inside > 1 KiB)
+    for payload_len in [927usize, 500, 2_000] {
+        let pair = Pair::new();
+        let mut wide = limits();
+        wide.lane_window = 32;
+        wide.lossless_lane_window = 32;
+        let mut net =
+            connected_spy::<Kept, Kept>(&pair, wide, wide, SpyBudget::new(256 << 20, 8), 256 << 20);
+
+        let warmup = vec![0x42u8; 40];
+        net.a.send_frame(2, 0, Kind::Append, &warmup).unwrap();
+        let mut received = Vec::new();
+        net.until(TURNS, |net| {
+            while let Some(event) = net.b.poll_event() {
+                if let Event::Frame { frame, .. } = event {
+                    received.push(frame.bytes().to_vec());
+                    net.b.release(frame);
+                }
+            }
+            received.len() == 1
+        });
+        assert_eq!(received[0], warmup);
+        net.exchange();
+
+        let mat_before = net.a.budget().materializations.len();
+        let total_wire = 20 + payload_len;
+        let mut sent = Vec::new();
+        for seq in 0..100u32 {
+            let mut body = vec![u8::try_from((seq % 250) + 1).unwrap(); payload_len];
+            body[..4].copy_from_slice(&seq.to_be_bytes());
+            net.a.send_frame(2, 0, Kind::Append, &body).unwrap();
+            sent.push(body);
+            if net.a.budget().materializations.len() > mat_before {
+                break;
+            }
+        }
+        assert_eq!(net.a.budget().materializations.len(), mat_before + 1);
+        let tail_needed = *net.a.budget().materializations.last().unwrap();
+        assert!(
+            tail_needed > 0 && tail_needed < total_wire,
+            "payload {payload_len}: expected partial push tail in 1..{total_wire}, got {tail_needed}"
+        );
+
+        // Also queue one subsequent full frame behind the materialized tail (`taken == 0`).
+        let mut trailing = vec![0x99u8; payload_len];
+        trailing[..4].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        net.a.send_frame(2, 0, Kind::Append, &trailing).unwrap();
+        sent.push(trailing);
+        assert_eq!(*net.a.budget().materializations.last().unwrap(), total_wire);
+
+        net.until(TURNS, |net| {
+            while let Some(event) = net.b.poll_event() {
+                if let Event::Frame { frame, .. } = event {
+                    received.push(frame.bytes().to_vec());
+                    net.b.release(frame);
+                }
+            }
+            received.len() == 1 + sent.len()
+        });
+        assert_eq!(net.b.stats().lanes_refused, 0);
+        assert_eq!(&received[1..], &sent);
+    }
+}
+
+/// Validates `Limits::lossless_lane_window` bounds (`1..=lane_window`).
+#[test]
+fn lossless_lane_window_validation_enforces_bounds() {
+    let pair = Pair::new();
+    let now = hyper_sim::Anchor::new().instant(0).unwrap();
+    let make = |lossless_lane_window: usize| {
+        let mut cfg_limits = limits();
+        cfg_limits.lane_window = 8;
+        cfg_limits.lossless_lane_window = lossless_lane_window;
+        Endpoint::<Kept, Fixed, Book>::new(
+            Config {
+                tls: hyper_transport::tls::Tls::mutual(
+                    &credentials(&pair.pki.root, &pair.one.0, &pair.one.1),
+                    true,
+                )
+                .unwrap(),
+                role: Role::Node,
+                limits: cfg_limits,
+                congestion: Default::default(),
+            },
+            Fixed::new(64 << 20, 8),
+            pair.book(Role::Node, Role::Node),
+            now,
+        )
+    };
+
+    assert_eq!(make(0).err(), Some(Refusal::Configuration));
+    assert_eq!(make(9).err(), Some(Refusal::Configuration));
+    assert!(make(1).is_ok());
+    assert!(make(8).is_ok());
+}
+
+/// (d.1) With `lossless_lane_window > 1`, the lane admits `lossless_lane_window` queued frames
+/// past what QUIC took, refuses frame `N + 1` with `Refusal::LaneFull`, and emits `Event::LaneRoom`
+/// once the queue drops below `lossless_lane_window`.
+#[test]
+fn lossless_lane_window_greater_than_one_admits_window_and_emits_lane_room_at_threshold() {
+    const WINDOW: usize = 4;
+    let pair = Pair::new();
+    let mut sender_limits = limits();
+    sender_limits.lane_window = 16;
+    sender_limits.lossless_lane_window = WINDOW;
+    let mut net = connected_spy::<Kept, Kept>(
+        &pair,
+        sender_limits,
+        limits(),
+        SpyBudget::new(256 << 20, 16),
+        256 << 20,
+    );
+
+    // Open lane 0 cleanly first.
+    let warmup = vec![1u8; 32];
+    net.a.send_frame(2, 0, Kind::Append, &warmup).unwrap();
+    let mut arrived = Vec::new();
+    net.until(TURNS, |net| {
+        while let Some(event) = net.b.poll_event() {
+            if let Event::Frame { frame, .. } = event {
+                arrived.push(frame.bytes().to_vec());
+                net.b.release(frame);
+            }
+        }
+        arrived.len() == 1
+    });
+    net.exchange();
+
+    let mat_before = net.a.budget().materializations.len();
+    let mut queued = Vec::new();
+    let mut seq = 0u32;
+    // Saturate QUIC's credit; the first materialized frame sits at queue[0], then WINDOW - 1 more
+    // queued frames are admitted, and the (WINDOW + 1)-th queued frame is refused LaneFull.
+    let refused = loop {
+        let mut body = vec![u8::try_from((seq % 250) + 1).unwrap(); 4_096];
+        body[..4].copy_from_slice(&seq.to_be_bytes());
+        match net.a.send_frame(2, 0, Kind::Append, &body) {
+            Ok(()) => {
+                queued.push(body);
+                seq += 1;
+            }
+            Err(err) => break err,
+        }
+        assert!(seq < 1_000, "the lossless lane never filled");
+    };
+    assert_eq!(refused, Refusal::LaneFull);
+    assert_eq!(
+        net.a.budget().materializations.len() - mat_before,
+        WINDOW,
+        "exact lossless_lane_window frames queued before refusal"
+    );
+    assert!(
+        !events(&mut net.a)
+            .iter()
+            .any(|ev| matches!(ev, Event::LaneRoom { .. }))
+    );
+
+    // Let QUIC drain; once queue drops below WINDOW, Event::LaneRoom arrives and admits 1 frame.
+    let mut saw_room = false;
+    net.until(TURNS, |net| {
+        while let Some(event) = net.b.poll_event() {
+            if let Event::Frame { frame, .. } = event {
+                arrived.push(frame.bytes().to_vec());
+                net.b.release(frame);
+            }
+        }
+        for ev in events(&mut net.a) {
+            if matches!(
+                ev,
+                Event::LaneRoom {
+                    peer: 2,
+                    lane: 0,
+                    ..
+                }
+            ) {
+                saw_room = true;
+            }
+        }
+        saw_room
+    });
+
+    let mut extra = vec![0x77u8; 4_096];
+    extra[..4].copy_from_slice(&seq.to_be_bytes());
+    net.a.send_frame(2, 0, Kind::Append, &extra).unwrap();
+    queued.push(extra);
+
+    net.until(TURNS, |net| {
+        while let Some(event) = net.b.poll_event() {
+            if let Event::Frame { frame, .. } = event {
+                arrived.push(frame.bytes().to_vec());
+                net.b.release(frame);
+            }
+        }
+        arrived.len() == 1 + queued.len()
+    });
+    assert_eq!(&arrived[1..], &queued);
+}
+
+/// [`Mantle`] with `Kind::Append` lossless and `Kind::Get`/`Kind::Snapshot` lossy, to verify
+/// `Event::LaneRoom` parity on a mixed-class lane.
+struct Mixed;
+
+impl hyper_transport::Classes for Mixed {
+    type Class = Class;
+    type Kind = Kind;
+    type Role = Role;
+    const RANKS: u8 = <Mantle as hyper_transport::Classes>::RANKS;
+    fn rank(class: Class) -> u8 {
+        <Mantle as hyper_transport::Classes>::rank(class)
+    }
+    fn class_of(kind: Kind, role: Role) -> Option<Class> {
+        <Mantle as hyper_transport::Classes>::class_of(kind, role)
+    }
+    fn frame_bound(class: Class) -> u64 {
+        <Mantle as hyper_transport::Classes>::frame_bound(class)
+    }
+    fn kind_code(kind: Kind) -> u16 {
+        <Mantle as hyper_transport::Classes>::kind_code(kind)
+    }
+    fn kind_of(code: u16) -> Option<Kind> {
+        <Mantle as hyper_transport::Classes>::kind_of(code)
+    }
+    fn lossless(class: Class) -> bool {
+        class == Class::Control
+    }
+}
+
+/// (d.2) On a lane that refused a lossless frame (`lossless_lane_window = 2`) and also queued
+/// lossy frames (`lane_window = 8`), `Event::LaneRoom` is suppressed while `queue.len() >= 2`
+/// and emitted ONLY once `queue.len() < 2`.
+#[test]
+fn lossless_lane_room_never_fires_prematurely_on_mixed_lane() {
+    let pair = Pair::new();
+    let mut sender_limits = limits();
+    sender_limits.lane_window = 8;
+    sender_limits.lossless_lane_window = 2;
+    let mut receiver_limits = limits();
+    receiver_limits.lane_window = 1;
+    receiver_limits.lossless_lane_window = 1;
+    receiver_limits.window_ceiling = hyper_transport::initial_window(hyper_transport::MIN_DATAGRAM);
+
+    let mut net = connected_spy::<Mixed, Mixed>(
+        &pair,
+        sender_limits,
+        receiver_limits,
+        SpyBudget::new(256 << 20, 16),
+        256 << 20,
+    );
+
+    // Warm up lane 0 so the unidirectional stream is open.
+    net.a.send_frame(2, 0, Kind::Append, &[0x11; 32]).unwrap();
+    let mut arrived = Vec::new();
+    net.until(TURNS, |net| {
+        while let Some(event) = net.b.poll_event() {
+            if let Event::Frame { frame, .. } = event {
+                arrived.push(frame.bytes().to_vec());
+                net.b.release(frame);
+            }
+        }
+        arrived.len() == 1
+    });
+    net.exchange();
+
+    // 10_000-byte frames (10_020 B wire) against a 12_000 B stream window:
+    // frame #1 fits whole into QUIC; frame #2 writes 1_980 B and queues tail (queue len = 1);
+    // frame #3 queues whole (queue len = 2 == lossless_lane_window).
+    let frame = |tag: u8| vec![tag; 10_000];
+    net.a.send_frame(2, 0, Kind::Append, &frame(1)).unwrap();
+    net.a.send_frame(2, 0, Kind::Append, &frame(2)).unwrap();
+    net.a.send_frame(2, 0, Kind::Append, &frame(3)).unwrap();
+    // Next lossless frame must be refused with Refusal::LaneFull (`refused_limit = Some(2)`).
+    assert_eq!(
+        net.a.send_frame(2, 0, Kind::Append, &frame(9)),
+        Err(Refusal::LaneFull)
+    );
+    // Lossy frames (Class::Request, limit 8) still fit into the lane queue past lossless_lane_window.
+    net.a.send_frame(2, 0, Kind::Get, &frame(4)).unwrap();
+    net.a.send_frame(2, 0, Kind::Get, &frame(5)).unwrap();
+
+    // Exchange so receiver reads frame #1 (10_020 B) and pauses (`lane_window = 1`), sending one
+    // 10_020 B stream credit update that lets sender finish #2 (queue len: 4 -> 3 >= 2).
+    net.exchange();
+    assert!(
+        !events(&mut net.a)
+            .iter()
+            .any(|ev| matches!(ev, Event::LaneRoom { .. })),
+        "queue len 3 >= 2 must not emit Event::LaneRoom"
+    );
+
+    // Poll #1 on receiver -> receiver reads #2 -> sends +10_020 B credit -> sender finishes #3
+    // (queue len: 3 -> 2 == lossless_lane_window). Still MUST NOT emit Event::LaneRoom!
+    let take_one = |net: &mut Net<Endpoint<Mixed, SpyBudget, Book>, Node<Mixed>>,
+                    arrived: &mut Vec<Vec<u8>>| {
+        for _ in 0..TURNS {
+            if let Some(Event::Frame { frame, .. }) = net.b.poll_event() {
+                arrived.push(frame.bytes().to_vec());
+                net.b.release(frame);
+                net.exchange();
+                return;
+            }
+            net.exchange();
+        }
+        panic!("expected a frame on receiver");
+    };
+    take_one(&mut net, &mut arrived);
+    assert_eq!(arrived.len(), 2);
+    assert!(
+        !events(&mut net.a)
+            .iter()
+            .any(|ev| matches!(ev, Event::LaneRoom { .. })),
+        "queue len 2 == lossless_lane_window must NOT emit Event::LaneRoom"
+    );
+    assert_eq!(
+        net.a.send_frame(2, 0, Kind::Append, &frame(9)),
+        Err(Refusal::LaneFull)
+    );
+
+    // Poll #2 on receiver -> receiver reads #3 -> sends +10_020 B credit -> sender finishes #4
+    // (queue len: 2 -> 1 < 2). NOW Event::LaneRoom MUST arrive and a lossless frame MUST succeed!
+    take_one(&mut net, &mut arrived);
+    assert_eq!(arrived.len(), 3);
+    assert!(
+        events(&mut net.a).iter().any(|ev| matches!(
+            ev,
+            Event::LaneRoom {
+                peer: 2,
+                lane: 0,
+                ..
+            }
+        )),
+        "queue len 1 < 2 must emit Event::LaneRoom"
+    );
+    net.a.send_frame(2, 0, Kind::Append, &frame(6)).unwrap();
+
+    // Drain remaining queued frames and verify exact order and intact payloads.
+    net.until(TURNS, |net| {
+        while let Some(event) = net.b.poll_event() {
+            if let Event::Frame { frame, .. } = event {
+                arrived.push(frame.bytes().to_vec());
+                net.b.release(frame);
+            }
+        }
+        arrived.len() == 7
+    });
+    assert_eq!(
+        arrived,
+        vec![
+            vec![0x11; 32],
+            frame(1),
+            frame(2),
+            frame(3),
+            frame(4),
+            frame(5),
+            frame(6),
+        ]
+    );
+}
+
+/// Transient `materialize_buffer` failures on fresh `LaneId`s leak zero `LaneOut` slots against
+/// `Limits::lanes_per_peer` and zero budget bytes, and subsequent sends on new `LaneId`s succeed
+/// cleanly once `materialize_buffer` recovers.
+#[test]
+fn materialize_buffer_failure_on_new_lane_leaks_no_lane_out_slots() {
+    let pair = Pair::new();
+    let mut narrow = limits();
+    narrow.lanes_per_peer = 2;
+    let mut net = connected_spy::<Kept, Kept>(
+        &pair,
+        narrow,
+        narrow,
+        SpyBudget::failing_materializations(256 << 20, 8, 4),
+        256 << 20,
+    );
+    let baseline_used = net.a.budget().inner.used();
+
+    // Fail `materialize_buffer` on 4 distinct fresh LaneIds (> lanes_per_peer = 2).
+    for lane in 0..4u32 {
+        assert_eq!(
+            net.a.send_frame(2, lane, Kind::Append, b"fail-mat"),
+            Err(Refusal::Budget)
+        );
+        assert_eq!(net.a.budget().inner.used(), baseline_used);
+    }
+    assert_eq!(net.a.budget().failed_materializations, 4);
+
+    // Once `materialize_buffer` recovers, all `lanes_per_peer = 2` slots remain available.
+    net.a.send_frame(2, 10, Kind::Append, b"lane-10").unwrap();
+    net.a.send_frame(2, 11, Kind::Append, b"lane-11").unwrap();
+    assert_eq!(
+        net.a.send_frame(2, 12, Kind::Append, b"lane-12"),
+        Err(Refusal::Lanes)
+    );
+
+    let mut received = Vec::new();
+    net.until(TURNS, |net| {
+        while let Some(event) = net.b.poll_event() {
+            if let Event::Frame { lane, frame, .. } = event {
+                received.push((lane, frame.bytes().to_vec()));
+                net.b.release(frame);
+            }
+        }
+        received.len() == 2
+    });
+    assert!(received.contains(&(10, b"lane-10".to_vec())));
+    assert!(received.contains(&(11, b"lane-11".to_vec())));
+    assert_eq!(net.b.stats().lanes_refused, 0);
+    assert_eq!(net.a.budget().inner.used(), baseline_used);
 }

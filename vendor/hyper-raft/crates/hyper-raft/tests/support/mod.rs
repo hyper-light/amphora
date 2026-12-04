@@ -1532,7 +1532,7 @@ impl Replica for New {
                 }
                 output.persisted.extend(persist.entries.iter().map(said));
                 let disk = &mut persist.store.0;
-                disk.hold(ready.proposals(), ready.released());
+                disk.hold(persist.proposals, ready.released());
             } else {
                 output.persisted.extend(ready.entries().iter().map(said));
                 let disk = &mut self.raw.store_mut().0;

@@ -869,3 +869,90 @@ fn a_group_stopped_with_its_compaction_out_opens_again_at_once() {
         );
     }
 }
+
+#[test]
+fn group_store_steady_state_reuses_evicted_entry_buffers_and_encode_entry_into_matches() {
+    let entry = hyper_raft::proto::Entry {
+        entry_type: hyper_raft::proto::EntryType::EntryConfChangeV2,
+        term: 4,
+        index: 7,
+        context: b"ctx-bytes".to_vec(),
+        data: vec![0x7b; 256],
+    };
+    let expected = hyper_durable::encode_entry(&entry).unwrap();
+    let mut scratch = Vec::with_capacity(expected.len() + 64);
+    scratch.extend_from_slice(b"stale-prefix");
+    hyper_durable::encode_entry_into(&entry, &mut scratch).unwrap();
+    assert_eq!(scratch, expected);
+    assert_eq!(scratch.capacity(), expected.len() + 64);
+
+    // Closed-loop writes on a tiny group cache evict old buffers back into `GroupLog`'s pool
+    // and steady-state writes reuse them cleanly with full round-trip fidelity.
+    let log = Log::create(sim_file(99), config(16, 128), 1).unwrap();
+    let (mut r, waker, woken) = sole(&log);
+    settle(&mut r, &waker, &woken);
+    let mut payloads = Vec::new();
+    for i in 0..16u8 {
+        let p = vec![i.wrapping_add(1); 256];
+        payloads.push(p.clone());
+        r.propose(Vec::new(), p).unwrap();
+        settle(&mut r, &waker, &woken);
+    }
+    let committed: Vec<Vec<u8>> = r
+        .machine()
+        .now
+        .entries
+        .iter()
+        .filter(|(_, _, data)| !data.is_empty())
+        .map(|(_, _, data)| data.clone())
+        .collect();
+    assert_eq!(committed, payloads);
+}
+
+#[test]
+fn group_log_two_x_slack_guard_and_store_shrink_spares() {
+    let log = Log::create(sim_file(100), config(16, 128), 1).unwrap();
+    let mut store = GroupStore::claim(&log, 1).unwrap();
+    let (waker, woken) = store_waker();
+
+    // Write large (512 B) entries through a tiny group cache (128 B) so Mirror evicts old 512 B
+    // buffers into `GroupLog`'s spare pool cleanly.
+    let large = entries_of(1, 4, 512);
+    store.submit(&write_of(1, &large), &waker).unwrap();
+    answer_of(&mut store, &woken);
+
+    // Calling `shrink_spares` through `LogStore` drops pooled spares without harming reads or writes.
+    LogStore::shrink_spares(&mut store);
+    let mut read = Vec::new();
+    store.entries(1, 5, u64::MAX, &mut read).unwrap();
+    assert_eq!(read, large);
+
+    // On a direct `GroupLog`, a pooled large entry must not be handed to a tiny allocation (2x
+    // slack cap), and `shrink_spares` drains any pooled spares so the next take allocates cleanly.
+    let mut group = log.group(2).unwrap();
+    let big = hyper_log::Update {
+        entries: Some(hyper_log::Entries {
+            first: 1,
+            entries: (0..4)
+                .map(|_| hyper_log::Entry {
+                    term: 1,
+                    bytes: vec![0xcd; 512],
+                })
+                .collect(),
+        }),
+        ..hyper_log::Update::default()
+    };
+    let parts = group.parts(big).unwrap();
+    for p in parts {
+        group.write(p).unwrap();
+    }
+    let tiny = group.take_entry_buf(16);
+    assert!(
+        tiny.capacity() <= 32,
+        "16-byte entry must not receive 512 B evicted slab (cap={})",
+        tiny.capacity()
+    );
+    group.shrink_spares();
+    let after_shrink = group.take_entry_buf(512);
+    assert_eq!(after_shrink.capacity(), 512);
+}

@@ -148,8 +148,10 @@ pub trait Classes {
     /// right for a class whose frames the protocol above sends again (consensus messages). A class
     /// whose frames are their sender's only copy (a bus's messages) is lossless: a frame of it the
     /// budget cannot take now waits, its lane unread so QUIC's flow control holds its sender, until
-    /// the budget can ([`Endpoint::retry_reserving`]). One past its class's bound is still refused,
-    /// as it never fits. None is, unless a side says so.
+    /// the budget can ([`Endpoint::retry_reserving`]), and its outbound lane holds up to
+    /// [`Limits::lossless_lane_window`] frames past what QUIC took before refusing
+    /// [`Refusal::LaneFull`]. One past its class's bound is still refused, as it never fits. None
+    /// is, unless a side says so.
     fn lossless(class: Self::Class) -> bool {
         let _ = class;
         false

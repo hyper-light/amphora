@@ -845,6 +845,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc-fast"
+version = "1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e75b2483e97a5a7da73ac68a05b629f9c53cff58d8ed1c77866079e18b00dba5"
+dependencies = [
+ "digest",
+ "spin 0.10.1",
+]
+
+[[package]]
 name = "crc32c"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1394,7 +1404,7 @@ dependencies = [
  "hash32",
  "rustc_version",
  "serde",
- "spin",
+ "spin 0.9.9",
  "stable_deref_trait",
 ]
 
@@ -1435,7 +1445,7 @@ checksum = "e9025058dae765dee5070ec375f591e2ba14638c63feff74f13805a72e523163"
 name = "hyper-block"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "crc-fast",
  "getrandom 0.4.3",
  "hyper-rt",
  "hyper-sim",
@@ -1468,7 +1478,7 @@ dependencies = [
 name = "hyper-log"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "crc-fast",
  "getrandom 0.4.3",
  "hyper-block",
  "hyper-seal",
@@ -1480,7 +1490,7 @@ dependencies = [
 name = "hyper-raft"
 version = "0.1.0"
 dependencies = [
- "crc32c",
+ "crc-fast",
  "hyper-timing",
  "thiserror",
 ]
@@ -2875,6 +2885,12 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
  "lock_api",
 ]
+
+[[package]]
+name = "spin"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
 name = "stable_deref_trait"

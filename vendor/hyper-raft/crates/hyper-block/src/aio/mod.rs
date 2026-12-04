@@ -63,8 +63,8 @@ enum Kind {
     },
 }
 
-/// One batch out: its transfers, how many are still out, its first failure, and whether its
-/// flush is still to be issued.
+/// One batch out: its transfers, how many are still out, its first failure, whether its
+/// flush is still to be issued, and when all writes completed ahead of that flush.
 struct Batch {
     number: u64,
     /// Read only where transfers are issued: Linux.
@@ -74,6 +74,7 @@ struct Batch {
     outstanding: usize,
     failed: Option<DiskError>,
     flush_due: bool,
+    writes_done: Option<std::time::Instant>,
 }
 
 /// A file's transfers issued to the kernel's native AIO and reaped by the caller (module docs).
@@ -232,6 +233,7 @@ impl AioFile {
             outstanding: count,
             failed: None,
             flush_due: kind == Kind::Write { flush: true },
+            writes_done: None,
         });
         // A batch of no transfers that asks a flush goes straight to it.
         self.settle();
@@ -244,6 +246,13 @@ impl AioFile {
     /// The next answer, waiting for it: a batch's number and its answer. Batches are answered as
     /// they end, in any order. Refused with no batch out.
     pub fn answer(&mut self) -> Result<(u64, Answer), DiskError> {
+        let (number, answer, _) = self.answer_timed()?;
+        Ok((number, answer))
+    }
+
+    /// The next answer, waiting for it, along with when a write batch finished its transfers
+    /// ahead of any flush (`None` for reads or un-flushed batches).
+    pub fn answer_timed(&mut self) -> Result<(u64, Answer, Option<std::time::Instant>), DiskError> {
         loop {
             if let Some(done) = self.take_done() {
                 return Ok(done);
@@ -265,8 +274,8 @@ impl AioFile {
     /// The next answer if one has come; none otherwise, or with no batch out. Never waits on the
     /// kernel; a flush the kernel takes no AIO for is made here, in place.
     pub fn try_answer(&mut self) -> Result<Option<(u64, Answer)>, DiskError> {
-        if let Some(done) = self.take_done() {
-            return Ok(Some(done));
+        if let Some((number, answer, _)) = self.take_done() {
+            return Ok(Some((number, answer)));
         }
         if self.in_flight > 0 {
             self.reap(false)?;
@@ -275,7 +284,7 @@ impl AioFile {
                 self.fail_waiting(&e);
             }
         }
-        Ok(self.take_done())
+        Ok(self.take_done().map(|(number, answer, _)| (number, answer)))
     }
 
     /// Batches submitted and not yet answered.
@@ -295,7 +304,7 @@ impl AioFile {
     }
 
     /// A batch that has ended, taken out of the batches out.
-    fn take_done(&mut self) -> Option<(u64, Answer)> {
+    fn take_done(&mut self) -> Option<(u64, Answer, Option<std::time::Instant>)> {
         let at = self
             .out
             .iter()
@@ -305,7 +314,7 @@ impl AioFile {
             Some(e) => Err(e),
             None => Ok(batch.transfers),
         };
-        Some((batch.number, answer))
+        Some((batch.number, answer, batch.writes_done))
     }
 
     /// Issues the flush of every batch whose writes have all completed: through the context where
@@ -321,6 +330,7 @@ impl AioFile {
             if batch.failed.is_some() {
                 continue;
             }
+            batch.writes_done = Some(now());
             #[cfg(target_os = "linux")]
             if self.ctx.flushes() {
                 batch.outstanding = 1;
@@ -556,6 +566,14 @@ impl AioFile {
             batch.failed.get_or_insert(e);
         }
     }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "hyper-block's AIO file stamps write-phase completion ahead of its own flush for phase latency"
+)]
+fn now() -> std::time::Instant {
+    std::time::Instant::now()
 }
 
 #[cfg(all(test, target_os = "linux"))]

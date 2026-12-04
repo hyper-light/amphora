@@ -9,7 +9,7 @@ gate = ["bash scripts/gates.sh"]
 [projects.hyper-raft]
 kind = "git"
 repository = "https://github.com/hyper-light/hyper-raft"
-commit = "2fd413d088ad5d2cf80d289e932c024563a6fadd"
+commit = "474788560875a005958829398803543aeefcc436"
 path = "vendor/hyper-raft"
 take = [
   "Cargo.toml",

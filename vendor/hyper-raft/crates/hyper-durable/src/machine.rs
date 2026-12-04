@@ -24,6 +24,19 @@ pub trait StateMachine {
     fn apply(&mut self, entry: &EntryRef<'_>, answers: &mut Vec<Self::Answer>)
     -> Result<(), Fatal>;
 
+    /// Applies a contiguous batch of committed entries that change no configuration, appending
+    /// what each answers in log-index order. Defaults to calling [`StateMachine::apply`] in turn.
+    fn apply_batch(
+        &mut self,
+        entries: &[EntryRef<'_>],
+        answers: &mut Vec<Self::Answer>,
+    ) -> Result<(), Fatal> {
+        for entry in entries {
+            self.apply(entry, answers)?;
+        }
+        Ok(())
+    }
+
     /// A committed change of configuration at `at`, as its entry stated it (`change`, its
     /// context among it), left the group with `configuration`, which the machine keeps with its
     /// state from this index on; the configuration before is the machine's own

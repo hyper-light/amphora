@@ -37,7 +37,7 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use hyper_block::DiskError;
-use hyper_block::block::{BlockFile, Durable};
+use hyper_block::block::{Barrier, BlockFile, Durable};
 use hyper_block::buf::Alignment;
 use hyper_block::file::{CachingRequest, DeviceFile};
 use hyper_block::scratch::Scratch;
@@ -176,6 +176,9 @@ impl BlockFile for Member {
     fn sync_data(&self) -> Result<(), DiskError> {
         each!(self, f => f.sync_data())
     }
+    fn barrier_data(&self) -> Result<Barrier, DiskError> {
+        each!(self, f => f.barrier_data())
+    }
     fn fills_new_space(&self) -> bool {
         each!(self, f => f.fills_new_space())
     }
@@ -243,6 +246,15 @@ impl LogStore for Depth {
         visit: &mut dyn FnMut(EntryRef<'_>) -> bool,
     ) -> Result<(), StorageError> {
         self.0.visit(low, high, page, visit)
+    }
+    fn visit_batches(
+        &self,
+        low: u64,
+        high: u64,
+        page: u64,
+        visit: &mut dyn FnMut(&[EntryRef<'_>]) -> bool,
+    ) -> Result<(), StorageError> {
+        self.0.visit_batches(low, high, page, visit)
     }
     fn proposals(&self, into: &mut Vec<hyper_raft::proto::Entry>) -> Result<(), StorageError> {
         self.0.proposals(into)

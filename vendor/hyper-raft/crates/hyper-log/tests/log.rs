@@ -2327,12 +2327,12 @@ fn an_update_passed_over_for_room_is_written_in_the_next_frame() {
     let cfg = config_now(16, 64);
     let log = Log::create(device, cfg, ID).unwrap();
     let room = log.frame_room().unwrap();
-    let (hot, cold) = (room * 45 / 100, room * 60 / 100);
+    let (hot, cold) = (room * 55 / 100, room * 60 / 100);
     stepped.hold();
     let _released = stepped.released();
     let mut pending = vec![log.submit(9, Update::default()).unwrap()];
     stepped.held();
-    // The next frame takes 1's first, holds 1's second behind it, and passes 2 over.
+    // The next frame takes 1's first (55%), holds 1's second (55%, overflows frame 1), and passes 2 (60%) over.
     pending.push(log.submit(1, sized(1, hot)).unwrap());
     pending.push(log.submit(1, sized(2, hot)).unwrap());
     pending.push(log.submit(2, sized(1, cold)).unwrap());

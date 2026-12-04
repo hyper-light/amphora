@@ -54,7 +54,9 @@ use crate::compaction::Compaction;
 use crate::held::Held;
 use crate::machine::{Fatal, StateMachine};
 use crate::patience::{self, Patience};
-use crate::store::{Entries, EntryRef, Fault, Health, LogStore, Point, Write};
+use crate::store::{
+    Entries, EntryRef, Fault, Health, LogStore, Point, Write, visit_entries_in_batches,
+};
 
 /// How a replica runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -470,10 +472,43 @@ fn bytes(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
+/// Checked resident-byte estimate for proposing `count` entries with summed context and data
+/// capacities (`len.max(capacity)`).
+fn reserved_entry_bytes(
+    count: usize,
+    context_bytes: usize,
+    data_bytes: usize,
+) -> Result<u64, ReplicaError> {
+    let total = count
+        .checked_mul(std::mem::size_of::<Entry>())
+        .and_then(|n| n.checked_add(context_bytes))
+        .and_then(|n| n.checked_add(data_bytes))
+        .ok_or(ReplicaError::Budget(u64::MAX))?;
+    u64::try_from(total).map_err(|_| ReplicaError::Budget(u64::MAX))
+}
+
+/// Checked resident-byte estimate across a batch of `(context, data)` proposals.
+fn reserved_batch_bytes(entries: &[(Vec<u8>, Vec<u8>)]) -> Result<u64, ReplicaError> {
+    let mut total = entries
+        .len()
+        .checked_mul(std::mem::size_of::<Entry>())
+        .ok_or(ReplicaError::Budget(u64::MAX))?;
+    for (context, data) in entries {
+        total = total
+            .checked_add(context.len().max(context.capacity()))
+            .and_then(|n| n.checked_add(data.len().max(data.capacity())))
+            .ok_or(ReplicaError::Budget(u64::MAX))?;
+    }
+    u64::try_from(total).map_err(|_| ReplicaError::Budget(u64::MAX))
+}
+
 /// Whether `message` brings the core something it keeps: entries, a snapshot, or a context (a
-/// read's, which the core holds until it is confirmed).
+/// read's, which the core holds until it is confirmed). `MsgHeartbeatResponse` contexts only echo
+/// heartbeat or lease tokens back to the leader and are never retained.
 fn keeps_something(message: &Message) -> bool {
-    !message.entries.is_empty() || message.snapshot.is_some() || !message.context.is_empty()
+    !message.entries.is_empty()
+        || message.snapshot.is_some()
+        || (!message.context.is_empty() && message.msg_type != MessageType::MsgHeartbeatResponse)
 }
 
 /// Whether `message` answers what this member asked, which it answers with nothing.
@@ -722,8 +757,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// the commit fence's (Amphora's replication.md, "Decision (lane P6)": a caller's session runs
     /// on a connection of its own, lent the database's one write lock). Committed entries given to
     /// apply wait behind the fence, the core gives out no more (`RawNode::pause_apply`), and
-    /// everything else goes on: ticks, votes, appends and their writes. Lifted, what waits is
-    /// walked at the next drive as a range past a drive's page is, the commit fence's rule kept.
+    /// everything else goes on: ticks, votes, appends, snapshot installs (`MsgSnapshot` still calls
+    /// [`StateMachine::install`]), and their writes. Lifted, what waits is walked at the next
+    /// drive as a range past a drive's page is, the commit fence's rule kept.
     pub fn hold_apply(&mut self, held: bool) {
         self.held = held;
         if held {
@@ -947,6 +983,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         if B::BOUNDED {
             if !self.budget.reserve(len) {
                 self.node.raft.trim();
+                self.node.store_mut().log.shrink_spares();
                 self.settle();
                 if !self.budget.reserve(len) {
                     return Err(ReplicaError::Budget(len));
@@ -1334,12 +1371,20 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         })
     }
 
-    /// Proposes an entry of `data`, with `context` attached; only a leader takes it. The bytes
-    /// are moved into the log, not copied.
+    /// Proposes an entry of `data`, with `context` attached; only a leader takes it (witnesses
+    /// refuse with `NotPromotable`). The bytes are moved into the log, not copied.
     pub fn propose(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<(), ReplicaError> {
         self.guarded(|r| {
+            if r.witness {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
-            r.reserve(bytes(data.len().saturating_add(context.len())))?;
+            let needed = reserved_entry_bytes(
+                1,
+                context.len().max(context.capacity()),
+                data.len().max(data.capacity()),
+            )?;
+            r.reserve(needed)?;
             let proposed = r.node.propose(context, data);
             let outcome = r.heard(proposed);
             r.settle();
@@ -1350,17 +1395,21 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
     /// Proposes an entry for each `(context, data)`, in their order, as one message
     /// (`RawNode::propose_batch`): the leader appends them all at consecutive indexes and flushes
     /// them in one write, or appends none, and sends each follower appends held to the core's page
-    /// and entries per message, one where the follower's window holds them all. Their bytes are
-    /// reserved together, moved into the log, not copied.
+    /// and entries per message, one where the follower's window holds them all. Witnesses refuse
+    /// with `NotPromotable`. Their bytes are reserved together, moved into the log, not copied.
     pub fn propose_batch(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), ReplicaError> {
         self.guarded(|r| {
+            if r.witness {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
-            let total = entries.iter().fold(0usize, |total, (context, data)| {
-                total
-                    .saturating_add(context.len())
-                    .saturating_add(data.len())
-            });
-            r.reserve(bytes(total))?;
+            if entries.is_empty() {
+                return Err(ReplicaError::Refused(hyper_raft::Error::ProposalDropped(
+                    hyper_raft::Dropped::Empty,
+                )));
+            }
+            let needed = reserved_batch_bytes(&entries)?;
+            r.reserve(needed)?;
             let proposed = r.node.propose_batch(entries);
             let outcome = r.heard(proposed);
             r.settle();
@@ -1368,11 +1417,30 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         })
     }
 
-    /// Proposes by the fast track (`hyper_raft::fast`); the index proposed for.
+    /// The owner is done with the messages [`Output::messages`] gave: their vector and its
+    /// entries' byte buffers go back to the core as spares (`RawNode::recycle_messages`), and the
+    /// memory budget is settled to match.
+    pub fn recycle_messages(&mut self, messages: Vec<Message>) {
+        if self.fenced.is_none() {
+            self.node.recycle_messages(messages);
+            self.settle();
+        }
+    }
+
+    /// Proposes by the fast track (`hyper_raft::fast`); the index proposed for. Witnesses refuse
+    /// with `NotPromotable`.
     pub fn propose_fast(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<u64, ReplicaError> {
         self.guarded(|r| {
+            if r.witness {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
-            r.reserve(bytes(data.len().saturating_add(context.len())))?;
+            let needed = reserved_entry_bytes(
+                1,
+                context.len().max(context.capacity()),
+                data.len().max(data.capacity()),
+            )?;
+            r.reserve(needed)?;
             let proposed = r.node.propose_fast(context, data);
             let outcome = r.heard(proposed);
             r.settle();
@@ -1380,9 +1448,12 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         })
     }
 
-    /// Proposes a change of the configuration.
+    /// Proposes a change of the configuration. Witnesses refuse with `NotPromotable`.
     pub fn change(&mut self, context: Vec<u8>, change: &ConfChangeV2) -> Result<(), ReplicaError> {
         self.guarded(|r| {
+            if r.witness {
+                return Err(ReplicaError::Refused(hyper_raft::Error::NotPromotable));
+            }
             r.takes()?;
             r.reserve(bytes(change.encoded_len().saturating_add(context.len())))?;
             let proposed = r.node.propose_conf_change(context, change);
@@ -1492,21 +1563,22 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             .map_err(ReplicaError::Refused)
     }
 
-    /// The bytes of entries one message carries from the next append on
-    /// (`hyper_raft::RawNode::set_max_size_per_msg`): what the owner's transport carries in a
-    /// record, less the record's own bytes, said whenever that bound moves. Appends already built
-    /// keep their size. Refused, nothing changed, past what may be uncommitted.
-    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<(), ReplicaError> {
-        self.node
-            .set_max_size_per_msg(bytes)
-            .map_err(ReplicaError::Refused)
-    }
-
     /// What the member does with an append that arrives ahead of a hole
     /// (`hyper_raft::RawNode::set_ahead`): policy its owner sets once every peer can read a kept
     /// refusal, never part of what is durable.
     pub fn set_ahead(&mut self, ahead: hyper_raft::Ahead) {
         self.node.set_ahead(ahead);
+    }
+
+    /// The bytes of entries one message carries from the next append on
+    /// (`hyper_raft::RawNode::set_max_size_per_msg`): what the owner's transport carries in a
+    /// record, less the record's own bytes, said whenever that bound moves. Appends already built
+    /// keep their size. Refused, nothing changed, past what may be uncommitted.
+    pub fn set_max_size_per_msg(&mut self, bytes: u64) -> Result<(), ReplicaError> {
+        self.guarded(|r| {
+            let set = r.node.set_max_size_per_msg(bytes);
+            r.heard(set)
+        })
     }
 
     /// The member's election priority (`hyper_raft::RawNode::set_priority`): policy its owner
@@ -1822,7 +1894,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
 
     fn driven(&mut self) -> Driven {
         let slot = self.has_slot();
-        let paged = self.paged && self.fence.is_some();
+        let paged = !self.held && self.paged && self.fence.is_some();
         let more = self.stall.is_none()
             && (paged
                 || (slot
@@ -2315,7 +2387,8 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
                 || persist
                     .snapshot
                     .is_some_and(|s| !proto::snapshot_is_empty(s))
-        } || !ready.proposals().is_empty();
+                || !persist.proposals.is_empty()
+        };
         let (hard, vote) = self.hard_of(ready.hard_state(), carries)?;
         let installs = self
             .node
@@ -2455,7 +2528,7 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             start,
             entries: entries_of(persist.entries, start),
             hard_state: hard,
-            proposals: ready.proposals(),
+            proposals: persist.proposals,
             released: ready.released(),
         };
         if write.is_empty() {
@@ -2485,7 +2558,9 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             .map(|s| bytes(s.data.len()));
         if self.fence.take().is_some() {
             self.paged = false;
-            self.node.resume_apply();
+            if !self.held {
+                self.node.resume_apply();
+            }
         }
     }
 
@@ -2647,64 +2722,26 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         let held = node.store();
         let unstable = node.raft.log().unstable().entries();
         let tail = unstable.first().map_or(u64::MAX, |e| e.index);
-        let mut stop = Stop::Done;
-        let mut step = |entry: EntryRef<'_>| -> bool {
-            let fenced =
-                entry.changes_configuration() || (!witness && machine.acts_at_start(&entry));
-            if fenced && entry.index > durable {
-                stop = Stop::Fence(entry.index);
-                return true;
-            }
-            // One page a drive, as one `Ready` a drive (§7's quantum), and at least one entry.
-            let bytes = entry.encoded_bytes();
-            if *drive_applied > 0 && drive_applied.saturating_add(bytes) > page {
-                stop = Stop::Page(entry.index);
-                return true;
-            }
-            *drive_applied = drive_applied.saturating_add(bytes);
-            // Applied from here, or failed, which fences the replica: it counts afresh at open.
-            let Ok(size) = u32::try_from(bytes) else {
-                stop = Stop::Failed(Cause::Invariant("an entry past four gibibytes"));
-                return true;
-            };
-            if sizes.try_reserve(1).is_err() {
-                stop = Stop::Failed(Cause::Core(hyper_raft::Error::Memory));
-                return true;
-            }
-            if sizes.is_empty() {
-                *sizes_from = entry.index;
-            }
-            sizes.push_back(size);
-            *compactable = compactable.saturating_add(bytes);
-            if entry.changes_configuration() {
-                stop = match change_of(&entry) {
-                    Ok(change) => Stop::Change(point_of(&entry), change),
-                    Err(cause) => Stop::Failed(cause),
-                };
-                return true;
-            }
-            if witness {
-                *applied = point_of(&entry);
-                return false;
-            }
-            match machine.apply(&entry, &mut out.answers) {
-                Ok(()) => {
-                    *applied = point_of(&entry);
-                    false
-                }
-                Err(fatal) => {
-                    stop = Stop::Failed(Cause::Machine(fatal));
-                    true
-                }
-            }
+        let mut walk = BatchWalk {
+            machine,
+            answers: &mut out.answers,
+            applied,
+            compactable,
+            sizes,
+            sizes_from,
+            drive_applied,
+            durable,
+            page,
+            witness,
+            stop: Stop::Done,
         };
         let end = last.saturating_add(1);
         let mut stopped = false;
         if next < tail {
             let walked = held
                 .log
-                .visit(next, end.min(tail), held.page, &mut |entry| {
-                    stopped = step(entry);
+                .visit_batches(next, end.min(tail), held.page, &mut |batch| {
+                    stopped = walk.step_batch(batch);
                     stopped
                 });
             if let Err(error) = walked {
@@ -2712,13 +2749,18 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             }
         }
         if !stopped && end > tail {
-            for entry in unstable.iter().filter(|e| e.index >= next && e.index < end) {
-                if step(EntryRef::of(entry)) {
-                    break;
-                }
+            let from = next.max(tail);
+            let skip = usize::try_from(from.saturating_sub(tail)).unwrap_or(usize::MAX);
+            let take = usize::try_from(end.saturating_sub(from)).unwrap_or(usize::MAX);
+            let slice = unstable
+                .get(skip..skip.saturating_add(take).min(unstable.len()))
+                .unwrap_or(&[]);
+            if let Err(error) = visit_entries_in_batches(slice, &mut |batch| walk.step_batch(batch))
+            {
+                return Stop::Failed(Cause::Core(hyper_raft::Error::Storage(error)));
             }
         }
-        stop
+        walk.stop
     }
 
     /// A committed change of configuration: the core applies it, and the state machine keeps
@@ -3255,4 +3297,100 @@ fn repair_at_open<L: LogStore>(log: &mut L, durable: Point) -> Result<crate::Sto
     };
     log.write_now(&write).map_err(OpenError::Log)?;
     log.view().map_err(OpenError::Log)
+}
+
+/// Batched walk state over a contiguous slice of committed entries.
+struct BatchWalk<'a, M: StateMachine> {
+    machine: &'a mut M,
+    answers: &'a mut Vec<M::Answer>,
+    applied: &'a mut Point,
+    compactable: &'a mut u64,
+    sizes: &'a mut VecDeque<u32>,
+    sizes_from: &'a mut u64,
+    drive_applied: &'a mut u64,
+    durable: u64,
+    page: u64,
+    witness: bool,
+    stop: Stop,
+}
+
+impl<M: StateMachine> BatchWalk<'_, M> {
+    fn step_batch(&mut self, batch: &[EntryRef<'_>]) -> bool {
+        for (i, entry) in batch.iter().enumerate() {
+            if let Some(reason) = self.stop_before(entry, i.saturating_add(1)) {
+                if !self.flush(batch.get(..i).unwrap_or(&[])) {
+                    return true;
+                }
+                self.stop = reason;
+                return true;
+            }
+            if entry.changes_configuration() {
+                if !self.flush(batch.get(..i).unwrap_or(&[])) {
+                    return true;
+                }
+                self.take_change(entry);
+                return true;
+            }
+            *self.drive_applied = self.drive_applied.saturating_add(entry.encoded_bytes());
+        }
+        !self.flush(batch)
+    }
+
+    fn stop_before(&mut self, entry: &EntryRef<'_>, pending_after: usize) -> Option<Stop> {
+        let fenced =
+            entry.changes_configuration() || (!self.witness && self.machine.acts_at_start(entry));
+        if fenced && entry.index > self.durable {
+            return Some(Stop::Fence(entry.index));
+        }
+        let bytes = entry.encoded_bytes();
+        if *self.drive_applied > 0 && self.drive_applied.saturating_add(bytes) > self.page {
+            return Some(Stop::Page(entry.index));
+        }
+        if u32::try_from(bytes).is_err() {
+            return Some(Stop::Failed(Cause::Invariant(
+                "an entry past four gibibytes",
+            )));
+        }
+        if self.sizes.try_reserve(pending_after).is_err() {
+            return Some(Stop::Failed(Cause::Core(hyper_raft::Error::Memory)));
+        }
+        None
+    }
+
+    fn flush(&mut self, slice: &[EntryRef<'_>]) -> bool {
+        if slice.is_empty() {
+            return true;
+        }
+        if !self.witness
+            && let Err(fatal) = self.machine.apply_batch(slice, self.answers)
+        {
+            self.stop = Stop::Failed(Cause::Machine(fatal));
+            return false;
+        }
+        for entry in slice {
+            self.record_size(entry);
+            *self.applied = point_of(entry);
+        }
+        true
+    }
+
+    fn take_change(&mut self, entry: &EntryRef<'_>) {
+        let bytes = entry.encoded_bytes();
+        *self.drive_applied = self.drive_applied.saturating_add(bytes);
+        self.record_size(entry);
+        self.stop = match change_of(entry) {
+            Ok(change) => Stop::Change(point_of(entry), change),
+            Err(cause) => Stop::Failed(cause),
+        };
+    }
+
+    fn record_size(&mut self, entry: &EntryRef<'_>) {
+        let bytes = entry.encoded_bytes();
+        let size = u32::try_from(bytes).unwrap_or(u32::MAX);
+        if self.sizes.is_empty() {
+            *self.sizes_from = entry.index;
+        }
+        self.sizes.push_back(size);
+        *self.compactable = self.compactable.saturating_add(bytes);
+    }
 }

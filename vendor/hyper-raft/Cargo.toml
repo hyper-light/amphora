@@ -37,8 +37,9 @@ raft = { version = "0.7.0", git = "https://github.com/tikv/raft-rs", rev = "8e4c
 raft-proto = { version = "0.7.0", git = "https://github.com/tikv/raft-rs", rev = "8e4cef172421bf77b2ae1c26628a9531b0be41f0", default-features = false, features = ["prost-codec"] }
 slog = "2.7"
 thiserror = "2.0"
-# The log's checksum, CRC-32C, which hyper-log computes with the `crc32c` crate (in place of
-# mantle-crc's `crc-fast`).
+# CRC-32C (Castagnoli): `hyper-log`, `hyper-block`, `hyper-raft` and `hyper-transport` use
+# `crc-fast` (hardware-accelerated carry-less multiply); remaining crates not yet migrated still
+# use `crc32c`.
 crc32c = "0.6"
 crc-fast = { version = "1.10", default-features = false, features = ["std", "vpclmulqdq"] }
 # Segment nonces and scratch-file names from the operating system's random source.

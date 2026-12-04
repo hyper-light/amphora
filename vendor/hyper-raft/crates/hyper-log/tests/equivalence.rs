@@ -349,7 +349,8 @@ fn canonical(mut image: Vec<u8>) -> Vec<u8> {
             let valid = hyper_log::format::SegmentHeader::decode(block).is_some();
             let incarnation = u64::from_le_bytes(block[24..32].try_into().unwrap());
             image[at + 32..at + 40].copy_from_slice(&incarnation.to_le_bytes());
-            let crc = crc32c::crc32c(&image[at..at + 48]) ^ (u32::from(!valid) * u32::MAX);
+            let crc =
+                hyper_log::codec::crc32c(&image[at..at + 48]) ^ (u32::from(!valid) * u32::MAX);
             image[at + 48..at + 52].copy_from_slice(&crc.to_le_bytes());
         } else if block.len() >= 68 && block.starts_with(b"MNLF") && block[4] == 3 {
             let header = hyper_log::format::FrameHeader::decode(block).unwrap();
@@ -357,9 +358,10 @@ fn canonical(mut image: Vec<u8>) -> Vec<u8> {
             let end = (at + len).min(image.len());
             let valid = header.verifies(&image[at..end]);
             image[at + 32..at + 40].copy_from_slice(&header.incarnation.to_le_bytes());
-            let mut crc = crc32c::crc32c(&image[at..at + 64]);
-            crc = crc32c::crc32c_append(crc, &image[(at + 68).min(end)..end]);
-            crc ^= u32::from(!valid) * u32::MAX;
+            let mut hasher = hyper_log::codec::Crc32c::new();
+            hasher.update(&image[at..at + 64]);
+            hasher.update(&image[(at + 68).min(end)..end]);
+            let crc = hasher.finish() ^ (u32::from(!valid) * u32::MAX);
             image[at + 64..at + 68].copy_from_slice(&crc.to_le_bytes());
         }
         at += BLOCK;

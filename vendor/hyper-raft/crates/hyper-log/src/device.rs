@@ -56,6 +56,15 @@ pub(crate) const JOBS: usize = 3;
 /// and a stale word about the frame before, which the device drops.
 pub(crate) const MORE: usize = 2;
 
+/// Concurrent transfers in one Linux AIO frame batch: frame buffer and persist record
+/// (`Device::frame_aio`).
+#[cfg(target_os = "linux")]
+const AIO_WRITES: usize = 2;
+
+/// Number of in-flight AIO batches per [`Device`]: one frame job executes at a time.
+#[cfg(target_os = "linux")]
+const AIO_BATCHES: usize = 1;
+
 /// Jobs the I/O thread's queue holds at most: the owner has one job out at a time, and gives the
 /// next only once the last is back, which the I/O thread took from its queue before doing it.
 pub(crate) const REQUESTS: usize = 1;
@@ -491,6 +500,17 @@ pub(crate) struct Device<F> {
     /// of already-quarantined groups inside verified frames while still failing closed on any
     /// framing error or unmoved live piece.
     quarantining: bool,
+    /// Optional Linux native-AIO submitter for parallel `(frame, record)` writes + flush on a
+    /// direct [`hyper_block::file::DeviceFile`].
+    #[cfg(target_os = "linux")]
+    aio: Option<AioBatch>,
+}
+
+/// Pre-allocated Linux AIO batcher reusing one 2-slot `Transfers` vector across every frame.
+#[cfg(target_os = "linux")]
+struct AioBatch {
+    aio: hyper_block::aio::AioFile,
+    transfers: hyper_block::aio::Transfers,
 }
 
 /// A running mean of nanoseconds, of every sample since the log opened: no constant weighs them.
@@ -551,6 +571,8 @@ impl<F: BlockFile> Device<F> {
             costs: Costs::default(),
             steady: false,
             quarantining: false,
+            #[cfg(target_os = "linux")]
+            aio: None,
         }
     }
 
@@ -571,6 +593,31 @@ impl<F: BlockFile> Device<F> {
     /// The device of a sealed log, which checks every frame it reads against `mac`.
     pub(crate) fn sealed(mut self, mac: Option<hyper_seal::log::FrameMac>) -> Self {
         self.mac = mac;
+        self
+    }
+
+    /// Enables Linux native AIO parallel `(frame, record)` writes when `F` is a direct
+    /// [`hyper_block::file::DeviceFile`] and the kernel grants an AIO context, falling back cleanly
+    /// to [`BlockFile`] on non-Linux, buffered files, custom `BlockFile` wrappers, or `EAGAIN`.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    pub(crate) fn with_aio(mut self) -> Self
+    where
+        F: 'static,
+    {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(df) =
+                (&self.file as &dyn Any).downcast_ref::<hyper_block::file::DeviceFile>()
+                && df.caching() == hyper_block::file::Caching::Direct
+                && let Ok(dup) = df.try_clone()
+                && let Ok(aio) = hyper_block::aio::AioFile::new(dup, AIO_WRITES, AIO_BATCHES)
+            {
+                self.aio = Some(AioBatch {
+                    aio,
+                    transfers: Vec::with_capacity(AIO_WRITES),
+                });
+            }
+        }
         self
     }
 
@@ -639,7 +686,17 @@ impl<F: BlockFile> Device<F> {
     /// confirmation is ordered behind the frame and its record and made durable together under one
     /// `sync_data()`. Publication (`Completion::Frame`) and all durable answers (`before` and
     /// `these`) are deferred strictly until that single `sync_data()` succeeds.
-    fn frame(
+    fn frame(&mut self, f: Frame, answers: &mut Vec<Answering>, lines: &Lines<F>) -> Completion {
+        #[cfg(target_os = "linux")]
+        if self.aio.is_some() {
+            return self.frame_aio(f, answers, lines);
+        }
+        self.frame_block(f, answers, lines)
+    }
+
+    /// Synchronous [`BlockFile`] frame path (used on macOS/Windows, buffered handles, custom
+    /// [`BlockFile`] wrappers/simulators, and Linux fallback when AIO is unavailable).
+    fn frame_block(
         &mut self,
         mut f: Frame,
         answers: &mut Vec<Answering>,
@@ -663,6 +720,56 @@ impl<F: BlockFile> Device<F> {
             }
         }
         self.frame_unbarriered(f, started, written, timing, answers, lines)
+    }
+
+    /// Linux native AIO path: submits `(frame, record)` concurrently with `flush = true` reusing
+    /// the pre-allocated 2-slot `Transfers` `Vec` (zero steady-state allocations).
+    #[cfg(target_os = "linux")]
+    fn frame_aio(
+        &mut self,
+        mut f: Frame,
+        answers: &mut Vec<Answering>,
+        lines: &Lines<F>,
+    ) -> Completion {
+        let Some(batcher) = self.aio.as_mut() else {
+            return self.frame_block(f, answers, lines);
+        };
+        let (outcome, times) = submit_and_flush_aio(batcher, &mut f);
+        let took_ns = stats::nanos(times.started, times.ended);
+        let write_ns = stats::nanos(times.started, times.written.unwrap_or(times.ended));
+        let flush_ns = times.written.map(|w| stats::nanos(w, times.ended));
+        let mut timing = Timing {
+            took_ns,
+            write_ns,
+            flush_ns,
+            bytes: 0,
+            flushed_at: None,
+            durable_write: false,
+            durable_fallback: false,
+            flushed_confirmation: false,
+            barrier_confirmation: false,
+            zeroed: 0,
+        };
+        let bytes = match outcome {
+            Ok(bytes) => bytes,
+            Err(e) => return failed_frame(f, Err(e), timing),
+        };
+        timing.bytes = bytes;
+        timing.flushed_at = Some(times.ended);
+        if let Some(flush_ns) = flush_ns {
+            self.costs.flush.add(flush_ns);
+        }
+        if self.costs.record.get().is_none() {
+            // The frame body and persist record ran in parallel in `write_ns`; seed `0` once so
+            // `flushing_is_cheaper` compares pure `flush_ns` without charging payload bytes.
+            self.costs.record.add(0);
+        }
+        let confirming = !(f.more || self.follows(f.sequence));
+        answers.append(&mut f.before);
+        if !confirming {
+            return failed_frame(f, Ok(()), timing);
+        }
+        self.publish_and_confirm(f, timing, answers, lines)
     }
 
     /// Completes a solo frame whose `frame` and `record` are ordered behind `barrier_data()`:
@@ -699,8 +806,14 @@ impl<F: BlockFile> Device<F> {
         self.costs.flush.add(flush_ns);
 
         // Both the frame and its confirmation are now durable under the single sync_data().
-        // Queue Completion::Frame before Carrier::run queues Completion::Confirm so the owner
-        // always processes them in order before any newly woken caller's next message.
+        // Move `f.before` into `answers` BEFORE constructing `Completion::Frame` so the emptied
+        // `Vec<Answering>` (with its retained heap capacity) rides back to `Owner::written` via
+        // `flushed_word.before` and is recycled into `buffers.answering`, matching the unbarriered
+        // path (zero steady-state allocations). Queue `Completion::Frame` before `Carrier::run`
+        // queues `Completion::Confirm` so the owner processes them in order before any newly woken
+        // caller's next message.
+        let before_len = answers.len();
+        answers.append(&mut f.before);
         let flushed_word = Completion::Frame {
             frame: f.frame,
             record: f.record,
@@ -708,12 +821,13 @@ impl<F: BlockFile> Device<F> {
             result: Ok(()),
             timing,
             confirming: true,
-            before: Vec::new(),
+            before: f.before,
             these: Vec::new(),
         };
         if publish_flushed(flushed_word, lines) {
-            answers.append(&mut f.before);
             answers.append(&mut f.these);
+        } else {
+            answers.truncate(before_len);
         }
         let confirm_write_ns = stats::nanos(confirm_started, confirm_written);
         let confirm_timing = Timing {
@@ -754,26 +868,29 @@ impl<F: BlockFile> Device<F> {
             answers.append(&mut f.before);
         }
         if !confirming {
-            return Completion::Frame {
-                frame: f.frame,
-                record: f.record,
-                confirm: f.confirm,
-                result,
-                timing,
-                confirming,
-                before: f.before,
-                these: f.these,
-            };
+            return failed_frame(f, result, timing);
         }
+        self.publish_and_confirm(f, timing, answers, lines)
+    }
+
+    /// Publishes a flushed solo frame to the owner, answers `before`, and issues its own
+    /// standalone confirmation (`Device::confirm`).
+    fn publish_and_confirm(
+        &mut self,
+        mut f: Frame,
+        timing: Timing,
+        answers: &mut Vec<Answering>,
+        lines: &Lines<F>,
+    ) -> Completion {
         // The owner publishes the frame, and gives back the frame before's room, while the
         // confirmation is written; the frame before's callers are answered then.
         let flushed = Completion::Frame {
             frame: f.frame,
             record: f.record,
             confirm: AlignedBuf::empty(),
-            result,
+            result: Ok(()),
             timing,
-            confirming,
+            confirming: true,
             before: f.before,
             these: Vec::new(),
         };
@@ -1265,5 +1382,187 @@ fn publish_flushed<F>(flushed: Completion, lines: &Lines<F>) -> bool {
         Err(TrySendError::Full(word) | TrySendError::Disconnected(word)) => {
             lines.inbox.send(Message::Done(word)).is_ok()
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pad_in_place(buf: &mut AlignedBuf) -> Result<u64, LogError> {
+    let padded_len = buf.padded().map_err(|e| LogError::Disk(e.into()))?.len();
+    buf.set_len(padded_len)
+        .map_err(|e| LogError::Disk(e.into()))?;
+    Ok(u64::try_from(padded_len).unwrap_or(u64::MAX))
+}
+
+#[cfg(target_os = "linux")]
+fn restore_frame_buffers(back: &mut hyper_block::aio::Transfers, f: &mut Frame) {
+    if let Some((record, _)) = back.pop() {
+        f.record = record;
+    }
+    if let Some((frame, _)) = back.pop() {
+        f.frame = frame;
+    }
+    back.clear();
+}
+
+#[cfg(target_os = "linux")]
+struct AioTimes {
+    started: std::time::Instant,
+    written: Option<std::time::Instant>,
+    ended: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
+fn reap_aio_batch(
+    aio: &mut hyper_block::aio::AioFile,
+    seq: u64,
+    slot: &mut hyper_block::aio::Transfers,
+    f: &mut Frame,
+) -> (Result<(), LogError>, Option<std::time::Instant>) {
+    loop {
+        match aio.answer_timed() {
+            Ok((done, Ok(mut back), written)) if done == seq => {
+                restore_frame_buffers(&mut back, f);
+                *slot = back;
+                return (Ok(()), written);
+            }
+            Ok((done, Err(err), written)) if done == seq => {
+                return (Err(LogError::from(err)), written);
+            }
+            Ok(_) => {}
+            Err(err) => return (Err(LogError::from(err)), None),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn submit_and_flush_aio(
+    batcher: &mut AioBatch,
+    f: &mut Frame,
+) -> (Result<u64, LogError>, AioTimes) {
+    let started = stats::now();
+    let bytes = match (pad_in_place(&mut f.frame), pad_in_place(&mut f.record)) {
+        (Ok(a), Ok(b)) => a.saturating_add(b),
+        (Err(e), _) | (_, Err(e)) => {
+            return (
+                Err(e),
+                AioTimes {
+                    started,
+                    written: None,
+                    ended: stats::now(),
+                },
+            );
+        }
+    };
+    let mut transfers = std::mem::take(&mut batcher.transfers);
+    transfers.clear();
+    transfers.push((std::mem::replace(&mut f.frame, AlignedBuf::empty()), f.at));
+    transfers.push((
+        std::mem::replace(&mut f.record, AlignedBuf::empty()),
+        f.record_at,
+    ));
+    let seq = match batcher.aio.submit_writes(transfers, true) {
+        Ok(seq) => seq,
+        Err((err, mut back)) => {
+            restore_frame_buffers(&mut back, f);
+            batcher.transfers = back;
+            return (
+                Err(LogError::from(err)),
+                AioTimes {
+                    started,
+                    written: None,
+                    ended: stats::now(),
+                },
+            );
+        }
+    };
+    let (outcome, written) = reap_aio_batch(&mut batcher.aio, seq, &mut batcher.transfers, f);
+    let ended = stats::now();
+    let times = AioTimes {
+        started,
+        written,
+        ended,
+    };
+    match outcome {
+        Ok(()) => (Ok(bytes), times),
+        Err(e) => (Err(e), times),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hyper_block::buf::Alignment;
+    use hyper_block::file::{CachingRequest, DeviceFile};
+
+    use super::*;
+
+    #[test]
+    fn with_aio_falls_back_gracefully_on_buffered_and_non_linux_or_executes_on_linux_direct() {
+        let dir = tempfile::tempdir().unwrap();
+        let align = Alignment::new(4096).unwrap();
+        let buf_path = dir.path().join("buffered.log");
+        let buf_file = DeviceFile::open(&buf_path, true, CachingRequest::Buffered, align).unwrap();
+        let (_more_tx, more_rx) = sync_channel(4);
+        let pool = Pool::new(align, 64 << 10, 64 << 10);
+        let dev = Device::new(buf_file, pool, 64 << 10, more_rx).with_aio();
+        #[cfg(target_os = "linux")]
+        assert!(
+            dev.aio.is_none(),
+            "buffered DeviceFile must never open AioFile"
+        );
+        drop(dev.into_file());
+
+        let direct_path = dir.path().join("direct.log");
+        let direct_file =
+            DeviceFile::open(&direct_path, true, CachingRequest::PreferDirect, align).unwrap();
+        let caching = direct_file.caching();
+        let (_more_tx, more_rx) = sync_channel(4);
+        let pool = Pool::new(align, 64 << 10, 64 << 10);
+        let dev = Device::new(direct_file, pool, 64 << 10, more_rx).with_aio();
+        #[cfg(target_os = "linux")]
+        if caching == hyper_block::file::Caching::Direct
+            && let Some(batcher) = dev.aio.as_ref()
+        {
+            assert_eq!(batcher.transfers.capacity(), AIO_WRITES);
+        }
+        let _ = caching;
+        drop(dev.into_file());
+
+        // End-to-end Log::create + write + reopen over PreferDirect verifies AIO write+flush on
+        // Linux Direct files and BlockFile fallback everywhere else.
+        let log_path = dir.path().join("aio-log.wal");
+        let file = DeviceFile::open(&log_path, true, CachingRequest::PreferDirect, align).unwrap();
+        let cfg = crate::Config {
+            segment_bytes: 16 * 4096,
+            max_segments: 4,
+            max_groups: 4,
+            group_entries: 64,
+            group_bytes: 64 << 10,
+            group_cache: 16 << 10,
+            queue_submissions: 16,
+            waits: crate::Waits::Never,
+        };
+        let log = crate::Log::create(file, cfg, 0x4149_4f01).unwrap();
+        for idx in 1..=3u64 {
+            log.write(
+                1,
+                crate::Update {
+                    entries: Some(crate::Entries {
+                        first: idx,
+                        entries: vec![crate::Entry {
+                            term: 1,
+                            bytes: vec![u8::try_from(idx).unwrap(); 64],
+                        }],
+                    }),
+                    ..crate::Update::default()
+                },
+            )
+            .unwrap();
+        }
+        drop(log.close().unwrap());
+        let file = DeviceFile::open(&log_path, false, CachingRequest::PreferDirect, align).unwrap();
+        let (reopened, rec) = crate::Log::open(file, cfg, 0x4149_4f01).unwrap();
+        assert!(rec.damaged.is_empty());
+        assert_eq!(reopened.view(1).unwrap().unwrap().last, 3);
+        drop(reopened.close().unwrap());
     }
 }

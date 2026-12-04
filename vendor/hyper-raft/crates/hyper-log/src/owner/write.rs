@@ -16,7 +16,7 @@
 //! submissions were admitted while the frame was on the device: what the writer found queued
 //! when its flush returned.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use hyper_block::block::BlockFile;
@@ -626,79 +626,103 @@ impl<F: BlockFile + 'static> Owner<F> {
         laid: &mut Laid<F>,
     ) -> Result<bool, LogError> {
         let mut refused = false;
-        let mut seen = std::mem::take(&mut self.buffers.seen);
-        seen.clear();
+        let mut overlays = std::mem::take(&mut self.buffers.overlays);
+        overlays.clear();
         let mut new_groups = 0usize;
         while let Some(s) = batch.pop_front() {
-            if !seen.insert(s.group) {
+            if overlays.get(&s.group).is_some_and(|ov| ov.blocked) {
                 self.schedule.held.push_back(s);
                 continue;
             }
-            match self.lay(s, payload, laid, new_groups, batch) {
+            match self.lay(s, payload, laid, &mut overlays, new_groups, batch) {
                 Ok(Some(new)) => new_groups = new_groups.saturating_add(usize::from(new)),
                 Ok(None) => refused = true,
                 Err(e) => {
-                    self.buffers.seen = seen;
+                    self.buffers.overlays = overlays;
                     return Err(e);
                 }
             }
         }
-        self.buffers.seen = seen;
+        self.buffers.overlays = overlays;
         Ok(refused)
     }
 
-    /// Lays one update into the frame: `Some(new group)` once laid or held for room, `None` if
-    /// refused and answered. One that does not encode goes back to the front of `batch`.
+    /// Lays one update into the frame: `Some(new group)` once laid or held for room/barrier,
+    /// `None` if refused and answered. One that does not encode goes back to the front of `batch`.
     fn lay(
         &mut self,
         mut s: Submission<F>,
         payload: &mut Payload,
         laid: &mut Laid<F>,
+        overlays: &mut HashMap<u128, writer::GroupOverlay>,
         new_groups: usize,
         batch: &mut VecDeque<Submission<F>>,
     ) -> Result<Option<bool>, LogError> {
+        let group = s.group;
         if self.behind(&s) {
-            let group = s.group;
+            mark_blocked(overlays, group);
             self.answer(s, Err(LogError::Behind(group)));
             return Ok(None);
         }
-        let (new, len) = match self.fits(&s, new_groups) {
-            Ok(checked) => checked,
+        let (new, next, len) = match self.fits(&s, overlays.get(&group), new_groups) {
+            Ok(Some(checked)) => checked,
+            Ok(None) => {
+                mark_blocked(overlays, group);
+                self.schedule.held.push_back(s);
+                return Ok(Some(false));
+            }
             Err(e) => {
+                mark_blocked(overlays, group);
                 self.answer(s, Err(e));
                 return Ok(None);
             }
         };
         if payload.len().saturating_add(len) > self.p.frame_room {
-            // The group stays taken for this frame: its later updates wait behind this one, so
-            // its updates become durable in the order submitted. Passed over, it goes ahead of
-            // every class from the next frame on, behind only those passed over before it.
-            s.tags.passed.get_or_insert(self.schedule.walks);
+            // The group is blocked for the rest of this frame: its later updates wait behind this
+            // one, so its updates become durable in the order submitted. Passed over behind other
+            // groups (`!already_served`), it goes ahead of every class from the next frame on; a
+            // group already served in this frame waits by fair-queueing start tags instead.
+            let already_served = overlays.contains_key(&group);
+            mark_blocked(overlays, group);
+            if !already_served {
+                s.tags.passed.get_or_insert(self.schedule.walks);
+            }
             self.schedule.held.push_back(s);
             return Ok(Some(false));
         }
         let Some(placement) = writer::encode(
             payload,
             &mut laid.records,
-            s.group,
+            group,
             &s.update,
             s.marks,
             self.p.tag,
         ) else {
+            mark_blocked(overlays, group);
             batch.push_front(s);
             return Err(LogError::TooLarge(len));
         };
         self.schedule.virtual_time = self.schedule.virtual_time.max(s.tags.start);
         laid.taken.push((s, placement));
+        overlays.insert(group, next);
         Ok(Some(new))
     }
 
-    /// Whether `s` may be written as its group stands and fits a frame: whether it makes a new
-    /// group, and the payload bytes its records take.
-    fn fits(&self, s: &Submission<F>, new_groups: usize) -> Result<(bool, usize), LogError> {
-        let new = writer::validate(&self.state, &self.p.config, s, new_groups)?;
+    /// Whether `s` may be written in this frame against prior overlay state (`Some`), or must break
+    /// to the next frame behind prior updates for its group (`None`).
+    fn fits(
+        &self,
+        s: &Submission<F>,
+        overlay: Option<&writer::GroupOverlay>,
+        new_groups: usize,
+    ) -> Result<Option<(bool, writer::GroupOverlay, usize)>, LogError> {
+        let (new, next) =
+            match writer::validate_in_frame(&self.state, &self.p.config, s, overlay, new_groups)? {
+                writer::Admitted::Accept { new, next } => (new, next),
+                writer::Admitted::HoldForNextFrame => return Ok(None),
+            };
         match writer::submission_len(s.group, &s.update, s.marks, self.p.tag) {
-            Some(len) if len <= self.p.frame_room => Ok((new, len)),
+            Some(len) if len <= self.p.frame_room => Ok(Some((new, next, len))),
             Some(len) => Err(LogError::TooLarge(len)),
             None => Err(LogError::TooLarge(usize::MAX)),
         }
@@ -1035,7 +1059,14 @@ impl<F: BlockFile + 'static> Owner<F> {
         b.persist.sequence = sequence;
         b.persist.confirms = confirms;
         b.persist.groups.clear();
-        b.persist.groups.extend(updates.map(writer::persisted));
+        b.persist_index.clear();
+        for s in updates {
+            push_persisted(
+                &mut b.persist.groups,
+                &mut b.persist_index,
+                writer::persisted(s),
+            );
+        }
         b.record_bytes.clear();
         b.persist.sealed = self.seal.is_some();
         b.persist
@@ -1319,6 +1350,7 @@ impl<F: BlockFile + 'static> Owner<F> {
         result: Result<(), LogError>,
         these: Vec<Answering>,
         durable: Option<Instant>,
+        barrier: bool,
     ) {
         let Phase::Confirming { mut frame, forget } =
             std::mem::replace(&mut self.phase, Phase::Idle)
@@ -1334,7 +1366,17 @@ impl<F: BlockFile + 'static> Owner<F> {
         if backlog == 0 && self.schedule.held.is_empty() && self.unconfirmed.is_none() {
             self.end_busy_period();
         }
+        // Under a barriered solo confirmation (`Device::frame_barriered`), `before` (settled in
+        // `Owner::written`) and `these` (settled here) were answered simultaneously after the
+        // single `sync_data()`. Keep their sum in `schedule.answered` so `Anticipation` waits for
+        // all simultaneously-answered submitters rather than cutting off at half and splitting
+        // closed-loop batches across two frames.
         self.schedule.answered = match result {
+            Ok(()) if barrier => {
+                self.schedule
+                    .answered
+                    .saturating_add(self.settle(frame, Ok(()), durable))
+            }
             Ok(()) => self.settle(frame, Ok(()), durable),
             Err(_) => {
                 self.fence();
@@ -1437,4 +1479,605 @@ fn returned<F>(g: &Gather<F>) -> u64 {
 fn deadline(step: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(step).unwrap_or(now)
+}
+
+fn mark_blocked(overlays: &mut HashMap<u128, writer::GroupOverlay>, group: u128) {
+    overlays
+        .entry(group)
+        .and_modify(|ov| ov.blocked = true)
+        .or_insert_with(writer::GroupOverlay::blocked_empty);
+}
+
+fn push_persisted(
+    groups: &mut Vec<format::Persisted>,
+    index: &mut HashMap<u128, usize>,
+    row: format::Persisted,
+) {
+    if let Some(&at) = index.get(&row.group)
+        && let Some(prev) = groups.get_mut(at)
+    {
+        merge_persisted(prev, row);
+        return;
+    }
+    index.insert(row.group, groups.len());
+    groups.push(row);
+}
+
+fn merge_persisted(prev: &mut format::Persisted, curr: format::Persisted) {
+    if curr.hard_state.is_some() {
+        prev.hard_state = curr.hard_state;
+    }
+    prev.start = match (prev.start, curr.start) {
+        (Some(a), Some(b)) => Some(if b.index >= a.index { b } else { a }),
+        (a, b) => b.or(a),
+    };
+    prev.entries = match (prev.entries, curr.entries) {
+        (Some(p), Some(c)) => Some(merge_written(p, c)),
+        (a, b) => b.or(a),
+    };
+    prev.uncertain = curr.uncertain.or(prev.uncertain);
+    prev.removed |= curr.removed;
+    prev.proposals |= curr.proposals;
+    prev.damaged |= curr.damaged;
+}
+
+fn merge_written(prev: format::Written, curr: format::Written) -> format::Written {
+    if prev.count == 0 {
+        return curr;
+    }
+    format::Written {
+        first: prev.first,
+        count: prev.count.saturating_add(curr.count),
+        term: if curr.count > 0 {
+            prev.term.max(curr.term)
+        } else {
+            prev.term
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::sync_channel;
+
+    use hyper_block::buf::{Alignment, Pool};
+    use hyper_block::sim::{Crash, Fault, SimFile};
+
+    use super::*;
+    use crate::device::{self, Device, Lines};
+    use crate::format::{HardState, Start};
+    use crate::room::{Limits, Room};
+    use crate::ticket;
+    use crate::{Class, Config, Entries, Entry, Log, Marks, Params, Pending, Proposal, Update};
+
+    const TEST_ID: u128 = 0x636f_616c_6573_6365;
+    const BLOCK: usize = 4096;
+
+    fn test_config(max_groups: usize, waits: Waits) -> Config {
+        Config {
+            segment_bytes: 16 * BLOCK as u64,
+            max_segments: 8,
+            max_groups,
+            group_entries: 1 << 10,
+            group_bytes: 1 << 20,
+            group_cache: 1 << 16,
+            queue_submissions: 64,
+            waits,
+        }
+    }
+
+    fn entry_update(first: u64, term: u64, byte: u8) -> Update {
+        Update {
+            entries: Some(Entries {
+                first,
+                entries: vec![Entry {
+                    term,
+                    bytes: vec![byte; 128],
+                }],
+            }),
+            ..Update::default()
+        }
+    }
+
+    struct Rig {
+        owner: Owner<SimFile>,
+        lines: Lines<SimFile>,
+        requests: std::sync::mpsc::Receiver<Box<crate::device::Carrier<SimFile>>>,
+        config: Config,
+        next_seq: u64,
+    }
+
+    impl Rig {
+        fn new(seed: u64, max_groups: usize, barriers: bool, waits: Waits) -> Self {
+            let align = Alignment::new(BLOCK).unwrap();
+            let sector = Alignment::new(512).unwrap();
+            let file = SimFile::new(align, sector, seed)
+                .unwrap()
+                .with_barriers(barriers)
+                .unwrap();
+            let config = test_config(max_groups, waits);
+            let state = crate::recover::create(&file, &config, TEST_ID, None).unwrap();
+            let room_bytes = usize::try_from(config.segment_bytes)
+                .unwrap()
+                .saturating_sub(BLOCK)
+                .saturating_sub(format::FRAME_HEADER_LEN);
+            let queue_bytes = u64::try_from(room_bytes).unwrap() * 3;
+            let p = Params {
+                id: TEST_ID,
+                config,
+                align,
+                frame_room: room_bytes,
+                queue_bytes,
+                tag: 0,
+                fills: false,
+                quarantining: false,
+            };
+            let room = Room::new(Limits {
+                submissions: 64,
+                bytes: queue_bytes,
+                waiters: 64,
+            });
+            let (inbox, messages) = sync_channel(256);
+            let (flushed, flushes) = sync_channel(1);
+            let (back, returns) = sync_channel(1);
+            let (wake, claim) = crate::wake::Wake::new();
+            let (requests, asked) = sync_channel(device::REQUESTS);
+            let (more, told) = sync_channel(device::MORE);
+            let pool = Pool::new(
+                align,
+                128 << 10,
+                usize::try_from(config.segment_bytes).unwrap(),
+            );
+            let device =
+                Device::new(file, pool, config.segment_bytes, told).steady(waits == Waits::Told);
+            let lines = Lines {
+                inbox,
+                flushed,
+                returns: back,
+                wake: claim,
+            };
+            let wiring = crate::owner::Wiring {
+                device,
+                more,
+                inbox: messages,
+                flushes,
+                returns,
+                wake,
+                requests,
+                fetcher: None,
+            };
+            let owner = Owner::new(p, state, room, Vec::new(), wiring, None, None);
+            Self {
+                owner,
+                lines,
+                requests: asked,
+                config,
+                next_seq: 0,
+            }
+        }
+
+        fn push(&mut self, group: u128, update: Update, marks: Marks) -> Pending {
+            let bytes = writer::submission_len(group, &update, marks, self.owner.p.tag)
+                .and_then(writer::charge)
+                .unwrap();
+            self.owner.room.hold(group, bytes).unwrap();
+            let (ticket, waiting) = ticket::call(None);
+            let seq = self.next_seq;
+            self.next_seq = seq.saturating_add(1);
+            self.owner.intake.push_back(Submission {
+                group,
+                update,
+                marks,
+                bytes,
+                class: Class::Normal,
+                tags: writer::Tags {
+                    seq,
+                    start: 0,
+                    passed: None,
+                },
+                ticket,
+                admit: false,
+                handle: false,
+                lens: (0, 0),
+                doer: None,
+                epoch: 0,
+                submitted: crate::stats::now(),
+            });
+            Pending(waiting)
+        }
+
+        fn drive(&mut self) {
+            if self.config.waits == Waits::Told {
+                let (ticket, _) = ticket::call(None);
+                self.owner.cuts.push(ticket);
+            }
+            self.owner.parked = false;
+            self.owner.agenda.step = true;
+            for _ in 0..512 {
+                if std::mem::take(&mut self.owner.agenda.step) {
+                    self.owner.step();
+                    if self.owner.gather.is_some() {
+                        self.owner.gathered();
+                    }
+                    continue;
+                }
+                if std::mem::take(&mut self.owner.agenda.went_on) {
+                    self.owner.went_on();
+                    continue;
+                }
+                if self.owner.device.is_some()
+                    && let Some((job, doer)) = self.owner.io.pop_front()
+                    && let Some(device) = self.owner.device.take()
+                {
+                    self.owner.start(job, doer, device);
+                    while let Ok(carrier) = self.requests.try_recv() {
+                        carrier.run(&self.lines);
+                    }
+                    continue;
+                }
+                while let Ok(carrier) = self.requests.try_recv() {
+                    carrier.run(&self.lines);
+                }
+                if self.owner.arrived() {
+                    continue;
+                }
+                if let Some(heard) = self.owner.deferred.pop_front() {
+                    self.owner.hear(heard);
+                    continue;
+                }
+                if let Ok(msg) = self.owner.inbox.try_recv() {
+                    if let Some(word) = self.owner.take(msg) {
+                        self.owner.done(word);
+                    }
+                    continue;
+                }
+                let idle = matches!(self.owner.phase, Phase::Idle)
+                    && self.owner.io.is_empty()
+                    && self.owner.device.is_some()
+                    && self.owner.unconfirmed.is_none()
+                    && self.owner.intake.is_empty()
+                    && self.owner.schedule.held.is_empty();
+                if idle
+                    || (self.owner.fenced
+                        && self.owner.device.is_some()
+                        && self.owner.io.is_empty())
+                {
+                    break;
+                }
+            }
+        }
+
+        fn into_file(mut self) -> SimFile {
+            self.owner.device.take().unwrap().into_file()
+        }
+    }
+
+    #[test]
+    fn eight_queued_submissions_for_one_group_coalesce_into_one_frame_and_one_flush() {
+        let mut rig = Rig::new(7, 1, true, Waits::Told);
+        let before = rig.owner.device.as_ref().unwrap().file.stats().unwrap();
+        let mut pendings = Vec::new();
+        for i in 1..=8u64 {
+            let mut u = entry_update(i, 1 + (i - 1) / 4, u8::try_from(i).unwrap());
+            if i == 8 {
+                u.hard_state = Some(HardState {
+                    term: 2,
+                    vote: 9,
+                    commit: 8,
+                    held: None,
+                });
+            }
+            pendings.push(rig.push(1, u, Marks::default()));
+        }
+        rig.drive();
+        let after = rig.owner.device.as_ref().unwrap().file.stats().unwrap();
+
+        assert_eq!(
+            rig.owner.schedule.frames, 1,
+            "all 8 updates must land in 1 WAL frame"
+        );
+        assert_eq!(rig.owner.schedule.updates, 8);
+        assert_eq!(after.syncs - before.syncs, 1, "must issue only 1 flush");
+        assert_eq!(after.barriers - before.barriers, 1);
+        assert_eq!(
+            rig.owner.buffers.persist.groups.len(),
+            1,
+            "Persist.groups must hold exactly 1 row for group 1 (<= max_groups=1)"
+        );
+        let row = rig.owner.buffers.persist.groups[0];
+        assert_eq!(row.group, 1);
+        assert_eq!(
+            row.entries,
+            Some(format::Written {
+                first: 1,
+                count: 8,
+                term: 2,
+            })
+        );
+        assert_eq!(
+            row.hard_state,
+            Some(HardState {
+                term: 2,
+                vote: 9,
+                commit: 8,
+                held: None,
+            })
+        );
+        for (i, p) in pendings.into_iter().enumerate() {
+            assert!(
+                matches!(p.poll(), Some(Ok(()))),
+                "submission {i} not answered ok"
+            );
+        }
+
+        let file = rig.into_file();
+        file.crash(Crash::LoseAll).unwrap();
+        let (reopened, rec) = Log::open(file, test_config(1, Waits::Never), TEST_ID).unwrap();
+        assert!(rec.damaged.is_empty());
+        assert!(rec.restored.is_empty());
+        let got = reopened.entries(1, 1, 9, u64::MAX).unwrap();
+        assert_eq!(got.len(), 8);
+        for (i, e) in got.iter().enumerate() {
+            assert_eq!(e.bytes, vec![u8::try_from(i + 1).unwrap(); 128]);
+        }
+        drop(reopened.close().unwrap());
+    }
+
+    #[test]
+    fn coalesced_eight_submission_frame_survives_crash_at_every_write_and_barrier_boundary() {
+        let crashes = [
+            Crash::LoseAll,
+            Crash::Partial { complete_epochs: 0 },
+            Crash::Partial { complete_epochs: 1 },
+            Crash::Random,
+            Crash::KeepAll,
+        ];
+        let hard = HardState {
+            term: 3,
+            vote: 4,
+            commit: 4,
+            held: None,
+        };
+        for cut_ops in 0..=5u64 {
+            for seed in 0..8u64 {
+                for crash in crashes {
+                    let mut rig = Rig::new(100 + seed, 2, true, Waits::Told);
+                    rig.push(1, entry_update(1, 1, 1), Marks::default());
+                    rig.drive();
+                    rig.owner
+                        .device
+                        .as_ref()
+                        .unwrap()
+                        .file
+                        .inject(Fault::PowerCut { ops: cut_ops })
+                        .unwrap();
+
+                    let mut frame2 = Vec::new();
+                    for i in 2..=9u64 {
+                        let mut u = entry_update(i, 3, u8::try_from(i).unwrap());
+                        if i == 9 {
+                            u.hard_state = Some(hard);
+                        }
+                        frame2.push(rig.push(1, u, Marks::default()));
+                    }
+                    rig.drive();
+                    let acked = cut_ops >= 5;
+                    for p in &frame2 {
+                        let poll = p.poll();
+                        if acked {
+                            assert!(
+                                matches!(poll, Some(Ok(()))),
+                                "cut_ops={cut_ops}: got {poll:?}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(poll, Some(Err(LogError::Fenced))),
+                                "cut_ops={cut_ops} fenced={} frames={}: got {poll:?}",
+                                rig.owner.fenced,
+                                rig.owner.schedule.frames
+                            );
+                        }
+                    }
+
+                    let file = rig.into_file();
+                    file.crash(crash).unwrap();
+                    file.clear_faults().unwrap();
+                    let (reopened, rec) =
+                        Log::open(file, test_config(2, Waits::Told), TEST_ID).unwrap();
+                    assert!(rec.damaged.is_empty(), "cut={cut_ops} crash={crash:?}");
+                    let view = reopened.view(1).unwrap().unwrap();
+                    assert_eq!(view.uncertain, None);
+                    if acked {
+                        assert_eq!(view.last, 9);
+                        assert_eq!(view.hard_state, Some(hard));
+                        let got = reopened.entries(1, 1, 10, u64::MAX).unwrap();
+                        assert_eq!(got.len(), 9);
+                    } else {
+                        assert!(view.last == 1 || view.last == 9);
+                    }
+                    drop(reopened.close().unwrap());
+                }
+            }
+        }
+
+        // Bit-flip on the acknowledged coalesced frame 2 must restore via folded single Persisted
+        // row with exact `uncertain = Some(Start { index: 9, term: 3 })`.
+        let mut rig = Rig::new(901, 2, true, Waits::Told);
+        rig.push(1, entry_update(1, 1, 1), Marks::default());
+        rig.drive();
+        for i in 2..=9u64 {
+            let mut u = entry_update(i, 3, u8::try_from(i).unwrap());
+            if i == 9 {
+                u.hard_state = Some(hard);
+            }
+            rig.push(1, u, Marks::default());
+        }
+        rig.drive();
+        let frame2_offset = 16 * BLOCK as u64 + 3 * BLOCK as u64 + 8;
+        let file = rig.into_file();
+        file.crash(Crash::LoseAll).unwrap();
+        file.inject(Fault::BitFlip {
+            offset: frame2_offset,
+            bit: 1,
+            stored: true,
+        })
+        .unwrap();
+        let (reopened, rec) = Log::open(file, test_config(2, Waits::Never), TEST_ID).unwrap();
+        assert!(rec.damaged.is_empty());
+        assert_eq!(rec.restored, vec![1]);
+        let view = reopened.view(1).unwrap().unwrap();
+        assert_eq!(view.last, 1);
+        assert_eq!(
+            view.hard_state,
+            Some(HardState {
+                term: 3,
+                vote: 4,
+                commit: 1,
+                held: None
+            })
+        );
+        assert_eq!(view.uncertain, Some(Start { index: 9, term: 3 }));
+        drop(reopened.close().unwrap());
+    }
+
+    #[test]
+    fn refused_held_and_special_updates_preserve_strict_fifo_barrier_for_same_group() {
+        // Case 1: refusal (gap at index 5) blocks valid index 1 from jumping ahead in the same batch.
+        let mut rig = Rig::new(301, 4, true, Waits::Told);
+        let p_bad = rig.push(1, entry_update(5, 1, 5), Marks::default());
+        let p_after = rig.push(1, entry_update(1, 1, 1), Marks::default());
+        let (cut_ticket, _) = ticket::call(None);
+        rig.owner.cuts.push(cut_ticket);
+        rig.owner.agenda.step = true;
+        rig.owner.step();
+        if rig.owner.gather.is_some() {
+            rig.owner.gathered();
+        }
+        // First frame must refuse p_bad AND hold p_after in schedule.held (NOT admit p_after!).
+        assert!(matches!(p_bad.poll(), Some(Err(LogError::Invalid { .. }))));
+        assert!(
+            p_after.poll().is_none(),
+            "p_after must stay held behind refused p_bad"
+        );
+        assert_eq!(rig.owner.schedule.held.len(), 1);
+        rig.drive();
+        assert!(matches!(p_after.poll(), Some(Ok(()))));
+        assert_eq!(rig.owner.state.groups[&1].last(), Some(1));
+        let _ = rig.into_file();
+
+        // Case 2: `remove == true` or `uncertain` or intra-frame compaction blocks subsequent updates
+        // into the next frame without breaking FIFO or merging incompatible Persisted flags.
+        let mut rig = Rig::new(302, 4, true, Waits::Told);
+        rig.push(1, entry_update(1, 1, 1), Marks::default());
+        rig.push(1, entry_update(2, 1, 2), Marks::default());
+        // Intra-frame compaction over index 1 triggers HoldForNextFrame cleanly!
+        let p_compact = rig.push(
+            1,
+            Update {
+                start: Some(Start { index: 2, term: 1 }),
+                ..Update::default()
+            },
+            Marks::default(),
+        );
+        let p_post_compact = rig.push(1, entry_update(3, 1, 3), Marks::default());
+        rig.drive();
+        assert!(matches!(p_compact.poll(), Some(Ok(()))));
+        assert!(matches!(p_post_compact.poll(), Some(Ok(()))));
+        assert_eq!(rig.owner.schedule.frames, 2);
+        assert_eq!(rig.owner.state.groups[&1].start.index, 2);
+        assert_eq!(rig.owner.state.groups[&1].last(), Some(3));
+        let _ = rig.into_file();
+
+        // Case 3: `s1` carries `proposals`, `s2` carries `remove == true` -> `s2` must NOT merge
+        // with `s1` (which would falsely quarantine/ignore `remove`), breaks cleanly to frame 2.
+        let mut rig = Rig::new(303, 4, true, Waits::Told);
+        let p_prop = rig.push(
+            1,
+            Update {
+                proposals: vec![Proposal {
+                    index: 1,
+                    term: 1,
+                    bytes: vec![0xaa; 64],
+                }],
+                ..Update::default()
+            },
+            Marks::default(),
+        );
+        let p_rem = rig.push(
+            1,
+            Update {
+                remove: true,
+                ..Update::default()
+            },
+            Marks::default(),
+        );
+        rig.drive();
+        assert!(matches!(p_prop.poll(), Some(Ok(()))));
+        assert!(matches!(p_rem.poll(), Some(Ok(()))));
+        assert_eq!(rig.owner.schedule.frames, 2);
+        assert!(!rig.owner.state.groups.contains_key(&1));
+        assert!(!rig.owner.state.damaged.contains_key(&1));
+        let _ = rig.into_file();
+    }
+
+    #[test]
+    fn barrier_confirm_accumulates_answered_and_recycles_before_answers_capacity() {
+        let mut rig = Rig::new(401, 8, true, Waits::Never);
+        // Frame 1: 3 groups submitted, then Frame 2's 2 groups arrive while Frame 1 is on the
+        // device (`tell_more`), leaving Frame 1 unconfirmed (`before = 3`).
+        let mut p1 = Vec::new();
+        for g in 1u8..=3 {
+            p1.push(rig.push(u128::from(g), entry_update(1, 1, g), Marks::default()));
+        }
+        rig.owner.agenda.step = true;
+        rig.owner.step();
+        let (job1, doer1) = rig.owner.io.pop_front().expect("frame 1 queued");
+        let dev1 = rig.owner.device.take().expect("device available");
+        rig.owner.start(job1, doer1, dev1);
+
+        // Enqueue Frame 2's 2 groups while Frame 1 is in flight -> `tell_more` fires so Frame 1
+        // skips solo confirm and remains in `unconfirmed`.
+        let mut p2 = Vec::new();
+        for g in 4u8..=5 {
+            p2.push(rig.push(u128::from(g), entry_update(1, 1, g), Marks::default()));
+        }
+        rig.owner.tell_more();
+        let carrier1 = rig.requests.try_recv().expect("frame 1 dispatched");
+        carrier1.run(&rig.lines);
+        while rig.owner.arrived() {
+            while let Some(h) = rig.owner.deferred.pop_front() {
+                rig.owner.hear(h);
+            }
+        }
+        assert!(rig.owner.unconfirmed.is_some());
+        assert_eq!(rig.owner.tally.barrier_confirmations, 0);
+
+        // Frame 2 now runs as a solo barriered frame confirming both Frame 1 (`before = 3`) and
+        // Frame 2 (`these = 2`) under one `sync_data()`.
+        rig.owner.step();
+        let (job2, doer2) = rig.owner.io.pop_front().expect("frame 2 queued");
+        let dev2 = rig.owner.device.take().expect("device available");
+        rig.owner.start(job2, doer2, dev2);
+        let carrier2 = rig.requests.try_recv().expect("frame 2 dispatched");
+        carrier2.run(&rig.lines);
+        while rig.owner.arrived() {
+            while let Some(h) = rig.owner.deferred.pop_front() {
+                rig.owner.hear(h);
+            }
+        }
+        assert_eq!(rig.owner.tally.barrier_confirmations, 1);
+        assert_eq!(
+            rig.owner.schedule.answered, 5,
+            "barriered solo confirm must sum simultaneously-answered `before` (3) + `these` (2)"
+        );
+        assert!(
+            rig.owner.buffers.answering.len() >= 2,
+            "both `before` and `these` answer Vec capacities must be recycled (got {})",
+            rig.owner.buffers.answering.len()
+        );
+        for p in p1.into_iter().chain(p2) {
+            assert!(matches!(p.poll(), Some(Ok(()))));
+        }
+        let _ = rig.into_file();
+    }
 }

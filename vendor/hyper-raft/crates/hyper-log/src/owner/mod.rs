@@ -154,8 +154,12 @@ struct Buffers<F> {
     /// The ordering's keys and each group's last key (`writer::order`).
     keyed: Vec<(Key, u64, Submission<F>)>,
     last: HashMap<u128, Key>,
-    /// Groups a frame has taken an update of.
+    /// Groups queued/held scratch for `Owner::forget`.
     seen: HashSet<u128>,
+    /// Per-group validation overlay across updates coalesced into the current frame.
+    overlays: HashMap<u128, crate::writer::GroupOverlay>,
+    /// Per-group row slot in `persist.groups` when folding coalesced updates into one row.
+    persist_index: HashMap<u128, usize>,
     /// A batch's collection, kept between batches.
     batch: VecDeque<Submission<F>>,
     /// Lists of a frame's updates and where they went, kept between frames: one for each frame
@@ -916,7 +920,12 @@ impl<F: BlockFile + 'static> Owner<F> {
                 self.give_confirm(record);
                 self.tally.job(&timing, false);
                 self.flushing_since = None;
-                self.confirmed(result, these, timing.flushed_at);
+                self.confirmed(
+                    result,
+                    these,
+                    timing.flushed_at,
+                    timing.barrier_confirmation,
+                );
             }
             Completion::Fill { result, timing } => {
                 self.tally.job(&timing, false);
@@ -1003,6 +1012,8 @@ impl<F> Buffers<F> {
             keyed: Vec::new(),
             last: HashMap::new(),
             seen: HashSet::new(),
+            overlays: HashMap::new(),
+            persist_index: HashMap::new(),
             batch: VecDeque::new(),
             taken: Vec::new(),
             admitted: Vec::new(),

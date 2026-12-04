@@ -382,6 +382,35 @@ impl LogStore for SimStore {
         }
         Ok(())
     }
+    fn visit_batches(
+        &self,
+        low: u64,
+        high: u64,
+        _page: u64,
+        visit: &mut dyn FnMut(&[EntryRef<'_>]) -> bool,
+    ) -> Result<(), StorageError> {
+        let d = &self.answered;
+        if low <= d.start.index {
+            return Err(StorageError::Compacted);
+        }
+        if high > d.last() + 1 {
+            return Err(StorageError::Unavailable);
+        }
+        let Some(from) = low.checked_sub(d.start.index + 1).map(|o| o as usize) else {
+            return Ok(());
+        };
+        let count = high.saturating_sub(low) as usize;
+        if let Some(entries) = d
+            .entries
+            .get(from..from.saturating_add(count).min(d.entries.len()))
+        {
+            let refs: Vec<EntryRef<'_>> = entries.iter().map(EntryRef::of).collect();
+            if !refs.is_empty() {
+                visit(&refs);
+            }
+        }
+        Ok(())
+    }
     fn proposals(&self, into: &mut Vec<Entry>) -> Result<(), StorageError> {
         into.extend(self.answered.proposals.iter().cloned());
         Ok(())

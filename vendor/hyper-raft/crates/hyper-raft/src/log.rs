@@ -44,17 +44,113 @@ pub struct Unstable {
 fn position(index: u64, offset: u64) -> Option<usize> {
     usize::try_from(index.checked_sub(offset)?).ok()
 }
-/// A copy that refuses where a clone would abort.
-pub(crate) fn copy_entry(entry: &Entry) -> Result<Entry> {
-    let mut data = Vec::new();
-    data.try_reserve_exact(entry.data.len())
-        .map_err(|_| Error::Memory)?;
-    data.extend_from_slice(&entry.data);
-    let mut context = Vec::new();
-    context
-        .try_reserve_exact(entry.context.len())
-        .map_err(|_| Error::Memory)?;
-    context.extend_from_slice(&entry.context);
+/// Bounded pool of cleared entry byte vectors salvaged from recycled outgoing messages
+/// (`Outgoing::recycle`), reused by [`copy_entry_into`] in [`Log::slice_page_with`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpareBufs {
+    bufs: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl SpareBufs {
+    /// Smallest step when growing the spare vector list (`Outgoing::SMALLEST`).
+    const GROW: usize = 4;
+
+    pub(crate) fn take(&mut self, min_cap: usize) -> Option<Vec<u8>> {
+        if min_cap == 0 {
+            return None;
+        }
+        let max_cap = min_cap.saturating_mul(2);
+        let best = self
+            .bufs
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| {
+                let cap = buf.capacity();
+                cap >= min_cap && cap <= max_cap
+            })
+            .min_by_key(|(_, buf)| buf.capacity())
+            .map(|(idx, _)| idx)?;
+        let buf = self.bufs.swap_remove(best);
+        self.bytes = self.bytes.saturating_sub(buf.capacity());
+        Some(buf)
+    }
+
+    pub(crate) fn give(
+        &mut self,
+        mut buf: Vec<u8>,
+        max_bufs: usize,
+        max_bytes: usize,
+        max_single: usize,
+    ) {
+        let cap = buf.capacity();
+        if cap == 0
+            || cap > max_single
+            || self.bufs.len() >= max_bufs
+            || self.bytes.saturating_add(cap) > max_bytes
+        {
+            return;
+        }
+        if self.bufs.len() == self.bufs.capacity() {
+            let more = max_bufs.saturating_sub(self.bufs.len()).min(Self::GROW);
+            if self.bufs.try_reserve(more).is_err() {
+                return;
+            }
+        }
+        buf.clear();
+        self.bytes = self.bytes.saturating_add(cap);
+        self.bufs.push(buf);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.bufs = Vec::new();
+        self.bytes = 0;
+    }
+
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.bytes.saturating_add(
+            self.bufs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+        )
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        let sum = self
+            .bufs
+            .iter()
+            .fold(0usize, |acc, buf| acc.saturating_add(buf.capacity()));
+        if sum != self.bytes {
+            return Err(Error::Invariant(
+                "spare entry buffers are not what their counter says",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn copy_bytes(src: &[u8], spares: Option<&mut SpareBufs>) -> Result<Vec<u8>> {
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut buf = match spares.and_then(|pool| pool.take(src.len())) {
+        Some(buf) => buf,
+        None => {
+            let mut fresh = Vec::new();
+            fresh
+                .try_reserve_exact(src.len())
+                .map_err(|_| Error::Memory)?;
+            fresh
+        }
+    };
+    buf.extend_from_slice(src);
+    Ok(buf)
+}
+
+/// A copy that refuses where a clone would abort, reusing spare entry byte buffers when given.
+pub(crate) fn copy_entry_into(entry: &Entry, mut spares: Option<&mut SpareBufs>) -> Result<Entry> {
+    let data = copy_bytes(&entry.data, spares.as_deref_mut())?;
+    let context = copy_bytes(&entry.context, spares)?;
     Ok(Entry {
         entry_type: entry.entry_type,
         term: entry.term,
@@ -62,6 +158,11 @@ pub(crate) fn copy_entry(entry: &Entry) -> Result<Entry> {
         data,
         context,
     })
+}
+
+/// A copy that refuses where a clone would abort.
+pub(crate) fn copy_entry(entry: &Entry) -> Result<Entry> {
+    copy_entry_into(entry, None)
 }
 /// Copies the entries after `into`'s, reserving for exactly that many: a
 /// page holds no spare room, whichever path builds it.
@@ -796,6 +897,9 @@ impl<S: Storage> Log<S> {
         self.page(index, max_bytes, max_entries)
             .map(|page| page.entries)
     }
+    pub(crate) fn has_unstable_room(&self) -> bool {
+        self.unstable.entries.len() < self.max_unstable
+    }
     /// As [`Log::entries`], with what the page's buffers hold and the bytes
     /// of its encodings, counted as it was chosen.
     pub(crate) fn page(&self, index: u64, max_bytes: u64, max_entries: usize) -> Result<Page> {
@@ -807,6 +911,23 @@ impl<S: Storage> Log<S> {
             .saturating_add(u64::try_from(max_entries).unwrap_or(u64::MAX))
             .min(last.saturating_add(1));
         self.slice_page(index, high, max_bytes, true)
+    }
+    /// As [`Log::page`], reusing cleared spare entry byte buffers from `spares`.
+    pub(crate) fn page_reusing(
+        &self,
+        index: u64,
+        max_bytes: u64,
+        max_entries: usize,
+        spares: &mut SpareBufs,
+    ) -> Result<Page> {
+        let last = self.last_index()?;
+        if index > last {
+            return Ok(Page::default());
+        }
+        let high = index
+            .saturating_add(u64::try_from(max_entries).unwrap_or(u64::MAX))
+            .min(last.saturating_add(1));
+        self.slice_page_with(index, high, max_bytes, true, Some(spares))
     }
     /// Whether a log that ends at `(last_index, term)` is at least as up to
     /// date as this one (Raft §5.4.1): a later last term, or the same and
@@ -1018,6 +1139,16 @@ impl<S: Storage> Log<S> {
     /// wherever it cuts and which are counted in that same walk where it
     /// does not.
     fn slice_page(&self, low: u64, high: u64, max_bytes: u64, charged: bool) -> Result<Page> {
+        self.slice_page_with(low, high, max_bytes, charged, None)
+    }
+    fn slice_page_with(
+        &self,
+        low: u64,
+        high: u64,
+        max_bytes: u64,
+        charged: bool,
+        mut spares: Option<&mut SpareBufs>,
+    ) -> Result<Page> {
         self.bounded(low, high)?;
         let mut entries = Vec::new();
         let mut payload = 0usize;
@@ -1062,6 +1193,7 @@ impl<S: Storage> Log<S> {
             payload = held;
             if kept < entries.len() {
                 entries.truncate(kept);
+                entries.shrink_to_fit();
                 return Ok(Page {
                     entries,
                     payload,
@@ -1082,7 +1214,7 @@ impl<S: Storage> Log<S> {
                 .try_reserve_exact(taken)
                 .map_err(|_| Error::Memory)?;
             for entry in tail.get(..taken).unwrap_or(&[]) {
-                let copy = copy_entry(entry)?;
+                let copy = copy_entry_into(entry, spares.as_deref_mut())?;
                 payload = payload.saturating_add(payload_of(&copy));
                 if count {
                     used = used.saturating_add(proto::encoded_bytes(&copy));
@@ -1883,5 +2015,50 @@ pub(crate) mod tests {
         log.unstable.check().unwrap();
         log.unstable.payload = 1;
         assert!(log.unstable.check().is_err());
+    }
+
+    #[test]
+    fn spare_bufs_bounds_and_two_x_slack_cap() {
+        let mut pool = SpareBufs::default();
+        // Oversized single buffer (> max_single) or beyond max_bytes is dropped.
+        pool.give(vec![0u8; 2 << 20], 16, 4 << 20, 1 << 20);
+        assert_eq!(pool.resident_bytes(), 0);
+        pool.give(vec![0u8; 1 << 20], 16, (1 << 20) + 512, 1 << 20);
+        assert!(pool.resident_bytes() >= (1 << 20));
+        pool.give(vec![0u8; 1024], 16, (1 << 20) + 512, 1 << 20);
+        assert!(pool.bufs.len() == 1, "total bytes cap rejected 1024 B");
+
+        // A 1 MiB pooled buffer must NEVER be handed to an 8-byte entry (2x slack guard).
+        assert!(pool.take(8).is_none());
+        assert_eq!(pool.bufs.len(), 1);
+        let small = Entry {
+            term: 1,
+            index: 1,
+            data: vec![7u8; 8],
+            ..Entry::default()
+        };
+        let copied = copy_entry_into(&small, Some(&mut pool)).unwrap();
+        assert_eq!(copied.data, vec![7u8; 8]);
+        assert!(
+            copied.data.capacity() <= 16,
+            "8-byte entry must not inherit 1 MiB slab (cap={})",
+            copied.data.capacity()
+        );
+        assert_eq!(pool.bufs.len(), 1);
+        pool.check().unwrap();
+
+        // When no pooled buffer fits [min_cap, 2 * min_cap], take returns None rather than
+        // popping an arbitrary too-small/too-large buffer.
+        pool.give(vec![0u8; 32], 16, 4 << 20, 1 << 20);
+        assert!(pool.take(128).is_none());
+        assert_eq!(pool.bufs.len(), 2);
+
+        // Within [min_cap, 2 * min_cap], the tightest fit is reused cleanly.
+        let hit = pool.take(16).unwrap();
+        assert_eq!(hit.capacity(), 32);
+        let exact = pool.take(1 << 20).unwrap();
+        assert_eq!(exact.capacity(), 1 << 20);
+        assert!(pool.bufs.is_empty());
+        pool.check().unwrap();
     }
 }

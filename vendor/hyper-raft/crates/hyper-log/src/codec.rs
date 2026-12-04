@@ -134,9 +134,12 @@ impl<'a> Reader<'a> {
 }
 
 /// CRC-32C (Castagnoli), the checksum every frame, record, entry and persist record carries:
-/// the `crc32c` crate, whose `crc32c_append(crc32c(a), b)` is `crc32c(a ‖ b)`.
+/// `crc-fast` (`CRC-32/ISCSI`).
 pub fn crc32c(data: &[u8]) -> u32 {
-    crc32c::crc32c(data)
+    u32::try_from(
+        crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, data) & u64::from(u32::MAX),
+    )
+    .unwrap_or(u32::MAX)
 }
 
 /// A CRC-32C over data given in pieces.
@@ -151,7 +154,14 @@ impl Crc32c {
 
     /// Adds `data`, as if it followed what came before.
     pub fn update(&mut self, data: &[u8]) {
-        self.0 = crc32c::crc32c_append(self.0, data);
+        // The register before the final inversion is the checksum inverted (init and xorout are
+        // both all ones), so a checksum goes on from where it stood.
+        let mut digest = crc_fast::Digest::new_with_init_state(
+            crc_fast::CrcAlgorithm::Crc32Iscsi,
+            u64::from(!self.0),
+        );
+        digest.update(data);
+        self.0 = u32::try_from(digest.finalize() & u64::from(u32::MAX)).unwrap_or(u32::MAX);
     }
 
     /// The CRC of everything added.
@@ -166,15 +176,35 @@ mod tests {
     use proptest::prelude::*;
 
     /// RFC 3720 §B.4's CRC-32C test vectors: 32 bytes of zeros, of ones, ascending and
-    /// descending.
+    /// descending, plus the `CRC-32/ISCSI` check value (`"123456789"`) and split updates across
+    /// arbitrary cut boundaries.
     #[test]
     fn crc32c_matches_rfc_3720_vectors() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c(b""), 0);
         assert_eq!(crc32c(&[0u8; 32]), 0x8A91_36AA);
         assert_eq!(crc32c(&[0xFFu8; 32]), 0x62A8_AB43);
         let ascending: Vec<u8> = (0u8..32).collect();
         assert_eq!(crc32c(&ascending), 0x46DD_794E);
         let descending: Vec<u8> = (0u8..32).rev().collect();
         assert_eq!(crc32c(&descending), 0x113F_DB5C);
+
+        let bytes: Vec<u8> = (0..4_096u32)
+            .map(|n| u8::try_from((n.wrapping_mul(31) ^ (n >> 3)) & 0xFF).unwrap())
+            .collect();
+        let whole = crc32c(&bytes);
+        for cut in [0, 1, 7, 8, 15, 16, 63, 64, 255, 1_000, 2_048, 4_095, 4_096] {
+            let (head, tail) = bytes.split_at(cut);
+            let mut split = Crc32c::new();
+            split.update(head);
+            split.update(tail);
+            assert_eq!(split.finish(), whole, "cut at {cut}");
+        }
+        let mut chunked = Crc32c::new();
+        for chunk in bytes.chunks(97) {
+            chunked.update(chunk);
+        }
+        assert_eq!(chunked.finish(), whole);
     }
 
     proptest! {

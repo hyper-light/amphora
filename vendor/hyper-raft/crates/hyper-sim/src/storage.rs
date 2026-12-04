@@ -784,11 +784,32 @@ impl Device {
             .fold(0usize, |sum, p| sum.saturating_add(p.byte_len()));
     }
 
+    /// Persists one sealed epoch into `self.durable`.
+    fn persist_epoch(&mut self, epoch: BTreeMap<u64, Vec<u8>>) {
+        for (sector, bytes) in epoch {
+            self.persist_bytes(sector, &bytes);
+        }
+    }
+
     /// Persists every sealed epoch in barrier order into `self.durable`.
     fn persist_sealed_epochs(&mut self, sealed: Vec<BTreeMap<u64, Vec<u8>>>) {
         for epoch in sealed {
-            for (sector, bytes) in epoch {
-                self.persist_bytes(sector, &bytes);
+            self.persist_epoch(epoch);
+        }
+    }
+
+    /// Persists every sector in `dirty` into `self.durable`.
+    fn persist_all_dirty(&mut self, dirty: BTreeSet<u64>) {
+        for sector in dirty {
+            self.persist_sector(sector);
+        }
+    }
+
+    /// Persists each sector in `dirty` independently with probability one half.
+    fn persist_random_dirty(&mut self, dirty: BTreeSet<u64>) {
+        for sector in dirty {
+            if self.crashes.next_u64() & 1 == 1 {
+                self.persist_sector(sector);
             }
         }
     }
@@ -796,9 +817,7 @@ impl Device {
     /// Persists every sealed epoch in barrier order, then the open dirty epoch.
     fn persist_all_epochs(&mut self, sealed: Vec<BTreeMap<u64, Vec<u8>>>, dirty: BTreeSet<u64>) {
         self.persist_sealed_epochs(sealed);
-        for sector in dirty {
-            self.persist_sector(sector);
-        }
+        self.persist_all_dirty(dirty);
     }
 
     /// Persists one sealed epoch randomly; returns whether every sector in it survived.
@@ -821,11 +840,7 @@ impl Device {
                 return;
             }
         }
-        for sector in dirty {
-            if self.crashes.next_u64() & 1 == 1 {
-                self.persist_sector(sector);
-            }
-        }
+        self.persist_random_dirty(dirty);
     }
 
     /// Persists `complete_epochs` whole, tears the next epoch randomly, and drops later ones.
@@ -837,25 +852,19 @@ impl Device {
     ) {
         let sealed_len = sealed.len();
         for (idx, epoch) in sealed.into_iter().enumerate() {
-            if idx < complete_epochs {
-                for (sector, bytes) in epoch {
-                    self.persist_bytes(sector, &bytes);
+            match idx.cmp(&complete_epochs) {
+                std::cmp::Ordering::Less => self.persist_epoch(epoch),
+                std::cmp::Ordering::Equal => {
+                    self.persist_random_epoch(epoch);
+                    return;
                 }
-            } else if idx == complete_epochs {
-                self.persist_random_epoch(epoch);
-                return;
+                std::cmp::Ordering::Greater => return,
             }
         }
-        if sealed_len < complete_epochs {
-            for sector in dirty {
-                self.persist_sector(sector);
-            }
-        } else if sealed_len == complete_epochs {
-            for sector in dirty {
-                if self.crashes.next_u64() & 1 == 1 {
-                    self.persist_sector(sector);
-                }
-            }
+        match sealed_len.cmp(&complete_epochs) {
+            std::cmp::Ordering::Less => self.persist_all_dirty(dirty),
+            std::cmp::Ordering::Equal => self.persist_random_dirty(dirty),
+            std::cmp::Ordering::Greater => {}
         }
     }
 }

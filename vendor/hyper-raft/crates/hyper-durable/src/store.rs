@@ -74,6 +74,66 @@ impl<'a> EntryRef<'a> {
     }
 }
 
+/// Dummy entry reference used to initialize fixed stack batch buffers without `unsafe`.
+const EMPTY_ENTRY_REF: EntryRef<'static> = EntryRef {
+    index: 0,
+    term: 0,
+    kind: EntryType::EntryNormal,
+    context: &[],
+    data: &[],
+};
+
+/// Maximum entries batched on the stack (64 * 48 B = 3,072 B) with zero heap allocation before
+/// falling back to an exact-sized vector.
+const STACK_BATCH: usize = 64;
+
+/// Feeds `count` decoded [`EntryRef`]s into `visit` as one contiguous slice, using a stack buffer
+/// up to [`STACK_BATCH`] entries and an exact-reserved vector beyond that.
+pub(crate) fn visit_decoded_in_batches<'a, I>(
+    count: usize,
+    items: I,
+    visit: &mut dyn FnMut(&[EntryRef<'_>]) -> bool,
+) -> Result<bool, StorageError>
+where
+    I: Iterator<Item = Result<EntryRef<'a>, StorageError>>,
+{
+    if count == 0 {
+        return Ok(false);
+    }
+    if count <= STACK_BATCH {
+        let mut buf = [EMPTY_ENTRY_REF; STACK_BATCH];
+        let mut filled = 0usize;
+        for item in items {
+            let entry = item?;
+            if let Some(slot) = buf.get_mut(filled) {
+                *slot = entry;
+                filled = filled.saturating_add(1);
+            }
+        }
+        return Ok(buf.get(..filled).is_some_and(visit));
+    }
+    let mut batch = Vec::new();
+    batch
+        .try_reserve_exact(count)
+        .map_err(|_| StorageError::Other("no memory for entry batch"))?;
+    for item in items {
+        batch.push(item?);
+    }
+    Ok(visit(&batch))
+}
+
+/// Feeds `entries` as a contiguous [`EntryRef`] slice to `visit` using [`visit_decoded_in_batches`].
+pub(crate) fn visit_entries_in_batches(
+    entries: &[Entry],
+    visit: &mut dyn FnMut(&[EntryRef<'_>]) -> bool,
+) -> Result<bool, StorageError> {
+    visit_decoded_in_batches(
+        entries.len(),
+        entries.iter().map(|e| Ok(EntryRef::of(e))),
+        visit,
+    )
+}
+
 /// Entries to write from `first` on, replacing whatever the group holds at or after `first`.
 /// None of them still says where the group's log ends.
 #[derive(Clone, Copy, Debug)]
@@ -233,6 +293,22 @@ pub trait LogStore {
         visit: &mut dyn FnMut(EntryRef<'_>) -> bool,
     ) -> Result<(), StorageError>;
 
+    /// Walks the entries of `[low, high)` in order as contiguous slices of borrowed
+    /// [`EntryRef`]s without copying payloads, stopping once `visit` returns true. Reads at most
+    /// `page` bytes at a time, counted as [`LogStore::visit`]. Defaults to yielding one entry at a
+    /// time via [`LogStore::visit`].
+    fn visit_batches(
+        &self,
+        low: u64,
+        high: u64,
+        page: u64,
+        visit: &mut dyn FnMut(&[EntryRef<'_>]) -> bool,
+    ) -> Result<(), StorageError> {
+        self.visit(low, high, page, &mut |entry| {
+            visit(std::slice::from_ref(&entry))
+        })
+    }
+
     /// The fast track's proposals the store holds beside the log, appended to `into`: every one
     /// a write gave that no write released.
     fn proposals(&self, into: &mut Vec<Entry>) -> Result<(), StorageError>;
@@ -266,6 +342,10 @@ pub trait LogStore {
     /// The bytes the store keeps in memory past its own budget for [`LogStore::keep_after`], which
     /// the replica's budget counts with what it holds itself.
     fn kept_bytes(&self) -> u64;
+
+    /// Drops any spare entry byte buffers pooled inside the store so memory pressure can reclaim
+    /// them alongside [`hyper_raft::Raft::trim`].
+    fn shrink_spares(&mut self) {}
 
     /// [`LogStore::entries`] as the core reads them (`docs/durable.md` §8): a store that catches
     /// members up off the replica's thread ([`LogStore::catch_up`]) answers
