@@ -845,17 +845,15 @@ fn interrupted_before_start_returns_interrupt_without_reading_root() {
         keys.push(k);
     }
     let root_id = tree.root();
-    // Touch 8 other pages to evict `root_id` from the 8-frame pool.
-    let mut touched = 0usize;
-    for p in 1..=pool.allocated() {
-        if p != root_id {
-            let _ = pool.read(p).unwrap();
-            touched += 1;
-            if touched == 8 {
-                break;
-            }
-        }
-    }
+    // Hold 8 other pages resident simultaneously to evict `root_id` from the 8-frame pool under
+    // any scan-resistant eviction policy (including SIEVE/S3-FIFO).
+    let pins: Vec<_> = (1..=pool.allocated())
+        .filter(|&p| p != root_id)
+        .take(8)
+        .map(|p| pool.read(p).unwrap())
+        .collect();
+    assert_eq!(pins.len(), 8);
+    drop(pins);
     assert_eq!(pool.version(root_id).unwrap(), u64::MAX);
     let ops_before = disk.operations();
     disk.crash_after(0);

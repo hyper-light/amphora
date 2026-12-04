@@ -1546,6 +1546,7 @@ fn p6_latched_writeback_still_detects_concurrent_byte_range_mutation() {
                     if call_mark_dirty {
                         p1.mark_dirty();
                     }
+                    drop(p1);
                     written_tx.send(()).unwrap();
                 });
                 let mut first = true;
