@@ -23,6 +23,7 @@ pub(crate) mod columns_path;
 pub mod columns_sql;
 #[cfg(test)]
 mod conformance;
+pub mod credit_lease;
 pub mod cursor;
 pub mod disk;
 pub mod durable;
