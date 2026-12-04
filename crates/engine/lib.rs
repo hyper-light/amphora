@@ -225,6 +225,7 @@ pub use vdbe::{
     explain::EXPLAIN_QUERY_PLAN_JSON_COLUMNS, FromValueRow, PrepareContext, PreparedProgram,
     Program, Register,
 };
+pub use vdbe::{copy_patch, jit_mem};
 pub use vtab::{InternalVirtualTable, InternalVirtualTableCursor, VirtualTable};
 
 /// Database index for the main database (always 0 in SQLite).
