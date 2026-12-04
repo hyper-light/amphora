@@ -579,6 +579,47 @@ fn routes_by_shape_and_promoted_keys() {
     assert!(should_promote_hot_key(2, 1) && !should_promote_hot_key(1, 1));
 }
 
+/// Count-Min's estimate is conservative: in a 4x2 sketch, a key sharing both of a hot key's cells
+/// commits (wastes 0). Expect the hot key's abort estimate unchanged and the key still hot.
+#[test]
+fn a_colliding_key_that_commits_never_lowers_a_hot_keys_estimate() {
+    let controller = HotKeyController::new(nz(4), nz(2), nz(1)).unwrap();
+    let hot = 7u64;
+    controller.observe_attempt(hot, 1_000);
+    assert!(controller.is_hot(hot));
+    let twin = (8u64..100_000)
+        .find(|&key| controller.costs(key).ewma_abort_cost_ns == 1_000)
+        .unwrap();
+    let before = controller.costs(hot);
+    controller.observe_attempt(twin, 0);
+    assert_eq!(controller.costs(hot), before);
+    assert!(controller.is_hot(hot));
+    controller.observe_attempt(hot, 0);
+    assert_eq!(
+        controller.costs(hot).ewma_abort_cost_ns,
+        0,
+        "the hot key's own commit still lowers it"
+    );
+}
+
+/// A hot key stays hot while 32 distinct keys, each colliding with it in some rows of a 16x4
+/// sketch, commit once each; it is not observed meanwhile.
+#[test]
+fn distinct_committing_keys_never_demote_a_hot_key() {
+    let controller = HotKeyController::new(nz(16), nz(4), nz(1)).unwrap();
+    controller.observe_attempt(0, 100);
+    assert!(controller.is_hot(0));
+    for key in 1..=32u64 {
+        controller.observe_attempt(key, 0);
+        assert!(
+            controller.is_hot(0),
+            "key 0 demoted after key {key}: {:?}",
+            controller.costs(0)
+        );
+    }
+    assert_eq!(controller.costs(0).ewma_abort_cost_ns, 100);
+}
+
 /// The sketch's memory is fixed at construction whatever the number of distinct keys observed.
 #[test]
 fn sketch_memory_stays_fixed_across_a_million_distinct_keys() {

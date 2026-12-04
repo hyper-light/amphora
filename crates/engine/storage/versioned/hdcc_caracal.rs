@@ -80,10 +80,52 @@ pub enum HdccError {
     Overflow,
 }
 
+/// The low bits of [`CostCell::abort`] hold the abort cost, saturating at [`COST_MAX`] ns
+/// (2^48 - 1 ns, over 78 hours); the high bits hold the owner's fingerprint.
+const OWNER_SHIFT: u32 = 48;
+const COST_MAX: u64 = u64::MAX.wrapping_shr(u64::BITS.wrapping_sub(OWNER_SHIFT));
+
 #[derive(Debug, Default)]
 struct CostCell {
-    abort_ns: AtomicU64,
+    /// The abort cost's EWMA and the fingerprint of the key that last raised it: only that key
+    /// lowers it, so a colliding key's lower samples never pull another key's estimate down.
+    abort: AtomicU64,
     batch_ns: AtomicU64,
+}
+
+impl CostCell {
+    fn abort_ns(&self) -> u64 {
+        self.abort.load(Ordering::Acquire) & COST_MAX
+    }
+
+    /// One abort sample of the key fingerprinted `owner`, whose estimate before it is
+    /// `estimate`: its own cell steps toward the sample; another's only rises, to the key's
+    /// stepped estimate, and passes to it.
+    fn observe_abort(&self, owner: u64, estimate: u64, sample: u64, weight: NonZeroU64) {
+        let sample = sample.min(COST_MAX);
+        let raised = ewma_step(estimate, sample, weight);
+        let mut current = self.abort.load(Ordering::Acquire);
+        loop {
+            let (held_by, cost) = (current.wrapping_shr(OWNER_SHIFT), current & COST_MAX);
+            let next = if held_by == owner {
+                ewma_step(cost, sample, weight)
+            } else if raised > cost {
+                raised
+            } else {
+                return;
+            };
+            let packed = owner.wrapping_shl(OWNER_SHIFT) | next;
+            match self.abort.compare_exchange_weak(
+                current,
+                packed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(seen) => current = seen,
+            }
+        }
+    }
 }
 
 /// Per-key abort and batching costs in `depth` rows of `width` cells, fixed at construction.
@@ -110,16 +152,18 @@ impl HotKeySketch {
         std::mem::size_of_val(&*self.cells)
     }
 
-    /// The key's cell in each row.
-    fn cells_of(&self, key: u64) -> impl Iterator<Item = &CostCell> {
+    /// The key's cell in each row, with the key's fingerprint in that row: the row hash's high
+    /// bits, which the slot (its remainder by the width) leaves free.
+    fn cells_of(&self, key: u64) -> impl Iterator<Item = (&CostCell, u64)> {
         let width = self.width.get();
         self.cells
             .chunks_exact(width)
             .zip(0u64..)
             .filter_map(move |(row, seed)| {
                 let width = u64::try_from(width).ok()?;
-                let slot = usize::try_from(mix(key, seed).checked_rem(width)?).ok()?;
-                row.get(slot)
+                let hash = mix(key, seed);
+                let slot = usize::try_from(hash.checked_rem(width)?).ok()?;
+                Some((row.get(slot)?, hash.wrapping_shr(OWNER_SHIFT)))
             })
     }
 }
@@ -191,13 +235,14 @@ impl HotKeyController {
         &self.sketch
     }
 
-    /// The costs in the key's row whose abort cost is least: Count-Min's conservative estimate,
-    /// which colliding keys can only raise.
+    /// The costs in the key's row whose abort cost is least: Count-Min's conservative estimate.
+    /// A key lowers only the abort cells it last raised, so a colliding key's abort samples can
+    /// only raise another key's estimate.
     pub fn costs(&self, key: u64) -> HotKeyCosts {
         self.sketch
             .cells_of(key)
-            .map(|cell| HotKeyCosts {
-                ewma_abort_cost_ns: cell.abort_ns.load(Ordering::Acquire),
+            .map(|(cell, _)| HotKeyCosts {
+                ewma_abort_cost_ns: cell.abort_ns(),
                 ewma_batch_cost_ns: cell.batch_ns.load(Ordering::Acquire),
             })
             .min_by_key(|costs| costs.ewma_abort_cost_ns)
@@ -248,8 +293,9 @@ impl HotKeyController {
     /// A Lane A attempt on `key` ended: `wasted_ns` is the aborted attempt's time, 0 if it
     /// committed.
     pub fn observe_attempt(&self, key: u64, wasted_ns: u64) {
-        for cell in self.sketch.cells_of(key) {
-            ewma_toward(&cell.abort_ns, wasted_ns, self.weight);
+        let estimate = self.costs(key).ewma_abort_cost_ns;
+        for (cell, owner) in self.sketch.cells_of(key) {
+            cell.observe_abort(owner, estimate, wasted_ns, self.weight);
         }
     }
 
@@ -261,8 +307,9 @@ impl HotKeyController {
         let pieces = u64::try_from(wave_len).unwrap_or(u64::MAX).max(1);
         let others = pieces.saturating_sub(1);
         let abort_ns = wave_exec_ns.div_ceil(pieces).saturating_mul(others);
-        for cell in self.sketch.cells_of(key) {
-            ewma_toward(&cell.abort_ns, abort_ns, self.weight);
+        let estimate = self.costs(key).ewma_abort_cost_ns;
+        for (cell, owner) in self.sketch.cells_of(key) {
+            cell.observe_abort(owner, estimate, abort_ns, self.weight);
             ewma_toward(&cell.batch_ns, wait_ns, self.weight);
         }
     }

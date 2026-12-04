@@ -168,6 +168,31 @@ fn s0_3_1_the_checker_names_garbage_internal_and_lost() {
     assert_eq!(check(&t), expected);
 }
 
+/// S0.3.1 (overlapping blind writers): A writes 11 over ticks 0..5 and B writes 22 over 1..4,
+/// each committing somewhere between its pre-`COMMIT` tick and its acknowledgement, and the final
+/// read is 11: B then A is a serial order both spans allow. Expect no anomaly. With A
+/// acknowledged before B's pre-`COMMIT` tick, B must have committed last, and the same final read
+/// is a lost write: expect `Lost`.
+#[test]
+fn s0_3_1_overlapping_blind_writers_end_on_either_and_a_forced_order_still_loses() {
+    let overlapping = HistoryTranscript {
+        txns: vec![
+            txn(&[wrote(1, 11)], 0, committed(2, 5)),
+            txn(&[wrote(1, 22)], 1, committed(3, 4)),
+        ],
+        finals: BTreeMap::from([(1, Some(11))]),
+    };
+    assert_eq!(check(&overlapping), Anomalies::new());
+    let ordered = HistoryTranscript {
+        txns: vec![
+            txn(&[wrote(1, 11)], 0, committed(1, 2)),
+            txn(&[wrote(1, 22)], 3, committed(4, 5)),
+        ],
+        finals: BTreeMap::from([(1, Some(11))]),
+    };
+    assert_eq!(check(&ordered), only(Anomaly::Lost, 1));
+}
+
 /// S0.3.1 control: the reference store run strictly serially over every seed. Expect no anomaly,
 /// with transactions committed and aborted (the histories are not vacuous).
 #[test]

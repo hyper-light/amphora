@@ -18,10 +18,14 @@
 //! allocation of every thread, perturbing what it measures. Falsified by an engine change that
 //! moves per-transaction work to another thread: its allocations would go uncounted here.
 //!
-//! The guard gates the median transaction's allocations, counted transaction by transaction:
-//! the window's mean also counts rare engine events (measured: an event of 1,536 allocations
-//! lands in some 200-transaction windows of identical runs and not others), which would pass or
-//! fail a candidate by chance. The mean is reported beside it.
+//! The guard gates allocations three ways, each counted transaction by transaction. The median
+//! transaction's catches a regression on every transaction. The window's mean, Item 0.1's
+//! criterion itself, catches one confined to some transactions, which leaves the median where
+//! it was. And a candidate fails if any of its transactions allocates where no baseline
+//! transaction did. The mean and the maximum also count rare engine events (measured: an event
+//! of 1,536 allocations lands in some 200-transaction windows of identical runs and not others),
+//! so a window holding one can fail a candidate by chance: such a verdict is read against a
+//! rerun of both.
 //!
 //! `wal_bytes_per_row` is the growth of the database directory's files over the measured window
 //! per row written: the log's appended bytes while no checkpoint recycles it, less once one does.
@@ -331,15 +335,51 @@ pub enum Outcome {
 }
 
 /// The post-state the committed transfers imply: the oracle's side, computed without the engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Ledger {
     rows: u64,
     moment: i128,
+    /// Each account's balance, account `id` at `id - 1`: held before the measured window, so
+    /// settling a transfer allocates nothing.
+    balances: Vec<i64>,
 }
 
 impl Ledger {
+    fn new(accounts: NonZero<u64>) -> Result<Self, GateError> {
+        let rows = usize::try_from(accounts.get()).map_err(|_| GateError::Overflow("accounts"))?;
+        let mut balances = Vec::new();
+        balances
+            .try_reserve_exact(rows)
+            .map_err(|_| GateError::Io {
+                during: "reserve the ledger's balances",
+                source: std::io::Error::from(std::io::ErrorKind::OutOfMemory),
+            })?;
+        balances.resize(rows, 0);
+        Ok(Self {
+            rows: accounts.get(),
+            moment: 0,
+            balances,
+        })
+    }
+
+    fn balance_mut(&mut self, id: i64) -> Result<&mut i64, GateError> {
+        usize::try_from(id)
+            .ok()
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|at| self.balances.get_mut(at))
+            .ok_or(GateError::Overflow("account id"))
+    }
+
     fn settle(&mut self, t: Transfer, outcome: Outcome) -> Result<(), GateError> {
         if outcome == Outcome::Committed {
+            let from = self.balance_mut(t.from)?;
+            *from = from
+                .checked_sub(t.delta)
+                .ok_or(GateError::Overflow("balance"))?;
+            let to = self.balance_mut(t.to)?;
+            *to = to
+                .checked_add(t.delta)
+                .ok_or(GateError::Overflow("balance"))?;
             let shift = i128::from(t.delta)
                 .checked_mul(
                     i128::from(t.to)
@@ -380,6 +420,13 @@ pub enum OracleError {
         expected: i128,
         got: i64,
     },
+    /// An account's balance is not the one the committed transfers imply; `expected` is none for
+    /// a row whose id is no account's.
+    Balance {
+        id: i64,
+        expected: Option<i64>,
+        got: i64,
+    },
     /// `PRAGMA integrity_check` answered other than a single `ok`: its first line and line count.
     Integrity {
         first: String,
@@ -404,6 +451,19 @@ impl fmt::Display for OracleError {
             Self::Moment { expected, got } => write!(
                 f,
                 "sum of id*balance is {got}, expected {expected}: a balance moved without a transfer"
+            ),
+            Self::Balance {
+                id,
+                expected: Some(expected),
+                got,
+            } => write!(f, "account {id} holds {got}, expected {expected}"),
+            Self::Balance {
+                id,
+                expected: None,
+                got,
+            } => write!(
+                f,
+                "a row with id {id} holds {got}, and no account has that id"
             ),
             Self::Integrity { first, lines } => {
                 write!(
@@ -591,7 +651,7 @@ impl Bank {
     }
 
     /// Checks the post-state against `expected`, the oracle's: count, then conservation, then
-    /// the moment, then `PRAGMA integrity_check`.
+    /// the moment, then every account's balance, then `PRAGMA integrity_check`.
     fn verify(&self, expected: Ledger) -> Result<Checksum, GateError> {
         let found = self.checksum()?;
         let fail = |err| Err(GateError::Oracle(err));
@@ -613,6 +673,9 @@ impl Bank {
                 got: found.moment,
             });
         }
+        if let Some(wrong) = self.first_wrong_balance(&expected.balances)? {
+            return fail(wrong);
+        }
         let lines = self.rows("PRAGMA integrity_check")?;
         let first = lines
             .first()
@@ -626,6 +689,41 @@ impl Bank {
             });
         }
         Ok(found)
+    }
+
+    /// The first account, by id, whose balance is not `balances[id - 1]`, read row by row so the
+    /// check holds no copy of the table.
+    fn first_wrong_balance(&self, balances: &[i64]) -> Result<Option<OracleError>, GateError> {
+        let mut scan = self
+            .conn
+            .prepare("SELECT id, balance FROM accounts ORDER BY id")
+            .map_err(engine("prepare the balance scan"))?;
+        let mut wrong = None;
+        scan.run_with_row_callback(|row| {
+            if wrong.is_some() {
+                return Ok(());
+            }
+            let int = |v: Option<&Value>| match v {
+                Some(Value::Numeric(Numeric::Integer(i))) => Some(*i),
+                _ => None,
+            };
+            let mut values = row.get_values();
+            let (Some(id), Some(got)) = (int(values.next()), int(values.next())) else {
+                wrong = Some(OracleError::Shape);
+                return Ok(());
+            };
+            let expected = usize::try_from(id)
+                .ok()
+                .and_then(|id| id.checked_sub(1))
+                .and_then(|at| balances.get(at))
+                .copied();
+            if expected != Some(got) {
+                wrong = Some(OracleError::Balance { id, expected, got });
+            }
+            Ok(())
+        })
+        .map_err(engine("scan the balances"))?;
+        Ok(wrong)
     }
 }
 
@@ -718,6 +816,8 @@ impl WorkReport {
             wall_ns_p999: self.wall.p999,
             stddev_ns: self.wall.stddev,
             allocs_per_txn_p50: self.allocs_per_txn_p50 as f64,
+            allocs_per_txn: self.allocs_per_txn()?,
+            allocs_per_txn_max: self.allocs_per_txn_max as f64,
         })
     }
 
@@ -802,10 +902,7 @@ pub fn run(
 ) -> Result<WorkReport, GateError> {
     let mut bank = Bank::open(dir, config.storage, config.mode, config.accounts)?;
     let mut rng = SplitMix64(config.seed);
-    let mut ledger = Ledger {
-        rows: config.accounts.get(),
-        moment: 0,
-    };
+    let mut ledger = Ledger::new(config.accounts)?;
     let (mut committed, mut aborts_total) = (0_u64, 0_u64);
     let mut count_outcome = |outcome: Outcome| -> Result<(), GateError> {
         let count = match outcome {
@@ -887,8 +984,11 @@ pub struct GateFigures {
     pub wall_ns_p99: u64,
     pub wall_ns_p999: u64,
     pub stddev_ns: f64,
-    /// The median transaction's allocations (see the module's note on why not the mean).
+    /// The median transaction's allocations, the window's mean, and the most of one transaction
+    /// (the module's note says why all three).
     pub allocs_per_txn_p50: f64,
+    pub allocs_per_txn: f64,
+    pub allocs_per_txn_max: f64,
 }
 
 impl GateFigures {
@@ -912,6 +1012,8 @@ impl GateFigures {
             wall_ns_p999: int("wall_ns_p999")?,
             stddev_ns: float("stddev_ns")?,
             allocs_per_txn_p50: float("allocs_per_txn_p50")?,
+            allocs_per_txn: float("allocs_per_txn")?,
+            allocs_per_txn_max: float("allocs_per_txn_max")?,
         })
     }
 }
@@ -923,7 +1025,9 @@ pub enum Metric {
     P99,
     P999,
     StdDev,
-    AllocsPerTxn,
+    AllocsPerTxnP50,
+    AllocsPerTxnMean,
+    AllocsPerTxnMax,
 }
 
 impl Metric {
@@ -933,7 +1037,9 @@ impl Metric {
             Self::P99 => "wall_ns_p99",
             Self::P999 => "wall_ns_p999",
             Self::StdDev => "stddev_ns",
-            Self::AllocsPerTxn => "allocs_per_txn_p50",
+            Self::AllocsPerTxnP50 => "allocs_per_txn_p50",
+            Self::AllocsPerTxnMean => "allocs_per_txn",
+            Self::AllocsPerTxnMax => "allocs_per_txn_max",
         }
     }
 }
@@ -980,8 +1086,9 @@ impl Verdict {
 }
 
 /// Rejects a candidate that regresses a latency percentile or `σ` past `max_ratio_*` times the
-/// baseline's, or whose allocations per transaction exceed the baseline's by
-/// `max_alloc_delta_per_txn` or more, whatever its median did.
+/// baseline's, whose median or mean allocations per transaction exceed the baseline's by
+/// `max_alloc_delta_per_txn` or more, or one transaction of which allocates where no baseline
+/// transaction did, whatever its latency median did.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RegressionGuard {
     pub max_ratio_p50: f64,
@@ -1046,13 +1153,34 @@ impl RegressionGuard {
                 }
             })
             .collect();
-        let alloc_limit = baseline.allocs_per_txn_p50 + self.max_alloc_delta_per_txn;
-        if candidate.allocs_per_txn_p50 >= alloc_limit {
+        for (metric, base, cand) in [
+            (
+                Metric::AllocsPerTxnP50,
+                baseline.allocs_per_txn_p50,
+                candidate.allocs_per_txn_p50,
+            ),
+            (
+                Metric::AllocsPerTxnMean,
+                baseline.allocs_per_txn,
+                candidate.allocs_per_txn,
+            ),
+        ] {
+            let limit = base + self.max_alloc_delta_per_txn;
+            if cand >= limit {
+                violations.push(Violation {
+                    metric,
+                    baseline: base,
+                    candidate: cand,
+                    limit,
+                });
+            }
+        }
+        if baseline.allocs_per_txn_max == 0.0 && candidate.allocs_per_txn_max > 0.0 {
             violations.push(Violation {
-                metric: Metric::AllocsPerTxn,
-                baseline: baseline.allocs_per_txn_p50,
-                candidate: candidate.allocs_per_txn_p50,
-                limit: alloc_limit,
+                metric: Metric::AllocsPerTxnMax,
+                baseline: 0.0,
+                candidate: candidate.allocs_per_txn_max,
+                limit: 0.0,
             });
         }
         Verdict { violations }
@@ -1485,7 +1613,7 @@ mod tests {
             let alloc = verdict
                 .violations
                 .iter()
-                .find(|v| v.metric == Metric::AllocsPerTxn)
+                .find(|v| v.metric == Metric::AllocsPerTxnP50)
                 .expect("an allocation violation");
             assert_eq!(alloc.candidate - alloc.baseline, 1.0, "{storage:?}");
         }
@@ -1531,6 +1659,8 @@ mod tests {
             wall_ns_p999: d.p999,
             stddev_ns: d.stddev,
             allocs_per_txn_p50: 3.0,
+            allocs_per_txn: 3.0,
+            allocs_per_txn_max: 3.0,
         };
         let verdict = RegressionGuard::ITEM_0_1.check(&figures(&base), &figures(&spiked));
         let failed: Vec<Metric> = verdict.violations.iter().map(|v| v.metric).collect();
@@ -1584,6 +1714,71 @@ mod tests {
         assert!(
             matches!(got, Err(GateError::Oracle(OracleError::Moment { .. }))),
             "{got:?}"
+        );
+    }
+
+    /// S0.1.3 (silent corruption the sum and the moment both miss): every transfer runs one
+    /// account along on both ends, so the sum stays 0 and `Σ id·balance` moves by the same
+    /// `delta·(to − from)`. Expect the oracle to name a wrong account's balance.
+    #[test]
+    fn a_transfer_moved_to_the_wrong_accounts_fails_the_oracle_by_account() {
+        let _turn = engine_turn();
+        let accounts = 8;
+        let cfg = config(Storage::Wal, 1, accounts);
+        let dir = tempfile::tempdir().unwrap();
+        let mut misdirected = 0;
+        let got = run(&cfg, dir.path(), |bank, t| {
+            let offset = if t.from.max(t.to) < accounts as i64 {
+                1
+            } else {
+                -1
+            };
+            if t.from != t.to {
+                misdirected += 1;
+            }
+            bank.transfer(Transfer {
+                from: t.from + offset,
+                to: t.to + offset,
+                delta: t.delta,
+            })
+        });
+        assert!(misdirected > 0, "non-vacuous: a transfer moved money");
+        assert!(
+            matches!(got, Err(GateError::Oracle(OracleError::Balance { .. }))),
+            "{got:?}"
+        );
+    }
+
+    /// Item 0.1's `+0.1` allocations per transaction: over a baseline of 10 transactions that
+    /// allocate nothing, a candidate one transaction of which allocates once keeps the median at
+    /// 0 and raises the mean to 0.1 and the most to 1. Expect the guard to fail it on both.
+    #[test]
+    fn one_allocation_in_ten_transactions_over_an_allocation_free_baseline_fails_the_guard() {
+        let figures = |allocs: &mut [u64]| {
+            let d = Dispersion::of(allocs).unwrap();
+            GateFigures {
+                wall_ns_p50: 100,
+                wall_ns_p99: 100,
+                wall_ns_p999: 100,
+                stddev_ns: 0.0,
+                allocs_per_txn_p50: d.p50 as f64,
+                allocs_per_txn: allocs.iter().sum::<u64>() as f64 / allocs.len() as f64,
+                allocs_per_txn_max: d.max as f64,
+            }
+        };
+        let baseline = figures(&mut [0; 10]);
+        let candidate = figures(&mut [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(candidate.allocs_per_txn_p50, 0.0);
+        let verdict = RegressionGuard::ITEM_0_1.check(&baseline, &candidate);
+        let failed: Vec<Metric> = verdict.violations.iter().map(|v| v.metric).collect();
+        assert_eq!(
+            failed,
+            vec![Metric::AllocsPerTxnMean, Metric::AllocsPerTxnMax]
+        );
+        assert!(
+            RegressionGuard::ITEM_0_1
+                .check(&baseline, &baseline)
+                .passed()
         );
     }
 

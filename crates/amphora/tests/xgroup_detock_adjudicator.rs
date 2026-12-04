@@ -30,8 +30,8 @@ use amphora::xgroup::adjudicator_2pc::{
     AdjudicatorError, AnchorRecord, Cluster, GroupId, Limits, Outcome, Probes, Step, Txn,
 };
 use amphora::xgroup::detock_scc::{
-    DepGraph, DetockError, DetockReplica, IterativeSccScratch, Key, LogBatch, Piece, Ready,
-    RegionIx, RegionSet, RegionalLog, ReplicaLimits, Rfc6298OwdEstimator, TieKey, TxnMeta,
+    Delivery, DepGraph, DetockError, DetockReplica, IterativeSccScratch, Key, LogBatch, Piece,
+    Ready, RegionIx, RegionSet, RegionalLog, ReplicaLimits, Rfc6298OwdEstimator, TieKey, TxnMeta,
 };
 
 /// splitmix64 (Steele, Lea & Flood, OOPSLA 2014): seeded, so every run replays.
@@ -78,6 +78,171 @@ fn replica_limits() -> ReplicaLimits {
         pending_txns: 4096,
         held_batches: 4096,
     }
+}
+
+fn single_home(id: u64, ts: u64, log: RegionIx) -> TxnMeta {
+    TxnMeta {
+        id,
+        origin: log,
+        opportunistic_ts: ts,
+        homes: RegionSet::of(&[log]),
+    }
+}
+
+fn ran(out: &[Ready]) -> Vec<u64> {
+    out.iter().map(|txn| txn.meta.id).collect()
+}
+
+/// AC-T1.11.3 (a batch acknowledged `Held` is never dropped): with room for one pending
+/// transaction, deliver log A's batch 1, then batch 0 that fills the gap. Expect batch 0
+/// `Applied` (it was taken: sent again it is a duplicate), batch 1 still held (sent again, a
+/// duplicate, not a refusal), and batch 1's transaction run on the call after batch 0's frees
+/// the room.
+#[test]
+fn ac_t1_11_3_a_held_batch_the_replica_has_no_room_for_stays_held_until_room_frees() {
+    let a = region(0);
+    let mut replica = DetockReplica::new(
+        2,
+        ReplicaLimits {
+            pending_txns: 1,
+            held_batches: 4,
+        },
+    )
+    .unwrap();
+    let piece = |id, key| Piece {
+        txn: single_home(id, id, a),
+        keys: vec![key].into(),
+    };
+    let b0 = LogBatch {
+        log: a,
+        seq: 0,
+        pieces: vec![piece(1, 1)],
+    };
+    let b1 = LogBatch {
+        log: a,
+        seq: 1,
+        pieces: vec![piece(2, 2)],
+    };
+    assert_eq!(replica.deliver(b1.clone()), Ok(Delivery::Held));
+    assert_eq!(replica.deliver(b0.clone()), Ok(Delivery::Applied));
+    assert_eq!(replica.pending(), 1);
+    assert_eq!(replica.deliver(b0), Ok(Delivery::Duplicate));
+    assert_eq!(replica.deliver(b1), Ok(Delivery::Duplicate));
+    let mut out = Vec::new();
+    replica.run_ready(&mut out).unwrap();
+    assert_eq!(ran(&out), vec![1]);
+    assert_eq!(replica.pending(), 1, "batch 1 taken once room freed");
+    replica.run_ready(&mut out).unwrap();
+    assert_eq!(ran(&out), vec![2]);
+    let b2 = LogBatch {
+        log: a,
+        seq: 2,
+        pieces: vec![piece(3, 3)],
+    };
+    assert_eq!(
+        replica.deliver(b2),
+        Ok(Delivery::Applied),
+        "the log moved on"
+    );
+}
+
+/// AC-T1.11.3 (a piece sent again never wedges its log): log A logs transaction 7's piece,
+/// closes, and is sent it again; then logs an unrelated single-home transaction 8. Expect the
+/// re-send refused as a duplicate, every batch of log A applied, and transaction 8 run. A
+/// single-home transaction run and then sent again is refused too, leaving nothing pending.
+#[test]
+fn ac_t1_11_3_a_piece_sent_again_after_its_batch_closed_is_refused_and_the_log_applies_on() {
+    let (a, b) = (region(0), region(1));
+    let meta = TxnMeta {
+        id: 7,
+        origin: a,
+        opportunistic_ts: 5,
+        homes: RegionSet::of(&[a, b]),
+    };
+    let mut log_a = RegionalLog::new(a, 16);
+    log_a
+        .receive(Piece {
+            txn: meta,
+            keys: vec![1].into(),
+        })
+        .unwrap();
+    let batch0 = log_a.close(5);
+    assert_eq!(
+        log_a.receive(Piece {
+            txn: meta,
+            keys: vec![1].into(),
+        }),
+        Err(DetockError::DuplicatePiece { txn: 7, log: 0 })
+    );
+    let batch1 = log_a.close(6);
+    log_a
+        .receive(Piece {
+            txn: single_home(8, 7, a),
+            keys: vec![2].into(),
+        })
+        .unwrap();
+    let batch2 = log_a.close(7);
+    let mut replica = DetockReplica::new(2, replica_limits()).unwrap();
+    assert_eq!(replica.deliver(batch0), Ok(Delivery::Applied));
+    assert_eq!(replica.deliver(batch1.clone()), Ok(Delivery::Applied));
+    assert_eq!(replica.deliver(batch1), Ok(Delivery::Duplicate));
+    assert_eq!(replica.deliver(batch2), Ok(Delivery::Applied));
+    let mut out = Vec::new();
+    replica.run_ready(&mut out).unwrap();
+    assert_eq!(ran(&out), vec![8]);
+
+    let ran_once = single_home(9, 8, a);
+    log_a
+        .receive(Piece {
+            txn: ran_once,
+            keys: vec![3].into(),
+        })
+        .unwrap();
+    assert_eq!(replica.deliver(log_a.close(8)), Ok(Delivery::Applied));
+    replica.run_ready(&mut out).unwrap();
+    assert_eq!(ran(&out), vec![9]);
+    assert_eq!(
+        log_a.receive(Piece {
+            txn: ran_once,
+            keys: vec![3].into(),
+        }),
+        Err(DetockError::DuplicatePiece { txn: 9, log: 0 })
+    );
+    assert_eq!(replica.deliver(log_a.close(9)), Ok(Delivery::Applied));
+    replica.run_ready(&mut out).unwrap();
+    assert_eq!(ran(&out), Vec::<u64>::new());
+    assert_eq!(replica.pending(), 1, "only transaction 7, waiting on log B");
+}
+
+/// AC-T1.11.3 (the log's memory of what it logged is bounded): a log holding 1 piece back
+/// knows again only the last piece it logged. Expect a re-send of the latest refused, and the
+/// one before it, forgotten, taken.
+#[test]
+fn ac_t1_11_3_a_regional_log_knows_again_only_its_last_limit_pieces() {
+    let a = region(0);
+    let mut log = RegionalLog::new(a, 1);
+    for id in [1u64, 2] {
+        log.receive(Piece {
+            txn: single_home(id, id, a),
+            keys: vec![id].into(),
+        })
+        .unwrap();
+        log.close(id);
+    }
+    assert_eq!(
+        log.receive(Piece {
+            txn: single_home(2, 2, a),
+            keys: vec![2].into(),
+        }),
+        Err(DetockError::DuplicatePiece { txn: 2, log: 0 })
+    );
+    assert_eq!(
+        log.receive(Piece {
+            txn: single_home(1, 1, a),
+            keys: vec![1].into(),
+        }),
+        Ok(())
+    );
 }
 
 #[test]
@@ -699,8 +864,8 @@ fn drill(groups: u64, kill: Kill) -> Drill {
         }
         match kill {
             Kill::StagedWithLastWriteInFlight => {
-                let last = writes[writes.len() - 1].0;
-                assert_eq!(cluster.stage(&txn, &[last]), Ok(Step::Done));
+                let (g, key, _) = writes[writes.len() - 1];
+                assert_eq!(cluster.stage(&txn, &[(g, key)]), Ok(Step::Done));
             }
             Kill::Staged => assert_eq!(cluster.stage(&txn, &[]), Ok(Step::Done)),
             Kill::CommittedUnresolved | Kill::PartlyResolved => {
@@ -951,8 +1116,8 @@ fn t_t1_10_1_decided_records_are_reclaimed_so_5000_transactions_fit_16_record_ta
                 false
             }
             Fate::CrashLastWriteInFlight => {
-                let last = writes[writes.len() - 1].0;
-                assert_eq!(cluster.stage(&txn, &[last]), Ok(Step::Done));
+                let (g, key, _) = writes[writes.len() - 1];
+                assert_eq!(cluster.stage(&txn, &[(g, key)]), Ok(Step::Done));
                 assert_eq!(
                     cluster.recover_in_flight(),
                     Ok(vec![(id, Outcome::Aborted)])
@@ -1046,7 +1211,7 @@ fn t_t1_10_1_a_committed_record_whose_staged_write_is_still_landing_is_kept() {
     let mut first = cluster.begin(1, 0, 0, 10).unwrap();
     let landing = first.clone();
     assert_eq!(cluster.write(&mut first, 1, 7, 70), Ok(Step::Done));
-    assert_eq!(cluster.stage(&first, &[2]), Ok(Step::Done));
+    assert_eq!(cluster.stage(&first, &[(2, 8)]), Ok(Step::Done));
     assert_eq!(cluster.finish(&first), Ok(Outcome::Committed(10)));
     for id in 2..=17u128 {
         let mut txn = cluster.begin(id, 0, 1, 20).unwrap();
@@ -1060,6 +1225,122 @@ fn t_t1_10_1_a_committed_record_whose_staged_write_is_still_landing_is_kept() {
     assert_eq!(cluster.write(&mut late, 2, 8, 80), Ok(Step::Done));
     assert_eq!(cluster.read(2, 8), Ok(Some(80)));
     assert_eq!(cluster.read(1, 7), Ok(Some(70)));
+}
+
+fn one_anchor_cluster(records_per_group: usize) -> Cluster {
+    Cluster::new(Limits {
+        groups: 4,
+        intents_per_group: 64,
+        records_per_group,
+        in_flight: 64,
+    })
+}
+
+/// T-T1.10.1 (Parallel Commits checks each in-flight write, not each group): write key 11 to
+/// group 1, stage with key 12's write to the same group still in flight, and kill the
+/// coordinator before it lands. Expect recovery to abort the transaction, neither key to read
+/// a value, and key 12's late write refused; the same run with key 12 landing first commits
+/// both keys.
+#[test]
+fn t_t1_10_1_recovery_aborts_when_an_in_flight_write_to_a_written_group_never_landed() {
+    let mut cluster = one_anchor_cluster(64);
+    let mut txn = cluster.begin(1, 0, 10, 1_000).unwrap();
+    assert_eq!(cluster.write(&mut txn, 1, 11, 111), Ok(Step::Done));
+    assert_eq!(cluster.stage(&txn, &[(1, 12)]), Ok(Step::Done));
+    assert_eq!(cluster.recover_in_flight(), Ok(vec![(1, Outcome::Aborted)]));
+    assert_eq!(cluster.read(1, 11), Ok(None));
+    assert_eq!(cluster.read(1, 12), Ok(None));
+    let mut late = txn.clone();
+    assert_eq!(cluster.write(&mut late, 1, 12, 222), Ok(Step::Prevented));
+    assert_eq!(cluster.read(1, 12), Ok(None));
+
+    let mut cluster = one_anchor_cluster(64);
+    let mut txn = cluster.begin(1, 0, 10, 1_000).unwrap();
+    assert_eq!(cluster.write(&mut txn, 1, 11, 111), Ok(Step::Done));
+    assert_eq!(cluster.stage(&txn, &[(1, 12)]), Ok(Step::Done));
+    let mut landing = txn.clone();
+    assert_eq!(cluster.write(&mut landing, 1, 12, 222), Ok(Step::Done));
+    assert_eq!(
+        cluster.recover_in_flight(),
+        Ok(vec![(1, Outcome::Committed(1_000))])
+    );
+    assert_eq!(cluster.read(1, 11), Ok(Some(111)));
+    assert_eq!(cluster.read(1, 12), Ok(Some(222)));
+}
+
+/// T-T1.10.1 (an in-flight rewrite of a key the transaction already wrote): write key 11, then
+/// stage with a new write to key 11 in flight. Expect recovery to abort while only the first
+/// intent is down, so the transaction never commits the value its client replaced.
+#[test]
+fn t_t1_10_1_recovery_aborts_when_an_in_flight_rewrite_of_a_written_key_never_landed() {
+    let mut cluster = one_anchor_cluster(64);
+    let mut txn = cluster.begin(1, 0, 10, 1_000).unwrap();
+    assert_eq!(cluster.write(&mut txn, 1, 11, 111), Ok(Step::Done));
+    assert_eq!(cluster.stage(&txn, &[(1, 11)]), Ok(Step::Done));
+    assert_eq!(cluster.recover_in_flight(), Ok(vec![(1, Outcome::Aborted)]));
+    assert_eq!(cluster.read(1, 11), Ok(None));
+}
+
+/// T-T1.10.1 (one decision per transaction, records reclaimed): stage key 12's write to an
+/// already-written group in flight, recover, reclaim the anchor's record behind two more
+/// transactions in a table of 2, then let the late write arrive. Expect it refused and the
+/// transaction aborted in both keys: never committed in one and presumed aborted in the other.
+#[test]
+fn t_t1_10_1_a_late_write_after_recovery_and_reclaim_is_refused_and_both_keys_agree() {
+    let mut cluster = one_anchor_cluster(2);
+    let mut txn = cluster.begin(1, 0, 10, 1_000).unwrap();
+    assert_eq!(cluster.write(&mut txn, 1, 11, 111), Ok(Step::Done));
+    assert_eq!(cluster.stage(&txn, &[(1, 12)]), Ok(Step::Done));
+    assert_eq!(cluster.recover_in_flight(), Ok(vec![(1, Outcome::Aborted)]));
+    for id in [2u128, 3] {
+        let mut other = cluster.begin(id, 0, 20, 2_000).unwrap();
+        let key = 100 + u64::try_from(id).unwrap();
+        assert_eq!(cluster.write(&mut other, 3, key, 7), Ok(Step::Done));
+        assert_eq!(cluster.stage(&other, &[]), Ok(Step::Done));
+        assert_eq!(cluster.finish(&other), Ok(Outcome::Committed(2_000)));
+    }
+    assert_eq!(cluster.record(1, 0), None, "non-vacuous: the record went");
+    let mut late = txn.clone();
+    assert_eq!(cluster.write(&mut late, 1, 12, 222), Ok(Step::Prevented));
+    assert_eq!(cluster.read(1, 11), Ok(None));
+    assert_eq!(cluster.read(1, 12), Ok(None));
+}
+
+/// T-T1.10.1 (a record whose in-flight write settles is reclaimed): in a table of 1 record,
+/// finish a transaction whose staged write to group 2 lands before it finishes, and read that
+/// write. Expect the next `begin` at the same anchor to find room. Then finish one whose write
+/// is still landing: expect `begin` refused `Full` until the write lands and is read, and
+/// admitted after.
+#[test]
+fn t_t1_10_1_a_record_is_reclaimed_once_every_staged_write_has_settled() {
+    let mut cluster = one_anchor_cluster(1);
+    let mut txn = cluster.begin(1, 0, 10, 1_000).unwrap();
+    assert_eq!(cluster.write(&mut txn, 1, 11, 111), Ok(Step::Done));
+    assert_eq!(cluster.stage(&txn, &[(2, 21)]), Ok(Step::Done));
+    let mut landing = txn.clone();
+    assert_eq!(cluster.write(&mut landing, 2, 21, 211), Ok(Step::Done));
+    assert_eq!(cluster.finish(&txn), Ok(Outcome::Committed(1_000)));
+    assert_eq!(cluster.read(2, 21), Ok(Some(211)));
+    assert_eq!(cluster.intents_at(1) + cluster.intents_at(2), 0);
+    let mut next = cluster.begin(2, 0, 20, 2_000).unwrap();
+
+    assert_eq!(cluster.write(&mut next, 1, 12, 112), Ok(Step::Done));
+    assert_eq!(cluster.stage(&next, &[(2, 22)]), Ok(Step::Done));
+    let mut landing = next.clone();
+    assert_eq!(cluster.finish(&next), Ok(Outcome::Committed(2_000)));
+    assert_eq!(
+        cluster.begin(3, 0, 30, 3_000).map(|txn| txn.header()),
+        Err(AdjudicatorError::Full {
+            group: 0,
+            what: "anchor records",
+            limit: 1
+        }),
+        "the record stays while its write is in flight"
+    );
+    assert_eq!(cluster.write(&mut landing, 2, 22, 212), Ok(Step::Done));
+    assert_eq!(cluster.read(2, 22), Ok(Some(212)));
+    assert_eq!(cluster.read(1, 12), Ok(Some(112)));
+    assert!(cluster.begin(3, 0, 30, 3_000).is_ok());
 }
 
 struct Client {

@@ -3,8 +3,9 @@
 //! group (the concurrency design's Phase 4 Item 4.4; CP-T1.10: T-T1.10.1, AC-T1.10.5).
 //!
 //! - **Parallel Commits** (CockroachDB, SIGMOD 2020, §3.2): at commit the anchor's record turns
-//!   [`AnchorRecord::Staging`], naming every participant, in the same round as the last writes;
-//!   the transaction is committed once every participant holds its intent, one round, and the
+//!   [`AnchorRecord::Staging`], naming every participant and each write still in flight by its
+//!   key and least sequence, in the same round as those writes; the transaction is committed once
+//!   every participant holds its intent and every in-flight write has landed, one round, and the
 //!   explicit [`AnchorRecord::Committed`] follows off the client's path.
 //! - **Wound-Wait** (Rosenkrantz, Stearns & Lewis, "System Level Concurrency Control for
 //!   Distributed Database Systems", ACM TODS 1978): an older transaction wounds a younger one
@@ -17,9 +18,10 @@
 //! - **Reclaiming records**: a missing record reads as aborted (presumed abort, Mohan, Lindsay &
 //!   Obermarck, "Transaction Management in the R* Distributed Database Management System", ACM
 //!   TODS 1986), so a group lets a decided record go once its transaction is out of flight and,
-//!   committed, every intent of it is settled (CockroachDB drops a transaction record once its
-//!   intents are resolved). A full table makes room from the oldest such records, and from the
-//!   oldest prevention marks, whose anchors decided before they could be needed again.
+//!   committed, every intent of it is settled, its in-flight writes included (CockroachDB drops a
+//!   transaction record once its intents are resolved). A full table makes room from the oldest
+//!   such records, and from the oldest prevention marks, whose anchors decided before they could
+//!   be needed again.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -38,13 +40,31 @@ pub struct IntentHeader {
     pub commit_hlc_min: u64,
 }
 
+/// A write that went out beside [`Cluster::stage`]: it has landed once `key` in `group` holds an
+/// intent of the transaction at sequence `seq` or later (CockroachDB's in-flight write, key and
+/// sequence, which `QueryIntent` proves).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InFlightWrite {
+    pub group: GroupId,
+    pub key: Key,
+    pub seq: u64,
+}
+
+impl InFlightWrite {
+    fn landed_by(&self, group: GroupId, key: Key, seq: u64) -> bool {
+        self.group == group && self.key == key && seq >= self.seq
+    }
+}
+
 /// A transaction's record in its anchor group: the decision every intent defers to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnchorRecord {
     Pending,
-    /// Committed once each participant holds its intent; aborted if recovery finds one missing.
+    /// Committed once each participant holds its intent and each in-flight write has landed;
+    /// aborted if recovery finds one missing.
     Staging {
         participants: Box<[GroupId]>,
+        in_flight: Box<[InFlightWrite]>,
     },
     Committed(u64),
     Aborted,
@@ -109,6 +129,8 @@ pub enum AdjudicatorError {
     Staging { txn: u128 },
     #[error("the coordinator's epoch passes its range")]
     EpochExhausted,
+    #[error("transaction {txn:#x}'s write sequence passes its range")]
+    WritesExhausted { txn: u128 },
 }
 
 /// A transaction as its coordinator runs it.
@@ -117,6 +139,8 @@ pub struct Txn {
     header: IntentHeader,
     priority: Priority,
     participants: BTreeSet<GroupId>,
+    /// Writes landed so far: the sequence of the latest, each intent carrying its own.
+    writes: u64,
 }
 
 impl Txn {
@@ -155,6 +179,7 @@ struct Intent {
     header: IntentHeader,
     priority: Priority,
     value: u64,
+    seq: u64,
 }
 
 /// One group's part: its committed values, the intents on them, and its anchor records.
@@ -164,6 +189,9 @@ struct Adjudicator {
     values: BTreeMap<Key, u64>,
     intents: BTreeMap<Key, Intent>,
     records: BTreeMap<u128, AnchorRecord>,
+    /// Committed records' in-flight writes not yet landed and settled: a record with an entry
+    /// here stays, since its write landing late reads the record. At most one per record.
+    unsettled: BTreeMap<u128, Vec<InFlightWrite>>,
     /// Decided records that may go, oldest first: one entry per record as it is decided out of
     /// flight, so never more than `records`.
     reclaimable: VecDeque<u128>,
@@ -191,20 +219,30 @@ impl Adjudicator {
         true
     }
 
-    /// Marks `txn`'s write here refused for good, the oldest mark going if the table is full.
-    fn prevent(&mut self, txn: u128, limit: usize) -> bool {
+    /// Marks `txn`'s writes to this group (`me`) refused for good, the oldest mark going if the
+    /// table is full.
+    fn prevent_or_refuse(
+        &mut self,
+        txn: u128,
+        me: GroupId,
+        limit: usize,
+    ) -> Result<(), AdjudicatorError> {
         if self.prevented.contains(&txn) {
-            return true;
+            return Ok(());
         }
         if self.prevented.len() >= limit {
             let Some(oldest) = self.prevented_order.pop_front() else {
-                return false;
+                return Err(AdjudicatorError::Full {
+                    group: me,
+                    what: "prevention marks",
+                    limit,
+                });
             };
             self.prevented.remove(&oldest);
         }
         self.prevented.insert(txn);
         self.prevented_order.push_back(txn);
-        true
+        Ok(())
     }
 }
 
@@ -334,6 +372,7 @@ impl Cluster {
                 txn_id,
             },
             participants: BTreeSet::new(),
+            writes: 0,
         })
     }
 
@@ -369,6 +408,10 @@ impl Cluster {
                 }
             }
         }
+        let seq = txn
+            .writes
+            .checked_add(1)
+            .ok_or(AdjudicatorError::WritesExhausted { txn: me })?;
         let limit = self.limits.intents_per_group;
         let adjudicator = self.groups.entry(group).or_default();
         if !adjudicator.intents.contains_key(&key) && adjudicator.intents.len() >= limit {
@@ -384,29 +427,44 @@ impl Cluster {
                 header: txn.header,
                 priority: txn.priority,
                 value,
+                seq,
             },
         );
         txn.participants.insert(group);
+        txn.writes = seq;
         Ok(Step::Done)
     }
 
     /// The parallel commit's round: the anchor's record turns `Staging`, naming the groups the
-    /// transaction wrote and `also`, those whose writes go out beside this step.
-    pub fn stage(&mut self, txn: &Txn, also: &[GroupId]) -> Result<Step, AdjudicatorError> {
+    /// transaction wrote and `also`, the `(group, key)` writes that go out beside this step. Each
+    /// of those lands only as a write made after this step, so a key the transaction already
+    /// wrote is in flight again until its new intent is down.
+    pub fn stage(&mut self, txn: &Txn, also: &[(GroupId, Key)]) -> Result<Step, AdjudicatorError> {
         let anchor = txn.header.anchor_group;
+        let me = txn.header.txn_id;
+        let seq = txn
+            .writes
+            .checked_add(1)
+            .ok_or(AdjudicatorError::WritesExhausted { txn: me })?;
         let participants: Box<[GroupId]> = txn
             .participants
             .iter()
-            .chain(also)
             .copied()
+            .chain(also.iter().map(|&(group, _)| group))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let me = txn.header.txn_id;
+        let in_flight: Box<[InFlightWrite]> = also
+            .iter()
+            .map(|&(group, key)| InFlightWrite { group, key, seq })
+            .collect();
         let group = self.touch(anchor)?;
         match group.records.get_mut(&me) {
             Some(record @ AnchorRecord::Pending) => {
-                *record = AnchorRecord::Staging { participants };
+                *record = AnchorRecord::Staging {
+                    participants,
+                    in_flight,
+                };
                 Ok(Step::Done)
             }
             Some(AnchorRecord::Aborted) => Ok(Step::Wounded),
@@ -417,43 +475,52 @@ impl Cluster {
 
     /// Ends a staged transaction: its record turns `Committed`, each participant's intents turn
     /// into values, and it leaves the registry. A wounded one ends `Aborted`, its intents gone.
+    /// The record may go once it is out of flight and every in-flight write it staged has landed
+    /// and settled, here or by whichever later step settles it.
     pub fn finish(&mut self, txn: &Txn) -> Result<Outcome, AdjudicatorError> {
         let me = txn.header.txn_id;
-        // Settled everywhere here only if it wrote to every participant it staged; a write named
-        // by `stage`'s `also` may still be landing, and needs the record to commit when it does.
-        let record = self
+        let anchor = txn.header.anchor_group;
+        let named: Box<[GroupId]> = match self
             .groups
-            .get(&txn.header.anchor_group)
-            .and_then(|anchor| anchor.records.get(&me));
-        let settles_all = match record {
-            Some(AnchorRecord::Staging { participants }) => participants
-                .iter()
-                .all(|group| txn.participants.contains(group)),
-            Some(AnchorRecord::Committed(_)) | None => false,
-            Some(AnchorRecord::Pending | AnchorRecord::Aborted) => true,
+            .get(&anchor)
+            .and_then(|group| group.records.get(&me))
+        {
+            Some(AnchorRecord::Staging { participants, .. }) => participants.clone(),
+            _ => txn.participants().collect(),
         };
         let outcome = self.commit(txn)?;
-        for group in txn.participants() {
+        for &group in named.iter() {
             self.settle(group, me, outcome)?;
         }
-        if self.in_flight.remove(&me).is_some() && (settles_all || outcome == Outcome::Aborted) {
-            self.reclaimable(txn.header.anchor_group, me);
+        let unsettled = self
+            .groups
+            .get(&anchor)
+            .is_some_and(|group| group.unsettled.contains_key(&me));
+        if self.in_flight.remove(&me).is_some() && !unsettled {
+            self.reclaimable(anchor, me);
         }
         Ok(outcome)
     }
 
-    /// The explicit decision after the implicit one: `Staging` turns `Committed`.
+    /// The explicit decision after the implicit one: `Staging` turns `Committed`, keeping the
+    /// writes it staged in flight until each lands and settles.
     pub fn commit(&mut self, txn: &Txn) -> Result<Outcome, AdjudicatorError> {
         let anchor = txn.header.anchor_group;
         let me = txn.header.txn_id;
         let commit_hlc = txn.header.commit_hlc_min;
-        let group = self.touch(anchor)?;
-        let record = group
-            .records
+        let Adjudicator {
+            records, unsettled, ..
+        } = self.touch(anchor)?;
+        let record = records
             .get_mut(&me)
             .ok_or(AdjudicatorError::NoRecord { txn: me, anchor })?;
         let outcome = match record {
-            AnchorRecord::Staging { .. } => Outcome::Committed(commit_hlc),
+            AnchorRecord::Staging { in_flight, .. } => {
+                if !in_flight.is_empty() {
+                    unsettled.insert(me, in_flight.to_vec());
+                }
+                Outcome::Committed(commit_hlc)
+            }
             AnchorRecord::Committed(hlc) => Outcome::Committed(*hlc),
             AnchorRecord::Pending | AnchorRecord::Aborted => Outcome::Aborted,
         };
@@ -573,8 +640,11 @@ impl Cluster {
                 Ok(Decision::Final(Outcome::Aborted))
             }
             Some(AnchorRecord::Pending) => Ok(Decision::Pending),
-            Some(AnchorRecord::Staging { participants }) if stale => {
-                let outcome = self.recover_staging(header.txn_id, &participants)?;
+            Some(AnchorRecord::Staging {
+                participants,
+                in_flight,
+            }) if stale => {
+                let outcome = self.recover_staging(header.txn_id, &participants, &in_flight)?;
                 self.decide(header, outcome)?;
                 for &group in participants.iter() {
                     self.settle(group, header.txn_id, outcome)?;
@@ -585,12 +655,14 @@ impl Cluster {
         }
     }
 
-    /// Asks each participant of a staging transaction for its intent: all there, it committed;
-    /// one missing, it aborts, and each group missing one refuses that write from now on.
+    /// Asks each participant of a staging transaction for its intent, and each in-flight write's
+    /// group for that write: all there, it committed; one missing, it aborts, and each group
+    /// missing one refuses the transaction's writes from now on.
     fn recover_staging(
         &mut self,
         txn: u128,
         participants: &[GroupId],
+        in_flight: &[InFlightWrite],
     ) -> Result<Outcome, AdjudicatorError> {
         let limit = self.limits.records_per_group;
         let mut commit_hlc = None::<u64>;
@@ -605,15 +677,20 @@ impl Cluster {
             match found {
                 Some(hlc) => commit_hlc = Some(commit_hlc.map_or(hlc, |seen| seen.max(hlc))),
                 None => {
-                    if !group.prevent(txn, limit) {
-                        return Err(AdjudicatorError::Full {
-                            group: participant,
-                            what: "prevention marks",
-                            limit,
-                        });
-                    }
+                    group.prevent_or_refuse(txn, participant, limit)?;
                     missing = true;
                 }
+            }
+        }
+        for write in in_flight {
+            let group = self.touch(write.group)?;
+            let landed = group
+                .intents
+                .get(&write.key)
+                .is_some_and(|intent| intent.header.txn_id == txn && intent.seq >= write.seq);
+            if !landed {
+                group.prevent_or_refuse(txn, write.group, limit)?;
+                missing = true;
             }
         }
         Ok(match commit_hlc {
@@ -663,25 +740,56 @@ impl Cluster {
     }
 
     /// Applies a decision to one group's intents of `txn`: committed ones become values,
-    /// aborted ones go.
+    /// aborted ones go. A committed record whose last unsettled in-flight write this settles may
+    /// go from then on, once its transaction is out of flight.
     fn settle(
         &mut self,
         group: GroupId,
         txn: u128,
         outcome: Outcome,
     ) -> Result<(), AdjudicatorError> {
-        let Adjudicator {
+        let anchor = self
+            .touch(group)?
+            .intents
+            .values()
+            .find(|intent| intent.header.txn_id == txn)
+            .map(|intent| intent.header.anchor_group);
+        let Some(anchor) = anchor else {
+            return Ok(());
+        };
+        let mut unsettled = match outcome {
+            Outcome::Committed(_) => self
+                .groups
+                .get_mut(&anchor)
+                .and_then(|record| record.unsettled.remove(&txn)),
+            Outcome::Aborted => None,
+        };
+        if let Some(Adjudicator {
             values, intents, ..
-        } = self.touch(group)?;
-        intents.retain(|&key, intent| {
-            if intent.header.txn_id != txn {
-                return true;
+        }) = self.groups.get_mut(&group)
+        {
+            intents.retain(|&key, intent| {
+                if intent.header.txn_id != txn {
+                    return true;
+                }
+                if let Outcome::Committed(_) = outcome {
+                    values.insert(key, intent.value);
+                }
+                if let Some(writes) = unsettled.as_mut() {
+                    writes.retain(|write| !write.landed_by(group, key, intent.seq));
+                }
+                false
+            });
+        }
+        if let Some(writes) = unsettled {
+            let in_flight = self.in_flight.contains_key(&txn);
+            let record = self.groups.entry(anchor).or_default();
+            if !writes.is_empty() {
+                record.unsettled.insert(txn, writes);
+            } else if !in_flight {
+                record.reclaimable.push_back(txn);
             }
-            if let Outcome::Committed(_) = outcome {
-                values.insert(key, intent.value);
-            }
-            false
-        });
+        }
         Ok(())
     }
 }

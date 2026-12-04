@@ -23,7 +23,7 @@
 //! [`DetockError::Unavailable`] rather than left to hang, and new transactions homed in its region
 //! are refused before any log takes them ([`TxnMeta::admit`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A key's number. Its home region's log orders every write of it.
 pub type Key = u64;
@@ -613,10 +613,15 @@ pub struct RegionalLog {
     held: BTreeMap<TieKey, Piece>,
     limit: usize,
     next_seq: u64,
+    /// The latest pieces logged, at most `limit`: a piece sent again is refused, never logged
+    /// twice, since every replica would refuse the batch holding it.
+    logged: BTreeSet<TieKey>,
+    /// `logged`, oldest first.
+    logged_order: VecDeque<TieKey>,
 }
 
 impl RegionalLog {
-    /// A log holding at most `limit` pieces back.
+    /// A log holding at most `limit` pieces back, and knowing again the last `limit` it logged.
     #[must_use]
     pub fn new(region: RegionIx, limit: usize) -> Self {
         Self {
@@ -624,10 +629,13 @@ impl RegionalLog {
             held: BTreeMap::new(),
             limit,
             next_seq: 0,
+            logged: BTreeSet::new(),
+            logged_order: VecDeque::new(),
         }
     }
 
-    /// Takes a piece for this region; refused when it isn't homed here or the log is full.
+    /// Takes a piece for this region; refused when it isn't homed here, the log is full, or the
+    /// log holds or lately logged it.
     pub fn receive(&mut self, piece: Piece) -> Result<(), DetockError> {
         if !piece.txn.homes.contains(self.region) {
             return Err(DetockError::NotHome {
@@ -642,7 +650,7 @@ impl RegionalLog {
             });
         }
         let key = piece.txn.tie_key();
-        if self.held.contains_key(&key) {
+        if self.held.contains_key(&key) || self.logged.contains(&key) {
             return Err(DetockError::DuplicatePiece {
                 txn: piece.txn.id,
                 log: self.region.get(),
@@ -664,6 +672,9 @@ impl RegionalLog {
             None => BTreeMap::new(),
         };
         let due = std::mem::replace(&mut self.held, later);
+        for &key in due.keys() {
+            self.remember(key);
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         LogBatch {
@@ -671,6 +682,20 @@ impl RegionalLog {
             seq,
             pieces: due.into_values().collect(),
         }
+    }
+
+    /// Notes `key` logged, the oldest noted going once `limit` are.
+    fn remember(&mut self, key: TieKey) {
+        if self.limit == 0 {
+            return;
+        }
+        if self.logged_order.len() >= self.limit
+            && let Some(oldest) = self.logged_order.pop_front()
+        {
+            self.logged.remove(&oldest);
+        }
+        self.logged.insert(key);
+        self.logged_order.push_back(key);
     }
 }
 
@@ -816,7 +841,9 @@ impl DetockReplica {
     }
 
     /// Takes one batch of one log. Batches of a log apply in their order; one ahead of a gap is
-    /// held, bounded by [`ReplicaLimits::held_batches`].
+    /// held, bounded by [`ReplicaLimits::held_batches`]. Held batches the gap's filling lets
+    /// follow apply too while the replica has room; one it has none for stays held until
+    /// [`Self::run_ready`] frees some, and the batch delivered is still [`Delivery::Applied`].
     pub fn deliver(&mut self, batch: LogBatch) -> Result<Delivery, DetockError> {
         let log = batch.log;
         let expected = self.next_seq_of(log)?;
@@ -834,11 +861,26 @@ impl DetockReplica {
             self.held.insert((log, batch.seq), batch);
             return Ok(Delivery::Held);
         }
-        self.apply(batch)?;
-        while let Some(next) = self.held.remove(&(log, self.next_seq_of(log)?)) {
-            self.apply(next)?;
-        }
+        self.check(&batch)?;
+        self.take(batch)?;
+        self.take_held(log)?;
         Ok(Delivery::Applied)
+    }
+
+    /// Applies `log`'s held batches from its next one on, each only once [`Self::check`] admits
+    /// it: the first refused stays held.
+    fn take_held(&mut self, log: RegionIx) -> Result<(), DetockError> {
+        loop {
+            let next = (log, self.next_seq_of(log)?);
+            let Some(batch) = self.held.remove(&next) else {
+                return Ok(());
+            };
+            if self.check(&batch).is_err() {
+                self.held.insert(next, batch);
+                return Ok(());
+            }
+            self.take(batch)?;
+        }
     }
 
     fn next_seq_of(&self, log: RegionIx) -> Result<u64, DetockError> {
@@ -851,12 +893,10 @@ impl DetockReplica {
             })
     }
 
-    fn apply(&mut self, batch: LogBatch) -> Result<(), DetockError> {
+    /// Refuses a batch the replica can't take whole: past its pending limit, or a piece not homed
+    /// in the log, mismatched, or repeated. Nothing changes either way.
+    fn check(&mut self, batch: &LogBatch) -> Result<(), DetockError> {
         let log = batch.log;
-        let unknown = DetockError::NoSuchRegion {
-            index: log.get(),
-            regions: self.regions,
-        };
         let new_pieces = batch
             .pieces
             .iter()
@@ -885,6 +925,16 @@ impl DetockReplica {
                 log: log.get(),
             });
         }
+        Ok(())
+    }
+
+    /// Takes a batch [`Self::check`] admitted into the graph: the log's next.
+    fn take(&mut self, batch: LogBatch) -> Result<(), DetockError> {
+        let log = batch.log;
+        let unknown = DetockError::NoSuchRegion {
+            index: log.get(),
+            regions: self.regions,
+        };
         for piece in batch.pieces {
             let id = piece.txn.id;
             let mut preds = Vec::new();
@@ -934,7 +984,9 @@ impl DetockReplica {
     }
 
     /// Hands back, into `out`, every pending transaction that may run now, in run order: a
-    /// component runs once each member has every piece and nothing it depends on waits.
+    /// component runs once each member has every piece and nothing it depends on waits. The room
+    /// they leave takes held batches that were waiting on it, whose transactions the next call
+    /// hands back.
     pub fn run_ready(&mut self, out: &mut Vec<Ready>) -> Result<(), DetockError> {
         out.clear();
         self.node_ids.clear();
@@ -1000,6 +1052,11 @@ impl DetockReplica {
                 meta: txn.meta,
                 keys: txn.keys,
             });
+        }
+        if !self.runnable.is_empty() {
+            for index in 0..self.regions {
+                self.take_held(RegionIx::new(index)?)?;
+            }
         }
         Ok(())
     }

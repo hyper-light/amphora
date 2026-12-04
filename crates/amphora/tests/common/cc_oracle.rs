@@ -14,7 +14,9 @@
 //! A register is a row `reg(k, v)`; every write writes a value no other write writes, so each value
 //! read names its writer. Each key's versions are ordered by a tick each transaction takes just
 //! before its `COMMIT`, as the engine's `elle_sql` orders them: a later writer of the key either
-//! began after this one was visible or was refused.
+//! began after this one was visible or was refused. A writer commits somewhere between that tick
+//! and its acknowledgement, so of writers whose spans overlap, either may have committed last:
+//! the final read's writer goes last when no other writer's span began after its own ended.
 
 use amphora_engine::{
     ConnectOpts, Connection, Database, Dialect, IO, LimboError, Numeric, PostgresDialect,
@@ -394,23 +396,38 @@ pub fn check(t: &HistoryTranscript) -> Anomalies {
             .get(i)
             .is_some_and(|x| matches!(x.outcome, Outcome::Committed { .. }))
     };
-    // Each key's committed versions, oldest first, by their writers' version ticks.
-    let mut versions: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+    // Each key's committed versions, oldest first, by their writers' version ticks; the final
+    // read's writer last if its span let it commit after every other (the module's comment).
+    let mut versions: BTreeMap<u64, Vec<(u64, u64, u64)>> = BTreeMap::new();
     for ((i, key), value) in &last {
-        if let Some(Outcome::Committed { version, .. }) = t.txns.get(*i).map(|x| x.outcome) {
-            versions.entry(*key).or_default().push((version, *value));
+        if let Some(Outcome::Committed { version, acked }) = t.txns.get(*i).map(|x| x.outcome) {
+            versions
+                .entry(*key)
+                .or_default()
+                .push((version, *value, acked));
         }
     }
     let mut place: BTreeMap<(u64, u64), usize> = BTreeMap::new();
     for (key, vs) in versions.iter_mut() {
         vs.sort_unstable();
-        for (p, (_, value)) in vs.iter().enumerate() {
+        let fin = t.finals.get(key).copied().flatten();
+        if let Some(at) = vs.iter().position(|&(_, value, _)| Some(value) == fin)
+            && let Some(&(_, _, acked)) = vs.get(at)
+            && vs.iter().all(|&(version, _, _)| version <= acked)
+        {
+            let observed_last = vs.remove(at);
+            vs.push(observed_last);
+        }
+        for (p, (_, value, _)) in vs.iter().enumerate() {
             place.insert((*key, *value), p.saturating_add(1));
         }
     }
     let keys: BTreeSet<u64> = versions.keys().chain(t.finals.keys()).copied().collect();
     for k in keys {
-        let newest = versions.get(&k).and_then(|vs| vs.last()).map(|(_, v)| *v);
+        let newest = versions
+            .get(&k)
+            .and_then(|vs| vs.last())
+            .map(|(_, v, _)| *v);
         let fin = t.finals.get(&k).copied().flatten();
         if fin != newest {
             note(&mut out, Anomaly::Lost);
@@ -456,7 +473,7 @@ pub fn check(t: &HistoryTranscript) -> Anomalies {
     let writer = |v: u64| written.get(&v).and_then(|(i, _)| node.get(i).copied());
     for vs in versions.values() {
         for pair in vs.windows(2) {
-            if let [(_, a), (_, b)] = pair
+            if let [(_, a, _), (_, b, _)] = pair
                 && let (Some(a), Some(b)) = (writer(*a), writer(*b))
                 && a != b
             {
@@ -515,7 +532,7 @@ pub fn check(t: &HistoryTranscript) -> Anomalies {
                         },
                     };
                     let next = versions.get(key).and_then(|vs| vs.get(p));
-                    if let Some(to) = next.and_then(|(_, v)| writer(*v))
+                    if let Some(to) = next.and_then(|(_, v, _)| writer(*v))
                         && to != me
                     {
                         graph.add(me, to, Edge::Rw);
