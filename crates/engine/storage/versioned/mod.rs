@@ -45,6 +45,7 @@ mod sql;
 pub mod switch;
 #[cfg(test)]
 mod txn_model;
+pub mod undo_slab;
 #[cfg(all(target_os = "linux", feature = "io_uring"))]
 pub mod uring;
 pub mod version;
