@@ -20,11 +20,13 @@ use amphora_engine::morsel::ParallelMode;
 use amphora_engine::{
     Buffer, Clock, Completion, ConnectOpts, Connection, Database, File, LimboError, MemoryIO,
     MonotonicInstant, Numeric, OpenFlags, OpenOptions, PostgresDialect, SqliteDialect, Statement,
-    StepResult, Value, WallClockInstant, IO,
+    StatementStatusCounter, StepResult, Value, WallClockInstant, IO,
 };
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
 enum ExactValue {
@@ -1312,6 +1314,502 @@ fn morsel_sum_intermediate_overflow_matches_plain_vdbe() {
                 assert_eq!(
                     got, plain,
                     "morsel/JIT mismatch (parallel={parallel:?}, policy={policy:?}) for {sql}"
+                );
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum InterruptibleOutcome {
+    Rows(Vec<Vec<ExactValue>>),
+    Interrupted,
+    Error(ExactError),
+}
+
+fn run_stmt_interruptible(stmt: &mut Statement) -> InterruptibleOutcome {
+    let mut rows = Vec::new();
+    loop {
+        match stmt.step() {
+            Ok(StepResult::Row) => {
+                let row = stmt.row().expect("StepResult::Row must carry a row");
+                rows.push(row.get_values().map(ExactValue::from).collect());
+            }
+            Ok(StepResult::Done) => return InterruptibleOutcome::Rows(rows),
+            Ok(StepResult::IO) => stmt._io().step().unwrap(),
+            Ok(StepResult::Yield) => {}
+            Ok(StepResult::Interrupt) => return InterruptibleOutcome::Interrupted,
+            Ok(other) => panic!("unexpected step result: {other:?}"),
+            Err(err) => return InterruptibleOutcome::Error(ExactError::from(err)),
+        }
+    }
+}
+
+fn run_sql_interruptible(conn: &Arc<Connection>, sql: &str) -> InterruptibleOutcome {
+    let mut stmt = conn.prepare(sql).unwrap();
+    run_stmt_interruptible(&mut stmt)
+}
+
+fn seed_interrupt_table(conn: &Arc<Connection>, n: i64) {
+    exec_all(conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)");
+    exec_all(conn, "BEGIN");
+    let mut ins = conn.prepare("INSERT INTO t VALUES (?1, ?2)").unwrap();
+    for i in 1..=n {
+        ins.reset().unwrap();
+        ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+            .unwrap();
+        ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(i % 7))
+            .unwrap();
+        assert_eq!(run_stmt_stream(&mut ins).error, None);
+    }
+    exec_all(conn, "COMMIT");
+}
+
+/// Deterministic monotonic clock over `MemoryIO`: advances by `step_nanos` on every
+/// `current_time_monotonic` read so timeout tests never depend on wall-clock speed.
+struct SteppingClockMemoryIO {
+    inner: MemoryIO,
+    now_nanos: AtomicU64,
+    step_nanos: AtomicU64,
+}
+
+impl SteppingClockMemoryIO {
+    fn new() -> Self {
+        Self {
+            inner: MemoryIO::new(),
+            now_nanos: AtomicU64::new(0),
+            step_nanos: AtomicU64::new(0),
+        }
+    }
+
+    fn arm_step(&self, step_nanos: u64) {
+        self.now_nanos.store(0, Ordering::SeqCst);
+        self.step_nanos.store(step_nanos, Ordering::SeqCst);
+    }
+
+    fn freeze(&self) {
+        self.step_nanos.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Clock for SteppingClockMemoryIO {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        let step = self.step_nanos.load(Ordering::SeqCst);
+        let cur = self.now_nanos.fetch_add(step, Ordering::SeqCst);
+        MonotonicInstant::from_nanos(u128::from(cur))
+    }
+
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        self.inner.current_time_wall_clock()
+    }
+}
+
+impl IO for SteppingClockMemoryIO {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        direct: bool,
+    ) -> amphora_engine::Result<Arc<dyn File>> {
+        self.inner.open_file(path, flags, direct)
+    }
+
+    fn remove_file(&self, path: &str) -> amphora_engine::Result<()> {
+        self.inner.remove_file(path)
+    }
+
+    fn file_id(&self, path: &str) -> amphora_engine::Result<FileId> {
+        self.inner.file_id(path)
+    }
+
+    fn supports_shared_wal_coordination(&self) -> bool {
+        self.inner.supports_shared_wal_coordination()
+    }
+
+    fn step(&self) -> amphora_engine::Result<()> {
+        self.inner.step()
+    }
+}
+
+/// Do: run FusedAgg, ExprAgg, filtered COUNT, and Project JIT scans under `ForceTier0`,
+/// `ForceTier1`, and `Adaptive` with progress handlers at small (`ops = 100`), multi-fire
+/// (`interrupt on 5th call`), large (`ops = 10_000 > MAX_CHECK_INTERVAL`), observational
+/// (non-interrupting), and across prepared `Statement::reset()`.
+/// Expect: every interrupting handler returns `StepResult::Interrupt` matching the plain-VDBE
+/// oracle (`jit_execs == 0`) with exact call counts, `tier1_execs > 0` under `ForceTier1`, and
+/// observational runs produce identical answers with `VmStep` reflecting scanned rows.
+/// Serves: `CLAUDE.md` §2/§3 (bounded loops, no silently dropped cancellation), `T-T1.3.2`.
+#[test]
+fn jit_scans_honor_progress_handler_interrupt_and_cadence() {
+    let (db, conn) = open_sqlite_mem();
+    let n = 20_000i64;
+    seed_interrupt_table(&conn, n);
+    conn.set_parallel_mode(ParallelMode::Off);
+
+    let cases = [
+        ("fused_agg", "SELECT SUM(a) FROM t"),
+        ("expr_agg", "SELECT SUM(a + 1) FROM t"),
+        ("filtered_count", "SELECT COUNT(*) FROM t WHERE a = 3"),
+        ("project_no_match", "SELECT id FROM t WHERE a = 100"),
+        ("project_all_match", "SELECT id FROM t WHERE a >= 0"),
+    ];
+
+    for (label, sql) in cases {
+        let oracle_sql = plain_vdbe_oracle_sql(sql);
+        db.set_jit_tier_policy(TierPolicy::ForceTier1);
+        let warm_oracle = run_sql_interruptible(&conn, &oracle_sql);
+        assert!(
+            matches!(warm_oracle, InterruptibleOutcome::Rows(_)),
+            "oracle warm run failed for {label}: {warm_oracle:?}"
+        );
+
+        // Plain-VDBE oracle must interrupt on ops=100 without invoking JIT.
+        let oracle_calls = Arc::new(AtomicU64::new(0));
+        let f = Arc::clone(&oracle_calls);
+        conn.set_progress_handler(
+            100,
+            Some(Box::new(move || {
+                f.fetch_add(1, Ordering::SeqCst);
+                true
+            })),
+        );
+        let s0 = db.jit_stats();
+        let oracle_got = run_sql_interruptible(&conn, &oracle_sql);
+        let s1 = db.jit_stats();
+        conn.set_progress_handler(0, None);
+        assert_eq!(
+            oracle_got,
+            InterruptibleOutcome::Interrupted,
+            "oracle {label}"
+        );
+        assert_eq!(
+            oracle_calls.load(Ordering::SeqCst),
+            1,
+            "oracle calls {label}"
+        );
+        assert_eq!(
+            (s1.tier0_execs + s1.tier1_execs) - (s0.tier0_execs + s0.tier1_execs),
+            0,
+            "oracle must not invoke JIT ({label})"
+        );
+
+        for policy in [
+            TierPolicy::ForceTier0,
+            TierPolicy::ForceTier1,
+            TierPolicy::Adaptive,
+        ] {
+            db.set_jit_tier_policy(policy);
+            // Warm cache/kernel without handler.
+            let warm = run_sql_interruptible(&conn, sql);
+            assert_eq!(warm, warm_oracle, "warm parity ({label}, {policy:?})");
+
+            // 1. Small interval (ops = 100 < L1 batch), interrupt on 1st callback.
+            let calls = Arc::new(AtomicU64::new(0));
+            let f = Arc::clone(&calls);
+            conn.set_progress_handler(
+                100,
+                Some(Box::new(move || {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    true
+                })),
+            );
+            let s0 = db.jit_stats();
+            let got = run_sql_interruptible(&conn, sql);
+            let s1 = db.jit_stats();
+            conn.set_progress_handler(0, None);
+            let jit_delta = (s1.tier0_execs + s1.tier1_execs) - (s0.tier0_execs + s0.tier1_execs);
+            let tier1_delta = s1.tier1_execs - s0.tier1_execs;
+            assert_eq!(
+                got,
+                InterruptibleOutcome::Interrupted,
+                "ops=100 interrupt missed ({label}, {policy:?})"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "ops=100 handler must fire once ({label}, {policy:?})"
+            );
+            assert!(jit_delta > 0, "JIT must run ({label}, {policy:?})");
+            if policy == TierPolicy::ForceTier1 {
+                assert!(tier1_delta > 0, "Tier-1 must run ({label})");
+            }
+
+            // 2. Multi-fire cadence: ops = 100, interrupt on 5th callback (proves step cadence
+            // tracks ops even when L1 batch_rows * loop_insns >> ops).
+            let calls = Arc::new(AtomicU64::new(0));
+            let f = Arc::clone(&calls);
+            conn.set_progress_handler(
+                100,
+                Some(Box::new(move || f.fetch_add(1, Ordering::SeqCst) + 1 >= 5)),
+            );
+            let got = run_sql_interruptible(&conn, sql);
+            conn.set_progress_handler(0, None);
+            assert_eq!(
+                got,
+                InterruptibleOutcome::Interrupted,
+                "5th-callback interrupt missed ({label}, {policy:?})"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                5,
+                "must fire exactly 5 times before interrupting ({label}, {policy:?})"
+            );
+
+            // 3. Large interval (ops = 10_000 > MAX_CHECK_INTERVAL = 256): proves
+            // `last_checked_vm_steps` never misses crossed multiples on large batches.
+            let calls = Arc::new(AtomicU64::new(0));
+            let f = Arc::clone(&calls);
+            conn.set_progress_handler(
+                10_000,
+                Some(Box::new(move || {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    true
+                })),
+            );
+            let got = run_sql_interruptible(&conn, sql);
+            conn.set_progress_handler(0, None);
+            assert_eq!(
+                got,
+                InterruptibleOutcome::Interrupted,
+                "ops=10_000 interrupt missed ({label}, {policy:?})"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "ops=10_000 handler must fire once ({label}, {policy:?})"
+            );
+
+            // 4. Observational handler (never interrupts) + VmStep accounting + prepared reset().
+            let mut stmt = conn.prepare(sql).unwrap();
+            let calls = Arc::new(AtomicU64::new(0));
+            let f = Arc::clone(&calls);
+            conn.set_progress_handler(
+                500,
+                Some(Box::new(move || {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    false
+                })),
+            );
+            let obs = run_stmt_interruptible(&mut stmt);
+            let vm_steps = stmt.stmt_status(StatementStatusCounter::VmStep);
+            assert_eq!(
+                obs, warm_oracle,
+                "observational parity ({label}, {policy:?})"
+            );
+            assert!(
+                calls.load(Ordering::SeqCst) >= 50,
+                "observational progress handler must fire proportionally ({label}, {policy:?}, calls={})",
+                calls.load(Ordering::SeqCst)
+            );
+            assert!(
+                vm_steps >= n as u64,
+                "VmStep must reflect scanned rows ({label}, {policy:?}, vm_steps={vm_steps})"
+            );
+
+            // Re-run the same prepared statement after reset() with an interrupting handler.
+            stmt.reset().unwrap();
+            let reset_calls = Arc::new(AtomicU64::new(0));
+            let f = Arc::clone(&reset_calls);
+            conn.set_progress_handler(
+                100,
+                Some(Box::new(move || {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    true
+                })),
+            );
+            let after_reset = run_stmt_interruptible(&mut stmt);
+            conn.set_progress_handler(0, None);
+            assert_eq!(
+                after_reset,
+                InterruptibleOutcome::Interrupted,
+                "interrupt after Statement::reset() missed ({label}, {policy:?})"
+            );
+            assert_eq!(reset_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+/// Do: trigger `Connection::interrupt()` mid-scan across FusedAgg, ExprAgg, and Project JIT scans
+/// (both via a non-interrupting callback setting `conn.interrupt()` and directly after yielding
+/// row 1 of a `Project` scan with no progress handler installed) across `ForceTier0`, `ForceTier1`,
+/// and `Adaptive`.
+/// Expect: every scan terminates with `StepResult::Interrupt` promptly rather than scanning to EOF.
+/// Serves: `CLAUDE.md` §2/§3 (bounded loops, no silently dropped cancellation), `T-T1.3.2`.
+#[test]
+fn jit_scans_honor_connection_interrupt() {
+    let (db, conn) = open_sqlite_mem();
+    seed_interrupt_table(&conn, 20_000);
+    conn.set_parallel_mode(ParallelMode::Off);
+
+    for (label, sql) in [
+        ("fused_agg", "SELECT SUM(a) FROM t"),
+        ("expr_agg", "SELECT SUM(a + 1) FROM t"),
+        ("project_no_match", "SELECT id FROM t WHERE a = 100"),
+    ] {
+        for policy in [
+            TierPolicy::ForceTier0,
+            TierPolicy::ForceTier1,
+            TierPolicy::Adaptive,
+        ] {
+            db.set_jit_tier_policy(policy);
+            let conn_clone = Arc::clone(&conn);
+            let fired = Arc::new(AtomicU64::new(0));
+            let f = Arc::clone(&fired);
+            // Return `false` from the progress handler itself so interruption MUST come from
+            // `conn.interrupt()` being honored on the next batch yield.
+            conn.set_progress_handler(
+                100,
+                Some(Box::new(move || {
+                    if f.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                        conn_clone.interrupt();
+                    }
+                    false
+                })),
+            );
+            let s0 = db.jit_stats();
+            let got = run_sql_interruptible(&conn, sql);
+            let s1 = db.jit_stats();
+            conn.set_progress_handler(0, None);
+            let jit_delta = (s1.tier0_execs + s1.tier1_execs) - (s0.tier0_execs + s0.tier1_execs);
+            let tier1_delta = s1.tier1_execs - s0.tier1_execs;
+            assert_eq!(
+                got,
+                InterruptibleOutcome::Interrupted,
+                "conn.interrupt() ignored ({label}, {policy:?})"
+            );
+            assert!(jit_delta > 0, "JIT must run ({label}, {policy:?})");
+            if policy == TierPolicy::ForceTier1 {
+                assert!(tier1_delta > 0, "Tier-1 must run ({label})");
+            }
+        }
+    }
+
+    // Streaming `Project` scan with NO progress handler: call `conn.interrupt()` right after Row 1.
+    for policy in [
+        TierPolicy::ForceTier0,
+        TierPolicy::ForceTier1,
+        TierPolicy::Adaptive,
+    ] {
+        db.set_jit_tier_policy(policy);
+        let mut stmt = conn.prepare("SELECT id FROM t WHERE a >= 0").unwrap();
+        let first = loop {
+            match stmt.step().unwrap() {
+                StepResult::IO => stmt._io().step().unwrap(),
+                StepResult::Yield => {}
+                other => break other,
+            }
+        };
+        assert!(
+            matches!(first, StepResult::Row),
+            "expected first row ({policy:?})"
+        );
+        conn.interrupt();
+        let mut extra_rows = 0usize;
+        let stopped = loop {
+            match stmt.step().unwrap() {
+                StepResult::Row => extra_rows += 1,
+                StepResult::IO => stmt._io().step().unwrap(),
+                StepResult::Yield => {}
+                StepResult::Interrupt => break true,
+                StepResult::Done => break false,
+                other => panic!("unexpected step {other:?}"),
+            }
+        };
+        assert!(
+            stopped,
+            "conn.interrupt() after Row 1 was ignored ({policy:?})"
+        );
+        assert!(
+            extra_rows <= 256,
+            "buffered Project rows overshot check interval ({policy:?}): {extra_rows}"
+        );
+    }
+}
+
+/// Do: drive FusedAgg, ExprAgg, and Project JIT scans against a deterministic stepping monotonic
+/// clock (`SteppingClockMemoryIO`) with `set_query_timeout(2ms)` so the deadline expires right
+/// after Batch 1 completes, across `ForceTier0`, `ForceTier1`, and `Adaptive` plus plain-VDBE
+/// oracle.
+/// Expect: every scan returns `StepResult::Interrupt` deterministically after JIT executes Batch 1
+/// (`jit_delta > 0`, `tier1_delta > 0` under `ForceTier1`).
+/// Serves: `CLAUDE.md` §2/§3/§4 (deadline-bounded loops, deterministic tests), `T-T1.3.2`.
+#[test]
+fn jit_scans_honor_query_timeout_deterministically() {
+    let clock_io = Arc::new(SteppingClockMemoryIO::new());
+    let io: Arc<dyn IO> = clock_io.clone();
+    let db = Database::open(io, ":memory:", OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    seed_interrupt_table(&conn, 20_000);
+    conn.set_parallel_mode(ParallelMode::Off);
+
+    for (label, sql) in [
+        ("fused_agg", "SELECT SUM(a) FROM t"),
+        ("expr_agg", "SELECT SUM(a + 1) FROM t"),
+        ("project_no_match", "SELECT id FROM t WHERE a = 100"),
+    ] {
+        // Plain-VDBE oracle interrupts deterministically with the same stepping clock.
+        let oracle_sql = plain_vdbe_oracle_sql(sql);
+        db.set_jit_tier_policy(TierPolicy::ForceTier1);
+        clock_io.freeze();
+        conn.set_query_timeout(Duration::from_millis(2));
+        let mut oracle_stmt = conn.prepare(&oracle_sql).unwrap();
+        clock_io.arm_step(1_000_000);
+        let s0 = db.jit_stats();
+        let oracle_got = run_stmt_interruptible(&mut oracle_stmt);
+        let s1 = db.jit_stats();
+        clock_io.freeze();
+        conn.set_query_timeout(Duration::ZERO);
+        assert_eq!(
+            oracle_got,
+            InterruptibleOutcome::Interrupted,
+            "oracle {label}"
+        );
+        assert_eq!(
+            (s1.tier0_execs + s1.tier1_execs) - (s0.tier0_execs + s0.tier1_execs),
+            0,
+            "oracle must not invoke JIT ({label})"
+        );
+
+        for policy in [
+            TierPolicy::ForceTier0,
+            TierPolicy::ForceTier1,
+            TierPolicy::Adaptive,
+        ] {
+            db.set_jit_tier_policy(policy);
+            clock_io.freeze();
+            // Warm without timeout so JIT state is ready.
+            let warm = run_sql_interruptible(&conn, sql);
+            assert!(
+                matches!(warm, InterruptibleOutcome::Rows(_)),
+                "warm {label}"
+            );
+
+            conn.set_query_timeout(Duration::from_millis(2));
+            let mut stmt = conn.prepare(sql).unwrap();
+            // Read 1 (arm): 0ms -> deadline=2ms; Read 2 (Init): 1ms < 2ms -> enters JIT;
+            // Read 3 (post-Batch-1 periodic_checks): 2ms >= 2ms -> Interrupt!
+            clock_io.arm_step(1_000_000);
+            let s0 = db.jit_stats();
+            let got = run_stmt_interruptible(&mut stmt);
+            let s1 = db.jit_stats();
+            clock_io.freeze();
+            conn.set_query_timeout(Duration::ZERO);
+
+            let jit_delta = (s1.tier0_execs + s1.tier1_execs) - (s0.tier0_execs + s0.tier1_execs);
+            let tier1_delta = s1.tier1_execs - s0.tier1_execs;
+            assert_eq!(
+                got,
+                InterruptibleOutcome::Interrupted,
+                "query_timeout ignored ({label}, {policy:?})"
+            );
+            assert!(
+                jit_delta > 0,
+                "JIT must execute Batch 1 before timeout interrupt ({label}, {policy:?})"
+            );
+            if policy == TierPolicy::ForceTier1 {
+                assert!(
+                    tier1_delta > 0,
+                    "Tier-1 must execute Batch 1 before timeout interrupt ({label})"
                 );
             }
         }

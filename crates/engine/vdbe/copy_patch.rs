@@ -2851,6 +2851,15 @@ pub(crate) mod vdbe_loop {
         pub(crate) kind: LoopKind,
     }
 
+    impl VdbeJitLoop {
+        /// Exact VDBE instruction count of one compiled loop iteration (`head_pc..=next_pc`).
+        #[inline]
+        fn loop_insns(&self) -> u64 {
+            let span = self.next_pc.saturating_sub(self.head_pc).saturating_add(1);
+            u64::try_from(span).unwrap_or(u64::MAX).max(1)
+        }
+    }
+
     /// Cached per-loop analysis and ski-rental progression stored on [`ProgramState`].
     #[derive(Debug)]
     pub(crate) enum VdbeJitLoopState {
@@ -2890,6 +2899,8 @@ pub(crate) mod vdbe_loop {
         eval_batches_run: usize,
         phase: ScanPhase,
         ready_rows: VecDeque<Vec<Value>>,
+        filter_scratch: Vec<EncodedCell>,
+        eval_scratch: Vec<EncodedCell>,
         pending_error: Option<LimboError>,
         pending_io: Option<IOCompletions>,
     }
@@ -4845,11 +4856,13 @@ pub(crate) mod vdbe_loop {
 
     /// Entry hook called from [`crate::vdbe::execute::op_rewind`] right after `Rewind` positions
     /// the cursor on row 0. Returns `Ok(None)` when the loop is ineligible so normal VDBE runs.
+    /// When eligible, installs `state.jit_active` and yields `Step` so `Program::normal_step`'s
+    /// `'io_check` loop drives `step_active_jit` under `periodic_checks`.
     pub(crate) fn try_enter_rewind_jit(
         program: &Program,
         state: &mut ProgramState,
         cursor_id: usize,
-        pager: &Arc<Pager>,
+        _pager: &Arc<Pager>,
     ) -> Result<Option<InsnFunctionStepResult>, Box<LimboError>> {
         if program.is_subprogram || !state.skip_walks.is_empty() || state.jit_active.is_some() {
             return Ok(None);
@@ -4929,11 +4942,13 @@ pub(crate) mod vdbe_loop {
             eval_batches_run: 0,
             phase: ScanPhase::ReadingCurrentRow,
             ready_rows: VecDeque::new(),
+            filter_scratch: Vec::new(),
+            eval_scratch: Vec::new(),
             pending_error: None,
             pending_io: None,
         }));
 
-        step_active_jit(program, state, pager).map(Some)
+        Ok(Some(InsnFunctionStepResult::Step))
     }
 
     fn save_back_loop_state(state: &mut ProgramState, active: &ActiveVdbeJitScan) {
@@ -4981,7 +4996,7 @@ pub(crate) mod vdbe_loop {
         Ok(InsnFunctionStepResult::Row)
     }
 
-    /// Drives an active VDBE JIT scan one step forward (called from `op_rewind` and `normal_step`).
+    /// Drives an active VDBE JIT scan one bounded step forward from `Program::normal_step`.
     pub(crate) fn step_active_jit(
         program: &Program,
         state: &mut ProgramState,
@@ -4992,6 +5007,10 @@ pub(crate) mod vdbe_loop {
         };
         let result = pump_active_jit(program, state, &mut active, pager);
         match result {
+            Ok(PumpOutcome::Continue) => {
+                state.jit_active = Some(active);
+                Ok(InsnFunctionStepResult::Step)
+            }
             Ok(PumpOutcome::YieldRow(row_values)) => {
                 let (result_start, result_count) = match active.loop_plan.kind {
                     LoopKind::Project {
@@ -5006,6 +5025,10 @@ pub(crate) mod vdbe_loop {
                         )));
                     }
                 };
+                // `'io_check` already consumed 1 from `check_countdown`; consume the rest of one
+                // loop iteration so `conn.interrupt()` and `query_deadline` fire at the plain
+                // loop's cadence while draining buffered rows without double-counting `vm_steps`.
+                state.consume_check_countdown(active.loop_plan.loop_insns().saturating_sub(1));
                 state.jit_active = Some(active);
                 emit_ready_row(state, result_start, result_count, row_values)
             }
@@ -5056,6 +5079,7 @@ pub(crate) mod vdbe_loop {
     }
 
     enum PumpOutcome {
+        Continue,
         YieldRow(Vec<Value>),
         SuspendIo(IOCompletions),
         HandOffToVdbe {
@@ -5075,199 +5099,220 @@ pub(crate) mod vdbe_loop {
         active: &mut ActiveVdbeJitScan,
         pager: &Arc<Pager>,
     ) -> Result<PumpOutcome, Box<LimboError>> {
-        let mut filter_scratch: Vec<EncodedCell> = Vec::new();
-        let mut eval_scratch: Vec<EncodedCell> = Vec::new();
-        loop {
-            if let Some(row) = active.ready_rows.pop_front() {
-                return Ok(PumpOutcome::YieldRow(row));
+        if let Some(row) = active.ready_rows.pop_front() {
+            return Ok(PumpOutcome::YieldRow(row));
+        }
+        if let Some(err) = active.pending_error.take() {
+            return Err(Box::new(err));
+        }
+        if let Some(io) = active.pending_io.take() {
+            return Ok(PumpOutcome::SuspendIo(io));
+        }
+        match active.phase {
+            ScanPhase::BailedAtCurrentCursor => {
+                if let LoopKind::FusedAgg { targets } = &active.loop_plan.kind {
+                    let finished = active.fused_agg.finish(active.loop_plan.dialect);
+                    write_fused_agg_registers(program, state, targets, &finished)?;
+                }
+                return Ok(PumpOutcome::HandOffToVdbe {
+                    target: VdbeResume::Head,
+                    pending_io: None,
+                });
             }
-            if let Some(err) = active.pending_error.take() {
-                return Err(Box::new(err));
-            }
-            if let Some(io) = active.pending_io.take() {
-                return Ok(PumpOutcome::SuspendIo(io));
-            }
-            match active.phase {
-                ScanPhase::BailedAtCurrentCursor => {
-                    if let LoopKind::FusedAgg { targets } = &active.loop_plan.kind {
+            ScanPhase::Eof => {
+                match &active.loop_plan.kind {
+                    LoopKind::FusedAgg { targets } => {
                         let finished = active.fused_agg.finish(active.loop_plan.dialect);
                         write_fused_agg_registers(program, state, targets, &finished)?;
                     }
-                    return Ok(PumpOutcome::HandOffToVdbe {
-                        target: VdbeResume::Head,
-                        pending_io: None,
-                    });
-                }
-                ScanPhase::Eof => {
-                    match &active.loop_plan.kind {
-                        LoopKind::FusedAgg { targets } => {
-                            let finished = active.fused_agg.finish(active.loop_plan.dialect);
-                            write_fused_agg_registers(program, state, targets, &finished)?;
-                        }
-                        LoopKind::ExprAgg { steps, .. } => {
-                            init_empty_expr_agg_registers(program, state, steps)?;
-                        }
-                        LoopKind::Project { .. } => {}
+                    LoopKind::ExprAgg { steps, .. } => {
+                        init_empty_expr_agg_registers(program, state, steps)?;
                     }
-                    return Ok(PumpOutcome::HandOffToVdbe {
-                        target: VdbeResume::AfterNext,
-                        pending_io: None,
-                    });
+                    LoopKind::Project { .. } => {}
                 }
-                ScanPhase::AdvancingNextRow | ScanPhase::ReadingCurrentRow => {}
+                return Ok(PumpOutcome::HandOffToVdbe {
+                    target: VdbeResume::AfterNext,
+                    pending_io: None,
+                });
+            }
+            ScanPhase::AdvancingNextRow | ScanPhase::ReadingCurrentRow => {}
+        }
+
+        // Bound each pump call to at most one L1 batch (or one progress-handler interval's worth
+        // of rows when a progress handler is installed) so `Program::normal_step` runs
+        // `periodic_checks` (interrupt, query timeout, progress handler) between batches.
+        let loop_insns = active.loop_plan.loop_insns();
+        let progress_ops = program.connection.progress_ops();
+        let step_rows = if progress_ops > 0 {
+            let rows_u64 = progress_ops
+                .saturating_sub(1)
+                .checked_div(loop_insns)
+                .map_or(1, |q| q.saturating_add(1));
+            usize::try_from(rows_u64)
+                .unwrap_or(active.batch_rows)
+                .clamp(1, active.batch_rows)
+        } else {
+            active.batch_rows
+        };
+
+        if let Some(fb) = active.filter_batch.as_mut() {
+            fb.prepare_rows(step_rows)
+                .map_err(|e| Box::new(LimboError::InternalError(format!("jit batch: {e:?}"))))?;
+        }
+        active
+            .eval_batch
+            .prepare_rows(step_rows)
+            .map_err(|e| Box::new(LimboError::InternalError(format!("jit batch: {e:?}"))))?;
+
+        let mut filled = 0usize;
+        let mut batch_io: Option<IOCompletions> = None;
+        while filled < step_rows {
+            if active.phase == ScanPhase::AdvancingNextRow {
+                let cursor = state
+                    .cursors
+                    .get_mut(active.loop_plan.cursor_id)
+                    .and_then(Option::as_mut)
+                    .ok_or_else(|| {
+                        Box::new(LimboError::InternalError("jit cursor missing".into()))
+                    })?;
+                let step = cursor.as_btree_mut().next_row();
+                match step {
+                    CursorStep::Row => {
+                        state.metrics.btree_next = state.metrics.btree_next.wrapping_add(1);
+                        state.metrics.search_count = state.metrics.search_count.wrapping_add(1);
+                        state.metrics.fullscan_steps = state
+                            .metrics
+                            .fullscan_steps
+                            .wrapping_add(u64::from(active.loop_plan.fullscan));
+                        state.metrics.index_steps = state
+                            .metrics
+                            .index_steps
+                            .wrapping_add(u64::from(active.loop_plan.is_index));
+                        active.phase = ScanPhase::ReadingCurrentRow;
+                    }
+                    CursorStep::Empty => {
+                        active.phase = ScanPhase::Eof;
+                        break;
+                    }
+                    CursorStep::IO(io) => {
+                        batch_io = Some(io);
+                        break;
+                    }
+                    CursorStep::Error(err) => return Err(err),
+                }
             }
 
-            // Prepare batch buffers (reusing existing capacity).
+            // Read current row's decoded values and rowid directly from cursor (no record clone).
+            let cursor_id = active.loop_plan.cursor_id;
+            let (values_opt, rowid) = {
+                let cursor = state
+                    .cursors
+                    .get_mut(cursor_id)
+                    .and_then(Option::as_mut)
+                    .ok_or_else(|| {
+                        Box::new(LimboError::InternalError("jit cursor missing".into()))
+                    })?;
+                let btree = cursor.as_btree_mut();
+                let values = match btree.record()? {
+                    IOResult::Done(Some(rec)) => Some(rec.get_values_owned()?),
+                    IOResult::Done(None) => None,
+                    IOResult::IO(io) => {
+                        batch_io = Some(io);
+                        break;
+                    }
+                };
+                let rowid = match btree.rowid()? {
+                    IOResult::Done(id) => id,
+                    IOResult::IO(io) => {
+                        batch_io = Some(io);
+                        break;
+                    }
+                };
+                (values, rowid)
+            };
+
+            let Some(values) = values_opt else {
+                active.phase = ScanPhase::BailedAtCurrentCursor;
+                break;
+            };
+
+            let filter_ok = match &active.loop_plan.filter_stage {
+                Some(stage) => resolve_stage_row(
+                    &stage.inputs,
+                    &values,
+                    rowid,
+                    &state.registers,
+                    &state.parameters,
+                    &mut active.filter_scratch,
+                ),
+                None => true,
+            };
+            let eval_ok = if filter_ok {
+                resolve_stage_row(
+                    &active.loop_plan.eval_stage.inputs,
+                    &values,
+                    rowid,
+                    &state.registers,
+                    &state.parameters,
+                    &mut active.eval_scratch,
+                )
+            } else {
+                false
+            };
+            if !filter_ok || !eval_ok {
+                active.phase = ScanPhase::BailedAtCurrentCursor;
+                break;
+            }
+
             if let Some(fb) = active.filter_batch.as_mut() {
-                fb.prepare_rows(active.batch_rows).map_err(|e| {
-                    Box::new(LimboError::InternalError(format!("jit batch: {e:?}")))
+                write_encoded_row(fb, filled, &active.filter_scratch)?;
+            }
+            write_encoded_row(&mut active.eval_batch, filled, &active.eval_scratch)?;
+            state.record_rows_read(1);
+            filled = filled.saturating_add(1);
+            active.phase = ScanPhase::AdvancingNextRow;
+        }
+
+        if filled > 0 {
+            if let Some(fb) = active.filter_batch.as_mut() {
+                fb.compact_rows(filled).map_err(|e| {
+                    Box::new(LimboError::InternalError(format!("jit compact: {e:?}")))
                 })?;
             }
             active
                 .eval_batch
-                .prepare_rows(active.batch_rows)
-                .map_err(|e| Box::new(LimboError::InternalError(format!("jit batch: {e:?}"))))?;
-
-            let mut filled = 0usize;
-            let mut batch_io: Option<IOCompletions> = None;
-            while filled < active.batch_rows {
-                if active.phase == ScanPhase::AdvancingNextRow {
-                    let cursor = state
-                        .cursors
-                        .get_mut(active.loop_plan.cursor_id)
-                        .and_then(Option::as_mut)
-                        .ok_or_else(|| {
-                            Box::new(LimboError::InternalError("jit cursor missing".into()))
-                        })?;
-                    let step = cursor.as_btree_mut().next_row();
-                    match step {
-                        CursorStep::Row => {
-                            state.metrics.btree_next = state.metrics.btree_next.wrapping_add(1);
-                            state.metrics.search_count = state.metrics.search_count.wrapping_add(1);
-                            state.metrics.fullscan_steps = state
-                                .metrics
-                                .fullscan_steps
-                                .wrapping_add(u64::from(active.loop_plan.fullscan));
-                            state.metrics.index_steps = state
-                                .metrics
-                                .index_steps
-                                .wrapping_add(u64::from(active.loop_plan.is_index));
-                            active.phase = ScanPhase::ReadingCurrentRow;
+                .compact_rows(filled)
+                .map_err(|e| Box::new(LimboError::InternalError(format!("jit compact: {e:?}"))))?;
+            let batch_steps = u64::try_from(filled)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(loop_insns);
+            state.charge_batched_vm_steps(batch_steps);
+            match execute_filled_batch(program, state, active, filled, pager)? {
+                BatchOutcome::Continue => {}
+                BatchOutcome::HandedFusedAggToVdbe => {
+                    let target = match active.phase {
+                        ScanPhase::ReadingCurrentRow | ScanPhase::BailedAtCurrentCursor => {
+                            VdbeResume::Head
                         }
-                        CursorStep::Empty => {
-                            active.phase = ScanPhase::Eof;
-                            break;
-                        }
-                        CursorStep::IO(io) => {
-                            batch_io = Some(io);
-                            break;
-                        }
-                        CursorStep::Error(err) => return Err(err),
-                    }
-                }
-
-                // Read current row's decoded values and rowid directly from cursor (no record clone).
-                let cursor_id = active.loop_plan.cursor_id;
-                let (values_opt, rowid) = {
-                    let cursor = state
-                        .cursors
-                        .get_mut(cursor_id)
-                        .and_then(Option::as_mut)
-                        .ok_or_else(|| {
-                            Box::new(LimboError::InternalError("jit cursor missing".into()))
-                        })?;
-                    let btree = cursor.as_btree_mut();
-                    let values = match btree.record()? {
-                        IOResult::Done(Some(rec)) => Some(rec.get_values_owned()?),
-                        IOResult::Done(None) => None,
-                        IOResult::IO(io) => {
-                            batch_io = Some(io);
-                            break;
-                        }
+                        ScanPhase::AdvancingNextRow => VdbeResume::Next,
+                        ScanPhase::Eof => VdbeResume::AfterNext,
                     };
-                    let rowid = match btree.rowid()? {
-                        IOResult::Done(id) => id,
-                        IOResult::IO(io) => {
-                            batch_io = Some(io);
-                            break;
-                        }
-                    };
-                    (values, rowid)
-                };
-
-                let Some(values) = values_opt else {
-                    active.phase = ScanPhase::BailedAtCurrentCursor;
-                    break;
-                };
-
-                let filter_ok = match &active.loop_plan.filter_stage {
-                    Some(stage) => resolve_stage_row(
-                        &stage.inputs,
-                        &values,
-                        rowid,
-                        &state.registers,
-                        &state.parameters,
-                        &mut filter_scratch,
-                    ),
-                    None => true,
-                };
-                let eval_ok = if filter_ok {
-                    resolve_stage_row(
-                        &active.loop_plan.eval_stage.inputs,
-                        &values,
-                        rowid,
-                        &state.registers,
-                        &state.parameters,
-                        &mut eval_scratch,
-                    )
-                } else {
-                    false
-                };
-                if !filter_ok || !eval_ok {
-                    active.phase = ScanPhase::BailedAtCurrentCursor;
-                    break;
-                }
-
-                if let Some(fb) = active.filter_batch.as_mut() {
-                    write_encoded_row(fb, filled, &filter_scratch)?;
-                }
-                write_encoded_row(&mut active.eval_batch, filled, &eval_scratch)?;
-                state.record_rows_read(1);
-                filled = filled.saturating_add(1);
-                active.phase = ScanPhase::AdvancingNextRow;
-            }
-
-            if filled > 0 {
-                if let Some(fb) = active.filter_batch.as_mut() {
-                    fb.compact_rows(filled).map_err(|e| {
-                        Box::new(LimboError::InternalError(format!("jit compact: {e:?}")))
-                    })?;
-                }
-                active.eval_batch.compact_rows(filled).map_err(|e| {
-                    Box::new(LimboError::InternalError(format!("jit compact: {e:?}")))
-                })?;
-                match execute_filled_batch(program, state, active, filled, pager)? {
-                    BatchOutcome::Continue => {}
-                    BatchOutcome::HandedFusedAggToVdbe => {
-                        let target = match active.phase {
-                            ScanPhase::ReadingCurrentRow | ScanPhase::BailedAtCurrentCursor => {
-                                VdbeResume::Head
-                            }
-                            ScanPhase::AdvancingNextRow => VdbeResume::Next,
-                            ScanPhase::Eof => VdbeResume::AfterNext,
-                        };
-                        return Ok(PumpOutcome::HandOffToVdbe {
-                            target,
-                            pending_io: batch_io,
-                        });
-                    }
+                    return Ok(PumpOutcome::HandOffToVdbe {
+                        target,
+                        pending_io: batch_io,
+                    });
                 }
             }
-
             if let Some(io) = batch_io {
                 active.pending_io = Some(io);
             }
+            return Ok(PumpOutcome::Continue);
         }
+
+        if let Some(io) = batch_io {
+            return Ok(PumpOutcome::SuspendIo(io));
+        }
+        Ok(PumpOutcome::Continue)
     }
 
     fn execute_filled_batch(

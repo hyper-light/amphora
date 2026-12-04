@@ -905,6 +905,9 @@ pub struct ProgramState {
     /// The interval the countdown was last reloaded with, re-derived from
     /// the progress handler's interval each time the check runs.
     check_interval: u64,
+    /// `metrics.vm_steps` recorded at the last `periodic_checks` consultation,
+    /// so batched fast paths never miss a crossed progress-handler multiple.
+    last_checked_vm_steps: u64,
     pub io_completions: Option<IOCompletions>,
     pub(crate) extension_state: crate::native_ext::ExtensionState,
     pub pc: InsnReference,
@@ -1460,6 +1463,7 @@ impl ProgramState {
         Self {
             check_countdown: 1,
             check_interval: MAX_CHECK_INTERVAL,
+            last_checked_vm_steps: 0,
             io_completions: None,
             extension_state: crate::native_ext::ExtensionState::None,
             pc: 0,
@@ -1602,6 +1606,8 @@ impl ProgramState {
     }
 
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
+        self.check_countdown = 1;
+        self.last_checked_vm_steps = self.metrics.vm_steps;
         self.io_completions = None;
         self.seek_times.clear();
         self.extension_state = crate::native_ext::ExtensionState::None;
@@ -1989,6 +1995,8 @@ impl ProgramState {
 
     pub(crate) fn reset_metrics(&mut self) {
         self.metrics.reset();
+        self.check_countdown = 1;
+        self.last_checked_vm_steps = 0;
         if let Some(OpProgramState::Running(running)) = self.active_op_state.program_mut() {
             for program in running {
                 program.statement.reset_metrics();
@@ -1997,6 +2005,25 @@ impl ProgramState {
         for statement in self.subprogram_stmt_cache.values_mut() {
             statement.reset_metrics();
         }
+    }
+
+    /// Accounts for `steps` virtual machine instructions replaced by a batched
+    /// fast path (such as a copy-and-patch JIT batch). Preserves the invariant
+    /// `check_countdown >= 1` (`1` triggers `periodic_checks` on the very next
+    /// dispatcher iteration).
+    #[inline]
+    pub(crate) fn charge_batched_vm_steps(&mut self, steps: u64) {
+        self.metrics.vm_steps = self.metrics.vm_steps.wrapping_add(steps);
+        self.metrics.insn_executed = self.metrics.insn_executed.wrapping_add(steps);
+        self.check_countdown = self.check_countdown.saturating_sub(steps).max(1);
+    }
+
+    /// Consumes `steps` from `check_countdown` without advancing `vm_steps`, so
+    /// streaming pre-charged buffered rows checks interrupts and query deadlines
+    /// at the same cadence as the plain VDBE loop.
+    #[inline]
+    pub(crate) fn consume_check_countdown(&mut self, steps: u64) {
+        self.check_countdown = self.check_countdown.saturating_sub(steps).max(1);
     }
 
     pub(crate) fn reset_stmt_status(&mut self, counter: crate::statement::StatementStatusCounter) {
@@ -2986,7 +3013,11 @@ impl Program {
                     }
                     match copy_patch::vdbe_loop::step_active_jit(program, state, pager) {
                         Ok(InsnFunctionStepResult::Row) => return ProgramStep::Row,
-                        Ok(InsnFunctionStepResult::Step) => {}
+                        Ok(InsnFunctionStepResult::Step) => {
+                            if state.jit_active.is_some() {
+                                continue 'io_check;
+                            }
+                        }
                         other => match dispatch_cold(program, state, pager, waker, other) {
                             Some(result) => return result,
                             None => continue 'io_check,
@@ -3058,6 +3089,9 @@ impl Program {
                     if let Ok(InsnFunctionStepResult::Step) = result {
                         // Instruction completed, moving to next
                         state.metrics.insn_executed = state.metrics.insn_executed.wrapping_add(1);
+                        if state.jit_active.is_some() {
+                            continue 'io_check;
+                        }
                         continue;
                     }
                     if let Ok(InsnFunctionStepResult::Row) = result {
@@ -3251,6 +3285,7 @@ impl Program {
             && state.query_deadline.is_none()
             && progress_ops == 0;
         if quiet {
+            state.last_checked_vm_steps = state.metrics.vm_steps;
             return None;
         }
         self.periodic_interrupt_checks(state, pager)
@@ -3262,7 +3297,8 @@ impl Program {
         state: &mut ProgramState,
         pager: &Arc<Pager>,
     ) -> Option<ProgramStep> {
-        let prev_steps = state.metrics.vm_steps.saturating_sub(state.check_interval);
+        let prev_steps = state.last_checked_vm_steps.min(state.metrics.vm_steps);
+        state.last_checked_vm_steps = state.metrics.vm_steps;
         if self.maybe_request_interrupt(state, pager.io.as_ref(), prev_steps) {
             return self.interrupted_during_step(state, pager);
         }
@@ -4059,6 +4095,7 @@ impl Program {
             capture_abort_error(&mut abort_error, err, "Failed to abort active subprogram");
         }
         state.extension_state = crate::native_ext::ExtensionState::None;
+        state.jit_active = None;
         crate::native_ext::abort_aggregates(&mut state.registers);
         state.explicit_checkpoint_guard = None;
         state.checkpoint_blocked = false;
