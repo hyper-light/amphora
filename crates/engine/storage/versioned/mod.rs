@@ -36,6 +36,7 @@ pub mod epoch_slots;
 pub mod escrow_bamboo;
 #[cfg(test)]
 mod evict;
+pub mod log_overlay;
 #[cfg(test)]
 mod many_writers;
 pub mod memory;
@@ -58,3 +59,4 @@ pub mod undo_slab;
 #[cfg(all(target_os = "linux", feature = "io_uring"))]
 pub mod uring;
 pub mod version;
+pub mod virtual_log;
