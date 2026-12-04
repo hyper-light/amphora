@@ -702,8 +702,47 @@ of the row after the locker's commit is not refused. REPEATABLE READ is refused 
 
 What differs from 19: a unique key another open transaction inserted (an INSERT's, or an UPDATE's index entry) still
 undoes the statement and runs it again; sessions that wait for one row go on in the order they come back to it, where
-19 queues them by the tuple's lock; a refusal has no CONTEXT, since 19's names a ctid; and DELETE and SELECT ... FOR UPDATE,
-which take rows the same way, aren't ported.
+19 queues them by the tuple's lock; a refusal has no CONTEXT, since 19's names a ctid; and DELETE, which takes rows the
+same way, isn't ported.
+
+**Transaction modes** (CC-2.INT-PG, CC-2.INT-PARSER). `default_transaction_isolation` is the level a transaction that
+names none begins at: SET, SET LOCAL and RESET of it follow the transaction that set them, SHOW names it, and a value 19
+doesn't name is refused `22023` (`crates/amphora/src/postgres/settings.rs`). BEGIN, START TRANSACTION and SET
+TRANSACTION take gram.y's whole `transaction_mode_list`: `ISOLATION LEVEL`, `READ ONLY`, `READ WRITE`, `DEFERRABLE` and
+`NOT DEFERRABLE`, with or without commas, each set in the order written as 19 sets them, the last of a kind standing.
+SHOW `transaction_read_only` and `transaction_deferrable` name the open transaction's (`off` out of one). A READ ONLY
+transaction refuses `25006` (`cannot execute INSERT in a read-only transaction`) every statement 19's
+`ExecCheckXactReadOnly` and `PreventCommandIfReadOnly` refuse: INSERT, UPDATE, CREATE TABLE, ALTER TABLE, DROP TABLE,
+TRUNCATE TABLE, COPY FROM and every `SELECT ... FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`, named by
+19's command tag (`SELECT FOR UPDATE`); through Bind too, where a READ ONLY transaction's INSERT skips the fused INSERT
+path so Bind refuses it. SET TRANSACTION READ WRITE after a query of a READ ONLY transaction is refused `25001`, as is
+SET TRANSACTION [NOT] DEFERRABLE after any query. DEFERRABLE is kept and shown, and does nothing more: 19 waits for a
+safe snapshot only for a SERIALIZABLE READ ONLY DEFERRABLE transaction, and Amphora's SERIALIZABLE isn't 19's SSI yet,
+so such a transaction is not yet kept from `40001`.
+
+**SELECT ... FOR UPDATE** (CC-2.INT-PARSER). gram.y's `for_locking_clause` is ported whole: `FOR UPDATE`, `FOR NO KEY
+UPDATE`, `FOR SHARE`, `FOR KEY SHARE`, `OF` tables, `NOWAIT`, `SKIP LOCKED`, several clauses (the strongest strength and
+wait policy standing, as `applyLockingClause` keeps them), before or after LIMIT, and `FOR READ ONLY` as none. Analysis
+refuses as 19's `CheckSelectLocking` and `transformLockingClause` do: `0A000` with GROUP BY or aggregates, `42P01` for an
+`OF` table not in FROM, `42601` for a qualified one; a FROM of a join is refused `0A000` here. The SELECT runs as 19's
+`ExecLockRows` (src/backend/executor/nodeLockRows.c) runs: its rows are read at the statement's snapshot in its order,
+without its LIMIT, each with its rowid; each is then taken by an UPDATE of it to the value it has (`RowLock`,
+`crates/pg-analysis/src/lower.rs`), which takes the row through `Insn::LockRow` as any UPDATE does, and gives the
+SELECT's columns of the version it took, until LIMIT rows are taken. A row a later commit changed is judged again on
+that version under READ COMMITTED and given as it now is, or passed by; under REPEATABLE READ and SERIALIZABLE it is
+refused `40001`. A row another open transaction holds is waited for (the statement runs again from its start once that
+one ends, what it took before kept by the transaction), refused `55P03` at once under NOWAIT (`could not obtain lock on
+row in relation "t"`), or passed by under SKIP LOCKED, the next row taken in its place. The row's UPDATE is written so
+the engine keeps it a statement journal, which alone undoes the statement a held row left suspended: the rowid as a
+range and the WHERE behind `IS TRUE`, so no point lookup, and the rowid as the column set, a unique key that may abort
+(`usesStmtJournal = isMultiWrite && mayAbort`, `crates/engine/vdbe/builder.rs`). Out of a transaction block the
+statement's transaction is its own and ends without its writes, since the locks were all it took.
+
+What differs from 19 here: every strength takes the row as FOR UPDATE does, so two `FOR SHARE` or `FOR KEY SHARE`
+lockers of one row wait for each other where 19 lets them share it, and `FOR KEY SHARE` holds back an UPDATE of non-key
+columns 19 lets through; the lock is the UPDATE's change, so a REPEATABLE READ transaction that changes the row after a
+locker in a block committed is refused `40001`, where 19's lock-only `xmax` refuses nothing; the rows are taken one
+statement each; and Bind refuses a SELECT that locks with `0A000`, the simple Query protocol alone running it.
 
 An error inside a transaction block puts the session in PostgreSQL's aborted state (`25P02` until
 ROLLBACK); SAVEPOINT and ROLLBACK TO map to the engine's savepoints (`crates/engine/translate/rollback.rs`).

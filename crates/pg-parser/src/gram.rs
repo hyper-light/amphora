@@ -14,8 +14,8 @@ use crate::gram_tables::{
 };
 use crate::lex::{self, Lexer, ScanError, cursor};
 use crate::tree::{
-    BoolOp, ColumnDef, Constraint, CreateStmt, FuncCall, Node, NodeId, SelectStmt,
-    TransactionStmtKind, Tree, TreeFault, Val,
+    BoolOp, ColumnDef, Constraint, CreateStmt, FuncCall, LockStrength, LockWait, Node, NodeId,
+    SelectStmt, TransactionStmtKind, Tree, TreeFault, Val,
 };
 
 /// yacc.c's YYMAXDEPTH, 10000 when the grammar doesn't define it (gram.y doesn't): a parse whose
@@ -125,6 +125,10 @@ pub enum Value {
         alias: Option<NodeId>,
         coldeflist: Vec<NodeId>,
     },
+    /// for_locking_strength's LockClauseStrength.
+    Strength(LockStrength),
+    /// opt_nowait_or_skip's LockWaitPolicy.
+    Wait(LockWait),
     /// gram.y's SelectLimit, as far as insertSelectOptions stores it.
     Limit {
         offset: Option<NodeId>,
@@ -290,6 +294,22 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1490 => (0xc00d_e3fe_f182_1598, start),
         // transaction_mode_item: ISOLATION LEVEL iso_level
         1506 => (0x08ac_5dea_e963_9f11, isolation_mode),
+        // transaction_mode_item: READ ONLY
+        1507 => (0x81c6_b8de_6c7a_c496, |r| {
+            transaction_flag(r, "transaction_read_only", true)
+        }),
+        // transaction_mode_item: READ WRITE
+        1508 => (0x222a_a416_d641_1af3, |r| {
+            transaction_flag(r, "transaction_read_only", false)
+        }),
+        // transaction_mode_item: DEFERRABLE
+        1509 => (0xeeea_4d2e_4c93_51df, |r| {
+            transaction_flag(r, "transaction_deferrable", true)
+        }),
+        // transaction_mode_item: NOT DEFERRABLE
+        1510 => (0x44fd_15e9_6e56_ea8e, |r| {
+            transaction_flag(r, "transaction_deferrable", false)
+        }),
         // transaction_mode_list: transaction_mode_item
         1511 => (0x28e6_498e_a57f_7c96, list1),
         // transaction_mode_list: transaction_mode_list ',' transaction_mode_item
@@ -519,6 +539,10 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1139 => (0x1e2a_fd0a_a524_9ce8, nil),
         // opt_asc_desc: ASC
         1140 => (0xe77c_326d_e6dc_6368, |_| Ok(Value::Int(1))),
+        // opt_asc_desc: DESC
+        1141 => (0x8aba_f9a8_de04_4a9e, |_| Ok(Value::Int(2))),
+        // opt_asc_desc: /*EMPTY*/
+        1142 => (0x75dd_d106_4a3f_bdcc, |_| Ok(Value::Int(0))),
         // opt_nulls_order: /* EMPTY */
         1145 => (0x0b11_90e3_6dba_5283, |_| Ok(Value::Int(0))),
         // opt_definition: /* EMPTY */
@@ -577,8 +601,12 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1733 => (0x35f8_c5c0_6c96_56bb, |r| Ok(r.take(2))),
         // select_no_parens: simple_select
         1735 => (0xfd2f_9ec2_19c8_d787, top),
+        // select_no_parens: select_clause sort_clause
+        1736 => (0x0e0f_e89a_dbe8_dab6, sorted_select),
+        // select_no_parens: select_clause opt_sort_clause for_locking_clause opt_select_limit
+        1737 => (0x3583_fbfb_7f5d_6638, |r| select_options(r, 4, 3)),
         // select_no_parens: select_clause opt_sort_clause select_limit opt_for_locking_clause
-        1738 => (0xeafc_1cea_3dce_5bd8, select_options),
+        1738 => (0xeafc_1cea_3dce_5bd8, |r| select_options(r, 3, 4)),
         // select_clause: simple_select
         1743 => (0x9113_5026_c13a_e4a7, top),
         // simple_select: SELECT opt_all_clause opt_target_list
@@ -619,8 +647,50 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1828 => (0xe963_95cd_c2fd_e247, top),
         // having_clause: /* EMPTY */
         1838 => (0x2ef6_8e2d_5a42_4abc, null),
+        // opt_nowait_or_skip: NOWAIT
+        1687 => (0x3982_fa3a_e6d4_d6c7, |_| Ok(Value::Wait(LockWait::Error))),
+        // opt_nowait_or_skip: SKIP LOCKED
+        1688 => (0xac62_f9ac_33a3_b982, |_| Ok(Value::Wait(LockWait::Skip))),
+        // opt_nowait_or_skip: /*EMPTY*/
+        1689 => (0xc3c7_bb04_9b6f_c556, |_| Ok(Value::Wait(LockWait::Block))),
+        // opt_select_limit: select_limit
+        1802 => (0x183e_a75d_9697_a31b, top),
+        // opt_select_limit: /* EMPTY */
+        1803 => (0xe8d5_d072_e25b_d677, null),
+        // for_locking_clause: for_locking_items
+        1839 => (0x1509_2582_214f_28d3, top),
+        // for_locking_clause: FOR READ ONLY
+        1840 => (0x5195_4352_6e6c_0588, nil),
+        // opt_for_locking_clause: for_locking_clause
+        1841 => (0x1509_2582_214f_28d3, top),
         // opt_for_locking_clause: /* EMPTY */
         1842 => (0x5195_4352_6e6c_0588, nil),
+        // for_locking_items: for_locking_item
+        1843 => (0x0fda_94aa_d7e7_3ffc, list1),
+        // for_locking_items: for_locking_items for_locking_item
+        1844 => (0x9ced_3910_be80_fdc0, append_second),
+        // for_locking_item: for_locking_strength locked_rels_list opt_nowait_or_skip
+        1845 => (0x0f78_dee3_a451_d908, locking_item),
+        // for_locking_strength: FOR UPDATE
+        1846 => (0x03dc_9e69_aa3b_5bc6, |_| {
+            Ok(Value::Strength(LockStrength::ForUpdate))
+        }),
+        // for_locking_strength: FOR NO KEY UPDATE
+        1847 => (0xcda1_dc5c_91e1_a342, |_| {
+            Ok(Value::Strength(LockStrength::ForNoKeyUpdate))
+        }),
+        // for_locking_strength: FOR SHARE
+        1848 => (0x8e85_c491_af99_336a, |_| {
+            Ok(Value::Strength(LockStrength::ForShare))
+        }),
+        // for_locking_strength: FOR KEY SHARE
+        1849 => (0x64df_b057_434d_45db, |_| {
+            Ok(Value::Strength(LockStrength::ForKeyShare))
+        }),
+        // locked_rels_list: OF qualified_name_list
+        1852 => (0xd863_0378_0bf9_2833, top),
+        // locked_rels_list: /* EMPTY */
+        1853 => (0x5195_4352_6e6c_0588, nil),
         // values_clause: VALUES '(' expr_list ')'
         1854 => (0x3037_617e_9420_4e91, values_clause),
         // from_clause: FROM from_list
@@ -805,6 +875,10 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         2460 => (0xfe9d_afba_fed1_0593, target_el),
         // qualified_name: ColId
         2464 => (0x74ff_14c1_e4b9_74b6, qualified_name),
+        // qualified_name_list: qualified_name
+        2462 => (0x90a5_ec2d_34a9_259b, list1),
+        // qualified_name_list: qualified_name_list ',' qualified_name
+        2463 => (0x22a0_b30e_5ee4_da0a, append),
         // qualified_name: ColId indirection
         2465 => (0x1609_9d21_21a1_3cbe, dotted_relation),
         // name_list: name
@@ -953,6 +1027,39 @@ fn isolation_mode(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
         arg: Some(arg),
         defaction: 0,
         location,
+    })
+}
+
+/// `transaction_mode_item: READ ONLY | READ WRITE | DEFERRABLE | NOT DEFERRABLE`:
+/// makeDefElem(name, makeIntConst(on, @1), @1).
+fn transaction_flag(r: &mut Reduce<'_>, name: &str, on: bool) -> Result<Value, Refusal> {
+    let location = r.at(1)?;
+    let arg = r.push(Node::AConst {
+        val: Val::Integer(i32::from(on)),
+        location,
+    })?;
+    r.make(Node::DefElem {
+        defnamespace: None,
+        defname: name.to_owned(),
+        arg: Some(arg),
+        defaction: 0,
+        location,
+    })
+}
+
+/// `for_locking_item: for_locking_strength locked_rels_list opt_nowait_or_skip`.
+fn locking_item(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let Value::Strength(strength) = r.take(1) else {
+        return Err(fault());
+    };
+    let locked_rels = r.list(2)?;
+    let Value::Wait(wait_policy) = r.take(3) else {
+        return Err(fault());
+    };
+    r.make(Node::LockingClause {
+        locked_rels,
+        strength,
+        wait_policy,
     })
 }
 
@@ -1401,21 +1508,42 @@ fn float_const(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     })
 }
 
-/// `select_no_parens: select_clause opt_sort_clause select_limit opt_for_locking_clause`:
-/// insertSelectOptions. Its refusals need a clause the statement already has, which only unported
-/// rules make, so such a statement declines as unported.
-fn select_options(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+/// `select_no_parens: select_clause sort_clause`: insertSelectOptions with the sort alone; a
+/// statement that already has one declines as unported, as in [`select_options`].
+fn sorted_select(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     let stmt = r.node(1)?.ok_or_else(fault)?;
     let sort = r.list(2)?;
-    let Value::Limit {
-        offset,
-        count,
-        option,
-    } = r.take(3)
-    else {
+    let Node::SelectStmt(n) = r.tree.get_mut(stmt)? else {
         return Err(fault());
     };
-    let locking = r.list(4)?;
+    if !n.sort_clause.is_empty() {
+        return Ok(Value::Unported);
+    }
+    n.sort_clause = sort;
+    Ok(Value::Node(Some(stmt)))
+}
+
+/// `select_no_parens: select_clause opt_sort_clause` with a select_limit or opt_select_limit at
+/// `limit_at` and a for_locking_clause or opt_for_locking_clause at `locking_at`:
+/// insertSelectOptions. Its refusals need a clause the statement already has, which only unported
+/// rules make, so such a statement declines as unported.
+fn select_options(
+    r: &mut Reduce<'_>,
+    limit_at: usize,
+    locking_at: usize,
+) -> Result<Value, Refusal> {
+    let stmt = r.node(1)?.ok_or_else(fault)?;
+    let sort = r.list(2)?;
+    let (offset, count, option) = match r.take(limit_at) {
+        Value::Limit {
+            offset,
+            count,
+            option,
+        } => (offset, count, option),
+        Value::Node(None) => (None, None, 0),
+        _ => return Err(fault()),
+    };
+    let locking = r.list(locking_at)?;
     let Node::SelectStmt(n) = r.tree.get_mut(stmt)? else {
         return Err(fault());
     };
@@ -2451,7 +2579,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 296);
+        assert_eq!(n, 323);
     }
 
     /// T-PG.5.1: a syntax error is 42601 at the token 19 names (1-based characters), the end of
@@ -2498,5 +2626,63 @@ mod tests {
             (e.sqlstate, e.message.as_ref()),
             ("42601", "memory exhausted")
         );
+    }
+
+    fn text(sql: &str) -> String {
+        let (tree, statements) = parse(sql.as_bytes()).unwrap();
+        tree.to_text(&statements).unwrap()
+    }
+
+    /// CC-2.INT-PARSER: each transaction_mode_item is the DefElem 19's action makes
+    /// (`transaction_read_only` and `transaction_deferrable` hold makeIntConst(true or false) at the
+    /// mode's first token), in the order written, commas or not.
+    #[test]
+    fn cc_2_int_parser_transaction_modes_parse_to_19s_def_elems() {
+        assert_eq!(
+            text("BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE"),
+            "({RAWSTMT :stmt {TRANSACTIONSTMT :kind 0 :options ({DEFELEM :defnamespace <> :defname transaction_isolation :arg {A_CONST :val \"serializable\" :location 22} :defaction 0 :location 6} {DEFELEM :defnamespace <> :defname transaction_read_only :arg {A_CONST :val 1 :location 36} :defaction 0 :location 36} {DEFELEM :defnamespace <> :defname transaction_deferrable :arg {A_CONST :val 1 :location 47} :defaction 0 :location 47}) :savepoint_name <> :gid <> :chain false :location -1} :stmt_location 0 :stmt_len 0})"
+        );
+        assert_eq!(
+            text("START TRANSACTION READ WRITE NOT DEFERRABLE"),
+            "({RAWSTMT :stmt {TRANSACTIONSTMT :kind 1 :options ({DEFELEM :defnamespace <> :defname transaction_read_only :arg {A_CONST :val 0 :location 18} :defaction 0 :location 18} {DEFELEM :defnamespace <> :defname transaction_deferrable :arg {A_CONST :val 0 :location 29} :defaction 0 :location 29}) :savepoint_name <> :gid <> :chain false :location -1} :stmt_location 0 :stmt_len 0})"
+        );
+        assert_eq!(
+            text("SET TRANSACTION READ ONLY"),
+            "({RAWSTMT :stmt {VARIABLESETSTMT :kind 3 :name TRANSACTION :args ({DEFELEM :defnamespace <> :defname transaction_read_only :arg {A_CONST :val 1 :location 16} :defaction 0 :location 16}) :jumble_args true :is_local false :location -1} :stmt_location 0 :stmt_len 0})"
+        );
+    }
+
+    /// CC-2.INT-PARSER: FOR UPDATE and its kin parse to 19's LockingClause (strength
+    /// LCS_FORKEYSHARE 1 to LCS_FORUPDATE 4, wait policy LockWaitBlock 0, LockWaitSkip 1,
+    /// LockWaitError 2), before or after LIMIT, several of them in order; FOR READ ONLY is none.
+    #[test]
+    fn cc_2_int_parser_locking_clauses_parse_to_19s_locking_clauses() {
+        let locking = |sql: &str| {
+            let text = text(sql);
+            let (_, after) = text.split_once(":lockingClause ").unwrap();
+            let (clause, _) = after.split_once(" :withClause").unwrap();
+            clause.to_owned()
+        };
+        assert_eq!(
+            locking("SELECT a FROM t WHERE id = 1 FOR UPDATE"),
+            "({LOCKINGCLAUSE :lockedRels <> :strength 4 :waitPolicy 0})"
+        );
+        assert_eq!(
+            locking("SELECT a FROM t FOR NO KEY UPDATE NOWAIT"),
+            "({LOCKINGCLAUSE :lockedRels <> :strength 3 :waitPolicy 2})"
+        );
+        assert_eq!(
+            locking("SELECT a FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"),
+            "({LOCKINGCLAUSE :lockedRels <> :strength 4 :waitPolicy 1})"
+        );
+        assert_eq!(
+            locking("SELECT a FROM t FOR SHARE LIMIT 1"),
+            "({LOCKINGCLAUSE :lockedRels <> :strength 2 :waitPolicy 0})"
+        );
+        assert_eq!(
+            locking("SELECT a FROM t FOR KEY SHARE OF t FOR UPDATE OF t NOWAIT"),
+            "({LOCKINGCLAUSE :lockedRels ({RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 33}) :strength 1 :waitPolicy 0} {LOCKINGCLAUSE :lockedRels ({RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 49}) :strength 4 :waitPolicy 2})"
+        );
+        assert_eq!(locking("SELECT a FROM t FOR READ ONLY"), "<>");
     }
 }

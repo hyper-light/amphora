@@ -776,6 +776,13 @@ impl Executor {
                 let session = self.analysis(Some(self.began));
                 let query = analyze(&prepared.tree, id, &session, &prepared.params)
                     .map_err(|e| refusal(e, sql))?;
+                self.may_run(&query)?;
+                if query.locking.is_some() {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "a SELECT that locks its rows is not supported through Bind",
+                    ));
+                }
                 let columns = match query.command {
                     Command::Select => Some(fields(&query).map_err(|e| refusal(e, sql))?),
                     Command::Insert | Command::Update => None,

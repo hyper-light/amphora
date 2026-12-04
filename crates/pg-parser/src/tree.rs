@@ -17,6 +17,41 @@ pub enum TransactionStmtKind {
     Rollback = 3,
 }
 
+/// LockClauseStrength (src/include/nodes/lockoptions.h), printed as its number; ordered as 19's
+/// `Max` of two of them orders them (`applyLockingClause`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LockStrength {
+    ForKeyShare = 1,
+    ForShare = 2,
+    ForNoKeyUpdate = 3,
+    ForUpdate = 4,
+}
+
+impl LockStrength {
+    /// The clause as 19's messages name it (`LCS_asString`, src/backend/parser/analyze.c).
+    pub const fn clause(self) -> &'static str {
+        match self {
+            Self::ForKeyShare => "FOR KEY SHARE",
+            Self::ForShare => "FOR SHARE",
+            Self::ForNoKeyUpdate => "FOR NO KEY UPDATE",
+            Self::ForUpdate => "FOR UPDATE",
+        }
+    }
+}
+
+/// LockWaitPolicy (src/include/nodes/lockoptions.h), printed as its number: what a row another
+/// transaction holds does to the statement that would lock it. Ordered as 19's `Max` of two of
+/// them orders them: NOWAIT over SKIP LOCKED over waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LockWait {
+    /// Wait for the holder to end.
+    Block = 0,
+    /// SKIP LOCKED: pass the row by.
+    Skip = 1,
+    /// NOWAIT: refuse at once.
+    Error = 2,
+}
+
 /// value.h's ValUnion as an A_Const holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Val {
@@ -153,6 +188,12 @@ pub enum Node {
         sortby_nulls: i32,
         use_op: Vec<NodeId>,
         location: i32,
+    },
+    /// A FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE or FOR KEY SHARE clause.
+    LockingClause {
+        locked_rels: Vec<NodeId>,
+        strength: LockStrength,
+        wait_policy: LockWait,
     },
     /// value.h's Integer.
     Integer(i32),
@@ -871,6 +912,21 @@ impl Tree {
                 ]);
                 location(p, " :location ", *at);
                 p.push(Text("}"));
+            }
+            Node::LockingClause {
+                locked_rels,
+                strength,
+                wait_policy,
+            } => {
+                p.extend([
+                    Text("{LOCKINGCLAUSE :lockedRels "),
+                    List(locked_rels),
+                    Text(" :strength "),
+                    Int(*strength as i64),
+                    Text(" :waitPolicy "),
+                    Int(*wait_policy as i64),
+                    Text("}"),
+                ]);
             }
             Node::FuncCall(n) => {
                 p.extend([

@@ -495,3 +495,281 @@ fn item_2_1_default_transaction_isolation_is_the_level_a_begin_takes() {
         "112"
     );
 }
+
+fn acct(s: &mut [Session], balance: i32) {
+    s[0].ok("create table acct(id int not null, balance int not null)");
+    s[0].ok("alter table acct add primary key (id)");
+    s[0].ok(&format!(
+        "insert into acct(id, balance) values (1, {balance})"
+    ));
+}
+
+/// CC-2.INT-PARSER / Item 2.1: `BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE` begins a
+/// transaction of those modes, which reads, and refuses every change `25006` (INSERT, UPDATE,
+/// CREATE TABLE, SELECT FOR UPDATE), each refusal failing the block and changing nothing; `SET
+/// TRANSACTION READ ONLY` makes a READ WRITE one so, READ WRITE after a query of a READ ONLY one is
+/// refused `25001`, and the next transaction is READ WRITE again.
+#[test]
+fn cc_2_int_parser_read_only_transaction_reads_and_refuses_every_change_25006() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 2);
+    acct(&mut s, 100);
+    let shown = |session: &mut Session, name: &str| cell(&session.ok(&format!("show {name}")));
+    assert_eq!(shown(&mut s[1], "transaction_read_only"), "off");
+
+    assert_eq!(
+        s[1].ok("begin isolation level serializable, read only, deferrable")
+            .tags,
+        ["BEGIN"]
+    );
+    assert_eq!(shown(&mut s[1], "transaction_isolation"), "serializable");
+    assert_eq!(shown(&mut s[1], "transaction_read_only"), "on");
+    assert_eq!(shown(&mut s[1], "transaction_deferrable"), "on");
+    assert_eq!(
+        cell(&s[1].ok("select balance from acct where id = 1")),
+        "100"
+    );
+    for change in [
+        "insert into acct(id, balance) values (2, 5)",
+        "update acct set balance = 0 where id = 1",
+        "create table other(id int not null)",
+        "select balance from acct where id = 1 for update",
+        "select balance from acct where id = 1 for key share",
+    ] {
+        assert_eq!(s[1].run(change).sqlstates, ["25006"], "{change}");
+        assert_eq!(s[1].executor.status(), TxStatus::Failed, "{change}");
+        s[1].ok("rollback");
+        s[1].ok("begin read only");
+    }
+    s[1].ok("rollback");
+    assert_eq!(shown(&mut s[1], "transaction_read_only"), "off");
+
+    s[1].ok("begin");
+    s[1].ok("set transaction read only");
+    assert_eq!(
+        s[1].run("insert into acct(id, balance) values (3, 5)")
+            .sqlstates,
+        ["25006"]
+    );
+    s[1].ok("rollback");
+
+    s[1].ok("start transaction read only");
+    s[1].ok("select balance from acct where id = 1");
+    assert_eq!(s[1].run("set transaction read write").sqlstates, ["25001"]);
+    s[1].ok("rollback");
+
+    s[1].ok("start transaction read only");
+    s[1].ok("set transaction read write");
+    s[1].ok("insert into acct(id, balance) values (4, 5)");
+    s[1].ok("commit");
+    s[1].ok("begin read write, not deferrable");
+    assert_eq!(shown(&mut s[1], "transaction_deferrable"), "off");
+    s[1].ok("update acct set balance = balance + 1 where id = 1");
+    s[1].ok("commit");
+    let rows = s[0].ok("select id, balance from acct order by id");
+    assert_eq!(
+        rows.rows,
+        [
+            [Some("1".to_owned()), Some("101".to_owned())],
+            [Some("4".to_owned()), Some("5".to_owned())]
+        ]
+    );
+}
+
+/// CC-2.INT-PARSER / Item 2.2: `SELECT ... FOR UPDATE` takes the row: another session's `FOR
+/// UPDATE` of it waits, woken by the holder's end alone. Under READ COMMITTED it then locks and
+/// gives the version the holder committed; under REPEATABLE READ the holder's commit refuses it
+/// `40001` and the holder's rollback lets it lock the row as it was.
+#[test]
+fn cc_2_int_parser_select_for_update_waits_then_rc_sees_the_commit_and_rr_fails_40001() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 4);
+    acct(&mut s, 100);
+    let lock = "select balance from acct where id = 1 for update";
+
+    s[1].ok("begin");
+    assert_eq!(cell(&s[1].ok(lock)), "100");
+    s[2].ok("begin isolation level read committed");
+    s[2].waits(lock);
+    s[1].ok("update acct set balance = 150 where id = 1");
+    assert!(!s[2].was_woken());
+    s[1].ok("commit");
+    assert!(s[2].was_woken());
+    let (flow, locked) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert!(locked.sqlstates.is_empty(), "{locked:?}");
+    assert_eq!(locked.rows, [[Some("150".to_owned())]]);
+    assert_eq!(locked.tags, ["SELECT 1"]);
+    s[3].waits("update acct set balance = 0 where id = 1");
+    s[2].ok("update acct set balance = balance + 1 where id = 1");
+    s[2].ok("commit");
+    assert!(s[3].was_woken());
+    let (flow, updated) = s[3].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert_eq!(updated.tags, ["UPDATE 1"]);
+    assert_eq!(cell(&s[0].ok("select balance from acct where id = 1")), "0");
+
+    s[1].ok("begin");
+    s[1].ok(lock);
+    s[1].ok("update acct set balance = 200 where id = 1");
+    s[2].ok("begin isolation level repeatable read");
+    s[2].waits(lock);
+    s[1].ok("commit");
+    assert!(s[2].was_woken());
+    let (flow, refused) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert_eq!(refused.sqlstates, ["40001"]);
+    assert_eq!(s[2].executor.status(), TxStatus::Failed);
+    s[2].ok("rollback");
+
+    s[1].ok("begin");
+    s[1].ok(lock);
+    s[1].ok("update acct set balance = 300 where id = 1");
+    s[2].ok("begin isolation level serializable");
+    s[2].waits(lock);
+    s[1].ok("rollback");
+    assert!(s[2].was_woken());
+    let (flow, locked) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert!(locked.sqlstates.is_empty(), "{locked:?}");
+    assert_eq!(locked.rows, [[Some("200".to_owned())]]);
+    s[2].ok("commit");
+    assert_eq!(
+        cell(&s[0].ok("select balance from acct where id = 1")),
+        "200"
+    );
+}
+
+/// CC-2.INT-PARSER / Item 2.2: `FOR UPDATE NOWAIT` of a row another open transaction holds is
+/// refused `55P03` at once, in a block (failing it) and out of one; once the holder has ended the
+/// same statement locks the row.
+#[test]
+fn cc_2_int_parser_for_update_nowait_refuses_55p03_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 4);
+    acct(&mut s, 100);
+    let nowait = "select balance from acct where id = 1 for update nowait";
+    s[1].ok("begin");
+    s[1].ok("select balance from acct where id = 1 for no key update");
+    s[2].ok("begin");
+    assert_eq!(s[2].run(nowait).sqlstates, ["55P03"]);
+    assert_eq!(s[2].executor.status(), TxStatus::Failed);
+    s[2].ok("rollback");
+    assert_eq!(s[3].run(nowait).sqlstates, ["55P03"]);
+    assert_eq!(s[3].executor.status(), TxStatus::Idle);
+    assert_eq!(
+        s[3].run("select balance from acct where id = 1 for update of nope")
+            .sqlstates,
+        ["42P01"]
+    );
+    assert_eq!(
+        s[3].run("select count(*) from acct for update").sqlstates,
+        ["0A000"]
+    );
+    s[1].ok("commit");
+    s[2].ok("begin");
+    assert_eq!(cell(&s[2].ok(nowait)), "100");
+    assert_eq!(s[3].run(nowait).sqlstates, ["55P03"]);
+    s[2].ok("commit");
+    assert_eq!(cell(&s[3].ok(nowait)), "100");
+}
+
+/// CC-2.INT-PARSER / Item 2.2: eight sessions claim tasks from a sixteen-row queue with `ORDER BY
+/// id LIMIT 1 FOR UPDATE SKIP LOCKED`: none waits, each claims the first task no other open
+/// transaction holds, so the sixteen are claimed once each over two rounds and a third finds none.
+#[test]
+fn cc_2_int_parser_skip_locked_queue_claims_every_task_once_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 9);
+    s[0].ok("create table tasks(id int not null, worker int not null)");
+    s[0].ok("alter table tasks add primary key (id)");
+    for id in 1..=16 {
+        s[0].ok(&format!("insert into tasks(id, worker) values ({id}, 0)"));
+    }
+    let claim = "select id from tasks where worker = 0 order by id limit 1 for update skip locked";
+    let mut claimed = Vec::new();
+    for round in 0..3 {
+        let mut this_round = Vec::new();
+        for (n, session) in s.iter_mut().enumerate().skip(1) {
+            session.ok("begin");
+            let answer = session.ok(claim);
+            if round == 2 {
+                assert_eq!(answer.tags, ["SELECT 0"], "session {n}");
+                continue;
+            }
+            let id: i32 = cell(&answer).parse().unwrap();
+            this_round.push(id);
+            session.ok(&format!("update tasks set worker = {n} where id = {id}"));
+        }
+        for session in &mut s[1..] {
+            session.ok("commit");
+        }
+        let expected: Vec<i32> = (1..=8).map(|n| round * 8 + n).collect();
+        if round < 2 {
+            assert_eq!(this_round, expected, "round {round}");
+        }
+        claimed.extend(this_round);
+    }
+    assert_eq!(claimed, (1..=16).collect::<Vec<_>>());
+    assert_eq!(
+        cell(&s[0].ok("select count(*) from tasks where worker = 0")),
+        "0"
+    );
+}
+
+/// CC-2.INT-PARSER / Item 2.2: a row taken `FOR SHARE` keeps a writer waiting until the sharer
+/// ends; the writer then changes it.
+#[test]
+fn cc_2_int_parser_for_share_holds_a_writer_until_its_transaction_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    acct(&mut s, 100);
+    s[1].ok("begin");
+    assert_eq!(
+        cell(&s[1].ok("select balance from acct where id = 1 for share")),
+        "100"
+    );
+    s[2].ok("begin");
+    s[2].waits("update acct set balance = 7 where id = 1");
+    s[1].ok("commit");
+    assert!(s[2].was_woken());
+    let (flow, updated) = s[2].goes_on();
+    assert_eq!(flow, Flow::Done);
+    assert_eq!(updated.tags, ["UPDATE 1"]);
+    s[2].ok("commit");
+    assert_eq!(cell(&s[0].ok("select balance from acct where id = 1")), "7");
+}
+
+/// CC-2.INT-PARSER / Item 2.2: a row SKIP LOCKED passes by leaves the transaction whole: whether
+/// the WHERE names the held row alone (nothing locked) or the next row is locked in its place, the
+/// transaction's later changes commit, and what it changed is kept.
+#[test]
+fn cc_2_int_parser_skip_locked_passing_a_held_row_leaves_the_transaction_to_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = sessions(&dir, 3);
+    acct(&mut s, 100);
+    s[0].ok("insert into acct(id, balance) values (2, 100)");
+    s[1].ok("begin");
+    s[1].ok("select balance from acct where id = 1 for update");
+
+    s[2].ok("begin");
+    let none = s[2].ok("select balance from acct where id = 1 for update skip locked");
+    assert_eq!(none.tags, ["SELECT 0"]);
+    s[2].ok("update acct set balance = 5 where id = 2");
+    assert!(s[2].run("commit").sqlstates.is_empty());
+
+    s[2].ok("begin");
+    let next = s[2].ok("select id, balance from acct order by id limit 1 for update skip locked");
+    assert_eq!(next.rows, [[Some("2".to_owned()), Some("5".to_owned())]]);
+    s[2].ok("update acct set balance = 6 where id = 2");
+    assert!(s[2].run("commit").sqlstates.is_empty());
+    s[1].ok("commit");
+    let rows = s[0].ok("select id, balance from acct order by id");
+    assert_eq!(
+        rows.rows,
+        [
+            [Some("1".to_owned()), Some("100".to_owned())],
+            [Some("2".to_owned()), Some("6".to_owned())]
+        ]
+    );
+}

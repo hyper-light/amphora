@@ -12,11 +12,11 @@ use std::borrow::Cow;
 
 use amphora_pg_catalog::Proc;
 use amphora_pg_catalog::data::type_oid;
-use amphora_pg_parser::tree::BoolOp;
+use amphora_pg_parser::tree::{BoolOp, LockStrength, LockWait};
 
 use crate::expr::{ExprId, ExprKind, Table};
 use crate::func::{self, Value};
-use crate::stmt::{Command, Join, Query, Target};
+use crate::stmt::{Command, Join, Locking, Query, Target};
 use crate::{Error, Session, coerce, sqlstate};
 
 /// The prefix of the names the engine's PostgreSQL dialect knows built-in functions by: an OID follows, and
@@ -45,6 +45,27 @@ pub struct Lowered {
     pub binds: Vec<(u32, Option<Value>)>,
     /// A SELECT's columns.
     pub fields: Vec<Field>,
+    /// How a SELECT that locks its rows takes each: its statement's rows are the rows it would lock,
+    /// in order and without its LIMIT, each with the table's rowid after its columns.
+    pub lock: Option<Box<RowLock>>,
+}
+
+/// The engine's statement that locks one row of a SELECT ... FOR UPDATE (docs/design/postgres.md
+/// section 8): an UPDATE of the row whose rowid is its last parameter, to the value it has, when
+/// the row still matches the WHERE, giving the SELECT's columns of the version it locked. Its UPDATE
+/// takes the row as any UPDATE does (`Insn::LockRow`): waiting for an open holder, judged again on
+/// a later commit's version under READ COMMITTED, refused `40001` by one under REPEATABLE READ.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowLock {
+    pub sql: String,
+    /// The parameters before the rowid's.
+    pub binds: Vec<(u32, Option<Value>)>,
+    /// The SELECT's LIMIT: how many rows it locks and gives at most.
+    pub limit: Option<i64>,
+    pub strength: LockStrength,
+    pub wait: LockWait,
+    /// The locked table's name, as 19's refusals name it.
+    pub relation: String,
 }
 
 /// The engine's statement of a typed one, its parameters' values `params`.
@@ -73,6 +94,7 @@ pub fn lower(
         binds: Vec::new(),
         bound: vec![0; query.exprs.iter().count()],
     };
+    let mut lock = None;
     let fields = fields(query)?;
     writer.with_series()?;
     match query.command {
@@ -81,11 +103,20 @@ pub fn lower(
                 return Err(Error::unsupported("a SELECT of no columns"));
             }
             writer.list("SELECT ", &query.targets, |w, target| w.expr(target.expr))?;
+            if query.locking.is_some() {
+                writer.sql.push_str(", rowid");
+            }
             writer.from()?;
             writer.filter()?;
             writer.grouped()?;
             writer.ordered()?;
-            writer.limit()?;
+            match query.locking {
+                None => writer.limit()?,
+                Some(locking) => {
+                    let limit = writer.limit_value()?;
+                    lock = Some(Box::new(row_lock(query, session, params, locking, limit)?));
+                }
+            }
         }
         Command::Update => {
             let table = writer.assigned()?;
@@ -119,6 +150,69 @@ pub fn lower(
         sql: writer.sql,
         binds: writer.binds,
         fields,
+        lock,
+    })
+}
+
+/// The statement that locks one row of `query`'s table, a SELECT that locks its rows: `UPDATE "t"
+/// SET rowid = rowid WHERE (<the SELECT's WHERE>) IS TRUE AND rowid >= ?n AND rowid <= ?n
+/// RETURNING <its columns>`. A row held by another open transaction leaves it suspended, and a
+/// SKIP LOCKED or NOWAIT lock abandons it there: only a statement journal undoes that alone, and
+/// the engine keeps one for a write that may touch several rows and may abort
+/// (`usesStmtJournal = isMultiWrite && mayAbort`, crates/engine/vdbe/builder.rs;
+/// crates/engine/translate/stmt_journal.rs). The rowid as a range, with the WHERE behind `IS
+/// TRUE` (which keeps the rows it keeps, NULL being no match either way), is no point lookup, and
+/// the rowid, a unique key, may abort: without the journal the abandoned statement's transaction
+/// could no longer commit.
+fn row_lock(
+    query: &Query,
+    session: &Session<'_>,
+    params: &[Option<Value>],
+    locking: Locking,
+    limit: Option<i64>,
+) -> Result<RowLock, Error> {
+    let mut writer = Writer {
+        query,
+        session,
+        params,
+        constant: query.exprs.constant(),
+        folded: query.exprs.folded(),
+        aliased: false,
+        conditions: Vec::new(),
+        sql: String::new(),
+        binds: Vec::new(),
+        bound: vec![0; query.exprs.iter().count()],
+    };
+    let table = writer.table(locking.table)?;
+    let name = writer.name(table)?;
+    let (_, relation) = session
+        .relations
+        .name(table.oid)
+        .ok_or_else(|| Error::internal("the statement's table is missing"))?;
+    writer.sql = format!("UPDATE {name} SET rowid = rowid WHERE ");
+    if let Some(filter) = query.filter {
+        writer.sql.push('(');
+        writer.expr(filter)?;
+        writer.sql.push_str(") IS TRUE AND ");
+    }
+    let rowid = writer
+        .binds
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| Error::internal("a statement has too many parameters"))?;
+    writer
+        .sql
+        .push_str(&format!("rowid >= ?{rowid} AND rowid <= ?{rowid}"));
+    writer.list(" RETURNING ", &query.targets, |w, target| {
+        w.expr(target.expr)
+    })?;
+    Ok(RowLock {
+        sql: writer.sql,
+        binds: writer.binds,
+        limit,
+        strength: locking.strength,
+        wait: locking.wait,
+        relation,
     })
 }
 
@@ -476,14 +570,22 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// `recompute_limits` (src/backend/executor/nodeLimit.c): a NULL is no limit.
     fn limit(&mut self) -> Result<(), Error> {
-        let query = self.query;
-        let Some(limit) = query.limit else {
+        let Some(value) = self.limit_value()? else {
             return Ok(());
         };
+        self.binds.push((type_oid::INT8, Some(Value::Int8(value))));
+        self.sql.push_str(&format!(" LIMIT ?{}", self.binds.len()));
+        Ok(())
+    }
+
+    /// `recompute_limits` (src/backend/executor/nodeLimit.c): a NULL is no limit.
+    fn limit_value(&self) -> Result<Option<i64>, Error> {
+        let Some(limit) = self.query.limit else {
+            return Ok(None);
+        };
         let value = match self.value(limit)? {
-            None => return Ok(()),
+            None => return Ok(None),
             Some(Value::Int8(value)) => value,
             Some(_) => return Err(Error::internal("a limit isn't a bigint")),
         };
@@ -494,9 +596,7 @@ impl Writer<'_> {
             )
             .of_its_run());
         }
-        self.binds.push((type_oid::INT8, Some(Value::Int8(value))));
-        self.sql.push_str(&format!(" LIMIT ?{}", self.binds.len()));
-        Ok(())
+        Ok(Some(value))
     }
 
     /// The value of an expression with no column in it: where 19's planner computes it, its refusal is the planner's.

@@ -5,7 +5,7 @@
 
 use amphora_pg_catalog::Kind;
 use amphora_pg_catalog::data::type_oid;
-use amphora_pg_parser::tree::{Node, NodeId, SelectStmt, Tree, Val};
+use amphora_pg_parser::tree::{LockStrength, LockWait, Node, NodeId, SelectStmt, Tree, Val};
 
 use crate::expr::{Analysis, Cast, ExprId, ExprKind, Exprs, Place, Scope, Table, Visible};
 use crate::{Error, Session, coerce, format_type, sqlstate};
@@ -52,6 +52,16 @@ pub struct Sort {
     pub nulls_first: bool,
 }
 
+/// What a SELECT's FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE or FOR KEY SHARE clauses lock
+/// (`RowMarkClause`): the table, by its place in the range table, the strongest strength and wait
+/// policy the clauses name for it (`applyLockingClause`, REL_19_0 src/backend/parser/analyze.c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Locking {
+    pub table: usize,
+    pub strength: LockStrength,
+    pub wait: LockWait,
+}
+
 /// A typed statement (Query).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
@@ -69,6 +79,8 @@ pub struct Query {
     pub sort: Vec<Sort>,
     /// A LIMIT, an int8.
     pub limit: Option<ExprId>,
+    /// The table a SELECT locks the rows of, and how; none for one that locks nothing.
+    pub locking: Option<Locking>,
     /// `$n`'s types, `$1` first.
     pub params: Vec<u32>,
 }
@@ -131,6 +143,7 @@ pub fn analyze(
         group: analyzed.group,
         sort: analyzed.sort,
         limit: analyzed.limit,
+        locking: analyzed.locking,
         params: a.params,
     })
 }
@@ -144,6 +157,7 @@ struct Analyzed {
     group: Vec<usize>,
     sort: Vec<Sort>,
     limit: Option<ExprId>,
+    locking: Option<Locking>,
 }
 
 impl Analyzed {
@@ -161,6 +175,7 @@ impl Analyzed {
             group: Vec::new(),
             sort: Vec::new(),
             limit: None,
+            locking: None,
         }
     }
 }
@@ -185,6 +200,7 @@ impl Analysis<'_> {
             sort_clause: s.sort_clause.clone(),
             limit_count: s.limit_count,
             limit_option: s.limit_option,
+            locking_clause: s.locking_clause.clone(),
             ..SelectStmt::default()
         };
         if plain != *s {
@@ -212,7 +228,101 @@ impl Analysis<'_> {
         if self.aggregates || !select.group.is_empty() {
             self.check_grouping(&select)?;
         }
+        select.locking = self.locking(&s.locking_clause, &select)?;
         Ok(select)
+    }
+
+    /// `CheckSelectLocking` and `transformLockingClause` (REL_19_0 src/backend/parser/analyze.c) of a
+    /// SELECT whose FROM is one table or nothing: the table the clauses lock, none where FROM names no
+    /// table (19's `SELECT 1 FOR UPDATE` locks nothing), the strongest of what they name.
+    fn locking(&self, clauses: &[NodeId], select: &Analyzed) -> Result<Option<Locking>, Error> {
+        let mut locking: Option<Locking> = None;
+        for id in clauses {
+            let Node::LockingClause {
+                locked_rels,
+                strength,
+                wait_policy,
+            } = self.tree.get(*id)?
+            else {
+                return Err(Error::internal("a locking clause is no LockingClause"));
+            };
+            let clause = strength.clause();
+            let refused = |with: &str| {
+                Error::new(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    format!("{clause} is not allowed with {with}"),
+                )
+            };
+            if !select.group.is_empty() {
+                return Err(refused("GROUP BY clause"));
+            }
+            if self.aggregates {
+                return Err(refused("aggregate functions"));
+            }
+            let table = match select.from.map(|at| self.joins.get(at)) {
+                None => None,
+                Some(Some(Join::Table(at))) => Some(*at),
+                Some(Some(Join::Of { .. })) => {
+                    return Err(Error::unsupported("a locking clause of a join"));
+                }
+                Some(None) => return Err(Error::internal("the FROM of a SELECT is missing")),
+            };
+            let table = match table {
+                None => None,
+                Some(at) => {
+                    let read = self
+                        .tables
+                        .get(at)
+                        .ok_or_else(|| Error::internal("a table of the statement's is missing"))?;
+                    // A function's rows or a subquery of expressions has no rows to lock.
+                    if read.oid == 0 {
+                        None
+                    } else {
+                        Some((at, read))
+                    }
+                }
+            };
+            for rel in locked_rels {
+                let Node::RangeVar {
+                    schemaname,
+                    catalogname,
+                    relname,
+                    ..
+                } = self.tree.get(*rel)?
+                else {
+                    return Err(Error::internal("a locked relation is no RangeVar"));
+                };
+                if schemaname.is_some() || catalogname.is_some() {
+                    return Err(Error::new(
+                        sqlstate::SYNTAX_ERROR,
+                        format!("{clause} must specify unqualified relation names"),
+                    ));
+                }
+                if !table.is_some_and(|(_, t)| t.refname == *relname) {
+                    return Err(Error::new(
+                        sqlstate::UNDEFINED_TABLE,
+                        format!(
+                            "relation \"{relname}\" in {clause} clause not found in FROM clause"
+                        ),
+                    ));
+                }
+            }
+            if let Some((at, _)) = table {
+                locking = Some(match locking {
+                    None => Locking {
+                        table: at,
+                        strength: *strength,
+                        wait: *wait_policy,
+                    },
+                    Some(held) => Locking {
+                        table: at,
+                        strength: held.strength.max(*strength),
+                        wait: held.wait.max(*wait_policy),
+                    },
+                });
+            }
+        }
+        Ok(locking)
     }
 
     /// `transformTargetList` (parse_target.c) of expressions.

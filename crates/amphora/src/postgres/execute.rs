@@ -20,16 +20,19 @@ use amphora_engine::{
     Statement, StepResult, Value,
 };
 use amphora_pg_analysis::datetime::TimeZone;
+use amphora_pg_analysis::lower::RowLock;
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::utility::{Effect, Utility};
 use amphora_pg_analysis::{
-    Column, Error, Field, Lowered, Relations, Value as PgValue, analyze, binary, fields, lower,
-    output, utility,
+    Column, Error, Field, Lowered, Query as Analyzed, Relations, Value as PgValue, analyze, binary,
+    fields, lower, output, utility,
 };
 use amphora_pg_catalog::data::{PG_TYPE, type_oid};
 use amphora_pg_catalog::{Datum, PG_CATALOG_NAMESPACE, SearchPath, catalog_by_oid, catalog_named};
 use amphora_pg_parser::gram;
-use amphora_pg_parser::tree::{Node, NodeId, TransactionStmtKind, Tree, Val};
+use amphora_pg_parser::tree::{
+    LockStrength, LockWait, Node, NodeId, TransactionStmtKind, Tree, Val,
+};
 
 use super::coalesce::{
     CoalesceOutcome, CoalesceTicket, Coalescer, CoalescerInner, TableStaging, WaveKey, WaveSession,
@@ -1021,6 +1024,11 @@ pub struct Executor {
     /// The open transaction's isolation level (`XactIsoLevel`); READ COMMITTED out of one, 19's
     /// `default_transaction_isolation`.
     level: Level,
+    /// Whether the open transaction is READ ONLY (`XactReadOnly`): what it would change is refused
+    /// `25006`. READ WRITE out of one.
+    read_only: bool,
+    /// Whether the open transaction is DEFERRABLE (`XactDeferrable`).
+    deferrable: bool,
     /// Whether a statement of the block has taken a snapshot (`FirstSnapshotSet`).
     queried: bool,
     /// The Query a wait stopped, and the open transaction its statement waits for.
@@ -1168,6 +1176,8 @@ impl Executor {
             block: Block::None,
             began: 0,
             level: Level::ReadCommitted,
+            read_only: false,
+            deferrable: false,
             queried: false,
             stopped: None,
             wait_refused: None,
@@ -1369,8 +1379,8 @@ impl Executor {
             if *chain {
                 return Err(unsupported("this transaction command").into());
             }
-            let level = isolation_level(tree, options)?;
-            return self.transaction(*kind, level, out);
+            let modes = transaction_modes(tree, options)?;
+            return self.transaction(*kind, modes, out);
         }
         if self.block == Block::Failed {
             return Err(aborted().into());
@@ -1397,8 +1407,8 @@ impl Executor {
                 args,
                 ..
             } if name == "TRANSACTION" => {
-                let level = isolation_level(tree, args)?;
-                return Ok(self.set_transaction(level, out)?);
+                let modes = transaction_modes(tree, args)?;
+                return Ok(self.set_transaction(modes, out)?);
             }
             _ => {}
         }
@@ -1414,7 +1424,10 @@ impl Executor {
             )
             .into());
         }
-        if let Node::CopyStmt { .. } = top {
+        if let Node::CopyStmt { is_from, .. } = top {
+            if *is_from {
+                self.writable("COPY FROM")?;
+            }
             if self.block == Block::None && self.committer.is_some() {
                 // Run single-statement COPY inside `Block::Started` so its final commit runs off
                 // the event loop at the end of the Query after `CopyIn` (and its `Statement`) drops.
@@ -1438,6 +1451,11 @@ impl Executor {
                 utility(tree, id, &session).map_err(|e| refusal(e, sql))?
             };
             if let Some(utility) = utility {
+                // ClassifyUtilityCommandAsReadOnly (REL_19_0 src/backend/tcop/utility.c): VACUUM
+                // changes nothing pg_dump would see.
+                if utility.tag != "VACUUM" {
+                    self.writable(utility.tag)?;
+                }
                 if !utility.sql.is_empty() {
                     self.ensure_transaction()?;
                 }
@@ -1445,6 +1463,7 @@ impl Executor {
             }
             let session = self.analysis(Some(now));
             let query = analyze(tree, id, &session, &[]).map_err(|e| refusal(e, sql))?;
+            self.may_run(&query)?;
             if !query.params.is_empty() {
                 return Err(
                     PgError::error(SqlState::new("42P02"), "there is no parameter $1").into(),
@@ -1566,6 +1585,7 @@ impl Executor {
     /// Runs a lowered statement and writes its answer.
     fn run(&self, command: Command, lowered: Lowered, out: &mut Vec<u8>) -> Result<(), Stop> {
         match command {
+            Command::Select if lowered.lock.is_some() => self.lock_rows(&lowered, out)?,
             Command::Select => {
                 let lowered = &lowered;
                 let mut statement = self.prepared(lowered).map_err(engine)?;
@@ -1590,6 +1610,162 @@ impl Executor {
             }
         }
         Ok(())
+    }
+
+    /// Runs a SELECT that locks its rows (`ExecLockRows`, REL_19_0
+    /// src/backend/executor/nodeLockRows.c) and writes its answer: each row it reads, in its order,
+    /// is taken by its [`RowLock`] and given as the version that locked, until its LIMIT. A row
+    /// another open transaction holds is waited for under the clause's wait policy (the statement
+    /// runs again from its start once that transaction ends: what it took before is the block's
+    /// still), refused `55P03` under NOWAIT, or passed by under SKIP LOCKED. Out of a block the
+    /// statement's transaction is its own, ended without its writes: the locks were all it took.
+    fn lock_rows(&self, lowered: &Lowered, out: &mut Vec<u8>) -> Result<(), Stop> {
+        let lock = lowered
+            .lock
+            .as_deref()
+            .ok_or_else(|| internal("a SELECT that locks has no lock"))?;
+        let conn = self.conn()?;
+        if conn.get_auto_commit() {
+            conn.execute("BEGIN").map_err(engine)?;
+        }
+        let rows = self.locked(lowered, lock)?;
+        if self.block == Block::None {
+            conn.execute("ROLLBACK").map_err(engine)?;
+        }
+        let text = Formats::default();
+        row_description(out, &lowered.fields, &text)?;
+        for row in &rows {
+            self.data_row(&lowered.fields, &text, row, out)?;
+        }
+        Ok(complete(out, &format!("SELECT {}", rows.len()))?)
+    }
+
+    /// The rows a SELECT that locks them took, each as its [`RowLock`] gave it.
+    fn locked(&self, lowered: &Lowered, lock: &RowLock) -> Result<Vec<Vec<Value>>, Stop> {
+        let mut statement = self.prepared(lowered).map_err(engine)?;
+        let (candidates, refused) = collect(&mut statement);
+        drop(statement);
+        if let Some(error) = refused {
+            return Err(engine(error).into());
+        }
+        let limit = match lock.limit {
+            None => candidates.len(),
+            Some(limit) => usize::try_from(limit).unwrap_or(usize::MAX),
+        };
+        let mut rows = Vec::new();
+        for candidate in candidates {
+            if rows.len() >= limit {
+                break;
+            }
+            let rowid = candidate
+                .last()
+                .and_then(Value::as_int)
+                .ok_or_else(|| internal("a row to lock has no rowid"))?;
+            match self.lock_row(lock, rowid)? {
+                Took::Row(row) => rows.push(row),
+                Took::Passed => {}
+                Took::Held(holder) => match lock.wait {
+                    LockWait::Block => {
+                        return Err(Stop::Wait {
+                            holder,
+                            running: None,
+                        });
+                    }
+                    LockWait::Error => return Err(not_locked(&lock.relation).into()),
+                    LockWait::Skip => {}
+                },
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Takes the row `rowid` by `lock`'s UPDATE of it, in a statement of its own undone when the row
+    /// is held, judged again on a later commit's version under READ COMMITTED as a change's is
+    /// ([`Self::change`]).
+    fn lock_row(&self, lock: &RowLock, rowid: i64) -> Result<Took, PgError> {
+        let conn = self.conn()?;
+        loop {
+            conn.open_statement().map_err(engine)?;
+            let mut statement = match self.lock_statement(lock, rowid) {
+                Ok(statement) => statement,
+                Err(error) => {
+                    conn.close_statement(true).map_err(engine)?;
+                    return Err(engine(error));
+                }
+            };
+            let (row, error) = self.take_row(&mut statement);
+            drop(statement);
+            match error {
+                None => {
+                    conn.close_statement(false).map_err(engine)?;
+                    return Ok(row.map_or(Took::Passed, Took::Row));
+                }
+                Some(error) => {
+                    conn.close_statement(true).map_err(engine)?;
+                    match error {
+                        LimboError::RowTaken(Some(holder)) => return Ok(Took::Held(holder)),
+                        LimboError::RowTaken(None) if policy(self.level).needs_epq() => {
+                            conn.renew_snapshot().map_err(engine)?;
+                        }
+                        error => return Err(engine(error)),
+                    }
+                }
+            }
+        }
+    }
+
+    fn lock_statement(&self, lock: &RowLock, rowid: i64) -> Result<Statement, LimboError> {
+        let conn = self.conn.as_ref().ok_or_else(|| {
+            LimboError::InternalError(
+                "connection was retired after commit worker failure".to_owned(),
+            )
+        })?;
+        let mut statement = conn.prepare(&lock.sql)?;
+        let at = |n: usize| {
+            n.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
+                LimboError::InternalError("a statement has too many parameters".to_owned())
+            })
+        };
+        for (n, (type_oid, value)) in lock.binds.iter().enumerate() {
+            let value = match value {
+                None => Value::Null,
+                Some(value) => to_engine(*type_oid, value)?,
+            };
+            statement.bind_at(at(n)?, value)?;
+        }
+        statement.bind_at(at(lock.binds.len())?, Value::from_i64(rowid))?;
+        Ok(statement)
+    }
+
+    /// Steps a row's lock to its end: the row it gave, and what refused it, a row another open
+    /// transaction holds being `RowTaken` of that one.
+    fn take_row(&self, statement: &mut Statement) -> (Option<Vec<Value>>, Option<LimboError>) {
+        let mut taken = None;
+        loop {
+            let refused = match statement.step() {
+                Ok(StepResult::Done) => return (taken, None),
+                Ok(StepResult::Row) => match statement.row() {
+                    Some(row) => {
+                        taken = Some(row.get_values().cloned().collect());
+                        continue;
+                    }
+                    None => LimboError::InternalError("a row is missing".to_owned()),
+                },
+                Ok(StepResult::Yield | StepResult::IO | StepResult::Sleep { .. }) => {
+                    match self.conn.as_ref().and_then(|conn| conn.take_row_wait()) {
+                        Some(holder) => LimboError::RowTaken(Some(holder)),
+                        None => match statement.get_pager().io.step() {
+                            Ok(()) => continue,
+                            Err(error) => error,
+                        },
+                    }
+                }
+                Ok(StepResult::Interrupt) => LimboError::Interrupt,
+                Ok(StepResult::Busy) => LimboError::Busy,
+                Err(error) => error,
+            };
+            return (taken, Some(refused));
+        }
     }
 
     /// A statement that changes rows, ready to run: in a block, undone alone when it has to be.
@@ -1770,6 +1946,13 @@ impl Executor {
         if name == "transaction_isolation" {
             return Ok((name.to_owned(), level_name(self.level).to_owned()));
         }
+        let on = |set: bool| if set { "on" } else { "off" }.to_owned();
+        if name == "transaction_read_only" {
+            return Ok((name.to_owned(), on(self.read_only)));
+        }
+        if name == "transaction_deferrable" {
+            return Ok((name.to_owned(), on(self.deferrable)));
+        }
         if !Settings::has(name) {
             return Err(unsupported("this statement"));
         }
@@ -1777,27 +1960,76 @@ impl Executor {
         Ok((name.to_owned(), value))
     }
 
-    /// SET TRANSACTION ISOLATION LEVEL (`ExecSetVariableStmt`'s VAR_SET_MULTI and
-    /// `check_transaction_isolation`, REL_19_0 src/backend/utils/misc/guc_funcs.c and
-    /// src/backend/commands/variable.c): out of a block it warns and is for the one statement.
-    fn set_transaction(&mut self, level: Option<Level>, out: &mut Vec<u8>) -> Result<(), PgError> {
+    /// SET TRANSACTION (`ExecSetVariableStmt`'s VAR_SET_MULTI and `check_transaction_isolation`,
+    /// `check_transaction_read_only` and `check_transaction_deferrable`, REL_19_0
+    /// src/backend/utils/misc/guc_funcs.c and src/backend/commands/variable.c): out of a block it
+    /// warns and is for the one statement. Each mode is set in the order written, as 19 sets them.
+    fn set_transaction(&mut self, modes: Vec<Mode>, out: &mut Vec<u8>) -> Result<(), PgError> {
         if matches!(self.block, Block::None | Block::Started) {
             let text = "SET TRANSACTION can only be used in transaction blocks";
             wire::notice_response(out, "WARNING", "25P01", text)?;
             return complete(out, "SET");
         }
-        if let Some(level) = level
-            && level != self.level
-        {
-            if self.queried {
-                return Err(PgError::error(
-                    SqlState::new("25001"),
-                    "SET TRANSACTION ISOLATION LEVEL must be called before any query",
-                ));
+        let after_a_query = |text: &str| PgError::error(SqlState::new("25001"), text);
+        for mode in modes {
+            match mode {
+                Mode::Level(level) if level != self.level => {
+                    if self.queried {
+                        return Err(after_a_query(
+                            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+                        ));
+                    }
+                    self.set_level(level);
+                }
+                Mode::Level(_) => {}
+                Mode::ReadOnly(read_only) => {
+                    if !read_only && self.read_only && self.queried {
+                        return Err(after_a_query(
+                            "transaction read-write mode must be set before any query",
+                        ));
+                    }
+                    self.read_only = read_only;
+                }
+                Mode::Deferrable(deferrable) => {
+                    if self.queried {
+                        return Err(after_a_query(
+                            "SET TRANSACTION [NOT] DEFERRABLE must be called before any query",
+                        ));
+                    }
+                    self.deferrable = deferrable;
+                }
             }
-            self.set_level(level);
         }
         complete(out, "SET")
+    }
+
+    /// `PreventCommandIfReadOnly` (REL_19_0 src/backend/tcop/utility.c): the command `name` changes
+    /// the database, refused `25006` in a READ ONLY transaction.
+    fn writable(&self, name: &str) -> Result<(), PgError> {
+        if self.read_only {
+            return Err(PgError::error(
+                SqlState::new("25006"),
+                format!("cannot execute {name} in a read-only transaction"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `ExecCheckXactReadOnly` (REL_19_0 src/backend/executor/execMain.c): a statement that changes
+    /// rows, or locks them (its tag 19's `CreateCommandTag` of a SELECT with row marks), is refused
+    /// in a READ ONLY transaction.
+    pub(super) fn may_run(&self, query: &Analyzed) -> Result<(), PgError> {
+        match (query.command, query.locking) {
+            (Command::Select, None) => Ok(()),
+            (Command::Select, Some(locking)) => self.writable(match locking.strength {
+                LockStrength::ForKeyShare => "SELECT FOR KEY SHARE",
+                LockStrength::ForShare => "SELECT FOR SHARE",
+                LockStrength::ForNoKeyUpdate => "SELECT FOR NO KEY UPDATE",
+                LockStrength::ForUpdate => "SELECT FOR UPDATE",
+            }),
+            (Command::Insert, _) => self.writable("INSERT"),
+            (Command::Update, _) => self.writable("UPDATE"),
+        }
     }
 
     fn show(&self, name: &str, out: &mut Vec<u8>) -> Result<(), PgError> {
@@ -1895,7 +2127,7 @@ impl Executor {
     fn transaction(
         &mut self,
         kind: TransactionStmtKind,
-        level: Option<Level>,
+        modes: Vec<Mode>,
         out: &mut Vec<u8>,
     ) -> Result<(), Stop> {
         let tag = match kind {
@@ -1904,28 +2136,28 @@ impl Executor {
         };
         match (kind, self.block) {
             (TransactionStmtKind::Begin | TransactionStmtKind::Start, Block::None) => {
-                self.set_level(level.unwrap_or(self.settings.current().default_isolation()));
+                self.take_modes(&modes);
                 self.begin()?;
                 self.block = Block::Explicit;
                 Ok(complete(out, tag)?)
             }
             (TransactionStmtKind::Begin | TransactionStmtKind::Start, Block::Started) => {
-                self.set_level(level.unwrap_or(self.settings.current().default_isolation()));
+                self.take_modes(&modes);
                 self.ensure_transaction()?;
                 self.block = Block::Explicit;
                 Ok(complete(out, tag)?)
             }
             (TransactionStmtKind::Begin | TransactionStmtKind::Start, Block::Implicit) => {
-                if level.is_some() {
-                    return Err(unsupported("a level in this transaction block").into());
+                if !modes.is_empty() {
+                    return Err(unsupported("a mode in this transaction block").into());
                 }
                 self.ensure_transaction()?;
                 self.block = Block::Explicit;
                 Ok(complete(out, tag)?)
             }
             (TransactionStmtKind::Begin | TransactionStmtKind::Start, Block::Explicit) => {
-                if level.is_some() {
-                    return Err(unsupported("a level in this transaction block").into());
+                if !modes.is_empty() {
+                    return Err(unsupported("a mode in this transaction block").into());
                 }
                 let text = "there is already a transaction in progress";
                 wire::notice_response(out, "WARNING", "25001", text)?;
@@ -1984,6 +2216,23 @@ impl Executor {
         result
     }
 
+    /// The modes a BEGIN or START TRANSACTION names, in the order written (19 sets each in turn,
+    /// the last of a kind standing), over the defaults: `default_transaction_isolation`'s level,
+    /// READ WRITE and NOT DEFERRABLE.
+    fn take_modes(&mut self, modes: &[Mode]) {
+        let mut level = self.settings.current().default_isolation();
+        self.read_only = false;
+        self.deferrable = false;
+        for mode in modes {
+            match *mode {
+                Mode::Level(named) => level = named,
+                Mode::ReadOnly(read_only) => self.read_only = read_only,
+                Mode::Deferrable(deferrable) => self.deferrable = deferrable,
+            }
+        }
+        self.set_level(level);
+    }
+
     pub(super) fn begin(&mut self) -> Result<(), PgError> {
         self.began = (self.clock)();
         self.queried = false;
@@ -1998,6 +2247,8 @@ impl Executor {
         self.portals.clear();
         self.fresh.clear();
         self.abandon();
+        self.read_only = false;
+        self.deferrable = false;
         self.set_level(self.settings.current().default_isolation());
     }
 
@@ -3167,7 +3418,8 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
         let raw = values.into_bytes();
-        let candidate = if self.block == Block::Failed {
+        // A READ ONLY transaction's INSERT goes through Bind, which refuses it.
+        let candidate = if self.block == Block::Failed || self.read_only {
             None
         } else {
             self.fetched(statement).ok().and_then(|prepared| {
@@ -3960,10 +4212,21 @@ fn policy(level: Level) -> TxnPolicy {
     }
 }
 
-/// The level a transaction's modes name, none when they name none. Their other modes refuse `0A000`
-/// here, as their grammar actions aren't ported: only ISOLATION LEVEL's is.
-fn isolation_level(tree: &Tree, modes: &[NodeId]) -> Result<Option<Level>, PgError> {
-    let mut level = None;
+/// A `transaction_mode_item` (REL_19_0 src/backend/parser/gram.y): the DefElem its action makes,
+/// as `ExecSetVariableStmt` and `BeginTransactionBlock`'s caller set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// `ISOLATION LEVEL`: `transaction_isolation`.
+    Level(Level),
+    /// `READ ONLY` or `READ WRITE`: `transaction_read_only`.
+    ReadOnly(bool),
+    /// `[NOT] DEFERRABLE`: `transaction_deferrable`.
+    Deferrable(bool),
+}
+
+/// A transaction statement's modes, in the order written.
+fn transaction_modes(tree: &Tree, modes: &[NodeId]) -> Result<Vec<Mode>, PgError> {
+    let mut named = Vec::with_capacity(modes.len());
     for mode in modes {
         let Ok(Node::DefElem {
             defname,
@@ -3973,19 +4236,54 @@ fn isolation_level(tree: &Tree, modes: &[NodeId]) -> Result<Option<Level>, PgErr
         else {
             return Err(unsupported("this transaction mode"));
         };
-        let Ok(Node::AConst {
-            val: Val::String(name),
-            ..
-        }) = tree.get(*arg)
-        else {
-            return Err(unsupported("this transaction mode"));
-        };
-        level = match (defname.as_str(), level_named(name)) {
-            ("transaction_isolation", Some(level)) => Some(level),
+        let value = tree
+            .get(*arg)
+            .map_err(|_| internal("a parse tree node is missing"))?;
+        named.push(match (defname.as_str(), value) {
+            (
+                "transaction_isolation",
+                Node::AConst {
+                    val: Val::String(name),
+                    ..
+                },
+            ) => Mode::Level(level_named(name).ok_or_else(|| unsupported("this isolation level"))?),
+            (
+                "transaction_read_only",
+                Node::AConst {
+                    val: Val::Integer(on),
+                    ..
+                },
+            ) => Mode::ReadOnly(*on != 0),
+            (
+                "transaction_deferrable",
+                Node::AConst {
+                    val: Val::Integer(on),
+                    ..
+                },
+            ) => Mode::Deferrable(*on != 0),
             _ => return Err(unsupported("this transaction mode")),
-        };
+        });
     }
-    Ok(level)
+    Ok(named)
+}
+
+/// The row of `relation` a NOWAIT lock found another open transaction holding
+/// (`heap_lock_tuple`'s `LockWaitError`, REL_19_0 src/backend/access/heap/heapam_handler.c).
+fn not_locked(relation: &str) -> PgError {
+    PgError::error(
+        SqlState::new("55P03"),
+        format!("could not obtain lock on row in relation \"{relation}\""),
+    )
+}
+
+/// What a row's lock came to.
+enum Took {
+    /// The row, as the SELECT's columns of the version locked.
+    Row(Vec<Value>),
+    /// None: a later commit removed it, or left a version the WHERE doesn't match.
+    Passed,
+    /// Another open transaction holds it: that one.
+    Held(u64),
 }
 
 /// The parser's refusal, at its cursor.
