@@ -431,3 +431,37 @@ fn a_failed_read_ends_the_batch_with_the_disk_refusal_and_frees_every_slot() {
     );
     db.close_snapshot(snap);
 }
+
+/// Do: an empty batch, then batches on a tree that is one empty leaf, then on one leaf holding a
+/// few keys. Expect: the empty batch calls nothing and leaves every slot free; on the empty leaf
+/// every key has no cell; on the one leaf, the leaf's keys answer their values and the others none,
+/// as `Tree::get` answers.
+#[test]
+fn a_batch_on_a_tree_that_is_one_leaf_answers_as_get() {
+    let pool = Pool::new(64);
+    let tree = Tree::create(&pool, cmp()).unwrap();
+    let mut d = Descender::new();
+    let mut sched = scheduler(8);
+    let mut called = false;
+    tree.read_many(&pool, &mut d, &mut sched, &[], &never, |_, _| {
+        called = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!called);
+    assert_eq!(sched.vacant(), sched.capacity());
+    let probes: Vec<Vec<u8>> = (0..20u64).map(|i| key(3, i, i)).collect();
+    let got = read_many(&tree, &pool, &mut d, &mut sched, &probes);
+    assert!(got.iter().all(Option::is_none));
+    let mut oracle = Rows::new();
+    for k in probes.iter().step_by(3) {
+        let v = value(k, 0, 30);
+        tree.put(&pool, &mut d, k, &v).unwrap();
+        oracle.insert(k.clone(), v);
+    }
+    let got = read_many(&tree, &pool, &mut d, &mut sched, &probes);
+    for (k, v) in probes.iter().zip(&got) {
+        assert_eq!(v.as_ref(), oracle.get(k));
+        assert_eq!(*v, tree.get(&pool, &mut d, k).unwrap());
+    }
+}
