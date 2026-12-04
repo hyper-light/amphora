@@ -15,11 +15,28 @@
 
 use super::page::{self, Compare, Kind, Tail};
 use super::pool::Pool;
+use super::seqlock_pool::{ReadRefused, ReadSnapshot};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::Result;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering as Order;
+
+/// On-page layout constants mirroring `super::page` for targeted-word optimistic seqlock reads.
+const PAGE_HEADER: usize = 24;
+const PAGE_SLOT: usize = 2;
+const PAGE_MAX_SLOTS: usize = match page::PAGE_SIZE.checked_sub(PAGE_HEADER) {
+    Some(rest) => match rest.checked_div(PAGE_SLOT) {
+        Some(slots) => slots,
+        None => 0,
+    },
+    None => 0,
+};
+const KEY_LEN_MASK: u16 = 0x3fff;
+const VERSIONED_BIT: u16 = 0x8000;
+const REMOVED_BIT: u16 = 0x4000;
+const KIND_LEAF: u8 = 1;
+const KIND_INNER: u8 = 2;
 
 /// Levels a tree may have: past it an insert is refused (a typed error, never a stack).
 pub const MAX_LEVELS: usize = 32;
@@ -64,25 +81,332 @@ impl Descender {
         Self::default()
     }
 
-    /// `page`'s image as of now: the copy kept, if its frame's version hasn't moved, or a new one.
+    /// Cached image of `page` if its frame's current version matches, without reading the pool.
+    fn cached(&self, pool: &Pool, page: u64) -> Result<Option<&[u8]>> {
+        let now = pool.version(page)?;
+        if now == u64::MAX {
+            return Ok(None);
+        }
+        Ok(self
+            .copies
+            .get(&page)
+            .filter(|(v, _)| *v == now)
+            .map(|(_, image)| image.as_slice()))
+    }
+
+    /// `page`'s image as of now: the copy kept, if its frame's version hasn't moved, or a new one
+    /// refreshed optimistically under the seqlock before falling back to a shared latch.
     fn image<'a>(&'a mut self, pool: &Pool, page: u64) -> Result<&'a [u8]> {
         let now = pool.version(page)?;
-        let current = self.copies.get(&page).is_some_and(|(v, _)| *v == now);
+        let current = now != u64::MAX && self.copies.get(&page).is_some_and(|(v, _)| *v == now);
         if !current {
-            let read = pool.read(page)?;
-            let copy = read.to_vec();
-            let version = read.version();
-            drop(read);
-            if self.copies.len() >= COPIES {
-                self.copies.clear();
+            let mut page_buf = [0u8; page::PAGE_SIZE];
+            let version = match pool.try_read_page_optimistic(page, &mut page_buf)? {
+                Some(version) => version,
+                None => {
+                    let read = pool.read(page)?;
+                    page_buf.copy_from_slice(&read);
+                    read.version()
+                }
+            };
+            if let Some((v, existing)) = self.copies.get_mut(&page) {
+                *v = version;
+                if existing.len() == page::PAGE_SIZE {
+                    existing.copy_from_slice(&page_buf);
+                } else {
+                    *existing = page_buf.to_vec();
+                }
+            } else {
+                if self.copies.len() >= COPIES {
+                    self.copies.clear();
+                }
+                self.copies.insert(page, (version, page_buf.to_vec()));
             }
-            self.copies.insert(page, (version, copy));
         }
         self.copies
             .get(&page)
             .map(|(_, image)| image.as_slice())
             .ok_or_else(|| LimboError::InternalError("a page copy just made is missing".into()))
     }
+}
+
+/// Stack-resident descent path (zero heap allocations; bounded by [`MAX_LEVELS`]).
+struct Path {
+    pages: [u64; MAX_LEVELS],
+    len: usize,
+}
+
+impl Path {
+    fn new() -> Self {
+        Self {
+            pages: [0; MAX_LEVELS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, page: u64) -> Result<()> {
+        let slot = self.pages.get_mut(self.len).ok_or_else(too_tall)?;
+        *slot = page;
+        self.len = self.len.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        Ok(())
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        self.pages.get(..self.len).unwrap_or(&[])
+    }
+
+    fn reverse(&mut self) {
+        if let Some(slice) = self.pages.get_mut(..self.len) {
+            slice.reverse();
+        }
+    }
+}
+
+struct PageHeader {
+    kind: u8,
+    level: u8,
+    count: usize,
+    high_off: usize,
+    right: Option<u64>,
+    first: u64,
+}
+
+fn snap_u16(snap: &ReadSnapshot<'_>, at: usize) -> std::result::Result<u16, ReadRefused> {
+    let end = at.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+    let mut b = [0u8; 2];
+    snap.read_bytes(at..end, &mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn snap_u64(snap: &ReadSnapshot<'_>, at: usize) -> std::result::Result<u64, ReadRefused> {
+    let end = at.checked_add(8).ok_or(ReadRefused::OutOfFrame)?;
+    let mut b = [0u8; 8];
+    snap.read_bytes(at..end, &mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn snap_header(snap: &ReadSnapshot<'_>) -> std::result::Result<PageHeader, ReadRefused> {
+    let mut raw = [0u8; PAGE_HEADER];
+    snap.read_bytes(0..PAGE_HEADER, &mut raw)?;
+    snap.validate()?;
+    let kind = *raw.first().ok_or(ReadRefused::OutOfFrame)?;
+    let level = *raw.get(1).ok_or(ReadRefused::OutOfFrame)?;
+    let count = usize::from(u16::from_le_bytes(
+        raw.get(2..4)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .ok_or(ReadRefused::OutOfFrame)?,
+    ));
+    if count > PAGE_MAX_SLOTS {
+        return Err(ReadRefused::Changed);
+    }
+    let high_off = usize::from(u16::from_le_bytes(
+        raw.get(6..8)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .ok_or(ReadRefused::OutOfFrame)?,
+    ));
+    let right_raw = u64::from_le_bytes(
+        raw.get(8..16)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .ok_or(ReadRefused::OutOfFrame)?,
+    );
+    let first = u64::from_le_bytes(
+        raw.get(16..24)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .ok_or(ReadRefused::OutOfFrame)?,
+    );
+    Ok(PageHeader {
+        kind,
+        level,
+        count,
+        high_off,
+        right: if right_raw == 0 {
+            None
+        } else {
+            Some(right_raw)
+        },
+        first,
+    })
+}
+
+fn snap_slot_offset(snap: &ReadSnapshot<'_>, i: usize) -> std::result::Result<usize, ReadRefused> {
+    let pos = i
+        .checked_mul(PAGE_SLOT)
+        .and_then(|o| o.checked_add(PAGE_HEADER))
+        .ok_or(ReadRefused::OutOfFrame)?;
+    Ok(usize::from(snap_u16(snap, pos)?))
+}
+
+/// Reads the key and flags of the cell at `at` into `key_buf` and validates the seqlock before
+/// returning so side-effectful comparators (`KeyOrder::compare`) never observe torn bytes.
+fn snap_key_at(
+    snap: &ReadSnapshot<'_>,
+    at: usize,
+    key_buf: &mut [u8; page::MAX_CELL],
+) -> std::result::Result<(page::Flags, usize, usize), ReadRefused> {
+    let hdr = snap_u16(snap, at)?;
+    let flags = page::Flags {
+        versioned: hdr & VERSIONED_BIT != 0,
+        removed: hdr & REMOVED_BIT != 0,
+    };
+    let klen = usize::from(hdr & KEY_LEN_MASK);
+    if klen > page::MAX_CELL {
+        return Err(ReadRefused::Changed);
+    }
+    let start = at.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+    let end = start.checked_add(klen).ok_or(ReadRefused::OutOfFrame)?;
+    if end > page::PAGE_SIZE {
+        return Err(ReadRefused::Changed);
+    }
+    snap.read_bytes(start..end, key_buf)?;
+    snap.validate()?;
+    Ok((flags, klen, end))
+}
+
+enum InnerStep {
+    AtLeaf,
+    MoveRight(Option<u64>),
+    Child { child: u64, level: u8 },
+}
+
+/// Targeted-word optimistic routing on an inner page (or level-0 root) without copying 4 KiB.
+fn optimistic_inner_step(
+    snap: &ReadSnapshot<'_>,
+    key: &[u8],
+    cmp: Compare<'_>,
+) -> std::result::Result<InnerStep, ReadRefused> {
+    let hdr = snap_header(snap)?;
+    if hdr.kind != KIND_LEAF && hdr.kind != KIND_INNER {
+        return Err(ReadRefused::Changed);
+    }
+    let mut key_buf = [0u8; page::MAX_CELL];
+    if hdr.high_off != 0 {
+        let (_, hlen, _) = snap_key_at(snap, hdr.high_off, &mut key_buf)?;
+        let high = key_buf.get(..hlen).ok_or(ReadRefused::OutOfFrame)?;
+        if cmp(key, high) != Order::Less {
+            return Ok(InnerStep::MoveRight(hdr.right));
+        }
+    }
+    if hdr.level == 0 {
+        return Ok(InnerStep::AtLeaf);
+    }
+    if hdr.kind != KIND_INNER {
+        return Err(ReadRefused::Changed);
+    }
+    let (mut lo, mut hi) = (0usize, hdr.count);
+    while lo < hi {
+        let mid = lo
+            .checked_add(
+                hi.checked_sub(lo)
+                    .and_then(|d| d.checked_div(2))
+                    .ok_or(ReadRefused::OutOfFrame)?,
+            )
+            .ok_or(ReadRefused::OutOfFrame)?;
+        let cell_off = snap_slot_offset(snap, mid)?;
+        let (_, klen, key_end) = snap_key_at(snap, cell_off, &mut key_buf)?;
+        let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
+        match cmp(cell_key, key) {
+            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+            Order::Greater => hi = mid,
+            Order::Equal => {
+                let child = snap_u64(snap, key_end)?;
+                return Ok(InnerStep::Child {
+                    child,
+                    level: hdr.level,
+                });
+            }
+        }
+    }
+    let child = if lo == 0 {
+        hdr.first
+    } else {
+        let prev = lo.checked_sub(1).ok_or(ReadRefused::OutOfFrame)?;
+        let cell_off = snap_slot_offset(snap, prev)?;
+        let cell_hdr = snap_u16(snap, cell_off)?;
+        let klen = usize::from(cell_hdr & KEY_LEN_MASK);
+        let key_end = cell_off
+            .checked_add(2)
+            .and_then(|s| s.checked_add(klen))
+            .ok_or(ReadRefused::OutOfFrame)?;
+        snap_u64(snap, key_end)?
+    };
+    Ok(InnerStep::Child {
+        child,
+        level: hdr.level,
+    })
+}
+
+enum LeafProbe {
+    MoveRight(Option<u64>),
+    Absent,
+    Unversioned { flags: page::Flags, val_len: usize },
+    Versioned,
+}
+
+/// Targeted-word optimistic point lookup on a B-link leaf without copying 4 KiB.
+fn optimistic_leaf_lookup(
+    snap: &ReadSnapshot<'_>,
+    key: &[u8],
+    cmp: Compare<'_>,
+    val_buf: &mut [u8; page::MAX_CELL],
+) -> std::result::Result<LeafProbe, ReadRefused> {
+    let hdr = snap_header(snap)?;
+    if hdr.kind != KIND_LEAF || hdr.level != 0 {
+        return Err(ReadRefused::Changed);
+    }
+    let mut key_buf = [0u8; page::MAX_CELL];
+    if hdr.high_off != 0 {
+        let (_, hlen, _) = snap_key_at(snap, hdr.high_off, &mut key_buf)?;
+        let high = key_buf.get(..hlen).ok_or(ReadRefused::OutOfFrame)?;
+        if cmp(key, high) != Order::Less {
+            return Ok(LeafProbe::MoveRight(hdr.right));
+        }
+    }
+    let (mut lo, mut hi) = (0usize, hdr.count);
+    while lo < hi {
+        let mid = lo
+            .checked_add(
+                hi.checked_sub(lo)
+                    .and_then(|d| d.checked_div(2))
+                    .ok_or(ReadRefused::OutOfFrame)?,
+            )
+            .ok_or(ReadRefused::OutOfFrame)?;
+        let cell_off = snap_slot_offset(snap, mid)?;
+        let (flags, klen, key_end) = snap_key_at(snap, cell_off, &mut key_buf)?;
+        let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
+        match cmp(cell_key, key) {
+            Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
+            Order::Greater => hi = mid,
+            Order::Equal => {
+                if flags.versioned {
+                    return Ok(LeafProbe::Versioned);
+                }
+                let vlen = usize::from(snap_u16(snap, key_end)?);
+                if vlen > page::MAX_CELL {
+                    return Err(ReadRefused::Changed);
+                }
+                let vstart = key_end.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
+                let vend = vstart.checked_add(vlen).ok_or(ReadRefused::OutOfFrame)?;
+                if vend > page::PAGE_SIZE {
+                    return Err(ReadRefused::Changed);
+                }
+                snap.read_bytes(vstart..vend, val_buf)?;
+                return Ok(LeafProbe::Unversioned {
+                    flags,
+                    val_len: vlen,
+                });
+            }
+        }
+    }
+    Ok(LeafProbe::Absent)
+}
+
+fn leaf_has_versioned(p: &[u8]) -> Result<bool> {
+    for i in 0..page::count(p)? {
+        if page::flags(p, i)?.versioned {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn too_tall() -> LimboError {
@@ -144,27 +468,56 @@ impl Tree {
 
     /// The leaf whose keys may include `key`, and the inner pages passed on the way down, one a
     /// level from the leaf's parent up (where a split's separator goes: the parent may have split
-    /// since, which moving right from it mends).
-    fn descend(&self, pool: &Pool, d: &mut Descender, key: &[u8]) -> Result<(u64, Vec<u64>)> {
+    /// since, which moving right from it mends). Uses cached inner copies or lock-free targeted
+    /// seqlock routing with zero heap allocations before falling back to a latched read.
+    fn descend(&self, pool: &Pool, d: &mut Descender, key: &[u8]) -> Result<(u64, Path)> {
         let cmp = self.compare();
         let mut page = self.root();
-        let mut path = Vec::new();
+        let mut path = Path::new();
         for _ in 0..MAX_LEVELS {
             let mut moves = 0u64;
-            let image = loop {
-                let image = d.image(pool, page)?;
-                if !page::beyond(image, key, cmp)? {
-                    break d.image(pool, page)?;
+            let next_child = loop {
+                if let Some(image) = d.cached(pool, page)? {
+                    if page::beyond(image, key, cmp)? {
+                        page = step_right(pool, &mut moves, page, page::right(image)?)?;
+                        continue;
+                    }
+                    let level = page::level(image)?;
+                    if level == 0 {
+                        path.reverse();
+                        return Ok((page, path));
+                    }
+                    break (page::route(image, key, cmp)?, level);
                 }
-                page = step_right(pool, &mut moves, page, page::right(image)?)?;
+                if let Some((step, _)) =
+                    pool.try_read_optimistic(page, |snap| optimistic_inner_step(snap, key, cmp))?
+                {
+                    match step {
+                        InnerStep::MoveRight(next) => {
+                            page = step_right(pool, &mut moves, page, next)?;
+                            continue;
+                        }
+                        InnerStep::AtLeaf => {
+                            path.reverse();
+                            return Ok((page, path));
+                        }
+                        InnerStep::Child { child, level } => break (child, level),
+                    }
+                }
+                let image = d.image(pool, page)?;
+                if page::beyond(image, key, cmp)? {
+                    page = step_right(pool, &mut moves, page, page::right(image)?)?;
+                    continue;
+                }
+                let level = page::level(image)?;
+                if level == 0 {
+                    path.reverse();
+                    return Ok((page, path));
+                }
+                break (page::route(image, key, cmp)?, level);
             };
-            let level = page::level(image)?;
-            if level == 0 {
-                path.reverse();
-                return Ok((page, path));
-            }
-            let child = page::route(image, key, cmp)?;
-            path.push(page);
+            let (child, level) = next_child;
+            path.push(page)?;
             if level == 1 {
                 path.reverse();
                 return Ok((child, path));
@@ -184,7 +537,9 @@ impl Tree {
         }
     }
 
-    /// `f` on `key`'s cell (None: no cell), under its leaf's shared latch.
+    /// `f` on `key`'s cell (None: no cell): tries lock-free targeted-word seqlock lookup on the
+    /// leaf first (0 `RwLock`, 0 heap allocations for absent/unversioned cells) and falls back to
+    /// the leaf's shared latch on miss, concurrent write, or versioned cell.
     pub fn read_with<R>(
         &self,
         pool: &Pool,
@@ -195,7 +550,26 @@ impl Tree {
         let cmp = self.compare();
         let (mut leaf, _) = self.descend(pool, d, key)?;
         let mut moves = 0u64;
+        let mut val_buf = [0u8; page::MAX_CELL];
         loop {
+            if let Some((probe, _)) = pool.try_read_optimistic(leaf, |snap| {
+                optimistic_leaf_lookup(snap, key, cmp, &mut val_buf)
+            })? {
+                match probe {
+                    LeafProbe::MoveRight(next) => {
+                        leaf = step_right(pool, &mut moves, leaf, next)?;
+                        continue;
+                    }
+                    LeafProbe::Absent => return f(None),
+                    LeafProbe::Unversioned { flags, val_len } => {
+                        let value = val_buf.get(..val_len).ok_or_else(|| {
+                            LimboError::Corrupt("versioned page: cell value past scratch".into())
+                        })?;
+                        return f(Some(Cell { flags, value }));
+                    }
+                    LeafProbe::Versioned => {}
+                }
+            }
             let r = pool.read(leaf)?;
             if page::beyond(&r, key, cmp)? {
                 leaf = step_right(pool, &mut moves, leaf, page::right(&r)?)?;
@@ -287,7 +661,7 @@ impl Tree {
             self.pause_after_root_split();
         }
         if let (Some(split), false) = (split, grew) {
-            self.post(pool, d, split, &path)?;
+            self.post(pool, d, split, path.as_slice())?;
         }
         Ok(out)
     }
@@ -465,8 +839,9 @@ impl Tree {
         })
     }
 
-    /// `f` on each key and cell from `from` on (from the least key with none), in order, each
-    /// leaf's under its shared latch, until `f` says stop (false).
+    /// `f` on each key and cell from `from` on (from the least key with none), in order, reading
+    /// unversioned resident leaves optimistically under the seqlock and falling back to each
+    /// leaf's shared latch otherwise, until `f` says stop (false).
     pub fn scan_with(
         &self,
         pool: &Pool,
@@ -480,7 +855,34 @@ impl Tree {
             None => self.leftmost(pool, d)?,
         };
         let mut moves = 0u64;
+        let mut page_buf = [0u8; page::PAGE_SIZE];
         loop {
+            if pool
+                .try_read_page_optimistic(leaf, &mut page_buf)?
+                .is_some()
+                && !leaf_has_versioned(&page_buf)?
+            {
+                for i in 0..page::count(&page_buf)? {
+                    let k = page::key(&page_buf, i)?;
+                    if from.is_some_and(|f| cmp(k, f) == Order::Less) {
+                        continue;
+                    }
+                    let cell = Cell {
+                        flags: page::flags(&page_buf, i)?,
+                        value: page::value(&page_buf, i)?,
+                    };
+                    if !f(k, cell)? {
+                        return Ok(());
+                    }
+                }
+                match page::right(&page_buf)? {
+                    Some(next) => {
+                        leaf = step_right(pool, &mut moves, leaf, Some(next))?;
+                        continue;
+                    }
+                    None => return Ok(()),
+                }
+            }
             let r = pool.read(leaf)?;
             for i in 0..page::count(&r)? {
                 let k = page::key(&r, i)?;
@@ -610,8 +1012,9 @@ impl Tree {
     }
 
     /// `f` on the leaf from `start` (whose lower bound is `low`) that holds the keys on either
-    /// side of `before`'s point, under its shared latch: moving right past splits made since
-    /// `start` was found.
+    /// side of `before`'s point: reads unversioned resident leaves optimistically under the
+    /// seqlock and falls back to the leaf's shared latch otherwise, moving right past splits made
+    /// since `start` was found.
     pub fn read_leaf<R>(
         &self,
         pool: &Pool,
@@ -621,7 +1024,28 @@ impl Tree {
         f: impl FnOnce(Leaf<'_>) -> Result<R>,
     ) -> Result<R> {
         let (mut leaf, mut low, mut moves) = (start, low, 0u64);
+        let mut page_buf = [0u8; page::PAGE_SIZE];
         loop {
+            if let Some(version) = pool.try_read_page_optimistic(leaf, &mut page_buf)? {
+                if let Some(high) = page::high(&page_buf)? {
+                    if before(high)? {
+                        let next = page::right(&page_buf)?;
+                        low = Some(high.to_vec());
+                        leaf = step_right(pool, &mut moves, leaf, next)?;
+                        continue;
+                    }
+                }
+                if !leaf_has_versioned(&page_buf)? {
+                    let split = cells_before(&page_buf, before)?;
+                    return f(Leaf {
+                        no: leaf,
+                        version,
+                        low: low.as_deref(),
+                        split,
+                        page: &page_buf,
+                    });
+                }
+            }
             let r = pool.read(leaf)?;
             if let Some(high) = page::high(&r)? {
                 if before(high)? {

@@ -4,6 +4,10 @@
 //! page with `LimboError::MemoryBudget` once every frame is pinned (S1.4.3).
 
 use amphora_engine::storage::machine_profile::{DurabilityKind, MachineProfile};
+use amphora_engine::storage::versioned::blink::{Descender, Tree};
+use amphora_engine::storage::versioned::disk::{Disk, File, Simulated};
+use amphora_engine::storage::versioned::page::{self, PAGE_SIZE};
+use amphora_engine::storage::versioned::pool::Pool;
 use amphora_engine::storage::versioned::seqlock_pool::{
     FrameId, OptimisticFrame, OutOfFrame, PageId, Pinned, ReadRefused, SlabPool, WriteLatch,
     PAGE_WORDS,
@@ -11,8 +15,8 @@ use amphora_engine::storage::versioned::seqlock_pool::{
 use amphora_engine::LimboError;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Barrier};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Barrier};
 use std::time::Duration;
 
 /// Counts the allocations made on a thread while it has counting on.
@@ -702,4 +706,579 @@ fn s1_4_3_d_an_idle_pool_makes_no_frames_and_grows_by_slab_sized_segments() {
         panic!("a budget under one frame was taken");
     };
     assert_eq!((full.asked, full.held, full.limit), (FRAME, 0, FRAME - 1));
+}
+
+/// Phase 1 Item 1.4 (`AC-T1.3.1`): a `SlabPool::fix` blocked in `fill` never stalls concurrent
+/// `fix` hits on other resident pages or concurrent `fix` misses on unrelated pages; a concurrent
+/// `fix` for the same loading page wakes event-driven once `fill` finishes without running its own
+/// `fill`, and retries cleanly if the first `fill` returns an error.
+#[test]
+fn s1_4_4_a_loading_fill_never_blocks_other_pages_and_deduplicates_same_page() {
+    let pool = Arc::new(pool_of(8));
+    let loads_1 = Cell::new(0);
+    let _p1 = pool.fix(page(1), loader(1, &loads_1)).unwrap();
+    drop(_p1);
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let pool_a = Arc::clone(&pool);
+    let loader_a = std::thread::spawn(move || {
+        pool_a
+            .fix(page(2), |latch| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                latch.write_words(0, &image(2, 0)).unwrap();
+                Ok(())
+            })
+            .map(|p| (p.frame_id(), pinned_page(&p)))
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("page 2 loader did not enter fill");
+
+    // While page 2 is loading, checking residency and hitting resident page 1 must complete
+    // without waiting on page 2's fill.
+    let (hit_tx, hit_rx) = mpsc::channel();
+    let pool_hit = Arc::clone(&pool);
+    let hit_thread = std::thread::spawn(move || {
+        let p2_res = pool_hit.resident(page(2));
+        let res_count = pool_hit.stats().resident_pages;
+        let called = AtomicU64::new(0);
+        let res = pool_hit
+            .fix(page(1), |_| {
+                called.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+            .map(|p| {
+                (
+                    p2_res,
+                    res_count,
+                    pinned_page(&p),
+                    called.load(Ordering::Relaxed),
+                )
+            });
+        let _ = hit_tx.send(res);
+    });
+    let hit = hit_rx.recv_timeout(Duration::from_secs(5));
+    if hit.is_err() {
+        let _ = release_tx.send(());
+        let _ = loader_a.join();
+        let _ = hit_thread.join();
+        panic!("concurrent fix hit on page 1 blocked behind page 2's fill");
+    }
+    let (p2_res, res_count, p1_words, p1_called) = hit.unwrap().unwrap();
+    hit_thread.join().unwrap();
+    assert_eq!(p2_res, None);
+    assert_eq!(res_count, 1);
+    assert_eq!(p1_called, 0, "hit on page 1 ran fill");
+    assert_eq!(p1_words, image(1, 0));
+
+    // A miss on unrelated page 3 must also complete without waiting on page 2's fill.
+    let (miss_tx, miss_rx) = mpsc::channel();
+    let pool_miss = Arc::clone(&pool);
+    let miss_thread = std::thread::spawn(move || {
+        let res = pool_miss
+            .fix(page(3), |latch| {
+                latch.write_words(0, &image(3, 0)).unwrap();
+                Ok(())
+            })
+            .map(|p| pinned_page(&p));
+        let _ = miss_tx.send(res);
+    });
+    let miss = miss_rx.recv_timeout(Duration::from_secs(5));
+    if miss.is_err() {
+        let _ = release_tx.send(());
+        let _ = loader_a.join();
+        let _ = miss_thread.join();
+        panic!("concurrent fix miss on page 3 blocked behind page 2's fill");
+    }
+    let p3_words = miss.unwrap().unwrap();
+    miss_thread.join().unwrap();
+    assert_eq!(p3_words, image(3, 0));
+
+    // A concurrent fix for the same loading page 2 must wait and reuse loader_a's frame.
+    let dup_fills = Arc::new(AtomicU64::new(0));
+    let dup_fills_b = Arc::clone(&dup_fills);
+    let pool_b = Arc::clone(&pool);
+    let (b_started_tx, b_started_rx) = mpsc::channel();
+    let loader_b = std::thread::spawn(move || {
+        let _ = b_started_tx.send(());
+        pool_b
+            .fix(page(2), |latch| {
+                dup_fills_b.fetch_add(1, Ordering::AcqRel);
+                latch.write_words(0, &image(2, 99)).unwrap();
+                Ok(())
+            })
+            .map(|p| (p.frame_id(), pinned_page(&p)))
+    });
+    b_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("waiter B did not start");
+
+    release_tx.send(()).unwrap();
+    let (frame_a, words_a) = loader_a.join().unwrap().unwrap();
+    let (frame_b, words_b) = loader_b.join().unwrap().unwrap();
+    assert_eq!(frame_a, frame_b);
+    assert_eq!(words_a, image(2, 0));
+    assert_eq!(words_b, image(2, 0));
+    assert_eq!(dup_fills.load(Ordering::Acquire), 0);
+
+    // Failed fill must wake waiters cleanly so the next waiter loads the page.
+    let (fail_entered_tx, fail_entered_rx) = mpsc::channel();
+    let (fail_release_tx, fail_release_rx) = mpsc::channel::<()>();
+    let pool_c = Arc::clone(&pool);
+    let loader_c = std::thread::spawn(move || {
+        pool_c
+            .fix(page(4), |_| {
+                let _ = fail_entered_tx.send(());
+                let _ = fail_release_rx.recv();
+                Err(LimboError::InternalError("injected read error".into()))
+            })
+            .map(|p| p.frame_id())
+    });
+    fail_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("page 4 failing loader did not enter fill");
+
+    let pool_d = Arc::clone(&pool);
+    let loader_d = std::thread::spawn(move || {
+        pool_d
+            .fix(page(4), |latch| {
+                latch.write_words(0, &image(4, 0)).unwrap();
+                Ok(())
+            })
+            .map(|p| pinned_page(&p))
+    });
+    fail_release_tx.send(()).unwrap();
+    assert!(matches!(
+        loader_c.join().unwrap(),
+        Err(LimboError::InternalError(_))
+    ));
+    assert_eq!(loader_d.join().unwrap().unwrap(), image(4, 0));
+    assert!(pool.resident(page(4)).is_some());
+}
+
+fn fill_pool_page(page_no: u64, buf: &mut [u8]) {
+    for (j, b) in buf.iter_mut().enumerate() {
+        *b = (page_no as u8) ^ (j as u8) ^ 0x5A;
+    }
+}
+
+fn pool_page_matches(page_no: u64, buf: &[u8]) -> bool {
+    buf.len() == PAGE_SIZE
+        && buf
+            .iter()
+            .enumerate()
+            .all(|(j, b)| *b == ((page_no as u8) ^ (j as u8) ^ 0x5A))
+}
+
+fn seeded_disk(pages: u64) -> Arc<dyn Disk> {
+    let sim = Arc::new(Simulated::new(3, 1).unwrap());
+    let mut buf = vec![0u8; PAGE_SIZE];
+    for p in 1..=pages {
+        fill_pool_page(p, &mut buf);
+        sim.write_at(File::Data, p * (PAGE_SIZE as u64), &buf)
+            .unwrap();
+    }
+    sim
+}
+
+/// Phase 1 Item 1.4 (`AC-T1.3.1`): a backed `Pool` under CAR eviction keeps twice-used hot pages
+/// resident across a one-pass cold scan 20x the pool's capacity (plain CLOCK evicts them all).
+#[test]
+fn s1_4_4_b_pool_car_eviction_keeps_hot_working_set_across_cold_scan() {
+    const FRAMES: usize = 32;
+    const HOT: u64 = 8;
+    const TOTAL_PAGES: u64 = 1_000;
+    let pool = Pool::backed(FRAMES, seeded_disk(TOTAL_PAGES), TOTAL_PAGES).unwrap();
+    pool.set_read_ahead(false);
+
+    // Touch hot pages twice: first loads into T1, second marks referenced for T2 promotion.
+    for _ in 0..2 {
+        for p in 1..=HOT {
+            let r = pool.read(p).unwrap();
+            assert!(pool_page_matches(p, &r), "hot page {p}");
+        }
+    }
+    assert_eq!(pool.counts().misses, HOT);
+
+    // One-pass cold scan of 20x pool capacity.
+    for p in 100..100 + 20 * (FRAMES as u64) {
+        let r = pool.read(p).unwrap();
+        assert!(pool_page_matches(p, &r), "cold page {p}");
+    }
+    let misses_after_scan = pool.counts().misses;
+
+    // Every hot page must still be resident with zero additional misses.
+    for p in 1..=HOT {
+        let r = pool.read(p).unwrap();
+        assert!(pool_page_matches(p, &r), "hot page {p} after scan");
+    }
+    assert_eq!(
+        pool.counts().misses,
+        misses_after_scan,
+        "CAR must keep all {HOT} hot pages resident across a 20x cold scan"
+    );
+}
+
+fn blink_cmp() -> amphora_engine::storage::versioned::blink::Comparator {
+    Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+}
+
+/// Phase 1 Item 1.4 (`AC-T1.3.1`): steady-state optimistic B-link point lookups (`Tree::read_with`)
+/// on a multi-level resident tree perform 0 heap allocations per lookup (both with a warmed
+/// `Descender` and with a fresh `Descender::new()`).
+#[test]
+fn s1_4_4_c_optimistic_blink_point_lookup_does_zero_heap_allocations() {
+    let pool = Pool::new(4_000);
+    let tree = Tree::create(&pool, blink_cmp()).unwrap();
+    let mut d = Descender::new();
+    const KEYS: u64 = 10_000;
+    const VAL_LEN: usize = 120;
+    for k in 0..KEYS {
+        let kb = k.to_be_bytes();
+        let vb = [(k & 0xff) as u8; VAL_LEN];
+        tree.put(&pool, &mut d, &kb, &vb).unwrap();
+    }
+    let root_level = page::level(&pool.read(tree.root()).unwrap()).unwrap();
+    assert!(
+        root_level >= 2,
+        "expected a multi-level B-link tree (level >= 2), got level {root_level}"
+    );
+
+    // Warm up Descender, then run 2,000 point lookups (present + absent) at 0 heap allocations.
+    let mut hits = 0u64;
+    let mut misses = 0u64;
+    let warmed_allocs = allocations_in(|| {
+        for i in 0..2_000u64 {
+            let k = if i % 2 == 0 {
+                (i.wrapping_mul(37) % KEYS).to_be_bytes()
+            } else {
+                (KEYS + i).to_be_bytes()
+            };
+            let matched = tree
+                .read_with(&pool, &mut d, &k, |cell| match cell {
+                    Some(c) => {
+                        let expected_byte = (u64::from_be_bytes(k) & 0xff) as u8;
+                        Ok(c.value.len() == VAL_LEN && c.value.iter().all(|&b| b == expected_byte))
+                    }
+                    None => Ok(false),
+                })
+                .unwrap();
+            if i % 2 == 0 {
+                assert!(matched, "missing present key {i}");
+                hits += 1;
+            } else {
+                assert!(!matched, "found absent key {i}");
+                misses += 1;
+            }
+        }
+    });
+    assert_eq!((hits, misses), (1_000, 1_000));
+    assert_eq!(
+        warmed_allocs, 0,
+        "optimistic B-link point lookup must allocate 0 bytes in steady state"
+    );
+
+    // Even with a fresh Descender (no cached inner-page copies), optimistic targeted descent
+    // performs 0 heap allocations on resident pages.
+    let mut fresh = Descender::new();
+    let fresh_allocs = allocations_in(|| {
+        for i in 0..500u64 {
+            let k = (i.wrapping_mul(19) % KEYS).to_be_bytes();
+            let ok = tree
+                .read_with(&pool, &mut fresh, &k, |cell| {
+                    let c = cell.expect("present key");
+                    let expected_byte = (u64::from_be_bytes(k) & 0xff) as u8;
+                    Ok(c.value.len() == VAL_LEN && c.value.iter().all(|&b| b == expected_byte))
+                })
+                .unwrap();
+            assert!(ok);
+        }
+    });
+    assert_eq!(
+        fresh_allocs, 0,
+        "optimistic B-link point lookup with fresh Descender must allocate 0 bytes on resident pages"
+    );
+
+    // Direct Pool optimistic read contract: Ok(Some) when unlatched, Ok(None) while write-latched,
+    // Ok(Some) with updated bytes and version + 1 once the write drops.
+    let p = pool.allocate().unwrap();
+    {
+        let mut w = pool.write(p).unwrap();
+        w[0..8].copy_from_slice(&0x1234_5678_9ABC_DEF0u64.to_le_bytes());
+    }
+    let mut head_bytes = [0u8; 8];
+    let (_, v_before) = pool
+        .try_read_optimistic(p, |snap| snap.read_bytes(0..8, &mut head_bytes))
+        .unwrap()
+        .expect("resident unlatched page must succeed optimistically");
+    assert_eq!(u64::from_le_bytes(head_bytes), 0x1234_5678_9ABC_DEF0);
+
+    {
+        let mut w = pool.write(p).unwrap();
+        assert!(
+            pool.try_read_optimistic(p, |snap| snap.read_bytes(0..8, &mut head_bytes))
+                .unwrap()
+                .is_none(),
+            "optimistic read must return Ok(None) while page is exclusively latched"
+        );
+        w[0..8].copy_from_slice(&0xCAFE_BABE_DEAD_BEEFu64.to_le_bytes());
+    }
+    let mut full = [0u8; PAGE_SIZE];
+    let v_after = pool
+        .try_read_page_optimistic(p, &mut full)
+        .unwrap()
+        .expect("page must be readable optimistically after write drops");
+    assert_eq!(v_after, v_before + 1);
+    assert_eq!(&full[0..8], &0xCAFE_BABE_DEAD_BEEFu64.to_le_bytes());
+}
+
+fn encode_crc_value(key: u64, gen: u64) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    out[0..8].copy_from_slice(&key.to_le_bytes());
+    out[8..16].copy_from_slice(&gen.to_le_bytes());
+    let mut payload_bytes = [0u8; 20];
+    for (idx, chunk) in payload_bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let word =
+            (key.wrapping_mul(0x9E37_79B9) ^ gen.wrapping_mul(0x517C_C1B7) ^ (idx as u64)) as u32;
+        *chunk = word.to_le_bytes();
+    }
+    out[20..40].copy_from_slice(&payload_bytes);
+    let crc = crc32c::crc32c(&out[0..16]);
+    let crc = crc32c::crc32c_append(crc, &out[20..40]);
+    out[16..20].copy_from_slice(&crc.to_le_bytes());
+    out
+}
+
+fn verify_crc_value(key: u64, bytes: &[u8]) -> Option<u64> {
+    if bytes.len() != 40 {
+        return None;
+    }
+    let stored_key = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let stored_gen = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    if stored_key != key {
+        return None;
+    }
+    let expected = encode_crc_value(key, stored_gen);
+    if bytes == expected {
+        Some(stored_gen)
+    } else {
+        None
+    }
+}
+
+/// Phase 1 Item 1.4 (`AC-T1.3.1`, S1.4.1/S1.4.3): concurrent B-link writers triggering leaf/inner/
+/// root splits beside optimistic readers (both in-memory and on a small backed pool under heavy
+/// CAR eviction and spilling) observe 0 torn reads and 0 lost updates.
+#[test]
+fn s1_4_4_d_concurrent_blink_splits_eviction_and_optimistic_readers_zero_torn_reads() {
+    // Part 1: in-memory Pool with heavy concurrent inserts, overwrites, and splits.
+    {
+        const WRITERS: u64 = 12;
+        const KEYS_PER_WRITER: u64 = 400;
+        const TOTAL_KEYS: usize = (WRITERS * KEYS_PER_WRITER) as usize;
+        const READERS: u64 = 12;
+
+        let pool = Arc::new(Pool::new(8_000));
+        let tree = Arc::new(Tree::create(&pool, blink_cmp()).unwrap());
+        let committed: Vec<AtomicU64> = (0..TOTAL_KEYS).map(|_| AtomicU64::new(0)).collect();
+        let remaining_writers = AtomicU64::new(WRITERS);
+        let done = AtomicBool::new(false);
+        let torn = AtomicU64::new(0);
+        let lost = AtomicU64::new(0);
+        let reads = AtomicU64::new(0);
+        let start = Barrier::new((WRITERS + READERS) as usize);
+
+        std::thread::scope(|s| {
+            for w in 0..WRITERS {
+                let (pool, tree, committed, remaining_writers, done, start) =
+                    (&pool, &tree, &committed, &remaining_writers, &done, &start);
+                s.spawn(move || {
+                    let mut d = Descender::new();
+                    start.wait();
+                    for round in 1..=3u64 {
+                        for i in 0..KEYS_PER_WRITER {
+                            let k = i * WRITERS + w;
+                            let val = encode_crc_value(k, round);
+                            tree.put(pool, &mut d, &k.to_be_bytes(), &val).unwrap();
+                            committed[k as usize].store(round, Ordering::Release);
+                        }
+                    }
+                    if remaining_writers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        done.store(true, Ordering::Release);
+                    }
+                });
+            }
+            for r in 0..READERS {
+                let (pool, tree, committed, done, torn, lost, reads, start) = (
+                    &pool, &tree, &committed, &done, &torn, &lost, &reads, &start,
+                );
+                s.spawn(move || {
+                    let mut d = Descender::new();
+                    let mut rng = Rng(0xB1_1A00 + r);
+                    start.wait();
+                    let mut iter = 0u64;
+                    while iter < 4_000 || !done.load(Ordering::Acquire) {
+                        if iter.is_multiple_of(512) {
+                            d = Descender::new();
+                        }
+                        let k = rng.below(TOTAL_KEYS as u64);
+                        let floor = committed[k as usize].load(Ordering::Acquire);
+                        let res = tree
+                            .read_with(pool, &mut d, &k.to_be_bytes(), |cell| match cell {
+                                Some(c) => Ok(Some(verify_crc_value(k, c.value))),
+                                None => Ok(None),
+                            })
+                            .unwrap();
+                        match res {
+                            Some(Some(gen)) => {
+                                if gen < floor {
+                                    lost.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Some(None) => {
+                                torn.fetch_add(1, Ordering::Relaxed);
+                            }
+                            None => {
+                                if floor > 0 {
+                                    lost.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        iter += 1;
+                    }
+                });
+            }
+        });
+
+        assert_eq!(torn.load(Ordering::Relaxed), 0, "in-memory torn reads");
+        assert_eq!(lost.load(Ordering::Relaxed), 0, "in-memory lost updates");
+        assert!(reads.load(Ordering::Relaxed) >= READERS * 4_000);
+        let mut d = Descender::new();
+        for k in 0..TOTAL_KEYS as u64 {
+            let val = tree.get(&pool, &mut d, &k.to_be_bytes()).unwrap().unwrap();
+            assert_eq!(verify_crc_value(k, &val), Some(3), "final key {k}");
+        }
+        let all = tree.scan(&pool, &mut d, None, usize::MAX).unwrap();
+        assert_eq!(all.len(), TOTAL_KEYS);
+        assert!(all.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    // Part 2: backed Pool with tight frame cap forcing heavy CAR eviction, spills, and B-link
+    // splits beside concurrent optimistic readers.
+    {
+        const FRAMES: usize = 24;
+        const WRITERS: u64 = 6;
+        const KEYS_PER_WRITER: u64 = 350;
+        const TOTAL_KEYS: usize = (WRITERS * KEYS_PER_WRITER) as usize;
+        const READERS: u64 = 6;
+
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(7, 1).unwrap());
+        let pool = Arc::new(Pool::backed(FRAMES, disk, 0).unwrap());
+        let tree = Arc::new(Tree::create(&pool, blink_cmp()).unwrap());
+        let committed: Vec<AtomicU64> = (0..TOTAL_KEYS).map(|_| AtomicU64::new(0)).collect();
+        let remaining_writers = AtomicU64::new(WRITERS);
+        let done = AtomicBool::new(false);
+        let torn = AtomicU64::new(0);
+        let lost = AtomicU64::new(0);
+        let reads = AtomicU64::new(0);
+        let start = Barrier::new((WRITERS + READERS) as usize);
+
+        std::thread::scope(|s| {
+            for w in 0..WRITERS {
+                let (pool, tree, committed, remaining_writers, done, start) =
+                    (&pool, &tree, &committed, &remaining_writers, &done, &start);
+                s.spawn(move || {
+                    let mut d = Descender::new();
+                    start.wait();
+                    for round in 1..=2u64 {
+                        for i in 0..KEYS_PER_WRITER {
+                            let k = i * WRITERS + w;
+                            let val = encode_crc_value(k, round);
+                            loop {
+                                match tree.put(pool, &mut d, &k.to_be_bytes(), &val) {
+                                    Ok(_) => break,
+                                    Err(LimboError::MemoryBudget(_)) => std::thread::yield_now(),
+                                    Err(err) => panic!("backed put key {k}: {err}"),
+                                }
+                            }
+                            committed[k as usize].store(round, Ordering::Release);
+                        }
+                    }
+                    if remaining_writers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        done.store(true, Ordering::Release);
+                    }
+                });
+            }
+            for r in 0..READERS {
+                let (pool, tree, committed, done, torn, lost, reads, start) = (
+                    &pool, &tree, &committed, &done, &torn, &lost, &reads, &start,
+                );
+                s.spawn(move || {
+                    let mut d = Descender::new();
+                    let mut rng = Rng(0xC0_FFEE + r);
+                    start.wait();
+                    let mut iter = 0u64;
+                    while iter < 2_000 || !done.load(Ordering::Acquire) {
+                        let k = rng.below(TOTAL_KEYS as u64);
+                        let floor = committed[k as usize].load(Ordering::Acquire);
+                        let res =
+                            match tree.read_with(
+                                pool,
+                                &mut d,
+                                &k.to_be_bytes(),
+                                |cell| match cell {
+                                    Some(c) => Ok(Some(verify_crc_value(k, c.value))),
+                                    None => Ok(None),
+                                },
+                            ) {
+                                Ok(res) => res,
+                                Err(LimboError::MemoryBudget(_)) => {
+                                    std::thread::yield_now();
+                                    continue;
+                                }
+                                Err(err) => panic!("backed read key {k}: {err}"),
+                            };
+                        match res {
+                            Some(Some(gen)) => {
+                                if gen < floor {
+                                    lost.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Some(None) => {
+                                torn.fetch_add(1, Ordering::Relaxed);
+                            }
+                            None => {
+                                if floor > 0 {
+                                    lost.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        iter += 1;
+                    }
+                });
+            }
+        });
+
+        assert_eq!(torn.load(Ordering::Relaxed), 0, "backed torn reads");
+        assert_eq!(lost.load(Ordering::Relaxed), 0, "backed lost updates");
+        assert!(reads.load(Ordering::Relaxed) >= READERS * 2_000);
+        let counts = pool.counts();
+        assert!(
+            counts.evictions > 0 && counts.spilled > 0 && counts.misses > 0,
+            "expected eviction pressure on backed pool: {counts:?}"
+        );
+        let mut d = Descender::new();
+        for k in 0..TOTAL_KEYS as u64 {
+            let val = tree.get(&pool, &mut d, &k.to_be_bytes()).unwrap().unwrap();
+            assert_eq!(verify_crc_value(k, &val), Some(2), "backed final key {k}");
+        }
+        let all = tree.scan(&pool, &mut d, None, usize::MAX).unwrap();
+        assert_eq!(all.len(), TOTAL_KEYS);
+        assert!(all.windows(2).all(|w| w[0].0 < w[1].0));
+    }
 }
