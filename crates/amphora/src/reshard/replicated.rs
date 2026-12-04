@@ -267,9 +267,43 @@ impl StateMachine for DirectoryMachine {
         };
         let bytes = postcard::to_allocvec(&kept)
             .map_err(|_| Fatal("the directory's image doesn't encode to be kept"))?;
+        if bytes.len() > image_room()? {
+            return Err(Fatal("a kept directory image larger than a snapshot"));
+        }
         // Durable before the machine takes it, as `install` must be (I8).
         replace(&self.kept, &bytes).map_err(|_| Fatal("the directory's image couldn't be kept"))?;
         self.directory = kept.directory;
+        self.applied = at;
+        self.start = at;
+        self.configuration = configuration.clone();
+        Ok(())
+    }
+
+    fn install_configuration(&mut self, at: Point, configuration: &ConfState) -> Result<(), Fatal> {
+        if at.index < self.applied.index
+            || (at.index == self.applied.index && at.term < self.applied.term)
+        {
+            return Err(Fatal(
+                "a configuration install cannot rewind past what was applied",
+            ));
+        }
+        let kept = Kept {
+            index: at.index,
+            term: at.term,
+            voters: configuration.voters.clone(),
+            learners: configuration.learners.clone(),
+            voters_outgoing: configuration.voters_outgoing.clone(),
+            learners_next: configuration.learners_next.clone(),
+            auto_leave: configuration.auto_leave,
+            directory: self.directory.clone(),
+        };
+        let bytes = postcard::to_allocvec(&kept)
+            .map_err(|_| Fatal("the directory's image doesn't encode to be kept"))?;
+        if bytes.len() > image_room()? {
+            return Err(Fatal("a kept directory image larger than a snapshot"));
+        }
+        replace(&self.kept, &bytes)
+            .map_err(|_| Fatal("the directory's configuration couldn't be kept"))?;
         self.applied = at;
         self.start = at;
         self.configuration = configuration.clone();
@@ -578,5 +612,113 @@ mod tests {
         let whole = std::fs::read(&kept).unwrap();
         std::fs::write(&kept, &whole[..whole.len() / 2]).unwrap();
         assert!(DirectoryMachine::open(NodeId(9), ConfState::default(), kept).is_err());
+    }
+
+    #[test]
+    fn install_configuration_persists_directory_across_reopen_and_rejects_rewinds() {
+        let mut log = Log::new(1);
+        let begin = log.members[0]
+            .directory()
+            .propose(&Proposal::Split {
+                group: GroupId(0),
+                at: 1 << 63,
+            })
+            .unwrap();
+        let op_id = match &begin {
+            Change::Begin { op, .. } => op.id,
+            other => panic!("expected Change::Begin, got {other:?}"),
+        };
+        assert!(log.commit(1, &begin).iter().all(Result::is_ok));
+        assert!(
+            log.commit(1, &Change::Cutover(op_id))
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert!(
+            log.commit(1, &Change::Flip(op_id))
+                .iter()
+                .all(Result::is_ok)
+        );
+        let kept_dir = log.members[0].directory().clone();
+        assert_eq!(kept_dir.spans().len(), 2);
+
+        let kept_path = log.dir.path().join("member-0");
+        let new_conf = ConfState {
+            voters: vec![1, 2, 4],
+            learners: vec![5],
+            ..ConfState::default()
+        };
+        let target = Point { index: 7, term: 3 };
+        log.members[0]
+            .install_configuration(target, &new_conf)
+            .unwrap();
+        assert_eq!(log.members[0].durable(), target);
+        assert_eq!(log.members[0].applied(), target);
+        assert_eq!(log.members[0].configuration(), &new_conf);
+        assert_eq!(log.members[0].directory(), &kept_dir);
+
+        // Index rewind and same-index term rewind are both rejected without corrupting kept file.
+        let stale_conf = ConfState {
+            voters: vec![9],
+            ..ConfState::default()
+        };
+        assert_eq!(
+            log.members[0].install_configuration(Point { index: 6, term: 9 }, &stale_conf),
+            Err(Fatal(
+                "a configuration install cannot rewind past what was applied"
+            ))
+        );
+        assert_eq!(
+            log.members[0].install_configuration(Point { index: 7, term: 2 }, &stale_conf),
+            Err(Fatal(
+                "a configuration install cannot rewind past what was applied"
+            ))
+        );
+        assert_eq!(log.members[0].durable(), target);
+        assert_eq!(log.members[0].configuration(), &new_conf);
+
+        let reopened = DirectoryMachine::open(NodeId(0), ConfState::default(), kept_path).unwrap();
+        assert_eq!(reopened.durable(), target);
+        assert_eq!(reopened.applied(), target);
+        assert_eq!(reopened.configuration(), &new_conf);
+        assert_eq!(reopened.directory(), &kept_dir);
+    }
+
+    #[test]
+    fn install_and_install_configuration_enforce_encoded_kept_image_room() {
+        use crate::memory::tests::{Fed, budget};
+        let dir = tempfile::tempdir().unwrap();
+        let kept_path = dir.path().join("kept");
+        let mut machine =
+            DirectoryMachine::open(NodeId(1), ConfState::default(), kept_path.clone()).unwrap();
+        let mut raw_image = Vec::new();
+        let (at, conf) = machine.image(&mut raw_image).unwrap();
+
+        // Give image_room just enough for raw `image`? Shrink below encoded Kept length!
+        // `image_room` = `limit - reserved` -> set limit = 1 MiB, reserved = 1 MiB - raw_image.len()
+        // so raw `image` passes `image.len() <= image_room()` while encoded `Kept` (with extra
+        // index/term/ConfState fields) exceeds `image_room()`.
+        let room = raw_image.len();
+        let fed = Fed::new(Some(1 << 20), Some((1 << 20) - room as u64));
+        let (_budget, _unset) = budget(&fed);
+
+        let big_conf = ConfState {
+            voters: vec![1, 2, 3, 4, 5],
+            learners: vec![6, 7],
+            ..ConfState::default()
+        };
+        let install_err = machine.install(&raw_image, Point { index: 2, term: 1 }, &big_conf);
+        assert_eq!(
+            install_err,
+            Err(Fatal("a kept directory image larger than a snapshot"))
+        );
+        let conf_err = machine.install_configuration(Point { index: 2, term: 1 }, &big_conf);
+        assert_eq!(
+            conf_err,
+            Err(Fatal("a kept directory image larger than a snapshot"))
+        );
+        assert_eq!(machine.applied(), at);
+        assert_eq!(machine.configuration(), &conf);
+        assert!(!kept_path.exists());
     }
 }

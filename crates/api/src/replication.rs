@@ -28,6 +28,60 @@ pub enum MemberChange {
     Demote(u64),
     /// A member removed. Nothing more is sent to it.
     Remove(u64),
+    /// A voter replaced atomically by an existing learner through a single joint configuration.
+    Replace { add: u64, remove: u64 },
+}
+
+/// Standalone, non-wire membership-safety policy passed when opening a replicated database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuorumPolicy {
+    /// Forbid single-step voter shrinks onto an even quorum of at least two voters (such as
+    /// `3 -> 2` or `5 -> 4`) unless a replacement voter is promoted in the same joint change.
+    pub forbid_even_quorum_shrink: bool,
+    /// Freeze automated voter eviction during suspected partitions and enforce the per-window
+    /// eviction rate budget (`hyper_durable::QuorumGuard`).
+    pub eviction_guard: bool,
+    /// Maximum voter evictions permitted per rate window when [`Self::eviction_guard`] is active.
+    pub max_evictions_per_window: u32,
+}
+
+impl Default for QuorumPolicy {
+    fn default() -> Self {
+        Self {
+            forbid_even_quorum_shrink: false,
+            eviction_guard: false,
+            max_evictions_per_window: 1,
+        }
+    }
+}
+
+impl QuorumPolicy {
+    /// Strict membership-safety policy: forbids even-quorum shrinks and enables `QuorumGuard`
+    /// with at most one voter eviction per rate window.
+    #[must_use]
+    pub const fn strict() -> Self {
+        Self {
+            forbid_even_quorum_shrink: true,
+            eviction_guard: true,
+            max_evictions_per_window: 1,
+        }
+    }
+}
+
+/// Standalone, non-wire telemetry reporting rapid Raft term/leader transitions observed by the
+/// replica actor (`hyper_raft::FlappingDetector`). Telemetry-only: never delays elections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlappingStatus {
+    /// Whether transitions in the current window reached the flapping threshold.
+    pub flapping: bool,
+    /// Distinct term/leader transitions inside the current detector window.
+    pub transitions_in_window: usize,
+    /// Cumulative term/leader transitions recorded since owner start.
+    pub total_transitions: u64,
+    /// Most recently observed Raft term.
+    pub last_term: u64,
+    /// Most recently observed leader (`0` if none).
+    pub last_leader: u64,
 }
 
 /// When a replicated database acknowledges a write (docs/design/replication.md, "Fast acknowledgement:

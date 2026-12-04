@@ -280,6 +280,7 @@ enum Writer {
         node_id: u64,
         config: api::replication::ReplicaConfig,
         durability: api::replication::Durability,
+        policy: api::replication::QuorumPolicy,
     },
 }
 struct Owner {
@@ -1728,6 +1729,7 @@ impl Database {
             &Path,
             &api::replication::ReplicaConfig,
             &api::replication::Durability,
+            api::replication::QuorumPolicy,
         )>,
         guards: Option<Guards>,
         create: impl FnOnce(&Path, Owned) -> Result<Self, Refusal>,
@@ -1763,10 +1765,12 @@ impl Database {
                             "a live owner must drain before restore",
                         ));
                     }
+                    let wire_replica = replica
+                        .map(|(log_path, config, durability, _)| (log_path, config, durability));
                     if let Writer::Client(backend) = &shared.writer {
-                        match remote::validate(&backend.client, replica, until) {
+                        match remote::validate(&backend.client, wire_replica, until) {
                             Ok(_) => {
-                                backend.configure(replica)?;
+                                backend.configure(wire_replica)?;
                                 return Ok(Self {
                                     shared,
                                     application: None,
@@ -1783,18 +1787,20 @@ impl Database {
                             ) => (),
                             Err(error) => return Err(error),
                         }
-                    } else if let Some((log_path, config, durability)) = replica {
+                    } else if let Some((log_path, config, durability, policy)) = replica {
                         match &shared.writer {
                             Writer::Replicated {
                                 log_path: existing,
                                 node_id: id,
                                 config: current,
                                 durability: acknowledged,
+                                policy: existing_policy,
                                 ..
                             } if existing == log_path
                                 && *id == config.node_id
                                 && current == config
-                                && acknowledged == durability => {}
+                                && acknowledged == durability
+                                && *existing_policy == policy => {}
                             _ => {
                                 return Err(api::invalid(
                                     "replica ownership",
@@ -1857,7 +1863,9 @@ impl Database {
                         "another process owns the destination",
                     ));
                 }
-                match remote::attach(&path, replica, descriptor, until) {
+                let wire_replica =
+                    replica.map(|(log_path, config, durability, _)| (log_path, config, durability));
+                match remote::attach(&path, wire_replica, descriptor, until) {
                     Ok(database) => {
                         owners.insert(
                             path,
@@ -1974,6 +1982,7 @@ impl Database {
             log_path,
             config,
             api::replication::Durability::Persisted,
+            api::replication::QuorumPolicy::default(),
             None,
             until,
         )
@@ -1993,6 +2002,7 @@ impl Database {
             log_path,
             config,
             api::replication::Durability::Persisted,
+            api::replication::QuorumPolicy::default(),
             Some(guards),
             until,
         )
@@ -2009,7 +2019,27 @@ impl Database {
         durability: api::replication::Durability,
         until: Instant,
     ) -> Result<Self, Refusal> {
-        Self::replicated(path, log_path, config, durability, None, until)
+        Self::replicated(
+            path,
+            log_path,
+            config,
+            durability,
+            api::replication::QuorumPolicy::default(),
+            None,
+            until,
+        )
+    }
+
+    /// [`Database::open_replicated_with`], enforcing the non-wire membership safety `policy`.
+    pub fn open_replicated_with_policy(
+        path: &Path,
+        log_path: &Path,
+        config: api::replication::ReplicaConfig,
+        durability: api::replication::Durability,
+        policy: api::replication::QuorumPolicy,
+        until: Instant,
+    ) -> Result<Self, Refusal> {
+        Self::replicated(path, log_path, config, durability, policy, None, until)
     }
 
     fn replicated(
@@ -2017,6 +2047,7 @@ impl Database {
         log_path: &Path,
         config: api::replication::ReplicaConfig,
         durability: api::replication::Durability,
+        policy: api::replication::QuorumPolicy,
         guards: Option<Guards>,
         until: Instant,
     ) -> Result<Self, Refusal> {
@@ -2036,7 +2067,7 @@ impl Database {
             path,
             until,
             false,
-            Some((&log_path, &config, &durability)),
+            Some((&log_path, &config, &durability, policy)),
             guards,
             |path, owner| {
                 let changed = Arc::new(Changed::default());
@@ -2045,6 +2076,7 @@ impl Database {
                     &log_path,
                     config.clone(),
                     durability.clone(),
+                    policy,
                     Arc::clone(&changed),
                     owner.clone(),
                     until,
@@ -2062,6 +2094,7 @@ impl Database {
                             node_id,
                             config: config.clone(),
                             durability: durability.clone(),
+                            policy,
                         },
                         changed,
                         restoring: AtomicBool::new(false),
@@ -5785,5 +5818,64 @@ mod records_reads {
             panic!("expected Writer::Local");
         };
         assert_eq!(unshared_store.readers(), store::Config::default().readers);
+    }
+
+    #[test]
+    fn live_owner_reuse_refuses_mismatched_quorum_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db.sqlite");
+        let log_path = dir.path().join("raft.log");
+        let cfg = api::replication::ReplicaConfig {
+            node_id: 1,
+            voters: vec![1],
+            learners: Vec::new(),
+            bootstrap: None,
+        };
+        let until = || Instant::now() + Duration::from_secs(30);
+        let default_owner =
+            Database::open_replicated(&db_path, &log_path, cfg.clone(), until()).unwrap();
+        // Same policy reuses live owner cleanly.
+        let same_policy = Database::open_replicated_with_policy(
+            &db_path,
+            &log_path,
+            cfg.clone(),
+            api::replication::Durability::Persisted,
+            api::replication::QuorumPolicy::default(),
+            until(),
+        )
+        .unwrap();
+        drop(same_policy);
+
+        // Strict policy must not silently reuse a live default-policy owner.
+        let mismatch = Database::open_replicated_with_policy(
+            &db_path,
+            &log_path,
+            cfg.clone(),
+            api::replication::Durability::Persisted,
+            api::replication::QuorumPolicy::strict(),
+            until(),
+        );
+        assert!(matches!(
+            mismatch,
+            Err(Refusal::Invalid { ref what, .. }) if what == "replica ownership"
+        ));
+        drop(default_owner);
+
+        // Once drained, strict opens cleanly, and default policy is refused while strict is live.
+        let strict_owner = Database::open_replicated_with_policy(
+            &db_path,
+            &log_path,
+            cfg.clone(),
+            api::replication::Durability::Persisted,
+            api::replication::QuorumPolicy::strict(),
+            until(),
+        )
+        .unwrap();
+        let reverse_mismatch = Database::open_replicated(&db_path, &log_path, cfg, until());
+        assert!(matches!(
+            reverse_mismatch,
+            Err(Refusal::Invalid { ref what, .. }) if what == "replica ownership"
+        ));
+        drop(strict_owner);
     }
 }

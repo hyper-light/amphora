@@ -132,12 +132,17 @@ hold the majority and keep taking writes; replace the lost one with a spare:
    with the cluster from the start: `scripts/cluster.sh install ... --spare HOST4:PORT HOST1:PORT
    HOST2:PORT HOST3:PORT` writes every config with the spare in `members` and `voters = 1,2,3`.
 2. `amphora member CONFIG add 4`, then `amphora member CONFIG promote 4` once it has caught up
-   (`amphora ask CONFIG 4 status`: its `applied` reaches the leader's).
-3. `amphora member CONFIG remove 3` (the lost one), then set `voters = 1,2,4` in every config:
-   `amphora health` asks the voters the config names.
+   (`amphora ask CONFIG 4 status`: its `applied` reaches the leader's), or replace the lost voter
+   atomically in a single joint change once caught up: `amphora member CONFIG replace 4 3`.
+3. `amphora member CONFIG remove 3` (if you promoted 4 separately instead of using `replace`), then
+   set `voters = 1,2,4` in every config: `amphora health` asks the voters the config names.
+4. Optional config key `quorum_guard = on|off` (default `off`): when `on`, forbids single-step
+   even-quorum shrinks (such as `3 -> 2` on `remove`/`demote`, requiring `replace` or adding before
+   removing) and enables `QuorumGuard` partition/rate protection on voter evictions.
 
-`amphora member` sends the change to whichever voter says it leads. `demote` makes a voter a
-learner. It tries each voter until the leader makes the change: a follower refuses, a lost member
+`amphora member` sends the change to whichever voter says it leads (`replace ADD REMOVE` swaps
+`REMOVE` for learner `ADD` in one joint configuration). `demote` makes a voter a learner. It tries
+each voter until the leader makes the change: a follower refuses, a lost member
 doesn't answer. The drill under load is `scripts/drills.sh region` with the spare's HOST:PORT
 fourth (the victim killed and never started again, the spare added, caught up and promoted, the
 victim removed, the count on the new voters); `cargo test -p amphora --test serve a_region_lost`

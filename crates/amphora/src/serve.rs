@@ -18,7 +18,8 @@
 //! - `amphora drill load|check`: the fire drills' writers and their loss count ([`load`], [`check`]).
 //!
 //! The config, one per member (`key = value` lines, `#` comments; every key below but `drills`,
-//! `spanning`, `voters` and the TLS files required, none defaulted, an unknown key refused):
+//! `quorum_guard`, `spanning`, `voters` and the TLS files required, none defaulted, an unknown key
+//! refused):
 //!
 //! ```text
 //! node = 1                                   # this member's ID
@@ -29,6 +30,7 @@
 //! deadline_ms = 5000                         # how long one request, connect or open may take
 //! drills = off                               # on: the member takes `cut` (a split at its transport)
 //!                                            # and `disk` (its log's disk cut or hung)
+//! quorum_guard = off                         # on: forbid even-quorum shrink and guard voter evictions
 //! cert_file = /home/me/.config/amphora/member-1.pem   # with key_file and roots_file, or none
 //! key_file = /home/me/.config/amphora/member-1.key
 //! roots_file = /home/me/.config/amphora/roots.pem
@@ -68,7 +70,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use amphora_api::replication::{Durability, Fates, MemberChange, ReplicaConfig, Route};
+use amphora_api::replication::{
+    Durability, Fates, MemberChange, QuorumPolicy, ReplicaConfig, Route,
+};
 use amphora_api::{Refusal, Statement, Value};
 use anyhow::{Context, anyhow, bail, ensure};
 use hmac::{Hmac, Mac};
@@ -130,6 +134,8 @@ pub struct Config {
     pub secret_file: PathBuf,
     pub deadline: Duration,
     pub drills: bool,
+    /// Enable strict membership safety (`QuorumPolicy::strict()`, default `false`).
+    pub quorum_guard: bool,
     /// The members that vote from the start; the others named in `members` are spares, known by
     /// address and started as learners, for `amphora member` to add (default: every member).
     pub voters: BTreeSet<u64>,
@@ -148,7 +154,7 @@ pub struct TlsFiles {
     pub roots: PathBuf,
 }
 
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 13] = [
     "node",
     "members",
     "data",
@@ -158,6 +164,7 @@ const KEYS: [&str; 12] = [
     "deadline_ms",
     "drills",
     "voters",
+    "quorum_guard",
     "cert_file",
     "key_file",
     "roots_file",
@@ -249,6 +256,11 @@ impl Config {
             Some("on") => true,
             Some(other) => bail!("drills {other}: on or off"),
         };
+        let quorum_guard = match keys.get("quorum_guard").copied() {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(other) => bail!("quorum_guard {other}: on or off"),
+        };
         let tls = match (
             keys.get("cert_file").copied(),
             keys.get("key_file").copied(),
@@ -270,6 +282,7 @@ impl Config {
             secret_file: PathBuf::from(take("secret_file")?),
             deadline: Duration::from_millis(deadline_ms),
             drills,
+            quorum_guard,
             voters,
             tls,
         })
@@ -513,11 +526,17 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
         },
         bootstrap: None,
     };
-    let db = Database::open_replicated_with(
+    let policy = if config.quorum_guard {
+        QuorumPolicy::strict()
+    } else {
+        QuorumPolicy::default()
+    };
+    let db = Database::open_replicated_with_policy(
         &config.data.join("state.db"),
         &config.data.join("raft.log"),
         replica,
         config.class.clone(),
+        policy,
         after(config.deadline)?,
     )
     .map_err(|e| anyhow!("member {}: {e:?}", config.node))?;
@@ -1314,12 +1333,9 @@ impl Shared {
         let until = after(self.deadline)?;
         match op {
             "status" => {
-                let s = self
-                    .db
-                    .replica()
-                    .ok_or_else(|| anyhow!("no replica"))?
-                    .status()
-                    .map_err(|e| anyhow!("{e:?}"))?;
+                let replica = self.db.replica().ok_or_else(|| anyhow!("no replica"))?;
+                let s = replica.status().map_err(|e| anyhow!("{e:?}"))?;
+                let flapping = replica.flapping().map_err(|e| anyhow!("{e:?}"))?;
                 let voters = s
                     .voters
                     .iter()
@@ -1340,13 +1356,14 @@ impl Shared {
                     .as_deref()
                     .map_or_else(|| "-".to_owned(), |f| f.replace(' ', "_"));
                 Ok(format!(
-                    "node={} leader={} term={} applied={} durable={} voters={voters} fenced={fenced} cut={} learners={learners}",
+                    "node={} leader={} term={} applied={} durable={} voters={voters} fenced={fenced} cut={} learners={learners} flapping={}",
                     s.node_id,
                     s.leader,
                     s.term,
                     s.applied,
                     s.durable_commit,
-                    self.cut.load(Ordering::Relaxed)
+                    self.cut.load(Ordering::Relaxed),
+                    flapping.flapping
                 ))
             }
             "exec" => {
@@ -1417,24 +1434,39 @@ impl Shared {
                 Ok(String::new())
             }
             // A membership change, made by the leader (T-T1.13.1): a spare added as a learner,
-            // promoted once it holds the log, a lost member demoted or removed.
+            // promoted once it holds the log, a lost member demoted or removed, or a voter replaced
+            // atomically by a caught-up learner via one joint configuration.
             "member" => {
-                let (what, n) = rest
-                    .split_once(' ')
-                    .ok_or_else(|| anyhow!("member add|promote|demote|remove NODE"))?;
-                let n: u64 = n.trim().parse().context("member: its node")?;
-                let change = match what {
-                    "add" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                let change = match tokens.as_slice() {
+                    ["replace", add_str, remove_str] => {
+                        let add: u64 = add_str.parse().context("member: add node")?;
+                        let remove: u64 = remove_str.parse().context("member: remove node")?;
                         ensure!(
-                            self.ids.contains(&n),
-                            "node {n} isn't in this member's config: name it in members (ID@HOST:PORT) and restart first"
+                            self.ids.contains(&add),
+                            "node {add} isn't in this member's config: name it in members (ID@HOST:PORT) and restart first"
                         );
-                        MemberChange::AddLearner(n)
+                        MemberChange::Replace { add, remove }
                     }
-                    "promote" => MemberChange::Promote(n),
-                    "demote" => MemberChange::Demote(n),
-                    "remove" => MemberChange::Remove(n),
-                    other => bail!("member {other}: add, promote, demote or remove"),
+                    [what, node_str] if *what != "replace" => {
+                        let n: u64 = node_str.parse().context("member: its node")?;
+                        match *what {
+                            "add" => {
+                                ensure!(
+                                    self.ids.contains(&n),
+                                    "node {n} isn't in this member's config: name it in members (ID@HOST:PORT) and restart first"
+                                );
+                                MemberChange::AddLearner(n)
+                            }
+                            "promote" => MemberChange::Promote(n),
+                            "demote" => MemberChange::Demote(n),
+                            "remove" => MemberChange::Remove(n),
+                            other => {
+                                bail!("member {other}: add, promote, demote, remove or replace")
+                            }
+                        }
+                    }
+                    _ => bail!("member add|promote|demote|remove NODE | member replace ADD REMOVE"),
                 };
                 let s = self
                     .db
@@ -1480,6 +1512,122 @@ impl Shared {
     }
 }
 
+/// Draws 64 random bits for jittered circuit-breaker and drill backoff without panicking.
+fn rand_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if getrandom::fill(&mut buf).is_ok() {
+        return u64::from_le_bytes(buf);
+    }
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u8(0);
+    hasher.finish()
+}
+
+/// Derived per-peer circuit-breaker parameters (`CLAUDE.md` §5):
+/// - `failure_threshold = 3`: Google SRE ch. 22 — tolerates an isolated transient reset while
+///   opening promptly on sustained peer outage.
+/// - `half_open_probes = 1`, `recovery_threshold = 1`: one serial sender thread owns each
+///   `(peer, route)` channel.
+/// - `open_base = deadline / 10` clamped to `[1ms, deadline]`, `open_cap = deadline / 2` clamped
+///   to `[open_base, deadline]`: RFC 9002 §6.2.1 exponential backoff cap bounded below
+///   `deadline / 2` so partition-heal drills recover within `deadline`.
+fn peer_breaker_config(deadline: Duration) -> hyper_timing::CircuitBreakerConfig {
+    let effective = deadline.max(Duration::from_millis(1));
+    let open_base = effective
+        .checked_div(10)
+        .unwrap_or(Duration::ZERO)
+        .max(Duration::from_millis(1))
+        .min(effective);
+    let open_cap = effective
+        .checked_div(2)
+        .unwrap_or(Duration::ZERO)
+        .max(open_base)
+        .min(effective);
+    hyper_timing::CircuitBreakerConfig {
+        failure_threshold: 3,
+        half_open_probes: 1,
+        recovery_threshold: 1,
+        open_base,
+        open_cap,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerOutcome {
+    Sent,
+    OversizeSkipped,
+    BreakerOpen,
+    Failed,
+}
+
+struct PeerSender<C> {
+    conn: Option<C>,
+    breaker: hyper_timing::CircuitBreaker,
+}
+
+impl<C> PeerSender<C> {
+    fn new(deadline: Duration) -> anyhow::Result<Self> {
+        let breaker = hyper_timing::CircuitBreaker::new(peer_breaker_config(deadline))
+            .map_err(|e| anyhow!("invalid peer circuit breaker config: {e}"))?;
+        Ok(Self {
+            conn: None,
+            breaker,
+        })
+    }
+
+    fn send_record(
+        &mut self,
+        bytes: &[u8],
+        now: impl FnMut() -> Instant,
+        random: impl FnMut() -> u64,
+        dial: impl FnMut() -> anyhow::Result<C>,
+        write_frame: impl FnMut(&mut C, u32, &[u8]) -> std::io::Result<()>,
+    ) -> PeerOutcome {
+        self.send_with_len(bytes.len(), bytes, now, random, dial, write_frame)
+    }
+
+    fn send_with_len(
+        &mut self,
+        byte_len: usize,
+        bytes: &[u8],
+        mut now: impl FnMut() -> Instant,
+        mut random: impl FnMut() -> u64,
+        mut dial: impl FnMut() -> anyhow::Result<C>,
+        mut write_frame: impl FnMut(&mut C, u32, &[u8]) -> std::io::Result<()>,
+    ) -> PeerOutcome {
+        // Validate local frame length BEFORE consulting breaker so oversize local frames never
+        // consume HalfOpen probes or trip the peer's circuit breaker.
+        let Ok(len) = u32::try_from(byte_len) else {
+            return PeerOutcome::OversizeSkipped;
+        };
+        if self.conn.is_none() {
+            if self.breaker.allow(now()).is_err() {
+                return PeerOutcome::BreakerOpen;
+            }
+            match dial() {
+                Ok(s) => self.conn = Some(s),
+                Err(_) => {
+                    self.breaker.on_failure_jittered(now(), random());
+                    return PeerOutcome::Failed;
+                }
+            }
+        }
+        let Some(s) = self.conn.as_mut() else {
+            return PeerOutcome::Failed;
+        };
+        if write_frame(s, len, bytes).is_err() {
+            self.conn = None;
+            self.breaker.on_failure_jittered(now(), random());
+            PeerOutcome::Failed
+        } else {
+            // Close HalfOpen or reset Closed failure streak only after payload delivery + flush.
+            self.breaker.on_success();
+            PeerOutcome::Sent
+        }
+    }
+}
+
 /// A peer's records of one route, in the order the member sent them, over one connection of
 /// `kind` opened when the first comes and again after a failure: a record that can't be written
 /// is lost, as a network loses it.
@@ -1491,28 +1639,26 @@ fn to_peer(
     kind: u8,
     records: &mpsc::Receiver<Vec<u8>>,
 ) {
-    let mut conn: Option<BufReader<Link>> = None;
+    let Ok(mut sender) = PeerSender::<BufReader<Link>>::new(deadline) else {
+        return;
+    };
     for bytes in records {
-        if conn.is_none() {
-            conn = open(addr, keys, deadline, kind)
-                .and_then(|(mut s, _)| {
-                    s.get_mut().write_all(&node.to_le_bytes())?;
-                    Ok(s)
-                })
-                .ok();
-        }
-        let Some(s) = conn.as_mut() else { continue };
-        let Ok(len) = u32::try_from(bytes.len()) else {
-            continue;
-        };
-        let s = s.get_mut();
-        if s.write_all(&len.to_le_bytes())
-            .and_then(|()| s.write_all(&bytes))
-            .and_then(|()| s.flush())
-            .is_err()
-        {
-            conn = None;
-        }
+        let _ = sender.send_record(
+            &bytes,
+            Instant::now,
+            rand_u64,
+            || {
+                let (mut s, _) = open(addr, keys, deadline, kind)?;
+                s.get_mut().write_all(&node.to_le_bytes())?;
+                Ok(s)
+            },
+            |s, len, payload| {
+                let w = s.get_mut();
+                w.write_all(&len.to_le_bytes())
+                    .and_then(|()| w.write_all(payload))
+                    .and_then(|()| w.flush())
+            },
+        );
     }
 }
 
@@ -1878,6 +2024,102 @@ fn run_name(run: &str) -> anyhow::Result<&str> {
     Ok(run)
 }
 
+/// Bounded decorrelated-jitter backoff (`hyper_timing::backoff::decorrelated_jitter`, Marc Brooker,
+/// AWS Architecture Blog, "Exponential Backoff And Jitter", 2015), capped strictly to the caller's
+/// remaining deadline.
+///
+/// Derived bounds (`CLAUDE.md` §5):
+/// - `base = deadline / 100` clamped to `[1ms, deadline]`: gives ~100 retry/poll intervals inside
+///   one request deadline without spin-looping.
+/// - `cap = deadline / 5` clamped to `[base, deadline]`: bounds maximum wait to one-fifth of the
+///   request deadline while staying uniformly spread across `[base, cap]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrillBackoff {
+    base: Duration,
+    cap: Duration,
+    prev: Duration,
+}
+
+impl DrillBackoff {
+    fn new(deadline: Duration) -> Self {
+        let base = deadline
+            .checked_div(100)
+            .unwrap_or(Duration::ZERO)
+            .max(Duration::from_millis(1))
+            .min(deadline);
+        let cap = deadline
+            .checked_div(5)
+            .unwrap_or(Duration::ZERO)
+            .max(base)
+            .min(deadline);
+        Self {
+            base,
+            cap,
+            prev: base,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.prev = self.base;
+    }
+
+    fn next_pause(&mut self, until: Instant, now: Instant, random: u64) -> Duration {
+        let step =
+            hyper_timing::backoff::decorrelated_jitter(self.base, self.prev, self.cap, random);
+        self.prev = step;
+        until.saturating_duration_since(now).min(step)
+    }
+
+    fn pause_until(&mut self, until: Instant) {
+        let pause = self.next_pause(until, Instant::now(), rand_u64());
+        if !pause.is_zero() {
+            std::thread::park_timeout(pause);
+        }
+    }
+}
+
+/// Coordinates rotating peer failover with full-sweep backoff so single-peer failover is
+/// immediate while cluster-wide outages back off between full sweeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SweepBackoff {
+    peers: usize,
+    failures: usize,
+    backoff: DrillBackoff,
+}
+
+impl SweepBackoff {
+    fn new(peers: usize, deadline: Duration) -> Self {
+        Self {
+            peers: peers.max(1),
+            failures: 0,
+            backoff: DrillBackoff::new(deadline),
+        }
+    }
+
+    fn on_success(&mut self) {
+        self.failures = 0;
+        self.backoff.reset();
+    }
+
+    fn on_failure(&mut self, until: Instant, now: Instant, random: u64) -> Option<Duration> {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= self.peers {
+            self.failures = 0;
+            Some(self.backoff.next_pause(until, now, random))
+        } else {
+            None
+        }
+    }
+
+    fn pause_on_failure(&mut self, until: Instant) {
+        if let Some(pause) = self.on_failure(until, Instant::now(), rand_u64())
+            && !pause.is_zero()
+        {
+            std::thread::park_timeout(pause);
+        }
+    }
+}
+
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS drill (run TEXT NOT NULL, writer INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (run, writer, seq))";
 
 /// A drill's load (AC-T1.13.5): `writers` closed-loop writers for `seconds`, each writing its
@@ -1898,6 +2140,7 @@ pub fn load(
     let addrs: Arc<Vec<String>> = Arc::new(config.members.iter().map(|m| m.addr.clone()).collect());
     let made = after(config.deadline)?;
     let mut table_made = false;
+    let mut table_backoff = DrillBackoff::new(config.deadline);
     while !table_made && Instant::now() < made {
         for a in addrs.iter() {
             if Client::connect(a, &keys, config.deadline)
@@ -1907,6 +2150,12 @@ pub fn load(
                 table_made = true;
                 break;
             }
+            if Instant::now() >= made {
+                break;
+            }
+        }
+        if !table_made {
+            table_backoff.pause_until(made);
         }
     }
     ensure!(
@@ -1932,6 +2181,7 @@ pub fn load(
             let mut via = usize::try_from(w).unwrap_or(0).checked_rem(n).unwrap_or(0);
             let (mut seq, mut acked, mut hist) = (1u64, 0u64, Hist::default());
             let mut conn: Option<Client> = None;
+            let mut sweep = SweepBackoff::new(n, deadline);
             while Instant::now() < end {
                 if conn.is_none() {
                     conn = addrs.get(via).and_then(|a| Client::connect(a, &keys, deadline).ok());
@@ -1939,6 +2189,7 @@ pub fn load(
                 let Some(c) = conn.as_mut() else {
                     via = via.saturating_add(1).checked_rem(n).unwrap_or(0);
                     retries.fetch_add(1, Ordering::Relaxed);
+                    sweep.pause_on_failure(end);
                     continue;
                 };
                 let t = Instant::now();
@@ -1947,6 +2198,7 @@ pub fn load(
                         hist.add(t.elapsed());
                         acked = seq;
                         seq = seq.saturating_add(1);
+                        sweep.on_success();
                     }
                     Err(_) => {
                         conn = None;
@@ -1964,6 +2216,7 @@ pub fn load(
                         if let Some(at) = named {
                             via = at;
                         }
+                        sweep.pause_on_failure(end);
                     }
                 }
             }
@@ -2024,23 +2277,42 @@ pub fn check(config: &Config, ledger: &Path, catch_up: Duration) -> anyhow::Resu
         let mut lost = 0u64;
         let mut failed = None;
         let mut client = None;
+        let mut transport_backoff = DrillBackoff::new(config.deadline);
+        let mut poll_backoff = DrillBackoff::new(config.deadline);
         for (run, w, want) in &rows {
             let mut have = 0u64;
+            poll_backoff.reset();
             loop {
+                let mut rpc_err = false;
                 if client.is_none() {
-                    client = Client::connect(&m.addr, &keys, config.deadline).ok();
+                    match Client::connect(&m.addr, &keys, config.deadline) {
+                        Ok(c) => client = Some(c),
+                        Err(e) => {
+                            failed = Some(format!("{e:#}"));
+                            rpc_err = true;
+                        }
+                    }
                 }
                 if let Some(c) = client.as_mut() {
                     match c.ask(&format!("count SELECT count(*) FROM drill WHERE run = '{run}' AND writer = {w} AND seq <= {want}")) {
-                        Ok(n) => have = n.parse().unwrap_or(0),
+                        Ok(n) => {
+                            have = n.parse().unwrap_or(0);
+                            transport_backoff.reset();
+                        }
                         Err(e) => {
                             failed = Some(format!("{e:#}"));
                             client = None;
+                            rpc_err = true;
                         }
                     }
                 }
                 if have >= *want || Instant::now() >= until {
                     break;
+                }
+                if rpc_err {
+                    transport_backoff.pause_until(until);
+                } else {
+                    poll_backoff.pause_until(until);
                 }
             }
             lost = lost.saturating_add(want.saturating_sub(have));
@@ -2068,9 +2340,24 @@ pub const USAGE: &str = "usage: amphora serve CONFIG
        amphora health CONFIG
        amphora ask CONFIG NODE REQUEST...
        amphora member CONFIG add|promote|demote|remove NODE
+       amphora member CONFIG replace ADD REMOVE
        amphora drill load CONFIG --run NAME --writers N --seconds S --ledger FILE
        amphora drill check CONFIG --ledger FILE --catch-up-s S
 ";
+
+/// Sends a membership request to each voter in turn until the leader executes it.
+fn send_member_request(config: &str, request: &str) -> anyhow::Result<(String, bool)> {
+    let c = Config::load(Path::new(config))?;
+    let keys = c.keys()?;
+    let mut refused = Vec::new();
+    for m in c.members.iter().filter(|m| c.voters.contains(&m.node)) {
+        match Client::connect(&m.addr, &keys, c.deadline).and_then(|mut k| k.ask(request)) {
+            Ok(answer) => return Ok((format!("{answer}\n"), true)),
+            Err(e) => refused.push(format!("member {}: {e:#}", m.node)),
+        }
+    }
+    bail!("no voter made the change: {}", refused.join("; "))
+}
 
 /// The reply to `serve`, `health`, `ask` and `drill`: `None` for any other first argument.
 pub fn command(args: &[String], ready: impl FnOnce(&str)) -> Option<crate::Reply> {
@@ -2126,28 +2413,14 @@ pub fn command(args: &[String], ready: impl FnOnce(&str)) -> Option<crate::Reply
         })()),
         // The change goes to each voter in turn until one, the leader, makes it: a follower
         // refuses it, and a lost member doesn't answer, so a stale idea of the leader costs nothing.
-        ("member", [config, what, node]) => reply((|| {
-            let c = Config::load(Path::new(config))?;
-            let keys = c.keys()?;
-            let request = format!("member {what} {node}");
-            let mut refused = Vec::new();
-            for m in c.members.iter().filter(|m| c.voters.contains(&m.node)) {
-                match Client::connect(&m.addr, &keys, c.deadline).and_then(|mut k| k.ask(&request))
-                {
-                    Ok(answer) => {
-                        return Ok((
-                            format!(
-                                "{answer}
-"
-                            ),
-                            true,
-                        ));
-                    }
-                    Err(e) => refused.push(format!("member {}: {e:#}", m.node)),
-                }
-            }
-            bail!("no voter made the change: {}", refused.join("; "))
-        })()),
+        ("member", [config, what, node]) if what != "replace" => reply(send_member_request(
+            config,
+            &format!("member {what} {node}"),
+        )),
+        ("member", [config, what, add, remove]) if what == "replace" => reply(send_member_request(
+            config,
+            &format!("member replace {add} {remove}"),
+        )),
         ("drill", [what, config, flags @ ..]) if what == "load" => reply((|| {
             let c = Config::load(Path::new(config))?;
             let text = load(
@@ -2900,6 +3173,362 @@ mod tests {
             (1..=41).map(Value::Integer).collect::<Vec<_>>(),
             "whole, read once the first write committed"
         );
+    }
+
+    #[test]
+    fn config_parses_quorum_guard_and_defaults_off() {
+        assert!(!Config::parse(GOOD).unwrap().quorum_guard);
+        assert!(
+            Config::parse(&format!("{GOOD}quorum_guard = on\n"))
+                .unwrap()
+                .quorum_guard
+        );
+        assert!(
+            !Config::parse(&format!("{GOOD}quorum_guard = off\n"))
+                .unwrap()
+                .quorum_guard
+        );
+        let err = format!(
+            "{:#}",
+            Config::parse(&format!("{GOOD}quorum_guard = maybe\n"))
+                .err()
+                .unwrap()
+        );
+        assert!(err.contains("on or off"), "{err}");
+    }
+
+    #[test]
+    fn peer_sender_circuit_breaker_lifecycle_and_oversize_exclusion() {
+        let deadline = Duration::from_millis(1000);
+        let cfg = peer_breaker_config(deadline);
+        assert_eq!(cfg.failure_threshold, 3);
+        assert_eq!(cfg.half_open_probes, 1);
+        assert_eq!(cfg.recovery_threshold, 1);
+        assert_eq!(cfg.open_base, Duration::from_millis(100));
+        assert_eq!(cfg.open_cap, Duration::from_millis(500));
+
+        // Tiny deadline_ms = 1 floors cleanly to 1ms without violating CircuitBreakerConfig.
+        let min_cfg = peer_breaker_config(Duration::from_millis(1));
+        assert_eq!(min_cfg.open_base, Duration::from_millis(1));
+        assert_eq!(min_cfg.open_cap, Duration::from_millis(1));
+
+        let mut sender = PeerSender::<()>::new(deadline).unwrap();
+        let t0 = Instant::now();
+        let mut now = t0;
+        let mut dial_calls = 0usize;
+        let mut write_calls = 0usize;
+
+        // Oversize local frame never consults breaker or increments failures.
+        if usize::BITS > 32 {
+            assert_eq!(
+                sender.send_with_len(
+                    (u32::MAX as usize) + 1,
+                    b"",
+                    || now,
+                    || 0,
+                    || {
+                        dial_calls += 1;
+                        Ok(())
+                    },
+                    |_, _, _| {
+                        write_calls += 1;
+                        Ok(())
+                    },
+                ),
+                PeerOutcome::OversizeSkipped
+            );
+            assert_eq!(
+                (
+                    dial_calls,
+                    write_calls,
+                    sender.breaker.consecutive_failures()
+                ),
+                (0, 0, 0)
+            );
+        }
+
+        // Two dial failures stay Closed, then a successful dial+write resets streak to 0.
+        for _ in 0..2 {
+            assert_eq!(
+                sender.send_record(
+                    b"a",
+                    || now,
+                    || 0,
+                    || {
+                        dial_calls += 1;
+                        Err(anyhow!("down"))
+                    },
+                    |_, _, _| Ok(()),
+                ),
+                PeerOutcome::Failed
+            );
+        }
+        assert_eq!(sender.breaker.consecutive_failures(), 2);
+        assert_eq!(
+            sender.send_record(
+                b"ok",
+                || now,
+                || 0,
+                || {
+                    dial_calls += 1;
+                    Ok(())
+                },
+                |_, _, _| {
+                    write_calls += 1;
+                    Ok(())
+                },
+            ),
+            PeerOutcome::Sent
+        );
+        assert_eq!(sender.breaker.consecutive_failures(), 0);
+
+        // 3 consecutive write/dial failures trip Closed -> Open.
+        assert_eq!(
+            sender.send_record(
+                b"w1",
+                || now,
+                || 0,
+                || Ok(()),
+                |_, _, _| Err(std::io::Error::other("rst")),
+            ),
+            PeerOutcome::Failed
+        );
+        assert_eq!(
+            sender.send_record(
+                b"d2",
+                || now,
+                || 0,
+                || Err(anyhow!("down")),
+                |_, _, _| Ok(()),
+            ),
+            PeerOutcome::Failed
+        );
+        // Connect succeeds, write fails -> still does not reset failures on connect alone; trips Open!
+        assert_eq!(
+            sender.send_record(
+                b"w3",
+                || now,
+                || 0,
+                || Ok(()),
+                |_, _, _| Err(std::io::Error::other("broken pipe")),
+            ),
+            PeerOutcome::Failed
+        );
+        assert_eq!(sender.breaker.trips(), 1);
+        let hyper_timing::BreakerState::Open { until } = sender.breaker.state(now) else {
+            panic!("expected Open state after 3 failures");
+        };
+
+        // While Open, records drop immediately without invoking dial.
+        let before_dial = dial_calls;
+        assert_eq!(
+            sender.send_record(
+                b"drop",
+                || now,
+                || 0,
+                || {
+                    dial_calls += 1;
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            ),
+            PeerOutcome::BreakerOpen
+        );
+        assert_eq!(dial_calls, before_dial);
+
+        // Once Open expires -> HalfOpen; probe dial+write failure re-opens immediately on 1 failure!
+        now = until;
+        assert_eq!(
+            sender.send_record(
+                b"probe1",
+                || now,
+                || u64::MAX / 2,
+                || {
+                    dial_calls += 1;
+                    Ok(())
+                },
+                |_, _, _| Err(std::io::Error::other("still broken")),
+            ),
+            PeerOutcome::Failed
+        );
+        assert_eq!(sender.breaker.trips(), 2);
+        let hyper_timing::BreakerState::Open { until: until2 } = sender.breaker.state(now) else {
+            panic!("expected immediate re-open on failed HalfOpen probe");
+        };
+
+        // Oversize frame while HalfOpen ready does NOT consume probe slot!
+        now = until2;
+        if usize::BITS > 32 {
+            assert_eq!(
+                sender.send_with_len(
+                    (u32::MAX as usize) + 1,
+                    b"",
+                    || now,
+                    || 0,
+                    || {
+                        dial_calls += 1;
+                        Ok(())
+                    },
+                    |_, _, _| Ok(()),
+                ),
+                PeerOutcome::OversizeSkipped
+            );
+        }
+        assert!(matches!(
+            sender.breaker.state(now),
+            hyper_timing::BreakerState::HalfOpen { in_flight: 0, .. }
+        ));
+
+        // HalfOpen probe where dial + write + flush succeed closes breaker cleanly.
+        assert_eq!(
+            sender.send_record(
+                b"recover",
+                || now,
+                || 0,
+                || {
+                    dial_calls += 1;
+                    Ok(())
+                },
+                |_, _, _| {
+                    write_calls += 1;
+                    Ok(())
+                },
+            ),
+            PeerOutcome::Sent
+        );
+        assert_eq!(
+            sender.breaker.state(now),
+            hyper_timing::BreakerState::Closed
+        );
+        assert_eq!(sender.breaker.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn drill_backoff_respects_bounds_sweep_failover_and_deadline_cap() {
+        // deadline_ms = 1 floors cleanly to [1ms, 1ms].
+        let min = DrillBackoff::new(Duration::from_millis(1));
+        assert_eq!(min.base, Duration::from_millis(1));
+        assert_eq!(min.cap, Duration::from_millis(1));
+
+        let mut b = DrillBackoff::new(Duration::from_secs(5));
+        assert_eq!(b.base, Duration::from_millis(50));
+        assert_eq!(b.cap, Duration::from_millis(1000));
+        let now = Instant::now();
+        let far_until = now + Duration::from_secs(60);
+        let step1 = b.next_pause(far_until, now, u64::MAX);
+        assert!(step1 >= b.base && step1 <= Duration::from_millis(150));
+        // Strictly capped to remaining deadline when remaining < base.
+        let near_until = now + Duration::from_micros(300);
+        assert_eq!(
+            b.next_pause(near_until, now, u64::MAX),
+            Duration::from_micros(300)
+        );
+        // Past deadline yields ZERO.
+        assert_eq!(
+            b.next_pause(now, now + Duration::from_millis(1), u64::MAX),
+            Duration::ZERO
+        );
+
+        // Full-sweep failover: single-peer failures do not pause until all peers fail.
+        let mut sweep = SweepBackoff::new(3, Duration::from_secs(5));
+        assert_eq!(sweep.on_failure(far_until, now, 0), None);
+        assert_eq!(sweep.on_failure(far_until, now, 0), None);
+        let pause = sweep.on_failure(far_until, now, u64::MAX).unwrap();
+        assert!(pause >= Duration::from_millis(50) && pause <= Duration::from_millis(150));
+        // Next single failure does not pause; success resets counter & backoff.
+        assert_eq!(sweep.on_failure(far_until, now, 0), None);
+        sweep.on_success();
+        assert_eq!(sweep.failures, 0);
+        assert_eq!(sweep.backoff.prev, sweep.backoff.base);
+    }
+
+    #[test]
+    fn member_replace_cli_and_request_handling() {
+        assert!(USAGE.contains("amphora member CONFIG replace ADD REMOVE"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        // Match `member_of_one`'s cluster secret (`[7; 32]`).
+        std::fs::write(&secret, [7u8; 32]).unwrap();
+        let cfg_path = dir.path().join("member.conf");
+
+        // Incomplete `member CONFIG replace 4` falls through to USAGE with exit status 2.
+        std::fs::write(&cfg_path, GOOD.replace("/s", secret.to_str().unwrap())).unwrap();
+        let bad_cli = command(
+            &[
+                "member".into(),
+                cfg_path.to_str().unwrap().into(),
+                "replace".into(),
+                "4".into(),
+            ],
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(bad_cli.status, 2);
+        assert_eq!(bad_cli.text, USAGE);
+
+        // Shared::request reports `flapping=` in `status` and enforces config membership + Replace dispatch.
+        let shared = member_of_one(dir.path(), Duration::from_secs(5));
+        shared
+            .db
+            .replica()
+            .unwrap()
+            .wait_leader(0, sql_until())
+            .unwrap();
+        let status_out = shared.request("status").unwrap();
+        assert!(status_out.contains("flapping=false"), "{status_out}");
+
+        let unknown_add = shared
+            .request("member replace 4 1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown_add.contains("isn't in this member's config"),
+            "{unknown_add}"
+        );
+
+        // Self-replace passes config check (node 1 in ids) and reaches ReplicaHandle::change(Replace).
+        let self_replace = shared
+            .request("member replace 1 1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            self_replace.contains("distinct add and remove"),
+            "{self_replace}"
+        );
+
+        // CLI `member CONFIG replace ADD REMOVE` sends `member replace ADD REMOVE` over the wire.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server_shared = Arc::clone(&shared);
+        let server = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            connection(&server_shared, s)
+        });
+        let live_cfg = format!(
+            "node = 1\nmembers = 1@{addr}\ndata = {}\nclass = persisted\nsecret_file = {}\ndeadline_ms = 5000\n",
+            dir.path().display(),
+            secret.display()
+        );
+        std::fs::write(&cfg_path, live_cfg).unwrap();
+        let cli_res = command(
+            &[
+                "member".into(),
+                cfg_path.to_str().unwrap().into(),
+                "replace".into(),
+                "1".into(),
+                "1".into(),
+            ],
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(cli_res.status, 2);
+        assert!(
+            cli_res.text.contains("distinct add and remove"),
+            "CLI must dispatch member replace ADD REMOVE to server: {}",
+            cli_res.text
+        );
+        let _ = server.join();
     }
 
     /// CP-T1.13, AC-T1.2.3 (decision 2, version 2): do read an answer of 40 MiB through a link

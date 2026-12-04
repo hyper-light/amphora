@@ -1670,6 +1670,24 @@ impl StateMachine for Machine {
         self.record_digest(at.index)?;
         Ok(())
     }
+    fn install_configuration(&mut self, at: Point, configuration: &ConfState) -> Result<(), Fatal> {
+        if at.index < self.point.index
+            || (at.index == self.point.index && at.term < self.point.term)
+        {
+            return Err(failed(
+                "configuration install cannot rewind past applied point",
+            ));
+        }
+        if self.writes_joins() {
+            self.advance_with(at, &[], configuration, true, |db| {
+                floor::apply_joins(db, at.index, configuration)
+            })?;
+        } else {
+            self.advance(at, &[], configuration, true)?;
+        }
+        self.configuration_at = self.configuration_at.max(at.index);
+        Ok(())
+    }
     /// The raft log is the write-ahead log (CP-T1.8, G12 step 2; replication.md, "The raft log
     /// as the WAL"): compaction asks this before it moves the raft log's start, and moves it no
     /// further than [`StateMachine::durable`], what the owner's flushing thread last made durable
@@ -2314,5 +2332,94 @@ mod batch_tests {
             }
             assert_eq!(rows(machine), (1, 2, 2));
         }
+    }
+
+    #[test]
+    fn install_configuration_persists_across_reopen_and_rejects_rewinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("witness.db");
+        let initial = ConfState {
+            voters: vec![1, 2, 3],
+            ..ConfState::default()
+        };
+        let mut machine = Machine::open(&path, initial).unwrap();
+        let base = machine.session_base().unwrap();
+        let create = prepare_at(&mut machine.db, &base, None, |db| {
+            db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, n INTEGER)")?;
+            db.exec("INSERT INTO items VALUES (1, 42)")
+        })
+        .unwrap()
+        .0
+        .encode()
+        .unwrap();
+        let mut answers = Vec::new();
+        machine
+            .apply(
+                &EntryRef {
+                    index: 1,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"init",
+                    data: &create,
+                },
+                &mut answers,
+            )
+            .unwrap();
+        assert_eq!(answers.len(), 1);
+        assert!(answers[0].result.is_ok());
+
+        let updated_conf = ConfState {
+            voters: vec![1, 2, 4],
+            learners: vec![5],
+            ..ConfState::default()
+        };
+        let target = Point { index: 5, term: 2 };
+        machine
+            .install_configuration(target, &updated_conf)
+            .unwrap();
+        assert_eq!(machine.durable(), target);
+        assert_eq!(machine.applied(), target);
+        assert_eq!(machine.configuration(), &updated_conf);
+        assert_eq!(machine.configuration_at(), 5);
+
+        // Index rewind and same-index term rewind are both rejected without mutating state.
+        assert!(
+            machine
+                .install_configuration(
+                    Point { index: 4, term: 9 },
+                    &ConfState {
+                        voters: vec![9],
+                        ..ConfState::default()
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            machine
+                .install_configuration(
+                    Point { index: 5, term: 1 },
+                    &ConfState {
+                        voters: vec![9],
+                        ..ConfState::default()
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(machine.durable(), target);
+        assert_eq!(machine.configuration(), &updated_conf);
+        drop(machine);
+
+        let mut reopened = Machine::open(&path, ConfState::default()).unwrap();
+        assert_eq!(reopened.durable(), target);
+        assert_eq!(reopened.applied(), target);
+        assert_eq!(reopened.configuration(), &updated_conf);
+        let kept_n = reopened
+            .read(|c| {
+                Ok(c.query_row("SELECT n FROM items WHERE id = 1", [], |r| {
+                    r.get::<_, i64>(0usize)
+                })?)
+            })
+            .unwrap();
+        assert_eq!(kept_n, 42);
     }
 }

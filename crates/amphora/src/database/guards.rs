@@ -471,6 +471,7 @@ mod tests {
             &log,
             config(),
             api::replication::Durability::Persisted,
+            api::replication::QuorumPolicy::default(),
             Arc::new(Changed::default()),
             guarded(),
             until(),

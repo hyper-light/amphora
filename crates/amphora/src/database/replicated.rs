@@ -15,15 +15,20 @@ use crate::meter::{
 };
 use crate::store::Checkpointed;
 use api::replication::{
-    CatchUp, Durability, MemberChange, Outbound, ReplicaConfig, ReplicaStatus, Route, Verdict,
+    CatchUp, Durability, FlappingStatus, MemberChange, Outbound, QuorumPolicy, ReplicaConfig,
+    ReplicaStatus, Route, Verdict,
 };
 use hyper_block::block::BlockFile;
 use hyper_block::file::{Caching, CachingRequest, DeviceFile};
-use hyper_durable::{Bytes, GroupStore, Output, Point, Replica, StateMachine};
+use hyper_durable::{
+    Bytes, EvictionBudget, EvictionDecision, GroupStore, Output, Point, QuorumGuard, Replica,
+    ShrinkDecision, StateMachine,
+};
 use hyper_raft::proto::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, ConfState, Message, Plan,
 };
 use hyper_raft::wire::Record;
+use hyper_raft::{FlappingConfig, FlappingDetector, FlappingReport};
 
 // Admission limits, not throughput tuning: past them a wire record is refused before it is taken,
 // and a call waits in line for room until its deadline (`Line`; lane perf-A26). The command queue's
@@ -434,6 +439,7 @@ struct Control {
     /// as `sent` is rung, and when the owner ends or is dropped.
     listener: Mutex<Option<std::task::Waker>>,
     status: Mutex<Result<ReplicaStatus, Refusal>>,
+    flapping: Mutex<Result<FlappingStatus, Refusal>>,
     /// The one wake of [`ReplicaHandle::wait_leader`]: told, under `status`, when a step publishes
     /// another leader, term or fence ([`leads_otherwise`]), when the owner ends, and when it is
     /// dropped mid-run.
@@ -1481,6 +1487,9 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     // suspects it. Each is at most the members a configuration names (the group's member bound).
     detected: std::collections::BTreeSet<u64>,
     gated: std::collections::BTreeSet<u64>,
+    quorum_policy: QuorumPolicy,
+    quorum_guard: QuorumGuard,
+    flapping: FlappingDetector,
     // The term this owner proposed its class entry in, once taken: one a term.
     class_proposed: Option<u64>,
     // While set, this owner proposes no class entry (replication.md, "The class stated once per
@@ -2524,6 +2533,12 @@ impl ReplicaHandle {
         locked(&self.shared.status)?.clone()
     }
 
+    /// Rapid term/leader transition telemetry observed by this replica's owner. Telemetry-only:
+    /// never delays or blocks elections; fails closed once the owner stops.
+    pub fn flapping(&self) -> Result<FlappingStatus, Refusal> {
+        locked(&self.shared.flapping)?.clone()
+    }
+
     /// Makes `change` to the group's members (replication.md, "Membership"). Only the leader takes
     /// one, one at a time. It proposes it through a joint configuration, which it leaves by itself,
     /// and answers its status once the group has left it. A change the configuration already
@@ -2691,11 +2706,13 @@ impl ReplicaHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     path: &Path,
     log_path: &Path,
     config: ReplicaConfig,
     durability: Durability,
+    policy: QuorumPolicy,
     changed: Arc<Changed>,
     lease: Owned,
     until: Instant,
@@ -2705,6 +2722,7 @@ pub(super) fn start(
         log_path,
         config,
         durability,
+        policy,
         changed,
         lease,
         until,
@@ -2725,6 +2743,7 @@ fn open(
     log_path: &Path,
     config: ReplicaConfig,
     durability: Durability,
+    policy: QuorumPolicy,
     changed: Arc<Changed>,
     lease: Owned,
     until: Instant,
@@ -2773,7 +2792,7 @@ fn open(
         disk: disk_switch(log_path)?,
     };
     open_on(
-        machine, log_owner, file, config, durability, changed, lease, until, clock,
+        machine, log_owner, file, config, durability, policy, changed, lease, until, clock,
     )
 }
 
@@ -3105,6 +3124,16 @@ fn open_log<F: BlockFile + 'static>(
         if !recovery.damaged.is_empty() {
             return Err(fenced("replication log recovery found acknowledged damage"));
         }
+        if !recovery.restored.is_empty() || recovery.frames > 0 {
+            tracing::info!(
+                target: "amphora.replication",
+                event = "log.recovered",
+                node_id,
+                frames = recovery.frames,
+                restored = recovery.restored.len(),
+                "recovered replication WAL on open"
+            );
+        }
         log
     };
     let group = GroupStore::claim(&log, 1).map_err(unavailable)?;
@@ -3134,6 +3163,7 @@ fn open_on<F: BlockFile + 'static>(
     file: F,
     config: ReplicaConfig,
     durability: Durability,
+    policy: QuorumPolicy,
     changed: Arc<Changed>,
     lease: Owned,
     until: Instant,
@@ -3145,6 +3175,7 @@ fn open_on<F: BlockFile + 'static>(
     let settings = settings(
         config.node_id,
         &durability,
+        policy,
         member_bound(&machine, &config),
         window,
     )?;
@@ -3188,6 +3219,30 @@ fn open_on<F: BlockFile + 'static>(
     replica.set_max_size_per_msg(page).map_err(raft_error)?;
     let at = clock();
     let max_members = replica.core().raft.config().limits.members;
+    let election = replica.core().raft.config().election_tick;
+    let guard_span = quiet_period(election, TICK).max(TICK);
+    // EvictionBudget::from_span(..., 6, ...): six learned election timeouts bound sequential
+    // voter evictions while allowing isolated single-voter replacements.
+    let budget = EvictionBudget::from_span(guard_span, 6, policy.max_evictions_per_window, None)
+        .unwrap_or(EvictionBudget {
+            window: guard_span.saturating_mul(6),
+            max_evictions: policy.max_evictions_per_window,
+            systemic_peers: None,
+        });
+    let quorum_guard = QuorumGuard::new(budget, policy.forbid_even_quorum_shrink);
+    // FlappingConfig::from_election_span(guard_span, 4, 4): four learned election timeouts form the
+    // telemetry churn window; threshold 4 flags rapid term/leader oscillation without delaying
+    // elections.
+    let mut flapping_detector = FlappingDetector::from_election_span(guard_span, 4, 4)
+        .or_else(|| {
+            FlappingDetector::new(FlappingConfig {
+                window: guard_span.saturating_mul(4),
+                threshold: 4,
+            })
+        })
+        .ok_or_else(|| unavailable("cannot initialize flapping detector"))?;
+    let initial_flapping =
+        flapping_status(flapping_detector.observe(0, replica.term(), replica.leader()));
     let control = Arc::new(Control {
         room: Room::new(
             first.queued,
@@ -3210,6 +3265,7 @@ fn open_on<F: BlockFile + 'static>(
         sent: std::sync::Condvar::new(),
         listener: Mutex::new(None),
         status: Mutex::new(Ok(status(&replica))),
+        flapping: Mutex::new(Ok(initial_flapping)),
         led: std::sync::Condvar::new(),
         meter,
         local,
@@ -3225,7 +3281,6 @@ fn open_on<F: BlockFile + 'static>(
         clock: Arc::clone(&clock),
         started: at,
     });
-    let election = replica.core().raft.config().election_tick;
     // The members its core was opened for: the voters a leader measures (lane constants-20).
     let members = replica.core().raft.config().limits.members;
     let slots = super::slot::Slots::new(slot_bounds(election, TICK)?);
@@ -3309,6 +3364,9 @@ fn open_on<F: BlockFile + 'static>(
         last_point_reads: std::cell::Cell::new(0),
         detected: std::collections::BTreeSet::new(),
         gated: std::collections::BTreeSet::new(),
+        quorum_policy: policy,
+        quorum_guard,
+        flapping: flapping_detector,
         class_proposed: None,
         clock,
         started: at,
@@ -3438,6 +3496,7 @@ pub(super) fn validate_durability(
 fn settings(
     id: u64,
     durability: &Durability,
+    policy: QuorumPolicy,
     members: usize,
     window: super::drain::Window,
 ) -> Result<hyper_durable::Settings, Refusal> {
@@ -3495,6 +3554,7 @@ fn settings(
         answer_beats_now: true,
         check_quorum: true,
         pre_vote: true,
+        forbid_even_quorum_shrink: policy.forbid_even_quorum_shrink,
         max_size_per_msg: page,
         max_uncommitted_size: held,
         max_committed_size_per_ready: held,
@@ -3526,6 +3586,22 @@ fn settings(
 /// lost after an election timeout has stated what it applied by then.
 fn quiet_period(election_tick: usize, period: Duration) -> Duration {
     super::drain::election_timeout(election_tick, period)
+}
+fn flapping_status(report: FlappingReport) -> FlappingStatus {
+    FlappingStatus {
+        flapping: report.flapping,
+        transitions_in_window: report.transitions_in_window,
+        total_transitions: report.total_transitions,
+        last_term: report.last_term,
+        last_leader: report.last_leader,
+    }
+}
+fn removes_voter(configuration: &hyper_raft::Configuration, change: MemberChange) -> bool {
+    match change {
+        MemberChange::Remove(member) | MemberChange::Demote(member) => configuration.votes(member),
+        MemberChange::Replace { remove, .. } => configuration.votes(remove),
+        MemberChange::AddLearner(_) | MemberChange::Promote(_) => false,
+    }
 }
 fn status<F: BlockFile + 'static>(replica: &Durable<F>) -> ReplicaStatus {
     ReplicaStatus {
@@ -3691,6 +3767,9 @@ impl<F: BlockFile + 'static> Actor<F> {
             // Hosts waiting for a leader hear it ended.
             self.control.led.notify_all();
         }
+        if let Ok(mut flapping) = self.control.flapping.lock() {
+            *flapping = Err(reason.clone());
+        }
         // And calls waiting in line for the queue's room, before its inputs are answered below: no
         // place their leaving frees is taken by one that waited.
         self.control.room.line.end(&reason);
@@ -3806,8 +3885,16 @@ impl<F: BlockFile + 'static> Actor<F> {
         let pace = self
             .pace
             .derive(&voters, id, election, heartbeat, votes, now);
+        let quiet = quiet_period(election, pace.period);
         self.slots.bound(slot_bounds(election, pace.period)?);
-        self.replica.set_quiet(quiet_period(election, pace.period));
+        self.replica.set_quiet(quiet);
+        // Derived from learned election timeout: EvictionBudget::from_span(..., 6, ...) and
+        // FlappingConfig::from_election_span(..., 4, 4), floored at TICK so zero never freezes.
+        let base_span = quiet.max(TICK);
+        self.quorum_guard
+            .limiter_mut()
+            .set_window(base_span.saturating_mul(6));
+        self.flapping.set_window(base_span.saturating_mul(4));
         Ok(())
     }
     /// The owner's next deadline: its next tick, or sooner a deadline of what it holds (a queued
@@ -3975,7 +4062,9 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.expire()?;
             self.settle_chain();
             self.expire_change();
+            self.prune_detected();
             *locked(&self.control.status)? = Ok(status(&self.replica));
+            self.observe_flapping()?;
             return Ok(());
         }
         // A session back from the worker gives the write lock back: the hold lifts, so this
@@ -4034,6 +4123,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.propose_class()?;
         self.raise_waiting();
         self.keep_member_bound();
+        self.prune_detected();
         self.keep_class_gate()?;
         self.keep_slots()?;
         if self.tail.is_some() || self.slot_deferred {
@@ -4111,6 +4201,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.control.listened();
             self.control.fenced_to_senders();
         }
+        self.observe_flapping()?;
         self.publish_closed()?;
         let commits = self.replica.core().raft.commit_stats();
         self.control.meter.stepped(
@@ -4681,9 +4772,15 @@ impl<F: BlockFile + 'static> Actor<F> {
             Err(Refusal::Timeout)
         } else if changing.term != self.replica.term() || !self.replica.is_leader() {
             Err(not_leader(self.replica.leader()))
-        } else if self.sessions.out && matches!(changing.change, MemberChange::Promote(_)) {
-            // A promotion's floor check reads the database, whose write lock a caller's session
-            // holds: it waits for that write to end (`raise_waiting`), as a raise does (CP-T1.13).
+        } else if self.sessions.out
+            && matches!(
+                changing.change,
+                MemberChange::Promote(_) | MemberChange::Replace { .. }
+            )
+        {
+            // A promotion's or replacement's floor check reads the database, whose write lock a
+            // caller's session holds: it waits for that write to end (`raise_waiting`), as a raise
+            // does (CP-T1.13).
             changing.stage = Stage::Raising;
             self.changing = Some(changing);
             return;
@@ -4701,21 +4798,67 @@ impl<F: BlockFile + 'static> Actor<F> {
                     return;
                 }
                 Ok(Some((proposal, members))) => {
-                    let before = self.replica.core().raft.pending_conf_index();
-                    match self.raise_members(members).and_then(|()| {
-                        self.replica
-                            .change(changing.context.clone(), &proposal)
-                            .map_err(raft_error)
+                    let now_ns = match self.now() {
+                        Ok(now_ns) => now_ns,
+                        Err(refusal) => {
+                            answer(changing.response, Err(refusal));
+                            return;
+                        }
+                    };
+                    let (removes_voter, voters, suspect_voters, suspect_peers) = {
+                        let configuration = self.replica.core().raft.configuration();
+                        let removes_voter = removes_voter(configuration, changing.change);
+                        let voters = configuration.voters().len();
+                        let suspect_voters = configuration
+                            .voters()
+                            .iter()
+                            .filter(|id| self.detected.contains(id))
+                            .count();
+                        let suspect_peers = configuration
+                            .members()
+                            .filter(|id| self.detected.contains(id))
+                            .count();
+                        (removes_voter, voters, suspect_voters, suspect_peers)
+                    };
+                    let guard_check = if self.quorum_policy.eviction_guard && removes_voter {
+                        match self.quorum_guard.check_eviction(
+                            now_ns,
+                            voters,
+                            suspect_voters,
+                            suspect_peers,
+                        ) {
+                            EvictionDecision::Allow => Ok(()),
+                            EvictionDecision::FrozenSystemic => Err(unavailable(
+                                "voter eviction frozen: systemic peer suspicion across quorum",
+                            )),
+                            EvictionDecision::FrozenBudget => Err(unavailable(
+                                "voter eviction frozen: eviction rate budget exhausted for window",
+                            )),
+                        }
+                    } else {
+                        Ok(())
+                    };
+                    match guard_check.and_then(|()| {
+                        let before = self.replica.core().raft.pending_conf_index();
+                        let changed = self.raise_members(members).and_then(|()| {
+                            self.replica
+                                .change(changing.context.clone(), &proposal)
+                                .map_err(raft_error)
+                        });
+                        let after = self.replica.core().raft.pending_conf_index();
+                        changed.map(|()| (before, after))
                     }) {
                         // The core marks the entry it took as its pending change. One it can't
                         // take it keeps in place stating nothing, and leaves that mark.
-                        Ok(()) if self.replica.core().raft.pending_conf_index() > before => {
-                            let index = self.replica.core().raft.pending_conf_index();
-                            changing.stage = Stage::Proposed { index };
+                        Ok((before, after)) if after > before => {
+                            if self.quorum_policy.eviction_guard && removes_voter {
+                                self.quorum_guard.limiter_mut().record_eviction(now_ns);
+                            }
+                            changing.stage = Stage::Proposed { index: after };
                             self.changing = Some(changing);
                             return;
                         }
-                        Ok(()) => Err(unavailable(
+                        Ok(_) => Err(unavailable(
                             "the leader did not take the change of members; try again",
                         )),
                         Err(refusal) => Err(refusal),
@@ -5201,49 +5344,140 @@ impl<F: BlockFile + 'static> Actor<F> {
         let invalid = |why: &str| -> Result<Option<(ConfChangeV2, usize)>, Refusal> {
             Err(api::invalid("member change", why))
         };
-        let (MemberChange::AddLearner(member)
-        | MemberChange::Promote(member)
-        | MemberChange::Demote(member)
-        | MemberChange::Remove(member)) = change;
-        if member == 0 {
-            return invalid("a member's identity is nonzero");
-        }
-        let (learns, votes) = (configuration.learns(member), configuration.votes(member));
-        let change_type = match change {
-            MemberChange::AddLearner(_) if learns => return Ok(None),
-            MemberChange::AddLearner(_) if votes => {
-                return invalid("a voter is demoted, not added as a learner");
+        let (learns, votes) = (
+            |member| configuration.learns(member),
+            |member| configuration.votes(member),
+        );
+        let changes = match change {
+            MemberChange::AddLearner(member) => {
+                if member == 0 {
+                    return invalid("a member's identity is nonzero");
+                }
+                if learns(member) {
+                    return Ok(None);
+                }
+                if votes(member) {
+                    return invalid("a voter is demoted, not added as a learner");
+                }
+                vec![ConfChangeSingle {
+                    change_type: ConfChangeType::AddLearnerNode,
+                    node_id: member,
+                }]
             }
-            MemberChange::AddLearner(_) => ConfChangeType::AddLearnerNode,
-            MemberChange::Promote(_) if votes => return Ok(None),
-            MemberChange::Promote(_) if !learns => {
-                return invalid("only a learner is promoted; add it as a learner first");
+            MemberChange::Promote(member) => {
+                if member == 0 {
+                    return invalid("a member's identity is nonzero");
+                }
+                if votes(member) {
+                    return Ok(None);
+                }
+                if !learns(member) {
+                    return invalid("only a learner is promoted; add it as a learner first");
+                }
+                vec![ConfChangeSingle {
+                    change_type: ConfChangeType::AddNode,
+                    node_id: member,
+                }]
             }
-            MemberChange::Promote(_) => ConfChangeType::AddNode,
-            MemberChange::Demote(_) if learns => return Ok(None),
-            MemberChange::Demote(_) if !votes => return invalid("only a voter is demoted"),
-            MemberChange::Remove(_) if !learns && !votes => return Ok(None),
-            MemberChange::Demote(_) | MemberChange::Remove(_) if member == self.replica.id() => {
-                return invalid("the leader hands on its lead first (transfer), then is changed");
+            MemberChange::Demote(member) => {
+                if member == 0 {
+                    return invalid("a member's identity is nonzero");
+                }
+                if learns(member) {
+                    return Ok(None);
+                }
+                if !votes(member) {
+                    return invalid("only a voter is demoted");
+                }
+                if member == self.replica.id() {
+                    return invalid(
+                        "the leader hands on its lead first (transfer), then is changed",
+                    );
+                }
+                vec![ConfChangeSingle {
+                    change_type: ConfChangeType::AddLearnerNode,
+                    node_id: member,
+                }]
             }
-            MemberChange::Demote(_) => ConfChangeType::AddLearnerNode,
-            MemberChange::Remove(_) => ConfChangeType::RemoveNode,
+            MemberChange::Remove(member) => {
+                if member == 0 {
+                    return invalid("a member's identity is nonzero");
+                }
+                if !learns(member) && !votes(member) {
+                    return Ok(None);
+                }
+                if member == self.replica.id() {
+                    return invalid(
+                        "the leader hands on its lead first (transfer), then is changed",
+                    );
+                }
+                vec![ConfChangeSingle {
+                    change_type: ConfChangeType::RemoveNode,
+                    node_id: member,
+                }]
+            }
+            MemberChange::Replace { add, remove } => {
+                if add == 0 || remove == 0 {
+                    return invalid("a member's identity is nonzero");
+                }
+                if add == remove {
+                    return invalid("replace requires distinct add and remove members");
+                }
+                if votes(add) && !votes(remove) && !learns(remove) {
+                    return Ok(None);
+                }
+                if remove == self.replica.id() {
+                    return invalid(
+                        "the leader hands on its lead first (transfer), then is changed",
+                    );
+                }
+                if !learns(add) {
+                    return invalid(
+                        "only a learner is promoted in replace; add it as a learner first",
+                    );
+                }
+                if !votes(remove) {
+                    return invalid("only a voter is replaced");
+                }
+                vec![
+                    ConfChangeSingle {
+                        change_type: ConfChangeType::AddNode,
+                        node_id: add,
+                    },
+                    ConfChangeSingle {
+                        change_type: ConfChangeType::RemoveNode,
+                        node_id: remove,
+                    },
+                ]
+            }
         };
         // Two phases (Ongaro and Ousterhout 2014, section 6): into the joint configuration, then
         // out of it, which the leader proposes by itself once the first is committed.
         let proposal = ConfChangeV2 {
             transition: ConfChangeTransition::Implicit,
-            changes: vec![ConfChangeSingle {
-                change_type,
-                node_id: member,
-            }],
+            changes,
             context: Vec::new(),
         };
         // What the core would make of it, so that a change it can't take (one leaving no voter)
         // is refused here, not committed as a change that changes nothing.
-        let changed = Plan::of(&proposal)
-            .and_then(|plan| plan.apply(configuration))
+        let plan = Plan::of(&proposal)
             .map_err(|error| api::invalid("member change", &error.to_string()))?;
+        let changed = plan
+            .apply(configuration)
+            .map_err(|error| api::invalid("member change", &error.to_string()))?;
+        if self.quorum_policy.forbid_even_quorum_shrink
+            && let ShrinkDecision::EvenQuorumCliff { before, after } = self
+                .quorum_guard
+                .check_plan(configuration, &plan)
+                .map_err(|error| api::invalid("member change", &error.to_string()))?
+        {
+            return Err(api::invalid(
+                "member change",
+                &format!(
+                    "shrinking voters from {before} to {after} leaves an even quorum cliff; use Replace to swap a voter atomically"
+                ),
+            ));
+        }
         // The members it leaves the group with: past the group's bound, the bound is raised first
         // (`propose_change`; lane constants-21).
         let members = changed.configuration.members().count();
@@ -5251,7 +5485,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         // the image's ceiling it never could, so it is refused here, not added to fall behind.
         match change {
             MemberChange::AddLearner(_) => self.replica.machine_mut().admits_joiner()?,
-            MemberChange::Promote(member) => self.admits_voter(member)?,
+            MemberChange::Promote(member) | MemberChange::Replace { add: member, .. } => {
+                self.admits_voter(member)?
+            }
             MemberChange::Demote(_) | MemberChange::Remove(_) => (),
         }
         Ok(Some((proposal, members)))
@@ -5810,6 +6046,30 @@ impl<F: BlockFile + 'static> Actor<F> {
             }
         }
         .map_err(raft_error)
+    }
+    /// Unconditionally retains in `self.detected` only members named by the active configuration
+    /// (`voters`, `learners`, `voters_outgoing`, `learners_next`) so departed peers cannot remain
+    /// suspected across any durability mode or class state.
+    fn prune_detected(&mut self) {
+        let conf = self.replica.configuration();
+        let self_id = self.replica.id();
+        self.detected.retain(|member| {
+            *member != self_id
+                && (conf.voters.contains(member)
+                    || conf.learners.contains(member)
+                    || conf.voters_outgoing.contains(member)
+                    || conf.learners_next.contains(member))
+        });
+    }
+    /// Observes `(now_ns, term, leader)` in `FlappingDetector` and publishes the snapshot to
+    /// `Control::flapping`. Telemetry-only; never delays or blocks elections.
+    fn observe_flapping(&mut self) -> Result<(), Refusal> {
+        let now_ns = self.now()?;
+        let report = self
+            .flapping
+            .observe(now_ns, self.replica.term(), self.replica.leader());
+        *locked(&self.control.flapping)? = Ok(flapping_status(report));
+        Ok(())
     }
     /// The class's gate on held answers: until this member's recorded class is its own, every
     /// other member it names is held suspected; once it is, each is trusted again unless the
@@ -8018,6 +8278,7 @@ mod tests {
         let core = settings(
             1,
             &Durability::Persisted,
+            QuorumPolicy::default(),
             2,
             super::super::drain::Window::DEFAULT,
         )
@@ -10298,6 +10559,27 @@ mod tests {
             bootstrap: Option<api::replication::Bootstrap>,
             durability: Durability,
         ) -> Client {
+            self.member_with_policy(
+                dir,
+                node_id,
+                voters,
+                learners,
+                bootstrap,
+                durability,
+                QuorumPolicy::default(),
+            )
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn member_with_policy(
+            &mut self,
+            dir: &Path,
+            node_id: u64,
+            voters: Vec<u64>,
+            learners: Vec<u64>,
+            bootstrap: Option<api::replication::Bootstrap>,
+            durability: Durability,
+            policy: QuorumPolicy,
+        ) -> Client {
             let path = dir.join(format!("state-{node_id}.db"));
             let lease = Owned::unbudgeted(lease(&path), None);
             let (reading, clock) = self.reading();
@@ -10311,6 +10593,7 @@ mod tests {
                     bootstrap,
                 },
                 durability,
+                policy,
                 Arc::new(Changed::default()),
                 lease,
                 self.until(),
@@ -10348,6 +10631,7 @@ mod tests {
                     bootstrap: None,
                 },
                 Durability::Persisted,
+                QuorumPolicy::default(),
                 Arc::new(Changed::default()),
                 lease,
                 self.until(),
@@ -11218,6 +11502,7 @@ mod tests {
                     bootstrap: None,
                 },
                 durability,
+                QuorumPolicy::default(),
                 Arc::new(Changed::default()),
                 machine_lease,
                 self.until(),
@@ -13310,6 +13595,7 @@ mod tests {
                     bootstrap: None,
                 },
                 durability,
+                QuorumPolicy::default(),
                 Arc::new(Changed::default()),
                 Owned::unbudgeted(lease(&path), None),
                 driven.until(),
@@ -13495,6 +13781,7 @@ mod tests {
                 bootstrap: None,
             },
             wider.clone(),
+            QuorumPolicy::default(),
             Arc::new(Changed::default()),
             Owned::unbudgeted(lease(&path), None),
             driven.until(),
@@ -14309,6 +14596,7 @@ mod tests {
         let election = settings(
             1,
             &Durability::Persisted,
+            QuorumPolicy::default(),
             2,
             super::super::drain::Window::DEFAULT,
         )
@@ -17450,6 +17738,7 @@ mod tests {
                 bootstrap: None,
             },
             Durability::Persisted,
+            QuorumPolicy::default(),
             Arc::new(Changed::default()),
             Owned::unbudgeted(lease(&path), None),
             Instant::now() + Duration::from_secs(60),
@@ -20783,6 +21072,7 @@ mod tests {
                     bootstrap: None,
                 },
                 Durability::Persisted,
+                QuorumPolicy::default(),
                 Arc::new(Changed::default()),
                 machine_lease,
                 far(),
@@ -22659,6 +22949,7 @@ mod tests {
                     bootstrap: None,
                 },
                 Durability::Persisted,
+                QuorumPolicy::default(),
                 Arc::new(Changed::default()),
                 Owned::unbudgeted(lease(&path), None),
                 until,
@@ -25049,5 +25340,483 @@ mod tests {
             assert_eq!(read[1].bytes, vec![0x77u8; 64]);
             drop(log.close().unwrap());
         }
+    }
+
+    #[test]
+    fn member_change_replace_swaps_voter_atomically_under_strict_policy_and_enforces_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let policy = QuorumPolicy::strict();
+        let clients: Vec<Client> = vec![
+            driven.member_with_policy(
+                dir.path(),
+                1,
+                vec![1, 2, 3],
+                Vec::new(),
+                None,
+                Durability::Persisted,
+                policy,
+            ),
+            driven.member_with_policy(
+                dir.path(),
+                2,
+                vec![1, 2, 3],
+                Vec::new(),
+                None,
+                Durability::Persisted,
+                policy,
+            ),
+            driven.member_with_policy(
+                dir.path(),
+                3,
+                vec![1, 2, 3],
+                Vec::new(),
+                None,
+                Durability::Persisted,
+                policy,
+            ),
+            driven.member_with_policy(
+                dir.path(),
+                4,
+                vec![1, 2, 3],
+                vec![4],
+                None,
+                Durability::Persisted,
+                policy,
+            ),
+        ];
+        let mut pump = Pump::new(&clients);
+        let leader = tracked_group(&mut driven, &mut pump, &clients);
+        assert_eq!(raise(&mut driven, &mut pump, &clients[leader], 7), Ok(7));
+        let leader_id = u64::try_from(leader + 1).unwrap();
+        let remove_idx = (leader + 1) % 3;
+        let remove_id = u64::try_from(remove_idx + 1).unwrap();
+        let led = &clients[leader];
+        let until = driven.until();
+
+        // Add learner 4 before checking Replace rules and floor attestation.
+        driven
+            .answer(&mut pump, &change(led, until, MemberChange::AddLearner(4)))
+            .unwrap();
+        settled(&mut driven, &mut pump, 3, &[4]);
+
+        // Invalid Replace variants are refused without advancing applied.
+        let before = led.handle().status().unwrap();
+        for invalid in [
+            MemberChange::Replace {
+                add: 0,
+                remove: remove_id,
+            },
+            MemberChange::Replace { add: 4, remove: 0 },
+            MemberChange::Replace { add: 4, remove: 4 },
+            MemberChange::Replace {
+                add: 4,
+                remove: leader_id,
+            },
+            MemberChange::Replace {
+                add: 5,
+                remove: remove_id,
+            },
+            MemberChange::Replace { add: 4, remove: 99 },
+        ] {
+            let err = driven.answer(&mut pump, &change(led, until, invalid));
+            assert!(
+                matches!(err, Err(Refusal::Invalid { ref what, .. }) if what == "member change"),
+                "{invalid:?} -> {err:?}"
+            );
+        }
+        assert_eq!(led.handle().status().unwrap().applied, before.applied);
+
+        // Floor attestation is enforced on Replace just like Promote: learner 4 has not attested
+        // the floor under its current join -> Replace refused Unavailable until it attests 7.
+        let floor_err = driven.answer(
+            &mut pump,
+            &change(
+                led,
+                driven.until(),
+                MemberChange::Replace {
+                    add: 4,
+                    remove: remove_id,
+                },
+            ),
+        );
+        assert!(
+            matches!(floor_err, Err(Refusal::Unavailable(ref why)) if why.contains("has not attested")),
+            "expected floor refusal for unattested learner 4, got {floor_err:?}"
+        );
+
+        // Once learner 4 attests version 7, atomic 3 -> 3 Replace succeeds under strict policy.
+        clients[3].handle().attest(kiln(7)).unwrap();
+        for _ in 0..ROUNDS {
+            if attested(&mut driven, leader, 4).is_some_and(|a| a.highest >= 7) {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        let before = led.handle().status().unwrap();
+        pump.departed.push(remove_id);
+        let replaced = driven
+            .answer(
+                &mut pump,
+                &change(
+                    led,
+                    driven.until(),
+                    MemberChange::Replace {
+                        add: 4,
+                        remove: remove_id,
+                    },
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            replaced.applied,
+            before.applied + 2,
+            "joint enter + auto-leave"
+        );
+        assert!(replaced.voters.contains(&4));
+        assert!(!replaced.voters.contains(&remove_id));
+        assert_eq!(replaced.voters.len(), 3);
+        assert!(replaced.learners.is_empty());
+
+        // Idempotent repeat returns Ok(status) without proposing another Raft entry.
+        let repeat = driven
+            .answer(
+                &mut pump,
+                &change(
+                    led,
+                    driven.until(),
+                    MemberChange::Replace {
+                        add: 4,
+                        remove: remove_id,
+                    },
+                ),
+            )
+            .unwrap();
+        assert_eq!(repeat.voters, replaced.voters);
+        assert_eq!(repeat.applied, replaced.applied);
+
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    #[test]
+    fn strict_policy_forbids_even_quorum_shrink_while_default_allows_shrink() {
+        // Strict policy refuses 3 -> 2 Remove and Demote naming Replace.
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let policy = QuorumPolicy::strict();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| {
+                driven.member_with_policy(
+                    dir.path(),
+                    n,
+                    vec![1, 2, 3],
+                    Vec::new(),
+                    None,
+                    Durability::Persisted,
+                    policy,
+                )
+            })
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let follower_id = u64::try_from(((leader + 1) % 3) + 1).unwrap();
+        let before = clients[leader].handle().status().unwrap();
+        for shrink in [
+            MemberChange::Remove(follower_id),
+            MemberChange::Demote(follower_id),
+        ] {
+            let err = driven.answer(&mut pump, &change(&clients[leader], driven.until(), shrink));
+            assert!(
+                matches!(
+                    &err,
+                    Err(Refusal::Invalid { what, why })
+                        if what == "member change" && why.contains("Replace")
+                ),
+                "{shrink:?} -> {err:?}"
+            );
+        }
+        assert_eq!(
+            clients[leader].handle().status().unwrap().applied,
+            before.applied
+        );
+        driven.drain(&mut pump);
+        pump.finish();
+
+        // Default policy preserves T-T1.8.M4 single-step 3 -> 2 shrink.
+        let dir_default = tempfile::tempdir().unwrap();
+        let mut driven_default = Driven::new();
+        let clients_default: Vec<Client> = (1..=3)
+            .map(|n| driven_default.open(dir_default.path(), n, vec![1, 2, 3], None))
+            .collect();
+        let mut pump_default = Pump::new(&clients_default);
+        let leader_default = driven_default.elect(&mut pump_default, &clients_default, 0, 1);
+        let follower_default = u64::try_from(((leader_default + 1) % 3) + 1).unwrap();
+        pump_default.departed.push(follower_default);
+        let shrunk = driven_default
+            .answer(
+                &mut pump_default,
+                &change(
+                    &clients_default[leader_default],
+                    driven_default.until(),
+                    MemberChange::Remove(follower_default),
+                ),
+            )
+            .unwrap();
+        assert_eq!(shrunk.voters.len(), 2);
+        driven_default.drain(&mut pump_default);
+        pump_default.finish();
+    }
+
+    #[test]
+    fn quorum_guard_freezes_systemic_prunes_detected_and_rate_limits_without_leaking_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let policy = QuorumPolicy::strict();
+        let clients: Vec<Client> = [1, 2, 3, 4, 5]
+            .into_iter()
+            .map(|n| {
+                driven.member_with_policy(
+                    dir.path(),
+                    n,
+                    vec![1, 2, 3],
+                    vec![4, 5],
+                    None,
+                    Durability::Persisted,
+                    policy,
+                )
+            })
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients[..3], 0, 1);
+        let v1_idx = (leader + 1) % 3;
+        let v2_idx = (leader + 2) % 3;
+        let v1_id = u64::try_from(v1_idx + 1).unwrap();
+        let v2_id = u64::try_from(v2_idx + 1).unwrap();
+
+        // 1) Refused proposal (invalid Replace / non-member Remove) does NOT consume budget.
+        let invalid_res = driven.answer(
+            &mut pump,
+            &change(
+                &clients[leader],
+                driven.until(),
+                MemberChange::Replace {
+                    add: 99,
+                    remove: v1_id,
+                },
+            ),
+        );
+        assert!(matches!(invalid_res, Err(Refusal::Invalid { .. })));
+
+        // 2) Two concurrent suspects in 3-voter group -> FrozenSystemic (2 >= systemic_threshold(3) == 2).
+        tell(&mut driven, &clients, leader, Verdict::Suspected(v1_id)).unwrap();
+        tell(&mut driven, &clients, leader, Verdict::Suspected(v2_id)).unwrap();
+        let systemic = driven.answer(
+            &mut pump,
+            &change(
+                &clients[leader],
+                driven.until(),
+                MemberChange::Replace {
+                    add: 4,
+                    remove: v1_id,
+                },
+            ),
+        );
+        assert!(
+            matches!(systemic, Err(Refusal::Unavailable(ref why)) if why.contains("systemic")),
+            "expected systemic freeze, got {systemic:?}"
+        );
+
+        // 3) Clear v2 suspicion -> single suspect v1_id allowed; previous systemic freeze did NOT consume budget!
+        tell(&mut driven, &clients, leader, Verdict::Trusted(v2_id)).unwrap();
+        pump.departed.push(v1_id);
+        let replaced = driven
+            .answer(
+                &mut pump,
+                &change(
+                    &clients[leader],
+                    driven.until(),
+                    MemberChange::Replace {
+                        add: 4,
+                        remove: v1_id,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(!replaced.voters.contains(&v1_id));
+        assert!(replaced.voters.contains(&4));
+
+        // 4) Actor::prune_detected removed departed v1_id unconditionally even under Durability::Persisted.
+        assert!(
+            !driven.owner(leader).detected.contains(&v1_id),
+            "departed suspect {v1_id} must be pruned from Actor::detected"
+        );
+        // Re-adding v1_id as a learner leaves it clean (not poisoned by old suspicion).
+        pump.departed.retain(|id| *id != v1_id);
+        let readded = driven
+            .answer(
+                &mut pump,
+                &change(
+                    &clients[leader],
+                    driven.until(),
+                    MemberChange::AddLearner(v1_id),
+                ),
+            )
+            .unwrap();
+        assert!(readded.learners.contains(&v1_id));
+        assert!(!driven.owner(leader).detected.contains(&v1_id));
+
+        // 5) Second voter eviction within the same window hits FrozenBudget.
+        let budgeted = driven.answer(
+            &mut pump,
+            &change(
+                &clients[leader],
+                driven.until(),
+                MemberChange::Replace {
+                    add: 5,
+                    remove: v2_id,
+                },
+            ),
+        );
+        assert!(
+            matches!(budgeted, Err(Refusal::Unavailable(ref why)) if why.contains("budget")),
+            "expected budget freeze, got {budgeted:?}"
+        );
+
+        // 6) Advance leader clock past the 6x election-timeout window -> eviction budget replenishes!
+        let window = driven.owner(leader).quorum_guard.limiter().window();
+        let future =
+            driven.base + offset(&driven.clocks[leader]) + window + Duration::from_millis(1);
+        set(&driven.clocks[leader], driven.base, future);
+        for (i, c) in driven.clocks.iter().enumerate() {
+            if i != leader {
+                set(c, driven.base, future);
+            }
+        }
+        // Step once so Actor::at advances to `future`.
+        driven.step();
+        pump.departed.push(v2_id);
+        let second = driven
+            .answer(
+                &mut pump,
+                &change(
+                    &clients[leader],
+                    driven.until(),
+                    MemberChange::Replace {
+                        add: 5,
+                        remove: v2_id,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(!second.voters.contains(&v2_id));
+        assert!(second.voters.contains(&5));
+
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    #[test]
+    fn flapping_detector_tracks_churn_without_blocking_elections_and_fails_closed_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let initial_flap = clients[leader].handle().flapping().unwrap();
+        assert!(!initial_flap.flapping);
+
+        // Induce rapid consecutive term/leader transitions inside the 4x election-span window.
+        let mut cur_leader = leader;
+        for _ in 0..4usize {
+            let next_leader = (cur_leader + 1) % 3;
+            driven.transfer(&mut pump, &clients, cur_leader, next_leader);
+            cur_leader = next_leader;
+        }
+        let churned = clients[cur_leader].handle().flapping().unwrap();
+        assert!(
+            churned.flapping,
+            "expected flapping telemetry true after 4 rapid transitions: {churned:?}"
+        );
+        assert!(churned.transitions_in_window >= 4, "{churned:?}");
+        assert!(churned.total_transitions >= 4, "{churned:?}");
+        // Flapping is telemetry-only: another leader election/transfer succeeds immediately while flapping == true.
+        let still_electable = (cur_leader + 1) % 3;
+        driven.transfer(&mut pump, &clients, cur_leader, still_electable);
+        cur_leader = still_electable;
+        assert_eq!(
+            clients[cur_leader].handle().status().unwrap().leader,
+            u64::try_from(cur_leader + 1).unwrap()
+        );
+        let after_fifth = clients[cur_leader].handle().flapping().unwrap();
+        assert!(after_fifth.flapping);
+
+        // Advance clock past the flapping window without further elections -> flapping clears.
+        let window = driven.owner(cur_leader).flapping.window();
+        let future =
+            driven.base + offset(&driven.clocks[cur_leader]) + window + Duration::from_millis(1);
+        for c in &driven.clocks {
+            set(c, driven.base, future);
+        }
+        driven.step();
+        let calmed = clients[cur_leader].handle().flapping().unwrap();
+        assert!(
+            !calmed.flapping,
+            "expected flapping to clear after quiet window: {calmed:?}"
+        );
+        assert_eq!(calmed.transitions_in_window, 0);
+        assert_eq!(calmed.total_transitions, after_fifth.total_transitions);
+        driven.drain(&mut pump);
+        pump.finish();
+
+        // Shutdown fail-closed check on a real owner thread: cutting the log disk stops Actor::run,
+        // after which ReplicaHandle::flapping() returns Err(Refusal::Fenced(_)).
+        let shutdown_dir = tempfile::tempdir().unwrap();
+        let db_path = shutdown_dir.path().join("state.db");
+        let log_path = shutdown_dir.path().join("raft.log");
+        let (client, mut actor, receiver) = super::open(
+            &db_path,
+            &log_path,
+            ReplicaConfig {
+                node_id: 1,
+                voters: vec![1],
+                learners: Vec::new(),
+                bootstrap: None,
+            },
+            Durability::Persisted,
+            QuorumPolicy::default(),
+            Arc::new(Changed::default()),
+            Owned::unbudgeted(lease(&db_path), None),
+            Instant::now() + Duration::from_secs(60),
+            Arc::new(Instant::now),
+        )
+        .unwrap();
+        let handle = client.handle();
+        let owner_thread = std::thread::spawn(move || actor.run(receiver));
+        assert!(
+            handle
+                .wait_leader(0, Instant::now() + Duration::from_secs(10))
+                .is_ok()
+        );
+        assert!(handle.flapping().is_ok());
+
+        // Cut the log disk and submit a write -> owner fences and Actor::run exits.
+        set_disk(&log_path, LogDisk::Cut).unwrap();
+        let _ = client.submit(
+            String::new(),
+            Operation::Call(
+                Mutex::new(Some(Box::new(|db| {
+                    db.exec("CREATE TABLE IF NOT EXISTS f(x INTEGER); INSERT INTO f VALUES(1)")?;
+                    Ok(Box::new(()) as Box<dyn Any + Send>)
+                }))),
+                api::REQUEST_MAX,
+            ),
+            None,
+            Instant::now() + Duration::from_secs(10),
+        );
+        owner_thread.join().unwrap();
+        assert!(matches!(handle.flapping(), Err(Refusal::Fenced(_))));
     }
 }
