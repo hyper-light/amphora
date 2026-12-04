@@ -14,6 +14,7 @@
 //! the switch that puts a connection's B-trees on this storage ([`switch`]); then many writers
 //! through SQL against a serial replay (`many_writers`) and Elle's checks through SQL (`elle_sql`).
 
+pub mod adaptive_cc;
 pub mod blink;
 #[cfg(test)]
 mod cancel_bench;
@@ -44,6 +45,7 @@ mod many_writers;
 pub mod memory;
 pub mod mv3c_repair;
 pub mod overflow;
+pub mod oze_mvsg;
 pub mod page;
 pub mod pool;
 pub mod prefetch;
