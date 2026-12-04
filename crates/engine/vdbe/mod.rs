@@ -45,6 +45,7 @@ pub mod morsel_scan;
 mod native_extension_tests;
 pub mod row_counts;
 pub mod row_header;
+pub(crate) mod rowid_point_lookup;
 pub mod rowset;
 pub mod sorter;
 pub(crate) mod star_order;
@@ -1611,6 +1612,37 @@ impl ProgramState {
         self.parameters.get(i).cloned().unwrap_or(Value::Null)
     }
 
+    #[inline]
+    pub(crate) fn get_parameter_ref(&self, index: NonZero<usize>) -> Option<&Value> {
+        let i = index.get().checked_sub(1)?;
+        self.parameters.get(i)
+    }
+
+    #[inline]
+    pub(crate) fn registers_mut(&mut self) -> &mut [Register] {
+        &mut self.registers
+    }
+
+    /// Exposes `registers[start_reg .. start_reg + count]` as the active [`Row`] without
+    /// duplicating raw-pointer construction outside `vdbe`.
+    #[inline]
+    pub(crate) fn set_result_row(&mut self, start_reg: usize, count: usize) -> bool {
+        let Some(end) = start_reg.checked_add(count) else {
+            return false;
+        };
+        if end > self.registers.len() {
+            return false;
+        }
+        let Some(first) = self.registers.get(start_reg) else {
+            return false;
+        };
+        self.result_row = Some(Row {
+            values: first as *const Register,
+            count,
+        });
+        true
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         self.check_countdown = 1;
         self.last_checked_vm_steps = self.metrics.vm_steps;
@@ -2533,6 +2565,8 @@ pub struct PreparedProgram {
     /// Amphora (query speed step 7, QT.7): the scanned table cursors whose leaves are decoded
     /// into column batches, when the connection's switch was on as the program was built.
     pub leaf_batch_plan: Option<Arc<leaf_batch::BatchPlan>>,
+    /// Direct compiled plan for clean single-table `MAIN_DB_ID` `SeekRowid` point-lookup `SELECT`s.
+    pub(crate) rowid_point_lookup: Option<rowid_point_lookup::RowidPointLookupPlan>,
     /// Amphora (G5 step 4, T-G5.4.3): the scan cursors that may skip rows by a summary, with
     /// their filters' integer bounds (`skipping/scan.rs`).
     pub skip_hints: Vec<crate::skipping::SkipHint>,

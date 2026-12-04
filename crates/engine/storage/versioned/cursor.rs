@@ -969,6 +969,27 @@ impl VersionedCursor {
             .with_tree(self.tree, |vt| Ok(vt.init_and_next_rowid(seed)))
     }
 
+    /// Lock-free contiguous block reservation of `count` strictly disjoint auto-generated rowids
+    /// `(base_max + 1)..=(base_max + count)` backed by the table tree's `RowidAllocator` (lazily
+    /// seeded once from [`VersionedCursor::largest_rowid`] without recording an SSI tail-of-table
+    /// range read, `AC-NS.2.1`). Returns `Ok(None)` if `count` would overflow `i64::MAX`.
+    pub(crate) fn next_rowid_block(&mut self, count: usize) -> Result<Option<i64>> {
+        let Ok(count_i64) = i64::try_from(count) else {
+            return Ok(None);
+        };
+        if let Some(base_max) = self
+            .db
+            .v
+            .with_tree(self.tree, |vt| Ok(vt.try_next_rowid_block(count_i64)))?
+        {
+            return Ok(base_max);
+        }
+        let seed = self.largest_rowid()?;
+        self.db.v.with_tree(self.tree, |vt| {
+            Ok(vt.init_and_next_rowid_block(seed, count_i64))
+        })
+    }
+
     /// Keeps, for the transaction's commit's validation, that the cursor read the keys from
     /// `from` to `to` (none: from the least, to the greatest): `Versioned::keep_read`. A reading
     /// cursor keeps none (a snapshot never validates), nor one whose transaction has ended.
@@ -2235,6 +2256,14 @@ impl CursorTrait for VersionedCursor {
             .map(|r| r.get_value().as_value_ref())
             .collect();
         done(self.seek_values(&values, op))
+    }
+
+    fn seek_unpacked_values(
+        &mut self,
+        key_values: &[ValueRef<'_>],
+        op: SeekOp,
+    ) -> IOResultOr<SeekResult> {
+        done(self.seek_values(key_values, op))
     }
 
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {

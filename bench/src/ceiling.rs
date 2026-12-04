@@ -53,7 +53,7 @@ fn parse_opts() -> anyhow::Result<Opts> {
         rows: 100_000,
         batch: 256,
         seconds: 5,
-        dir: PathBuf::from("/Users/adalundhe/.cache/astack/amphora-redteam/ceiling-bench"),
+        dir: std::env::temp_dir().join("amphora-ceiling"),
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {

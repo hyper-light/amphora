@@ -621,6 +621,7 @@ pub(crate) struct StatementActivity {
 
 pub(crate) struct ExplicitCheckpointGuard {
     activity: Arc<Mutex<StatementActivity>>,
+    active_flag: Arc<AtomicBool>,
     pager: Arc<Pager>,
 }
 
@@ -635,6 +636,7 @@ impl Drop for ExplicitCheckpointGuard {
             "dropping an inactive explicit checkpoint guard"
         );
         activity.explicit_checkpoint_active = false;
+        self.active_flag.store(false, Ordering::SeqCst);
     }
 }
 
@@ -914,6 +916,10 @@ pub struct Connection {
     pub(crate) n_active_blob_statements: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     pub(crate) statement_activity: Arc<Mutex<StatementActivity>>,
+    /// Lock-free Dekker mirror of `StatementActivity::explicit_checkpoint_active` so
+    /// [`Connection::start_root_statement`] avoids acquiring `statement_activity` when no
+    /// explicit checkpoint is active.
+    pub(crate) explicit_checkpoint_active: Arc<AtomicBool>,
     /// Whether pragma ignore_check_constraints=ON for this connection
     pub(super) check_constraints_pragma: AtomicBool,
     /// Track when each virtual table instance is currently in transaction.
@@ -7832,6 +7838,11 @@ impl Connection {
         self.progress_handler.should_interrupt(prev_steps, vm_steps)
     }
 
+    #[inline]
+    pub(crate) fn has_progress_handler(&self) -> bool {
+        self.progress_handler.is_enabled()
+    }
+
     /// Request interruption of currently running root statements on this connection.
     /// If no root statement is active, the request is ignored to match SQLite semantics.
     pub fn interrupt(&self) {
@@ -7853,6 +7864,11 @@ impl Connection {
     }
 
     pub(crate) fn start_root_statement(&self) -> Result<()> {
+        self.n_active_root_statements.fetch_add(1, Ordering::SeqCst);
+        if !self.explicit_checkpoint_active.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.n_active_root_statements.fetch_sub(1, Ordering::SeqCst);
         let activity = self.statement_activity.lock();
         if activity.explicit_checkpoint_active {
             return Err(LimboError::StatementsInProgress(
@@ -7874,15 +7890,28 @@ impl Connection {
     ) -> Result<ExplicitCheckpointGuard> {
         let statements_expected = if from_statement { 1 } else { 0 };
         let mut activity = self.statement_activity.lock();
+        if activity.explicit_checkpoint_active {
+            return Err(LimboError::StatementsInProgress(
+                "cannot checkpoint while another statement is active",
+            ));
+        }
+        // Publish before reading `n_active_root_statements` (Dekker pair with
+        // `start_root_statement`).
+        self.explicit_checkpoint_active
+            .store(true, Ordering::SeqCst);
         // Parked incremental blob handles don't count: they hold a Root
         // statement open for their whole lifetime, but between blob
         // operations they just sit on their row and re-position on their
         // next blob operation after the checkpoint's cache clear. Counting
         // them would make one open blob handle block every explicit
         // checkpoint until it is closed.
-        let active_non_blob = self.n_active_root_statements.load(Ordering::SeqCst)
-            - self.n_active_blob_statements.load(Ordering::SeqCst);
-        if activity.explicit_checkpoint_active || active_non_blob != statements_expected {
+        let active_non_blob = self
+            .n_active_root_statements
+            .load(Ordering::SeqCst)
+            .saturating_sub(self.n_active_blob_statements.load(Ordering::SeqCst));
+        if active_non_blob != statements_expected {
+            self.explicit_checkpoint_active
+                .store(false, Ordering::SeqCst);
             return Err(LimboError::StatementsInProgress(
                 "cannot checkpoint while another statement is active",
             ));
@@ -7890,6 +7919,7 @@ impl Connection {
         activity.explicit_checkpoint_active = true;
         Ok(ExplicitCheckpointGuard {
             activity: self.statement_activity.clone(),
+            active_flag: self.explicit_checkpoint_active.clone(),
             pager,
         })
     }

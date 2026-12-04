@@ -2710,7 +2710,7 @@ fn op_column_fetch_other(
     Ok(InsnFunctionStepResult::Step)
 }
 
-fn apply_column_default(default: &Option<Value>, reg: &mut Register) -> Result<()> {
+pub(crate) fn apply_column_default(default: &Option<Value>, reg: &mut Register) -> Result<()> {
     let Some(default) = default else {
         reg.set_null();
         return Ok(());

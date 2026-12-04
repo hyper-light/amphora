@@ -418,12 +418,36 @@ impl ReadSnapshot<'_> {
 
     /// Copies bytes `byte_range` into the front of `out`, loading only the `u64` words overlapping
     /// `byte_range` (relaxed loads, checked by [`Self::validate`] / [`Self::finish`]): how many.
+    #[inline]
     pub fn read_bytes(
         &self,
         byte_range: Range<usize>,
         out: &mut [u8],
     ) -> Result<usize, ReadRefused> {
         read_atomic_byte_range(&self.frame.words, byte_range, out).ok_or(ReadRefused::OutOfFrame)
+    }
+
+    /// Reads a little-endian `u16` at `at` directly from 1–2 relaxed `AtomicU64` word loads
+    /// without intermediate byte-buffer copies (validated by [`Self::validate`] / [`Self::finish`]).
+    #[inline]
+    pub fn read_u16(&self, at: usize) -> Result<u16, ReadRefused> {
+        read_atomic_u16(&self.frame.words, at).ok_or(ReadRefused::OutOfFrame)
+    }
+
+    /// Reads a little-endian `u64` at `at` directly from 1–2 relaxed `AtomicU64` word loads
+    /// without intermediate byte-buffer copies.
+    #[inline]
+    pub fn read_u64_le(&self, at: usize) -> Result<u64, ReadRefused> {
+        read_atomic_u64_le(&self.frame.words, at).ok_or(ReadRefused::OutOfFrame)
+    }
+
+    /// Reads a big-endian `u64` at `at` directly from 1–2 relaxed `AtomicU64` word loads
+    /// without intermediate byte-buffer copies.
+    #[inline]
+    pub fn read_u64_be(&self, at: usize) -> Result<u64, ReadRefused> {
+        read_atomic_u64_le(&self.frame.words, at)
+            .map(u64::swap_bytes)
+            .ok_or(ReadRefused::OutOfFrame)
     }
 
     /// Checks that no writer has touched the frame since the read began without consuming the
@@ -445,8 +469,49 @@ impl ReadSnapshot<'_> {
     }
 }
 
+/// Reads a little-endian `u16` at byte offset `at` from `words_all` using 1–2 relaxed word loads.
+#[inline]
+fn read_atomic_u16(words_all: &[AtomicU64; PAGE_WORDS], at: usize) -> Option<u16> {
+    let end = at.checked_add(2)?;
+    if end > PAGE_SIZE {
+        return None;
+    }
+    let w = at >> 3;
+    let rem = at & 7;
+    let lo = words_all.get(w)?.load(Ordering::Relaxed);
+    if rem <= 6 {
+        let shift = rem << 3;
+        u16::try_from((lo >> shift) & 0xffff).ok()
+    } else {
+        let hi = words_all.get(w.checked_add(1)?)?.load(Ordering::Relaxed);
+        let merged = (lo >> 56) | ((hi & 0xff) << 8);
+        u16::try_from(merged).ok()
+    }
+}
+
+/// Reads a little-endian `u64` at byte offset `at` from `words_all` using 1–2 relaxed word loads.
+#[inline]
+fn read_atomic_u64_le(words_all: &[AtomicU64; PAGE_WORDS], at: usize) -> Option<u64> {
+    let end = at.checked_add(8)?;
+    if end > PAGE_SIZE {
+        return None;
+    }
+    let w = at >> 3;
+    let rem = at & 7;
+    let lo = words_all.get(w)?.load(Ordering::Relaxed);
+    if rem == 0 {
+        Some(lo)
+    } else {
+        let hi = words_all.get(w.checked_add(1)?)?.load(Ordering::Relaxed);
+        let shift = rem << 3;
+        let inv = 64usize.checked_sub(shift)?;
+        Some((lo >> shift) | (hi << inv))
+    }
+}
+
 /// Copies bytes `byte_range` from `words` into the front of `out`, touching only overlapping
 /// `AtomicU64` words. Returns `None` if `byte_range` or `out` is out of bounds.
+#[inline]
 fn read_atomic_byte_range(
     words_all: &[AtomicU64; PAGE_WORDS],
     byte_range: Range<usize>,
@@ -460,32 +525,42 @@ fn read_atomic_byte_range(
     if len == 0 {
         return Some(0);
     }
-    let word_bytes = std::mem::size_of::<u64>();
-    let start_word = byte_range.start.checked_div(word_bytes)?;
-    let end_word = byte_range
-        .end
-        .checked_sub(1)?
-        .checked_div(word_bytes)?
-        .checked_add(1)?;
-    let words = words_all.get(start_word..end_word)?;
+    let mut pos = byte_range.start;
     let mut written = 0usize;
-    for (idx, word_atomic) in words.iter().enumerate() {
-        let word_idx = start_word.checked_add(idx)?;
-        let word_byte_start = word_idx.checked_mul(word_bytes)?;
-        let word_byte_end = word_byte_start.checked_add(word_bytes)?;
-        let copy_start = byte_range.start.max(word_byte_start);
-        let copy_end = byte_range.end.min(word_byte_end);
-        let in_word_start = copy_start.checked_sub(word_byte_start)?;
-        let in_word_end = copy_end.checked_sub(word_byte_start)?;
-        let chunk_len = in_word_end.checked_sub(in_word_start)?;
-        let le = word_atomic.load(Ordering::Relaxed).to_le_bytes();
-        let src_slice = le.get(in_word_start..in_word_end)?;
-        let dst_end = written.checked_add(chunk_len)?;
-        let dst_slice = dst.get_mut(written..dst_end)?;
-        dst_slice.copy_from_slice(src_slice);
-        written = dst_end;
+    let head_rem = pos & 7;
+    if head_rem != 0 {
+        let take = (8usize.checked_sub(head_rem)?).min(len);
+        let le = words_all
+            .get(pos >> 3)?
+            .load(Ordering::Relaxed)
+            .to_le_bytes();
+        let src = le.get(head_rem..head_rem.checked_add(take)?)?;
+        dst.get_mut(..take)?.copy_from_slice(src);
+        pos = pos.checked_add(take)?;
+        written = take;
     }
-    Some(written)
+    let remaining = len.checked_sub(written)?;
+    let full_words = remaining >> 3;
+    if full_words > 0 {
+        let start_word = pos >> 3;
+        let words = words_all.get(start_word..start_word.checked_add(full_words)?)?;
+        let mid_end = written.checked_add(full_words << 3)?;
+        let mid_dst = dst.get_mut(written..mid_end)?;
+        for (word_atomic, dst_chunk) in words.iter().zip(mid_dst.chunks_exact_mut(8)) {
+            dst_chunk.copy_from_slice(&word_atomic.load(Ordering::Relaxed).to_le_bytes());
+        }
+        pos = pos.checked_add(full_words << 3)?;
+        written = mid_end;
+    }
+    let tail = len.checked_sub(written)?;
+    if tail > 0 {
+        let le = words_all
+            .get(pos >> 3)?
+            .load(Ordering::Relaxed)
+            .to_le_bytes();
+        dst.get_mut(written..len)?.copy_from_slice(le.get(..tail)?);
+    }
+    Some(len)
 }
 
 /// A frame held for writing: its sequence odd until this is dropped.
@@ -495,6 +570,22 @@ pub struct WriteLatch<'f> {
 }
 
 impl WriteLatch<'_> {
+    /// Reads a little-endian `u16` at `at` from the exclusively latched frame with 1–2 relaxed
+    /// word loads.
+    #[inline]
+    pub fn read_u16_locked(&self, at: usize) -> Result<u16, OutOfFrame> {
+        read_atomic_u16(&self.frame.words, at).ok_or(OutOfFrame { at, len: 2 })
+    }
+
+    /// Reads a big-endian `u64` at `at` from the exclusively latched frame with 1–2 relaxed word
+    /// loads.
+    #[inline]
+    pub fn read_u64_be_locked(&self, at: usize) -> Result<u64, OutOfFrame> {
+        read_atomic_u64_le(&self.frame.words, at)
+            .map(u64::swap_bytes)
+            .ok_or(OutOfFrame { at, len: 8 })
+    }
+
     /// Copies bytes `byte_range` directly from the exclusively latched frame into the front of
     /// `out`, loading only the `AtomicU64` words overlapping `byte_range`.
     pub fn read_bytes_locked(
@@ -539,46 +630,61 @@ impl WriteLatch<'_> {
             at: byte_offset,
             len: bytes.len(),
         };
-        let end = byte_offset.checked_add(bytes.len()).ok_or(refused)?;
+        let len = bytes.len();
+        let end = byte_offset.checked_add(len).ok_or(refused)?;
         if end > PAGE_SIZE {
             return Err(refused);
         }
-        if bytes.is_empty() {
+        if len == 0 {
             return Ok(0);
         }
-        let word_bytes = std::mem::size_of::<u64>();
-        let start_word = byte_offset.checked_div(word_bytes).ok_or(refused)?;
-        let end_word = end
-            .checked_sub(1)
-            .and_then(|last| last.checked_div(word_bytes))
-            .and_then(|w| w.checked_add(1))
-            .ok_or(refused)?;
-        let slots = self.frame.words.get(start_word..end_word).ok_or(refused)?;
         self.frame.bump_mutation_epoch();
+        let mut pos = byte_offset;
         let mut read = 0usize;
-        for (idx, slot) in slots.iter().enumerate() {
-            let word_idx = start_word.checked_add(idx).ok_or(refused)?;
-            let word_byte_start = word_idx.checked_mul(word_bytes).ok_or(refused)?;
-            let word_byte_end = word_byte_start.checked_add(word_bytes).ok_or(refused)?;
-            let copy_start = byte_offset.max(word_byte_start);
-            let copy_end = end.min(word_byte_end);
-            let in_word_start = copy_start.checked_sub(word_byte_start).ok_or(refused)?;
-            let in_word_end = copy_end.checked_sub(word_byte_start).ok_or(refused)?;
-            let chunk_len = in_word_end.checked_sub(in_word_start).ok_or(refused)?;
-            let read_end = read.checked_add(chunk_len).ok_or(refused)?;
-            let src = bytes.get(read..read_end).ok_or(refused)?;
-            if in_word_start == 0 && in_word_end == word_bytes {
-                let arr: [u8; 8] = src.try_into().map_err(|_| refused)?;
-                slot.store(u64::from_le_bytes(arr), Ordering::Relaxed);
-            } else {
-                let mut le = slot.load(Ordering::Relaxed).to_le_bytes();
-                let dst = le.get_mut(in_word_start..in_word_end).ok_or(refused)?;
-                dst.copy_from_slice(src);
-                slot.store(u64::from_le_bytes(le), Ordering::Relaxed);
-            }
-            read = read_end;
+        let mut words_written = 0usize;
+        let head_rem = pos & 7;
+        if head_rem != 0 {
+            let take = (8usize.checked_sub(head_rem).ok_or(refused)?).min(len);
+            let slot = self.frame.words.get(pos >> 3).ok_or(refused)?;
+            let mut le = slot.load(Ordering::Relaxed).to_le_bytes();
+            let dst = le
+                .get_mut(head_rem..head_rem.checked_add(take).ok_or(refused)?)
+                .ok_or(refused)?;
+            dst.copy_from_slice(bytes.get(..take).ok_or(refused)?);
+            slot.store(u64::from_le_bytes(le), Ordering::Relaxed);
+            pos = pos.checked_add(take).ok_or(refused)?;
+            read = take;
+            words_written = words_written.checked_add(1).ok_or(refused)?;
         }
-        Ok(slots.len())
+        let remaining = len.checked_sub(read).ok_or(refused)?;
+        let full_words = remaining >> 3;
+        if full_words > 0 {
+            let start_word = pos >> 3;
+            let slots = self
+                .frame
+                .words
+                .get(start_word..start_word.checked_add(full_words).ok_or(refused)?)
+                .ok_or(refused)?;
+            let mid_end = read.checked_add(full_words << 3).ok_or(refused)?;
+            let mid_src = bytes.get(read..mid_end).ok_or(refused)?;
+            for (slot, chunk) in slots.iter().zip(mid_src.as_chunks::<8>().0) {
+                slot.store(u64::from_le_bytes(*chunk), Ordering::Relaxed);
+            }
+            pos = pos.checked_add(full_words << 3).ok_or(refused)?;
+            read = mid_end;
+            words_written = words_written.checked_add(full_words).ok_or(refused)?;
+        }
+        let tail = len.checked_sub(read).ok_or(refused)?;
+        if tail > 0 {
+            let slot = self.frame.words.get(pos >> 3).ok_or(refused)?;
+            let mut le = slot.load(Ordering::Relaxed).to_le_bytes();
+            le.get_mut(..tail)
+                .ok_or(refused)?
+                .copy_from_slice(bytes.get(read..len).ok_or(refused)?);
+            slot.store(u64::from_le_bytes(le), Ordering::Relaxed);
+            words_written = words_written.checked_add(1).ok_or(refused)?;
+        }
+        Ok(words_written)
     }
 
     /// Stores all `PAGE_SIZE` bytes of `bytes` as little-endian words.

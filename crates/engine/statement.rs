@@ -400,6 +400,22 @@ pub struct Statement {
     /// Amphora (PL.8, lane pl8-17): where the exact search that follows this statement's fast plan
     /// hands its plan back, taken as a run starts (`background_search.rs`).
     exact_search: Option<Arc<crate::background_search::SearchSlot>>,
+    /// Explicit execution phase for direct single-table `SeekRowid` point-lookup fast path
+    /// (`no-implicit-states`).
+    fast_rowid_state: FastRowidState,
+    /// True while output registers hold warmed `Value::Text`/`Value::Blob` buffers from a prior
+    /// fast point lookup and must be cleared before falling back to standard VDBE.
+    fast_rowid_registers_dirty: bool,
+    /// Cached `(catalog_epoch, VTree, Descender, scratch)` for the direct `SeekRowid` fast path.
+    fast_rowid_cache: Option<Box<crate::storage::versioned::switch::FastRowidCache>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FastRowidState {
+    #[default]
+    Inactive,
+    YieldedRow,
+    Done,
 }
 
 /// Amphora (PL.7): a run timed for the fitted cost model (`optimizer::cost_fit`): its counters
@@ -515,6 +531,9 @@ impl Statement {
             cost_sample: None,
             handed_off: false,
             exact_search: None,
+            fast_rowid_state: FastRowidState::Inactive,
+            fast_rowid_registers_dirty: false,
+            fast_rowid_cache: None,
         }
     }
 
@@ -889,13 +908,167 @@ impl Statement {
         }
     }
 
+    #[inline]
+    fn clear_fast_rowid_registers(&mut self) {
+        if !self.fast_rowid_registers_dirty {
+            return;
+        }
+        self.fast_rowid_registers_dirty = false;
+        if let Some(plan) = self.program.rowid_point_lookup.as_ref() {
+            if let Some(end) = plan.start_reg.checked_add(plan.count) {
+                if let Some(slice) = self.state.registers_mut().get_mut(plan.start_reg..end) {
+                    for reg in slice {
+                        reg.set_null();
+                    }
+                    return;
+                }
+            }
+        }
+        for reg in self.state.registers_mut().iter_mut() {
+            reg.set_null();
+        }
+    }
+
+    #[inline]
+    fn try_step_rowid_point_fast(&mut self) -> Result<Option<StepResult>> {
+        use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
+        use crate::vdbe::rowid_point_lookup::RowidKeySource;
+
+        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
+            return Ok(None);
+        };
+        if !matches!(self.query_mode, QueryMode::Normal)
+            || self.origin != StatementOrigin::Root
+            || self.is_blob_handle
+            || self.busy_handler_state.is_some()
+            || self.lock_release.is_some()
+            || self.exact_search.is_some()
+            || self.generic.is_some()
+            || self.custom_run.is_some()
+            || self.cost_sample.is_some()
+            || self.query_timeout_override.is_some()
+            || self.program.reads_parameter_values
+        {
+            return Ok(None);
+        }
+        let conn = &self.program.connection;
+        let Some(switch) = conn.main_versioned() else {
+            return Ok(None);
+        };
+        if !conn.get_auto_commit()
+            || !matches!(conn.get_tx_state(), TransactionState::None)
+            || conn.is_closed()
+            || conn.is_interrupted()
+            || conn.has_progress_handler()
+            || self.pager.read_ended()
+            || conn.get_query_timeout_ms() != 0
+            || !self.program.prepare_context.matches_connection(conn)
+            || self.statistics_moved()
+            || self.state.db_mv_store(conn).is_some()
+        {
+            return Ok(None);
+        }
+        let rowid = match plan.key {
+            RowidKeySource::Const(v) => v,
+            RowidKeySource::Param(index) => match self.state.get_parameter_ref(index) {
+                Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => *v,
+                _ => return Ok(None),
+            },
+        };
+        if !self.counted_as_active_root {
+            conn.start_root_statement()?;
+            self.counted_as_active_root = true;
+        }
+        let root_page = plan.root_page;
+        let schema_cookie = plan.schema_cookie;
+        let start_reg = plan.start_reg;
+        let count = plan.count;
+        let cache = self
+            .fast_rowid_cache
+            .get_or_insert_with(|| Box::new(FastRowidCache::default()));
+        let registers = self.state.registers_mut();
+        let outcome = match switch.read_rowid_point_fast(
+            root_page,
+            schema_cookie,
+            rowid,
+            cache,
+            |record_bytes| plan.decode_row(rowid, record_bytes, registers),
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.clear_fast_rowid_registers();
+                self.release_active_root_if_counted();
+                return Err(err);
+            }
+        };
+        match outcome {
+            FastRowidOutcome::Found => {
+                self.runs_since_planned = self.runs_since_planned.saturating_add(1);
+                self.fast_rowid_registers_dirty = true;
+                self.fast_rowid_state = FastRowidState::YieldedRow;
+                self.busy = true;
+                self.has_returned_row = true;
+                self.state.execution_state = ProgramExecutionState::Running;
+                self.state.metrics.rows_read = self.state.metrics.rows_read.wrapping_add(1);
+                self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
+                self.state.metrics.btree_table_seeks =
+                    self.state.metrics.btree_table_seeks.wrapping_add(1);
+                if !self.state.set_result_row(start_reg, count) {
+                    self.fast_rowid_state = FastRowidState::Inactive;
+                    self.clear_fast_rowid_registers();
+                    return Ok(None);
+                }
+                Ok(Some(StepResult::Row))
+            }
+            FastRowidOutcome::NotFound => {
+                self.runs_since_planned = self.runs_since_planned.saturating_add(1);
+                self.fast_rowid_state = FastRowidState::Done;
+                self.busy = false;
+                self.state.execution_state = ProgramExecutionState::Done;
+                self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
+                self.state.metrics.btree_table_seeks =
+                    self.state.metrics.btree_table_seeks.wrapping_add(1);
+                let conn = &self.program.connection;
+                self.state
+                    .with_metrics(|metrics| conn.metrics.write().record_statement(metrics));
+                self.release_active_root_if_counted();
+                Ok(Some(StepResult::Done))
+            }
+            FastRowidOutcome::Fallback => {
+                self.clear_fast_rowid_registers();
+                Ok(None)
+            }
+        }
+    }
+
     fn step_inner(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         self.release_wait = None;
+        if self.fast_rowid_state == FastRowidState::YieldedRow {
+            self.fast_rowid_state = FastRowidState::Done;
+            self.state.result_row = None;
+            self.state.execution_state = ProgramExecutionState::Done;
+            self.busy = false;
+            let conn = &self.program.connection;
+            self.state
+                .with_metrics(|metrics| conn.metrics.write().record_statement(metrics));
+            self.release_active_root_if_counted();
+            return Ok(StepResult::Done);
+        }
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
         // `prepare_step` must not re-register this statement as a root.
         if self.analyze_refresh.is_some() {
             return self.drive_analyze_refresh(waker);
+        }
+        if self.fast_rowid_state == FastRowidState::Inactive
+            && matches!(self.state.execution_state, ProgramExecutionState::Init)
+        {
+            if let Some(res) = self.try_step_rowid_point_fast()? {
+                return Ok(res);
+            }
+            if self.fast_rowid_registers_dirty {
+                self.clear_fast_rowid_registers();
+            }
         }
         // Amphora (lane constants-22): the releases so far, read before the step tries its locks,
         // so a release after a failed try is seen when it waits ([`LockRelease::wait`]); this
@@ -1588,6 +1761,9 @@ impl Statement {
             self.counted_as_active_root,
         )?;
         self.program = program;
+        self.fast_rowid_state = FastRowidState::Inactive;
+        self.fast_rowid_registers_dirty = false;
+        self.fast_rowid_cache = None;
         // Load the parameters back into the state
         self.state.parameters = parameters;
         self.query_timeout_override = query_timeout_override;
@@ -2073,6 +2249,23 @@ impl Statement {
     }
 
     pub fn reset(&mut self) -> Result<()> {
+        if self.fast_rowid_state != FastRowidState::Inactive
+            && matches!(self.query_mode, QueryMode::Normal)
+            && self.custom_run.is_none()
+            && !self.handed_off
+            && self.analyze_refresh.is_none()
+            && self.busy_handler_state.is_none()
+        {
+            self.fast_rowid_state = FastRowidState::Inactive;
+            self.state.result_row = None;
+            self.state.execution_state = ProgramExecutionState::Init;
+            self.busy = false;
+            self.has_returned_row = false;
+            self.release_active_root_if_counted();
+            return Ok(());
+        }
+        self.fast_rowid_state = FastRowidState::Inactive;
+        self.fast_rowid_registers_dirty = false;
         self.close_custom_run();
         self.handed_off = false;
         self.reset_internal(None, None, false)

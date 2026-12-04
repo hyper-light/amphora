@@ -16,13 +16,16 @@
 //! before it replays a row of it.
 
 use super::blink::{Comparator, Descender};
-use super::cursor::{Access, KeyOrder, SharedTxn, VersionedCursor};
+use super::cursor::{rowid_key, Access, KeyOrder, SharedTxn, VersionedCursor};
 use super::disk::{Disk, Files, Simulated};
 use super::durable::Database as VDatabase;
 use super::memory::Source;
+use super::overflow;
 use super::pool::Room;
 use super::txn_arena::HeaderMetadata;
-use super::version::{Rules, Savepoint, Snapshot, Ts, TxnScratch, UnwrittenRefusal, Validation};
+use super::version::{
+    Clock, Rules, Savepoint, Snapshot, Ts, TxnScratch, UnwrittenRefusal, VTree, Validation,
+};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -544,6 +547,30 @@ impl Level {
     pub fn statement_snapshots(self) -> bool {
         matches!(self, Self::ReadUncommitted | Self::ReadCommitted)
     }
+}
+
+/// Per-statement cached tree handle, [`Descender`], and scratch buffer for
+/// [`Switch::read_rowid_point_fast`], avoiding per-query `Arc<VTree>` refcount churn and
+/// `Descender` inner-page cache rebuilds across `Statement::reset()`.
+#[derive(Default)]
+pub(crate) struct FastRowidCache {
+    epoch: u64,
+    tree_id: u64,
+    vtree: Option<Arc<VTree>>,
+    descender: Descender,
+    scratch: Vec<u8>,
+}
+
+/// Outcome of [`Switch::read_rowid_point_fast`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastRowidOutcome {
+    /// Target rowid found and decoded directly into the statement's output registers.
+    Found,
+    /// Target rowid absent in the pinned durable snapshot.
+    NotFound,
+    /// Precondition not met (explicit tx, schema mismatch, overflow row, unsafe SSI snapshot);
+    /// caller falls back transparently to standard VDBE execution.
+    Fallback,
 }
 
 /// Explicit active transaction/snapshot state on a connection's [`Switch`] (`no-implicit-states`):
@@ -1293,6 +1320,126 @@ impl Switch {
         };
         cursor.rebind(access)?;
         Ok(true)
+    }
+
+    /// Executes a single-table autocommit `FULL`-durability `SeekRowid` point lookup directly on
+    /// the versioned B-link tree under a pinned safe durable snapshot (`AC-NS.2.1`), invoking
+    /// `decode` on the validated record bytes when found and non-overflowing. Returns
+    /// [`FastRowidOutcome::Fallback`] whenever any precondition does not hold (active explicit
+    /// transaction, schema cookie mismatch, `synchronous != FULL`, unsafe SSI snapshot, overflow
+    /// row, or missing tree) so the caller runs standard VDBE with zero semantic divergence.
+    #[inline]
+    pub(crate) fn read_rowid_point_fast(
+        &self,
+        root_page: i64,
+        schema_cookie: u32,
+        rowid: i64,
+        cache: &mut FastRowidCache,
+        mut decode: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<FastRowidOutcome> {
+        if self.sync_mode() != SyncMode::Full
+            || self.owes.load(Ordering::Acquire) != 0
+            || !self.storage.schema_cookie_matches(schema_cookie)
+        {
+            return Ok(FastRowidOutcome::Fallback);
+        }
+        let Ok(tree) = tree_of(root_page) else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
+        let (idle_clean, is_ssi) = {
+            let state = self.state.lock();
+            let idle_clean = matches!(state.tx, ActiveTx::None)
+                && state.failed.is_none()
+                && state.statements.is_empty()
+                && state.named.is_empty()
+                && state.made.is_empty()
+                && state.dropped.is_empty()
+                && state.undone.is_empty();
+            let is_ssi = state.level.map_or_else(
+                || self.db.v.validation() == Validation::Ssi,
+                |lvl| lvl == Level::Serializable,
+            );
+            (idle_clean, is_ssi)
+        };
+        if !idle_clean {
+            return Ok(FastRowidOutcome::Fallback);
+        }
+        let seq_before = if is_ssi {
+            Some(self.db.v.clock.out_first_seq())
+        } else {
+            None
+        };
+        let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
+        let hint = if raw_hint == usize::MAX {
+            None
+        } else {
+            Some(raw_hint)
+        };
+        let Some((slot, snap)) = self.db.v.clock.pin_durable_read_snapshot_slot(hint)? else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
+        self.last_snap_slot.store(slot, Ordering::Relaxed);
+
+        struct SlotReleaseGuard<'a>(&'a Clock, usize);
+        impl Drop for SlotReleaseGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.close_snapshot_slot(self.1);
+            }
+        }
+        let guard = SlotReleaseGuard(&self.db.v.clock, slot);
+
+        let safe = !self.needs_latest_snapshot(snap.start, false)
+            && (!is_ssi
+                || (self.db.v.clock.max_out_first_commit_ts() <= snap.start
+                    && self.db.v.clock.has_no_older_open_txn(snap.start)));
+        if !safe {
+            return Ok(FastRowidOutcome::Fallback);
+        }
+
+        let epoch = self.db.v.catalog_epoch();
+        if cache.vtree.is_none() || cache.epoch != epoch || cache.tree_id != tree {
+            let Ok(vt) = self.db.v.tree(tree) else {
+                return Ok(FastRowidOutcome::Fallback);
+            };
+            cache.epoch = epoch;
+            cache.tree_id = tree;
+            cache.vtree = Some(vt);
+            cache.descender = Descender::new();
+        }
+        let Some(vt) = cache.vtree.as_ref() else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
+
+        let key8 = rowid_key(rowid);
+        let read_res = vt.read_value_fast(
+            &self.db.v.pool,
+            &mut cache.descender,
+            &self.db.v.clock,
+            &snap,
+            &key8,
+            &mut cache.scratch,
+            |val_bytes| {
+                if overflow::continues(&key8, val_bytes) {
+                    return Ok(false);
+                }
+                decode(val_bytes)?;
+                Ok(true)
+            },
+        )?;
+        drop(guard);
+
+        if let Some(before) = seq_before {
+            if self.db.v.clock.out_first_seq() != before {
+                return Err(LimboError::SerializationFailure);
+            }
+        }
+
+        Ok(match read_res {
+            Some(true) => FastRowidOutcome::Found,
+            Some(false) => FastRowidOutcome::Fallback,
+            None => FastRowidOutcome::NotFound,
+        })
     }
 
     /// A cursor on the tree at `root_page`, in the connection's transaction: keyed by rowid, or by
@@ -3136,5 +3283,135 @@ mod tests {
             let again = r_stmt.run_collect_rows().unwrap();
             assert_eq!(again, seen);
         }
+    }
+
+    /// Concurrent multi-writer K0-shaped `INSERT ... ON CONFLICT (session, id) DO UPDATE` with
+    /// secondary indexes across disjoint sessions must complete with 0 serialization/conflict
+    /// retries and exact table + index row counts.
+    #[test]
+    fn concurrent_disjoint_session_upsert_with_secondary_indexes_has_zero_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k0_upsert.db");
+        let io = Arc::new(crate::PlatformIO::new().unwrap());
+        let db = crate::Database::open(
+            io,
+            path.to_str().unwrap(),
+            crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+                .db_opts(crate::DatabaseOpts::new().with_without_rowid(true)),
+        )
+        .unwrap();
+        let setup = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        setup
+            .execute(
+                "CREATE TABLE events (
+                    session TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    ts INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (session, id)
+                )",
+            )
+            .unwrap();
+        setup
+            .execute("CREATE INDEX events_by_seq ON events(session, seq)")
+            .unwrap();
+        setup
+            .execute("CREATE INDEX events_by_ts ON events(ts)")
+            .unwrap();
+        drop(setup);
+
+        let writers = 8usize;
+        let batches_per_writer = 8usize;
+        let rows_per_batch = 16usize;
+        let barrier = Arc::new(std::sync::Barrier::new(writers));
+        let mut handles = Vec::with_capacity(writers);
+
+        for w in 0..writers {
+            let db = db.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let conn = db
+                    .connect(crate::ConnectOpts::new().with_versioned_storage())
+                    .unwrap();
+                conn.set_versioned_deferred_sync(true);
+                let mut sql = String::from(
+                    "INSERT INTO events(session, id, seq, ts, payload) VALUES ",
+                );
+                for r in 0..rows_per_batch {
+                    if r > 0 {
+                        sql.push(',');
+                    }
+                    sql.push_str("(?, ?, ?, ?, ?)");
+                }
+                sql.push_str(
+                    " ON CONFLICT(session, id) DO UPDATE SET seq = excluded.seq, ts = excluded.ts, payload = excluded.payload",
+                );
+                let mut stmt = conn.prepare(&sql).unwrap();
+                barrier.wait();
+                for b in 0..batches_per_writer {
+                    stmt.reset().unwrap();
+                    let session = format!("s-{w}");
+                    let mut p = 1usize;
+                    for r in 0..rows_per_batch {
+                        let seq = i64::try_from(b * rows_per_batch + r).unwrap();
+                        let id = format!("e-{w}-{seq}");
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(p).unwrap(),
+                            crate::Value::from_text(session.clone()),
+                        )
+                        .unwrap();
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(p + 1).unwrap(),
+                            crate::Value::from_text(id),
+                        )
+                        .unwrap();
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(p + 2).unwrap(),
+                            crate::Value::from_i64(seq),
+                        )
+                        .unwrap();
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(p + 3).unwrap(),
+                            crate::Value::from_i64(seq * 10 + i64::try_from(w).unwrap()),
+                        )
+                        .unwrap();
+                        stmt.bind_at(
+                            std::num::NonZeroUsize::new(p + 4).unwrap(),
+                            crate::Value::from_text(format!("p-{w}-{seq}")),
+                        )
+                        .unwrap();
+                        p += 5;
+                    }
+                    stmt.run_ignore_rows().expect(
+                        "disjoint-session ON CONFLICT batch must commit with 0 retries",
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let verify = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let storage = verify.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        let expected = i64::try_from(writers * batches_per_writer * rows_per_batch).unwrap();
+        let cnt = verify
+            .prepare("SELECT COUNT(*) FROM events")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(cnt, vec![vec![crate::Value::from_i64(expected)]]);
+        let idx_cnt = verify
+            .prepare("SELECT COUNT(*) FROM events WHERE seq >= 0")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(idx_cnt, vec![vec![crate::Value::from_i64(expected)]]);
     }
 }

@@ -267,6 +267,10 @@ pub struct GcWatermark {
 pub struct WorkerTable {
     global_epoch: PaddedAtomicU64,
     acquire_hint: PaddedAtomicUsize,
+    /// Number of currently pinned transaction slots (`is_txn == true`), isolated on its own
+    /// cache line so read-only SSI `oldest_txn_ts` checks exit in O(1) when zero transactions
+    /// are open without scanning cross-core `WorkerSlot` lines.
+    open_txn_count: PaddedAtomicUsize,
     initial_cap: usize,
     max_cap: usize,
     bucket_count: usize,
@@ -318,6 +322,7 @@ impl WorkerTable {
         Ok(Self {
             global_epoch: PaddedAtomicU64(AtomicU64::new(1)),
             acquire_hint: PaddedAtomicUsize(AtomicUsize::new(0)),
+            open_txn_count: PaddedAtomicUsize(AtomicUsize::new(0)),
             initial_cap,
             max_cap,
             bucket_count,
@@ -350,6 +355,7 @@ impl WorkerTable {
         Self {
             global_epoch: PaddedAtomicU64(AtomicU64::new(1)),
             acquire_hint: PaddedAtomicUsize(AtomicUsize::new(0)),
+            open_txn_count: PaddedAtomicUsize(AtomicUsize::new(0)),
             initial_cap,
             max_cap: effective_max,
             bucket_count,
@@ -656,15 +662,20 @@ impl WorkerTable {
         slot.read_closable.store(TS_UNPINNED, Ordering::Release);
         slot.epq_snap_ts.store(TS_UNPINNED, Ordering::Release);
         slot.is_txn.store(true, Ordering::Release);
+        self.open_txn_count.0.fetch_add(1, Ordering::SeqCst);
         let v0 = visible.load(Ordering::Acquire);
         if v0 == TS_UNPINNED {
-            slot.is_txn.store(false, Ordering::Release);
+            if slot.is_txn.swap(false, Ordering::AcqRel) {
+                self.open_txn_count.0.fetch_sub(1, Ordering::Release);
+            }
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
         }
         let Some(v1) = publish_stable(&slot.snap_ts, visible, v0) else {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
-            slot.is_txn.store(false, Ordering::Release);
+            if slot.is_txn.swap(false, Ordering::AcqRel) {
+                self.open_txn_count.0.fetch_sub(1, Ordering::Release);
+            }
             slot.in_use.store(false, Ordering::Release);
             return Err(LimboError::IntegerOverflow);
         };
@@ -727,9 +738,12 @@ impl WorkerTable {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.read_closable.store(TS_UNPINNED, Ordering::Release);
             slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
-            slot.is_txn.store(false, Ordering::Release);
+            let was_txn = slot.is_txn.swap(false, Ordering::AcqRel);
             slot.writing_gen.store(0, Ordering::Release);
             slot.in_use.store(false, Ordering::Release);
+            if was_txn {
+                self.open_txn_count.0.fetch_sub(1, Ordering::Release);
+            }
         }
     }
 
@@ -809,6 +823,9 @@ impl WorkerTable {
     #[must_use]
     pub fn oldest_txn_ts(&self, visible: &AtomicU64) -> u64 {
         let vis = visible.load(Ordering::Acquire);
+        if self.open_txn_count.0.load(Ordering::SeqCst) == 0 {
+            return vis;
+        }
         asymmetric_gc_barrier();
 
         let mut oldest = vis;

@@ -196,58 +196,41 @@ struct PageHeader {
     kind: u8,
     level: u8,
     count: usize,
+    content: usize,
     high_off: usize,
     right: Option<u64>,
     first: u64,
 }
 
+#[inline]
 fn snap_u16(snap: &ReadSnapshot<'_>, at: usize) -> std::result::Result<u16, ReadRefused> {
-    let end = at.checked_add(2).ok_or(ReadRefused::OutOfFrame)?;
-    let mut b = [0u8; 2];
-    snap.read_bytes(at..end, &mut b)?;
-    Ok(u16::from_le_bytes(b))
+    snap.read_u16(at)
 }
 
+#[inline]
 fn snap_u64(snap: &ReadSnapshot<'_>, at: usize) -> std::result::Result<u64, ReadRefused> {
-    let end = at.checked_add(8).ok_or(ReadRefused::OutOfFrame)?;
-    let mut b = [0u8; 8];
-    snap.read_bytes(at..end, &mut b)?;
-    Ok(u64::from_le_bytes(b))
+    snap.read_u64_le(at)
 }
 
+#[inline]
 fn snap_header(snap: &ReadSnapshot<'_>) -> std::result::Result<PageHeader, ReadRefused> {
-    let mut raw = [0u8; PAGE_HEADER];
-    snap.read_bytes(0..PAGE_HEADER, &mut raw)?;
+    let mut words = [0u64; 3];
+    snap.read_words(0..3, &mut words)?;
     snap.validate()?;
-    let kind = *raw.first().ok_or(ReadRefused::OutOfFrame)?;
-    let level = *raw.get(1).ok_or(ReadRefused::OutOfFrame)?;
-    let count = usize::from(u16::from_le_bytes(
-        raw.get(2..4)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .ok_or(ReadRefused::OutOfFrame)?,
-    ));
+    let [w0, right_raw, first] = words;
+    let kind = u8::try_from(w0 & 0xff).map_err(|_| ReadRefused::OutOfFrame)?;
+    let level = u8::try_from((w0 >> 8) & 0xff).map_err(|_| ReadRefused::OutOfFrame)?;
+    let count = usize::try_from((w0 >> 16) & 0xffff).map_err(|_| ReadRefused::OutOfFrame)?;
     if count > PAGE_MAX_SLOTS {
         return Err(ReadRefused::Changed);
     }
-    let high_off = usize::from(u16::from_le_bytes(
-        raw.get(6..8)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .ok_or(ReadRefused::OutOfFrame)?,
-    ));
-    let right_raw = u64::from_le_bytes(
-        raw.get(8..16)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .ok_or(ReadRefused::OutOfFrame)?,
-    );
-    let first = u64::from_le_bytes(
-        raw.get(16..24)
-            .and_then(|s| <[u8; 8]>::try_from(s).ok())
-            .ok_or(ReadRefused::OutOfFrame)?,
-    );
+    let content = usize::try_from((w0 >> 32) & 0xffff).map_err(|_| ReadRefused::OutOfFrame)?;
+    let high_off = usize::try_from((w0 >> 48) & 0xffff).map_err(|_| ReadRefused::OutOfFrame)?;
     Ok(PageHeader {
         kind,
         level,
         count,
+        content,
         high_off,
         right: if right_raw == 0 {
             None
@@ -258,12 +241,13 @@ fn snap_header(snap: &ReadSnapshot<'_>) -> std::result::Result<PageHeader, ReadR
     })
 }
 
+#[inline]
 fn snap_slot_offset(snap: &ReadSnapshot<'_>, i: usize) -> std::result::Result<usize, ReadRefused> {
     let pos = i
         .checked_mul(PAGE_SLOT)
         .and_then(|o| o.checked_add(PAGE_HEADER))
         .ok_or(ReadRefused::OutOfFrame)?;
-    Ok(usize::from(snap_u16(snap, pos)?))
+    Ok(usize::from(snap.read_u16(pos)?))
 }
 
 /// Reads the key and flags of the cell at `at` into `key_buf` and validates the seqlock before
@@ -375,8 +359,10 @@ fn inner_step(
     cmp: Compare<'_>,
     byte_order: bool,
 ) -> Result<InnerStep> {
-    if let Some(image) = d.cached(pool, page)? {
-        return image_step(image, key, cmp);
+    if !d.copies.is_empty() {
+        if let Some(image) = d.cached(pool, page)? {
+            return image_step(image, key, cmp);
+        }
     }
     let optimistic = {
         let (key_buf, _) = d.scratch_mut();
@@ -487,9 +473,10 @@ fn snap_cmp_key_bytes(
     snap: &ReadSnapshot<'_>,
     at: usize,
     target: &[u8],
+    target_u64: Option<u64>,
     key_buf: &mut [u8; page::MAX_CELL],
 ) -> std::result::Result<(page::Flags, Order, usize), ReadRefused> {
-    let hdr = snap_u16(snap, at)?;
+    let hdr = snap.read_u16(at)?;
     let flags = page::Flags {
         versioned: hdr & VERSIONED_BIT != 0,
         removed: hdr & REMOVED_BIT != 0,
@@ -503,13 +490,11 @@ fn snap_cmp_key_bytes(
     if end > page::PAGE_SIZE {
         return Err(ReadRefused::Changed);
     }
-    if klen == 8 && target.len() == 8 {
-        let mut cell8 = [0u8; 8];
-        snap.read_bytes(start..end, &mut cell8)?;
-        let mut target8 = [0u8; 8];
-        target8.copy_from_slice(target);
-        let ord = u64::from_be_bytes(cell8).cmp(&u64::from_be_bytes(target8));
-        return Ok((flags, ord, end));
+    if klen == 8 {
+        if let Some(target_be) = target_u64 {
+            let cell_be = snap.read_u64_be(start)?;
+            return Ok((flags, cell_be.cmp(&target_be), end));
+        }
     }
     snap.read_bytes(start..end, key_buf)?;
     let cell_key = key_buf.get(..klen).ok_or(ReadRefused::OutOfFrame)?;
@@ -518,6 +503,7 @@ fn snap_cmp_key_bytes(
 
 /// Byte-order fast path for [`optimistic_inner_step`]: avoids per-step seqlock barriers and
 /// dynamic comparator dispatch on rowid table trees.
+#[inline]
 fn optimistic_inner_step_bytes(
     snap: &ReadSnapshot<'_>,
     key: &[u8],
@@ -527,8 +513,9 @@ fn optimistic_inner_step_bytes(
     if (hdr.kind != KIND_LEAF && hdr.kind != KIND_INNER) || hdr.count > PAGE_MAX_SLOTS {
         return Err(ReadRefused::Changed);
     }
+    let target_u64 = <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes);
     if hdr.high_off != 0 {
-        let (_, ord, _) = snap_cmp_key_bytes(snap, hdr.high_off, key, key_buf)?;
+        let (_, ord, _) = snap_cmp_key_bytes(snap, hdr.high_off, key, target_u64, key_buf)?;
         // `ord` is `high.cmp(key)`; move right iff `key >= high` (`high <= key`).
         if ord != Order::Greater {
             return Ok(InnerStep::MoveRight(hdr.right));
@@ -550,12 +537,12 @@ fn optimistic_inner_step_bytes(
             )
             .ok_or(ReadRefused::OutOfFrame)?;
         let cell_off = snap_slot_offset(snap, mid)?;
-        let (_, ord, key_end) = snap_cmp_key_bytes(snap, cell_off, key, key_buf)?;
+        let (_, ord, key_end) = snap_cmp_key_bytes(snap, cell_off, key, target_u64, key_buf)?;
         match ord {
             Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
             Order::Greater => hi = mid,
             Order::Equal => {
-                let child = snap_u64(snap, key_end)?;
+                let child = snap.read_u64_le(key_end)?;
                 return Ok(InnerStep::Child {
                     child,
                     level: hdr.level,
@@ -568,13 +555,13 @@ fn optimistic_inner_step_bytes(
     } else {
         let prev = lo.checked_sub(1).ok_or(ReadRefused::OutOfFrame)?;
         let cell_off = snap_slot_offset(snap, prev)?;
-        let cell_hdr = snap_u16(snap, cell_off)?;
+        let cell_hdr = snap.read_u16(cell_off)?;
         let klen = usize::from(cell_hdr & KEY_LEN_MASK);
         let key_end = cell_off
             .checked_add(2)
             .and_then(|s| s.checked_add(klen))
             .ok_or(ReadRefused::OutOfFrame)?;
-        snap_u64(snap, key_end)?
+        snap.read_u64_le(key_end)?
     };
     Ok(InnerStep::Child {
         child,
@@ -584,6 +571,7 @@ fn optimistic_inner_step_bytes(
 
 /// Byte-order fast path for [`optimistic_leaf_lookup`]: inline 8-byte integer/lexicographical
 /// search without per-step seqlock fences or dynamic comparator calls.
+#[inline]
 fn optimistic_leaf_lookup_bytes(
     snap: &ReadSnapshot<'_>,
     key: &[u8],
@@ -594,8 +582,9 @@ fn optimistic_leaf_lookup_bytes(
     if hdr.kind != KIND_LEAF || hdr.level != 0 || hdr.count > PAGE_MAX_SLOTS {
         return Err(ReadRefused::Changed);
     }
+    let target_u64 = <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes);
     if hdr.high_off != 0 {
-        let (_, ord, _) = snap_cmp_key_bytes(snap, hdr.high_off, key, key_buf)?;
+        let (_, ord, _) = snap_cmp_key_bytes(snap, hdr.high_off, key, target_u64, key_buf)?;
         if ord != Order::Greater {
             return Ok(LeafProbe::MoveRight(hdr.right));
         }
@@ -610,7 +599,7 @@ fn optimistic_leaf_lookup_bytes(
             )
             .ok_or(ReadRefused::OutOfFrame)?;
         let cell_off = snap_slot_offset(snap, mid)?;
-        let (flags, ord, key_end) = snap_cmp_key_bytes(snap, cell_off, key, key_buf)?;
+        let (flags, ord, key_end) = snap_cmp_key_bytes(snap, cell_off, key, target_u64, key_buf)?;
         match ord {
             Order::Less => lo = mid.checked_add(1).ok_or(ReadRefused::OutOfFrame)?,
             Order::Greater => hi = mid,
@@ -618,7 +607,7 @@ fn optimistic_leaf_lookup_bytes(
                 if flags.removed {
                     return Ok(LeafProbe::Cell { flags, val_len: 0 });
                 }
-                let vlen = usize::from(snap_u16(snap, key_end)?);
+                let vlen = usize::from(snap.read_u16(key_end)?);
                 if vlen > page::MAX_CELL {
                     return Err(ReadRefused::Changed);
                 }
@@ -649,11 +638,9 @@ fn flags_to_bits(flags: page::Flags) -> u16 {
         | (if flags.removed { REMOVED_BIT } else { 0 })
 }
 
+#[inline]
 fn direct_u16(w: &DirectPageWrite<'_>, at: usize) -> Result<u16> {
-    let end = at.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
-    let mut b = [0u8; 2];
-    w.read_at(at..end, &mut b)?;
-    Ok(u16::from_le_bytes(b))
+    w.read_u16(at)
 }
 
 fn direct_header(w: &DirectPageWrite<'_>) -> Result<PageHeader> {
@@ -669,6 +656,11 @@ fn direct_header(w: &DirectPageWrite<'_>) -> Result<PageHeader> {
     if count > PAGE_MAX_SLOTS {
         return Err(corrupt_page("slot count past page"));
     }
+    let content = usize::from(u16::from_le_bytes(
+        raw.get(4..6)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .ok_or_else(|| corrupt_page("truncated header content"))?,
+    ));
     let high_off = usize::from(u16::from_le_bytes(
         raw.get(6..8)
             .and_then(|s| <[u8; 2]>::try_from(s).ok())
@@ -688,6 +680,7 @@ fn direct_header(w: &DirectPageWrite<'_>) -> Result<PageHeader> {
         kind,
         level,
         count,
+        content,
         high_off,
         right: if right_raw == 0 {
             None
@@ -745,10 +738,16 @@ fn direct_search_leaf(
     w: &DirectPageWrite<'_>,
     hdr: &PageHeader,
     key: &[u8],
+    byte_order: bool,
     cmp: Compare<'_>,
     key_buf: &mut [u8; page::MAX_CELL],
     val_buf: &mut [u8; page::MAX_CELL],
 ) -> Result<std::result::Result<FoundLeafCell, usize>> {
+    let target_u64 = if byte_order {
+        <[u8; 8]>::try_from(key).ok().map(u64::from_be_bytes)
+    } else {
+        None
+    };
     let (mut lo, mut hi) = (0usize, hdr.count);
     while lo < hi {
         let mid = lo
@@ -759,11 +758,44 @@ fn direct_search_leaf(
             )
             .ok_or(LimboError::IntegerOverflow)?;
         let cell_off = direct_slot_offset(w, mid)?;
-        let (raw_hdr, flags, klen, key_end) = direct_key_at(w, cell_off, key_buf)?;
-        let cell_key = key_buf
-            .get(..klen)
-            .ok_or_else(|| corrupt_page("key past scratch"))?;
-        match cmp(cell_key, key) {
+        let (raw_hdr, flags, ord, key_end) = if let Some(target_be) = target_u64 {
+            let raw_hdr = direct_u16(w, cell_off)?;
+            let flags = page::Flags {
+                versioned: raw_hdr & VERSIONED_BIT != 0,
+                removed: raw_hdr & REMOVED_BIT != 0,
+            };
+            let klen = usize::from(raw_hdr & KEY_LEN_MASK);
+            if klen > page::MAX_CELL {
+                return Err(corrupt_page("key length past max cell"));
+            }
+            let start = cell_off.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+            let end = start.checked_add(klen).ok_or(LimboError::IntegerOverflow)?;
+            if end > page::PAGE_SIZE {
+                return Err(corrupt_page("a key past the page"));
+            }
+            if klen == 8 {
+                let cell_be = w.read_u64_be(start)?;
+                (raw_hdr, flags, cell_be.cmp(&target_be), end)
+            } else {
+                w.read_at(start..end, key_buf)?;
+                let cell_key = key_buf
+                    .get(..klen)
+                    .ok_or_else(|| corrupt_page("key past scratch"))?;
+                (raw_hdr, flags, cell_key.cmp(key), end)
+            }
+        } else {
+            let (raw_hdr, flags, klen, key_end) = direct_key_at(w, cell_off, key_buf)?;
+            let cell_key = key_buf
+                .get(..klen)
+                .ok_or_else(|| corrupt_page("key past scratch"))?;
+            let ord = if byte_order {
+                cell_key.cmp(key)
+            } else {
+                cmp(cell_key, key)
+            };
+            (raw_hdr, flags, ord, key_end)
+        };
+        match ord {
             Order::Less => lo = mid.checked_add(1).ok_or(LimboError::IntegerOverflow)?,
             Order::Greater => hi = mid,
             Order::Equal => {
@@ -794,6 +826,109 @@ fn direct_search_leaf(
         }
     }
     Ok(Err(lo))
+}
+
+/// Inserts a new leaf cell directly into `w` without a 4 KiB shadow copy-in/copy-out whenever
+/// contiguous free space `[floor..content)` holds the cell and new slot. Returns `Ok(false)` when
+/// compaction or splitting is required so the caller falls back cleanly to `w.materialize()`.
+fn direct_insert_leaf(
+    w: &mut DirectPageWrite<'_>,
+    hdr: &PageHeader,
+    ins_idx: usize,
+    key: &[u8],
+    value: &[u8],
+    flags: page::Flags,
+    key_buf: &mut [u8; page::MAX_CELL],
+    val_buf: &mut [u8; page::MAX_CELL],
+) -> Result<bool> {
+    if ins_idx > hdr.count || key.len() > usize::from(KEY_LEN_MASK) {
+        return Ok(false);
+    }
+    let after = hdr
+        .count
+        .checked_add(1)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let floor = direct_slot_pos(after)?;
+    let cell_len = 2usize
+        .checked_add(key.len())
+        .and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_add(value.len()))
+        .ok_or(LimboError::IntegerOverflow)?;
+    if cell_len > key_buf.len() {
+        return Ok(false);
+    }
+    let Some(at) = hdr.content.checked_sub(cell_len).filter(|&a| a >= floor) else {
+        return Ok(false);
+    };
+    let k_hdr =
+        u16::try_from(key.len()).map_err(|_| LimboError::IntegerOverflow)? | flags_to_bits(flags);
+    let v_len = u16::try_from(value.len()).map_err(|_| LimboError::IntegerOverflow)?;
+    let at_u16 = u16::try_from(at).map_err(|_| LimboError::IntegerOverflow)?;
+    let after_u16 = u16::try_from(after).map_err(|_| LimboError::IntegerOverflow)?;
+
+    let key_end = 2usize
+        .checked_add(key.len())
+        .ok_or(LimboError::IntegerOverflow)?;
+    let val_start = key_end.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+    key_buf
+        .get_mut(..2)
+        .ok_or_else(|| corrupt_page("cell scratch header"))?
+        .copy_from_slice(&k_hdr.to_le_bytes());
+    key_buf
+        .get_mut(2..key_end)
+        .ok_or_else(|| corrupt_page("cell scratch key"))?
+        .copy_from_slice(key);
+    key_buf
+        .get_mut(key_end..val_start)
+        .ok_or_else(|| corrupt_page("cell scratch vlen"))?
+        .copy_from_slice(&v_len.to_le_bytes());
+    if !value.is_empty() {
+        key_buf
+            .get_mut(val_start..cell_len)
+            .ok_or_else(|| corrupt_page("cell scratch value"))?
+            .copy_from_slice(value);
+    }
+    let cell_bytes = key_buf
+        .get(..cell_len)
+        .ok_or_else(|| corrupt_page("cell scratch slice"))?;
+    w.write_at(at, cell_bytes)?;
+
+    let slot_pos = direct_slot_pos(ins_idx)?;
+    if ins_idx < hdr.count {
+        let shift_slots = hdr
+            .count
+            .checked_sub(ins_idx)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let total_bytes = shift_slots
+            .checked_mul(PAGE_SLOT)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let mut rem = total_bytes;
+        while rem > 0 {
+            let take = rem.min(val_buf.len());
+            let off = rem.checked_sub(take).ok_or(LimboError::IntegerOverflow)?;
+            let src_start = slot_pos
+                .checked_add(off)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let src_end = src_start
+                .checked_add(take)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let dst_start = src_start
+                .checked_add(PAGE_SLOT)
+                .ok_or(LimboError::IntegerOverflow)?;
+            w.read_at(src_start..src_end, val_buf)?;
+            let slice = val_buf
+                .get(..take)
+                .ok_or_else(|| corrupt_page("slot shift slice"))?;
+            w.write_at(dst_start, slice)?;
+            rem = off;
+        }
+    }
+    w.write_at(slot_pos, &at_u16.to_le_bytes())?;
+    let [a0, a1] = after_u16.to_le_bytes();
+    let [t0, t1] = at_u16.to_le_bytes();
+    let hdr_upd = [a0, a1, t0, t1];
+    w.write_at(2, &hdr_upd)?;
+    Ok(true)
 }
 
 fn direct_remove_slot(w: &mut DirectPageWrite<'_>, count: usize, at: usize) -> Result<()> {
@@ -1121,6 +1256,7 @@ impl Tree {
         key: &[u8],
         f: impl FnOnce(Option<Cell<'_>>) -> Result<(Change<'v>, R)>,
     ) -> Result<R> {
+        let byte_order = self.is_byte_order();
         let cmp = self.compare();
         let (mut leaf, path) = self.descend(pool, d, key)?;
         let mut moves = 0u64;
@@ -1134,14 +1270,19 @@ impl Tree {
                     let high = key_buf
                         .get(..hlen)
                         .ok_or_else(|| corrupt_page("high key past scratch"))?;
-                    if cmp(key, high) != Order::Less {
+                    let ord = if byte_order {
+                        key.cmp(high)
+                    } else {
+                        cmp(key, high)
+                    };
+                    if ord != Order::Less {
                         leaf = step_right(pool, &mut moves, leaf, hdr.right)?;
                         continue;
                     }
                 }
                 break (w, hdr);
             };
-            let found = direct_search_leaf(&w, &hdr, key, cmp, key_buf, val_buf)?;
+            let found = direct_search_leaf(&w, &hdr, key, byte_order, cmp, key_buf, val_buf)?;
             let cell = match &found {
                 Ok(loc) => Some(Cell {
                     flags: loc.flags,
@@ -1218,14 +1359,26 @@ impl Tree {
                     }
                 }
                 (Change::Put(value, flags), Err(ins_idx)) => {
-                    let mut full = w.materialize();
-                    if page::insert_flagged(&mut full, ins_idx, key, Tail::Value(&value), flags)? {
+                    if direct_insert_leaf(
+                        &mut w, &hdr, ins_idx, key, &value, flags, key_buf, val_buf,
+                    )? {
                         (None, false)
                     } else {
-                        let split =
-                            self.split_and_insert(pool, &mut full, leaf, key, &value, flags)?;
-                        let grew = self.grow(pool, &split)?;
-                        (Some(split), grew)
+                        let mut full = w.materialize();
+                        if page::insert_flagged(
+                            &mut full,
+                            ins_idx,
+                            key,
+                            Tail::Value(&value),
+                            flags,
+                        )? {
+                            (None, false)
+                        } else {
+                            let split =
+                                self.split_and_insert(pool, &mut full, leaf, key, &value, flags)?;
+                            let grew = self.grow(pool, &split)?;
+                            (Some(split), grew)
+                        }
                     }
                 }
             };

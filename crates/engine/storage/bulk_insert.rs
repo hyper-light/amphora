@@ -5259,7 +5259,8 @@ impl OpBulkInsertState {
                 let rowid = self.rowids.get(row_idx).copied();
                 if !check_unique {
                     // Non-unique index or NULL unique key on a brand-new rowid: `[key_cols..., rowid]`
-                    // cannot match any existing interior cell, so seek unpacked directly without `TryAdvance`.
+                    // cannot match any existing interior cell. On `VersionedCursor`, insert directly
+                    // by key without a redundant pre-insert seek or spurious SSI gap span.
                     let rid = rowid.ok_or_else(|| {
                         LimboError::InternalError("bulk insert rowid missing".into())
                     })?;
@@ -5273,6 +5274,46 @@ impl OpBulkInsertState {
                         data,
                         &mut key_buf,
                     )?;
+                    let is_versioned = state
+                        .cursors
+                        .get_mut(spec.cursor_id)
+                        .and_then(|c| c.as_mut())
+                        .is_some_and(|c| c.as_btree_mut().is_versioned());
+                    if is_versioned {
+                        let buf = self.record_reg.take_buf();
+                        let rec = ImmutableRecord::build(key_buf.iter().copied(), buf)?;
+                        let cursor_slot = state
+                            .cursors
+                            .get_mut(spec.cursor_id)
+                            .and_then(|c| c.as_mut());
+                        let Some(cursor) = cursor_slot else {
+                            self.record_reg.put_record_into_null_register(rec);
+                            return Err(LimboError::InternalError(
+                                "bulk insert index cursor missing".into(),
+                            ));
+                        };
+                        let btree = cursor.as_btree_mut() as &mut dyn Any;
+                        let inserted =
+                            if let Some(vcursor) = btree.downcast_mut::<VersionedCursor>() {
+                                vcursor.insert_index_direct(rec.as_record_ref())?;
+                                true
+                            } else {
+                                false
+                            };
+                        self.record_reg.put_record_into_null_register(rec);
+                        if inserted {
+                            state.record_rows_written(1);
+                            let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
+                                LimboError::InternalError("bulk insert entry pos overflow".into())
+                            })?;
+                            self.phase = BulkExecPhase::ApplyIndex {
+                                idx_pos,
+                                entry_pos: next_entry,
+                                step: WriteStep::Seek,
+                            };
+                            return Ok(IOResult::Done(()));
+                        }
+                    }
                     if let IOResult::IO(io) =
                         Self::seek_index_insert_unpacked(state, spec.cursor_id, &key_buf)?
                     {
@@ -6192,7 +6233,7 @@ impl OpBulkInsertState {
                     seek_done,
                 } => {
                     if let IOResult::IO(io) =
-                        self.run_k0_fetch_max_rowid(state, data, target_idx, seek_done)?
+                        self.run_k0_fetch_max_rowid(program, state, data, target_idx, seek_done)?
                     {
                         return Ok(IOResult::IO(io));
                     }
@@ -7506,6 +7547,7 @@ impl OpBulkInsertState {
     #[inline(never)]
     fn run_k0_fetch_max_rowid(
         &mut self,
+        program: &Program,
         state: &mut ProgramState,
         data: &BulkInsertData,
         target_idx: usize,
@@ -7521,6 +7563,40 @@ impl OpBulkInsertState {
             ));
         };
         if !seek_done {
+            // On versioned storage (non-Postgres dialect), reserve a strictly disjoint contiguous
+            // rowid block atomically from the table tree's `RowidAllocator` instead of calling
+            // `seek_to_last()`, eliminating tail-of-table SSI range conflicts and concurrent rowid
+            // collisions across multi-writer `ON CONFLICT` batches (`AC-NS.2.1`).
+            if program.connection.dialect().name() != "postgres" {
+                let btree = cursor.as_btree_mut() as &mut dyn Any;
+                if let Some(versioned) = btree.downcast_mut::<VersionedCursor>() {
+                    match versioned.next_rowid_block(self.active_len)? {
+                        Some(base_max) => {
+                            self.running_max = Some(base_max);
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.k0_base_max = base_max;
+                                c.k0_hit_count = 0;
+                                c.k0_optimistic_prefix = 0;
+                                c.phase = ConflictExecPhase::K0ProbeOrInsertTarget {
+                                    target_idx,
+                                    pos: 0,
+                                    step: UniqueTargetStep::Seek,
+                                };
+                            }
+                        }
+                        None => {
+                            // `i64::MAX` boundary: fall back to arrival-order random rowid allocation.
+                            if let Some(c) = self.conflict.as_mut() {
+                                c.phase = ConflictExecPhase::RowByRow {
+                                    order_pos: 0,
+                                    step: RowByRowStep::Start,
+                                };
+                            }
+                        }
+                    }
+                    return Ok(IOResult::Done(()));
+                }
+            }
             if let IOResult::IO(io) = cursor.as_btree_mut().seek_to_last()? {
                 return Ok(IOResult::IO(io));
             }
@@ -8141,24 +8217,31 @@ impl OpBulkInsertState {
 
         match step {
             WriteStep::Seek => {
-                {
-                    let cursor_slot = state
-                        .cursors
-                        .get_mut(data.table_cursor_id)
-                        .and_then(|c| c.as_mut());
-                    let Some(cursor) = cursor_slot else {
-                        return Err(LimboError::InternalError(
-                            "bulk insert table cursor missing".into(),
-                        ));
-                    };
-                    if let IOResult::IO(io) = cursor
-                        .as_btree_mut()
-                        .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true })?
+                let is_versioned = state
+                    .cursors
+                    .get_mut(data.table_cursor_id)
+                    .and_then(|c| c.as_mut())
+                    .is_some_and(|c| c.as_btree_mut().is_versioned());
+                if !is_versioned {
                     {
-                        return Ok(IOResult::IO(io));
+                        let cursor_slot = state
+                            .cursors
+                            .get_mut(data.table_cursor_id)
+                            .and_then(|c| c.as_mut());
+                        let Some(cursor) = cursor_slot else {
+                            return Err(LimboError::InternalError(
+                                "bulk insert table cursor missing".into(),
+                            ));
+                        };
+                        if let IOResult::IO(io) = cursor
+                            .as_btree_mut()
+                            .seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true })?
+                        {
+                            return Ok(IOResult::IO(io));
+                        }
                     }
+                    Self::record_table_seek(state);
                 }
-                Self::record_table_seek(state);
                 self.build_table_record(row_idx)?;
                 if let Some(c) = self.conflict.as_mut() {
                     c.phase = ConflictExecPhase::K0ApplyTableZeroConflict {
@@ -10695,7 +10778,13 @@ impl OpBulkInsertState {
         match step {
             WriteStep::Seek => {
                 // Full `[key_cols..., rowid]` for a fresh rowid or already-deleted updated key
-                // cannot match any existing interior cell: seek unpacked directly without `TryAdvance`.
+                // cannot match any existing interior cell. On `VersionedCursor`, insert directly
+                // by key without a redundant pre-insert seek or spurious SSI gap span.
+                let is_versioned = state
+                    .cursors
+                    .get_mut(spec.cursor_id)
+                    .and_then(|c| c.as_mut())
+                    .is_some_and(|c| c.as_btree_mut().is_versioned());
                 match row_ref {
                     IndexRowRef::Fresh(row_idx) => {
                         let rowid = self.rowids.get(row_idx).copied().ok_or_else(|| {
@@ -10711,6 +10800,47 @@ impl OpBulkInsertState {
                             data,
                             &mut key_buf,
                         )?;
+                        if is_versioned {
+                            let buf = self.record_reg.take_buf();
+                            let rec = ImmutableRecord::build(key_buf.iter().copied(), buf)?;
+                            drop(key_buf);
+                            let cursor_slot = state
+                                .cursors
+                                .get_mut(spec.cursor_id)
+                                .and_then(|c| c.as_mut());
+                            let Some(cursor) = cursor_slot else {
+                                self.record_reg.put_record_into_null_register(rec);
+                                return Err(LimboError::InternalError(
+                                    "bulk insert index cursor missing".into(),
+                                ));
+                            };
+                            let btree = cursor.as_btree_mut() as &mut dyn Any;
+                            let inserted =
+                                if let Some(vcursor) = btree.downcast_mut::<VersionedCursor>() {
+                                    vcursor.insert_index_direct(rec.as_record_ref())?;
+                                    true
+                                } else {
+                                    false
+                                };
+                            self.record_reg.put_record_into_null_register(rec);
+                            if inserted {
+                                state.record_rows_written(1);
+                                let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
+                                    LimboError::InternalError(
+                                        "conflict index insert pos overflow".into(),
+                                    )
+                                })?;
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.phase = ConflictExecPhase::ApplySecondaryInsert {
+                                        idx_pos,
+                                        entry_pos: next_entry,
+                                        step: WriteStep::Seek,
+                                    };
+                                }
+                                return Ok(IOResult::Done(()));
+                            }
+                            return Ok(IOResult::Done(()));
+                        }
                         if let IOResult::IO(io) =
                             Self::seek_index_insert_unpacked(state, spec.cursor_id, &key_buf)?
                         {
@@ -10735,6 +10865,47 @@ impl OpBulkInsertState {
                             data,
                             &mut key_buf,
                         )?;
+                        if is_versioned {
+                            let buf = self.record_reg.take_buf();
+                            let rec = ImmutableRecord::build(key_buf.iter().copied(), buf)?;
+                            drop(key_buf);
+                            let cursor_slot = state
+                                .cursors
+                                .get_mut(spec.cursor_id)
+                                .and_then(|c| c.as_mut());
+                            let Some(cursor) = cursor_slot else {
+                                self.record_reg.put_record_into_null_register(rec);
+                                return Err(LimboError::InternalError(
+                                    "bulk insert index cursor missing".into(),
+                                ));
+                            };
+                            let btree = cursor.as_btree_mut() as &mut dyn Any;
+                            let inserted =
+                                if let Some(vcursor) = btree.downcast_mut::<VersionedCursor>() {
+                                    vcursor.insert_index_direct(rec.as_record_ref())?;
+                                    true
+                                } else {
+                                    false
+                                };
+                            self.record_reg.put_record_into_null_register(rec);
+                            if inserted {
+                                state.record_rows_written(1);
+                                let next_entry = entry_pos.checked_add(1).ok_or_else(|| {
+                                    LimboError::InternalError(
+                                        "conflict index insert pos overflow".into(),
+                                    )
+                                })?;
+                                if let Some(c) = self.conflict.as_mut() {
+                                    c.phase = ConflictExecPhase::ApplySecondaryInsert {
+                                        idx_pos,
+                                        entry_pos: next_entry,
+                                        step: WriteStep::Seek,
+                                    };
+                                }
+                                return Ok(IOResult::Done(()));
+                            }
+                            return Ok(IOResult::Done(()));
+                        }
                         if let IOResult::IO(io) =
                             Self::seek_index_insert_unpacked(state, spec.cursor_id, &key_buf)?
                         {

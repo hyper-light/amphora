@@ -2701,6 +2701,27 @@ impl ProgramBuilder {
         let memory_tables = memory_tables(&self.insns);
         let writes_pager_header = super::writes_pager_header(&self.insns);
         let reads_pager_directly = super::reads_pager_directly(&self.insns);
+        let refreshes_analyze_stats = sql
+            .trim_start()
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case(b"ANALYZE"));
+        let rowid_point_lookup = if self.flags.readonly()
+            && !self.flags.is_subprogram()
+            && !writes_pager_header
+            && !reads_pager_directly
+            && !refreshes_analyze_stats
+            && self.write_databases.is_empty()
+            && row_count_sites.is_empty()
+        {
+            super::rowid_point_lookup::RowidPointLookupPlan::for_program(
+                &self.insns,
+                &self.cursor_ref,
+                self.next_free_register,
+            )
+        } else {
+            None
+        };
         let prepared = PreparedProgram {
             row_count_sites,
             max_registers: self.next_free_register,
@@ -2723,11 +2744,7 @@ impl ProgramBuilder {
             planned_subqueries: self.planned_subqueries,
             write_target: self.write_target,
             sql: sql.to_string(),
-            refreshes_analyze_stats: sql
-                .trim_start()
-                .as_bytes()
-                .get(..7)
-                .is_some_and(|head| head.eq_ignore_ascii_case(b"ANALYZE")),
+            refreshes_analyze_stats,
             needs_stmt_subtransactions: crate::Arc::new(crate::AtomicBool::new(
                 needs_stmt_subtransactions,
             )),
@@ -2738,6 +2755,7 @@ impl ProgramBuilder {
             skip_hints: self.skip_hints,
             read_databases: self.read_databases,
             leaf_batch_plan: None,
+            rowid_point_lookup,
             writes_pager_header,
             reads_pager_directly,
         };

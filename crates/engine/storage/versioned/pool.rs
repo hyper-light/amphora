@@ -383,6 +383,14 @@ pub struct Pool {
     /// ([`Pool::reusable`]). Only ever raised, so a sweep that began before a clean frame came to
     /// be cold can't mark the pool past it.
     swept: AtomicU64,
+    /// Single-flight guard serializing [`Pool::reusable`] and [`Pool::age_clean`] sweeps so
+    /// concurrent allocations do not pile into redundant O(frames) scans on the same cache line.
+    reusable_sweeping: AtomicBool,
+    /// Amortization credit (CLRS §17.4): dirty frames skipped during [`Pool::age_clean`] grant
+    /// an equal number of O(1) skips before the next full clean-frame scan, preventing O(N^2)
+    /// sweeps when hot clean inner pages coexist with tens of thousands of dirty frames. Reset
+    /// when [`Pool::settle`] cleans checkpointed pages.
+    reusable_skip: AtomicUsize,
     hand: AtomicUsize,
     /// The highest version any evicted frame reached: a page read in starts past it, so no copy a
     /// reader kept from an earlier stay of the page matches its frame's version.
@@ -498,6 +506,34 @@ pub struct DirectPageWrite<'a> {
 }
 
 impl<'a> DirectPageWrite<'a> {
+    /// Reads a little-endian `u16` at `at` directly from the exclusively latched frame.
+    #[inline]
+    pub fn read_u16(&self, at: usize) -> Result<u16> {
+        let wl = self.latch.as_ref().ok_or_else(|| {
+            LimboError::InternalError("versioned storage: write latch already released".into())
+        })?;
+        wl.read_u16_locked(at).map_err(|bad| {
+            LimboError::Corrupt(format!(
+                "versioned page: direct u16 read out of frame (at={}, len={})",
+                bad.at, bad.len
+            ))
+        })
+    }
+
+    /// Reads a big-endian `u64` at `at` directly from the exclusively latched frame.
+    #[inline]
+    pub fn read_u64_be(&self, at: usize) -> Result<u64> {
+        let wl = self.latch.as_ref().ok_or_else(|| {
+            LimboError::InternalError("versioned storage: write latch already released".into())
+        })?;
+        wl.read_u64_be_locked(at).map_err(|bad| {
+            LimboError::Corrupt(format!(
+                "versioned page: direct u64 read out of frame (at={}, len={})",
+                bad.at, bad.len
+            ))
+        })
+    }
+
     /// Reads bytes in `byte_range` directly from the exclusively latched [`OptimisticFrame`]
     /// into the prefix of `out`, loading only the overlapping `AtomicU64` words.
     pub fn read_at(&self, byte_range: std::ops::Range<usize>, out: &mut [u8]) -> Result<usize> {
@@ -938,6 +974,8 @@ impl Pool {
             empty: Mutex::new(Vec::new()),
             cleaned: AtomicU64::new(0),
             swept: AtomicU64::new(0),
+            reusable_sweeping: AtomicBool::new(false),
+            reusable_skip: AtomicUsize::new(0),
             hand: AtomicUsize::new(0),
             evicted_version: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -1772,6 +1810,9 @@ impl Pool {
             return Err(err);
         }
         self.cleaned.fetch_add(1, Ordering::AcqRel);
+        let _ = self
+            .reusable_skip
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
         if let Some(started) = started {
             self.fit.lock().add(1, started.elapsed().as_nanos() as f64);
             self.last_in.store(page, Ordering::Relaxed);
@@ -2095,6 +2136,9 @@ impl Pool {
                 continue;
             }
             self.cleaned.fetch_add(1, Ordering::AcqRel);
+            let _ = self
+                .reusable_skip
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
             if let Err(err) = self.install_bytes(q, s, (j, fj, gj), Some(chunk), k == 0) {
                 if k == 0 {
                     first_err = Some(err);
@@ -2301,6 +2345,27 @@ impl Pool {
         if self.swept.load(Ordering::Acquire) == mark {
             return Ok(Clean::None);
         }
+        if self
+            .reusable_skip
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Ok(Clean::None);
+        }
+        if self
+            .reusable_sweeping
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(Clean::None);
+        }
+        struct SweepGuard<'a>(&'a AtomicBool);
+        impl Drop for SweepGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = SweepGuard(&self.reusable_sweeping);
         let found = self.clean_frame(false)?;
         if let Clean::None = found {
             self.swept.fetch_max(mark, Ordering::AcqRel);
@@ -2313,14 +2378,17 @@ impl Pool {
     /// only through the spill file) or holding no page.
     fn clean_frame(&self, age: bool) -> Result<Clean<'_>> {
         let n = self.frames_made();
+        if n == 0 {
+            return Ok(Clean::None);
+        }
         let sweeps = if age { 2 } else { 1 };
+        let total = n.saturating_mul(sweeps);
+        let start = self.hand.load(Ordering::Relaxed);
         let mut hot = false;
-        for _ in 0..n.saturating_mul(sweeps) {
-            let i = self
-                .hand
-                .fetch_add(1, Ordering::Relaxed)
-                .checked_rem(n)
-                .unwrap_or(0);
+        let mut visited = 0usize;
+        for step in 0..total {
+            visited = step.saturating_add(1);
+            let i = start.wrapping_add(step).checked_rem(n).unwrap_or(0);
             let fr = self.frame(i)?;
             if fr.dirty.load(Ordering::Relaxed) || fr.tag.load(Ordering::Acquire) == 0 {
                 continue;
@@ -2342,8 +2410,10 @@ impl Pool {
             {
                 continue;
             }
+            self.hand.fetch_add(visited, Ordering::Relaxed);
             return Ok(Clean::Cold((i, g)));
         }
+        self.hand.fetch_add(visited, Ordering::Relaxed);
         Ok(if hot { Clean::Hot } else { Clean::None })
     }
 
@@ -2351,11 +2421,31 @@ impl Pool {
     /// reference bit cleared, a dirty one's left, and the next miss sweeps for the clean frames
     /// now cold.
     fn age_clean(&self) -> Result<()> {
+        if self
+            .reusable_sweeping
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        struct SweepGuard<'a>(&'a AtomicBool);
+        impl Drop for SweepGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = SweepGuard(&self.reusable_sweeping);
+        let mut dirty_seen = 0usize;
         for i in 0..self.frames_made() {
             let fr = self.frame(i)?;
-            if !fr.dirty.load(Ordering::Relaxed) && fr.tag.load(Ordering::Acquire) != 0 {
+            if fr.dirty.load(Ordering::Relaxed) {
+                dirty_seen = dirty_seen.saturating_add(1);
+            } else if fr.tag.load(Ordering::Acquire) != 0 {
                 fr.referenced.store(false, Ordering::Relaxed);
             }
+        }
+        if dirty_seen > 0 {
+            self.reusable_skip.fetch_max(dirty_seen, Ordering::AcqRel);
         }
         self.cleaned.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -2478,6 +2568,9 @@ impl Pool {
             fr.dirty.store(false, Ordering::Release);
             self.cleaned.fetch_add(1, Ordering::AcqRel);
             clean = clean.saturating_add(1);
+        }
+        if clean > 0 {
+            self.reusable_skip.store(0, Ordering::Release);
         }
         self.settled.store(
             epoch.checked_add(1).ok_or(LimboError::IntegerOverflow)?,
@@ -4129,5 +4222,60 @@ mod tests {
         disk.restart_process();
         assert_eq!(pool.read(2).unwrap()[0], 0x7E);
         assert_eq!(pool.read(1).unwrap()[0], 0x55);
+    }
+
+    /// Post-checkpoint amortization: a `Room::Shared` pool holding one hot clean page beside many
+    /// dirty pages must NOT perform O(N^2) clean-frame sweeps on every new page allocation, and
+    /// must immediately reuse newly-cleaned pages once `settle()` completes.
+    #[test]
+    fn hot_clean_beside_many_dirty_frames_amortizes_reusable_sweeps_to_linear() {
+        let _global = super::super::memory::test_global_memory_lock();
+        let src = Arc::new(Capped::new(64 * 1024 * 1024));
+        let pool = Pool::backed_in(Room::Shared(src.clone()), data_disk(2048), 2048).unwrap();
+        pool.set_read_ahead(false);
+
+        // Load 1 clean page and keep it hot.
+        assert!(holds(&pool.read(1).unwrap(), 1, 0));
+        // Allocate 256 dirty pages.
+        for _ in 0..256 {
+            let p = pool.allocate().unwrap();
+            fill(p, 1)(&mut pool.write(p).unwrap());
+        }
+
+        // Keep page 1 hot while allocating 256 more dirty pages. Without CLRS §17.4 dirty-frame
+        // amortization, each allocation would sweep all frames (~100k+ hand visits).
+        let hand_before = pool.hand.load(Ordering::Relaxed);
+        for _ in 0..256 {
+            assert!(holds(&pool.read(1).unwrap(), 1, 0));
+            let p = pool.allocate().unwrap();
+            fill(p, 2)(&mut pool.write(p).unwrap());
+        }
+        let visits = pool
+            .hand
+            .load(Ordering::Relaxed)
+            .saturating_sub(hand_before);
+        let frames = pool.frames_made();
+        assert!(
+            visits <= frames.saturating_mul(4),
+            "expected amortized O(N) sweep visits beside dirty frames, got {visits} visits across {frames} frames"
+        );
+
+        // Once a checkpoint settles those dirty pages clean, `reusable_skip` resets so subsequent
+        // allocations reclaim newly-cleaned frames without growing indefinitely.
+        let epoch = pool.begin_copy().unwrap();
+        let pages = pool.allocated.load(Ordering::Acquire);
+        pool.copy_owed(epoch, pages, &mut |_, _| Ok(())).unwrap();
+        let cleaned = pool.settle(epoch, pages).unwrap();
+        assert!(cleaned >= 256);
+        let buffers_before = pool.buffers.load(Ordering::Acquire);
+        for _ in 0..128 {
+            let p = pool.allocate().unwrap();
+            fill(p, 3)(&mut pool.write(p).unwrap());
+        }
+        let buffers_after = pool.buffers.load(Ordering::Acquire);
+        assert!(
+            buffers_after < buffers_before + 128,
+            "expected settled clean frames to be reused (before={buffers_before}, after={buffers_after})"
+        );
     }
 }

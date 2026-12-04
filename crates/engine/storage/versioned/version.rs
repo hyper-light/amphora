@@ -166,16 +166,27 @@ struct OverflowStates {
     states: Mutex<FxHashMap<u64, u64>>,
 }
 
-/// Cache-line-isolated `AtomicU64` avoiding false sharing between hot reader/writer counters.
+/// Cache-line-isolated wrapper avoiding false sharing across 128-byte Apple Silicon L1/L2 cache
+/// lines and 64-byte x86_64 adjacent-line spatial prefetcher pairs.
 #[repr(align(128))]
-struct PaddedAtomicU64(AtomicU64);
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
 
 /// The commit clock, the transactions in flight and the snapshots open.
 pub struct Clock {
-    /// Every commit at or below it is published: snapshots begin here.
-    visible: AtomicU64,
-    /// Highest commit timestamp known to be both published (`<= visible`) and durable on disk.
-    durable_visible: AtomicU64,
+    /// Every commit at or below it is published: snapshots begin here (writer-hot).
+    visible: CachePadded<AtomicU64>,
+    /// Highest commit timestamp known to be both published (`<= visible`) and durable on disk
+    /// (reader-hot, isolated from writer-mutated `visible`).
+    durable_visible: CachePadded<AtomicU64>,
     /// Highest commit timestamp observed externally without a durability barrier (returned by a
     /// `PRAGMA synchronous = OFF` commit or read). Clean `FULL` reads pin at `durable_visible`
     /// only when `unflushed_external_ts <= durable_visible` (`AC-NS.2.1`).
@@ -190,16 +201,16 @@ pub struct Clock {
     /// Highest watermark already reclaimed by version/history collection (`SeqCst` Dekker-fenced
     /// against snapshot pinning so a durable snapshot below `gc_floor` always falls back cleanly
     /// to `visible`).
-    gc_floor: AtomicU64,
+    gc_floor: CachePadded<AtomicU64>,
     /// Monotonic counter incremented under `publish` whenever a commit records an outgoing SSI
     /// `rw`-antidependency (`out_first.is_some()`), enabling safe-snapshot read-only autocommit
     /// validation with zero per-row read tracking (`AC-NS.2.1`).
-    out_first_seq: PaddedAtomicU64,
+    out_first_seq: CachePadded<AtomicU64>,
     /// Highest commit timestamp whose commit recorded `out_first.is_some()`.
-    max_out_first_commit_ts: PaddedAtomicU64,
-    /// Held to publish a commit: the last timestamp handed out.
-    publish: Mutex<Ts>,
-    next_tx: AtomicU64,
+    max_out_first_commit_ts: CachePadded<AtomicU64>,
+    /// Held to publish a commit: the last timestamp handed out (writer-hot, isolated from readers).
+    publish: CachePadded<Mutex<Ts>>,
+    next_tx: CachePadded<AtomicU64>,
     /// Lock-free direct-indexed transaction status ring (`epoch_slots::TxnStatusTable`).
     statuses: Arc<TxnStatusTable>,
     /// Cold overflow status map touched only when open transactions pin all `STATUS_MAX_SLABS`
@@ -1933,8 +1944,9 @@ pub enum Validation {
     Occ,
 }
 
-/// Inline key storage for transaction read-set tracking: avoids per-key heap allocations for
-/// 8-byte rowids and short composite index keys while spilling transparently for long keys.
+/// Inline key storage for transaction read-set and validation write-set tracking: avoids per-key
+/// heap allocations for 8-byte rowids and short composite index keys while spilling transparently
+/// for long keys.
 type ReadKey = SmallVec<[u8; 24]>;
 
 #[inline]
@@ -1942,27 +1954,111 @@ fn tree_bit(tree: u64) -> u64 {
     1u64 << (tree & 63)
 }
 
-/// Computes two independent bit positions inside a 256-bit inline Bloom filter (`[u64; 4]`)
-/// for `(tree, key)` using FNV-1a + SplitMix64 finalization. Used ONLY for strict byte-order
-/// trees (`t.tree.is_byte_order()`) where key equality is exact byte equality (`zero false
-/// negatives`).
+/// Exact sorted-set intersection over `(tree, key)` runs belonging to one tree, using O(1)
+/// min/max bounding-box rejection followed by whichever of binary search (`O(min * log max)`) or
+/// two-pointer merge (`O(a + b)`) performs fewer comparisons (zero picked constants, zero heap
+/// allocations).
 #[inline]
-fn point_bloom_bits(tree: u64, key: &[u8]) -> (usize, u64, usize, u64) {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ tree.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    for &b in key {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+fn sorted_slices_intersect(
+    a: &[(u64, ReadKey)],
+    b: &[(u64, ReadKey)],
+    cmp: impl Fn(&[u8], &[u8]) -> Order,
+) -> bool {
+    let (Some((_, a_first)), Some((_, a_last))) = (a.first(), a.last()) else {
+        return false;
+    };
+    let (Some((_, b_first)), Some((_, b_last))) = (b.first(), b.last()) else {
+        return false;
+    };
+    if cmp(a_last, b_first) == Order::Less || cmp(b_last, a_first) == Order::Less {
+        return false;
     }
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^= h >> 31;
-    let w1 = usize::try_from(h & 3).unwrap_or(0);
-    let m1 = 1u64 << ((h >> 2) & 63);
-    let w2 = usize::try_from((h >> 8) & 3).unwrap_or(0);
-    let m2 = 1u64 << ((h >> 10) & 63);
-    (w1, m1, w2, m2)
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let log2_large = usize::try_from(usize::BITS.saturating_sub(large.len().leading_zeros()))
+        .unwrap_or(1)
+        .max(1);
+    if small.len().saturating_mul(log2_large) < small.len().saturating_add(large.len()) {
+        for (_, sk) in small {
+            if large.binary_search_by(|(_, lk)| cmp(lk, sk)).is_ok() {
+                return true;
+            }
+        }
+        return false;
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while let (Some((_, ak)), Some((_, bk))) = (a.get(i), b.get(j)) {
+        match cmp(ak, bk) {
+            Order::Equal => return true,
+            Order::Less => i = i.saturating_add(1),
+            Order::Greater => j = j.saturating_add(1),
+        }
+    }
+    false
+}
+
+/// Checks whether any key in sorted single-tree slice `writes` falls within inclusive span
+/// `[from, to]` in `O(log writes.len())` via `partition_point`.
+#[inline]
+fn sorted_writes_hit_span(
+    writes: &[(u64, ReadKey)],
+    from: Option<&[u8]>,
+    to: Option<&[u8]>,
+    cmp: impl Fn(&[u8], &[u8]) -> Order,
+) -> bool {
+    if writes.is_empty() {
+        return false;
+    }
+    let idx = match from {
+        None => 0,
+        Some(lo) => writes.partition_point(|(_, wk)| cmp(wk, lo) == Order::Less),
+    };
+    let Some((_, wk)) = writes.get(idx) else {
+        return false;
+    };
+    to.is_none_or(|hi| cmp(wk, hi) != Order::Greater)
+}
+
+/// Sorts `(tree, key)` entries in place by `tree` and then each tree's own key order (skipping
+/// already-sorted runs in O(N)), falling back to lexicographical byte order if a tree was
+/// dropped.
+fn sort_tree_key_pairs(v: &Versioned, pairs: &mut [(u64, ReadKey)]) {
+    if pairs.len() <= 1 {
+        return;
+    }
+    if !pairs.is_sorted_by_key(|(t, _)| *t) {
+        pairs.sort_unstable_by_key(|(t, _)| *t);
+    }
+    let mut start = 0usize;
+    while let Some(&(tree, _)) = pairs.get(start) {
+        let mut end = start.saturating_add(1);
+        while pairs.get(end).is_some_and(|(t, _)| *t == tree) {
+            end = end.saturating_add(1);
+        }
+        if end.saturating_sub(start) > 1 {
+            if let Some(run) = pairs.get_mut(start..end) {
+                let sorted_in_tree = v.with_tree_slot_unpinned(tree, |t| {
+                    if t.tree.is_byte_order() {
+                        if !run.is_sorted_by(|a, b| a.1.as_slice() <= b.1.as_slice()) {
+                            run.sort_unstable_by(|a, b| a.1.as_slice().cmp(b.1.as_slice()));
+                        }
+                    } else {
+                        let cmp = t.tree.compare();
+                        if !run.is_sorted_by(|a, b| cmp(&a.1, &b.1) != Order::Greater) {
+                            run.sort_unstable_by(|a, b| cmp(&a.1, &b.1));
+                        }
+                    }
+                    Ok(())
+                });
+                if sorted_in_tree.is_none()
+                    && !run.is_sorted_by(|a, b| a.1.as_slice() <= b.1.as_slice())
+                {
+                    run.sort_unstable_by(|a, b| a.1.as_slice().cmp(b.1.as_slice()));
+                }
+            }
+        }
+        start = end;
+    }
 }
 
 /// What a transaction read: rows by key, and spans of keys, each in its tree.
@@ -1973,9 +2069,8 @@ struct Reads {
     /// Bitmask of `tree & 63` over all entries in `points` and `spans` for 1-instruction
     /// disjoint-tree pruning during validation.
     tree_mask: u64,
-    /// Zero-allocation 256-bit Bloom filter over `points` `(tree, key)` pairs for O(1) rejection
-    /// on strict byte-order trees inside [`Reads::covers_pinned`] (zero false negatives).
-    points_bloom: [u64; 4],
+    /// True once `points` has been sorted by `(tree, t.tree.compare())` prior to validation.
+    points_sorted: bool,
     /// Whether a read went unkept: the budget refused even the whole-tree span after the
     /// narrower reads were let go ([`Reads::keep`]), so these reads no longer stand for what the
     /// transaction read, and a commit that validates by them refuses (decision 5).
@@ -2064,22 +2159,16 @@ impl Reads {
 
     #[inline]
     fn push_point(&mut self, tree: u64, key: &[u8]) {
-        let (w1, m1, w2, m2) = point_bloom_bits(tree, key);
-        if let Some(slot) = self.points_bloom.get_mut(w1) {
-            *slot |= m1;
-        }
-        if let Some(slot) = self.points_bloom.get_mut(w2) {
-            *slot |= m2;
-        }
         self.points.push((tree, ReadKey::from_slice(key)));
+        self.points_sorted = false;
     }
 
-    #[inline]
-    fn points_bloom_may_contain(&self, tree: u64, key: &[u8]) -> bool {
-        let (w1, m1, w2, m2) = point_bloom_bits(tree, key);
-        let b1 = self.points_bloom.get(w1).copied().unwrap_or(u64::MAX);
-        let b2 = self.points_bloom.get(w2).copied().unwrap_or(u64::MAX);
-        (b1 & m1) != 0 && (b2 & m2) != 0
+    /// Prepares `points` in `(tree, tree_order)` order once off-lock prior to validation.
+    fn prepare_sorted(&mut self, v: &Versioned) {
+        if !self.points_sorted {
+            sort_tree_key_pairs(v, &mut self.points);
+            self.points_sorted = true;
+        }
     }
 
     /// Empties the reads, keeping the buffers' capacity, and records how many there were.
@@ -2090,7 +2179,7 @@ impl Reads {
         self.points.clear();
         self.spans.clear();
         self.tree_mask = 0;
-        self.points_bloom = [0; 4];
+        self.points_sorted = false;
         self.lost = false;
     }
 
@@ -2105,65 +2194,108 @@ impl Reads {
         (self.tree_mask & tree_bit(tree)) != 0
     }
 
-    /// Whether these reads saw `key` of tree `tree` using the caller's epoch pin: a row read
-    /// under it, or a span holding it.
-    fn covers_pinned(
+    /// Whether these reads intersect any key in `sorted_writes` (which must be sorted by
+    /// `(tree, t.tree.compare())`), looking up each distinct intersecting tree at most once and
+    /// using O(1) range bounding-box rejection, exact sorted point intersection, and `O(S log W)`
+    /// span checks with zero false negatives and zero Bloom saturation.
+    fn intersects_sorted_writes(
         &self,
         v: &Versioned,
-        tree: u64,
-        key: &[u8],
+        sorted_writes: &[(u64, ReadKey)],
         guard: &EpochGuard<'_>,
     ) -> Result<bool> {
-        if !self.may_cover(tree) {
+        if sorted_writes.is_empty() || self.is_empty() {
             return Ok(false);
         }
-        let has_spans = !self.spans.is_empty();
         let has_points = !self.points.is_empty();
-        if !has_points && !has_spans {
-            return Ok(false);
-        }
-        v.with_tree_pinned(tree, guard, |t| {
-            if t.tree.is_byte_order() {
-                if has_points
-                    && self.points_bloom_may_contain(tree, key)
-                    && self
-                        .points
-                        .iter()
-                        .any(|(pt, k)| *pt == tree && k.as_slice() == key)
-                {
+        let has_spans = !self.spans.is_empty();
+        let mut w_start = 0usize;
+        while let Some(&(tree, _)) = sorted_writes.get(w_start) {
+            let mut w_end = w_start.saturating_add(1);
+            while sorted_writes.get(w_end).is_some_and(|(t, _)| *t == tree) {
+                w_end = w_end.saturating_add(1);
+            }
+            if self.may_cover(tree) {
+                let w_slice = sorted_writes.get(w_start..w_end).unwrap_or(&[]);
+                let hit = v.with_tree_pinned(tree, guard, |t| {
+                    let byte_order = t.tree.is_byte_order();
+                    if has_points {
+                        if self.points_sorted {
+                            let p_start = self.points.partition_point(|(pt, _)| *pt < tree);
+                            let p_tail = self.points.get(p_start..).unwrap_or(&[]);
+                            let p_len = p_tail.partition_point(|(pt, _)| *pt == tree);
+                            let p_slice = p_tail.get(..p_len).unwrap_or(&[]);
+                            if !p_slice.is_empty() {
+                                let matched = if byte_order {
+                                    sorted_slices_intersect(p_slice, w_slice, |a, b| a.cmp(b))
+                                } else {
+                                    let cmp = t.tree.compare();
+                                    sorted_slices_intersect(p_slice, w_slice, |a, b| cmp(a, b))
+                                };
+                                if matched {
+                                    return Ok(true);
+                                }
+                            }
+                        } else if byte_order {
+                            for (pt, pk) in &self.points {
+                                if *pt == tree
+                                    && w_slice
+                                        .binary_search_by(|(_, wk)| wk.as_slice().cmp(pk))
+                                        .is_ok()
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                        } else {
+                            let cmp = t.tree.compare();
+                            for (pt, pk) in &self.points {
+                                if *pt == tree
+                                    && w_slice.binary_search_by(|(_, wk)| cmp(wk, pk)).is_ok()
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
+                    if has_spans {
+                        if byte_order {
+                            for s in &self.spans {
+                                if s.tree == tree
+                                    && sorted_writes_hit_span(
+                                        w_slice,
+                                        s.from.as_deref(),
+                                        s.to.as_deref(),
+                                        |a, b| a.cmp(b),
+                                    )
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                        } else {
+                            let cmp = t.tree.compare();
+                            for s in &self.spans {
+                                if s.tree == tree
+                                    && sorted_writes_hit_span(
+                                        w_slice,
+                                        s.from.as_deref(),
+                                        s.to.as_deref(),
+                                        |a, b| cmp(a, b),
+                                    )
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
+                    Ok(false)
+                })?;
+                if hit {
                     return Ok(true);
                 }
-                if !has_spans {
-                    return Ok(false);
-                }
-                return Ok(self.spans.iter().any(|s| {
-                    s.tree == tree
-                        && s.from.as_deref().is_none_or(|f| f <= key)
-                        && s.to.as_deref().is_none_or(|to| key <= to)
-                }));
             }
-            let cmp = t.tree.compare();
-            if has_points
-                && self
-                    .points
-                    .iter()
-                    .any(|(pt, k)| *pt == tree && cmp(k, key) == Order::Equal)
-            {
-                return Ok(true);
-            }
-            if !has_spans {
-                return Ok(false);
-            }
-            Ok(self.spans.iter().any(|s| {
-                s.tree == tree
-                    && s.from
-                        .as_deref()
-                        .is_none_or(|f| cmp(f, key) != Order::Greater)
-                    && s.to
-                        .as_deref()
-                        .is_none_or(|to| cmp(key, to) != Order::Greater)
-            }))
-        })
+            w_start = w_end;
+        }
+        Ok(false)
     }
 }
 
@@ -2187,13 +2319,29 @@ impl Span {
 /// A commit precision locking or SSI keeps while a transaction concurrent with it is open: its
 /// timestamp, the rows it wrote, and for SSI what it read and the earliest commit it read past
 /// that came before its own (its `out` edge to a transaction that committed first).
+#[derive(Clone, Copy)]
+struct WriteSetView<'a> {
+    writes: &'a [(u64, ReadKey)],
+    tree_mask: u64,
+}
+
+#[derive(Clone, Copy)]
+struct KeptCommitMeta {
+    write_tree_mask: u64,
+    read_bytes: u64,
+    ts: Ts,
+    out_first: Option<Ts>,
+}
+
 struct Committed {
     ts: Ts,
     /// Where it stands as the `in` of a dangerous structure `in -> pivot -> out`: its commit, or,
     /// for one that only read, its snapshot, since a read-only `in` completes one only where `out`
     /// committed before that snapshot (Ports & Grittner, PVLDB 5(12) 2012, section 4.1).
     in_at: Ts,
-    writes: Vec<(u64, Vec<u8>)>,
+    /// Committed keys sorted by `(tree, t.tree.compare())` using inline [`ReadKey`] storage (zero
+    /// per-key heap allocations for `<= 24B` keys, built off-lock prior to `Clock::publish`).
+    writes: Vec<(u64, ReadKey)>,
     /// Bitmask of `tree & 63` over `writes` for 1-instruction disjoint-tree pruning.
     write_tree_mask: u64,
     reads: Reads,
@@ -3043,16 +3191,16 @@ impl Clock {
             budget_shard_count().clamp(1, usize::from(VersionHandle::MAX_WORKERS));
         let max_workers = usize::from(VersionHandle::MAX_WORKERS);
         Self {
-            visible: AtomicU64::new(0),
-            durable_visible: AtomicU64::new(0),
+            visible: CachePadded(AtomicU64::new(0)),
+            durable_visible: CachePadded(AtomicU64::new(0)),
             unflushed_external_ts: AtomicU64::new(0),
             durable_bounded: AtomicBool::new(false),
             deferred_writers: AtomicUsize::new(0),
-            gc_floor: AtomicU64::new(0),
-            out_first_seq: PaddedAtomicU64(AtomicU64::new(0)),
-            max_out_first_commit_ts: PaddedAtomicU64(AtomicU64::new(0)),
-            publish: Mutex::new(0),
-            next_tx: AtomicU64::new(0),
+            gc_floor: CachePadded(AtomicU64::new(0)),
+            out_first_seq: CachePadded(AtomicU64::new(0)),
+            max_out_first_commit_ts: CachePadded(AtomicU64::new(0)),
+            publish: CachePadded(Mutex::new(0)),
+            next_tx: CachePadded(AtomicU64::new(0)),
             statuses: Arc::new(TxnStatusTable::new_ring_infallible(
                 STATUS_SLAB_LEN,
                 STATUS_MAX_SLABS,
@@ -4039,8 +4187,25 @@ impl RowidAllocator {
         Some(self.allocate_cas())
     }
 
-    /// One-time lazy initialization from `seed` followed by lock-free allocation.
-    fn init_and_next_rowid(&self, seed: Option<i64>) -> Option<(i64, Option<i64>)> {
+    /// Fast lock-free block reservation when already initialized (`None` if uninitialized).
+    /// Returns `Some(Some(base_max))` reserving strictly disjoint rowids
+    /// `(base_max + 1)..=(base_max + count)`, or `Some(None)` on `i64::MAX` overflow.
+    #[inline]
+    fn try_next_rowid_block(&self, count: i64) -> Option<Option<i64>> {
+        if !self.initialized.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.allocate_block_cas(count))
+    }
+
+    /// One-time lazy initialization from `seed` followed by lock-free block reservation of
+    /// `(base_max + 1)..=(base_max + count)`.
+    fn init_and_next_rowid_block(&self, seed: Option<i64>, count: i64) -> Option<i64> {
+        self.ensure_initialized(seed);
+        self.allocate_block_cas(count)
+    }
+
+    fn ensure_initialized(&self, seed: Option<i64>) {
         if !self.initialized.load(Ordering::Acquire) {
             let _guard = self.init_lock.lock();
             if !self.initialized.load(Ordering::Acquire) {
@@ -4067,7 +4232,30 @@ impl RowidAllocator {
                 self.initialized.store(true, Ordering::Release);
             }
         }
+    }
+
+    /// One-time lazy initialization from `seed` followed by lock-free allocation.
+    fn init_and_next_rowid(&self, seed: Option<i64>) -> Option<(i64, Option<i64>)> {
+        self.ensure_initialized(seed);
         self.allocate_cas()
+    }
+
+    #[inline]
+    fn allocate_block_cas(&self, count: i64) -> Option<i64> {
+        if count <= 0 {
+            return Some(self.max_rowid.load(Ordering::Acquire));
+        }
+        loop {
+            let cur = self.max_rowid.load(Ordering::Acquire);
+            let next = cur.checked_add(count)?;
+            if self
+                .max_rowid
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(cur);
+            }
+        }
     }
 
     #[inline]
@@ -4154,6 +4342,18 @@ impl VTree {
     /// Lazily seeds the per-tree rowid allocator from `seed` and allocates the next rowid.
     pub(crate) fn init_and_next_rowid(&self, seed: Option<i64>) -> Option<(i64, Option<i64>)> {
         self.rowid_alloc.init_and_next_rowid(seed)
+    }
+
+    /// Lock-free contiguous rowid block reservation when already seeded (`None` if uninitialized).
+    #[inline]
+    pub(crate) fn try_next_rowid_block(&self, count: i64) -> Option<Option<i64>> {
+        self.rowid_alloc.try_next_rowid_block(count)
+    }
+
+    /// Lazily seeds the per-tree rowid allocator from `seed` and reserves `count` contiguous
+    /// disjoint rowids `(base_max + 1)..=(base_max + count)`.
+    pub(crate) fn init_and_next_rowid_block(&self, seed: Option<i64>, count: i64) -> Option<i64> {
+        self.rowid_alloc.init_and_next_rowid_block(seed, count)
     }
 
     /// Records an explicitly inserted table rowid so auto-generated rowids stay strictly larger.
@@ -4690,6 +4890,57 @@ impl VTree {
                         .map(Some)
                 }
                 None => self.lookup_graveyard_as_of(key, snap.start).map(Some),
+            })
+    }
+
+    /// Lock-free seqlock-coupled point read passing the visible payload slice directly to `on_found`
+    /// without intermediate `Vec<u8>` allocations on the unversioned common path (falls back to
+    /// `scratch` only when resolving an older version from undo/graveyard).
+    #[inline]
+    pub fn read_value_fast<R>(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        clock: &Clock,
+        snap: &Snapshot,
+        key: &[u8],
+        scratch: &mut Vec<u8>,
+        mut on_found: impl FnMut(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.tree
+            .read_cell(pool, d, key, |cell, optimistic| match cell {
+                Some(c) if !c.flags.versioned => {
+                    if c.flags.removed {
+                        Ok(Some(None))
+                    } else {
+                        on_found(c.value).map(|r| Some(Some(r)))
+                    }
+                }
+                Some(c) => {
+                    scratch.clear();
+                    let heads = self.heads(key)?.read();
+                    let Some(head) = heads.get(key) else {
+                        if optimistic {
+                            return Ok(None);
+                        }
+                        return Err(LimboError::InternalError(
+                            "versioned storage: a versioned cell with no versions beside it".into(),
+                        ));
+                    };
+                    if self.visible_into(clock, snap, key, Some(c), Some(head), scratch)? {
+                        on_found(scratch).map(|r| Some(Some(r)))
+                    } else {
+                        Ok(Some(None))
+                    }
+                }
+                None => {
+                    scratch.clear();
+                    if self.lookup_graveyard_into(key, snap.start, scratch)? {
+                        on_found(scratch).map(|r| Some(Some(r)))
+                    } else {
+                        Ok(Some(None))
+                    }
+                }
             })
     }
 
@@ -6413,10 +6664,37 @@ impl Versioned {
             .changed
             .iter()
             .fold(0u64, |mask, (tree, _)| mask | tree_bit(*tree));
+        let eff_validation = self.validation_of(&txn);
+        if matches!(eff_validation, Validation::Precision | Validation::Ssi) {
+            txn.reads.prepare_sorted(self);
+        }
+        let needs_sorted_writes = !txn.changed.is_empty()
+            && (self.keeps_reads(&txn)
+                || matches!(self.validation, Validation::Precision | Validation::Ssi)
+                || matches!(eff_validation, Validation::Ssi));
+        let mut prepared_writes: Vec<(u64, ReadKey)> = if needs_sorted_writes {
+            let mut w = Vec::new();
+            if w.try_reserve_exact(txn.changed.len()).is_err() {
+                drop(prepared);
+                self.abort(txn, d)?;
+                return Err(LimboError::OutOfMemory);
+            }
+            for (tree, key) in &txn.changed {
+                w.push((*tree, ReadKey::from_slice(key)));
+            }
+            sort_tree_key_pairs(self, &mut w);
+            w
+        } else {
+            Vec::new()
+        };
+        let prepared_writes_view = WriteSetView {
+            writes: &prepared_writes,
+            tree_mask: txn_write_mask,
+        };
         // Phase 1 (off `Clock::publish`): optimistically pre-validate against immutable commits
         // already in `recent` under a shared read lock so concurrent writers validate in parallel
         // and Phase 2 under `Clock::publish` checks only commits arriving after `pre_ts`.
-        let pre = match self.validation_of(&txn) {
+        let pre = match eff_validation {
             Validation::Precision | Validation::Ssi => {
                 let recent = self.recent.read();
                 let pre_ts = recent.back().map_or(txn.start, |c| c.ts);
@@ -6424,7 +6702,7 @@ impl Versioned {
                     self.validate_window(
                         &txn,
                         &txn.reads,
-                        txn_write_mask,
+                        prepared_writes_view,
                         &recent,
                         PreValidate {
                             after_ts: txn.start,
@@ -6477,22 +6755,41 @@ impl Versioned {
                 return Err(LimboError::SchemaConflict);
             }
             let mut recent = self.recent.write();
-            let out_first =
-                match self.validate_incremental(&txn, &reads, txn_write_mask, &recent, d, pre) {
-                    Ok(out_first) => out_first,
-                    Err(e) => {
-                        if matches!(e, LimboError::SerializationFailure)
-                            && self.clock.hot_keys().is_some()
-                        {
-                            self.record_validation_hot_keys(&txn, &reads);
-                        }
-                        reads.clear();
-                        self.clock.budget.credit_budget().give(read_bytes);
-                        return Err(e);
+            let out_first = match self.validate_incremental(
+                &txn,
+                &reads,
+                WriteSetView {
+                    writes: &prepared_writes,
+                    tree_mask: txn_write_mask,
+                },
+                &recent,
+                d,
+                pre,
+            ) {
+                Ok(out_first) => out_first,
+                Err(e) => {
+                    if matches!(e, LimboError::SerializationFailure)
+                        && self.clock.hot_keys().is_some()
+                    {
+                        self.record_validation_hot_keys(&txn, &reads);
                     }
-                };
+                    reads.clear();
+                    self.clock.budget.credit_budget().give(read_bytes);
+                    return Err(e);
+                }
+            };
             self.let_go(&mut recent);
-            let kept = self.kept(&txn, &mut reads, txn_write_mask, read_bytes, ts, out_first)?;
+            let kept = self.kept(
+                &txn,
+                &mut reads,
+                &mut prepared_writes,
+                KeptCommitMeta {
+                    write_tree_mask: txn_write_mask,
+                    read_bytes,
+                    ts,
+                    out_first,
+                },
+            )?;
             if let Err(e) = log(ts, redo, prepared) {
                 if let Some(c) = kept {
                     let charge_bytes = c.charge_bytes;
@@ -6513,6 +6810,7 @@ impl Versioned {
             }
             Ok(())
         });
+        drop(prepared_writes);
         txn.reads = reads;
         let ts = match published {
             Ok(ts) => {
@@ -6769,13 +7067,14 @@ impl Versioned {
 
     /// Validates `txn` against commits in `recent` with `c.ts > pre.after_ts`, folding SSI
     /// `out_first` / `in_last` edges onto prior Phase-1 results. Uses 1-instruction `tree_mask`
-    /// intersection to skip disjoint-tree commits immediately and acquires at most one
-    /// `op_workers` epoch guard lazily.
+    /// intersection to skip disjoint-tree commits immediately, acquires at most one `op_workers`
+    /// epoch guard lazily, and checks exact sorted per-tree intersections (`O(1)` when disjoint,
+    /// `O(min log max)` / `O(N + M)` when overlapping).
     fn validate_window(
         &self,
         txn: &Txn,
         reads: &Reads,
-        txn_write_mask: u64,
+        txn_writes: WriteSetView<'_>,
         recent: &VecDeque<Committed>,
         pre: PreValidate,
     ) -> Result<(Option<Ts>, Option<Ts>)> {
@@ -6797,16 +7096,12 @@ impl Versioned {
                     if (reads.tree_mask & c.write_tree_mask) == 0 {
                         continue;
                     }
-                    for (tree, key) in &c.writes {
-                        if reads.may_cover(*tree) {
-                            let guard = match pinned.as_ref() {
-                                Some(guard) => guard,
-                                None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
-                            };
-                            if reads.covers_pinned(self, *tree, key, guard)? {
-                                return Err(LimboError::SerializationFailure);
-                            }
-                        }
+                    let guard = match pinned.as_ref() {
+                        Some(guard) => guard,
+                        None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
+                    };
+                    if reads.intersects_sorted_writes(self, &c.writes, guard)? {
+                        return Err(LimboError::SerializationFailure);
                     }
                 }
                 Ok((None, None))
@@ -6820,23 +7115,15 @@ impl Versioned {
                 let read_only = txn.changed.is_empty();
                 let mut pinned: Option<EpochGuard<'_>> = None;
                 for c in since() {
-                    let mut out = false;
-                    if (reads.tree_mask & c.write_tree_mask) != 0 {
-                        for (tree, key) in &c.writes {
-                            if reads.may_cover(*tree) {
-                                let guard = match pinned.as_ref() {
-                                    Some(guard) => guard,
-                                    None => {
-                                        pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?)
-                                    }
-                                };
-                                if reads.covers_pinned(self, *tree, key, guard)? {
-                                    out = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let out = if (reads.tree_mask & c.write_tree_mask) != 0 {
+                        let guard = match pinned.as_ref() {
+                            Some(guard) => guard,
+                            None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
+                        };
+                        reads.intersects_sorted_writes(self, &c.writes, guard)?
+                    } else {
+                        false
+                    };
                     if out {
                         // `txn -> c -> o` with `o` committed before `c`, so before a writer
                         // `txn`; a read-only `txn` completes it only where `o` is in its snapshot.
@@ -6846,21 +7133,14 @@ impl Versioned {
                         out_first = Some(out_first.map_or(c.ts, |o| o.min(c.ts)));
                     }
                     let mut came_in = c.reads_unkept && !read_only;
-                    if !came_in && !read_only && (c.reads.tree_mask & txn_write_mask) != 0 {
-                        for (tree, key) in &txn.changed {
-                            if c.reads.may_cover(*tree) {
-                                let guard = match pinned.as_ref() {
-                                    Some(guard) => guard,
-                                    None => {
-                                        pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?)
-                                    }
-                                };
-                                if c.reads.covers_pinned(self, *tree, key, guard)? {
-                                    came_in = true;
-                                    break;
-                                }
-                            }
-                        }
+                    if !came_in && !read_only && (c.reads.tree_mask & txn_writes.tree_mask) != 0 {
+                        let guard = match pinned.as_ref() {
+                            Some(guard) => guard,
+                            None => pinned.insert(self.clock.op_workers.enter_reclaim_epoch()?),
+                        };
+                        came_in =
+                            c.reads
+                                .intersects_sorted_writes(self, txn_writes.writes, guard)?;
                     }
                     if came_in {
                         in_last = Some(in_last.map_or(c.in_at, |i| i.max(c.in_at)));
@@ -6883,7 +7163,7 @@ impl Versioned {
         &self,
         txn: &Txn,
         reads: &Reads,
-        txn_write_mask: u64,
+        txn_writes: WriteSetView<'_>,
         recent: &VecDeque<Committed>,
         d: &mut Descender,
         pre: PreValidate,
@@ -6901,8 +7181,7 @@ impl Versioned {
                 Ok(None)
             }
             Validation::Precision | Validation::Ssi => {
-                let (out_first, _) =
-                    self.validate_window(txn, reads, txn_write_mask, recent, pre)?;
+                let (out_first, _) = self.validate_window(txn, reads, txn_writes, recent, pre)?;
                 Ok(out_first)
             }
         }
@@ -6988,18 +7267,21 @@ impl Versioned {
         Ok(())
     }
 
-    /// Lets go of the kept commits no open transaction began before: none that may still commit
-    /// is concurrent with them (a read-only snapshot never validates, so it keeps none).
+    /// Drops kept commits no open transaction began before and returns their credit immediately
+    /// so [`Versioned::kept`] reuses the freed credit without extra upstream `Source::take` calls.
     fn let_go(&self, recent: &mut VecDeque<Committed>) {
         let oldest = self.clock.oldest_txn();
         let mut dropped_ts = 0u64;
+        let mut freed_bytes = 0u64;
         while recent.front().is_some_and(|c| c.ts <= oldest) {
             if let Some(c) = recent.pop_front() {
                 dropped_ts = dropped_ts.max(c.ts);
-                let charge_bytes = c.charge_bytes;
+                freed_bytes = freed_bytes.saturating_add(c.charge_bytes);
                 drop(c);
-                self.clock.budget.credit_budget().give(charge_bytes);
             }
+        }
+        if freed_bytes > 0 {
+            self.clock.budget.credit_budget().give(freed_bytes);
         }
         if dropped_ts > 0 {
             self.clock.advance_gc_floor(dropped_ts);
@@ -7007,17 +7289,14 @@ impl Versioned {
     }
 
     /// `txn`'s commit at `ts` as kept for the validations of transactions concurrent with it, if
-    /// its validation keeps it: its writes' copy charged to the budget, its reads' charge
-    /// (`read_bytes`) moved to it when kept and released when not. Refused past the budget, every
-    /// charge released.
+    /// its validation keeps it: moves pre-sorted `prepared_writes` in O(1) without cloning under
+    /// `Clock::publish`, and returns credit cleanly on budget refusal.
     fn kept(
         &self,
         txn: &Txn,
         reads: &mut Reads,
-        write_tree_mask: u64,
-        read_bytes: u64,
-        ts: Ts,
-        out_first: Option<Ts>,
+        prepared_writes: &mut Vec<(u64, ReadKey)>,
+        meta: KeptCommitMeta,
     ) -> Result<Option<Committed>> {
         // Its writes are read by the database's validation where that checks commits since a
         // snapshot, and by any SSI transaction's; its reads only by SSI's, so kept where it takes
@@ -7038,30 +7317,25 @@ impl Versioned {
         }
         let keep = (keeps_writes && !txn.changed.is_empty()) || keep_reads;
         let read_bytes = if keep_reads {
-            read_bytes
+            meta.read_bytes
         } else {
-            self.clock.budget.credit_budget().give(read_bytes);
+            self.clock.budget.credit_budget().give(meta.read_bytes);
             0
         };
         if !keep {
             return Ok(None);
         }
-        let size = txn
-            .changed
+        let size = prepared_writes
             .iter()
             .fold(size_of::<Committed>(), |n, (_, k)| {
-                n.saturating_add(size_of::<(u64, Vec<u8>)>())
+                n.saturating_add(size_of::<(u64, ReadKey)>())
                     .saturating_add(k.len())
             });
         let size_u64 = u64::try_from(size).map_err(|_| LimboError::IntegerOverflow)?;
-        if let Err(e) = self
-            .clock
-            .budget
-            .credit_budget()
-            .take("a commit kept for validation", size_u64)
-        {
+        let cb = self.clock.budget.credit_budget();
+        if let Err(e) = cb.take("a commit kept for validation", size_u64) {
             reads.clear();
-            self.clock.budget.credit_budget().give(read_bytes);
+            cb.give(read_bytes);
             return Err(e);
         }
         let kept_reads = if keep_reads {
@@ -7069,18 +7343,23 @@ impl Versioned {
         } else {
             Reads::default()
         };
+        let writes = if keeps_writes && !txn.changed.is_empty() {
+            std::mem::take(prepared_writes)
+        } else {
+            Vec::new()
+        };
         Ok(Some(Committed {
-            ts,
+            ts: meta.ts,
             in_at: if txn.changed.is_empty() {
                 txn.start
             } else {
-                ts
+                meta.ts
             },
-            writes: txn.changed.clone(),
-            write_tree_mask,
+            writes,
+            write_tree_mask: meta.write_tree_mask,
             reads: kept_reads,
             reads_unkept,
-            out_first,
+            out_first: meta.out_first,
             charge_bytes: size_u64.saturating_add(read_bytes),
         }))
     }
@@ -10816,6 +11095,167 @@ mod tests {
             t.graveyard.get().map_or(0, |g| g.key_count()),
             0,
             "graveyard must drain to 0 once all snapshots close and collect runs"
+        );
+    }
+
+    /// Large-batch (`batch = 512`) sorted-per-tree validation must produce zero false conflicts on
+    /// disjoint write/read sets across byte-ordered and custom-comparator trees, while catching
+    /// both exact point overlaps (including at the tail of a 512-key batch) and range-span hits.
+    #[test]
+    fn large_batch_sorted_validation_disjoint_and_exact_conflicts() {
+        let v = Versioned::new(1024, 2, |id| {
+            if id == 1 {
+                Box::new(|a: &[u8], b: &[u8]| b.cmp(a))
+            } else {
+                Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+            }
+        })
+        .unwrap()
+        .with_validation(Validation::Precision);
+        let mut d = Descender::new();
+        let t_bytes = v.tree(0).unwrap();
+        let t_rev = v.tree(1).unwrap();
+
+        // Seed 1,024 keys in both trees.
+        {
+            let mut tx = v.clock.begin().unwrap();
+            for i in 0u64..1024 {
+                let k = i.to_be_bytes();
+                t_bytes
+                    .put(&v.pool, &mut d, &v.clock, &mut tx, &k, b"v0")
+                    .unwrap();
+                t_rev
+                    .put(&v.pool, &mut d, &v.clock, &mut tx, &k, b"v0")
+                    .unwrap();
+            }
+            v.commit(tx, &mut d).unwrap();
+        }
+
+        // Case 1: 512 disjoint even reads vs 512 disjoint odd writes -> must commit cleanly.
+        let mut t1 = v.clock.begin().unwrap();
+        let mut t2 = v.clock.begin().unwrap();
+        for i in 0u64..512 {
+            let even = (i * 2).to_be_bytes();
+            let odd = (i * 2 + 1).to_be_bytes();
+            assert!(t_bytes
+                .read(&v.pool, &mut d, &v.clock, &mut t1, &even)
+                .unwrap()
+                .is_some());
+            assert!(t_rev
+                .read(&v.pool, &mut d, &v.clock, &mut t1, &even)
+                .unwrap()
+                .is_some());
+            t_bytes
+                .put(&v.pool, &mut d, &v.clock, &mut t2, &odd, b"v1")
+                .unwrap();
+            t_rev
+                .put(&v.pool, &mut d, &v.clock, &mut t2, &odd, b"v1")
+                .unwrap();
+        }
+        v.commit(t2, &mut d).unwrap();
+        t_bytes
+            .put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut t1,
+                &9000u64.to_be_bytes(),
+                b"w1",
+            )
+            .unwrap();
+        v.commit(t1, &mut d).unwrap();
+
+        let precision = Rules {
+            validation: Some(Validation::Precision),
+            waits: false,
+            follows: false,
+        };
+
+        // Case 2: 512 reads overlapping at the very last key (1022) on reverse-ordered tree ->
+        // must fail with Conflict under Precision validation.
+        let mut t3 = v.clock.begin().unwrap();
+        t3.isolate(precision);
+        let mut t4 = v.clock.begin().unwrap();
+        for i in 0u64..512 {
+            let even = (i * 2).to_be_bytes();
+            assert!(t_rev
+                .read(&v.pool, &mut d, &v.clock, &mut t3, &even)
+                .unwrap()
+                .is_some());
+        }
+        for i in 0u64..511 {
+            let odd = (i * 2 + 1).to_be_bytes();
+            t_rev
+                .put(&v.pool, &mut d, &v.clock, &mut t4, &odd, b"v2")
+                .unwrap();
+        }
+        // Single overlapping key at the end of a 512-write batch.
+        t_rev
+            .put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut t4,
+                &1022u64.to_be_bytes(),
+                b"hit",
+            )
+            .unwrap();
+        v.commit(t4, &mut d).unwrap();
+        t_bytes
+            .put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut t3,
+                &9001u64.to_be_bytes(),
+                b"w3",
+            )
+            .unwrap();
+        assert!(
+            matches!(v.commit(t3, &mut d), Err(LimboError::SerializationFailure)),
+            "expected SerializationFailure on single tail overlap in 512-key reverse-ordered batch"
+        );
+
+        // Case 3: span read [100..=200] vs 512 writes with single hit at 150 -> must conflict.
+        let mut t5 = v.clock.begin().unwrap();
+        t5.isolate(precision);
+        let mut t6 = v.clock.begin().unwrap();
+        v.keep_read(
+            &mut t5,
+            0,
+            Some(&100u64.to_be_bytes()),
+            Some(&200u64.to_be_bytes()),
+        )
+        .unwrap();
+        for i in 500u64..1011 {
+            t_bytes
+                .put(&v.pool, &mut d, &v.clock, &mut t6, &i.to_be_bytes(), b"s")
+                .unwrap();
+        }
+        t_bytes
+            .put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut t6,
+                &150u64.to_be_bytes(),
+                b"span-hit",
+            )
+            .unwrap();
+        v.commit(t6, &mut d).unwrap();
+        t_bytes
+            .put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut t5,
+                &9002u64.to_be_bytes(),
+                b"w5",
+            )
+            .unwrap();
+        assert!(
+            matches!(v.commit(t5, &mut d), Err(LimboError::SerializationFailure)),
+            "expected SerializationFailure on span overlap inside 512-write sorted batch"
         );
     }
 }
