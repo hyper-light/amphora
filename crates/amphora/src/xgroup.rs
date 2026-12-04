@@ -27,7 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use amphora_api as api;
 
+pub mod adjudicator_2pc;
 pub mod coordinator;
+pub mod detock_scc;
 pub mod lan;
 pub mod sql;
 

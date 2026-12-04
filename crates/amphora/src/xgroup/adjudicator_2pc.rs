@@ -1,0 +1,593 @@
+//! Interactive transactions across groups with no lock table: each group's Adjudicator keeps
+//! short-lived write intents in memory, and a transaction's one decision lives in its anchor
+//! group (the concurrency design's Phase 4 Item 4.4; CP-T1.10: T-T1.10.1, AC-T1.10.5).
+//!
+//! - **Parallel Commits** (CockroachDB, SIGMOD 2020, §3.2): at commit the anchor's record turns
+//!   [`AnchorRecord::Staging`], naming every participant, in the same round as the last writes;
+//!   the transaction is committed once every participant holds its intent, one round, and the
+//!   explicit [`AnchorRecord::Committed`] follows off the client's path.
+//! - **Wound-Wait** (Rosenkrantz, Stearns & Lewis, "System Level Concurrency Control for
+//!   Distributed Database Systems", ACM TODS 1978): an older transaction wounds a younger one
+//!   holding a key it needs, a younger one waits for an older. A restarted transaction keeps its
+//!   first [`Priority`], so it ages into the oldest and is never starved.
+//! - **Recovery by anchor**: every intent carries its [`IntentHeader`]. Whoever meets an intent
+//!   whose coordinator is gone asks only that intent's anchor group, and a restarted coordinator
+//!   asks only its own in-flight transactions' anchors: recovery costs what is in flight, never
+//!   the cluster's group count.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A group's number, below [`Limits::groups`].
+pub type GroupId = u64;
+
+/// A key's number within its group.
+pub type Key = u64;
+
+/// What every intent carries: enough to find the one record that decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IntentHeader {
+    pub txn_id: u128,
+    pub anchor_group: u64,
+    pub coordinator_epoch: u64,
+    pub commit_hlc_min: u64,
+}
+
+/// A transaction's record in its anchor group: the decision every intent defers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorRecord {
+    Pending,
+    /// Committed once each participant holds its intent; aborted if recovery finds one missing.
+    Staging {
+        participants: Box<[GroupId]>,
+    },
+    Committed(u64),
+    Aborted,
+}
+
+/// How a transaction ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Committed(u64),
+    Aborted,
+}
+
+/// Wound-Wait's age: the lower is older and wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Priority {
+    pub begin_hlc: u64,
+    pub txn_id: u128,
+}
+
+/// What a transaction's step came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Done,
+    /// An older transaction, or one already staging, holds the key: wait for it to end.
+    Wait {
+        holder: u128,
+    },
+    /// An older transaction wounded this one: abort it and begin again at the same priority.
+    Wounded,
+    /// Recovery found this transaction's write missing here and refused it for good.
+    Prevented,
+}
+
+/// Caller-set bounds. Each refusal names the bound it met; nothing held is dropped for room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub groups: u64,
+    pub intents_per_group: usize,
+    /// Anchor records and prevention marks a group keeps.
+    pub records_per_group: usize,
+    pub in_flight: usize,
+}
+
+/// What the Adjudicators refuse, and why.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AdjudicatorError {
+    #[error("group {group} is not among the cluster's {groups} groups")]
+    NoSuchGroup { group: GroupId, groups: u64 },
+    #[error("group {group}'s {what} holds its limit of {limit}; refused one more")]
+    Full {
+        group: GroupId,
+        what: &'static str,
+        limit: usize,
+    },
+    #[error("the coordinator holds its limit of {limit} transactions in flight; refused one more")]
+    TooManyInFlight { limit: usize },
+    #[error("transaction {txn:#x} already has a record at group {anchor}")]
+    Exists { txn: u128, anchor: GroupId },
+    #[error("transaction {txn:#x} has no record at its anchor group {anchor}")]
+    NoRecord { txn: u128, anchor: GroupId },
+    #[error("transaction {txn:#x} is staging: its decision ends it, an abort may not")]
+    Staging { txn: u128 },
+    #[error("the coordinator's epoch passes its range")]
+    EpochExhausted,
+}
+
+/// A transaction as its coordinator runs it.
+#[derive(Debug, Clone)]
+pub struct Txn {
+    header: IntentHeader,
+    priority: Priority,
+    participants: BTreeSet<GroupId>,
+}
+
+impl Txn {
+    #[must_use]
+    pub fn header(&self) -> IntentHeader {
+        self.header
+    }
+
+    #[must_use]
+    pub fn priority(&self) -> Priority {
+        self.priority
+    }
+
+    /// The groups holding its intents, the anchor's record aside.
+    pub fn participants(&self) -> impl Iterator<Item = GroupId> + '_ {
+        self.participants.iter().copied()
+    }
+}
+
+/// The groups touched since the last [`Cluster::take_probes`]: each touch counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Probes {
+    pub touches: u64,
+    pub groups: BTreeSet<GroupId>,
+}
+
+/// What the cluster counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub wounds: u64,
+    pub waits: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Intent {
+    header: IntentHeader,
+    priority: Priority,
+    value: u64,
+}
+
+/// One group's part: its committed values, the intents on them, and its anchor records.
+#[derive(Debug, Default)]
+struct Adjudicator {
+    /// The group's committed values: the simulator's stand-in for its database, bounded there.
+    values: BTreeMap<Key, u64>,
+    intents: BTreeMap<Key, Intent>,
+    records: BTreeMap<u128, AnchorRecord>,
+    prevented: BTreeSet<u128>,
+}
+
+/// An open record's state, or its decision.
+enum Decision {
+    Final(Outcome),
+    Pending,
+    Staging,
+}
+
+/// The groups of one cluster, sans-IO: each method is one group's atomic step (or a
+/// coordinator's run of them), and only groups a step touches exist, so a cluster of a million
+/// groups costs what its active ones hold.
+#[derive(Debug)]
+pub struct Cluster {
+    limits: Limits,
+    live_epoch: u64,
+    groups: BTreeMap<GroupId, Adjudicator>,
+    /// The coordinator's registry: each in-flight transaction and its anchor.
+    in_flight: BTreeMap<u128, GroupId>,
+    probes: Probes,
+    counts: Counts,
+}
+
+impl Cluster {
+    #[must_use]
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            live_epoch: 0,
+            groups: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            probes: Probes::default(),
+            counts: Counts::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn live_epoch(&self) -> u64 {
+        self.live_epoch
+    }
+
+    #[must_use]
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    /// The touches since the last call, and a fresh count.
+    pub fn take_probes(&mut self) -> Probes {
+        std::mem::take(&mut self.probes)
+    }
+
+    /// Groups holding any state.
+    #[must_use]
+    pub fn groups_materialized(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// Intents a group holds, without touching it.
+    #[must_use]
+    pub fn intents_at(&self, group: GroupId) -> usize {
+        self.groups.get(&group).map_or(0, |g| g.intents.len())
+    }
+
+    /// A transaction's anchor record, without touching the group.
+    #[must_use]
+    pub fn record(&self, txn: u128, anchor: GroupId) -> Option<AnchorRecord> {
+        self.groups.get(&anchor)?.records.get(&txn).cloned()
+    }
+
+    fn touch(&mut self, group: GroupId) -> Result<&mut Adjudicator, AdjudicatorError> {
+        if group >= self.limits.groups {
+            return Err(AdjudicatorError::NoSuchGroup {
+                group,
+                groups: self.limits.groups,
+            });
+        }
+        self.probes.touches = self.probes.touches.saturating_add(1);
+        self.probes.groups.insert(group);
+        Ok(self.groups.entry(group).or_default())
+    }
+
+    /// Begins a transaction anchored at `anchor`: its record turns `Pending` there. A restart
+    /// passes its first `priority_hlc` again, keeping its age.
+    pub fn begin(
+        &mut self,
+        txn_id: u128,
+        anchor: GroupId,
+        priority_hlc: u64,
+        commit_hlc_min: u64,
+    ) -> Result<Txn, AdjudicatorError> {
+        if self.in_flight.len() >= self.limits.in_flight {
+            return Err(AdjudicatorError::TooManyInFlight {
+                limit: self.limits.in_flight,
+            });
+        }
+        let limit = self.limits.records_per_group;
+        let group = self.touch(anchor)?;
+        if group.records.contains_key(&txn_id) {
+            return Err(AdjudicatorError::Exists {
+                txn: txn_id,
+                anchor,
+            });
+        }
+        if group.records.len() >= limit {
+            return Err(AdjudicatorError::Full {
+                group: anchor,
+                what: "anchor records",
+                limit,
+            });
+        }
+        group.records.insert(txn_id, AnchorRecord::Pending);
+        self.in_flight.insert(txn_id, anchor);
+        Ok(Txn {
+            header: IntentHeader {
+                txn_id,
+                anchor_group: anchor,
+                coordinator_epoch: self.live_epoch,
+                commit_hlc_min,
+            },
+            priority: Priority {
+                begin_hlc: priority_hlc,
+                txn_id,
+            },
+            participants: BTreeSet::new(),
+        })
+    }
+
+    /// Writes `value` to `key` in `group` as an intent of `txn`, under Wound-Wait.
+    pub fn write(
+        &mut self,
+        txn: &mut Txn,
+        group: GroupId,
+        key: Key,
+        value: u64,
+    ) -> Result<Step, AdjudicatorError> {
+        let me = txn.header.txn_id;
+        let held = {
+            let adjudicator = self.touch(group)?;
+            if adjudicator.prevented.contains(&me) {
+                return Ok(Step::Prevented);
+            }
+            adjudicator.intents.get(&key).copied()
+        };
+        if let Some(holder) = held.filter(|holder| holder.header.txn_id != me) {
+            match self.decision(holder.header)? {
+                Decision::Final(outcome) => self.settle(group, holder.header.txn_id, outcome)?,
+                Decision::Pending if txn.priority < holder.priority => {
+                    self.decide(holder.header, Outcome::Aborted)?;
+                    self.settle(group, holder.header.txn_id, Outcome::Aborted)?;
+                    self.counts.wounds = self.counts.wounds.saturating_add(1);
+                }
+                Decision::Pending | Decision::Staging => {
+                    self.counts.waits = self.counts.waits.saturating_add(1);
+                    return Ok(Step::Wait {
+                        holder: holder.header.txn_id,
+                    });
+                }
+            }
+        }
+        let limit = self.limits.intents_per_group;
+        let adjudicator = self.groups.entry(group).or_default();
+        if !adjudicator.intents.contains_key(&key) && adjudicator.intents.len() >= limit {
+            return Err(AdjudicatorError::Full {
+                group,
+                what: "intents",
+                limit,
+            });
+        }
+        adjudicator.intents.insert(
+            key,
+            Intent {
+                header: txn.header,
+                priority: txn.priority,
+                value,
+            },
+        );
+        txn.participants.insert(group);
+        Ok(Step::Done)
+    }
+
+    /// The parallel commit's round: the anchor's record turns `Staging`, naming the groups the
+    /// transaction wrote and `also`, those whose writes go out beside this step.
+    pub fn stage(&mut self, txn: &Txn, also: &[GroupId]) -> Result<Step, AdjudicatorError> {
+        let anchor = txn.header.anchor_group;
+        let participants: Box<[GroupId]> = txn
+            .participants
+            .iter()
+            .chain(also)
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let me = txn.header.txn_id;
+        let group = self.touch(anchor)?;
+        match group.records.get_mut(&me) {
+            Some(record @ AnchorRecord::Pending) => {
+                *record = AnchorRecord::Staging { participants };
+                Ok(Step::Done)
+            }
+            Some(AnchorRecord::Aborted) => Ok(Step::Wounded),
+            Some(AnchorRecord::Staging { .. } | AnchorRecord::Committed(_)) => Ok(Step::Done),
+            None => Err(AdjudicatorError::NoRecord { txn: me, anchor }),
+        }
+    }
+
+    /// Ends a staged transaction: its record turns `Committed`, each participant's intents turn
+    /// into values, and it leaves the registry. A wounded one ends `Aborted`, its intents gone.
+    pub fn finish(&mut self, txn: &Txn) -> Result<Outcome, AdjudicatorError> {
+        let outcome = self.commit(txn)?;
+        for group in txn.participants() {
+            self.settle(group, txn.header.txn_id, outcome)?;
+        }
+        self.in_flight.remove(&txn.header.txn_id);
+        Ok(outcome)
+    }
+
+    /// The explicit decision after the implicit one: `Staging` turns `Committed`.
+    pub fn commit(&mut self, txn: &Txn) -> Result<Outcome, AdjudicatorError> {
+        let anchor = txn.header.anchor_group;
+        let me = txn.header.txn_id;
+        let commit_hlc = txn.header.commit_hlc_min;
+        let group = self.touch(anchor)?;
+        let record = group
+            .records
+            .get_mut(&me)
+            .ok_or(AdjudicatorError::NoRecord { txn: me, anchor })?;
+        let outcome = match record {
+            AnchorRecord::Staging { .. } => Outcome::Committed(commit_hlc),
+            AnchorRecord::Committed(hlc) => Outcome::Committed(*hlc),
+            AnchorRecord::Pending | AnchorRecord::Aborted => Outcome::Aborted,
+        };
+        *record = match outcome {
+            Outcome::Committed(hlc) => AnchorRecord::Committed(hlc),
+            Outcome::Aborted => AnchorRecord::Aborted,
+        };
+        Ok(outcome)
+    }
+
+    /// Resolves the transaction's intents in one participant by its anchor's decision.
+    pub fn resolve(&mut self, txn: &Txn, group: GroupId) -> Result<(), AdjudicatorError> {
+        match self.decision(txn.header)? {
+            Decision::Final(outcome) => self.settle(group, txn.header.txn_id, outcome),
+            Decision::Pending | Decision::Staging => Ok(()),
+        }
+    }
+
+    /// Gives a wounded (or abandoned) transaction up: aborted at its anchor unless already
+    /// decided, its intents settled by that decision. A staging one is refused: it may already
+    /// have committed.
+    pub fn abort(&mut self, txn: &Txn) -> Result<Outcome, AdjudicatorError> {
+        let me = txn.header.txn_id;
+        let outcome = match self.decision(txn.header)? {
+            Decision::Final(outcome) => outcome,
+            Decision::Pending => {
+                self.decide(txn.header, Outcome::Aborted)?;
+                Outcome::Aborted
+            }
+            Decision::Staging => return Err(AdjudicatorError::Staging { txn: me }),
+        };
+        for group in txn.participants() {
+            self.settle(group, me, outcome)?;
+        }
+        self.in_flight.remove(&me);
+        Ok(outcome)
+    }
+
+    /// A new incarnation of the coordinator: it fences the old one's transactions as stale and
+    /// ends each one it left in flight by asking only that transaction's anchor (and, for a
+    /// staging one, its participants). The cost is the in-flight count, never the group count.
+    pub fn recover_in_flight(&mut self) -> Result<Vec<(u128, Outcome)>, AdjudicatorError> {
+        let stale = self.live_epoch;
+        self.live_epoch = self
+            .live_epoch
+            .checked_add(1)
+            .ok_or(AdjudicatorError::EpochExhausted)?;
+        let in_flight = std::mem::take(&mut self.in_flight);
+        let mut outcomes = Vec::with_capacity(in_flight.len());
+        for (txn_id, anchor) in in_flight {
+            let header = IntentHeader {
+                txn_id,
+                anchor_group: anchor,
+                coordinator_epoch: stale,
+                commit_hlc_min: 0,
+            };
+            let outcome = match self.decision(header)? {
+                Decision::Final(outcome) => outcome,
+                Decision::Pending | Decision::Staging => {
+                    return Err(AdjudicatorError::NoRecord {
+                        txn: txn_id,
+                        anchor,
+                    });
+                }
+            };
+            outcomes.push((txn_id, outcome));
+        }
+        Ok(outcomes)
+    }
+
+    /// Reads `key`'s committed value in `group`. An intent whose transaction has ended, or whose
+    /// coordinator is gone, is settled on the way by its anchor's decision; a live one is not
+    /// seen.
+    pub fn read(&mut self, group: GroupId, key: Key) -> Result<Option<u64>, AdjudicatorError> {
+        let held = self.touch(group)?.intents.get(&key).copied();
+        if let Some(intent) = held
+            && let Decision::Final(outcome) = self.decision(intent.header)?
+        {
+            self.settle(group, intent.header.txn_id, outcome)?;
+        }
+        Ok(self
+            .groups
+            .get(&group)
+            .and_then(|g| g.values.get(&key))
+            .copied())
+    }
+
+    /// The decision on `header`'s transaction, from its anchor alone. A transaction of a gone
+    /// coordinator is decided here: `Pending` aborts, `Staging` commits only if every
+    /// participant holds its intent, and a missing intent is prevented for good.
+    fn decision(&mut self, header: IntentHeader) -> Result<Decision, AdjudicatorError> {
+        let stale = header.coordinator_epoch < self.live_epoch;
+        let record = self
+            .touch(header.anchor_group)?
+            .records
+            .get(&header.txn_id)
+            .cloned();
+        match record {
+            Some(AnchorRecord::Committed(hlc)) => Ok(Decision::Final(Outcome::Committed(hlc))),
+            Some(AnchorRecord::Aborted) => Ok(Decision::Final(Outcome::Aborted)),
+            None => {
+                self.decide(header, Outcome::Aborted)?;
+                Ok(Decision::Final(Outcome::Aborted))
+            }
+            Some(AnchorRecord::Pending) if stale => {
+                self.decide(header, Outcome::Aborted)?;
+                Ok(Decision::Final(Outcome::Aborted))
+            }
+            Some(AnchorRecord::Pending) => Ok(Decision::Pending),
+            Some(AnchorRecord::Staging { participants }) if stale => {
+                let outcome = self.recover_staging(header.txn_id, &participants)?;
+                self.decide(header, outcome)?;
+                for &group in participants.iter() {
+                    self.settle(group, header.txn_id, outcome)?;
+                }
+                Ok(Decision::Final(outcome))
+            }
+            Some(AnchorRecord::Staging { .. }) => Ok(Decision::Staging),
+        }
+    }
+
+    /// Asks each participant of a staging transaction for its intent: all there, it committed;
+    /// one missing, it aborts, and each group missing one refuses that write from now on.
+    fn recover_staging(
+        &mut self,
+        txn: u128,
+        participants: &[GroupId],
+    ) -> Result<Outcome, AdjudicatorError> {
+        let limit = self.limits.records_per_group;
+        let mut commit_hlc = None::<u64>;
+        let mut missing = false;
+        for &participant in participants {
+            let group = self.touch(participant)?;
+            let found = group
+                .intents
+                .values()
+                .find(|intent| intent.header.txn_id == txn)
+                .map(|intent| intent.header.commit_hlc_min);
+            match found {
+                Some(hlc) => commit_hlc = Some(commit_hlc.map_or(hlc, |seen| seen.max(hlc))),
+                None => {
+                    if group.prevented.len() >= limit {
+                        return Err(AdjudicatorError::Full {
+                            group: participant,
+                            what: "prevention marks",
+                            limit,
+                        });
+                    }
+                    group.prevented.insert(txn);
+                    missing = true;
+                }
+            }
+        }
+        Ok(match commit_hlc {
+            Some(hlc) if !missing => Outcome::Committed(hlc),
+            _ => Outcome::Aborted,
+        })
+    }
+
+    /// Records `outcome` at the transaction's anchor.
+    fn decide(&mut self, header: IntentHeader, outcome: Outcome) -> Result<(), AdjudicatorError> {
+        let limit = self.limits.records_per_group;
+        let anchor = header.anchor_group;
+        let group = self.groups.entry(anchor).or_default();
+        if !group.records.contains_key(&header.txn_id) && group.records.len() >= limit {
+            return Err(AdjudicatorError::Full {
+                group: anchor,
+                what: "anchor records",
+                limit,
+            });
+        }
+        group.records.insert(
+            header.txn_id,
+            match outcome {
+                Outcome::Committed(hlc) => AnchorRecord::Committed(hlc),
+                Outcome::Aborted => AnchorRecord::Aborted,
+            },
+        );
+        Ok(())
+    }
+
+    /// Applies a decision to one group's intents of `txn`: committed ones become values,
+    /// aborted ones go.
+    fn settle(
+        &mut self,
+        group: GroupId,
+        txn: u128,
+        outcome: Outcome,
+    ) -> Result<(), AdjudicatorError> {
+        let Adjudicator {
+            values, intents, ..
+        } = self.touch(group)?;
+        intents.retain(|&key, intent| {
+            if intent.header.txn_id != txn {
+                return true;
+            }
+            if let Outcome::Committed(_) = outcome {
+                values.insert(key, intent.value);
+            }
+            false
+        });
+        Ok(())
+    }
+}

@@ -1,0 +1,939 @@
+//! Detock's lane for one-shot transactions homed in several regions (Nguyen, Miller & Abadi,
+//! "Detock: High Performance Multi-region Transactions at Scale", SIGMOD 2023; the concurrency
+//! design's Phase 4 Item 4.3; CP-T1.11: AC-T1.11.3, AC-T1.11.4).
+//!
+//! A transaction is split into one piece per home region; each piece enters its home region's
+//! [`RegionalLog`], and every region replicates every log. Each [`DetockReplica`] builds the same
+//! dependency graph from the logs, an edge from the earlier to the later writer of a key in that
+//! key's home log, and runs a transaction once every piece of it, and of everything it depends
+//! on, has arrived. Two logs may order two transactions' pieces oppositely, a cycle: instead of
+//! aborting one, every replica finds the cycle's strongly connected component (Tarjan, "Depth-First
+//! Search and Linear Graph Algorithms", SIAM J. Comput. 1972, run on an explicit frame stack),
+//! orders the components topologically and the members of each by [`TieKey`], one total order
+//! everywhere: no aborts and no round trip between regions.
+//!
+//! The opportunistic timestamp ([`Rfc6298OwdEstimator::opportunistic_ts`]) holds a piece back
+//! until every home region has likely received its transaction, so most logs agree and few cycles
+//! form. It never decides correctness, only how often the cycle breaker runs.
+//!
+//! Waits close per transaction (the design's §5.1 Risk 5): a transaction needs only its own home
+//! regions' pieces and the earlier writers of its own keys, so a transaction homed in `{US, EU}`
+//! never waits on `AP`'s log, and a single-home one never waits on another region's.
+
+use std::collections::BTreeMap;
+
+/// A key's number. Its home region's log orders every write of it.
+pub type Key = u64;
+
+/// What the Detock lane refuses, and why.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DetockError {
+    /// A region index past what a [`RegionSet`] holds, or past the regions configured.
+    #[error("region {index} is past the {regions} regions configured")]
+    NoSuchRegion { index: u32, regions: u32 },
+    /// An edge naming a node the graph doesn't have.
+    #[error("edge {from} -> {to} names a node past the graph's {nodes}")]
+    EdgeOutOfRange { from: u32, to: u32, nodes: u32 },
+    /// More nodes or edges than a `u32` index names.
+    #[error("the graph's {what} pass what a u32 index names")]
+    GraphTooLarge { what: &'static str },
+    /// The opportunistic timestamp would pass the clock's range.
+    #[error("timestamp {now} plus lookahead {lookahead} passes the clock's range")]
+    ClockOverflow { now: u64, lookahead: u64 },
+    /// A bounded table is full; the entry is refused, nothing already held is dropped.
+    #[error("{what} holds its limit of {limit}; refused one more")]
+    Full { what: &'static str, limit: usize },
+    /// A piece in a log its transaction isn't homed in.
+    #[error("transaction {txn}'s piece is in log {log}, not one of its homes")]
+    NotHome { txn: u64, log: u32 },
+    /// Two pieces of one transaction disagree on what the transaction is.
+    #[error("transaction {txn}'s pieces disagree on its origin, timestamp or homes")]
+    Mismatch { txn: u64 },
+    /// A second piece of one transaction in the same log.
+    #[error("transaction {txn} has a second piece in log {log}")]
+    DuplicatePiece { txn: u64, log: u32 },
+    /// The cycle breaker's scratch disagrees with its graph: a defect, refused rather than run.
+    #[error("the cycle breaker's scratch fell out of step at node {node}")]
+    OutOfStep { node: u32 },
+}
+
+/// A region's place among a cluster's regions, below [`RegionSet::CAPACITY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RegionIx(u8);
+
+impl RegionIx {
+    /// The region at `index`, refused past [`RegionSet::CAPACITY`].
+    pub fn new(index: u32) -> Result<Self, DetockError> {
+        let refused = DetockError::NoSuchRegion {
+            index,
+            regions: RegionSet::CAPACITY,
+        };
+        if index >= RegionSet::CAPACITY {
+            return Err(refused);
+        }
+        u8::try_from(index).map(Self).map_err(|_| refused)
+    }
+
+    #[must_use]
+    pub fn get(self) -> u32 {
+        u32::from(self.0)
+    }
+
+    fn bit(self) -> u64 {
+        1u64.checked_shl(self.get()).unwrap_or(0)
+    }
+
+    fn at(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+/// A set of regions as one word's bits: membership and subset tests are one instruction each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct RegionSet(u64);
+
+impl RegionSet {
+    /// The regions one set holds: the bits of its word.
+    pub const CAPACITY: u32 = u64::BITS;
+
+    #[must_use]
+    pub fn of(regions: &[RegionIx]) -> Self {
+        regions.iter().fold(Self::default(), |set, &r| set.with(r))
+    }
+
+    #[must_use]
+    pub fn with(self, region: RegionIx) -> Self {
+        Self(self.0 | region.bit())
+    }
+
+    #[must_use]
+    pub fn contains(self, region: RegionIx) -> bool {
+        self.0 & region.bit() != 0
+    }
+
+    #[must_use]
+    pub fn is_subset(self, of: Self) -> bool {
+        self.0 & !of.0 == 0
+    }
+
+    #[must_use]
+    pub fn len(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The set's regions, lowest index first.
+    pub fn iter(self) -> impl Iterator<Item = RegionIx> {
+        let mut rest = self.0;
+        std::iter::from_fn(move || {
+            if rest == 0 {
+                return None;
+            }
+            let index = rest.trailing_zeros();
+            rest &= rest.wrapping_sub(1);
+            u8::try_from(index).ok().map(RegionIx)
+        })
+    }
+}
+
+/// One ordered region pair's one-way delay, smoothed as RFC 6298 §2 smooths a round trip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Smoothed {
+    mean: u64,
+    deviation: u64,
+}
+
+/// Each ordered region pair's one-way delay in the hybrid logical clock's ticks, learned as TCP
+/// learns a round trip (RFC 6298 §2, after Jacobson, "Congestion Avoidance and Control", SIGCOMM
+/// 1988): the first sample seeds the mean and half of it the deviation (§2.2); each later one
+/// moves the deviation by a quarter and the mean by an eighth (§2.3). The delay a piece is
+/// unlikely to exceed is mean + 4 × deviation. The gains and the factor 4 are RFC 6298's.
+#[derive(Debug, Clone)]
+pub struct Rfc6298OwdEstimator {
+    regions: u32,
+    /// Row `from`, column `to`: `pairs[from * regions + to]`.
+    pairs: Vec<Option<Smoothed>>,
+}
+
+impl Rfc6298OwdEstimator {
+    /// An estimator over `regions` regions, refused past [`RegionSet::CAPACITY`].
+    pub fn new(regions: u32) -> Result<Self, DetockError> {
+        if regions > RegionSet::CAPACITY {
+            return Err(DetockError::NoSuchRegion {
+                index: regions,
+                regions: RegionSet::CAPACITY,
+            });
+        }
+        let cells = usize::try_from(regions)
+            .ok()
+            .and_then(|n| n.checked_mul(n))
+            .ok_or(DetockError::Full {
+                what: "the estimator's region pairs",
+                limit: usize::MAX,
+            })?;
+        Ok(Self {
+            regions,
+            pairs: vec![None; cells],
+        })
+    }
+
+    fn cell(&self, from: RegionIx, to: RegionIx) -> Result<usize, DetockError> {
+        for region in [from, to] {
+            if region.get() >= self.regions {
+                return Err(DetockError::NoSuchRegion {
+                    index: region.get(),
+                    regions: self.regions,
+                });
+            }
+        }
+        let row = usize::try_from(self.regions)
+            .ok()
+            .and_then(|n| n.checked_mul(from.at()))
+            .and_then(|row| row.checked_add(to.at()));
+        row.ok_or(DetockError::NoSuchRegion {
+            index: from.get(),
+            regions: self.regions,
+        })
+    }
+
+    /// Takes one measured one-way delay from `from` to `to`.
+    pub fn observe(&mut self, from: RegionIx, to: RegionIx, owd: u64) -> Result<(), DetockError> {
+        let cell = self.cell(from, to)?;
+        let slot = self.pairs.get_mut(cell).ok_or(DetockError::NoSuchRegion {
+            index: to.get(),
+            regions: self.regions,
+        })?;
+        *slot = Some(match *slot {
+            None => Smoothed {
+                mean: owd,
+                deviation: part(owd, 2),
+            },
+            Some(Smoothed { mean, deviation }) => Smoothed {
+                deviation: deviation
+                    .saturating_sub(part(deviation, 4))
+                    .saturating_add(part(mean.abs_diff(owd), 4)),
+                mean: mean
+                    .saturating_sub(part(mean, 8))
+                    .saturating_add(part(owd, 8)),
+            },
+        });
+        Ok(())
+    }
+
+    /// The pair's learned delay, mean + 4 × deviation; none before its first sample.
+    #[must_use]
+    pub fn learned_owd(&self, from: RegionIx, to: RegionIx) -> Option<u64> {
+        let cell = self.cell(from, to).ok()?;
+        let Smoothed { mean, deviation } = (*self.pairs.get(cell)?)?;
+        Some(mean.saturating_add(deviation.saturating_mul(4)))
+    }
+
+    /// The longest learned delay from `origin` to any of `homes` but itself. A pair not yet
+    /// sampled adds none: the timestamp only makes cycles rarer, the cycle breaker keeps the
+    /// order right without it.
+    #[must_use]
+    pub fn lookahead(&self, origin: RegionIx, homes: RegionSet) -> u64 {
+        homes
+            .iter()
+            .filter(|&home| home != origin)
+            .filter_map(|home| self.learned_owd(origin, home))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Detock's opportunistic timestamp: `now` on the hybrid logical clock plus the lookahead.
+    pub fn opportunistic_ts(
+        &self,
+        now: u64,
+        origin: RegionIx,
+        homes: RegionSet,
+    ) -> Result<u64, DetockError> {
+        let lookahead = self.lookahead(origin, homes);
+        now.checked_add(lookahead)
+            .ok_or(DetockError::ClockOverflow { now, lookahead })
+    }
+}
+
+/// `value / by`, RFC 6298's gains as integer division.
+fn part(value: u64, by: u64) -> u64 {
+    value.checked_div(by).unwrap_or(0)
+}
+
+/// The total order cycles break by: a transaction's opportunistic timestamp, then its origin
+/// region, then its id. Every replica sees the same three, so every replica breaks a cycle alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TieKey {
+    pub opportunistic_ts: u64,
+    pub origin: RegionIx,
+    pub txn_id: u64,
+}
+
+/// A dependency graph in compressed sparse rows: an edge `a -> b` means `a` runs before `b`, and
+/// node `n`'s successors are `targets[offsets[n]..offsets[n + 1]]`.
+#[derive(Debug, Default)]
+pub struct DepGraph {
+    keys: Vec<TieKey>,
+    offsets: Vec<u32>,
+    targets: Vec<u32>,
+}
+
+impl DepGraph {
+    /// Refills the graph: node `n`'s tie key is `keys[n]`; `edges` is sorted in place. The
+    /// buffers keep their room, so a refill no larger than an earlier one allocates nothing. A
+    /// refusal leaves the graph empty.
+    pub fn rebuild(
+        &mut self,
+        keys: &[TieKey],
+        edges: &mut [(u32, u32)],
+    ) -> Result<(), DetockError> {
+        self.keys.clear();
+        self.offsets.clear();
+        self.targets.clear();
+        let nodes =
+            u32::try_from(keys.len()).map_err(|_| DetockError::GraphTooLarge { what: "nodes" })?;
+        u32::try_from(edges.len()).map_err(|_| DetockError::GraphTooLarge { what: "edges" })?;
+        if let Some(&(from, to)) = edges.iter().find(|&&(f, t)| f >= nodes || t >= nodes) {
+            return Err(DetockError::EdgeOutOfRange { from, to, nodes });
+        }
+        edges.sort_unstable();
+        self.keys.extend_from_slice(keys);
+        let mut cursor = 0usize;
+        for node in 0..nodes {
+            self.offsets.push(edge_count(cursor)?);
+            while let Some(&(from, to)) = edges.get(cursor) {
+                if from != node {
+                    break;
+                }
+                self.targets.push(to);
+                cursor = cursor.saturating_add(1);
+            }
+        }
+        self.offsets.push(edge_count(cursor)?);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn node_count(&self) -> u32 {
+        u32::try_from(self.keys.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The nodes `node` runs before; none for a node the graph doesn't have.
+    #[must_use]
+    pub fn successors(&self, node: u32) -> &[u32] {
+        let at = |n: Option<u32>| n.and_then(|n| usize::try_from(n).ok());
+        let start = at(slot_at(&self.offsets, node));
+        let end = at(node
+            .checked_add(1)
+            .and_then(|next| slot_at(&self.offsets, next)));
+        match (start, end) {
+            (Some(start), Some(end)) => self.targets.get(start..end).unwrap_or(&[]),
+            _ => &[],
+        }
+    }
+
+    #[must_use]
+    pub fn tie_key(&self, node: u32) -> Option<TieKey> {
+        slot_at(&self.keys, node)
+    }
+}
+
+fn edge_count(cursor: usize) -> Result<u32, DetockError> {
+    u32::try_from(cursor).map_err(|_| DetockError::GraphTooLarge { what: "edges" })
+}
+
+fn slot_at<T: Copy>(slots: &[T], node: u32) -> Option<T> {
+    usize::try_from(node)
+        .ok()
+        .and_then(|n| slots.get(n))
+        .copied()
+}
+
+fn read<T: Copy>(slots: &[T], node: u32) -> Result<T, DetockError> {
+    slot_at(slots, node).ok_or(DetockError::OutOfStep { node })
+}
+
+fn write<T>(slots: &mut [T], node: u32, value: T) -> Result<(), DetockError> {
+    let slot = usize::try_from(node)
+        .ok()
+        .and_then(|n| slots.get_mut(n))
+        .ok_or(DetockError::OutOfStep { node })?;
+    *slot = value;
+    Ok(())
+}
+
+/// Tarjan's strongly connected components with no recursion (CLAUDE.md §11): the depth-first
+/// walk's call frames are `dfs_frames`, at most one per node, so a 50,000-node cycle needs no
+/// more thread stack than a 2-node one. Every buffer is cleared and refilled in place: once warm
+/// on a graph, a pass over one no larger allocates nothing.
+#[derive(Debug, Default)]
+pub struct IterativeSccScratch {
+    /// A node's visit number, from 1; 0 while unvisited.
+    index: Vec<u32>,
+    lowlink: Vec<u32>,
+    on_stack: Vec<bool>,
+    tarjan_stack: Vec<u32>,
+    /// The walk's frames: a node and the index of the next successor to look at.
+    dfs_frames: Vec<(u32, usize)>,
+    /// The components' members, component after component, in topological order.
+    scc_members: Vec<u32>,
+    /// Component `c` is `scc_members[scc_offsets[c]..scc_offsets[c + 1]]`.
+    scc_offsets: Vec<u32>,
+}
+
+impl IterativeSccScratch {
+    /// Finds `graph`'s strongly connected components. Afterwards [`Self::components`] walks them
+    /// in topological order, sources first, each one's members sorted by [`TieKey`].
+    pub fn condense(&mut self, graph: &DepGraph) -> Result<(), DetockError> {
+        let nodes = graph.node_count();
+        let len =
+            usize::try_from(nodes).map_err(|_| DetockError::GraphTooLarge { what: "nodes" })?;
+        self.index.clear();
+        self.index.resize(len, 0);
+        self.lowlink.clear();
+        self.lowlink.resize(len, 0);
+        self.on_stack.clear();
+        self.on_stack.resize(len, false);
+        self.tarjan_stack.clear();
+        self.dfs_frames.clear();
+        self.scc_members.clear();
+        self.scc_offsets.clear();
+        self.scc_offsets.push(0);
+        let mut visited = 0u32;
+        for root in 0..nodes {
+            if read(&self.index, root)? != 0 {
+                continue;
+            }
+            visited = self.visit(root, visited)?;
+            while let Some(&(node, next)) = self.dfs_frames.last() {
+                if let Some(&succ) = graph.successors(node).get(next) {
+                    if let Some(frame) = self.dfs_frames.last_mut() {
+                        frame.1 = next.saturating_add(1);
+                    }
+                    if read(&self.index, succ)? == 0 {
+                        visited = self.visit(succ, visited)?;
+                    } else if read(&self.on_stack, succ)? {
+                        let reached = read(&self.index, succ)?;
+                        self.lower(node, reached)?;
+                    }
+                    continue;
+                }
+                self.dfs_frames.pop();
+                let low = read(&self.lowlink, node)?;
+                if let Some(&(parent, _)) = self.dfs_frames.last() {
+                    self.lower(parent, low)?;
+                }
+                if low == read(&self.index, node)? {
+                    self.pop_component(node)?;
+                }
+            }
+        }
+        self.turn_topological(graph)
+    }
+
+    fn visit(&mut self, node: u32, visited: u32) -> Result<u32, DetockError> {
+        let order = visited
+            .checked_add(1)
+            .ok_or(DetockError::GraphTooLarge { what: "nodes" })?;
+        write(&mut self.index, node, order)?;
+        write(&mut self.lowlink, node, order)?;
+        write(&mut self.on_stack, node, true)?;
+        self.tarjan_stack.push(node);
+        self.dfs_frames.push((node, 0));
+        Ok(order)
+    }
+
+    fn lower(&mut self, node: u32, candidate: u32) -> Result<(), DetockError> {
+        let low = read(&self.lowlink, node)?;
+        write(&mut self.lowlink, node, low.min(candidate))
+    }
+
+    fn pop_component(&mut self, root: u32) -> Result<(), DetockError> {
+        while let Some(member) = self.tarjan_stack.pop() {
+            write(&mut self.on_stack, member, false)?;
+            self.scc_members.push(member);
+            if member == root {
+                let end = u32::try_from(self.scc_members.len())
+                    .map_err(|_| DetockError::GraphTooLarge { what: "nodes" })?;
+                self.scc_offsets.push(end);
+                return Ok(());
+            }
+        }
+        Err(DetockError::OutOfStep { node: root })
+    }
+
+    /// Tarjan emits a component only after every component it reaches: reverse topological order.
+    /// Reversing the members and mirroring the offsets turns it around in place.
+    fn turn_topological(&mut self, graph: &DepGraph) -> Result<(), DetockError> {
+        let total = u32::try_from(self.scc_members.len())
+            .map_err(|_| DetockError::GraphTooLarge { what: "nodes" })?;
+        self.scc_members.reverse();
+        self.scc_offsets.reverse();
+        for offset in &mut self.scc_offsets {
+            *offset = total
+                .checked_sub(*offset)
+                .ok_or(DetockError::OutOfStep { node: *offset })?;
+        }
+        for bounds in self.scc_offsets.windows(2) {
+            let (Some(&start), Some(&end)) = (bounds.first(), bounds.get(1)) else {
+                continue;
+            };
+            let range = usize::try_from(start).unwrap_or(usize::MAX)
+                ..usize::try_from(end).unwrap_or(usize::MAX);
+            let members = self
+                .scc_members
+                .get_mut(range)
+                .ok_or(DetockError::OutOfStep { node: start })?;
+            members.sort_unstable_by_key(|&node| graph.tie_key(node));
+        }
+        Ok(())
+    }
+
+    /// The components found by the last [`Self::condense`], in topological order.
+    pub fn components(&self) -> impl Iterator<Item = &[u32]> {
+        self.scc_offsets.windows(2).filter_map(|bounds| {
+            let start = usize::try_from(*bounds.first()?).ok()?;
+            let end = usize::try_from(*bounds.get(1)?).ok()?;
+            self.scc_members.get(start..end)
+        })
+    }
+
+    /// The execution order every replica computes alike: the components in topological order,
+    /// each cycle broken by [`TieKey`]. No transaction is aborted.
+    pub fn linearize_abort_free(
+        &mut self,
+        graph: &DepGraph,
+        out_order: &mut Vec<u32>,
+    ) -> Result<(), DetockError> {
+        self.condense(graph)?;
+        out_order.clear();
+        for component in self.components() {
+            out_order.extend_from_slice(component);
+        }
+        Ok(())
+    }
+
+    /// The bytes the scratch holds reserved, to charge to a memory budget.
+    #[must_use]
+    pub fn reserved_bytes(&self) -> usize {
+        let bytes = |capacity: usize, size: usize| capacity.saturating_mul(size);
+        [
+            bytes(self.index.capacity(), std::mem::size_of::<u32>()),
+            bytes(self.lowlink.capacity(), std::mem::size_of::<u32>()),
+            bytes(self.on_stack.capacity(), std::mem::size_of::<bool>()),
+            bytes(self.tarjan_stack.capacity(), std::mem::size_of::<u32>()),
+            bytes(
+                self.dfs_frames.capacity(),
+                std::mem::size_of::<(u32, usize)>(),
+            ),
+            bytes(self.scc_members.capacity(), std::mem::size_of::<u32>()),
+            bytes(self.scc_offsets.capacity(), std::mem::size_of::<u32>()),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
+    }
+}
+
+/// What a multi-home transaction is, the same in each of its pieces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TxnMeta {
+    pub id: u64,
+    pub origin: RegionIx,
+    pub opportunistic_ts: u64,
+    pub homes: RegionSet,
+}
+
+impl TxnMeta {
+    #[must_use]
+    pub fn tie_key(&self) -> TieKey {
+        TieKey {
+            opportunistic_ts: self.opportunistic_ts,
+            origin: self.origin,
+            txn_id: self.id,
+        }
+    }
+}
+
+/// A transaction's part in one home region's log: the keys it writes there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    pub txn: TxnMeta,
+    pub keys: Box<[Key]>,
+}
+
+/// A run of one region's log, numbered from 0 in its log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogBatch {
+    pub log: RegionIx,
+    pub seq: u64,
+    pub pieces: Vec<Piece>,
+}
+
+/// One region's log: a piece waits until the region's clock reaches its transaction's
+/// opportunistic timestamp, then enters the log in [`TieKey`] order. A piece arriving after its
+/// timestamp enters with the next batch, after pieces already logged: the inversion the cycle
+/// breaker undoes.
+#[derive(Debug)]
+pub struct RegionalLog {
+    region: RegionIx,
+    held: BTreeMap<TieKey, Piece>,
+    limit: usize,
+    next_seq: u64,
+}
+
+impl RegionalLog {
+    /// A log holding at most `limit` pieces back.
+    #[must_use]
+    pub fn new(region: RegionIx, limit: usize) -> Self {
+        Self {
+            region,
+            held: BTreeMap::new(),
+            limit,
+            next_seq: 0,
+        }
+    }
+
+    /// Takes a piece for this region; refused when it isn't homed here or the log is full.
+    pub fn receive(&mut self, piece: Piece) -> Result<(), DetockError> {
+        if !piece.txn.homes.contains(self.region) {
+            return Err(DetockError::NotHome {
+                txn: piece.txn.id,
+                log: self.region.get(),
+            });
+        }
+        if self.held.len() >= self.limit {
+            return Err(DetockError::Full {
+                what: "a regional log's held pieces",
+                limit: self.limit,
+            });
+        }
+        let key = piece.txn.tie_key();
+        if self.held.contains_key(&key) {
+            return Err(DetockError::DuplicatePiece {
+                txn: piece.txn.id,
+                log: self.region.get(),
+            });
+        }
+        self.held.insert(key, piece);
+        Ok(())
+    }
+
+    /// Closes the next batch at the region's clock `now`: every held piece whose timestamp has
+    /// come, in tie order.
+    pub fn close(&mut self, now: u64) -> LogBatch {
+        let later = match now.checked_add(1) {
+            Some(after) => self.held.split_off(&TieKey {
+                opportunistic_ts: after,
+                origin: RegionIx(0),
+                txn_id: 0,
+            }),
+            None => BTreeMap::new(),
+        };
+        let due = std::mem::replace(&mut self.held, later);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        LogBatch {
+            log: self.region,
+            seq,
+            pieces: due.into_values().collect(),
+        }
+    }
+}
+
+/// What became of a delivered batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Taken into the graph, with any held batches it let follow.
+    Applied,
+    /// Ahead of its log's next batch: held until the gap fills.
+    Held,
+    /// Already taken: nothing changes.
+    Duplicate,
+}
+
+/// A transaction the replica may run now, in the order it must run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ready {
+    pub meta: TxnMeta,
+    pub keys: Vec<Key>,
+}
+
+/// What a replica counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplicaCounts {
+    pub executed: u64,
+    /// Components of more than one transaction run: cycles broken with no abort.
+    pub cycles_broken: u64,
+    pub duplicates_ignored: u64,
+}
+
+/// Caller-set bounds of one replica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaLimits {
+    pub pending_txns: usize,
+    pub held_batches: usize,
+}
+
+#[derive(Debug)]
+struct PendingTxn {
+    meta: TxnMeta,
+    arrived: RegionSet,
+    keys: Vec<Key>,
+    preds: Vec<u64>,
+}
+
+/// One region's copy of the lane: it takes every log's batches, in any interleaving across logs,
+/// and hands back transactions in an order whose effect is the same on every replica.
+#[derive(Debug)]
+pub struct DetockReplica {
+    regions: u32,
+    limits: ReplicaLimits,
+    next_seq: Vec<u64>,
+    held: BTreeMap<(RegionIx, u64), LogBatch>,
+    pending: BTreeMap<u64, PendingTxn>,
+    /// Per log and key, the latest pending writer: the chain a key's writes run in.
+    last_writer: BTreeMap<(RegionIx, Key), u64>,
+    counts: ReplicaCounts,
+    graph: DepGraph,
+    scratch: IterativeSccScratch,
+    node_ids: Vec<u64>,
+    node_keys: Vec<TieKey>,
+    edges: Vec<(u32, u32)>,
+    tainted: Vec<bool>,
+    runnable: Vec<u64>,
+}
+
+impl DetockReplica {
+    /// A replica of `regions` logs, refused past [`RegionSet::CAPACITY`].
+    pub fn new(regions: u32, limits: ReplicaLimits) -> Result<Self, DetockError> {
+        if regions > RegionSet::CAPACITY {
+            return Err(DetockError::NoSuchRegion {
+                index: regions,
+                regions: RegionSet::CAPACITY,
+            });
+        }
+        let logs = usize::try_from(regions).map_err(|_| DetockError::NoSuchRegion {
+            index: regions,
+            regions: RegionSet::CAPACITY,
+        })?;
+        Ok(Self {
+            regions,
+            limits,
+            next_seq: vec![0; logs],
+            held: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            last_writer: BTreeMap::new(),
+            counts: ReplicaCounts::default(),
+            graph: DepGraph::default(),
+            scratch: IterativeSccScratch::default(),
+            node_ids: Vec::new(),
+            node_keys: Vec::new(),
+            edges: Vec::new(),
+            tainted: Vec::new(),
+            runnable: Vec::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn counts(&self) -> ReplicaCounts {
+        self.counts
+    }
+
+    /// Transactions taken but not yet run.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Takes one batch of one log. Batches of a log apply in their order; one ahead of a gap is
+    /// held, bounded by [`ReplicaLimits::held_batches`].
+    pub fn deliver(&mut self, batch: LogBatch) -> Result<Delivery, DetockError> {
+        let log = batch.log;
+        let expected = self.next_seq_of(log)?;
+        if batch.seq < expected || self.held.contains_key(&(log, batch.seq)) {
+            self.counts.duplicates_ignored = self.counts.duplicates_ignored.saturating_add(1);
+            return Ok(Delivery::Duplicate);
+        }
+        if batch.seq > expected {
+            if self.held.len() >= self.limits.held_batches {
+                return Err(DetockError::Full {
+                    what: "a replica's held batches",
+                    limit: self.limits.held_batches,
+                });
+            }
+            self.held.insert((log, batch.seq), batch);
+            return Ok(Delivery::Held);
+        }
+        self.apply(batch)?;
+        while let Some(next) = self.held.remove(&(log, self.next_seq_of(log)?)) {
+            self.apply(next)?;
+        }
+        Ok(Delivery::Applied)
+    }
+
+    fn next_seq_of(&self, log: RegionIx) -> Result<u64, DetockError> {
+        self.next_seq
+            .get(log.at())
+            .copied()
+            .ok_or(DetockError::NoSuchRegion {
+                index: log.get(),
+                regions: self.regions,
+            })
+    }
+
+    fn apply(&mut self, batch: LogBatch) -> Result<(), DetockError> {
+        let log = batch.log;
+        let unknown = DetockError::NoSuchRegion {
+            index: log.get(),
+            regions: self.regions,
+        };
+        let new_pieces = batch
+            .pieces
+            .iter()
+            .filter(|piece| !self.pending.contains_key(&piece.txn.id))
+            .count();
+        if self.pending.len().saturating_add(new_pieces) > self.limits.pending_txns {
+            return Err(DetockError::Full {
+                what: "a replica's pending transactions",
+                limit: self.limits.pending_txns,
+            });
+        }
+        for piece in &batch.pieces {
+            self.check_piece(log, piece)?;
+        }
+        self.node_ids.clear();
+        self.node_ids
+            .extend(batch.pieces.iter().map(|piece| piece.txn.id));
+        self.node_ids.sort_unstable();
+        if let Some(pair) = self
+            .node_ids
+            .windows(2)
+            .find(|pair| pair.first() == pair.get(1))
+        {
+            return Err(DetockError::DuplicatePiece {
+                txn: pair.first().copied().unwrap_or_default(),
+                log: log.get(),
+            });
+        }
+        for piece in batch.pieces {
+            let id = piece.txn.id;
+            let mut preds = Vec::new();
+            for &key in piece.keys.iter() {
+                if let Some(prev) = self.last_writer.insert((log, key), id)
+                    && prev != id
+                    && self.pending.contains_key(&prev)
+                {
+                    preds.push(prev);
+                }
+            }
+            let entry = self.pending.entry(id).or_insert_with(|| PendingTxn {
+                meta: piece.txn,
+                arrived: RegionSet::default(),
+                keys: Vec::new(),
+                preds: Vec::new(),
+            });
+            entry.arrived = entry.arrived.with(log);
+            entry.keys.extend_from_slice(&piece.keys);
+            entry.preds.extend(preds);
+        }
+        let slot = self.next_seq.get_mut(log.at()).ok_or(unknown)?;
+        *slot = slot.saturating_add(1);
+        Ok(())
+    }
+
+    fn check_piece(&self, log: RegionIx, piece: &Piece) -> Result<(), DetockError> {
+        let txn = piece.txn.id;
+        if !piece.txn.homes.contains(log) {
+            return Err(DetockError::NotHome {
+                txn,
+                log: log.get(),
+            });
+        }
+        if let Some(known) = self.pending.get(&txn) {
+            if known.meta != piece.txn {
+                return Err(DetockError::Mismatch { txn });
+            }
+            if known.arrived.contains(log) {
+                return Err(DetockError::DuplicatePiece {
+                    txn,
+                    log: log.get(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands back, into `out`, every pending transaction that may run now, in run order: a
+    /// component runs once each member has every piece and nothing it depends on waits.
+    pub fn run_ready(&mut self, out: &mut Vec<Ready>) -> Result<(), DetockError> {
+        out.clear();
+        self.node_ids.clear();
+        self.node_keys.clear();
+        self.edges.clear();
+        for (&id, txn) in &self.pending {
+            self.node_ids.push(id);
+            self.node_keys.push(txn.meta.tie_key());
+        }
+        for (to, txn) in self.pending.values().enumerate() {
+            let to = u32::try_from(to).map_err(|_| DetockError::GraphTooLarge { what: "nodes" })?;
+            for pred in &txn.preds {
+                if let Ok(from) = self.node_ids.binary_search(pred) {
+                    let from = u32::try_from(from)
+                        .map_err(|_| DetockError::GraphTooLarge { what: "nodes" })?;
+                    self.edges.push((from, to));
+                }
+            }
+        }
+        self.graph.rebuild(&self.node_keys, &mut self.edges)?;
+        self.scratch.condense(&self.graph)?;
+        self.tainted.clear();
+        self.tainted.resize(self.node_ids.len(), false);
+        self.runnable.clear();
+        for component in self.scratch.components() {
+            let mut blocked = false;
+            for &node in component {
+                let id = read(&self.node_ids, node)?;
+                let complete = self
+                    .pending
+                    .get(&id)
+                    .is_some_and(|txn| txn.meta.homes.is_subset(txn.arrived));
+                blocked = blocked || !complete || read(&self.tainted, node)?;
+            }
+            if blocked {
+                for &node in component {
+                    for &succ in self.graph.successors(node) {
+                        write(&mut self.tainted, succ, true)?;
+                    }
+                }
+                continue;
+            }
+            if component.len() > 1 {
+                self.counts.cycles_broken = self.counts.cycles_broken.saturating_add(1);
+            }
+            for &node in component {
+                self.runnable.push(read(&self.node_ids, node)?);
+            }
+        }
+        for id in &self.runnable {
+            let Some(txn) = self.pending.remove(id) else {
+                return Err(DetockError::OutOfStep { node: 0 });
+            };
+            for log in txn.meta.homes.iter() {
+                for &key in &txn.keys {
+                    if self.last_writer.get(&(log, key)) == Some(id) {
+                        self.last_writer.remove(&(log, key));
+                    }
+                }
+            }
+            self.counts.executed = self.counts.executed.saturating_add(1);
+            out.push(Ready {
+                meta: txn.meta,
+                keys: txn.keys,
+            });
+        }
+        Ok(())
+    }
+}
