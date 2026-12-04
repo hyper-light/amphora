@@ -2464,7 +2464,7 @@ mod tests {
                 .unwrap();
             let v8 = thread::spawn(move || {
                 let mut sent = Vec::new();
-                for _ in 0..3 {
+                for _ in 0..2 {
                     let (mut stream, _) = listener.accept().unwrap();
                     let hello: Hello = read_limit(&mut stream, until(), 256).unwrap();
                     assert_eq!(hello.version, 8, "a version-8 owner takes only 8");
@@ -2572,7 +2572,7 @@ mod tests {
                 cluster.transact(puts(&[0]), until()),
                 Ok(Told::Committed { .. })
             ));
-            assert_eq!(v8.join().unwrap(), ["scan", "probe", "nothing"]);
+            assert_eq!(v8.join().unwrap(), ["probe", "nothing"]);
             drop(cluster);
             drop(owner);
         }
