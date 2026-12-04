@@ -42,6 +42,7 @@ pub mod page;
 pub mod pool;
 pub mod redo;
 pub mod row_locks;
+pub mod seqlock_pool;
 #[cfg(test)]
 mod sql;
 pub mod switch;
