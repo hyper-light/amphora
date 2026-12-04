@@ -1,9 +1,10 @@
 //! Attachment order across `ATTACH` -> `DETACH` -> `ATTACH`, where the second `ATTACH` reuses the
 //! slot the `DETACH` freed. SQLite searches unqualified names temp, main, then attached databases in
-//! the order they were attached, and lists them in that order, because `DETACH` compacts its
-//! `aDb[]`. Every expected value here is what `sqlite3` 3.54.1 (2026-10-16) answered to the same
-//! script on file databases. Each case runs on the WAL, pager-MVCC and versioned storages
-//! (`AC-NS.2.1`); the registry names no requirement for attachment order yet.
+//! the order they were attached, and lists them in that order, numbered by their `aDb[]` slot (main
+//! 0, temp 1, attached from 2), because `DETACH` compacts its `aDb[]`. Every expected value here is
+//! what `sqlite3` 3.54.1 (2026-10-16) answered to the same script on file databases. Each case runs
+//! on the WAL, pager-MVCC and versioned storages (`AC-NS.2.1`); the registry names no requirement
+//! for attachment order yet.
 
 use amphora_engine::{
     ConnectOpts, Connection, Database, DatabaseOpts, OpenOptions, PlatformIO, SqliteDialect, Value,
@@ -74,14 +75,17 @@ fn texts(conn: &Arc<Connection>, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// `(name, file)` of each `PRAGMA database_list` row, in the order the pragma returns them.
-fn database_list(conn: &Arc<Connection>) -> Vec<(String, String)> {
+/// `(seq, name, file)` of each `PRAGMA database_list` row, in the order the pragma returns them.
+fn database_list(conn: &Arc<Connection>) -> Vec<(i64, String, String)> {
     rows(conn, "PRAGMA database_list")
         .into_iter()
         .map(|row| match row.as_slice() {
-            [_, Value::Text(name), Value::Text(file)] => {
-                (name.as_str().to_string(), file.as_str().to_string())
-            }
+            [seq, Value::Text(name), Value::Text(file)] => (
+                seq.as_int()
+                    .unwrap_or_else(|| panic!("PRAGMA database_list returned seq {seq:?}")),
+                name.as_str().to_string(),
+                file.as_str().to_string(),
+            ),
             other => panic!("PRAGMA database_list returned row {other:?}"),
         })
         .collect()
@@ -168,9 +172,9 @@ fn database_list_names_attached_databases_in_the_order_they_were_attached() {
         assert_eq!(
             database_list(&conn),
             [
-                ("main".to_string(), main.clone()),
-                ("seconddb".to_string(), second.clone()),
-                ("thirddb".to_string(), third.clone()),
+                (0, "main".to_string(), main.clone()),
+                (2, "seconddb".to_string(), second.clone()),
+                (3, "thirddb".to_string(), third.clone()),
             ],
             "{mode:?}"
         );
@@ -181,10 +185,10 @@ fn database_list_names_attached_databases_in_the_order_they_were_attached() {
         assert_eq!(
             database_list(&conn),
             [
-                ("main".to_string(), main),
-                ("temp".to_string(), String::new()),
-                ("seconddb".to_string(), second),
-                ("thirddb".to_string(), third),
+                (0, "main".to_string(), main),
+                (1, "temp".to_string(), String::new()),
+                (2, "seconddb".to_string(), second),
+                (3, "thirddb".to_string(), third),
             ],
             "{mode:?}"
         );
@@ -208,11 +212,12 @@ fn attachment_order_holds_across_repeated_detach_and_reattach() {
         attach(&conn, dir.path(), "e");
         attach(&conn, dir.path(), "b2");
 
-        let names: Vec<String> = database_list(&conn)
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        assert_eq!(names, ["main", "c", "d", "e", "b2"], "{mode:?}");
+        let listed: Vec<(i64, String, String)> =
+            [(0, "main"), (2, "c"), (3, "d"), (4, "e"), (5, "b2")]
+                .into_iter()
+                .map(|(seq, alias)| (seq, alias.to_string(), file_of(dir.path(), alias)))
+                .collect();
+        assert_eq!(database_list(&conn), listed, "{mode:?}");
 
         for alias in ["c", "d", "e"] {
             conn.execute(format!("CREATE TABLE {alias}.t(v TEXT)"))

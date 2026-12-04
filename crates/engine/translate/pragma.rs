@@ -972,9 +972,19 @@ fn query_pragma(
             let base_reg = register;
             program.alloc_registers(2);
 
-            // Get all databases (main + attached) and emit a row for each
-            let all_databases = connection.list_all_databases();
-            for (seq_number, name, file_path) in all_databases {
+            // seq is the database's aDb[] slot in SQLite: main 0, temp 1, then the attached
+            // databases from 2 in the order they were attached, as DETACH compacts aDb[]. An
+            // attached database's index here is a slot DETACH frees for reuse, so it is numbered by
+            // its place in attachment order, which list_all_databases() lists it in.
+            let mut next_attached_seq = crate::FIRST_ATTACHED_DB_ID;
+            for (database_id, name, file_path) in connection.list_all_databases() {
+                let seq_number = if crate::is_attached_db(database_id) {
+                    let seq = next_attached_seq;
+                    next_attached_seq = seq.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                    seq
+                } else {
+                    database_id
+                };
                 // seq (sequence number)
                 program.emit_int(seq_number as i64, base_reg);
 

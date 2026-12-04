@@ -830,7 +830,11 @@ fn qualifier_left(
             Some(table_database_id) => table_database_id == database_id,
             None => resolver.holds_table(database_id, table)?,
         };
-    Ok((!stored_there).then_some(database_id))
+    Ok(if stored_there {
+        None
+    } else {
+        Some(database_id)
+    })
 }
 
 /// Whether the join that added this outer table merged the column with USING.
