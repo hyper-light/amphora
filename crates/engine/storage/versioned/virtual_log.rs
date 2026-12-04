@@ -80,6 +80,11 @@ pub trait VirtualLog: Send + Sync {
     fn note_materialized(&self, pos: LogPos);
     /// The durable entries after `after`, in order.
     fn read_durable(&self, after: LogPos) -> Result<Vec<LogRecord>>;
+    /// The highest timestamp the log took or holds, 0 before any: a writer's
+    /// [`HlcClock`](super::resolver::HlcClock) observes it before stamping its next append
+    /// (Kulkarni's receive rule), so stamps keep rising across a restart's recovery, a new
+    /// leader and a reconfiguration.
+    fn last_hlc(&self) -> Result<u64>;
 }
 
 /// How many flush waves a backlog is split into, from measured cohort build and flush times.
@@ -870,6 +875,10 @@ impl VirtualLog for Loglet<'_> {
         out.sort_by_key(|r| r.pos);
         Ok(out)
     }
+
+    fn last_hlc(&self) -> Result<u64> {
+        Ok(self.lock()?.last_hlc)
+    }
 }
 
 /// A loglet installed in a chain and the global position just before its first entry.
@@ -1061,5 +1070,14 @@ impl VirtualLog for VirtualLogChain<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// The highest of every installed loglet's: a reconfiguration's next loglet starts empty.
+    fn last_hlc(&self) -> Result<u64> {
+        let mut top = 0u64;
+        for link in self.installed() {
+            top = top.max(link.log.last_hlc()?);
+        }
+        Ok(top)
     }
 }

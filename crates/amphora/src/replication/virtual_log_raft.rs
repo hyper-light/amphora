@@ -29,12 +29,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use amphora_api::replication::Durability;
-use amphora_engine::storage::versioned::commit_envelope::{EnvelopeOp, EnvelopeSlice};
+use amphora_engine::storage::versioned::commit_envelope::EnvelopeSlice;
 use amphora_engine::storage::versioned::log_overlay::{
-    CommitOp, DownstreamSink, KeyPartitionedMaterializer, LogTailOverlay, MaterializeTarget,
-    Materialized, OverlayHit, encode_envelope,
+    DownstreamSink, KeyPartitionedMaterializer, LogTailOverlay, MaterializeTarget, Materialized,
+    OverlayHit,
 };
-use amphora_engine::storage::versioned::resolver::{HlcClock, HlcTimestamp};
+use amphora_engine::storage::versioned::resolver::{CommitBatchHeader, HlcClock, HlcTimestamp};
 use amphora_engine::storage::versioned::virtual_log::{
     AdaptiveWaveLaw, LogPos, LogRecord, LogTicket, VirtualLog,
 };
@@ -900,9 +900,14 @@ impl HyperRaftLoglet {
         Ok(self.tail.lock()?.takes_appends().is_ok())
     }
 
-    /// The highest timestamp the member appended or applied.
-    pub fn last_hlc(&self) -> Result<u64> {
-        Ok(self.tail.lock()?.last_hlc)
+    /// Whether another leader's entries took position `pos` from this member: an append there
+    /// can never commit.
+    pub fn refused(&self, pos: LogPos) -> Result<bool> {
+        Ok(self
+            .tail
+            .lock()?
+            .refused
+            .is_some_and(|(from, through)| pos.0 >= from && pos.0 <= through))
     }
 
     /// The fence [`VirtualLog::compact_through`] never crosses.
@@ -1076,6 +1081,12 @@ impl VirtualLog for HyperRaftLoglet {
             .cloned()
             .collect())
     }
+
+    /// The highest timestamp the member appended or applied: its replay of the group's log after
+    /// a restart and every entry another leader committed raise it.
+    fn last_hlc(&self) -> Result<u64> {
+        Ok(self.tail.lock()?.last_hlc)
+    }
 }
 
 /// A commit the group made durable: its position and timestamp.
@@ -1085,25 +1096,17 @@ pub struct Committed {
     pub hlc: u64,
 }
 
-struct Feed {
-    indexed: u64,
-    /// Operations the overlay cannot hold (`Header`, `EscrowAdd`): applied by the materializer
-    /// alone, counted so none goes unseen.
-    unindexed_ops: u64,
-}
-
 /// A member's commit path: checked, stamped, replicated, indexed at commit, materialized later.
+/// One ACE1 envelope's bytes travel it unchanged: appended, replicated, indexed by the overlay
+/// and applied by the materializer, every operation of every kind.
 pub struct CommitPipeline {
     loglet: HyperRaftLoglet,
     overlay: LogTailOverlay,
     clock: HlcClock,
     /// Held from a commit's timestamp to its append, so timestamps rise with positions.
     order: Mutex<()>,
-    feed: Mutex<Feed>,
-    indexed: Condvar,
-    /// Indexed records, their payloads in the overlay's form, waiting for the materializer;
-    /// bounded by the overlay's budget, which charges each.
-    ready: Mutex<VecDeque<LogRecord>>,
+    /// The last position indexed into the overlay; the materializer applies only through it.
+    indexed: Mutex<u64>,
 }
 
 impl CommitPipeline {
@@ -1114,12 +1117,7 @@ impl CommitPipeline {
             overlay: LogTailOverlay::new(overlay_budget),
             clock: HlcClock::new(),
             order: Mutex::new(()),
-            feed: Mutex::new(Feed {
-                indexed: 0,
-                unindexed_ops: 0,
-            }),
-            indexed: Condvar::new(),
-            ready: Mutex::new(VecDeque::new()),
+            indexed: Mutex::new(0),
         }
     }
 
@@ -1137,138 +1135,234 @@ impl CommitPipeline {
 
     /// The last position indexed into the overlay.
     pub fn indexed(&self) -> Result<LogPos> {
-        Ok(LogPos(self.feed.lock().map_err(|_| poisoned())?.indexed))
+        Ok(LogPos(*self.indexed.lock().map_err(|_| poisoned())?))
     }
 
-    pub fn unindexed_ops(&self) -> Result<u64> {
-        Ok(self.feed.lock().map_err(|_| poisoned())?.unindexed_ops)
-    }
-
-    /// Replicates one encoded commit: refused [`LimboError::Corrupt`] before anything is
-    /// appended unless its XXH3-64 checks hold; stamped past every timestamp the member saw
+    /// Replicates one encoded commit and settles `batch`, the header its rows are published by
+    /// (`docs/CONCURRENCY_DESIGN.md` Item 3.2): refused [`LimboError::Corrupt`] before anything
+    /// is appended unless its XXH3-64 checks hold; stamped past every timestamp the member saw
     /// (Kulkarni's receive rule at `physical_us`); appended once; returned once the group made
     /// it durable and this member indexed it, so the writer reads it back at once.
+    ///
+    /// `batch` turns `Committed` at the commit's timestamp once the group made it durable, after
+    /// this member indexed it; `Aborted` once it can never commit: refused before it was
+    /// appended, or its position taken by another leader's entry. A deadline passing or the
+    /// member stopping leaves it in flight: the group may still commit it.
     pub fn replicate(
         &self,
         envelope: &[u8],
         physical_us: u64,
         deadline: Instant,
+        batch: &CommitBatchHeader,
     ) -> Result<Committed> {
-        EnvelopeSlice::decode(envelope)?;
-        let (ticket, hlc) = {
-            let _order = self.order.lock().map_err(|_| poisoned())?;
-            let seen = self.loglet.last_hlc()?;
-            if seen >= HlcTimestamp::MIN_RAW {
-                self.clock
-                    .observe(physical_us, HlcTimestamp::from_raw(seen)?)?;
+        let (ticket, hlc) = match self.append_stamped(envelope, physical_us) {
+            Ok(appended) => appended,
+            Err(e) => {
+                batch.publish_aborted()?;
+                return Err(e);
             }
-            let hlc = self.clock.tick(physical_us)?.as_u64();
-            (self.loglet.append(envelope, hlc)?, hlc)
         };
-        let pos = self.loglet.await_durable(ticket, deadline)?;
-        self.index_through(pos, deadline)?;
+        self.settle(ticket, hlc, deadline, batch)
+    }
+
+    /// Waits for the entry `ticket` names, stamped `hlc`, and settles `batch` by its fate.
+    fn settle(
+        &self,
+        ticket: LogTicket,
+        hlc: u64,
+        deadline: Instant,
+        batch: &CommitBatchHeader,
+    ) -> Result<Committed> {
+        let pos = match self.loglet.await_durable(ticket, deadline) {
+            Ok(pos) => pos,
+            Err(e) => {
+                if self.loglet.refused(ticket.pos())? {
+                    batch.publish_aborted()?;
+                }
+                return Err(e);
+            }
+        };
+        let indexed = self.index_through(pos, deadline);
+        batch.publish_committed(hlc)?;
+        indexed?;
         Ok(Committed { pos, hlc })
+    }
+
+    fn append_stamped(&self, envelope: &[u8], physical_us: u64) -> Result<(LogTicket, u64)> {
+        EnvelopeSlice::decode(envelope)?;
+        let _order = self.order.lock().map_err(|_| poisoned())?;
+        let seen = self.loglet.last_hlc()?;
+        if seen >= HlcTimestamp::MIN_RAW {
+            self.clock
+                .observe(physical_us, HlcTimestamp::from_raw(seen)?)?;
+        }
+        let hlc = self.clock.tick(physical_us)?.as_u64();
+        Ok((self.loglet.append(envelope, hlc)?, hlc))
     }
 
     /// Indexes every record the member applied and the overlay lacks, in commit order, until
     /// `pos` is indexed; a record whose envelope fails its checks stops indexing there,
     /// [`LimboError::Corrupt`], and nothing at or after it is indexed.
     pub fn index_through(&self, pos: LogPos, deadline: Instant) -> Result<LogPos> {
-        let mut feed = self.feed.lock().map_err(|_| poisoned())?;
-        while feed.indexed < pos.0 {
-            if self.loglet.durable_pos().0 <= feed.indexed {
-                drop(feed);
-                self.loglet
-                    .wait_durable_past(LogPos(self.indexed()?.0), deadline)?;
-                feed = self.feed.lock().map_err(|_| poisoned())?;
+        let mut indexed = self.indexed.lock().map_err(|_| poisoned())?;
+        while *indexed < pos.0 {
+            if self.loglet.durable_pos().0 <= *indexed {
+                let after = LogPos(*indexed);
+                drop(indexed);
+                self.loglet.wait_durable_past(after, deadline)?;
+                indexed = self.indexed.lock().map_err(|_| poisoned())?;
                 continue;
             }
-            let records = self.loglet.read_durable(LogPos(feed.indexed))?;
-            if records.first().map(|r| r.pos.0) != feed.indexed.checked_add(1) {
+            let records = self.loglet.read_durable(LogPos(*indexed))?;
+            if records.first().map(|r| r.pos.0) != indexed.checked_add(1) {
                 return Err(LimboError::InvalidArgument(format!(
                     "commit pipeline: the log no longer holds {} for the overlay",
-                    feed.indexed.saturating_add(1)
+                    indexed.saturating_add(1)
                 )));
             }
             for record in records {
-                self.index_one(&mut feed, record, deadline)?;
+                let at = HlcTimestamp::from_raw(record.hlc_ts)?;
+                self.overlay.index_durable_waiting(
+                    record.hlc_ts,
+                    record.payload.into_boxed_slice(),
+                    deadline,
+                )?;
+                self.clock.observe(at.physical_us(), at)?;
+                *indexed = record.pos.0;
             }
         }
-        self.indexed.notify_all();
-        Ok(LogPos(feed.indexed))
-    }
-
-    fn index_one(&self, feed: &mut Feed, record: LogRecord, deadline: Instant) -> Result<()> {
-        let slice = EnvelopeSlice::decode(&record.payload)?;
-        let mut ops = Vec::new();
-        for op in slice.ops() {
-            match op? {
-                EnvelopeOp::Put { tree, key, value } => ops.push(CommitOp {
-                    tree: u32::try_from(tree).map_err(|_| LimboError::TooBig)?,
-                    key,
-                    value: Some(value),
-                }),
-                EnvelopeOp::Remove { tree, key } => ops.push(CommitOp {
-                    tree: u32::try_from(tree).map_err(|_| LimboError::TooBig)?,
-                    key,
-                    value: None,
-                }),
-                EnvelopeOp::Header { .. } | EnvelopeOp::EscrowAdd { .. } => {
-                    feed.unindexed_ops = feed.unindexed_ops.saturating_add(1);
-                }
-            }
-        }
-        let bytes = encode_envelope(&ops)?;
-        let room = self
-            .overlay
-            .reserve_waiting(LogTailOverlay::charge_for(&bytes)?, deadline)?;
-        let at = HlcTimestamp::from_raw(record.hlc_ts)?;
-        self.clock.observe(at.physical_us(), at)?;
-        self.overlay
-            .index_durable(room, record.hlc_ts, bytes.clone().into_boxed_slice())?;
-        self.ready
-            .lock()
-            .map_err(|_| poisoned())?
-            .push_back(LogRecord {
-                pos: record.pos,
-                hlc_ts: record.hlc_ts,
-                payload: bytes,
-            });
-        feed.indexed = record.pos.0;
-        Ok(())
+        Ok(LogPos(*indexed))
     }
 
     /// The overlay's newest version of `key` at or before `snap_ts`.
-    pub fn get_as_of(&self, tree: u32, key: &[u8], snap_ts: u64) -> Result<OverlayHit> {
+    pub fn get_as_of(&self, tree: u64, key: &[u8], snap_ts: u64) -> Result<OverlayHit> {
         self.overlay.get_as_of(tree, key, snap_ts)
     }
 
-    /// Hands every indexed record, in commit order, to `materializer`: the overlay drops what it
-    /// applied and the loglet's compaction fence rises over it. What it did not apply waits for
-    /// the next call.
+    /// Hands every indexed record the materializer has not applied, in commit order and as the
+    /// log holds it, to `materializer`: the overlay drops what it applied and the loglet's
+    /// compaction fence rises over it. What it did not apply is handed again by the next call.
     pub fn materialize(
         &self,
         materializer: &mut KeyPartitionedMaterializer,
         target: &dyn MaterializeTarget,
         sinks: &[&dyn DownstreamSink],
     ) -> Result<Option<Materialized>> {
-        let records: Vec<LogRecord> = self
-            .ready
-            .lock()
-            .map_err(|_| poisoned())?
-            .drain(..)
-            .collect();
+        let through = self.indexed()?;
+        let mut records = self.loglet.read_durable(materializer.applied())?;
+        records.retain(|r| r.pos <= through);
         if records.is_empty() {
             return Ok(None);
         }
-        let done = materializer.materialize(&records, target, sinks, &self.overlay, &self.loglet);
-        if done.is_err() {
-            let through = self.loglet.materialized_pos();
-            let mut ready = self.ready.lock().map_err(|_| poisoned())?;
-            for r in records.into_iter().rev().filter(|r| r.pos > through) {
-                ready.push_front(r);
-            }
-        }
-        done.map(Some)
+        materializer
+            .materialize(&records, target, sinks, &self.overlay, &self.loglet)
+            .map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amphora_engine::storage::versioned::commit_envelope::{EnvelopeOp, EnvelopeSlabPool};
+    use amphora_engine::storage::versioned::resolver::BatchVisibility;
+    use hyper_raft::proto::EntryType;
+
+    /// Member `id`'s tail, leading in term 1, no owner thread driving it.
+    fn leading_tail(id: u64) -> Arc<Tail> {
+        Arc::new(Tail {
+            id,
+            budget: 1 << 20,
+            state: Mutex::new(TailState {
+                phase: Phase::Open,
+                lead: Some(1),
+                next_pos: 1,
+                last_hlc: 0,
+                pending: VecDeque::new(),
+                seal: None,
+                refused: None,
+                records: VecDeque::new(),
+                held: 0,
+                durable: 0,
+            }),
+            changed: Condvar::new(),
+            durable: AtomicU64::new(0),
+            materialized: AtomicU64::new(0),
+            bell: Arc::new(Bell {
+                rung: Mutex::new(false),
+                cv: Condvar::new(),
+            }),
+        })
+    }
+
+    fn envelope(txn_id: u64) -> Vec<u8> {
+        let mut pool = EnvelopeSlabPool::new(1 << 12, 1).unwrap();
+        let encoded = pool
+            .encode(
+                txn_id,
+                txn_id,
+                &[EnvelopeOp::Put {
+                    tree: 1,
+                    key: b"k",
+                    value: b"v",
+                }],
+            )
+            .unwrap();
+        pool.slice(encoded).unwrap().as_bytes().to_vec()
+    }
+
+    /// CC-3.2, CC-3.3: do append a batch on the member that leads, then apply another leader's
+    /// entry at the batch's position, as a leader change does; expect the batch refused
+    /// `ReadOnly`, its header published `Aborted`, and the log holding the other leader's entry.
+    #[test]
+    fn a_batch_whose_position_another_leader_took_is_published_aborted() {
+        let tail = leading_tail(1);
+        let pipe = CommitPipeline::new(
+            HyperRaftLoglet {
+                tail: Arc::clone(&tail),
+            },
+            1 << 20,
+        );
+        let batch = CommitBatchHeader::new();
+        let (ticket, hlc) = pipe.append_stamped(&envelope(1), 1_000).unwrap();
+        assert_eq!(ticket.pos(), LogPos(1));
+        let theirs = envelope(2);
+        let data = frame(KIND_ENTRY, 1, hlc + 1, &theirs).unwrap();
+        let context = 2u64.to_le_bytes();
+        tail.commit(&EntryRef {
+            index: 1,
+            term: 2,
+            kind: EntryType::EntryNormal,
+            context: &context,
+            data: &data,
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert!(matches!(
+            pipe.settle(ticket, hlc, deadline, &batch),
+            Err(LimboError::ReadOnly)
+        ));
+        assert_eq!(batch.visibility(), BatchVisibility::Aborted);
+        let held = pipe.loglet().read_durable(LogPos(0)).unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].payload, theirs);
+    }
+
+    /// CC-3.2: do append a batch the group never answers and settle it at a passed deadline;
+    /// expect `Busy` and its header left in flight, its fate unknown.
+    #[test]
+    fn a_batch_past_its_deadline_stays_in_flight() {
+        let pipe = CommitPipeline::new(
+            HyperRaftLoglet {
+                tail: leading_tail(1),
+            },
+            1 << 20,
+        );
+        let batch = CommitBatchHeader::new();
+        let (ticket, hlc) = pipe.append_stamped(&envelope(1), 1_000).unwrap();
+        assert!(matches!(
+            pipe.settle(ticket, hlc, Instant::now(), &batch),
+            Err(LimboError::Busy)
+        ));
+        assert_eq!(batch.visibility(), BatchVisibility::InFlight);
     }
 }

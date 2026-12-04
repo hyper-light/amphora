@@ -1,8 +1,9 @@
 //! Amphora: reads that see a commit the moment its log entry is durable, before the trees hold
 //! it (`docs/CONCURRENCY_DESIGN.md` Phase 3 Item 3.4; `docs/design/replication.md`'s log-tail
-//! overlay). A durable commit's envelope, the bytes the log was handed, becomes an immutable slab
-//! of the [`LogTailOverlay`] and its operations index entries pointing into it
-//! ([`SlabSliceRef`]: no byte is copied). A read whose snapshot is ahead of what the trees hold
+//! overlay). A durable commit's ACE1 [`CommitEnvelope`] frame, the bytes the log was handed,
+//! becomes an immutable slab of the [`LogTailOverlay`], its checksums verified once
+//! ([`EnvelopeSlice::decode`]), and every operation indexes a version pointing into it: no byte
+//! is copied and no operation re-encoded. A read whose snapshot is ahead of what the trees hold
 //! merges the overlay's versions in `(materialized_ts, snap_ts]` over the trees' answer; a read
 //! that is not ahead pays one atomic load ([`LogTailOverlay::needs_overlay`]), and a key the
 //! overlay never saw costs one more load of its 256-bit filter.
@@ -10,10 +11,10 @@
 //! [`KeyPartitionedMaterializer`] applies durable envelopes to the trees, a key's operations on
 //! one worker in commit order, and moves `materialized_ts` only over a prefix every worker
 //! finished, so no read ever skips an unapplied commit; then it hands each applied record to
-//! the [`DownstreamSink`]s (column copies, the audit log, change feeds) in commit order.
+//! the [`DownstreamSink`]s (column copies, the audit log, change feeds) in commit order, its
+//! payload the envelope's bytes as the log holds them.
 //!
-//! An envelope: `ops: u32`, then per operation `tree: u32, kind: u8 (0 put, 1 delete),
-//! key_len: u32, value_len: u32`, the key and the value, little-endian.
+//! [`CommitEnvelope`]: super::commit_envelope::CommitEnvelope
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,171 +24,54 @@ use std::time::Instant;
 use crate::error::{BudgetFull, LimboError};
 use crate::Result;
 
+use super::commit_envelope::{EnvelopeOp, EnvelopeSlice};
 use super::virtual_log::{LogPos, LogRecord, VirtualLog};
 
-/// A slice of an immutable overlay slab: its slab and the bytes' place in it.
+/// Bytes of one overlay slab: their offset in it and their length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SlabSliceRef {
-    pub slab_id: u32,
-    pub offset: u32,
-    pub len: u32,
+struct Span {
+    offset: u32,
+    len: u32,
 }
 
-/// One operation of a commit, as its writer hands it to [`encode_envelope`].
+/// What an `EscrowAdd` adds to one column of its row (`docs/CONCURRENCY_DESIGN.md` Item 2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CommitOp<'a> {
-    pub tree: u32,
-    pub key: &'a [u8],
-    /// `None`: a delete.
-    pub value: Option<&'a [u8]>,
+pub struct EscrowDelta {
+    pub column: u16,
+    pub delta: i64,
+    pub min_bound: i64,
 }
 
-const OP_HEADER: usize = 13;
-const KIND_PUT: u8 = 0;
-const KIND_DELETE: u8 = 1;
-
-/// Encodes a commit's operations once: the bytes the log appends and the overlay indexes.
-pub fn encode_envelope(ops: &[CommitOp<'_>]) -> Result<Vec<u8>> {
-    let count = u32::try_from(ops.len()).map_err(|_| LimboError::TooBig)?;
-    let mut size = 4usize;
-    for op in ops {
-        size = size
-            .checked_add(OP_HEADER)
-            .and_then(|s| s.checked_add(op.key.len()))
-            .and_then(|s| s.checked_add(op.value.map_or(0, <[u8]>::len)))
-            .ok_or(LimboError::TooBig)?;
-    }
-    u32::try_from(size).map_err(|_| LimboError::TooBig)?;
-    let mut out = Vec::with_capacity(size);
-    out.extend_from_slice(&count.to_le_bytes());
-    for op in ops {
-        let klen = u32::try_from(op.key.len()).map_err(|_| LimboError::TooBig)?;
-        let vlen =
-            u32::try_from(op.value.map_or(0, <[u8]>::len)).map_err(|_| LimboError::TooBig)?;
-        out.extend_from_slice(&op.tree.to_le_bytes());
-        out.push(if op.value.is_some() {
-            KIND_PUT
-        } else {
-            KIND_DELETE
-        });
-        out.extend_from_slice(&klen.to_le_bytes());
-        out.extend_from_slice(&vlen.to_le_bytes());
-        out.extend_from_slice(op.key);
-        if let Some(v) = op.value {
-            out.extend_from_slice(v);
-        }
-    }
-    Ok(out)
-}
-
-/// An operation parsed from an envelope: where its key and value sit in it.
+/// What one committed operation made of its row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OpRef {
-    tree: u32,
-    key: (u32, u32),
-    value: Option<(u32, u32)>,
+enum Version {
+    Put(Span),
+    Removed,
+    Escrow(EscrowDelta),
 }
 
-fn corrupt(what: &str) -> LimboError {
-    LimboError::Corrupt(format!("commit envelope: {what}"))
-}
-
-fn le_u32(b: &[u8], at: usize) -> Result<u32> {
-    let end = at
-        .checked_add(4)
-        .ok_or_else(|| corrupt("length overflows"))?;
-    let raw = b
-        .get(at..end)
-        .ok_or_else(|| corrupt("ends inside a header"))?;
-    Ok(u32::from_le_bytes(
-        raw.try_into().map_err(|_| corrupt("short field"))?,
-    ))
-}
-
-/// Parses an envelope once, at the boundary: every slice it names lies inside it.
-fn parse_envelope(bytes: &[u8]) -> Result<Vec<OpRef>> {
-    u32::try_from(bytes.len()).map_err(|_| LimboError::TooBig)?;
-    let count = le_u32(bytes, 0)?;
-    let mut ops = Vec::new();
-    let mut at = 4usize;
-    for _ in 0..count {
-        let tree = le_u32(bytes, at)?;
-        let kind = *bytes
-            .get(at.checked_add(4).ok_or_else(|| corrupt("overflow"))?)
-            .ok_or_else(|| corrupt("ends inside a header"))?;
-        let klen = le_u32(bytes, at.saturating_add(5))?;
-        let vlen = le_u32(bytes, at.saturating_add(9))?;
-        let key_at = at
-            .checked_add(OP_HEADER)
-            .ok_or_else(|| corrupt("overflow"))?;
-        let value_at = key_at
-            .checked_add(usize::try_from(klen).map_err(|_| corrupt("key length"))?)
-            .ok_or_else(|| corrupt("overflow"))?;
-        let end = value_at
-            .checked_add(usize::try_from(vlen).map_err(|_| corrupt("value length"))?)
-            .ok_or_else(|| corrupt("overflow"))?;
-        if end > bytes.len() {
-            return Err(corrupt("an operation runs past its end"));
-        }
-        let key = (u32::try_from(key_at).map_err(|_| LimboError::TooBig)?, klen);
-        let value = match kind {
-            KIND_PUT => Some((
-                u32::try_from(value_at).map_err(|_| LimboError::TooBig)?,
-                vlen,
-            )),
-            KIND_DELETE if vlen == 0 => None,
-            _ => return Err(corrupt("an unknown operation kind")),
-        };
-        ops.push(OpRef { tree, key, value });
-        at = end;
-    }
-    if at != bytes.len() {
-        return Err(corrupt("bytes after its last operation"));
-    }
-    Ok(ops)
-}
-
-fn slice(bytes: &[u8], (offset, len): (u32, u32)) -> Result<&[u8]> {
-    let start = usize::try_from(offset).map_err(|_| LimboError::IntegerOverflow)?;
-    let end = start
-        .checked_add(usize::try_from(len).map_err(|_| LimboError::IntegerOverflow)?)
-        .ok_or(LimboError::IntegerOverflow)?;
-    bytes.get(start..end).ok_or(LimboError::IntegerOverflow)
-}
-
-/// An operation borrowed from an envelope.
+/// One row version in the overlay: its commit, the slab holding its bytes, its row and what it
+/// made of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EnvelopeOp<'a> {
-    pub tree: u32,
-    pub key: &'a [u8],
-    pub value: Option<&'a [u8]>,
+struct RowEntry {
+    commit_ts: u64,
+    slab_id: u32,
+    tree: u64,
+    key: Span,
+    version: Version,
 }
 
-/// The operations of an envelope, refused as [`LimboError::Corrupt`] if any is malformed.
-pub fn envelope_ops(bytes: &[u8]) -> Result<Vec<EnvelopeOp<'_>>> {
-    parse_envelope(bytes)?
-        .into_iter()
-        .map(|op| {
-            Ok(EnvelopeOp {
-                tree: op.tree,
-                key: slice(bytes, op.key)?,
-                value: op.value.map(|v| slice(bytes, v)).transpose()?,
-            })
-        })
-        .collect()
-}
-
-/// One version in the overlay.
+/// One database-header field's version in the overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OverlayEntry {
-    pub commit_ts: u64,
-    pub tree: u32,
-    pub key: SlabSliceRef,
-    pub value: Option<SlabSliceRef>,
+struct HeaderEntry {
+    commit_ts: u64,
+    field: u32,
+    value: u64,
 }
 
 /// The bytes an indexed operation costs beyond its envelope's.
-const ENTRY_BYTES: usize = std::mem::size_of::<OverlayEntry>();
+const ROW_ENTRY_BYTES: usize = size_of::<RowEntry>();
+const HEADER_ENTRY_BYTES: usize = size_of::<HeaderEntry>();
 
 struct Slab {
     commit_ts: u64,
@@ -199,34 +83,45 @@ struct OverlayState {
     /// In commit order; slab `front_id + i` at `i`.
     slabs: VecDeque<Slab>,
     front_id: u32,
-    /// Ordered by tree, key, then commit order.
-    entries: Vec<OverlayEntry>,
+    /// Ordered by tree, key, then commit and operation order.
+    rows: Vec<RowEntry>,
+    /// In commit and operation order.
+    headers: Vec<HeaderEntry>,
     /// Bytes reserved or indexed.
     held: u64,
     last_ts: u64,
 }
 
 impl OverlayState {
-    fn bytes(&self, r: SlabSliceRef) -> Result<&[u8]> {
-        let i = r
-            .slab_id
+    fn bytes(&self, slab_id: u32, span: Span) -> Result<&[u8]> {
+        let i = slab_id
             .checked_sub(self.front_id)
             .ok_or(LimboError::IntegerOverflow)?;
         let slab = self
             .slabs
             .get(usize::try_from(i).map_err(|_| LimboError::IntegerOverflow)?)
             .ok_or(LimboError::IntegerOverflow)?;
-        slice(&slab.bytes, (r.offset, r.len))
+        let start = usize::try_from(span.offset).map_err(|_| LimboError::IntegerOverflow)?;
+        let end = start
+            .checked_add(usize::try_from(span.len).map_err(|_| LimboError::IntegerOverflow)?)
+            .ok_or(LimboError::IntegerOverflow)?;
+        slab.bytes
+            .get(start..end)
+            .ok_or(LimboError::IntegerOverflow)
     }
 
-    /// The first entry at or after `(tree, key)`, or past it when `inclusive`.
-    fn bound(&self, tree: u32, key: &[u8], inclusive: bool) -> Result<usize> {
+    fn key(&self, e: &RowEntry) -> Result<&[u8]> {
+        self.bytes(e.slab_id, e.key)
+    }
+
+    /// The first row entry at or after `(tree, key)`, or past it when `inclusive`.
+    fn bound(&self, tree: u64, key: &[u8], inclusive: bool) -> Result<usize> {
         let mut lo = 0usize;
-        let mut hi = self.entries.len();
+        let mut hi = self.rows.len();
         while lo < hi {
             let mid = lo.midpoint(hi);
-            let e = self.entries.get(mid).ok_or(LimboError::IntegerOverflow)?;
-            let order = (e.tree, self.bytes(e.key)?).cmp(&(tree, key));
+            let e = self.rows.get(mid).ok_or(LimboError::IntegerOverflow)?;
+            let order = (e.tree, self.key(e)?).cmp(&(tree, key));
             let before = match order {
                 std::cmp::Ordering::Less => true,
                 std::cmp::Ordering::Equal => inclusive,
@@ -240,6 +135,44 @@ impl OverlayState {
         }
         Ok(lo)
     }
+
+    /// A row's newest version at or before `snap_ts` from `versions`, its entries in commit order:
+    /// the escrow adds committed after its newest put or delete ride on that put or delete.
+    fn resolve(&self, versions: &[RowEntry], snap_ts: u64) -> Result<OverlayHit> {
+        let mut deltas = Vec::new();
+        let mut base = EscrowBase::Trees;
+        for e in versions.iter().rev().filter(|e| e.commit_ts <= snap_ts) {
+            match e.version {
+                Version::Escrow(d) => deltas.push(d),
+                Version::Put(value) => {
+                    base = EscrowBase::Put(self.bytes(e.slab_id, value)?.to_vec());
+                    break;
+                }
+                Version::Removed => {
+                    base = EscrowBase::Deleted;
+                    break;
+                }
+            }
+        }
+        if !deltas.is_empty() {
+            deltas.reverse();
+            return Ok(OverlayHit::Escrowed { base, deltas });
+        }
+        Ok(match base {
+            EscrowBase::Trees => OverlayHit::Absent,
+            EscrowBase::Put(value) => OverlayHit::Put(value),
+            EscrowBase::Deleted => OverlayHit::Deleted,
+        })
+    }
+}
+
+/// The row a run of escrow adds applies to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EscrowBase {
+    /// No put or delete of the row in `(materialized_ts, snap_ts]`: the trees hold it.
+    Trees,
+    Put(Vec<u8>),
+    Deleted,
 }
 
 /// What the overlay says of a key at a snapshot.
@@ -249,6 +182,11 @@ pub enum OverlayHit {
     Absent,
     Put(Vec<u8>),
     Deleted,
+    /// Escrow adds committed after `base`, in commit order: the row is `base` with each added.
+    Escrowed {
+        base: EscrowBase,
+        deltas: Vec<EscrowDelta>,
+    },
 }
 
 /// Bytes of the overlay's budget held for one commit until it is indexed; returned if dropped.
@@ -271,6 +209,84 @@ impl Drop for OverlayRoom<'_> {
     }
 }
 
+/// A row operation of an envelope: its row and what it made of it, its bytes where they sit in
+/// the envelope.
+struct RowOp {
+    tree: u64,
+    key: Span,
+    version: Version,
+}
+
+/// An envelope's operations as the overlay indexes them, gathered before its slab is kept.
+struct Indexed {
+    rows: Vec<RowOp>,
+    headers: Vec<HeaderEntry>,
+}
+
+/// The overlay's entries for `slice`, committed at `commit_ts`.
+fn entries_of(slice: &EnvelopeSlice<'_>, commit_ts: u64) -> Result<Indexed> {
+    let span = |part: &[u8]| -> Result<Span> {
+        Ok(Span {
+            offset: slice.offset_of(part)?,
+            len: u32::try_from(part.len()).map_err(|_| LimboError::TooBig)?,
+        })
+    };
+    let mut out = Indexed {
+        rows: Vec::new(),
+        headers: Vec::new(),
+    };
+    for op in slice.ops() {
+        let (tree, key, version) = match op? {
+            EnvelopeOp::Put { tree, key, value } => (tree, key, Version::Put(span(value)?)),
+            EnvelopeOp::Remove { tree, key } => (tree, key, Version::Removed),
+            EnvelopeOp::EscrowAdd {
+                tree,
+                key,
+                column,
+                delta,
+                min_bound,
+            } => (
+                tree,
+                key,
+                Version::Escrow(EscrowDelta {
+                    column,
+                    delta,
+                    min_bound,
+                }),
+            ),
+            EnvelopeOp::Header { field, value } => {
+                out.headers.push(HeaderEntry {
+                    commit_ts,
+                    field,
+                    value,
+                });
+                continue;
+            }
+        };
+        out.rows.push(RowOp {
+            tree,
+            key: span(key)?,
+            version,
+        });
+    }
+    Ok(out)
+}
+
+/// What indexing `slice` costs: its bytes and an entry per operation.
+fn charge_of(slice: &EnvelopeSlice<'_>) -> Result<u64> {
+    let mut charge = slice.as_bytes().len();
+    for op in slice.ops() {
+        let entry = match op? {
+            EnvelopeOp::Header { .. } => HEADER_ENTRY_BYTES,
+            EnvelopeOp::Put { .. } | EnvelopeOp::Remove { .. } | EnvelopeOp::EscrowAdd { .. } => {
+                ROW_ENTRY_BYTES
+            }
+        };
+        charge = charge.checked_add(entry).ok_or(LimboError::TooBig)?;
+    }
+    u64::try_from(charge).map_err(|_| LimboError::TooBig)
+}
+
 /// The committed log tail the trees do not hold yet, bounded by `budget` bytes.
 pub struct LogTailOverlay {
     materialized_ts: AtomicU64,
@@ -281,7 +297,8 @@ pub struct LogTailOverlay {
     drained: Condvar,
 }
 
-fn key_hash(tree: u32, key: &[u8]) -> u64 {
+/// FNV-1a 64 (Fowler, Noll, Vo; IETF draft-eastlake-fnv-21 §2: offset basis and prime).
+fn key_hash(tree: u64, key: &[u8]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut h = FNV_OFFSET;
@@ -311,7 +328,8 @@ impl LogTailOverlay {
             state: Mutex::new(OverlayState {
                 slabs: VecDeque::new(),
                 front_id: 0,
-                entries: Vec::new(),
+                rows: Vec::new(),
+                headers: Vec::new(),
                 held: 0,
                 last_ts: 0,
             }),
@@ -340,22 +358,19 @@ impl LogTailOverlay {
         Ok(self.lock()?.held)
     }
 
-    /// Versions indexed now.
+    /// Versions indexed now: rows' and header fields'.
     pub fn entries(&self) -> Result<usize> {
-        Ok(self.lock()?.entries.len())
+        let st = self.lock()?;
+        st.rows
+            .len()
+            .checked_add(st.headers.len())
+            .ok_or(LimboError::IntegerOverflow)
     }
 
-    /// What indexing `envelope` costs: its bytes and an entry per operation.
+    /// What indexing `envelope` costs: its bytes and an entry per operation;
+    /// [`LimboError::Corrupt`] unless it is an ACE1 frame whose checksums hold.
     pub fn charge_for(envelope: &[u8]) -> Result<u64> {
-        let ops = parse_envelope(envelope)?.len();
-        let entries = ops.checked_mul(ENTRY_BYTES).ok_or(LimboError::TooBig)?;
-        u64::try_from(
-            envelope
-                .len()
-                .checked_add(entries)
-                .ok_or(LimboError::TooBig)?,
-        )
-        .map_err(|_| LimboError::TooBig)
+        charge_of(&EnvelopeSlice::decode(envelope)?)
     }
 
     fn try_take(&self, st: &mut OverlayState, bytes: u64) -> Result<bool> {
@@ -427,15 +442,46 @@ impl LogTailOverlay {
     }
 
     /// Indexes a commit whose log entry is durable at `commit_ts`, with the room reserved for
-    /// it; `envelope` becomes an immutable slab the entries point into.
+    /// it; `envelope`, an ACE1 frame whose checksums must hold, becomes an immutable slab its
+    /// entries point into. Refused before anything is indexed if it does not decode.
     pub fn index_durable(
+        &self,
+        room: OverlayRoom<'_>,
+        commit_ts: u64,
+        envelope: Box<[u8]>,
+    ) -> Result<()> {
+        let (charge, indexed) = {
+            let slice = EnvelopeSlice::decode(&envelope)?;
+            (charge_of(&slice)?, entries_of(&slice, commit_ts)?)
+        };
+        self.keep(room, commit_ts, envelope, charge, indexed)
+    }
+
+    /// As [`LogTailOverlay::index_durable`], reserving the commit's room first and parking for
+    /// it until `deadline`: the envelope's checksums are verified once for both.
+    pub fn index_durable_waiting(
+        &self,
+        commit_ts: u64,
+        envelope: Box<[u8]>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let (charge, indexed) = {
+            let slice = EnvelopeSlice::decode(&envelope)?;
+            (charge_of(&slice)?, entries_of(&slice, commit_ts)?)
+        };
+        let room = self.reserve_waiting(charge, deadline)?;
+        self.keep(room, commit_ts, envelope, charge, indexed)
+    }
+
+    /// Keeps `envelope` as the commit's slab, moved, never copied, and indexes its entries.
+    fn keep(
         &self,
         mut room: OverlayRoom<'_>,
         commit_ts: u64,
         envelope: Box<[u8]>,
+        charge: u64,
+        indexed: Indexed,
     ) -> Result<()> {
-        let ops = parse_envelope(&envelope)?;
-        let charge = Self::charge_for(&envelope)?;
         if charge > room.bytes {
             return Err(LimboError::InvalidArgument(format!(
                 "log-tail overlay: a commit costing {charge} bytes reserved {}",
@@ -460,33 +506,27 @@ impl LogTailOverlay {
         });
         room.bytes = 0;
         st.last_ts = commit_ts;
-        for op in ops {
-            let entry = OverlayEntry {
+        for op in indexed.rows {
+            let entry = RowEntry {
                 commit_ts,
+                slab_id,
                 tree: op.tree,
-                key: SlabSliceRef {
-                    slab_id,
-                    offset: op.key.0,
-                    len: op.key.1,
-                },
-                value: op.value.map(|(offset, len)| SlabSliceRef {
-                    slab_id,
-                    offset,
-                    len,
-                }),
+                key: op.key,
+                version: op.version,
             };
-            let key = st.bytes(entry.key)?;
-            let (word, bit) = bloom_bit(key_hash(op.tree, key));
-            let at = st.bound(op.tree, key, true)?;
-            st.entries.insert(at, entry);
+            let key = st.key(&entry)?;
+            let (word, bit) = bloom_bit(key_hash(entry.tree, key));
+            let at = st.bound(entry.tree, key, true)?;
+            st.rows.insert(at, entry);
             if let Some(w) = self.bloom.get(word) {
                 w.fetch_or(bit, Ordering::Release);
             }
         }
+        st.headers.extend(indexed.headers);
         Ok(())
     }
 
-    fn maybe_holds(&self, tree: u32, key: &[u8]) -> bool {
+    fn maybe_holds(&self, tree: u64, key: &[u8]) -> bool {
         let (word, bit) = bloom_bit(key_hash(tree, key));
         self.bloom
             .get(word)
@@ -494,32 +534,36 @@ impl LogTailOverlay {
     }
 
     /// The overlay's newest version of `key` at or before `snap_ts`.
-    pub fn get_as_of(&self, tree: u32, key: &[u8], snap_ts: u64) -> Result<OverlayHit> {
+    pub fn get_as_of(&self, tree: u64, key: &[u8], snap_ts: u64) -> Result<OverlayHit> {
         if !self.needs_overlay(snap_ts) || !self.maybe_holds(tree, key) {
             return Ok(OverlayHit::Absent);
         }
         let st = self.lock()?;
         let lo = st.bound(tree, key, false)?;
         let hi = st.bound(tree, key, true)?;
-        let found = st
-            .entries
-            .get(lo..hi)
-            .unwrap_or_default()
-            .iter()
-            .rev()
-            .find(|e| e.commit_ts <= snap_ts);
-        Ok(match found {
-            None => OverlayHit::Absent,
-            Some(OverlayEntry { value: None, .. }) => OverlayHit::Deleted,
-            Some(OverlayEntry { value: Some(v), .. }) => OverlayHit::Put(st.bytes(*v)?.to_vec()),
-        })
+        st.resolve(st.rows.get(lo..hi).unwrap_or_default(), snap_ts)
     }
 
-    /// The overlay's newest version at or before `snap_ts` of each key of `tree` in
-    /// `[lo, hi)`, in key order.
+    /// The overlay's newest value of header field `field` at or before `snap_ts`; `None`: the
+    /// trees answer.
+    pub fn header_as_of(&self, field: u32, snap_ts: u64) -> Result<Option<u64>> {
+        if !self.needs_overlay(snap_ts) {
+            return Ok(None);
+        }
+        let st = self.lock()?;
+        Ok(st
+            .headers
+            .iter()
+            .rev()
+            .find(|h| h.field == field && h.commit_ts <= snap_ts)
+            .map(|h| h.value))
+    }
+
+    /// The overlay's newest version at or before `snap_ts` of each key of `tree` in `[lo, hi)`
+    /// it holds one of, in key order.
     pub fn range_as_of(
         &self,
-        tree: u32,
+        tree: u64,
         lo: &[u8],
         hi: &[u8],
         snap_ts: u64,
@@ -529,23 +573,18 @@ impl LogTailOverlay {
             return Ok(out);
         }
         let st = self.lock()?;
-        let start = st.bound(tree, lo, false)?;
-        for e in st.entries.get(start..).unwrap_or_default() {
-            let key = st.bytes(e.key)?;
-            if e.tree != tree || key >= hi {
+        let mut at = st.bound(tree, lo, false)?;
+        while let Some(first) = st.rows.get(at) {
+            let key = st.key(first)?;
+            if first.tree != tree || key >= hi {
                 break;
             }
-            if e.commit_ts > snap_ts {
-                continue;
+            let end = st.bound(tree, key, true)?.max(at.saturating_add(1));
+            let hit = st.resolve(st.rows.get(at..end).unwrap_or_default(), snap_ts)?;
+            if hit != OverlayHit::Absent {
+                out.push((key.to_vec(), hit));
             }
-            let value = e
-                .value
-                .map(|v| st.bytes(v).map(<[u8]>::to_vec))
-                .transpose()?;
-            match out.last_mut() {
-                Some((k, v)) if k.as_slice() == key => *v = value,
-                _ => out.push((key.to_vec(), value)),
-            }
+            at = end;
         }
         Ok(out)
     }
@@ -556,14 +595,15 @@ impl LogTailOverlay {
         self.materialized_ts.fetch_max(ts, Ordering::AcqRel);
         let mut st = self.lock()?;
         let through = self.materialized_ts();
-        st.entries.retain(|e| e.commit_ts > through);
+        st.rows.retain(|e| e.commit_ts > through);
+        st.headers.retain(|h| h.commit_ts > through);
         while st.slabs.front().is_some_and(|s| s.commit_ts <= through) {
             if let Some(slab) = st.slabs.pop_front() {
                 st.held = st.held.saturating_sub(slab.charge);
                 st.front_id = st.front_id.checked_add(1).ok_or(LimboError::TooBig)?;
             }
         }
-        if st.entries.is_empty() {
+        if st.rows.is_empty() {
             for w in &self.bloom {
                 w.store(0, Ordering::Release);
             }
@@ -576,12 +616,21 @@ impl LogTailOverlay {
 /// A key and its value.
 pub type Row = (Vec<u8>, Vec<u8>);
 
-/// A key and the overlay's version of it: `None` for a delete.
-pub type OverlayRow = (Vec<u8>, Option<Vec<u8>>);
+/// A key and the overlay's version of it, never [`OverlayHit::Absent`].
+pub type OverlayRow = (Vec<u8>, OverlayHit);
+
+/// Adds escrow deltas, in commit order, to the row they apply to (`None`: no row): the row's
+/// codec owns its columns.
+pub type EscrowFold = dyn Fn(Option<Vec<u8>>, &[EscrowDelta]) -> Result<Option<Vec<u8>>>;
 
 /// Merges the overlay's versions over the trees' rows of a range, both in key order: an overlay
-/// put replaces or adds a row, an overlay delete removes it.
-pub fn merge_range(base: Vec<Row>, overlay: Vec<OverlayRow>) -> Vec<Row> {
+/// put replaces or adds a row, an overlay delete removes it, and escrow adds are folded by
+/// `fold` over the row they apply to.
+pub fn merge_range(
+    base: Vec<Row>,
+    overlay: Vec<OverlayRow>,
+    fold: &EscrowFold,
+) -> Result<Vec<Row>> {
     let mut out = Vec::with_capacity(base.len().saturating_add(overlay.len()));
     let mut base = base.into_iter().peekable();
     let mut over = overlay.into_iter().peekable();
@@ -598,25 +647,41 @@ pub fn merge_range(base: Vec<Row>, overlay: Vec<OverlayRow>) -> Vec<Row> {
             }
             continue;
         }
-        if let Some((k, v)) = over.next() {
-            if base.peek().is_some_and(|(bk, _)| *bk == k) {
-                base.next();
+        let Some((k, hit)) = over.next() else {
+            continue;
+        };
+        let trees = match base.peek() {
+            Some((bk, _)) if *bk == k => base.next().map(|(_, v)| v),
+            _ => None,
+        };
+        let value = match hit {
+            OverlayHit::Absent => trees,
+            OverlayHit::Put(v) => Some(v),
+            OverlayHit::Deleted => None,
+            OverlayHit::Escrowed { base, deltas } => {
+                let under = match base {
+                    EscrowBase::Trees => trees,
+                    EscrowBase::Put(v) => Some(v),
+                    EscrowBase::Deleted => None,
+                };
+                fold(under, &deltas)?
             }
-            if let Some(v) = v {
-                out.push((k, v));
-            }
+        };
+        if let Some(v) = value {
+            out.push((k, v));
         }
     }
-    out
+    Ok(out)
 }
 
-/// Where materialized operations go: the trees.
+/// Where materialized operations go: the trees and the database header.
 pub trait MaterializeTarget: Sync {
-    fn apply(&self, tree: u32, key: &[u8], value: Option<&[u8]>, commit_ts: u64) -> Result<()>;
+    /// Applies one committed operation, any of an envelope's kinds, at `commit_ts`.
+    fn apply(&self, op: EnvelopeOp<'_>, commit_ts: u64) -> Result<()>;
 }
 
 /// A consumer of durable, applied commits in commit order: column copies, the audit log,
-/// change feeds.
+/// change feeds. A record's payload is its ACE1 envelope as the log holds it.
 pub trait DownstreamSink: Sync {
     fn deliver(&self, record: &LogRecord) -> Result<()>;
 }
@@ -628,8 +693,9 @@ pub struct Materialized {
     pub commit_ts: u64,
 }
 
-/// Applies durable records on `workers` workers, each key's operations on the worker its hash
-/// picks, in commit order. One owner drives it (`&mut self`), so batches never interleave.
+/// Applies durable records on `workers` workers, each row's operations on the worker its hash
+/// picks and each header field's on the worker its field picks, in commit order. One owner
+/// drives it (`&mut self`), so batches never interleave.
 pub struct KeyPartitionedMaterializer {
     workers: usize,
     /// Every worker applied every record through here; the next batch starts right after.
@@ -651,16 +717,28 @@ impl KeyPartitionedMaterializer {
         Ok(Self { workers, applied })
     }
 
-    /// The worker every operation on `(tree, key)` goes to.
-    pub fn partition_of(&self, tree: u32, key: &[u8]) -> usize {
-        let workers = u64::try_from(self.workers).unwrap_or(u64::MAX);
-        usize::try_from(key_hash(tree, key).checked_rem(workers).unwrap_or(0)).unwrap_or(0)
+    /// The last position every worker applied.
+    pub fn applied(&self) -> LogPos {
+        self.applied
     }
 
-    /// Applies `records` (durable, in log order) to `target`, then moves the materialized
-    /// position over the longest prefix every worker applied: the overlay drops those versions,
-    /// the log may compact through them, and each sink receives them in order. A worker's
-    /// failure stops the prefix at the first record it failed on and is returned.
+    /// The worker `op` goes to: a row's by its tree and key, a header op's by its field.
+    pub fn partition_of(&self, op: &EnvelopeOp<'_>) -> usize {
+        let h = match op {
+            EnvelopeOp::Put { tree, key, .. }
+            | EnvelopeOp::Remove { tree, key }
+            | EnvelopeOp::EscrowAdd { tree, key, .. } => key_hash(*tree, key),
+            EnvelopeOp::Header { field, .. } => key_hash(0, &field.to_le_bytes()),
+        };
+        let workers = u64::try_from(self.workers).unwrap_or(u64::MAX);
+        usize::try_from(h.checked_rem(workers).unwrap_or(0)).unwrap_or(0)
+    }
+
+    /// Applies `records` (durable ACE1 envelopes, in log order) to `target`, then moves the
+    /// materialized position over the longest prefix every worker applied: the overlay drops
+    /// those versions, the log may compact through them, and each sink receives them in order.
+    /// A record that does not decode is refused before anything is applied; a worker's failure
+    /// stops the prefix at the first record it failed on and is returned.
     pub fn materialize(
         &mut self,
         records: &[LogRecord],
@@ -680,10 +758,18 @@ impl KeyPartitionedMaterializer {
                 )));
             }
         }
+        let mut slices = Vec::new();
+        slices
+            .try_reserve_exact(records.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for record in records {
+            slices.push(EnvelopeSlice::decode(&record.payload)?);
+        }
         let mut buckets: Vec<Bucket<'_>> = (0..self.workers).map(|_| Vec::new()).collect();
-        for (i, record) in records.iter().enumerate() {
-            for op in envelope_ops(&record.payload)? {
-                let p = self.partition_of(op.tree, op.key);
+        for (i, slice) in slices.iter().enumerate() {
+            for op in slice.ops() {
+                let op = op?;
+                let p = self.partition_of(&op);
                 buckets
                     .get_mut(p)
                     .ok_or(LimboError::IntegerOverflow)?
@@ -693,7 +779,7 @@ impl KeyPartitionedMaterializer {
         let apply = |bucket: &Bucket<'_>| -> Option<(usize, LimboError)> {
             for (i, op) in bucket {
                 let ts = records.get(*i).map_or(0, |r| r.hlc_ts);
-                if let Err(e) = target.apply(op.tree, op.key, op.value, ts) {
+                if let Err(e) = target.apply(*op, ts) {
                     return Some((*i, e));
                 }
             }

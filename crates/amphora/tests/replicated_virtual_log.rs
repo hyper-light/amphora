@@ -26,8 +26,10 @@ use amphora_engine::storage::versioned::commit_envelope::{
 };
 use amphora_engine::storage::versioned::disk::Simulated;
 use amphora_engine::storage::versioned::log_overlay::{
-    DownstreamSink, KeyPartitionedMaterializer, MaterializeTarget, OverlayHit,
+    DownstreamSink, EscrowBase, EscrowDelta, KeyPartitionedMaterializer, MaterializeTarget,
+    OverlayHit,
 };
+use amphora_engine::storage::versioned::resolver::{BatchVisibility, CommitBatchHeader};
 use amphora_engine::storage::versioned::virtual_log::{
     LogPos, LogRecord, LogTicket, Loglet, VirtualLog, VirtualLogChain,
 };
@@ -112,23 +114,40 @@ fn applied_through(loglet: &HyperRaftLoglet, through: u64) {
 }
 
 /// A tree's key and the version the trees hold of it: `None` for a delete.
-type Rows = BTreeMap<(u32, Vec<u8>), Option<Vec<u8>>>;
+type Rows = BTreeMap<(u64, Vec<u8>), Option<Vec<u8>>>;
 
+/// What the materializer applied: rows, header ops `(field, value)` and escrow adds
+/// `(tree, key, delta)`, each as it arrived.
 #[derive(Default)]
-struct Trees(Mutex<Rows>);
+struct Trees {
+    rows: Mutex<Rows>,
+    headers: Mutex<Vec<(u32, u64)>>,
+    escrows: Mutex<Vec<(u64, Vec<u8>, i64)>>,
+}
 
 impl MaterializeTarget for Trees {
-    fn apply(
-        &self,
-        tree: u32,
-        key: &[u8],
-        value: Option<&[u8]>,
-        _commit_ts: u64,
-    ) -> amphora_engine::Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .insert((tree, key.to_vec()), value.map(<[u8]>::to_vec));
+    fn apply(&self, op: EnvelopeOp<'_>, _commit_ts: u64) -> amphora_engine::Result<()> {
+        match op {
+            EnvelopeOp::Put { tree, key, value } => {
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .insert((tree, key.to_vec()), Some(value.to_vec()));
+            }
+            EnvelopeOp::Remove { tree, key } => {
+                self.rows.lock().unwrap().insert((tree, key.to_vec()), None);
+            }
+            EnvelopeOp::Header { field, value } => {
+                self.headers.lock().unwrap().push((field, value))
+            }
+            EnvelopeOp::EscrowAdd {
+                tree, key, delta, ..
+            } => self
+                .escrows
+                .lock()
+                .unwrap()
+                .push((tree, key.to_vec(), delta)),
+        }
         Ok(())
     }
 }
@@ -176,7 +195,9 @@ fn concurrent_envelopes_commit_once_each_in_one_order_on_every_member() {
                                 )
                                 .unwrap();
                             let bytes = pool.slice(envelope).unwrap().as_bytes();
-                            pipeline.replicate(bytes, now_us(), deadline()).unwrap();
+                            pipeline
+                                .replicate(bytes, now_us(), deadline(), &CommitBatchHeader::new())
+                                .unwrap();
                             committed += 1;
                         }
                         (pool.encode_calls(), committed)
@@ -270,7 +291,8 @@ fn chain_moves_from_a_local_loglet_to_the_group_without_a_gap() {
 /// CC-3.4, CC-3.3: with the materializer stalled, every commit reads back from the overlay the
 /// moment it returns, on the leader and on its followers; the compaction fence refuses the
 /// unmaterialized log; after the leader is killed the new one holds every commit, still
-/// refuses compaction, takes writes, and compacts once it materialized in order.
+/// refuses compaction, takes writes, and compacts once it materialized in order, every batch's
+/// ACE1 header (its transaction id and snapshot) reaching the sinks as the writer encoded it.
 #[test]
 fn overlay_serves_commits_while_apply_stalls_and_survives_failover() {
     let live = live(fated(), 4);
@@ -300,6 +322,7 @@ fn overlay_serves_commits_while_apply_stalls_and_survives_failover() {
                 pool.slice(envelope).unwrap().as_bytes(),
                 now_us(),
                 deadline(),
+                &CommitBatchHeader::new(),
             )
             .unwrap();
         assert_eq!(committed.pos, LogPos(i));
@@ -370,6 +393,7 @@ fn overlay_serves_commits_while_apply_stalls_and_survives_failover() {
             pool.slice(envelope).unwrap().as_bytes(),
             now_us(),
             deadline(),
+            &CommitBatchHeader::new(),
         )
         .unwrap();
     assert_eq!(committed.pos, LogPos(201));
@@ -377,22 +401,172 @@ fn overlay_serves_commits_while_apply_stalls_and_survives_failover() {
 
     let trees = Trees::default();
     let feed = Feed::default();
+    let payloads = Payloads::default();
     let mut materializer = KeyPartitionedMaterializer::new(2, LogPos(0)).unwrap();
     let done = next
-        .materialize(&mut materializer, &trees, &[&feed])
+        .materialize(&mut materializer, &trees, &[&feed, &payloads])
         .unwrap()
         .unwrap();
     assert_eq!(done.pos, LogPos(201));
     assert_eq!(*feed.0.lock().unwrap(), (1..=201).collect::<Vec<_>>());
+    let carried: Vec<(u64, u64)> = payloads
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let envelope = EnvelopeSlice::decode(p).unwrap();
+            (envelope.txn_id(), envelope.snap_ts())
+        })
+        .collect();
+    assert_eq!(
+        carried,
+        (1..=201).map(|i| (i, i)).collect::<Vec<_>>(),
+        "each batch's ACE1 header crossed the append, the failover and materialization"
+    );
     for (key, (value, _)) in &newest {
         assert_eq!(
-            trees.0.lock().unwrap()[&(7, key.clone())],
+            trees.rows.lock().unwrap()[&(7, key.clone())],
             Some(value.clone())
         );
     }
     assert_eq!(next.overlay().entries().unwrap(), 0);
     next.loglet().compact_through(LogPos(201)).unwrap();
     assert!(next.loglet().read_durable(LogPos(0)).unwrap().is_empty());
+}
+
+#[derive(Default)]
+struct Payloads(Mutex<Vec<Vec<u8>>>);
+
+impl DownstreamSink for Payloads {
+    fn deliver(&self, record: &LogRecord) -> amphora_engine::Result<()> {
+        self.0.lock().unwrap().push(record.payload.clone());
+        Ok(())
+    }
+}
+
+/// CC-3.1, CC-3.3, CC-3.4: do replicate on a live group one ACE1 envelope holding a put, a
+/// header op and an escrow add on the put's row, then one whose put's tree id is past
+/// `u32::MAX`, and materialize them; expect both to commit, the overlay to answer the row with
+/// its escrow delta, the header's value and the wide tree's put before the trees hold them, the
+/// materializer to apply every op of every kind, and the sink to receive the writer's bytes.
+#[test]
+fn ace1_every_op_kind_and_a_u64_tree_pass_the_raft_pipeline_intact() {
+    const WIDE: u64 = 1 << 40;
+    let live = live(Durability::Persisted, 6);
+    let leader = live.group.wait_leader(0, deadline()).unwrap();
+    let pipe = CommitPipeline::new(live.group.loglet(leader).unwrap(), 64 << 20);
+    let mut pool = EnvelopeSlabPool::new(1 << 16, 2).unwrap();
+    let envelope = pool
+        .encode(
+            1,
+            1,
+            &[
+                EnvelopeOp::Put {
+                    tree: 7,
+                    key: b"row",
+                    value: b"v1",
+                },
+                EnvelopeOp::Header {
+                    field: 3,
+                    value: 16_385,
+                },
+                EnvelopeOp::EscrowAdd {
+                    tree: 7,
+                    key: b"row",
+                    column: 2,
+                    delta: -5,
+                    min_bound: 0,
+                },
+            ],
+        )
+        .unwrap();
+    let bytes = pool.slice(envelope).unwrap().as_bytes().to_vec();
+    let first_batch = CommitBatchHeader::new();
+    let first = pipe
+        .replicate(&bytes, now_us(), deadline(), &first_batch)
+        .unwrap();
+    assert_eq!(
+        first_batch.visibility(),
+        BatchVisibility::Committed(first.hlc),
+        "a durable batch is published at its commit timestamp"
+    );
+    assert!(first_batch.is_visible_to(first.hlc) && !first_batch.is_visible_to(first.hlc - 1));
+    let wide = pool
+        .encode(
+            2,
+            2,
+            &[EnvelopeOp::Put {
+                tree: WIDE,
+                key: b"wide",
+                value: b"v2",
+            }],
+        )
+        .unwrap();
+    let wide_bytes = pool.slice(wide).unwrap().as_bytes().to_vec();
+    let second = pipe
+        .replicate(&wide_bytes, now_us(), deadline(), &CommitBatchHeader::new())
+        .unwrap();
+    assert_eq!((first.pos, second.pos), (LogPos(1), LogPos(2)));
+
+    assert_eq!(
+        pipe.get_as_of(7, b"row", second.hlc).unwrap(),
+        OverlayHit::Escrowed {
+            base: EscrowBase::Put(b"v1".to_vec()),
+            deltas: vec![EscrowDelta {
+                column: 2,
+                delta: -5,
+                min_bound: 0,
+            }],
+        }
+    );
+    assert_eq!(
+        pipe.get_as_of(WIDE, b"wide", second.hlc).unwrap(),
+        OverlayHit::Put(b"v2".to_vec())
+    );
+    assert_eq!(
+        pipe.get_as_of(WIDE % (1 << 32), b"wide", second.hlc)
+            .unwrap(),
+        OverlayHit::Absent,
+        "the tree id was narrowed"
+    );
+    assert_eq!(
+        pipe.overlay().header_as_of(3, first.hlc).unwrap(),
+        Some(16_385)
+    );
+
+    let trees = Trees::default();
+    let sink = Payloads::default();
+    let mut materializer = KeyPartitionedMaterializer::new(2, LogPos(0)).unwrap();
+    let done = pipe
+        .materialize(&mut materializer, &trees, &[&sink])
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.pos, LogPos(2));
+    assert_eq!(
+        *sink.0.lock().unwrap(),
+        vec![bytes, wide_bytes],
+        "the sink receives the writer's ACE1 bytes"
+    );
+    assert_eq!(
+        *trees.rows.lock().unwrap(),
+        BTreeMap::from([
+            ((7, b"row".to_vec()), Some(b"v1".to_vec())),
+            ((WIDE, b"wide".to_vec()), Some(b"v2".to_vec())),
+        ])
+    );
+    assert_eq!(*trees.headers.lock().unwrap(), vec![(3, 16_385)]);
+    assert_eq!(
+        *trees.escrows.lock().unwrap(),
+        vec![(7, b"row".to_vec(), -5)]
+    );
+    assert_eq!(pipe.overlay().entries().unwrap(), 0);
+    assert_eq!(
+        pipe.materialize(&mut materializer, &trees, &[&sink])
+            .unwrap(),
+        None,
+        "a materialized record is handed again"
+    );
 }
 
 /// CC-3.1, CC-3.2, CC-3.3: timestamps stay causal across a leader transfer though the new
@@ -429,7 +603,12 @@ fn hlc_stays_causal_across_transfer_corruption_fails_closed_and_seal_refuses() {
     for i in 1..=20 {
         ahead.push(
             pipe(a)
-                .replicate(&encode(i), now_us() + SKEW_US, deadline())
+                .replicate(
+                    &encode(i),
+                    now_us() + SKEW_US,
+                    deadline(),
+                    &CommitBatchHeader::new(),
+                )
                 .unwrap()
                 .hlc,
         );
@@ -441,7 +620,7 @@ fn hlc_stays_causal_across_transfer_corruption_fails_closed_and_seal_refuses() {
     for i in 21..=40 {
         behind.push(
             pipe(b)
-                .replicate(&encode(i), now_us(), deadline())
+                .replicate(&encode(i), now_us(), deadline(), &CommitBatchHeader::new())
                 .unwrap()
                 .hlc,
         );
@@ -465,10 +644,16 @@ fn hlc_stays_causal_across_transfer_corruption_fails_closed_and_seal_refuses() {
     let mut torn = encode(41);
     let last = torn.len() - 1;
     torn[last] ^= 0x5a;
+    let torn_batch = CommitBatchHeader::new();
     assert!(matches!(
-        pipe(b).replicate(&torn, now_us(), deadline()),
+        pipe(b).replicate(&torn, now_us(), deadline(), &torn_batch),
         Err(LimboError::Corrupt(_))
     ));
+    assert_eq!(
+        torn_batch.visibility(),
+        BatchVisibility::Aborted,
+        "a batch refused before its append is published aborted"
+    );
     assert_eq!(pipe(b).loglet().durable_pos(), LogPos(40));
     let ticket = pipe(b)
         .loglet()
@@ -490,10 +675,16 @@ fn hlc_stays_causal_across_transfer_corruption_fails_closed_and_seal_refuses() {
     let sealed = pipe(b).loglet().seal_for_reconfig().unwrap();
     assert_eq!(sealed, LogPos(41));
     assert_eq!(pipe(b).loglet().seal_for_reconfig().unwrap(), sealed);
+    let sealed_batch = CommitBatchHeader::new();
     assert!(matches!(
-        pipe(b).replicate(&encode(42), now_us(), deadline()),
+        pipe(b).replicate(&encode(42), now_us(), deadline(), &sealed_batch),
         Err(LimboError::ReadOnly)
     ));
+    assert_eq!(
+        sealed_batch.visibility(),
+        BatchVisibility::Aborted,
+        "a batch a sealed loglet refused is published aborted"
+    );
     assert!(matches!(
         pipe(a).loglet().append(b"follower", u64::MAX - 3),
         Err(LimboError::ReadOnly)

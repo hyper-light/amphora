@@ -12,11 +12,15 @@
     clippy::disallowed_macros
 )]
 
+use amphora_engine::storage::versioned::commit_envelope::{
+    envelope_encoded_len, EnvelopeOp, EnvelopeSlabPool, EnvelopeSlice,
+};
 use amphora_engine::storage::versioned::disk::{Disk, File, Simulated};
 use amphora_engine::storage::versioned::log_overlay::{
-    encode_envelope, envelope_ops, merge_range, CommitOp, DownstreamSink,
-    KeyPartitionedMaterializer, LogTailOverlay, MaterializeTarget, OverlayHit,
+    merge_range, DownstreamSink, EscrowBase, EscrowDelta, KeyPartitionedMaterializer,
+    LogTailOverlay, MaterializeTarget, OverlayHit,
 };
+use amphora_engine::storage::versioned::resolver::{HlcClock, HlcTimestamp};
 use amphora_engine::storage::versioned::virtual_log::{
     AdaptiveWaveLaw, LogPos, LogRecord, LogTicket, Loglet, VirtualLog, VirtualLogChain,
 };
@@ -347,17 +351,19 @@ fn s3_3_4_wave_law_keeps_one_wave_on_a_toaster_and_pipelines_an_apply_bound_load
 
 /// The trees a materializer fills: a key's latest value, refusing an operation older than one it
 /// applied to the same key.
-type TreeKey = (u32, Vec<u8>);
+type TreeKey = (u64, Vec<u8>);
 
 #[derive(Default)]
 struct Trees {
     rows: Mutex<BTreeMap<TreeKey, (u64, Vec<u8>)>>,
     deleted: Mutex<BTreeMap<TreeKey, u64>>,
+    /// Header ops applied: `(commit_ts, field, value)`.
+    headers: Mutex<Vec<(u64, u32, u64)>>,
     fail_at: Option<u64>,
 }
 
 impl Trees {
-    fn get(&self, tree: u32, key: &[u8]) -> Option<Vec<u8>> {
+    fn get(&self, tree: u64, key: &[u8]) -> Option<Vec<u8>> {
         self.rows
             .lock()
             .unwrap()
@@ -365,7 +371,7 @@ impl Trees {
             .map(|(_, v)| v.clone())
     }
 
-    fn range(&self, tree: u32, lo: &[u8], hi: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    fn range(&self, tree: u64, lo: &[u8], hi: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.rows
             .lock()
             .unwrap()
@@ -375,17 +381,52 @@ impl Trees {
     }
 }
 
+/// An escrow row's value: one little-endian `i64` column, the codec the test rows use.
+fn fold(row: Option<Vec<u8>>, deltas: &[EscrowDelta]) -> amphora_engine::Result<Option<Vec<u8>>> {
+    let row = row.ok_or_else(|| LimboError::InternalError("an escrow add on no row".into()))?;
+    let mut n = i64::from_le_bytes(row.try_into().unwrap());
+    for d in deltas {
+        n += d.delta;
+        if n < d.min_bound {
+            return Err(LimboError::InternalError(
+                "an escrow add passed its bound".into(),
+            ));
+        }
+    }
+    Ok(Some(n.to_le_bytes().to_vec()))
+}
+
 impl MaterializeTarget for Trees {
-    fn apply(
-        &self,
-        tree: u32,
-        key: &[u8],
-        value: Option<&[u8]>,
-        ts: u64,
-    ) -> amphora_engine::Result<()> {
+    fn apply(&self, op: EnvelopeOp<'_>, ts: u64) -> amphora_engine::Result<()> {
         if self.fail_at == Some(ts) {
             return Err(LimboError::InternalError("injected apply failure".into()));
         }
+        let (tree, key, value) = match op {
+            EnvelopeOp::Put { tree, key, value } => (tree, key, Some(value.to_vec())),
+            EnvelopeOp::Remove { tree, key } => (tree, key, None),
+            EnvelopeOp::EscrowAdd {
+                tree,
+                key,
+                column,
+                delta,
+                min_bound,
+            } => {
+                let row = self.get(tree, key);
+                let folded = fold(
+                    row,
+                    &[EscrowDelta {
+                        column,
+                        delta,
+                        min_bound,
+                    }],
+                )?;
+                (tree, key, folded)
+            }
+            EnvelopeOp::Header { field, value } => {
+                self.headers.lock().unwrap().push((ts, field, value));
+                return Ok(());
+            }
+        };
         let k = (tree, key.to_vec());
         let mut rows = self.rows.lock().unwrap();
         let mut deleted = self.deleted.lock().unwrap();
@@ -398,7 +439,7 @@ impl MaterializeTarget for Trees {
         match value {
             Some(v) => {
                 deleted.remove(&k);
-                rows.insert(k, (ts, v.to_vec()));
+                rows.insert(k, (ts, v));
             }
             None => {
                 rows.remove(&k);
@@ -420,15 +461,33 @@ impl DownstreamSink for Feed {
     }
 }
 
+/// A sink keeping the payloads it was handed, in order.
+#[derive(Default)]
+struct Payloads(Mutex<Vec<Vec<u8>>>);
+
+impl DownstreamSink for Payloads {
+    fn deliver(&self, record: &LogRecord) -> amphora_engine::Result<()> {
+        self.0.lock().unwrap().push(record.payload.clone());
+        Ok(())
+    }
+}
+
 fn key(n: u64) -> Vec<u8> {
     format!("k{n:05}").into_bytes()
+}
+
+/// `ops` encoded once as an ACE1 frame, the bytes a writer hands the log.
+fn ace1(ops: &[EnvelopeOp<'_>]) -> Vec<u8> {
+    let mut pool = EnvelopeSlabPool::new(envelope_encoded_len(ops).unwrap(), 1).unwrap();
+    let envelope = pool.encode(1, 1, ops).unwrap();
+    pool.slice(envelope).unwrap().as_bytes().to_vec()
 }
 
 /// A read at `snap`: the overlay's version, else the trees'.
 fn read(
     overlay: &LogTailOverlay,
     trees: &Trees,
-    tree: u32,
+    tree: u64,
     k: &[u8],
     snap: u64,
 ) -> Option<Vec<u8>> {
@@ -436,13 +495,21 @@ fn read(
         OverlayHit::Put(v) => Some(v),
         OverlayHit::Deleted => None,
         OverlayHit::Absent => trees.get(tree, k),
+        OverlayHit::Escrowed { base, deltas } => {
+            let under = match base {
+                EscrowBase::Trees => trees.get(tree, k),
+                EscrowBase::Put(v) => Some(v),
+                EscrowBase::Deleted => None,
+            };
+            fold(under, &deltas).unwrap()
+        }
     }
 }
 
 fn scan(
     overlay: &LogTailOverlay,
     trees: &Trees,
-    tree: u32,
+    tree: u64,
     lo: &[u8],
     hi: &[u8],
     snap: u64,
@@ -450,12 +517,19 @@ fn scan(
     merge_range(
         trees.range(tree, lo, hi),
         overlay.range_as_of(tree, lo, hi, snap).unwrap(),
+        &fold,
     )
+    .unwrap()
 }
 
 /// Commits one transaction: reserves overlay room, appends, awaits durability, indexes.
-fn commit(log: &dyn VirtualLog, overlay: &LogTailOverlay, ops: &[CommitOp<'_>], ts: u64) -> LogPos {
-    let env = encode_envelope(ops).unwrap();
+fn commit(
+    log: &dyn VirtualLog,
+    overlay: &LogTailOverlay,
+    ops: &[EnvelopeOp<'_>],
+    ts: u64,
+) -> LogPos {
+    let env = ace1(ops);
     let room = overlay
         .reserve(LogTailOverlay::charge_for(&env).unwrap())
         .unwrap();
@@ -504,12 +578,15 @@ fn s3_4_1_reads_see_every_durable_commit_while_the_materializer_is_stalled() {
                 }
             }
         }
-        let ops: Vec<CommitOp<'_>> = owned
+        let ops: Vec<EnvelopeOp<'_>> = owned
             .iter()
-            .map(|(k, v)| CommitOp {
-                tree: 1,
-                key: k,
-                value: v.as_deref(),
+            .map(|(k, v)| match v {
+                Some(value) => EnvelopeOp::Put {
+                    tree: 1,
+                    key: k,
+                    value,
+                },
+                None => EnvelopeOp::Remove { tree: 1, key: k },
             })
             .collect();
         commit(&log, &overlay, &ops, ts);
@@ -598,22 +675,21 @@ fn s3_4_1_reads_see_every_durable_commit_while_the_materializer_is_stalled() {
 fn s3_4_2_a_a_full_overlay_refuses_then_drains_when_the_materializer_advances() {
     let disk = Simulated::new(42, 1).unwrap();
     let log = Loglet::open(&disk, 0, STAGING).unwrap();
-    let env = encode_envelope(&[CommitOp {
+    let env = ace1(&[EnvelopeOp::Put {
         tree: 2,
         key: b"k0",
-        value: Some(b"0123456789"),
-    }])
-    .unwrap();
+        value: b"0123456789",
+    }]);
     let charge = LogTailOverlay::charge_for(&env).unwrap();
     let overlay = LogTailOverlay::new(charge * 3);
     for ts in 1..=3u64 {
         commit(
             &log,
             &overlay,
-            &[CommitOp {
+            &[EnvelopeOp::Put {
                 tree: 2,
                 key: format!("k{ts}").as_bytes(),
-                value: Some(b"0123456789"),
+                value: b"0123456789",
             }],
             ts,
         );
@@ -773,22 +849,21 @@ fn s3_4_2_c_fan_out_is_durable_ordered_and_stops_at_the_first_unapplied_commit()
         commit(
             &log,
             &overlay,
-            &[CommitOp {
+            &[EnvelopeOp::Put {
                 tree: 3,
                 key: &key(ts),
-                value: Some(b"x"),
+                value: b"x",
             }],
             ts,
         );
     }
     let mut staged = Vec::new();
     for ts in 11..=20u64 {
-        let env = encode_envelope(&[CommitOp {
+        let env = ace1(&[EnvelopeOp::Put {
             tree: 3,
             key: &key(ts),
-            value: Some(b"y"),
-        }])
-        .unwrap();
+            value: b"y",
+        }]);
         staged.push(log.append(&env, ts).unwrap());
     }
     let feed = Feed::default();
@@ -831,13 +906,31 @@ fn s3_4_2_c_fan_out_is_durable_ordered_and_stops_at_the_first_unapplied_commit()
         Err(LimboError::InvalidArgument(_))
     ));
     log.compact_through(LogPos(16)).unwrap();
-    // Every key routes to one worker, the same each time.
+    // Every key routes to one worker, the same each time, whatever the op on it.
     for n in 0..100 {
+        let k = key(n);
+        let put = EnvelopeOp::Put {
+            tree: 3,
+            key: &k,
+            value: b"x",
+        };
+        let remove = EnvelopeOp::Remove { tree: 3, key: &k };
+        let escrow = EnvelopeOp::EscrowAdd {
+            tree: 3,
+            key: &k,
+            column: 0,
+            delta: 1,
+            min_bound: 0,
+        };
         assert_eq!(
-            materializer.partition_of(3, &key(n)),
-            materializer.partition_of(3, &key(n))
+            materializer.partition_of(&put),
+            materializer.partition_of(&remove)
         );
-        assert!(materializer.partition_of(3, &key(n)) < 3);
+        assert_eq!(
+            materializer.partition_of(&put),
+            materializer.partition_of(&escrow)
+        );
+        assert!(materializer.partition_of(&put) < 3);
     }
 }
 
@@ -871,6 +964,9 @@ impl VirtualLog for QuorumMock {
         Ok(self.durable_pos())
     }
     fn note_materialized(&self, _: LogPos) {}
+    fn last_hlc(&self) -> amphora_engine::Result<u64> {
+        Ok(self.entries.lock().unwrap().last().map_or(0, |(h, _)| *h))
+    }
     fn read_durable(&self, after: LogPos) -> amphora_engine::Result<Vec<LogRecord>> {
         Ok(self
             .entries
@@ -919,40 +1015,66 @@ fn s3_4_2_d_a_replicated_loglet_takes_over_through_the_same_seam() {
     assert!(read.iter().all(|r| r.payload == payload(46, r.pos.0)));
 }
 
-/// Hostile envelopes are refused at the boundary as `Corrupt`, never read past their end.
+/// Hostile envelopes are refused at the boundary as `Corrupt`, never read past their end: every
+/// truncation, a trailing byte, any flipped payload or header byte; the overlay refuses one
+/// without indexing it or keeping its room.
 #[test]
 fn hostile_envelopes_are_refused_as_corrupt() {
-    let env = encode_envelope(&[CommitOp {
-        tree: 1,
-        key: b"key",
-        value: Some(b"value"),
-    }])
-    .unwrap();
-    assert_eq!(envelope_ops(&env).unwrap().len(), 1);
+    let env = ace1(&[
+        EnvelopeOp::Put {
+            tree: 1,
+            key: b"key",
+            value: b"value",
+        },
+        EnvelopeOp::Header { field: 1, value: 2 },
+        EnvelopeOp::EscrowAdd {
+            tree: 1,
+            key: b"key",
+            column: 0,
+            delta: -1,
+            min_bound: 0,
+        },
+    ]);
+    assert_eq!(EnvelopeSlice::decode(&env).unwrap().ops().count(), 3);
     for cut in 0..env.len() {
         assert!(
-            matches!(envelope_ops(&env[..cut]), Err(LimboError::Corrupt(_))),
+            matches!(
+                EnvelopeSlice::decode(&env[..cut]),
+                Err(LimboError::Corrupt(_))
+            ),
             "cut at {cut}"
         );
     }
     let mut trailing = env.clone();
     trailing.push(0);
     assert!(matches!(
-        envelope_ops(&trailing),
+        EnvelopeSlice::decode(&trailing),
         Err(LimboError::Corrupt(_))
     ));
-    let mut kind = env.clone();
-    kind[8] = 9;
-    assert!(matches!(envelope_ops(&kind), Err(LimboError::Corrupt(_))));
-    let mut huge = env;
-    huge[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(matches!(envelope_ops(&huge), Err(LimboError::Corrupt(_))));
+    for at in 0..env.len() {
+        let mut flipped = env.clone();
+        flipped[at] ^= 0x5a;
+        assert!(
+            matches!(EnvelopeSlice::decode(&flipped), Err(LimboError::Corrupt(_))),
+            "byte {at} flipped"
+        );
+        assert!(matches!(
+            LogTailOverlay::charge_for(&flipped),
+            Err(LimboError::Corrupt(_))
+        ));
+    }
     let disk = Simulated::new(45, 1).unwrap();
     let log = Loglet::open(&disk, 0, STAGING).unwrap();
     let overlay = LogTailOverlay::new(1 << 20);
+    let mut corrupt = env;
+    *corrupt.last_mut().unwrap() ^= 1;
     let room = overlay.reserve(64).unwrap();
     assert!(matches!(
-        overlay.index_durable(room, 1, vec![1, 2, 3].into_boxed_slice()),
+        overlay.index_durable(room, 1, corrupt.clone().into_boxed_slice()),
+        Err(LimboError::Corrupt(_))
+    ));
+    assert!(matches!(
+        overlay.index_durable_waiting(1, corrupt.into_boxed_slice(), hang_guard()),
         Err(LimboError::Corrupt(_))
     ));
     assert_eq!(
@@ -960,8 +1082,177 @@ fn hostile_envelopes_are_refused_as_corrupt() {
         0,
         "a refused index kept its room"
     );
+    assert_eq!(
+        overlay.entries().unwrap(),
+        0,
+        "a refused envelope was indexed"
+    );
     assert!(matches!(
         log.append(b"x", 0),
         Err(LimboError::InvalidArgument(_))
     ));
+}
+
+/// CC-3.1, CC-3.3, CC-3.4: do append ACE1 envelopes holding every op kind (a put on a tree id
+/// past `u32::MAX`, a header op, two escrow adds on the put's row) to a local loglet, cut the
+/// power, reopen it, index what it replays and materialize it; expect the log to replay the
+/// writer's bytes unchanged, the overlay to answer the row with its escrow deltas over the put
+/// and the header's value before the trees hold them, never at the tree id narrowed to 32 bits,
+/// then the trees to hold the folded row and the header op, and the sink the writer's bytes.
+#[test]
+fn ace1_every_op_kind_and_a_u64_tree_pass_a_local_loglet_overlay_and_materializer_intact() {
+    const WIDE: u64 = 1 << 40;
+    let disk = Simulated::new(47, 1).unwrap();
+    let first = ace1(&[
+        EnvelopeOp::Put {
+            tree: WIDE,
+            key: b"acct",
+            value: &100i64.to_le_bytes(),
+        },
+        EnvelopeOp::Header {
+            field: 3,
+            value: 16_385,
+        },
+    ]);
+    let second = ace1(&[
+        EnvelopeOp::EscrowAdd {
+            tree: WIDE,
+            key: b"acct",
+            column: 0,
+            delta: -30,
+            min_bound: 0,
+        },
+        EnvelopeOp::EscrowAdd {
+            tree: WIDE,
+            key: b"acct",
+            column: 0,
+            delta: 5,
+            min_bound: 0,
+        },
+    ]);
+    {
+        let log = Loglet::open(&disk, 0, STAGING).unwrap();
+        for (ts, env) in [(1u64, &first), (2, &second)] {
+            let ticket = log.append(env, ts).unwrap();
+            log.await_durable(ticket, hang_guard()).unwrap();
+        }
+    }
+    disk.power_cut().unwrap();
+    let log = Loglet::open(&disk, 0, STAGING).unwrap();
+    let records = log.read_durable(LogPos(0)).unwrap();
+    let replayed: Vec<(u64, u64, Vec<u8>)> = records
+        .iter()
+        .map(|r| (r.pos.0, r.hlc_ts, r.payload.clone()))
+        .collect();
+    assert_eq!(
+        replayed,
+        vec![(1, 1, first.clone()), (2, 2, second.clone())],
+        "the log replays the writer's bytes"
+    );
+
+    let overlay = LogTailOverlay::new(1 << 20);
+    for r in &records {
+        let room = overlay
+            .reserve(LogTailOverlay::charge_for(&r.payload).unwrap())
+            .unwrap();
+        overlay
+            .index_durable(room, r.hlc_ts, r.payload.clone().into_boxed_slice())
+            .unwrap();
+    }
+    let hundred = 100i64.to_le_bytes().to_vec();
+    assert_eq!(
+        overlay.get_as_of(WIDE, b"acct", 1).unwrap(),
+        OverlayHit::Put(hundred.clone())
+    );
+    assert_eq!(
+        overlay.get_as_of(WIDE, b"acct", 2).unwrap(),
+        OverlayHit::Escrowed {
+            base: EscrowBase::Put(hundred),
+            deltas: vec![
+                EscrowDelta {
+                    column: 0,
+                    delta: -30,
+                    min_bound: 0,
+                },
+                EscrowDelta {
+                    column: 0,
+                    delta: 5,
+                    min_bound: 0,
+                },
+            ],
+        }
+    );
+    assert_eq!(
+        overlay.get_as_of(WIDE % (1 << 32), b"acct", 2).unwrap(),
+        OverlayHit::Absent,
+        "the tree id was narrowed"
+    );
+    assert_eq!(overlay.header_as_of(3, 1).unwrap(), Some(16_385));
+    assert_eq!(overlay.header_as_of(4, 2).unwrap(), None);
+    assert_eq!(overlay.entries().unwrap(), 4);
+    let trees = Trees::default();
+    assert_eq!(
+        read(&overlay, &trees, WIDE, b"acct", 2),
+        Some(75i64.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        scan(&overlay, &trees, WIDE, b"a", b"b", 2),
+        vec![(b"acct".to_vec(), 75i64.to_le_bytes().to_vec())]
+    );
+
+    let sink = Payloads::default();
+    let mut materializer = KeyPartitionedMaterializer::new(2, LogPos(0)).unwrap();
+    let done = materializer
+        .materialize(&records, &trees, &[&sink], &overlay, &log)
+        .unwrap();
+    assert_eq!(done.pos, LogPos(2));
+    assert_eq!(trees.get(WIDE, b"acct"), Some(75i64.to_le_bytes().to_vec()));
+    assert_eq!(*trees.headers.lock().unwrap(), vec![(1, 3, 16_385)]);
+    assert_eq!(*sink.0.lock().unwrap(), vec![first, second]);
+    assert_eq!(overlay.entries().unwrap(), 0);
+    assert_eq!(overlay.header_as_of(3, 2).unwrap(), None);
+    assert_eq!(overlay.held_bytes().unwrap(), 0);
+}
+
+/// CC-3.2, CC-3.3: do append at timestamps 5 and 9 to a local loglet, cut the power, reopen it,
+/// stamp with a fresh clock whose wall clock reads 0 after observing the log's floor, then move
+/// a chain on to an empty loglet; expect the reopened log's floor to be 9, the stamp past it
+/// accepted where a wall-clock stamp is refused, and the chain's floor to stay at the sealed
+/// loglet's newest stamp.
+#[test]
+fn last_hlc_survives_a_power_cut_and_a_reconfiguration() {
+    let disk = Simulated::new(48, 2).unwrap();
+    {
+        let log = Loglet::open(&disk, 0, STAGING).unwrap();
+        assert_eq!(log.last_hlc().unwrap(), 0);
+        for ts in [5u64, 9] {
+            let ticket = log.append(&payload(48, ts), ts).unwrap();
+            log.await_durable(ticket, hang_guard()).unwrap();
+        }
+        assert_eq!(log.last_hlc().unwrap(), 9);
+    }
+    disk.power_cut().unwrap();
+    let log = Loglet::open(&disk, 0, STAGING).unwrap();
+    assert_eq!(log.last_hlc().unwrap(), 9, "recovery lost the floor");
+    let clock = HlcClock::new();
+    assert!(matches!(
+        log.append(b"wall clock", clock.tick(0).unwrap().as_u64()),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    let floor = HlcTimestamp::from_raw(log.last_hlc().unwrap()).unwrap();
+    let stamp = clock.observe(0, floor).unwrap().as_u64();
+    assert!(stamp > 9);
+    let ticket = log.append(&payload(48, stamp), stamp).unwrap();
+    log.await_durable(ticket, hang_guard()).unwrap();
+    assert_eq!(log.last_hlc().unwrap(), stamp);
+
+    let next = Loglet::open(&disk, 1, STAGING).unwrap();
+    let chain = VirtualLogChain::new(&log, 2).unwrap();
+    chain.reconfigure(&next).unwrap();
+    assert_eq!(next.last_hlc().unwrap(), 0);
+    assert_eq!(
+        chain.last_hlc().unwrap(),
+        stamp,
+        "the chain's floor fell back to its empty next loglet's"
+    );
 }

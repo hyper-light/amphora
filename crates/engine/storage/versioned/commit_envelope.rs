@@ -482,6 +482,24 @@ impl<'a> EnvelopeSlice<'a> {
         self.header_checksum
     }
 
+    /// Where `part`, a key or value one of this frame's [`EnvelopeOp`]s borrowed, starts, counted
+    /// from byte `0` of the frame: its zero-copy coordinate. [`LimboError::Corrupt`] for bytes
+    /// that are not inside the frame.
+    pub fn offset_of(&self, part: &[u8]) -> Result<u32> {
+        let at = part
+            .as_ptr()
+            .addr()
+            .checked_sub(self.bytes.as_ptr().addr())
+            .ok_or_else(|| corrupt("a slice starts before the envelope frame"))?;
+        let end = at
+            .checked_add(part.len())
+            .ok_or_else(|| corrupt("a slice's end overflows"))?;
+        if end > self.bytes.len() {
+            return Err(corrupt("a slice runs past the envelope frame"));
+        }
+        u32::try_from(at).map_err(|_| corrupt("a slice offset exceeds u32"))
+    }
+
     /// Zero-copy streaming iterator over every encoded [`EnvelopeOp`].
     #[inline]
     #[must_use]
