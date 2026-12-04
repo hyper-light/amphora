@@ -13,6 +13,10 @@ amphora-api = { path = "../api" }
 amphora-engine = { path = "../engine" }
 parking_lot.workspace = true
 
+[features]
+# Names the engine's io_uring completion errors (Linux): on whenever the engine's `io_uring` is.
+io_uring = ["amphora-engine/io_uring"]
+
 [dev-dependencies]
 amphora-engine-parser = { path = "../engine-parser" }
 miette.workspace = true

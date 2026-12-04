@@ -1,14 +1,16 @@
 //! Bounded generational handle tables (docs/CONCURRENCY_DESIGN_PT2.md, Item 12.1 and §13.1 risk 7).
 //!
-//! A binding holds a [`HandleId`] (generation in the high 32 bits, slot in the low 32), never a
-//! pointer or a reference count. Closing a handle moves its slot to the next generation, so every
-//! later use of the old id, from any thread, is refused [`FfiErrorKind::Closed`] instead of
-//! reaching freed or reused state. A table holds at most its budget's `max_handles`; slots are
+//! A binding holds a [`HandleId`] (its kind's tag in the top 4 bits, then a 28-bit generation, then
+//! a 32-bit slot), never a pointer or a reference count. Parsing the id into a [`Handle`] of a kind
+//! refuses an id of another kind [`FfiErrorKind::InvalidInput`]. Closing a handle moves its slot to
+//! the next generation, so every later use of the old id, from any thread, is refused
+//! [`FfiErrorKind::Closed`] instead of reaching freed or reused state. A table holds at most its budget's `max_handles`; slots are
 //! allocated in power-of-two buckets as they are first needed, so memory follows the most handles
 //! ever open at once, not the budget. Tables for snapshots and branches take an idle lease:
 //! [`HandleTable::reap_expired`] closes what a garbage collector forgot to.
 //!
 //! [`FfiErrorKind::Closed`]: crate::FfiErrorKind::Closed
+//! [`FfiErrorKind::InvalidInput`]: crate::FfiErrorKind::InvalidInput
 
 use std::marker::PhantomData;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -21,26 +23,36 @@ use crate::error::FfiError;
 /// The first generation a slot issues. Generation 0 never is, so a zeroed id names nothing.
 const FIRST_GENERATION: u32 = 1;
 
-/// A handle as it crosses the FFI boundary: `generation << 32 | slot`.
+/// The bits of an id below its kind tag.
+const TAG_SHIFT: u32 = 60;
+/// The bits of an id below its generation.
+const GENERATION_SHIFT: u32 = 32;
+/// A generation's bits, between the kind tag and the slot.
+const GENERATION_MASK: u64 = (1 << (TAG_SHIFT - GENERATION_SHIFT)) - 1;
+/// The last generation a slot issues: closing it retires the slot.
+const LAST_GENERATION: u32 = (1 << (TAG_SHIFT - GENERATION_SHIFT)) - 1;
+
+/// A handle as it crosses the FFI boundary: `kind << 60 | generation << 32 | slot`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct HandleId(u64);
 
 impl HandleId {
     #[must_use]
-    pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    #[must_use]
     pub const fn raw(self) -> u64 {
         self.0
     }
 
+    /// The tag of the kind it names ([`HandleKind::TAG`]).
+    #[must_use]
+    pub fn kind_tag(self) -> u8 {
+        let [top, ..] = self.0.to_be_bytes();
+        top.wrapping_shr(4)
+    }
+
     #[must_use]
     pub fn generation(self) -> u32 {
-        let [a, b, c, d, ..] = self.0.to_be_bytes();
-        u32::from_be_bytes([a, b, c, d])
+        u32::try_from(self.0.wrapping_shr(GENERATION_SHIFT) & GENERATION_MASK).unwrap_or(0)
     }
 
     #[must_use]
@@ -49,8 +61,12 @@ impl HandleId {
         u32::from_be_bytes([e, f, g, h])
     }
 
-    fn pack(generation: u32, slot: u32) -> Self {
-        Self(u64::from(generation).wrapping_shl(32) | u64::from(slot))
+    fn pack(tag: u8, generation: u32, slot: u32) -> Self {
+        Self(
+            u64::from(tag).wrapping_shl(TAG_SHIFT)
+                | (u64::from(generation) & GENERATION_MASK).wrapping_shl(GENERATION_SHIFT)
+                | u64::from(slot),
+        )
     }
 }
 
@@ -58,15 +74,18 @@ impl HandleId {
 pub trait HandleKind {
     /// The name its errors use.
     const NAME: &'static str;
+    /// Its tag in a [`HandleId`]'s top 4 bits: `1..=15`, one per kind, so a zeroed id names none.
+    const TAG: u8;
 }
 
 macro_rules! kinds {
-    ($($kind:ident, $handle:ident, $name:literal;)*) => {$(
+    ($($kind:ident, $handle:ident, $name:literal, $tag:literal;)*) => {$(
         #[doc = concat!("The kind of a ", $name, " handle.")]
         #[derive(Debug)]
         pub enum $kind {}
         impl HandleKind for $kind {
             const NAME: &'static str = $name;
+            const TAG: u8 = $tag;
         }
         #[doc = concat!("A ", $name, " handle.")]
         pub type $handle = Handle<$kind>;
@@ -74,30 +93,40 @@ macro_rules! kinds {
 }
 
 kinds! {
-    Db, DbHandle, "database";
-    Txn, TxnHandle, "transaction";
-    Stmt, StmtHandle, "statement";
-    Branch, BranchHandle, "branch";
-    View, ViewHandle, "view";
-    Snapshot, SnapshotHandle, "snapshot";
+    Db, DbHandle, "database", 1;
+    Txn, TxnHandle, "transaction", 2;
+    Stmt, StmtHandle, "statement", 3;
+    Branch, BranchHandle, "branch", 4;
+    View, ViewHandle, "view", 5;
+    Snapshot, SnapshotHandle, "snapshot", 6;
 }
 
 /// A handle of one kind: the binding parses the raw id it holds into the kind its object is, once,
-/// where the call enters ([`Handle::from_raw`]).
+/// where the call enters ([`Handle::try_from_raw`]).
 pub struct Handle<K> {
     id: HandleId,
     kind: PhantomData<fn() -> K>,
 }
 
-impl<K> Handle<K> {
-    #[must_use]
-    pub const fn from_raw(raw: u64) -> Self {
-        Self {
-            id: HandleId(raw),
-            kind: PhantomData,
+impl<K: HandleKind> Handle<K> {
+    /// Refused [`crate::FfiErrorKind::InvalidInput`] when `raw` is tagged with another kind (or
+    /// none): a handle of one kind passed where another is expected.
+    pub fn try_from_raw(raw: u64) -> Result<Self, FfiError> {
+        let id = HandleId(raw);
+        if id.kind_tag() != K::TAG {
+            return Err(FfiError::invalid(
+                &format!("{} handle {raw:#018x}", K::NAME),
+                "it is tagged as another kind",
+            ));
         }
+        Ok(Self {
+            id,
+            kind: PhantomData,
+        })
     }
+}
 
+impl<K> Handle<K> {
     #[must_use]
     pub const fn id(self) -> HandleId {
         self.id
@@ -162,6 +191,8 @@ type Bucket<T> = OnceLock<Box<[Mutex<Slot<T>>]>>;
 /// One kind's handles.
 pub struct HandleTable<K, T> {
     buckets: Box<[Bucket<T>]>,
+    /// Held while a bucket is first allocated, so racing inserts allocate it once.
+    bucket_init: Mutex<()>,
     alloc: Mutex<Alloc>,
     budget: HandleBudget,
     kind: PhantomData<fn() -> K>,
@@ -173,6 +204,7 @@ impl<K: HandleKind, T> HandleTable<K, T> {
         let count = budget.max_handles.ilog2().saturating_add(1);
         Self {
             buckets: (0..count).map(|_| OnceLock::new()).collect(),
+            bucket_init: Mutex::new(()),
             alloc: Mutex::new(Alloc {
                 free: Vec::new(),
                 issued: 0,
@@ -208,7 +240,7 @@ impl<K: HandleKind, T> HandleTable<K, T> {
                     last_used_ns: now_ns,
                 };
                 Ok(Handle {
-                    id: HandleId::pack(generation, index),
+                    id: HandleId::pack(K::TAG, generation, index),
                     kind: PhantomData,
                 })
             }
@@ -303,17 +335,17 @@ impl<K: HandleKind, T> HandleTable<K, T> {
             }
         };
         let reusable = match generation.checked_add(1) {
-            Some(next) => {
+            Some(next) if next <= LAST_GENERATION => {
                 *guard = Slot::Vacant { generation: next };
                 true
             }
-            None => false,
+            Some(_) | None => false,
         };
         drop(guard);
         if reusable {
             self.alloc.lock().free.push(index);
         }
-        Some((HandleId::pack(generation, index), value))
+        Some((HandleId::pack(K::TAG, generation, index), value))
     }
 
     fn take_index(&self) -> Result<u32, FfiError> {
@@ -352,21 +384,25 @@ impl<K: HandleKind, T> HandleTable<K, T> {
         let (bucket, offset) = locate(index).ok_or_else(missing)?;
         let cell = self.buckets.get(bucket).ok_or_else(missing)?;
         if cell.get().is_none() {
-            let len = bucket_len(bucket, self.budget.max_handles).ok_or_else(missing)?;
-            let mut slots = Vec::new();
-            slots.try_reserve_exact(len).map_err(|_| {
-                FfiError::memory_budget(
-                    &format!("the {} handle table", K::NAME),
-                    u64::try_from(len).unwrap_or(u64::MAX),
-                )
-            })?;
-            slots.extend((0..len).map(|_| {
-                Mutex::new(Slot::Vacant {
-                    generation: FIRST_GENERATION,
-                })
-            }));
-            // Another insert may have set this bucket first; its slots are the ones used.
-            let _ = cell.set(slots.into_boxed_slice());
+            let _init = self.bucket_init.lock();
+            if cell.get().is_none() {
+                let len = bucket_len(bucket, self.budget.max_handles).ok_or_else(missing)?;
+                let mut slots = Vec::new();
+                slots.try_reserve_exact(len).map_err(|_| {
+                    FfiError::memory_budget(
+                        &format!("the {} handle table", K::NAME),
+                        u64::try_from(len).unwrap_or(u64::MAX),
+                    )
+                })?;
+                slots.extend((0..len).map(|_| {
+                    Mutex::new(Slot::Vacant {
+                        generation: FIRST_GENERATION,
+                    })
+                }));
+                cell.set(slots.into_boxed_slice()).map_err(|_| {
+                    FfiError::internal("a handle bucket was set outside its initialization lock")
+                })?;
+            }
         }
         cell.get()
             .and_then(|slots| slots.get(offset))

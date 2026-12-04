@@ -5,7 +5,10 @@
 //! An exported array's buffers are the column's own: no value is copied. Its private data holds a
 //! reference to them, so they stay valid after what produced them is gone (a closed statement),
 //! until the consumer calls `release`; that drops the reference and, when it was the last one,
-//! the bytes. The structs' fields are private: every one this crate hands out was built by its
+//! the bytes. A column may carry a validity bitmap, exported as buffer 0 when a value is null. A
+//! record batch is a struct (`+s`) with one child per column, the root PyArrow's, Polars' and
+//! DuckDB's record batch readers import; releasing it releases each child a consumer hasn't moved
+//! out. The structs' fields are private: every one this crate hands out was built by its
 //! exporters, which is what the `SAFETY` arguments below rest on.
 #![expect(unsafe_code, reason = "Arrow C Data Interface FFI seam")]
 
@@ -18,6 +21,16 @@ use crate::error::{FfiError, FfiErrorKind, sqlstate};
 /// The error code stream callbacks return (the interface uses `errno` values): `EINVAL` in POSIX
 /// `<errno.h>`, and the same value in the Windows CRT's.
 const EINVAL: c_int = 22;
+
+/// `ARROW_FLAG_NULLABLE` in a schema's `flags`: the field may hold nulls.
+const ARROW_FLAG_NULLABLE: i64 = 2;
+
+/// The interface's validity bitmaps hold one bit per value, eight to a byte, least significant
+/// first.
+const BITMAP_BITS: usize = 8;
+
+/// A struct array's one buffer: its validity (none: a record batch's rows are never null).
+const STRUCT_BUFFERS: i64 = 1;
 
 /// The value types an exported column holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,20 +67,31 @@ enum ColumnData {
     },
 }
 
-/// An immutable column, shared with the arrays exported from it. Variable-size columns are
-/// checked once when made, since a consumer indexes their bytes by their offsets unchecked.
+/// Which of a column's values are present: bit `i % 8` of byte `i / 8` is set when value `i` is.
 #[derive(Clone, Debug)]
-pub struct Column(ColumnData);
+struct Validity {
+    bitmap: Arc<[u8]>,
+    /// The values whose bit is clear, counted once when the bitmap is attached.
+    null_count: i64,
+}
+
+/// An immutable column, shared with the arrays exported from it. Variable-size columns and
+/// validity bitmaps are checked once when made, since a consumer indexes them unchecked.
+#[derive(Clone, Debug)]
+pub struct Column {
+    data: ColumnData,
+    validity: Option<Validity>,
+}
 
 impl Column {
     #[must_use]
     pub fn int64(values: Arc<[i64]>) -> Self {
-        Self(ColumnData::Int64(values))
+        Self::of(ColumnData::Int64(values))
     }
 
     #[must_use]
     pub fn float64(values: Arc<[f64]>) -> Self {
-        Self(ColumnData::Float64(values))
+        Self::of(ColumnData::Float64(values))
     }
 
     /// Text values: value `i` is `data[offsets[i]..offsets[i + 1]]`. Refused
@@ -75,7 +99,7 @@ impl Column {
     /// non-decreasing and within `data`, and each value is UTF-8.
     pub fn utf8(offsets: Arc<[i32]>, data: Arc<[u8]>) -> Result<Self, FfiError> {
         check_var(&offsets, &data, true)?;
-        Ok(Self(ColumnData::Var {
+        Ok(Self::of(ColumnData::Var {
             data_type: DataType::Utf8,
             offsets,
             data,
@@ -85,16 +109,47 @@ impl Column {
     /// Byte values, laid out as [`Column::utf8`]'s, without the UTF-8 check.
     pub fn binary(offsets: Arc<[i32]>, data: Arc<[u8]>) -> Result<Self, FfiError> {
         check_var(&offsets, &data, false)?;
-        Ok(Self(ColumnData::Var {
+        Ok(Self::of(ColumnData::Var {
             data_type: DataType::Binary,
             offsets,
             data,
         }))
     }
 
+    fn of(data: ColumnData) -> Self {
+        Self {
+            data,
+            validity: None,
+        }
+    }
+
+    /// The column with `bitmap` saying which values are present: bit `i % 8` of byte `i / 8`,
+    /// least significant first, is set when value `i` is. Refused
+    /// [`crate::FfiErrorKind::InvalidInput`] when the bitmap is shorter than `len().div_ceil(8)`
+    /// bytes.
+    pub fn with_validity(self, bitmap: Arc<[u8]>) -> Result<Self, FfiError> {
+        let nulls = null_count(&bitmap, self.len()).ok_or_else(|| {
+            FfiError::invalid(
+                "validity bitmap",
+                "it has fewer bits than its column values",
+            )
+        })?;
+        let null_count = i64::try_from(nulls).map_err(|_| {
+            FfiError::too_large(
+                "a column's nulls",
+                u64::try_from(nulls).unwrap_or(u64::MAX),
+                u64::try_from(i64::MAX).unwrap_or(u64::MAX),
+            )
+        })?;
+        Ok(Self {
+            data: self.data,
+            validity: Some(Validity { bitmap, null_count }),
+        })
+    }
+
     #[must_use]
     pub fn data_type(&self) -> DataType {
-        match &self.0 {
+        match &self.data {
             ColumnData::Int64(_) => DataType::Int64,
             ColumnData::Float64(_) => DataType::Float64,
             ColumnData::Var { data_type, .. } => *data_type,
@@ -104,7 +159,7 @@ impl Column {
     /// How many values the column holds.
     #[must_use]
     pub fn len(&self) -> usize {
-        match &self.0 {
+        match &self.data {
             ColumnData::Int64(values) => values.len(),
             ColumnData::Float64(values) => values.len(),
             ColumnData::Var { offsets, .. } => offsets.len().saturating_sub(1),
@@ -115,6 +170,27 @@ impl Column {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// How many values are null.
+    #[must_use]
+    pub fn null_count(&self) -> i64 {
+        self.validity
+            .as_ref()
+            .map_or(0, |validity| validity.null_count)
+    }
+}
+
+/// How many of the first `len` bits of `bitmap` are clear; `None` when it holds fewer.
+fn null_count(bitmap: &[u8], len: usize) -> Option<usize> {
+    let mut present = 0usize;
+    let mut left = len;
+    for byte in bitmap.get(..len.div_ceil(BITMAP_BITS))? {
+        let bits = left.min(BITMAP_BITS);
+        let mask = u8::MAX.checked_shr(u32::try_from(BITMAP_BITS.checked_sub(bits)?).ok()?)?;
+        present = present.checked_add(usize::try_from((byte & mask).count_ones()).ok()?)?;
+        left = left.checked_sub(bits)?;
+    }
+    len.checked_sub(present)
 }
 
 fn check_var(offsets: &[i32], data: &[u8], utf8: bool) -> Result<(), FfiError> {
@@ -141,6 +217,109 @@ fn check_var(offsets: &[i32], data: &[u8], utf8: bool) -> Result<(), FfiError> {
         }
     }
     Ok(())
+}
+
+/// A field of a record batch, or a stream's one column: its name, its type, and whether it may
+/// hold nulls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldSpec {
+    name: CString,
+    data_type: DataType,
+    nullable: bool,
+}
+
+impl FieldSpec {
+    /// Refused [`crate::FfiErrorKind::InvalidInput`] for a name holding NUL.
+    pub fn new(name: &str, data_type: DataType, nullable: bool) -> Result<Self, FfiError> {
+        let name =
+            CString::new(name).map_err(|_| FfiError::invalid("field name", "it holds NUL"))?;
+        Ok(Self {
+            name,
+            data_type,
+            nullable,
+        })
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &CStr {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn data_type(&self) -> DataType {
+        self.data_type
+    }
+
+    #[must_use]
+    pub fn nullable(&self) -> bool {
+        self.nullable
+    }
+
+    /// Refused [`crate::FfiErrorKind::InvalidInput`] unless `column` is of this field's type and
+    /// holds no null the field doesn't allow.
+    fn check(&self, column: &Column) -> Result<(), FfiError> {
+        if column.data_type() != self.data_type {
+            return Err(FfiError::invalid("column", "it is not of its field's type"));
+        }
+        if !self.nullable && column.null_count() > 0 {
+            return Err(FfiError::invalid(
+                "column",
+                "it holds nulls its field doesn't allow",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Columns of one length under one schema, exported as a struct array (`+s`).
+#[derive(Clone, Debug)]
+pub struct RecordBatch {
+    schema: Arc<[FieldSpec]>,
+    columns: Vec<Column>,
+    rows: usize,
+}
+
+impl RecordBatch {
+    /// Refused [`crate::FfiErrorKind::InvalidInput`] unless there is one column per field, each
+    /// of its field's type and without nulls its field doesn't allow, all of one length.
+    pub fn new(schema: Arc<[FieldSpec]>, columns: Vec<Column>) -> Result<Self, FfiError> {
+        if columns.len() != schema.len() {
+            return Err(FfiError::invalid(
+                "record batch",
+                "it has not one column per field",
+            ));
+        }
+        let rows = columns.first().map_or(0, Column::len);
+        for (field, column) in schema.iter().zip(&columns) {
+            field.check(column)?;
+            if column.len() != rows {
+                return Err(FfiError::invalid(
+                    "record batch",
+                    "its columns differ in length",
+                ));
+            }
+        }
+        Ok(Self {
+            schema,
+            columns,
+            rows,
+        })
+    }
+
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[must_use]
+    pub fn schema(&self) -> &[FieldSpec] {
+        &self.schema
+    }
+
+    #[must_use]
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
 }
 
 /// `struct ArrowSchema`.
@@ -186,87 +365,169 @@ pub struct FFI_ArrowArrayStream {
     private_data: *mut c_void,
 }
 
-// SAFETY: an exported struct's pointers address its own private data and the column buffers that
-// data holds (`Arc`s of `Send + Sync` slices), and static format strings; nothing in it belongs to
-// the thread that made it, and the interface lets any thread call `release`.
+// SAFETY: an exported struct's pointers address its own private data, its children (owned by that
+// data), the column buffers that data holds (`Arc`s of `Send + Sync` slices), and static format
+// strings; nothing in it belongs to the thread that made it, and the interface lets any thread
+// call `release`.
 unsafe impl Send for FFI_ArrowSchema {}
 // SAFETY: as for `FFI_ArrowSchema`.
 unsafe impl Send for FFI_ArrowArray {}
-// SAFETY: as for `FFI_ArrowSchema`; the stream's private data owns its remaining columns.
+// SAFETY: as for `FFI_ArrowSchema`; the stream's private data owns what it has yet to hand out.
 unsafe impl Send for FFI_ArrowArrayStream {}
 
 struct SchemaPrivate {
     name: CString,
+    /// A struct schema's field schemas, each a leaked `Box` its `children` points at; only
+    /// `release_struct_schema` takes them back (a raw pointer's drop frees nothing).
+    children: Vec<*mut FFI_ArrowSchema>,
 }
 
 struct ArrayPrivate {
-    data_type: DataType,
-    /// What the array's `buffers` points at: validity (none: the columns hold no nulls), then
-    /// values, or offsets and bytes.
+    /// What the array's `buffers` points at: validity (null when no value is null), then values,
+    /// or offsets and bytes; a struct array's one buffer, its validity, is null.
     buffers: [*const c_void; 3],
-    /// Keeps the buffers alive until `release`.
-    _column: ColumnData,
+    content: ArrayContent,
+}
+
+enum ArrayContent {
+    /// The column whose buffers `buffers` points into, kept alive until `release`.
+    Column(Column),
+    /// A record batch's column arrays, each a leaked `Box` the array's `children` points at; only
+    /// `release_struct_array` takes them back (a raw pointer's drop frees nothing).
+    Struct(Vec<*mut FFI_ArrowArray>),
 }
 
 struct StreamPrivate {
-    data_type: DataType,
-    name: CString,
-    chunks: std::vec::IntoIter<Column>,
+    source: StreamSource,
     last_error: Option<CString>,
 }
 
-/// The schema of a column of `data_type` named `name`.
-pub fn export_schema(data_type: DataType, name: &str) -> Result<FFI_ArrowSchema, FfiError> {
-    let name = CString::new(name).map_err(|_| FfiError::invalid("column name", "it holds NUL"))?;
-    Ok(schema_of(data_type, name))
+/// What a stream hands out: chunks of one column, or record batches.
+enum StreamSource {
+    Columns {
+        field: FieldSpec,
+        chunks: std::vec::IntoIter<Column>,
+    },
+    Batches {
+        schema: Arc<[FieldSpec]>,
+        batches: std::vec::IntoIter<RecordBatch>,
+    },
 }
 
-fn schema_of(data_type: DataType, name: CString) -> FFI_ArrowSchema {
-    let private = Box::into_raw(Box::new(SchemaPrivate { name }));
+impl StreamSource {
+    fn schema(&self) -> Result<FFI_ArrowSchema, FfiError> {
+        match self {
+            Self::Columns { field, .. } => Ok(export_schema(field)),
+            Self::Batches { schema, .. } => struct_schema(schema),
+        }
+    }
+
+    /// The next array, or the released array that ends the stream.
+    fn next_array(&mut self) -> Result<FFI_ArrowArray, FfiError> {
+        match self {
+            Self::Columns { chunks, .. } => chunks.next().map_or_else(
+                || Ok(FFI_ArrowArray::released()),
+                |chunk| export_array(&chunk),
+            ),
+            Self::Batches { batches, .. } => batches.next().map_or_else(
+                || Ok(FFI_ArrowArray::released()),
+                |batch| struct_array(&batch),
+            ),
+        }
+    }
+}
+
+/// The schema of `field`: its type's format and name, flagged nullable when it may hold nulls.
+#[must_use]
+pub fn export_schema(field: &FieldSpec) -> FFI_ArrowSchema {
+    let flags = if field.nullable {
+        ARROW_FLAG_NULLABLE
+    } else {
+        0
+    };
+    schema_of(
+        field.data_type.format(),
+        field.name.clone(),
+        flags,
+        (0, Vec::new()),
+        release_schema,
+    )
+}
+
+/// A record batch schema: a struct (`+s`) with one child schema per field.
+fn struct_schema(fields: &[FieldSpec]) -> Result<FFI_ArrowSchema, FfiError> {
+    let n_children = count_of(fields.len())?;
+    let mut children = Vec::new();
+    children.try_reserve_exact(fields.len()).map_err(|_| {
+        FfiError::memory_budget(
+            "a record batch schema's fields",
+            u64::try_from(fields.len()).unwrap_or(u64::MAX),
+        )
+    })?;
+    children.extend(
+        fields
+            .iter()
+            .map(|field| Box::into_raw(Box::new(export_schema(field)))),
+    );
+    Ok(schema_of(
+        c"+s",
+        CString::default(),
+        0,
+        (n_children, children),
+        release_struct_schema,
+    ))
+}
+
+fn schema_of(
+    format: &'static CStr,
+    name: CString,
+    flags: i64,
+    (n_children, mut children): (i64, Vec<*mut FFI_ArrowSchema>),
+    release: unsafe extern "C" fn(*mut FFI_ArrowSchema),
+) -> FFI_ArrowSchema {
+    let children_at = children.as_mut_ptr();
+    let private = Box::into_raw(Box::new(SchemaPrivate { name, children }));
     // SAFETY: `private` is the live allocation `Box::into_raw` just returned; the name's bytes live
-    // in it until `release_schema` frees it.
+    // in it until `release` frees it.
     let name = unsafe { (*private).name.as_ptr() };
     FFI_ArrowSchema {
-        format: data_type.format().as_ptr(),
+        format: format.as_ptr(),
         name,
         metadata: ptr::null(),
-        flags: 0,
-        n_children: 0,
-        children: ptr::null_mut(),
+        flags,
+        n_children,
+        children: children_at,
         dictionary: ptr::null_mut(),
-        release: Some(release_schema),
+        release: Some(release),
         private_data: private.cast(),
     }
 }
 
-/// An array over `column`'s buffers, copying none of their bytes.
+/// An array over `column`'s buffers, copying none of their bytes; its validity bitmap is buffer 0
+/// when a value is null.
 pub fn export_array(column: &Column) -> Result<FFI_ArrowArray, FfiError> {
-    let length = i64::try_from(column.len()).map_err(|_| {
-        FfiError::too_large(
-            "an exported column",
-            u64::try_from(column.len()).unwrap_or(u64::MAX),
-            u64::try_from(i64::MAX).unwrap_or(u64::MAX),
-        )
-    })?;
-    let (n_buffers, buffers) = match &column.0 {
-        ColumnData::Int64(values) => (2, [ptr::null(), values.as_ptr().cast(), ptr::null()]),
-        ColumnData::Float64(values) => (2, [ptr::null(), values.as_ptr().cast(), ptr::null()]),
-        ColumnData::Var { offsets, data, .. } => (
-            3,
-            [ptr::null(), offsets.as_ptr().cast(), data.as_ptr().cast()],
-        ),
+    let length = count_of(column.len())?;
+    let validity = match &column.validity {
+        Some(validity) if validity.null_count > 0 => validity.bitmap.as_ptr().cast(),
+        Some(_) | None => ptr::null(),
+    };
+    let (n_buffers, buffers) = match &column.data {
+        ColumnData::Int64(values) => (2, [validity, values.as_ptr().cast(), ptr::null()]),
+        ColumnData::Float64(values) => (2, [validity, values.as_ptr().cast(), ptr::null()]),
+        ColumnData::Var { offsets, data, .. } => {
+            (3, [validity, offsets.as_ptr().cast(), data.as_ptr().cast()])
+        }
     };
     let private = Box::into_raw(Box::new(ArrayPrivate {
-        data_type: column.data_type(),
         buffers,
-        _column: column.0.clone(),
+        content: ArrayContent::Column(column.clone()),
     }));
     // SAFETY: `private` is the live allocation `Box::into_raw` just returned; its `buffers` stay at
     // this address until `release_array` frees it.
     let buffers = unsafe { (&raw mut (*private).buffers).cast::<*const c_void>() };
     Ok(FFI_ArrowArray {
         length,
-        null_count: 0,
+        null_count: column.null_count(),
         offset: 0,
         n_buffers,
         n_children: 0,
@@ -278,32 +539,127 @@ pub fn export_array(column: &Column) -> Result<FFI_ArrowArray, FfiError> {
     })
 }
 
-/// A stream of `chunks`, each a column of `data_type`, named `name`.
+/// A record batch's struct array: one child array per column, each over the column's own buffers.
+fn struct_array(batch: &RecordBatch) -> Result<FFI_ArrowArray, FfiError> {
+    let length = count_of(batch.rows)?;
+    let n_children = count_of(batch.columns.len())?;
+    let mut children = Vec::new();
+    children
+        .try_reserve_exact(batch.columns.len())
+        .map_err(|_| {
+            FfiError::memory_budget(
+                "a record batch's columns",
+                u64::try_from(batch.columns.len()).unwrap_or(u64::MAX),
+            )
+        })?;
+    for column in &batch.columns {
+        match export_array(column) {
+            Ok(child) => children.push(Box::into_raw(Box::new(child))),
+            Err(error) => {
+                // SAFETY: each is a `Box::into_raw` of an array exported just above, freed once.
+                unsafe { free_children(children) };
+                return Err(error);
+            }
+        }
+    }
+    let children_at = children.as_mut_ptr();
+    let private = Box::into_raw(Box::new(ArrayPrivate {
+        buffers: [ptr::null(); 3],
+        content: ArrayContent::Struct(children),
+    }));
+    // SAFETY: `private` is the live allocation `Box::into_raw` just returned; its `buffers` stay at
+    // this address until `release_struct_array` frees it.
+    let buffers = unsafe { (&raw mut (*private).buffers).cast::<*const c_void>() };
+    Ok(FFI_ArrowArray {
+        length,
+        null_count: 0,
+        offset: 0,
+        n_buffers: STRUCT_BUFFERS,
+        n_children,
+        buffers,
+        children: children_at,
+        dictionary: ptr::null_mut(),
+        release: Some(release_struct_array),
+        private_data: private.cast(),
+    })
+}
+
+/// A record batch as the C Data Interface's schema and array: a struct (`+s`) of its columns.
+pub fn export_record_batch(
+    batch: &RecordBatch,
+) -> Result<(FFI_ArrowSchema, FFI_ArrowArray), FfiError> {
+    Ok((struct_schema(&batch.schema)?, struct_array(batch)?))
+}
+
+/// A stream of `chunks` of one column, each of `field`'s type. Refused
+/// [`crate::FfiErrorKind::InvalidInput`] when a chunk is of another type or holds nulls the field
+/// doesn't allow.
 pub fn export_stream(
-    data_type: DataType,
-    name: &str,
+    field: FieldSpec,
     chunks: Vec<Column>,
 ) -> Result<FFI_ArrowArrayStream, FfiError> {
-    if chunks.iter().any(|chunk| chunk.data_type() != data_type) {
+    for chunk in &chunks {
+        field.check(chunk)?;
+    }
+    Ok(stream_of(StreamSource::Columns {
+        field,
+        chunks: chunks.into_iter(),
+    }))
+}
+
+/// A stream of record batches under `schema`, whose schema is a struct (`+s`). Refused
+/// [`crate::FfiErrorKind::InvalidInput`] when a batch is under another schema.
+pub fn export_record_batch_stream(
+    schema: Arc<[FieldSpec]>,
+    batches: Vec<RecordBatch>,
+) -> Result<FFI_ArrowArrayStream, FfiError> {
+    if batches.iter().any(|batch| *batch.schema != *schema) {
         return Err(FfiError::invalid(
-            "stream",
-            "its chunks don't all hold its data type",
+            "record batch stream",
+            "a batch is under another schema",
         ));
     }
-    let name = CString::new(name).map_err(|_| FfiError::invalid("column name", "it holds NUL"))?;
+    Ok(stream_of(StreamSource::Batches {
+        schema,
+        batches: batches.into_iter(),
+    }))
+}
+
+fn stream_of(source: StreamSource) -> FFI_ArrowArrayStream {
     let private = Box::into_raw(Box::new(StreamPrivate {
-        data_type,
-        name,
-        chunks: chunks.into_iter(),
+        source,
         last_error: None,
     }));
-    Ok(FFI_ArrowArrayStream {
+    FFI_ArrowArrayStream {
         get_schema: Some(stream_get_schema),
         get_next: Some(stream_get_next),
         get_last_error: Some(stream_get_last_error),
         release: Some(release_stream),
         private_data: private.cast(),
+    }
+}
+
+/// A count as the interface's `int64_t`.
+fn count_of(count: usize) -> Result<i64, FfiError> {
+    i64::try_from(count).map_err(|_| {
+        FfiError::too_large(
+            "an exported count",
+            u64::try_from(count).unwrap_or(u64::MAX),
+            u64::try_from(i64::MAX).unwrap_or(u64::MAX),
+        )
     })
+}
+
+/// Releases each child a consumer hasn't moved out (its `Drop` calls its `release`), then frees
+/// its struct.
+///
+/// # Safety
+/// Each pointer is a `Box::into_raw` of a struct this module exported, not yet freed.
+unsafe fn free_children<T>(children: Vec<*mut T>) {
+    for child in children {
+        // SAFETY: the caller's contract.
+        drop(unsafe { Box::from_raw(child) });
+    }
 }
 
 unsafe extern "C" fn release_schema(schema: *mut FFI_ArrowSchema) {
@@ -314,8 +670,25 @@ unsafe extern "C" fn release_schema(schema: *mut FFI_ArrowSchema) {
     let private = std::mem::replace(&mut schema.private_data, ptr::null_mut());
     if !private.is_null() {
         // SAFETY: a non-null `private_data` is the `Box<SchemaPrivate>` `schema_of` leaked, taken
-        // back once: the field was nulled above.
+        // back once: the field was nulled above. A field schema has no children.
         drop(unsafe { Box::from_raw(private.cast::<SchemaPrivate>()) });
+    }
+    schema.release = None;
+}
+
+unsafe extern "C" fn release_struct_schema(schema: *mut FFI_ArrowSchema) {
+    // SAFETY: the interface calls `release` with the schema it was set on, or a moved copy of it.
+    let Some(schema) = (unsafe { schema.as_mut() }) else {
+        return;
+    };
+    let private = std::mem::replace(&mut schema.private_data, ptr::null_mut());
+    if !private.is_null() {
+        // SAFETY: a non-null `private_data` is the `Box<SchemaPrivate>` `schema_of` leaked, taken
+        // back once: the field was nulled above.
+        let private = unsafe { Box::from_raw(private.cast::<SchemaPrivate>()) };
+        // SAFETY: a struct schema's children are the field schemas `struct_schema` leaked, freed
+        // only here, with the private data that lists them.
+        unsafe { free_children(private.children) };
     }
     schema.release = None;
 }
@@ -334,16 +707,35 @@ unsafe extern "C" fn release_array(array: *mut FFI_ArrowArray) {
     array.release = None;
 }
 
+unsafe extern "C" fn release_struct_array(array: *mut FFI_ArrowArray) {
+    // SAFETY: the interface calls `release` with the array it was set on, or a moved copy of it.
+    let Some(array) = (unsafe { array.as_mut() }) else {
+        return;
+    };
+    let private = std::mem::replace(&mut array.private_data, ptr::null_mut());
+    if !private.is_null() {
+        // SAFETY: a non-null `private_data` is the `Box<ArrayPrivate>` `struct_array` leaked,
+        // taken back once: the field was nulled above.
+        let private = unsafe { Box::from_raw(private.cast::<ArrayPrivate>()) };
+        if let ArrayContent::Struct(children) = private.content {
+            // SAFETY: a struct array's children are the arrays `struct_array` leaked, freed only
+            // here, with the private data that lists them.
+            unsafe { free_children(children) };
+        }
+    }
+    array.release = None;
+}
+
 /// The stream's private data, if it is unreleased.
 ///
 /// # Safety
-/// `stream` is null or a stream `export_stream` made (or a moved copy of one), not used through
+/// `stream` is null or a stream this module exported (or a moved copy of one), not used through
 /// any other reference for `'a`.
 unsafe fn stream_private<'a>(stream: *mut FFI_ArrowArrayStream) -> Option<&'a mut StreamPrivate> {
     // SAFETY: the caller's contract.
     let stream = unsafe { stream.as_mut() }?;
     stream.release?;
-    // SAFETY: an unreleased stream's `private_data` is the `Box<StreamPrivate>` `export_stream`
+    // SAFETY: an unreleased stream's `private_data` is the `Box<StreamPrivate>` `stream_of`
     // leaked, alive until `release_stream`.
     unsafe { stream.private_data.cast::<StreamPrivate>().as_mut() }
 }
@@ -360,11 +752,19 @@ unsafe extern "C" fn stream_get_schema(
         private.last_error = CString::new("get_schema was given no schema to fill").ok();
         return EINVAL;
     }
-    let schema = schema_of(private.data_type, private.name.clone());
-    // SAFETY: `out` is the consumer's non-null schema to fill; it is written whole, without
-    // reading or dropping what it held (the interface leaves it uninitialized).
-    unsafe { out.write(schema) };
-    0
+    match private.source.schema() {
+        Ok(schema) => {
+            private.last_error = None;
+            // SAFETY: `out` is the consumer's non-null schema to fill; it is written whole,
+            // without reading or dropping what it held (the interface leaves it uninitialized).
+            unsafe { out.write(schema) };
+            0
+        }
+        Err(error) => {
+            private.last_error = CString::new(error.message).ok();
+            EINVAL
+        }
+    }
 }
 
 unsafe extern "C" fn stream_get_next(
@@ -379,20 +779,19 @@ unsafe extern "C" fn stream_get_next(
         private.last_error = CString::new("get_next was given no array to fill").ok();
         return EINVAL;
     }
-    let array = match private.chunks.next() {
-        Some(chunk) => match export_array(&chunk) {
-            Ok(array) => array,
-            Err(error) => {
-                private.last_error = CString::new(error.message).ok();
-                return EINVAL;
-            }
-        },
-        None => FFI_ArrowArray::released(),
-    };
-    // SAFETY: `out` is the consumer's non-null array to fill; it is written whole, without reading
-    // or dropping what it held (the interface leaves it uninitialized).
-    unsafe { out.write(array) };
-    0
+    match private.source.next_array() {
+        Ok(array) => {
+            private.last_error = None;
+            // SAFETY: `out` is the consumer's non-null array to fill; it is written whole, without
+            // reading or dropping what it held (the interface leaves it uninitialized).
+            unsafe { out.write(array) };
+            0
+        }
+        Err(error) => {
+            private.last_error = CString::new(error.message).ok();
+            EINVAL
+        }
+    }
 }
 
 unsafe extern "C" fn stream_get_last_error(stream: *mut FFI_ArrowArrayStream) -> *const c_char {
@@ -413,8 +812,8 @@ unsafe extern "C" fn release_stream(stream: *mut FFI_ArrowArrayStream) {
     };
     let private = std::mem::replace(&mut stream.private_data, ptr::null_mut());
     if !private.is_null() {
-        // SAFETY: a non-null `private_data` is the `Box<StreamPrivate>` `export_stream` leaked,
-        // taken back once: the field was nulled above.
+        // SAFETY: a non-null `private_data` is the `Box<StreamPrivate>` `stream_of` leaked, taken
+        // back once: the field was nulled above.
         drop(unsafe { Box::from_raw(private.cast::<StreamPrivate>()) });
     }
     stream.release = None;
@@ -429,8 +828,8 @@ impl FFI_ArrowSchema {
     /// Releases the schema through its `release` callback, as a C consumer would.
     pub fn release(&mut self) {
         if let Some(release) = self.release {
-            // SAFETY: `release` is `release_schema` (the fields are private, so only `schema_of`
-            // set it), called with the schema it was set on.
+            // SAFETY: `release` is `release_schema` or `release_struct_schema` (the fields are
+            // private, so only `schema_of` set it), called with the schema it was set on.
             unsafe { release(self) };
         }
     }
@@ -438,7 +837,7 @@ impl FFI_ArrowSchema {
     /// The format string; `None` once released.
     #[must_use]
     pub fn format(&self) -> Option<&CStr> {
-        // SAFETY: an unreleased schema's `format` is one of `DataType::format`'s static strings.
+        // SAFETY: an unreleased schema's `format` is `+s` or one of `DataType::format`'s, static.
         (!self.is_released()).then(|| unsafe { CStr::from_ptr(self.format) })
     }
 
@@ -448,6 +847,34 @@ impl FFI_ArrowSchema {
         // SAFETY: an unreleased schema's `name` points into its private data's `CString`, freed
         // only by `release`, which takes `&mut self`.
         (!self.is_released()).then(|| unsafe { CStr::from_ptr(self.name) })
+    }
+
+    /// The `ARROW_FLAG_*` bits; `None` once released.
+    #[must_use]
+    pub fn flags(&self) -> Option<i64> {
+        if self.is_released() {
+            None
+        } else {
+            Some(self.flags)
+        }
+    }
+
+    #[must_use]
+    pub fn n_children(&self) -> i64 {
+        self.n_children
+    }
+
+    /// Child `index`'s schema, read through `children`; `None` once released or past
+    /// `n_children`.
+    #[must_use]
+    pub fn child(&self, index: usize) -> Option<&FFI_ArrowSchema> {
+        if self.is_released() || index >= usize::try_from(self.n_children).ok()? {
+            return None;
+        }
+        // SAFETY: an unreleased schema with children has `children` pointing at its private
+        // data's `n_children` child pointers, each a live boxed schema, freed only by `release`,
+        // which takes `&mut self`; `index` is below `n_children`.
+        unsafe { (*self.children.add(index)).as_ref() }
     }
 }
 
@@ -482,8 +909,9 @@ impl FFI_ArrowArray {
     /// Releases the array through its `release` callback, as a C consumer would.
     pub fn release(&mut self) {
         if let Some(release) = self.release {
-            // SAFETY: `release` is `release_array` (the fields are private, so only `export_array`
-            // set it), called with the array it was set on.
+            // SAFETY: `release` is `release_array` or `release_struct_array` (the fields are
+            // private, so only `export_array` and `struct_array` set it), called with the array
+            // it was set on.
             unsafe { release(self) };
         }
     }
@@ -508,12 +936,45 @@ impl FFI_ArrowArray {
         self.n_buffers
     }
 
+    #[must_use]
+    pub fn n_children(&self) -> i64 {
+        self.n_children
+    }
+
     /// The address buffer `index` starts at, as a consumer reads it from `buffers`; `None` once
     /// released or past `n_buffers`.
     #[must_use]
     pub fn buffer(&self, index: usize) -> Option<*const c_void> {
         self.buffers()
             .and_then(|buffers| buffers.get(index).copied())
+    }
+
+    /// The validity bitmap of an unreleased array, read through buffer 0 and `length`; `None`
+    /// when no value is null (buffer 0 is null).
+    #[must_use]
+    pub fn validity(&self) -> Option<&[u8]> {
+        let bitmap = self.buffer(0)?.cast::<u8>();
+        if bitmap.is_null() {
+            return None;
+        }
+        let bytes = usize::try_from(self.length).ok()?.div_ceil(BITMAP_BITS);
+        // SAFETY: `export_array` sets a non-null buffer 0 to its column's validity bitmap, which
+        // `Column::with_validity` checked holds `length.div_ceil(8)` bytes or more, kept alive by
+        // the private data until `release`, which takes `&mut self`.
+        Some(unsafe { std::slice::from_raw_parts(bitmap, bytes) })
+    }
+
+    /// Child `index`'s array, read through `children`; `None` once released or past
+    /// `n_children`.
+    #[must_use]
+    pub fn child(&self, index: usize) -> Option<&FFI_ArrowArray> {
+        if self.is_released() || index >= usize::try_from(self.n_children).ok()? {
+            return None;
+        }
+        // SAFETY: an unreleased array with children has `children` pointing at its private
+        // data's `n_children` child pointers, each a live boxed array, freed only by `release`,
+        // which takes `&mut self`; `index` is below `n_children`.
+        unsafe { (*self.children.add(index)).as_ref() }
     }
 
     /// The values of an unreleased `Int64` array, read through `buffers` and `length`.
@@ -532,8 +993,10 @@ impl FFI_ArrowArray {
     /// and `length`.
     #[must_use]
     pub fn var_values(&self) -> Option<(&[i32], &[u8])> {
-        let private = self.private()?;
-        if !matches!(private.data_type, DataType::Utf8 | DataType::Binary) {
+        if !matches!(
+            self.column()?.data_type(),
+            DataType::Utf8 | DataType::Binary
+        ) {
             return None;
         }
         let count = usize::try_from(self.length).ok()?.checked_add(1)?;
@@ -550,7 +1013,7 @@ impl FFI_ArrowArray {
     }
 
     fn fixed<T>(&self, data_type: DataType) -> Option<&[T]> {
-        if self.private()?.data_type != data_type {
+        if self.column()?.data_type() != data_type {
             return None;
         }
         let length = usize::try_from(self.length).ok()?;
@@ -571,13 +1034,17 @@ impl FFI_ArrowArray {
         Some(unsafe { std::slice::from_raw_parts(self.buffers.cast_const(), count) })
     }
 
-    fn private(&self) -> Option<&ArrayPrivate> {
+    /// The column an unreleased column array was exported from; `None` for a struct array.
+    fn column(&self) -> Option<&Column> {
         if self.is_released() {
             return None;
         }
-        // SAFETY: an unreleased array's `private_data` is the `ArrayPrivate` `export_array` leaked,
-        // freed only by `release`, which takes `&mut self`.
-        unsafe { self.private_data.cast::<ArrayPrivate>().as_ref() }
+        // SAFETY: an unreleased array's `private_data` is the `ArrayPrivate` `export_array` or
+        // `struct_array` leaked, freed only by `release`, which takes `&mut self`.
+        match unsafe { self.private_data.cast::<ArrayPrivate>().as_ref() }?.content {
+            ArrayContent::Column(ref column) => Some(column),
+            ArrayContent::Struct(_) => None,
+        }
     }
 }
 
@@ -601,7 +1068,7 @@ impl FFI_ArrowArrayStream {
         };
         let mut out = std::mem::MaybeUninit::<FFI_ArrowSchema>::uninit();
         // SAFETY: `get_schema` is `stream_get_schema` (the fields are private, so only
-        // `export_stream` set it), called with this unreleased stream and room for one schema.
+        // `stream_of` set it), called with this unreleased stream and room for one schema.
         let code = unsafe { get_schema(self, out.as_mut_ptr()) };
         if code != 0 {
             return Err(self.last_error(code));
@@ -617,8 +1084,8 @@ impl FFI_ArrowArrayStream {
             return Err(released_stream());
         };
         let mut out = std::mem::MaybeUninit::<FFI_ArrowArray>::uninit();
-        // SAFETY: `get_next` is `stream_get_next` (the fields are private, so only
-        // `export_stream` set it), called with this unreleased stream and room for one array.
+        // SAFETY: `get_next` is `stream_get_next` (the fields are private, so only `stream_of`
+        // set it), called with this unreleased stream and room for one array.
         let code = unsafe { get_next(self, out.as_mut_ptr()) };
         if code != 0 {
             return Err(self.last_error(code));
@@ -635,8 +1102,8 @@ impl FFI_ArrowArrayStream {
     /// Releases the stream through its `release` callback, as a C consumer would.
     pub fn release(&mut self) {
         if let Some(release) = self.release {
-            // SAFETY: `release` is `release_stream` (the fields are private, so only
-            // `export_stream` set it), called with the stream it was set on.
+            // SAFETY: `release` is `release_stream` (the fields are private, so only `stream_of`
+            // set it), called with the stream it was set on.
             unsafe { release(self) };
         }
     }
@@ -713,8 +1180,8 @@ mod tests {
         assert_eq!(offset_of!(FFI_ArrowArrayStream, private_data), 32);
     }
 
-    /// Calling `release` through the C callback twice (a consumer releasing a moved copy, then
-    /// the original) frees once and leaves both marked released.
+    /// Calling `release` through the C callback twice on one array frees its column once and leaves
+    /// it marked released; called with null, it does nothing.
     #[test]
     fn release_through_the_callback_is_idempotent() {
         let values: Arc<[i64]> = Arc::from(vec![1i64, 2, 3]);
@@ -730,5 +1197,97 @@ mod tests {
         assert!(array.is_released());
         // SAFETY: the callback accepts null and does nothing.
         unsafe { release(ptr::null_mut()) };
+    }
+
+    /// A consumer moves child 0 of an exported record batch out (copies it and marks the original
+    /// released, as the interface allows), then releases the parent. Expect the parent's release
+    /// to free child 1's column and leave child 0's alive in the moved copy, whose own release
+    /// frees it; the schema's children likewise.
+    #[test]
+    fn a_struct_release_skips_a_child_moved_out_and_frees_the_rest() {
+        let ids: Arc<[i64]> = Arc::from(vec![1i64, 2]);
+        let scores: Arc<[f64]> = Arc::from(vec![0.5, 1.5]);
+        let bitmap: Arc<[u8]> = Arc::from(vec![0b01u8]);
+        let (ids_watch, scores_watch, bitmap_watch) = (
+            Arc::downgrade(&ids),
+            Arc::downgrade(&scores),
+            Arc::downgrade(&bitmap),
+        );
+        let schema: Arc<[FieldSpec]> = Arc::from(vec![
+            FieldSpec::new("id", DataType::Int64, true).unwrap(),
+            FieldSpec::new("score", DataType::Float64, false).unwrap(),
+        ]);
+        let batch = RecordBatch::new(
+            schema,
+            vec![
+                Column::int64(ids).with_validity(bitmap).unwrap(),
+                Column::float64(scores),
+            ],
+        )
+        .unwrap();
+        let (mut schema, mut array) = export_record_batch(&batch).unwrap();
+        drop(batch);
+
+        // SAFETY: child 0 is a live boxed array; the copy takes it over and the original is marked
+        // released, as the interface's moving of a child does.
+        let mut moved = unsafe {
+            let child = *array.children;
+            let copy = ptr::read(child);
+            (*child).release = None;
+            copy
+        };
+        // SAFETY: as above, for the schema's child 0.
+        let mut moved_schema = unsafe {
+            let child = *schema.children;
+            let copy = ptr::read(child);
+            (*child).release = None;
+            copy
+        };
+        array.release();
+        schema.release();
+        assert!(array.is_released() && schema.is_released());
+        assert_eq!(scores_watch.strong_count(), 0, "child 1 was not released");
+        assert_eq!(
+            ids_watch.strong_count(),
+            1,
+            "the moved child lost its column"
+        );
+        assert_eq!(moved.int64_values(), Some(&[1i64, 2][..]));
+        assert_eq!(moved.validity(), Some(&[0b01u8][..]));
+        assert_eq!(moved_schema.name(), Some(c"id"));
+        moved.release();
+        moved_schema.release();
+        assert_eq!(ids_watch.strong_count(), 0);
+        assert_eq!(bitmap_watch.strong_count(), 0);
+    }
+
+    /// A stream callback given no struct to fill fails with `EINVAL` and a last error; the next
+    /// call that succeeds clears it, for `get_schema` and `get_next` alike.
+    #[test]
+    fn a_successful_stream_call_clears_the_last_error() {
+        let field = FieldSpec::new("n", DataType::Int64, false).unwrap();
+        let mut stream = export_stream(field, vec![Column::int64(Arc::from(vec![7i64]))]).unwrap();
+        let (get_schema, get_next, get_last_error) = (
+            stream.get_schema.unwrap(),
+            stream.get_next.unwrap(),
+            stream.get_last_error.unwrap(),
+        );
+        // SAFETY: the callbacks are this stream's, called with it, one at a time; a null `out` is
+        // refused before it is written.
+        unsafe {
+            assert_eq!(get_next(&mut stream, ptr::null_mut()), EINVAL);
+            assert!(!get_last_error(&mut stream).is_null());
+            let mut array = std::mem::MaybeUninit::<FFI_ArrowArray>::uninit();
+            assert_eq!(get_next(&mut stream, array.as_mut_ptr()), 0);
+            assert!(get_last_error(&mut stream).is_null());
+            assert_eq!(array.assume_init().int64_values(), Some(&[7i64][..]));
+
+            assert_eq!(get_schema(&mut stream, ptr::null_mut()), EINVAL);
+            assert!(!get_last_error(&mut stream).is_null());
+            let mut schema = std::mem::MaybeUninit::<FFI_ArrowSchema>::uninit();
+            assert_eq!(get_schema(&mut stream, schema.as_mut_ptr()), 0);
+            assert!(get_last_error(&mut stream).is_null());
+            assert_eq!(schema.assume_init().format(), Some(c"l"));
+        }
     }
 }

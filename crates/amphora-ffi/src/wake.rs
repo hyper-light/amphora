@@ -74,6 +74,11 @@ impl<W: Fn()> WakeBatcher<W> {
         self.armed.store(false, Ordering::SeqCst);
         let mut count = 0usize;
         for (index, word) in self.ready.iter().enumerate() {
+            // Reading first leaves an empty word's cache line shared: only a word with a bit set
+            // is taken for writing.
+            if word.load(Ordering::SeqCst) == 0 {
+                continue;
+            }
             let mut bits = word.swap(0, Ordering::SeqCst);
             while bits != 0 {
                 let low = bits.trailing_zeros();

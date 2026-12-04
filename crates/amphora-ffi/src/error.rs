@@ -76,6 +76,7 @@ pub enum FfiErrorKind {
 pub mod sqlstate {
     pub const CONNECTION_DOES_NOT_EXIST: [u8; 5] = *b"08003";
     pub const CONNECTION_FAILURE: [u8; 5] = *b"08006";
+    pub const TRANSACTION_RESOLUTION_UNKNOWN: [u8; 5] = *b"08007";
     pub const FEATURE_NOT_SUPPORTED: [u8; 5] = *b"0A000";
     pub const DATA_EXCEPTION: [u8; 5] = *b"22000";
     pub const NUMERIC_VALUE_OUT_OF_RANGE: [u8; 5] = *b"22003";
@@ -213,7 +214,11 @@ impl From<Refusal> for FfiError {
             Refusal::Ahead { .. } => (K::Ahead, sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE, None),
             Refusal::Timeout => (K::Timeout, sqlstate::QUERY_CANCELED, None),
             Refusal::Unavailable(_) => (K::Unavailable, sqlstate::CONNECTION_FAILURE, None),
-            Refusal::UnknownOutcome => (K::UnknownOutcome, sqlstate::CONNECTION_FAILURE, None),
+            Refusal::UnknownOutcome => (
+                K::UnknownOutcome,
+                sqlstate::TRANSACTION_RESOLUTION_UNKNOWN,
+                None,
+            ),
             Refusal::NotLeader { .. } => (K::NotLeader, sqlstate::READ_ONLY_SQL_TRANSACTION, None),
             Refusal::Fenced(_) => (K::Fenced, sqlstate::READ_ONLY_SQL_TRANSACTION, None),
             Refusal::Serialization { .. } => {
@@ -280,6 +285,8 @@ impl From<LimboError> for FfiError {
             LimboError::ForeignKeyConstraint(_) => (K::Constraint, sqlstate::FOREIGN_KEY_VIOLATION),
             LimboError::Raise(..) => (K::Raised, sqlstate::RAISE_EXCEPTION),
             LimboError::ExtensionError(_) => (K::Internal, sqlstate::EXTERNAL_ROUTINE_EXCEPTION),
+            // Another holds a lock this needs: PostgreSQL's lock_not_available, which running again
+            // after the holder lets go can pass. A lost race is `SerializationFailure` (40001).
             LimboError::TableLocked | LimboError::Busy | LimboError::LockingError(_) => {
                 (K::Busy, sqlstate::LOCK_NOT_AVAILABLE)
             }
@@ -315,8 +322,8 @@ impl From<LimboError> for FfiError {
     }
 }
 
-/// A completion's failure. Its I/O variants differ by target (`RustixIOError` on Unix,
-/// `UringIOError` with the engine's `io_uring` feature on Linux), so they share the last arm.
+/// A completion's failure. Every variant is named, so a new one fails to compile until it has a
+/// kind; the I/O variants differ by target and engine feature, and their arms carry the same `cfg`.
 fn completion_kind(error: &CompletionError) -> (FfiErrorKind, [u8; 5]) {
     match error {
         CompletionError::Aborted => (FfiErrorKind::Interrupted, sqlstate::QUERY_CANCELED),
@@ -333,7 +340,14 @@ fn completion_kind(error: &CompletionError) -> (FfiErrorKind, [u8; 5]) {
         | CompletionError::PackedRecordCorrupt { .. } => {
             (FfiErrorKind::Corrupt, sqlstate::DATA_CORRUPTED)
         }
-        _ => (FfiErrorKind::Io, sqlstate::IO_ERROR),
+        CompletionError::IOError(..)
+        | CompletionError::ShortWrite
+        | CompletionError::ShortRead { .. }
+        | CompletionError::ShortReadWalFrame { .. } => (FfiErrorKind::Io, sqlstate::IO_ERROR),
+        #[cfg(target_family = "unix")]
+        CompletionError::RustixIOError(_) => (FfiErrorKind::Io, sqlstate::IO_ERROR),
+        #[cfg(all(target_os = "linux", feature = "io_uring"))]
+        CompletionError::UringIOError(_) => (FfiErrorKind::Io, sqlstate::IO_ERROR),
     }
 }
 
@@ -353,12 +367,15 @@ fn constraint_sqlstate(message: &str) -> [u8; 5] {
     }
 }
 
-/// Five characters, each a digit or an upper-case ASCII letter (errcodes.txt's form).
+/// Five characters, each a digit or an upper-case ASCII letter (errcodes.txt's form), of an
+/// error class: classes `00` (success), `01` (warning) and `02` (no data) name no failure.
 fn parse_sqlstate(text: &str) -> Option<[u8; 5]> {
     let code = <[u8; 5]>::try_from(text.as_bytes()).ok()?;
-    if code
-        .iter()
-        .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+    let error_class = !matches!(code, [b'0', b'0' | b'1' | b'2', ..]);
+    if error_class
+        && code
+            .iter()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
     {
         Some(code)
     } else {
@@ -374,11 +391,13 @@ pub fn kind_of_sqlstate(code: [u8; 5]) -> FfiErrorKind {
     use FfiErrorKind as K;
     match &code {
         b"40003" | b"08007" => K::UnknownOutcome,
+        b"40002" => K::Constraint,
         b"55P03" | b"55006" => K::Busy,
         b"25006" => K::ReadOnly,
+        b"25P03" | b"25P04" | b"57P05" => K::Timeout,
         b"72000" => K::SnapshotTooOld,
         b"53100" | b"53400" => K::StorageFull,
-        b"57P01" | b"57P02" | b"57P03" => K::Unavailable,
+        b"57P01" | b"57P02" | b"57P03" | b"57P04" => K::Unavailable,
         b"XX001" | b"XX002" => K::Corrupt,
         b"0A000" => K::Unsupported,
         [b'4', b'0', ..] => K::Serialization,

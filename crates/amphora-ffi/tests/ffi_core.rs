@@ -24,7 +24,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use amphora_api::Refusal;
 use amphora_engine::{BudgetFull, CompletionError, LimboError};
-use amphora_ffi::arrow_c::{Column, DataType, export_array, export_schema, export_stream};
+use amphora_ffi::arrow_c::{
+    Column, DataType, FieldSpec, export_array, export_schema, export_stream,
+};
+use amphora_ffi::error::kind_of_sqlstate;
 use amphora_ffi::handles::{
     Branch, Db, Handle, HandleBudget, HandleKind, HandleTable, Snapshot, Stmt, Txn, View,
 };
@@ -55,6 +58,17 @@ unsafe impl GlobalAlloc for Counting {
         });
         // SAFETY: the caller's contract for `alloc`, passed on.
         unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let _ = COUNTING.try_with(|on| {
+            if on.get() {
+                let _ = COUNT.try_with(|n| n.set(n.get() + 1));
+            }
+        });
+        // SAFETY: the caller's contract for `alloc_zeroed`, passed on (the system's zeroed pages,
+        // which a large refused value is never copied out of).
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -184,17 +198,51 @@ fn s12_1_1_concurrent_use_after_close_and_double_close_are_refused_closed_for_ev
     hammer::<Snapshot>();
 }
 
-/// S12.1.1: an id never issued, the zero id, and an id past the table are refused `Closed`.
+/// S12.1.1: ids of the table's kind that were never issued (the next slot, the last slot an id
+/// can name, generation 0) are refused `Closed`.
 #[test]
 fn s12_1_1_ids_never_issued_are_refused_closed() {
     let table = HandleTable::<Stmt, u8>::new(budget(8, None));
     let issued = table.insert(7, 0).unwrap();
     assert_eq!(table.with(issued, 0, |v| *v).unwrap(), 7);
-    assert_closed(table.with(Handle::<Stmt>::from_raw(0), 0, |_| ()));
-    assert_closed(table.close(Handle::<Stmt>::from_raw(0)));
-    assert_closed(table.with(Handle::<Stmt>::from_raw(issued.id().raw() + 1), 0, |_| ()));
-    assert_closed(table.with(Handle::<Stmt>::from_raw(u64::MAX), 0, |_| ()));
+    let stmt = |raw: u64| Handle::<Stmt>::try_from_raw(raw).unwrap();
+    let tag = u64::from(Stmt::TAG) << 60;
+    assert_closed(table.with(stmt(issued.id().raw() + 1), 0, |_| ()));
+    assert_closed(table.with(stmt(tag | 0x0fff_ffff_ffff_ffff), 0, |_| ()));
+    assert_closed(table.close(stmt(tag | u64::from(issued.id().slot()))));
     assert_eq!(issued.id().generation(), 1, "generation 0 is never issued");
+    assert_eq!(issued.id().kind_tag(), Stmt::TAG);
+}
+
+/// A raw id tagged with another kind (a transaction handle passed as a statement), or with none
+/// (the zero id, a forged all-ones id), is refused `InvalidInput` where it is parsed, before it
+/// reaches a table; the id tagged with the right kind is accepted.
+#[test]
+fn ids_of_another_kind_are_refused_invalid_input_when_parsed() {
+    let transactions = HandleTable::<Txn, u8>::new(budget(2, None));
+    let statements = HandleTable::<Stmt, u8>::new(budget(2, None));
+    let txn = transactions.insert(1, 0).unwrap();
+    let stmt = statements.insert(2, 0).unwrap();
+    for raw in [txn.id().raw(), 0, u64::MAX] {
+        let error = Handle::<Stmt>::try_from_raw(raw).unwrap_err();
+        assert_eq!(error.kind, FfiErrorKind::InvalidInput, "{raw:#x}");
+        assert_eq!(&error.sqlstate, b"22023");
+    }
+    let parsed = Handle::<Stmt>::try_from_raw(stmt.id().raw()).unwrap();
+    assert_eq!(statements.with(parsed, 0, |v| *v).unwrap(), 2);
+    let parsed = Handle::<Txn>::try_from_raw(txn.id().raw()).unwrap();
+    assert_eq!(transactions.with(parsed, 0, |v| *v).unwrap(), 1);
+    let tags = [
+        Db::TAG,
+        Txn::TAG,
+        Stmt::TAG,
+        Branch::TAG,
+        View::TAG,
+        Snapshot::TAG,
+    ];
+    let distinct: std::collections::BTreeSet<u8> = tags.into_iter().collect();
+    assert_eq!(distinct.len(), 6, "every kind has its own tag");
+    assert!(tags.iter().all(|tag| (1..=15).contains(tag)));
 }
 
 /// A full table refuses the next handle `MemoryBudget` (53200) and takes it once one closes.
@@ -308,9 +356,10 @@ fn s12_1_2_arrow_export_is_zero_copy_and_outlives_its_closed_statement_until_rel
     assert!(array.int64_values().is_none());
     assert!(array.buffer(1).is_none());
 
-    let schema = export_schema(DataType::Int64, "id").unwrap();
+    let schema = export_schema(&FieldSpec::new("id", DataType::Int64, false).unwrap());
     assert_eq!(schema.format(), Some(c"l"));
     assert_eq!(schema.name(), Some(c"id"));
+    assert_eq!(schema.flags(), Some(0), "a non-nullable field");
 }
 
 /// S12.1.2 across threads: an array exported on one thread is read and released on another (as a
@@ -348,7 +397,8 @@ fn s12_1_2_utf8_stream_exports_each_chunk_zero_copy_then_ends() {
     let (offsets_watch, data_watch) = (Arc::downgrade(&offsets), Arc::downgrade(&data));
     let first = Column::utf8(offsets, data).unwrap();
     let second = Column::utf8(Arc::from(vec![0]), Arc::from(Vec::new())).unwrap();
-    let mut stream = export_stream(DataType::Utf8, "word", vec![first, second]).unwrap();
+    let field = FieldSpec::new("word", DataType::Utf8, false).unwrap();
+    let mut stream = export_stream(field, vec![first, second]).unwrap();
 
     let schema = stream.schema().unwrap();
     assert_eq!(schema.format(), Some(c"u"));
@@ -411,8 +461,7 @@ fn variable_size_columns_with_bad_offsets_or_text_are_refused() {
     assert!(Column::binary(Arc::from(vec![0, 2]), Arc::from(b"\xff\xfe".to_vec())).is_ok());
     assert!(Column::utf8(Arc::from(vec![1, 3]), data).is_ok());
     let error = export_stream(
-        DataType::Int64,
-        "x",
+        FieldSpec::new("x", DataType::Int64, false).unwrap(),
         vec![Column::float64(Arc::from(vec![1.0]))],
     )
     .unwrap_err();
@@ -421,16 +470,16 @@ fn variable_size_columns_with_bad_offsets_or_text_are_refused() {
 
 /// One row of a prepared point lookup, as the engine would hand it over.
 fn point_row(batch: &mut FfiRowBatch) {
-    for value in [
-        FfiValue::Int64(-42),
-        FfiValue::Float64(2.5),
-        FfiValue::Text("kiln"),
-        FfiValue::Blob(&[0, 255, 7]),
-        FfiValue::Numeric("-12.3400e-2"),
-        FfiValue::Null,
-    ] {
-        batch.push(value).unwrap();
-    }
+    batch
+        .push_row(&[
+            FfiValue::Int64(-42),
+            FfiValue::Float64(2.5),
+            FfiValue::Text("kiln"),
+            FfiValue::Blob(&[0, 255, 7]),
+            FfiValue::Numeric("-12.3400e-2"),
+            FfiValue::Null,
+        ])
+        .unwrap();
 }
 
 fn read_row(batch: &FfiRowBatch, row: usize) -> [FfiValue<'_>; 6] {
@@ -488,20 +537,29 @@ fn row_batch_round_trips_every_kind_and_reuse_allocates_nothing() {
     assert!(fresh > 0, "the counter sees a first fill's allocations");
 }
 
-/// A cell past the batch's budget is refused `MemoryBudget` and leaves the batch as it was;
-/// numeric text that isn't a number is refused `InvalidInput`; a cell outside the rows is refused.
+/// A row past the batch's budget is refused `MemoryBudget` and leaves the batch as it was; a row
+/// of the wrong width and numeric text that isn't a number are refused `InvalidInput`; a cell
+/// outside the rows is refused.
 #[test]
-fn row_batch_refuses_cells_over_budget_bad_numeric_and_out_of_range_reads() {
+fn row_batch_refuses_rows_over_budget_bad_numeric_and_out_of_range_reads() {
     let columns = NonZeroU32::new(2).unwrap();
     let mut batch = FfiRowBatch::new(columns, 20);
-    batch.push(FfiValue::Int64(1)).unwrap();
+    batch
+        .push_row(&[FfiValue::Int64(1), FfiValue::Null])
+        .unwrap();
     let held = batch.held_bytes();
-    assert_eq!(held, 13);
-    let refused = batch.push(FfiValue::Text("too long")).unwrap_err();
+    assert_eq!(held, 18);
+    let refused = batch
+        .push_row(&[FfiValue::Null, FfiValue::Text("x")])
+        .unwrap_err();
     assert_eq!(refused.kind, FfiErrorKind::MemoryBudget);
+    assert_eq!(&refused.sqlstate, b"53200");
     assert_eq!(batch.held_bytes(), held);
-    assert_eq!(batch.tags().len(), 1);
-    batch.push(FfiValue::Null).unwrap();
+    assert_eq!(batch.tags().len(), 2);
+    for width in [&[FfiValue::Null][..], &[FfiValue::Null; 3][..]] {
+        let error = batch.push_row(width).unwrap_err();
+        assert_eq!(error.kind, FfiErrorKind::InvalidInput);
+    }
     assert_eq!(batch.rows(), 1);
 
     let mut numbers = FfiRowBatch::new(NonZeroU32::new(1).unwrap(), 1 << 10);
@@ -514,12 +572,13 @@ fn row_batch_refuses_cells_over_budget_bad_numeric_and_out_of_range_reads() {
         "1E-3",
         "NaN",
         "Infinity",
+        "+Infinity",
         "-Infinity",
     ] {
-        numbers.push(FfiValue::Numeric(good)).unwrap();
+        numbers.push_row(&[FfiValue::Numeric(good)]).unwrap();
     }
     for bad in ["", "-", ".", "1e", "1.2.3", "abc", "1 ", "e5", "--1", "nan"] {
-        let error = numbers.push(FfiValue::Numeric(bad)).unwrap_err();
+        let error = numbers.push_row(&[FfiValue::Numeric(bad)]).unwrap_err();
         assert_eq!(error.kind, FfiErrorKind::InvalidInput, "{bad:?}");
     }
 
@@ -529,6 +588,101 @@ fn row_batch_refuses_cells_over_budget_bad_numeric_and_out_of_range_reads() {
             FfiErrorKind::InvalidInput
         );
     }
+}
+
+/// The three-column batch every mid-row refusal test starts from: one row, 25 bytes held.
+fn one_row_batch(budget_bytes: usize) -> FfiRowBatch {
+    let mut batch = FfiRowBatch::new(NonZeroU32::new(3).unwrap(), budget_bytes);
+    batch
+        .push_row(&[FfiValue::Int64(7), FfiValue::Text("ab"), FfiValue::Null])
+        .unwrap();
+    batch
+}
+
+/// What `one_row_batch` holds, written out by hand: tags, ends and bytes.
+fn assert_holds_only_the_first_row(batch: &FfiRowBatch) {
+    assert_eq!(batch.rows(), 1);
+    assert_eq!(batch.tags(), &[1, 3, 0]);
+    assert_eq!(batch.ends(), &[8, 10, 10]);
+    assert_eq!(batch.values(), b"\x07\0\0\0\0\0\0\0ab");
+    assert_eq!(batch.held_bytes(), 25);
+}
+
+/// The row pushed after a refused one lands in its own row, at columns 0..3.
+fn assert_next_row_lands_whole(batch: &mut FfiRowBatch) {
+    batch
+        .push_row(&[FfiValue::Int64(9), FfiValue::Text("cd"), FfiValue::Null])
+        .unwrap();
+    assert_eq!(batch.rows(), 2);
+    assert_eq!(batch.tags(), &[1, 3, 0, 1, 3, 0]);
+    assert_eq!(batch.ends(), &[8, 10, 10, 18, 20, 20]);
+    assert_eq!(batch.get(1, 0).unwrap(), FfiValue::Int64(9));
+    assert_eq!(batch.get(1, 1).unwrap(), FfiValue::Text("cd"));
+    assert_eq!(batch.get(1, 2).unwrap(), FfiValue::Null);
+    assert_eq!(batch.tags().len(), batch.rows() * 3);
+    assert_eq!(batch.ends().len(), batch.rows() * 3);
+}
+
+/// A row whose second cell is over the budget is refused `MemoryBudget` whole: its first cell,
+/// which fit, is not kept, the batch holds exactly its one row, and the next row lands at its own
+/// columns.
+#[test]
+fn a_row_refused_mid_row_for_memory_budget_keeps_none_of_its_cells() {
+    let mut batch = one_row_batch(50);
+    let long = "x".repeat(100);
+    let error = batch
+        .push_row(&[FfiValue::Int64(8), FfiValue::Text(&long), FfiValue::Null])
+        .unwrap_err();
+    assert_eq!(
+        (error.kind, &error.sqlstate),
+        (FfiErrorKind::MemoryBudget, b"53200")
+    );
+    assert_holds_only_the_first_row(&batch);
+    assert_next_row_lands_whole(&mut batch);
+}
+
+/// A row whose last cell is numeric text that isn't a number is refused `InvalidInput` whole.
+#[test]
+fn a_row_refused_mid_row_for_bad_numeric_keeps_none_of_its_cells() {
+    let mut batch = one_row_batch(1 << 10);
+    let error = batch
+        .push_row(&[
+            FfiValue::Int64(8),
+            FfiValue::Text("ok"),
+            FfiValue::Numeric("12abc"),
+        ])
+        .unwrap_err();
+    assert_eq!(
+        (error.kind, &error.sqlstate),
+        (FfiErrorKind::InvalidInput, b"22023")
+    );
+    assert_holds_only_the_first_row(&batch);
+    assert_next_row_lands_whole(&mut batch);
+}
+
+/// A row whose last cell would end past the 4 GiB its 32-bit ends address is refused `TooLarge`
+/// whole, naming the end it would have reached (10 + 2 * 2^31 bytes); its 2 GiB cells are never
+/// copied. The cells borrow one zeroed allocation the system maps lazily.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn a_row_refused_mid_row_for_32_bit_ends_keeps_none_of_its_cells() {
+    let mut batch = one_row_batch(usize::MAX);
+    let big = vec![0u8; 1 << 31];
+    let error = batch
+        .push_row(&[FfiValue::Blob(&big), FfiValue::Blob(&big), FfiValue::Null])
+        .unwrap_err();
+    assert_eq!(
+        (error.kind, &error.sqlstate),
+        (FfiErrorKind::TooLarge, b"54000")
+    );
+    let attempted = 10u64 + 2 * (1u64 << 31);
+    assert!(
+        error.message.contains(&attempted.to_string()),
+        "{}",
+        error.message
+    );
+    assert_holds_only_the_first_row(&batch);
+    assert_next_row_lands_whole(&mut batch);
 }
 
 /// The wake batcher: 10,000 completions from 8 threads before the runtime drains wake it exactly
@@ -572,39 +726,77 @@ fn ten_thousand_completions_before_a_drain_wake_the_runtime_once_and_drain_toget
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
 }
 
-/// Completions racing drains never strand an id: whatever a drain misses wakes the runtime again,
-/// so after the producers finish, draining once more after the last wake leaves every id taken
-/// exactly once.
+/// What the runtime's loop waits on: set by the wake callback, cleared by the loop before it
+/// drains.
+struct Woken {
+    flag: std::sync::Mutex<bool>,
+    ring: std::sync::Condvar,
+}
+
+/// Completions racing drains never strand an id. Four producers complete the even ids; the
+/// runtime's loop drains only after a wake, and for each even id it takes completes the odd id
+/// beside it from inside the drain, a completion landing in a word the drain has already
+/// scanned. Expect every id taken exactly once by drains the wake callback alone set off, with no
+/// drain after the loop ends: a drain that disarms after its scan instead of before strands the
+/// last odd ids, no wake comes, and the loop's wait, bounded only to turn a hang into a failure,
+/// fails the test.
 #[test]
 fn completions_racing_drains_are_each_drained_exactly_once() {
     const IDS: u32 = 4_096;
+    const HANG: std::time::Duration = std::time::Duration::from_secs(60);
+    let woken = Woken {
+        flag: std::sync::Mutex::new(false),
+        ring: std::sync::Condvar::new(),
+    };
     let wakes = AtomicUsize::new(0);
     let batcher = WakeBatcher::new(NonZeroU32::new(IDS).unwrap(), || {
         wakes.fetch_add(1, Ordering::SeqCst);
+        *woken.flag.lock().unwrap() = true;
+        woken.ring.notify_one();
     })
     .unwrap();
     let taken: Vec<AtomicUsize> = (0..IDS).map(|_| AtomicUsize::new(0)).collect();
-    std::thread::scope(|scope| {
+    let runtime = std::thread::scope(|scope| {
         for thread in 0..4u32 {
             let batcher = &batcher;
             scope.spawn(move || {
-                for id in (thread..IDS).step_by(4) {
+                for id in (thread * 2..IDS).step_by(8) {
                     batcher.complete(id).unwrap();
                 }
             });
         }
-        let (batcher, taken) = (&batcher, &taken);
-        scope.spawn(move || {
-            for _ in 0..64 {
-                batcher.drain(|id| {
-                    taken[id as usize].fetch_add(1, Ordering::SeqCst);
-                });
-            }
-        });
+        let (batcher, taken, woken) = (&batcher, &taken, &woken);
+        scope
+            .spawn(move || {
+                let mut drained = 0usize;
+                while drained < IDS as usize {
+                    let flag = woken.flag.lock().unwrap();
+                    let (mut flag, waited) = woken
+                        .ring
+                        .wait_timeout_while(flag, HANG, |woken| !*woken)
+                        .unwrap();
+                    if waited.timed_out() {
+                        return Err(drained);
+                    }
+                    *flag = false;
+                    drop(flag);
+                    drained += batcher.drain(|id| {
+                        taken[id as usize].fetch_add(1, Ordering::SeqCst);
+                        if id % 2 == 0 {
+                            batcher.complete(id + 1).unwrap();
+                        }
+                    });
+                }
+                Ok(drained)
+            })
+            .join()
+            .unwrap()
     });
-    batcher.drain(|id| {
-        taken[id as usize].fetch_add(1, Ordering::SeqCst);
-    });
+    assert_eq!(
+        runtime,
+        Ok(IDS as usize),
+        "ids were stranded without a wake"
+    );
     assert!(taken.iter().all(|n| n.load(Ordering::SeqCst) == 1));
     assert!(wakes.load(Ordering::SeqCst) >= 1);
 }
@@ -623,7 +815,7 @@ fn refusal_row(refusal: &Refusal) -> (FfiErrorKind, &'static [u8; 5]) {
         Refusal::Ahead { .. } => (K::Ahead, b"55000"),
         Refusal::Timeout => (K::Timeout, b"57014"),
         Refusal::Unavailable(_) => (K::Unavailable, b"08006"),
-        Refusal::UnknownOutcome => (K::UnknownOutcome, b"08006"),
+        Refusal::UnknownOutcome => (K::UnknownOutcome, b"08007"),
         Refusal::NotLeader { .. } => (K::NotLeader, b"25006"),
         Refusal::Fenced(_) => (K::Fenced, b"25006"),
         Refusal::Serialization { .. } => (K::Serialization, b"40001"),
@@ -695,6 +887,7 @@ fn s(text: &str) -> String {
 
 #[test]
 fn s12_1_3_every_refusal_maps_to_its_kind_and_sqlstate() {
+    use FfiErrorKind as K;
     let refusals = vec![
         Refusal::Conflict {
             family: s("jobs"),
@@ -735,6 +928,9 @@ fn s12_1_3_every_refusal_maps_to_its_kind_and_sqlstate() {
         assert_eq!((error.kind, &error.sqlstate), (kind, code), "{text}");
         assert_eq!(error.message, text);
         assert_eq!(error.conflict_key.is_some(), conflict);
+        if kind == K::UnknownOutcome {
+            assert_eq!(kind_of_sqlstate(error.sqlstate), K::UnknownOutcome);
+        }
     }
     let conflict = FfiError::from(Refusal::Conflict {
         family: s("jobs"),
@@ -934,6 +1130,12 @@ fn s12_1_3_constraint_completion_and_postgres_sqlstates_are_exact() {
         ("42P01", K::InvalidStatement),
         ("0A000", K::Unsupported),
         ("08007", K::UnknownOutcome),
+        ("08006", K::Unavailable),
+        ("40002", K::Constraint),
+        ("57P04", K::Unavailable),
+        ("57P05", K::Timeout),
+        ("25P03", K::Timeout),
+        ("25P04", K::Timeout),
         ("40003", K::UnknownOutcome),
         ("XX001", K::Corrupt),
         ("XX000", K::Internal),
@@ -950,7 +1152,17 @@ fn s12_1_3_constraint_completion_and_postgres_sqlstates_are_exact() {
             (kind, *<&[u8; 5]>::try_from(sqlstate.as_bytes()).unwrap())
         );
     }
-    for malformed in ["", "4000", "400011", "40o01", "4000\u{e9}"] {
+    for malformed in [
+        "",
+        "4000",
+        "400011",
+        "40o01",
+        "4000\u{e9}",
+        "00000",
+        "01000",
+        "01P01",
+        "02000",
+    ] {
         let error = LimboError::Postgres {
             sqlstate: malformed,
             message: s("m"),

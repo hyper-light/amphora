@@ -50,7 +50,7 @@ pub enum FfiValue<'a> {
     Text(&'a str),
     Blob(&'a [u8]),
     /// Decimal text: an optional sign, digits with an optional point, an optional exponent; or
-    /// `NaN`, `Infinity`, `-Infinity`.
+    /// `NaN`, `Infinity`, `+Infinity`, `-Infinity`.
     Numeric(&'a str),
 }
 
@@ -79,6 +79,8 @@ pub struct FfiRowBatch {
 
 const END_BYTES: usize = std::mem::size_of::<u32>();
 const WORD_BYTES: usize = std::mem::size_of::<u64>();
+/// What a cell costs besides its value's bytes: its tag and its end.
+const CELL_BYTES: usize = std::mem::size_of::<u8>() + END_BYTES;
 
 impl FfiRowBatch {
     #[must_use]
@@ -100,36 +102,29 @@ impl FfiRowBatch {
         self.values.clear();
     }
 
-    /// Appends the next cell. Refused [`crate::FfiErrorKind::MemoryBudget`] past the batch's
-    /// budget, [`crate::FfiErrorKind::TooLarge`] past the 4 GiB its 32-bit ends address, and
-    /// [`crate::FfiErrorKind::InvalidInput`] for numeric text that isn't a number; a refused cell
-    /// leaves the batch as it was.
-    pub fn push(&mut self, value: FfiValue<'_>) -> Result<(), FfiError> {
-        let word: [u8; WORD_BYTES];
-        let payload: &[u8] = match value {
-            FfiValue::Null => &[],
-            FfiValue::Int64(v) => {
-                word = v.to_le_bytes();
-                &word
-            }
-            FfiValue::Float64(v) => {
-                word = v.to_bits().to_le_bytes();
-                &word
-            }
-            FfiValue::Text(text) => text.as_bytes(),
-            FfiValue::Blob(bytes) => bytes,
-            FfiValue::Numeric(text) => {
-                if !is_numeric_text(text) {
-                    return Err(FfiError::invalid("numeric", "not decimal text"));
-                }
-                text.as_bytes()
-            }
-        };
-        let cell_bytes = payload
-            .len()
-            .checked_add(1)
-            .and_then(|n| n.checked_add(END_BYTES));
-        let held = cell_bytes.and_then(|n| n.checked_add(self.held_bytes()));
+    /// Appends one row, whole or not at all: a refused row leaves the batch as it was. Refused
+    /// [`crate::FfiErrorKind::InvalidInput`] for a row that isn't `columns` cells or numeric text
+    /// that isn't a number, [`crate::FfiErrorKind::MemoryBudget`] past the batch's budget, and
+    /// [`crate::FfiErrorKind::TooLarge`] past the 4 GiB its 32-bit ends address.
+    pub fn push_row(&mut self, row: &[FfiValue<'_>]) -> Result<(), FfiError> {
+        let width = usize::try_from(self.columns.get())
+            .map_err(|_| FfiError::internal("column count is over the address space"))?;
+        if row.len() != width {
+            return Err(FfiError::invalid(
+                "row",
+                "its cell count is not the batch's column count",
+            ));
+        }
+        let mut payload = 0usize;
+        for value in row {
+            payload = payload.checked_add(payload_len(value)?).ok_or_else(|| {
+                FfiError::too_large("a row's values", u64::MAX, u64::from(u32::MAX))
+            })?;
+        }
+        let held = width
+            .checked_mul(CELL_BYTES)
+            .and_then(|overhead| overhead.checked_add(payload))
+            .and_then(|row_bytes| row_bytes.checked_add(self.held_bytes()));
         match held {
             Some(held) if held <= self.budget_bytes => {}
             _ => {
@@ -139,32 +134,60 @@ impl FfiRowBatch {
                 ));
             }
         }
-        let end = self
-            .values
-            .len()
-            .checked_add(payload.len())
-            .and_then(|end| u32::try_from(end).ok())
-            .ok_or_else(|| {
-                FfiError::too_large(
-                    "the row batch's values",
-                    u64::try_from(self.values.len()).unwrap_or(u64::MAX),
-                    u64::from(u32::MAX),
-                )
-            })?;
+        let attempted = self.values.len().saturating_add(payload);
+        if u32::try_from(attempted).is_err() {
+            return Err(FfiError::too_large(
+                "the row batch's values",
+                u64::try_from(attempted).unwrap_or(u64::MAX),
+                u64::from(u32::MAX),
+            ));
+        }
         let out_of_memory = |_| {
             FfiError::memory_budget(
                 "the row batch",
                 u64::try_from(self.budget_bytes).unwrap_or(u64::MAX),
             )
         };
-        self.tags.try_reserve(1).map_err(out_of_memory)?;
-        self.ends.try_reserve(1).map_err(out_of_memory)?;
-        self.values
-            .try_reserve(payload.len())
-            .map_err(out_of_memory)?;
+        self.tags.try_reserve(width).map_err(out_of_memory)?;
+        self.ends.try_reserve(width).map_err(out_of_memory)?;
+        self.values.try_reserve(payload).map_err(out_of_memory)?;
+        let before = (self.tags.len(), self.ends.len(), self.values.len());
+        for value in row {
+            if let Err(error) = self.append(value) {
+                self.tags.truncate(before.0);
+                self.ends.truncate(before.1);
+                self.values.truncate(before.2);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends one cell into room `push_row` reserved and bounds it checked.
+    fn append(&mut self, value: &FfiValue<'_>) -> Result<(), FfiError> {
+        let word: [u8; WORD_BYTES];
+        let bytes: &[u8] = match *value {
+            FfiValue::Null => &[],
+            FfiValue::Int64(v) => {
+                word = v.to_le_bytes();
+                &word
+            }
+            FfiValue::Float64(v) => {
+                word = v.to_bits().to_le_bytes();
+                &word
+            }
+            FfiValue::Text(text) | FfiValue::Numeric(text) => text.as_bytes(),
+            FfiValue::Blob(bytes) => bytes,
+        };
+        let end = self
+            .values
+            .len()
+            .checked_add(bytes.len())
+            .and_then(|end| u32::try_from(end).ok())
+            .ok_or_else(|| FfiError::internal("a row outgrew the 32-bit ends checked before it"))?;
         self.tags.push(value.tag() as u8);
         self.ends.push(end);
-        self.values.extend_from_slice(payload);
+        self.values.extend_from_slice(bytes);
         Ok(())
     }
 
@@ -173,7 +196,7 @@ impl FfiRowBatch {
         self.columns
     }
 
-    /// Complete rows held; cells past the last complete row aren't counted.
+    /// Rows held.
     #[must_use]
     pub fn rows(&self) -> usize {
         usize::try_from(self.columns.get())
@@ -252,6 +275,19 @@ impl FfiRowBatch {
             ValueTag::Numeric => FfiValue::Numeric(text()?),
         })
     }
+}
+
+/// The bytes `value` takes in `values`; refused [`crate::FfiErrorKind::InvalidInput`] for numeric
+/// text that isn't a number.
+fn payload_len(value: &FfiValue<'_>) -> Result<usize, FfiError> {
+    Ok(match value {
+        FfiValue::Null => 0,
+        FfiValue::Int64(_) | FfiValue::Float64(_) => WORD_BYTES,
+        FfiValue::Text(text) => text.len(),
+        FfiValue::Blob(bytes) => bytes.len(),
+        FfiValue::Numeric(text) if is_numeric_text(text) => text.len(),
+        FfiValue::Numeric(_) => return Err(FfiError::invalid("numeric", "not decimal text")),
+    })
 }
 
 /// Whether `text` is decimal text: `[+-]? (digits [. digits?] | . digits) ([eE] [+-]? digits)?`,
