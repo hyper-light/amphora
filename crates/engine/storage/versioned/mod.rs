@@ -53,6 +53,7 @@ pub mod redo;
 pub mod resolver;
 pub mod row_locks;
 pub mod seqlock_pool;
+pub mod sieve_page;
 #[cfg(test)]
 mod sql;
 pub mod ssi_raw;
