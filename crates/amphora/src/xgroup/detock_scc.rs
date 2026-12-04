@@ -764,9 +764,10 @@ fn keys_digest(keys: &[Key]) -> u64 {
 }
 
 /// One log's last pieces taken, at most `limit` of them, oldest first. Filled only as the log's
-/// own batches are taken, in its order, so what it holds when batch `seq` is checked follows from
-/// the log's batches before `seq` alone: every replica holds the same, whatever it interleaved
-/// with other logs and whenever it ran what was ready.
+/// own batches are taken, in its order, so for any prefix whose repeats fall within `pending_txns`
+/// what it holds when batch `seq` is checked follows from the log's batches before `seq` alone:
+/// every replica holds the same, whatever it interleaved with other logs and whenever it ran what
+/// was ready.
 #[derive(Debug, Default)]
 struct PerLogSeen {
     pieces: BTreeMap<u64, SeenPiece>,
@@ -834,6 +835,8 @@ pub struct DetockReplica {
     edges: Vec<(u32, u32)>,
     tainted: Vec<bool>,
     runnable: Vec<u64>,
+    /// Scratch for pieces accepted during one [`Self::take`], bounded by [`ReplicaLimits::pending_txns`].
+    batch_seen: Vec<(u64, SeenPiece)>,
 }
 
 impl DetockReplica {
@@ -867,6 +870,7 @@ impl DetockReplica {
             edges: Vec::new(),
             tainted: Vec::new(),
             runnable: Vec::new(),
+            batch_seen: Vec::new(),
         })
     }
 
@@ -1031,6 +1035,7 @@ impl DetockReplica {
             seen_by_log,
             last_writer,
             counts,
+            batch_seen,
             ..
         } = self;
         let (Some(seen), Some(slot)) = (seen_by_log.get_mut(log.at()), next_seq.get_mut(log.at()))
@@ -1040,9 +1045,11 @@ impl DetockReplica {
                 regions: *regions,
             });
         };
+        let pre_seen: &PerLogSeen = seen;
+        batch_seen.clear();
         for piece in batch.pieces {
             let id = piece.txn.id;
-            if seen.get(id).is_some()
+            if pre_seen.get(id).is_some()
                 || pending
                     .get(&id)
                     .is_some_and(|known| known.arrived.contains(log))
@@ -1059,7 +1066,7 @@ impl DetockReplica {
                     preds.push(prev);
                 }
             }
-            seen.record(limits.pending_txns, id, SeenPiece::of(&piece));
+            batch_seen.push((id, SeenPiece::of(&piece)));
             let entry = pending.entry(id).or_insert_with(|| PendingTxn {
                 meta: piece.txn,
                 arrived: RegionSet::default(),
@@ -1073,6 +1080,9 @@ impl DetockReplica {
             let end = entry.keys.len();
             entry.log_key_spans.push((log, start, end));
             entry.preds.extend(preds);
+        }
+        for (id, seen_piece) in batch_seen.drain(..) {
+            seen.record(limits.pending_txns, id, seen_piece);
         }
         *slot = slot.saturating_add(1);
         Ok(())

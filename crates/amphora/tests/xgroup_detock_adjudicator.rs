@@ -736,6 +736,258 @@ fn executed_repeat_with_different_keys_returns_duplicate_piece() {
     assert_eq!(replica.counts().executed, 2);
 }
 
+/// AC-T1.11.3 (w4-detock P2): with `RegionalLog` limit 2 and replica `pending_txns` 3, execute
+/// multi-home `t1(ts=10)`, leave multi-home `t2(ts=11)` and `t3(ts=12)` pending on log `b`, then
+/// deliver a batch `[t4(ts=5), repeat t1(ts=10)]` on log `a`. Expect `t4` not to evict `t1` from
+/// `seen_by_log[a]` mid-batch: `pending` stays `<= 3`, `t1` is skipped as a duplicate, and log
+/// `b`'s completing batch applies without `Full` deadlock so `pending` drains to `0`.
+#[test]
+fn mid_batch_seen_eviction_never_overflows_pending_or_deadlocks() {
+    let (a, b) = (region(0), region(1));
+    let homes = RegionSet::of(&[a, b]);
+    let multi = |id, ts| TxnMeta {
+        id,
+        origin: a,
+        opportunistic_ts: ts,
+        homes,
+    };
+    let t1 = multi(1, 10);
+    let t2 = multi(2, 11);
+    let t3 = multi(3, 12);
+    let t4 = multi(4, 5);
+
+    let mut log_a = RegionalLog::new(a, 2);
+    let mut log_b = RegionalLog::new(b, 4);
+    let limits = ReplicaLimits {
+        pending_txns: 3,
+        held_batches: 4,
+    };
+    let mut replica = DetockReplica::new(2, limits).unwrap();
+    let mut out = Vec::new();
+    let mut ran_ids = Vec::new();
+
+    log_a.receive(piece(t1, 101)).unwrap();
+    log_b.receive(piece(t1, 201)).unwrap();
+    assert_eq!(replica.deliver(log_a.close(10)), Ok(Delivery::Applied));
+    assert_eq!(replica.deliver(log_b.close(10)), Ok(Delivery::Applied));
+    replica.run_ready(&mut out).unwrap();
+    ran_ids.extend(ran(&out));
+    assert_eq!(ran_ids, vec![1]);
+    assert_eq!(replica.pending(), 0);
+
+    for (txn, ka, kb, ts) in [(t2, 102, 202, 11), (t3, 103, 203, 12)] {
+        log_a.receive(piece(txn, ka)).unwrap();
+        log_b.receive(piece(txn, kb)).unwrap();
+        assert_eq!(replica.deliver(log_a.close(ts)), Ok(Delivery::Applied));
+        replica.run_ready(&mut out).unwrap();
+        assert!(out.is_empty());
+    }
+    assert_eq!(replica.pending(), 2);
+
+    assert_eq!(log_a.receive(piece(t4, 104)), Ok(()));
+    assert_eq!(log_a.receive(piece(t1, 101)), Ok(()));
+    let a3 = log_a.close(13);
+    assert_eq!(
+        a3.pieces,
+        vec![piece(t4, 104), piece(t1, 101)],
+        "non-vacuous: late t4 precedes repeat t1 in the same batch"
+    );
+    log_b.receive(piece(t4, 204)).unwrap();
+    let b1 = log_b.close(13);
+
+    assert_eq!(replica.deliver(a3), Ok(Delivery::Applied));
+    assert!(
+        replica.pending() <= limits.pending_txns,
+        "pending {} exceeded limit {}",
+        replica.pending(),
+        limits.pending_txns
+    );
+    assert_eq!(replica.pending(), 3);
+    assert_eq!(replica.counts().duplicates_ignored, 1);
+
+    assert_eq!(
+        replica.deliver(b1),
+        Ok(Delivery::Applied),
+        "completing batch must apply without Full deadlock"
+    );
+    replica.run_ready(&mut out).unwrap();
+    ran_ids.extend(ran(&out));
+    ran_ids.sort_unstable();
+    assert_eq!(ran_ids, vec![1, 2, 3, 4], "each txn runs exactly once");
+    assert_eq!(replica.counts().executed, 4);
+    assert_eq!(replica.pending(), 0);
+}
+
+/// AC-T1.11.3 (w4-detock P2): with `RegionalLog` limit 2 and replica `pending_txns` 3, execute
+/// single-home `t1(ts=10)`, `t2(ts=11)`, `t3(ts=12)`, then deliver `[t4(ts=5), repeat t1(ts=10)]`
+/// (followed by `[t5(ts=4), repeat t2(ts=11)]` to check reusable scratch clearing). Expect `t1`
+/// and `t2` each executed once, `duplicates_ignored == 1` after the first repeat batch and `2`
+/// after the second, and `pending == 0`.
+#[test]
+fn mid_batch_seen_eviction_never_double_executes_single_home_txn() {
+    let a = region(0);
+    let t1 = single_home(1, 10, a);
+    let t2 = single_home(2, 11, a);
+    let t3 = single_home(3, 12, a);
+    let t4 = single_home(4, 5, a);
+    let t5 = single_home(5, 4, a);
+
+    let mut log_a = RegionalLog::new(a, 2);
+    let limits = ReplicaLimits {
+        pending_txns: 3,
+        held_batches: 4,
+    };
+    let mut replica = DetockReplica::new(1, limits).unwrap();
+    let mut out = Vec::new();
+    let mut ran_ids = Vec::new();
+
+    for (txn, key, ts) in [(t1, 101, 10), (t2, 102, 11), (t3, 103, 12)] {
+        log_a.receive(piece(txn, key)).unwrap();
+        assert_eq!(replica.deliver(log_a.close(ts)), Ok(Delivery::Applied));
+        replica.run_ready(&mut out).unwrap();
+        ran_ids.extend(ran(&out));
+    }
+    assert_eq!(ran_ids, vec![1, 2, 3]);
+    assert_eq!(replica.pending(), 0);
+
+    assert_eq!(log_a.receive(piece(t4, 104)), Ok(()));
+    assert_eq!(log_a.receive(piece(t1, 101)), Ok(()));
+    let b3 = log_a.close(13);
+    assert_eq!(
+        b3.pieces,
+        vec![piece(t4, 104), piece(t1, 101)],
+        "non-vacuous: late t4 precedes repeat t1 in batch 3"
+    );
+    assert_eq!(replica.deliver(b3), Ok(Delivery::Applied));
+    assert_eq!(replica.counts().duplicates_ignored, 1);
+    assert_eq!(replica.pending(), 1);
+    replica.run_ready(&mut out).unwrap();
+    assert_eq!(ran(&out), vec![4], "repeat t1 must not execute twice");
+    ran_ids.extend(ran(&out));
+    assert_eq!(ran_ids.iter().filter(|&&id| id == 1).count(), 1);
+    assert_eq!(replica.counts().executed, 4);
+    assert_eq!(replica.pending(), 0);
+
+    assert_eq!(log_a.receive(piece(t5, 105)), Ok(()));
+    assert_eq!(log_a.receive(piece(t2, 102)), Ok(()));
+    let b4 = log_a.close(14);
+    assert_eq!(
+        b4.pieces,
+        vec![piece(t5, 105), piece(t2, 102)],
+        "non-vacuous: late t5 precedes repeat t2 in batch 4"
+    );
+    assert_eq!(replica.deliver(b4), Ok(Delivery::Applied));
+    assert_eq!(replica.counts().duplicates_ignored, 2);
+    assert_eq!(replica.pending(), 1);
+    replica.run_ready(&mut out).unwrap();
+    assert_eq!(ran(&out), vec![5], "repeat t2 must not execute twice");
+    ran_ids.extend(ran(&out));
+    assert_eq!(ran_ids, vec![1, 2, 3, 4, 5]);
+    assert_eq!(replica.counts().executed, 5);
+    assert_eq!(replica.pending(), 0);
+}
+
+/// AC-T1.11.3 (w4-detock P2): two replicas `R1` and `R2` (`pending_txns == 3`) receive the same
+/// logs in different interleavings: on `R1`, multi-home `t1(ts=10)` already ran before log `a`'s
+/// `[t4(ts=5), repeat t1(ts=10)]` batch arrives, while on `R2`, `t1` is still pending on log `b`
+/// when that batch arrives. Expect both replicas to produce identical final key state, counts,
+/// and executed sets with `pending == 0`.
+#[test]
+fn mid_batch_seen_eviction_keeps_multi_home_replicas_identical() {
+    let (a, b) = (region(0), region(1));
+    let homes = RegionSet::of(&[a, b]);
+    let t1 = TxnMeta {
+        id: 1,
+        origin: a,
+        opportunistic_ts: 10,
+        homes,
+    };
+    let t2 = single_home(2, 11, a);
+    let t3 = single_home(3, 12, a);
+    let t4 = TxnMeta {
+        id: 4,
+        origin: a,
+        opportunistic_ts: 5,
+        homes,
+    };
+    let t5 = single_home(5, 14, a);
+
+    let mut log_a = RegionalLog::new(a, 2);
+    let mut log_b = RegionalLog::new(b, 4);
+
+    log_a.receive(piece(t1, 1)).unwrap();
+    let a0 = log_a.close(10);
+    log_a.receive(piece(t2, 20)).unwrap();
+    let a1 = log_a.close(11);
+    log_a.receive(piece(t3, 30)).unwrap();
+    let a2 = log_a.close(12);
+    assert_eq!(log_a.receive(piece(t4, 1)), Ok(()));
+    assert_eq!(log_a.receive(piece(t1, 1)), Ok(()));
+    let a3 = log_a.close(13);
+    assert_eq!(
+        a3.pieces,
+        vec![piece(t4, 1), piece(t1, 1)],
+        "non-vacuous: late t4 precedes repeat t1 in a3"
+    );
+    log_a.receive(piece(t5, 1)).unwrap();
+    let a4 = log_a.close(14);
+
+    log_b.receive(piece(t1, 2)).unwrap();
+    let b0 = log_b.close(10);
+    log_b.receive(piece(t4, 2)).unwrap();
+    let b1 = log_b.close(10);
+
+    let limits = ReplicaLimits {
+        pending_txns: 3,
+        held_batches: 4,
+    };
+    let run_order = |batches: [LogBatch; 7]| {
+        let mut replica = DetockReplica::new(2, limits).unwrap();
+        let mut state = BTreeMap::new();
+        let mut ready = Vec::new();
+        let mut ran_ids = Vec::new();
+        for batch in batches {
+            assert_eq!(replica.deliver(batch), Ok(Delivery::Applied));
+            assert!(replica.pending() <= limits.pending_txns);
+            replica.run_ready(&mut ready).unwrap();
+            apply(&mut state, &ready);
+            ran_ids.extend(ran(&ready));
+        }
+        (replica, state, ran_ids)
+    };
+
+    let (r1, state1, mut ran1) = run_order([
+        a0.clone(),
+        b0.clone(),
+        a1.clone(),
+        a2.clone(),
+        a3.clone(),
+        b1.clone(),
+        a4.clone(),
+    ]);
+    let (r2, state2, mut ran2) = run_order([a0, a1, a2, a3, b0, b1, a4]);
+
+    let expected = BTreeMap::from([
+        (1, fold(fold(fold(0, 1), 4), 5)),
+        (2, fold(fold(0, 1), 4)),
+        (20, fold(0, 2)),
+        (30, fold(0, 3)),
+    ]);
+
+    assert_eq!(r1.pending(), 0, "R1 must drain all pending txns");
+    assert_eq!(r2.pending(), 0, "R2 must drain all pending txns");
+    assert_eq!(state1, expected, "R1 final state matches oracle");
+    assert_eq!(state2, expected, "R2 final state matches oracle");
+    assert_eq!(state1, state2, "R1 and R2 final states must be identical");
+    assert_eq!(r1.counts(), r2.counts());
+    assert_eq!(r1.counts().executed, 5);
+    assert_eq!(r1.counts().duplicates_ignored, 1);
+    ran1.sort_unstable();
+    ran2.sort_unstable();
+    assert_eq!(ran1, vec![1, 2, 3, 4, 5]);
+    assert_eq!(ran2, vec![1, 2, 3, 4, 5]);
+}
+
 #[test]
 fn rfc6298_owd_matches_hand_worked_samples_and_single_home_needs_no_lookahead() {
     let (us, eu, ap) = (region(0), region(1), region(2));
