@@ -37,24 +37,34 @@
 
 pub mod audit;
 pub mod backup;
+#[cfg(feature = "server")]
+pub mod daemon;
 pub mod database;
 pub mod db;
 mod descriptors;
 pub mod groups;
+#[cfg(feature = "server")]
+pub mod lifecycle;
 pub mod memory;
 pub mod meter;
+#[cfg(feature = "server")]
+pub mod metrics_http;
 pub mod postgres;
 pub mod regions;
 pub mod replication;
 pub mod reshard;
 pub mod search;
+#[cfg(feature = "server")]
 pub mod serve;
 pub mod sql;
 pub mod store;
 pub mod transport;
 pub mod xgroup;
 
+pub use crate::database::replicated::OutgoingBound;
+
 /// What `amphora` prints for its arguments, where, and the exit status.
+#[cfg(feature = "cli")]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reply {
     pub text: String,
@@ -62,8 +72,19 @@ pub struct Reply {
     pub status: u8,
 }
 
-pub const USAGE: &str = "usage: amphora [--version | --help]\n";
+#[cfg(feature = "cli")]
+pub const USAGE: &str = "usage: amphora [--version | --help]
+       amphora start [--data DIR] [--pg ADDR] [--listen ADDR] [--local PATH] [--metrics ADDR] [--peers ID@HOST:PORT,...]
+       amphora sql [TARGET] [--dialect sqlite|postgres] [QUERY]
+       amphora bench [--data DIR] [--rows N]
+       amphora status TARGET
+       amphora backup DB ARCHIVE_DIR
+       amphora restore ARCHIVE_DIR DEST_DB [--at-second S]
+       amphora serve|health|ask|member|drill ...
+       amphora postgres --listen ADDR --roles FILE --database FILE [--cert PEM --key PEM] [--max-connections N]
+";
 
+#[cfg(feature = "cli")]
 const HELP: &str =
     "amphora: Amphora, the database kiln keeps every record in: KilnDB made a product.\n";
 
@@ -76,6 +97,7 @@ pub fn version_line() -> String {
 }
 
 /// The reply to the binary's arguments; `None` stands for an argument that isn't Unicode.
+#[cfg(feature = "cli")]
 #[must_use]
 pub fn reply(args: &[Option<String>]) -> Reply {
     let refuse = |why: String| Reply {

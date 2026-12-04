@@ -5,44 +5,431 @@
 //! the server has no room for is refused `53300` after its startup packet, as PostgreSQL refuses
 //! one. A frame the budget can't hold is refused `53200`. A session's statements run on a connection of
 //! its own to the listener's database ([`Database`]), opened once its role is authenticated.
+//!
+//! Supports both `SSLRequest` TLS upgrade (`Next::StartTls` + `SCRAM-SHA-256-PLUS` channel binding)
+//! and PostgreSQL 19 direct TLS (`Next::StartDirectTls` with ALPN `postgresql`), plus zero-downtime
+//! live certificate reload via [`PgTls::reload`].
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::task::Poll;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, ensure};
 use hyper_rt::RtError;
 use hyper_rt::futures::sleep;
-use hyper_rt::machine::calibration::{Calibration, Policy};
-use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
 use hyper_rt::tcp::{TcpListener, TcpStream};
+use hyper_tls::pki_types::pem::PemObject;
+use hyper_tls::pki_types::{CertificateDer, PrivateKeyDer};
+use hyper_tls::{ServerConfig, ServerConnection};
+use sha2::{Digest, Sha256};
+
+#[cfg(feature = "cli")]
+use std::net::SocketAddr;
+
+#[cfg(feature = "cli")]
+use hyper_rt::machine::calibration::{Calibration, Policy};
+#[cfg(feature = "cli")]
+use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
 
 use super::coalesce::{Coalescer, has_non_default_startup_gucs};
 use super::execute::{Committer, Database, Executor, SessionRole};
-use super::scram::{self, ScramSecret};
-use super::session::{Config, Next, Role, Roles, Seed, Session};
+use super::scram::{self, Binding, ScramSecret};
+use super::session::{Config, Next, Role, Roles, Seed, Session, direct_tls_alpn};
 use super::wire::{self, PgError, SqlState};
-use crate::memory::{Budget, Charge, StorageMemory, Use};
+#[cfg(feature = "cli")]
+use crate::memory::StorageMemory;
+use crate::memory::{Budget, Charge, Use};
 
 const TARGET: &str = "amphora.postgres.listener";
 
 /// PostgreSQL's `max_connections` before it is set (`src/backend/utils/misc/guc_parameters.dat:1978-1981`).
 pub const MAX_CONNECTIONS_DEFAULT: usize = 100;
 
+/// RFC 8446 §5.1 maximum TLS plaintext record payload (16 KiB) plus record overhead staging.
+const TLS_READ_CHUNK: usize = 16_384;
+
+/// PostgreSQL direct-TLS ALPN protocol token (`src/include/libpq/pqcomm.h:189`).
+const PG_ALPN: &[u8] = b"postgresql";
+
+/// Default AWS-LC crypto provider shared across PostgreSQL TLS connections.
+static PG_TLS_PROVIDER: LazyLock<hyper_tls::crypto::CryptoProvider> =
+    LazyLock::new(hyper_tls::crypto::aws_lc_rs::default_provider);
+
 /// The runtime's probes' budget, the one hyper-rt's own callers give
 /// (`vendor/hyper-raft/crates/hyper-rt/benches/calibration_drift.rs:7`).
+#[cfg(feature = "cli")]
 const PROBE_BUDGET: Duration = Duration::from_millis(40);
 
-pub const USAGE: &str = "usage: amphora postgres --listen <addr> --roles <file> --database <file> [--max-connections <n>]\n";
+#[cfg(feature = "cli")]
+pub const USAGE: &str = "usage: amphora postgres --listen <addr> --roles <file> --database <file> [--cert <pem> --key <pem>] [--max-connections <n>]\n";
+
+/// Immutable snapshot of validated PostgreSQL server TLS credentials and its RFC 5929 §4.1
+/// `tls-server-end-point` channel-binding digest.
+pub(crate) struct PgTlsMaterial {
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    binding: Binding,
+}
+
+impl PgTlsMaterial {
+    fn from_pem_files(cert_path: &Path, key_path: &Path) -> anyhow::Result<Self> {
+        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+            .with_context(|| format!("reading PG TLS certificate {}", cert_path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("parsing PG TLS certificate {}", cert_path.display()))?;
+        let leaf = chain.first().ok_or_else(|| {
+            anyhow!(
+                "PG TLS certificate {} contains no certificates",
+                cert_path.display()
+            )
+        })?;
+        let key = PrivateKeyDer::from_pem_file(key_path)
+            .with_context(|| format!("reading PG TLS private key {}", key_path.display()))?;
+        // RFC 5929 §4.1 `tls-server-end-point`: SHA-256 digest of the leaf certificate DER.
+        let digest: [u8; 32] = Sha256::digest(leaf.as_ref()).into();
+        let material = Self {
+            chain,
+            key,
+            binding: Binding::TlsServerEndPoint(digest.to_vec()),
+        };
+        // Validate key/certificate compatibility eagerly at construction or reload time.
+        let _ = material.server_config()?;
+        Ok(material)
+    }
+
+    pub(crate) fn binding(&self) -> Binding {
+        self.binding.clone()
+    }
+
+    fn server_config(&self) -> anyhow::Result<ServerConfig> {
+        let mut config = ServerConfig::builder_with_provider(&PG_TLS_PROVIDER)
+            .with_protocol_versions(hyper_tls::ALL_VERSIONS)
+            .map_err(|e| anyhow!("PG TLS protocol versions: {e}"))?
+            .with_no_client_auth()
+            .with_single_cert(self.chain.clone(), self.key.clone_key())
+            .map_err(|e| anyhow!("PG TLS cert/key mismatch: {e}"))?;
+        config.alpn_protocols = vec![PG_ALPN.to_vec()];
+        Ok(config)
+    }
+}
+
+struct PgTlsInner {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    generation: AtomicU64,
+    current: RwLock<Arc<PgTlsMaterial>>,
+}
+
+/// Reloadable PostgreSQL server TLS credentials.
+///
+/// Active TLS sessions own their handshake's [`ServerConnection`] + [`ServerConfig`] and never
+/// touch [`PgTls`] again; new handshakes check [`PgTls::generation`] with a single atomic load
+/// before refreshing a shard-local cache on cert rotation.
+#[derive(Clone)]
+pub struct PgTls {
+    inner: Arc<PgTlsInner>,
+}
+
+impl std::fmt::Debug for PgTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgTls")
+            .field("cert_path", &self.inner.cert_path)
+            .field("generation", &self.generation())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PgTls {
+    /// Loads and validates a PEM server certificate chain and private key for PostgreSQL wire TLS.
+    pub fn from_pem_files(cert_path: &Path, key_path: &Path) -> anyhow::Result<Self> {
+        let material = Arc::new(PgTlsMaterial::from_pem_files(cert_path, key_path)?);
+        Ok(Self {
+            inner: Arc::new(PgTlsInner {
+                cert_path: cert_path.to_path_buf(),
+                key_path: key_path.to_path_buf(),
+                generation: AtomicU64::new(0),
+                current: RwLock::new(material),
+            }),
+        })
+    }
+
+    /// Re-reads and validates the configured PEM files, atomically publishing the new credentials
+    /// for subsequent TLS handshakes while leaving active sessions uninterrupted. Invalid files
+    /// fail closed without replacing the active credentials.
+    pub fn reload(&self) -> anyhow::Result<()> {
+        let fresh = Arc::new(PgTlsMaterial::from_pem_files(
+            &self.inner.cert_path,
+            &self.inner.key_path,
+        )?);
+        *self
+            .inner
+            .current
+            .write()
+            .map_err(|_| anyhow!("PG TLS credentials lock poisoned"))? = fresh;
+        self.inner.generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Monotonic reload generation counter (starts at 0, incremented on each successful reload).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn snapshot(&self) -> anyhow::Result<(u64, Arc<PgTlsMaterial>)> {
+        let generation = self.generation();
+        let material = Arc::clone(
+            &*self
+                .inner
+                .current
+                .read()
+                .map_err(|_| anyhow!("PG TLS credentials lock poisoned"))?,
+        );
+        Ok((generation, material))
+    }
+
+    /// Fast shard-local lookup: performs one lock-free atomic generation load on steady-state
+    /// handshakes and only reads the `RwLock` after a rotation bumps [`Self::generation`].
+    pub(crate) fn snapshot_cached(
+        &self,
+        cache: &RefCell<Option<(u64, Arc<PgTlsMaterial>)>>,
+    ) -> anyhow::Result<Arc<PgTlsMaterial>> {
+        let current_gen = self.generation();
+        if let Some((cached_gen, material)) = cache.borrow().as_ref()
+            && *cached_gen == current_gen
+        {
+            return Ok(Arc::clone(material));
+        }
+        let (loaded_gen, fresh) = self.snapshot()?;
+        *cache.borrow_mut() = Some((loaded_gen, Arc::clone(&fresh)));
+        Ok(fresh)
+    }
+}
+
+/// Errors raised while upgrading or driving an asynchronous PostgreSQL TLS stream.
+#[derive(Debug)]
+pub(crate) enum TlsIoError {
+    Socket(RtError),
+    Tls(String),
+    Alpn(PgError),
+    PeerClosed,
+}
+
+/// Non-blocking `hyper_tls` server stream driven directly over a `hyper_rt::tcp::TcpStream`
+/// without spawning threads or blocking the shard reactor.
+pub(crate) struct AsyncTlsStream {
+    stream: TcpStream,
+    conn: ServerConnection,
+    config: ServerConfig,
+    write_buf: Vec<u8>,
+}
+
+impl AsyncTlsStream {
+    async fn flush_tls(&mut self) -> Result<(), TlsIoError> {
+        while self.conn.wants_write() {
+            self.write_buf.clear();
+            self.conn
+                .write_tls(&mut self.write_buf)
+                .map_err(|e| TlsIoError::Tls(e.to_string()))?;
+            if !self.write_buf.is_empty() {
+                self.stream
+                    .write_all(&self.write_buf)
+                    .await
+                    .map_err(TlsIoError::Socket)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn feed_ciphertext(&mut self, data: &[u8]) -> Result<(), TlsIoError> {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let slice = data.get(offset..).unwrap_or_default();
+            let mut cursor = Cursor::new(slice);
+            let read = self
+                .conn
+                .read_tls(&mut cursor)
+                .map_err(|e| TlsIoError::Tls(e.to_string()))?;
+            offset = offset.saturating_add(read);
+            self.conn
+                .process_new_packets(&mut self.config)
+                .map_err(|e| TlsIoError::Tls(e.to_string()))?;
+            if read == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn accept(
+        stream: TcpStream,
+        material: &PgTlsMaterial,
+        initial_encrypted: &[u8],
+        direct: bool,
+    ) -> Result<(Self, Vec<u8>), TlsIoError> {
+        let config = material
+            .server_config()
+            .map_err(|e| TlsIoError::Tls(format!("{e:#}")))?;
+        let conn = ServerConnection::new(&config).map_err(|e| TlsIoError::Tls(e.to_string()))?;
+        let mut tls = Self {
+            stream,
+            conn,
+            config,
+            write_buf: Vec::new(),
+        };
+        if !initial_encrypted.is_empty()
+            && let Err(err) = tls.feed_ciphertext(initial_encrypted)
+        {
+            let _ = tls.flush_tls().await;
+            return Err(err);
+        }
+        let mut scratch = [0u8; TLS_READ_CHUNK];
+        while tls.conn.is_handshaking() {
+            tls.flush_tls().await?;
+            if tls.conn.wants_read() {
+                let n = tls
+                    .stream
+                    .read(&mut scratch)
+                    .await
+                    .map_err(TlsIoError::Socket)?;
+                if n == 0 {
+                    return Err(TlsIoError::PeerClosed);
+                }
+                if let Err(err) = tls.feed_ciphertext(scratch.get(..n).unwrap_or_default()) {
+                    let _ = tls.flush_tls().await;
+                    return Err(err);
+                }
+            }
+        }
+        tls.flush_tls().await?;
+        if direct && let Err(pg_err) = direct_tls_alpn(tls.conn.alpn_protocol()) {
+            return Err(TlsIoError::Alpn(pg_err));
+        }
+        // Drain any plaintext application bytes piggybacked in the final handshake record.
+        let mut trailing = Vec::new();
+        loop {
+            match tls.conn.reader().read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => trailing.extend_from_slice(scratch.get(..n).unwrap_or_default()),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(TlsIoError::Tls(err.to_string())),
+            }
+        }
+        Ok((tls, trailing))
+    }
+
+    pub(crate) async fn write_all(&mut self, plaintext: &[u8]) -> Result<(), TlsIoError> {
+        if plaintext.is_empty() {
+            return Ok(());
+        }
+        self.conn
+            .writer()
+            .write_all(plaintext)
+            .map_err(|e| TlsIoError::Tls(e.to_string()))?;
+        self.flush_tls().await
+    }
+
+    /// Sends an RFC 8446 §6.1 TLS `close_notify` alert and flushes the encrypted record so peer
+    /// TLS clients observe a clean shutdown instead of `UnexpectedEof`.
+    pub(crate) async fn shutdown(&mut self) -> Result<(), TlsIoError> {
+        self.conn.send_close_notify();
+        self.flush_tls().await
+    }
+
+    pub(crate) async fn read(&mut self, dst: &mut [u8]) -> Result<usize, TlsIoError> {
+        let mut scratch = [0u8; TLS_READ_CHUNK];
+        loop {
+            match self.conn.reader().read(dst) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.flush_tls().await?;
+                    let n = self
+                        .stream
+                        .read(&mut scratch)
+                        .await
+                        .map_err(TlsIoError::Socket)?;
+                    if n == 0 {
+                        return Ok(0);
+                    }
+                    if let Err(err) = self.feed_ciphertext(scratch.get(..n).unwrap_or_default()) {
+                        let _ = self.flush_tls().await;
+                        return Err(err);
+                    }
+                    self.flush_tls().await?;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(0),
+                Err(err) => return Err(TlsIoError::Tls(err.to_string())),
+            }
+        }
+    }
+}
+
+/// Active transport under one PostgreSQL wire session: plaintext TCP before upgrade or TLS after.
+pub(crate) enum PgTransport {
+    Plain(TcpStream),
+    Tls(Box<AsyncTlsStream>),
+}
+
+impl PgTransport {
+    pub(crate) async fn flush(&mut self, out: &mut Vec<u8>) -> Result<(), TlsIoError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Plain(stream) => stream.write_all(out).await.map_err(TlsIoError::Socket)?,
+            Self::Tls(tls) => tls.write_all(out).await?,
+        }
+        out.clear();
+        Ok(())
+    }
+
+    pub(crate) async fn shutdown(&mut self) -> Result<(), TlsIoError> {
+        match self {
+            Self::Plain(_) => Ok(()),
+            Self::Tls(tls) => tls.shutdown().await,
+        }
+    }
+
+    /// Reads until `input` holds `total` bytes: `false` when the peer closed first.
+    pub(crate) async fn fill(
+        &mut self,
+        input: &mut Vec<u8>,
+        total: usize,
+    ) -> Result<bool, TlsIoError> {
+        while input.len() < total {
+            let filled = input.len();
+            input.resize(total, 0);
+            let slice = input.get_mut(filled..).unwrap_or_default();
+            let read = match self {
+                Self::Plain(stream) => stream.read(slice).await.map_err(TlsIoError::Socket),
+                Self::Tls(tls) => tls.read(slice).await,
+            };
+            let n = match read {
+                Ok(n) => n,
+                Err(error) => {
+                    input.truncate(filled);
+                    return Err(error);
+                }
+            };
+            input.truncate(filled.saturating_add(n));
+            if n == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
 
 /// The roles that may log in, given when the listener starts until the catalog keeps them: one a
 /// line, its name, its verifier in PostgreSQL's stored form (`pg_authid.rolpassword`,
 /// `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`), and `superuser` for one that is.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct StoredRoles(BTreeMap<String, Role>);
 
 impl StoredRoles {
@@ -72,6 +459,17 @@ impl StoredRoles {
         }
         Ok(Self(roles))
     }
+
+    /// Constructs a single-role table deriving a fresh SCRAM-SHA-256 verifier from `password`.
+    pub fn single_user(name: &str, password: &str, superuser: bool) -> anyhow::Result<Self> {
+        ensure!(!name.is_empty(), "PostgreSQL role name must not be empty");
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt).map_err(|e| anyhow!("no randomness for SCRAM salt: {e}"))?;
+        let secret = ScramSecret::derive(password.as_bytes(), &salt, scram::DEFAULT_ITERATIONS)?;
+        let mut roles = BTreeMap::new();
+        roles.insert(name.to_owned(), Role { secret, superuser });
+        Ok(Self(roles))
+    }
 }
 
 impl Roles for StoredRoles {
@@ -91,16 +489,18 @@ pub struct Listener {
     coalescer: Coalescer,
     max_connections: usize,
     live: Cell<usize>,
+    tls: Option<PgTls>,
+    tls_cache: RefCell<Option<(u64, Arc<PgTlsMaterial>)>>,
 }
 
 /// Why a session ended, for its log line.
-enum Ended {
+pub(crate) enum Ended {
     Closed,
     PeerClosed { partial: bool },
     Logged(PgError),
     Refused(amphora_api::Refusal),
     Cancel { process_id: i32 },
-    Tls,
+    Tls(String),
     Unwritable(PgError),
     Socket(RtError),
     NoRandomness(getrandom::Error),
@@ -117,7 +517,7 @@ impl Drop for Live<'_> {
 
 impl Listener {
     /// A listener for `roles` on `database`, its sessions charged to `budget`, at most
-    /// `max_connections` of them live. TLS is a later unit: SSLRequest is answered `N`.
+    /// `max_connections` of them live. Call [`Self::with_tls`] to enable PostgreSQL TLS.
     pub fn new(
         roles: StoredRoles,
         database: Database,
@@ -146,7 +546,23 @@ impl Listener {
             coalescer,
             max_connections,
             live: Cell::new(0),
+            tls: None,
+            tls_cache: RefCell::new(None),
         })
+    }
+
+    /// Enables PostgreSQL wire TLS (`SSLRequest` + direct TLS with ALPN `postgresql`) backed by
+    /// reloadable credentials [`PgTls`].
+    #[must_use]
+    pub fn with_tls(mut self, tls: PgTls) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Returns the reloadable TLS handle if TLS is enabled on this listener.
+    #[must_use]
+    pub fn tls(&self) -> Option<&PgTls> {
+        self.tls.as_ref()
     }
 
     /// Replaces the commit pool used to execute blocking commits off the event loop and rebinds
@@ -182,64 +598,47 @@ impl Listener {
 
     async fn run(self: Rc<Self>, stream: TcpStream) {
         let peer = stream.peer_addr().ok();
-        match self.session(&stream).await {
-            Ended::Closed | Ended::PeerClosed { partial: false } => {}
-            Ended::PeerClosed { partial: true } => {
-                tracing::info!(target: TARGET, event = "incomplete", ?peer, "the client closed mid-message");
-            }
-            Ended::Logged(error) => {
-                tracing::info!(target: TARGET, event = "violation", ?peer, code = error.code.code(), message = %error.message);
-            }
-            Ended::Refused(refusal) => {
-                tracing::warn!(target: TARGET, event = "out_of_memory", ?peer, %refusal);
-            }
-            Ended::Cancel { process_id } => {
-                tracing::info!(target: TARGET, event = "cancel_unserved", ?peer, process_id, "CancelRequest is a later unit");
-            }
-            Ended::Tls => {
-                tracing::warn!(target: TARGET, event = "tls_unconfigured", ?peer);
-            }
-            Ended::Unwritable(error) => {
-                tracing::warn!(target: TARGET, event = "unwritable", ?peer, message = %error.message);
-            }
-            Ended::Socket(error) => {
-                tracing::info!(target: TARGET, event = "socket", ?peer, %error);
-            }
-            Ended::NoRandomness(error) => {
-                tracing::warn!(target: TARGET, event = "no_randomness", ?peer, %error);
-            }
-        }
+        log_ended(peer, self.session(stream).await);
     }
 
-    async fn session(&self, stream: &TcpStream) -> Ended {
-        let seed = match seed() {
+    async fn session(&self, stream: TcpStream) -> Ended {
+        let seed = match pg_seed() {
             Ok(seed) => seed,
             Err(error) => return Ended::NoRandomness(error),
         };
-        let (database, time_zone) = (Rc::clone(&self.database), self.config.time_zone.clone());
+        let tls_material = match &self.tls {
+            Some(tls) => match tls.snapshot_cached(&self.tls_cache) {
+                Ok(material) => Some(material),
+                Err(error) => return Ended::Tls(format!("{error:#}")),
+            },
+            None => None,
+        };
+        let mut config = self.config.clone();
+        config.tls = tls_material.as_ref().map(|m| m.binding());
+
+        let (database, time_zone) = (Rc::clone(&self.database), config.time_zone.clone());
         let process_id = seed.process_id;
         let superusers = Rc::clone(&self.roles);
         let budget = Arc::clone(&self.budget);
         let commits = self.commits.clone();
         let coalescer = self.coalescer.clone();
-        let mut session =
-            Session::new(self.config.clone(), seed).with_database(Box::new(move |startup| {
-                let role = SessionRole {
-                    name: &startup.user,
-                    superuser: superusers
-                        .role(&startup.user)
-                        .is_some_and(|role| role.superuser),
-                };
-                let mut executor = database
-                    .session(role, &time_zone, process_id)?
-                    .charged_to(budget)
-                    .with_committer(commits)
-                    .with_coalescer(coalescer);
-                if has_non_default_startup_gucs(startup.client_encoding, &startup.options) {
-                    executor = executor.with_non_default_gucs();
-                }
-                Ok(Box::new(executor))
-            }));
+        let mut session = Session::new(config, seed).with_database(Box::new(move |startup| {
+            let role = SessionRole {
+                name: &startup.user,
+                superuser: superusers
+                    .role(&startup.user)
+                    .is_some_and(|role| role.superuser),
+            };
+            let mut executor = database
+                .session(role, &time_zone, process_id)?
+                .charged_to(budget)
+                .with_committer(commits)
+                .with_coalescer(coalescer);
+            if has_non_default_startup_gucs(startup.client_encoding, &startup.options) {
+                executor = executor.with_non_default_gucs();
+            }
+            Ok(Box::new(executor))
+        }));
         let live = self.live.get();
         let admitted = if live < self.max_connections {
             self.budget.take(Use::Sessions, session_bytes()).ok()
@@ -258,87 +657,189 @@ impl Listener {
                 "sorry, too many clients already",
             ));
         }
-        let mut input = Vec::new();
-        let mut out = Vec::new();
-        let mut held: Option<Charge> = None;
-        let mut drive = Drive::Step;
-        loop {
-            let step = match drive {
-                Drive::Step => session.step(&input, &*self.roles, &mut out),
-                Drive::ResumeWait => session.resume(&mut out),
-                Drive::FinishCommit => session.finish_commit(&mut out),
-            };
-            drive = Drive::Step;
-            let step = match step {
-                Ok(step) => step,
-                Err(error) => return Ended::Unwritable(error),
-            };
-            input.drain(..step.consumed.min(input.len()));
-            match step.next {
-                Next::Continue => {}
-                Next::Flush => {
-                    if let Err(error) = flush(stream, &mut out).await {
-                        return Ended::Socket(error);
-                    }
+        drive_pg_session(
+            stream,
+            session,
+            &*self.roles,
+            &self.budget,
+            admitted.is_some(),
+            tls_material,
+        )
+        .await
+    }
+}
+
+pub(crate) fn log_ended(peer: Option<std::net::SocketAddr>, ended: Ended) {
+    match ended {
+        Ended::Closed | Ended::PeerClosed { partial: false } => {}
+        Ended::PeerClosed { partial: true } => {
+            tracing::info!(target: TARGET, event = "incomplete", ?peer, "the client closed mid-message");
+        }
+        Ended::Logged(error) => {
+            tracing::info!(target: TARGET, event = "violation", ?peer, code = error.code.code(), message = %error.message);
+        }
+        Ended::Refused(refusal) => {
+            tracing::warn!(target: TARGET, event = "out_of_memory", ?peer, %refusal);
+        }
+        Ended::Cancel { process_id } => {
+            tracing::info!(target: TARGET, event = "cancel_unserved", ?peer, process_id, "CancelRequest is a later unit");
+        }
+        Ended::Tls(reason) => {
+            tracing::warn!(target: TARGET, event = "tls_error", ?peer, %reason);
+        }
+        Ended::Unwritable(error) => {
+            tracing::warn!(target: TARGET, event = "unwritable", ?peer, message = %error.message);
+        }
+        Ended::Socket(error) => {
+            tracing::info!(target: TARGET, event = "socket", ?peer, %error);
+        }
+        Ended::NoRandomness(error) => {
+            tracing::warn!(target: TARGET, event = "no_randomness", ?peer, %error);
+        }
+    }
+}
+
+fn map_tls_err(err: TlsIoError) -> Ended {
+    match err {
+        TlsIoError::Socket(socket) => Ended::Socket(socket),
+        TlsIoError::Tls(reason) => Ended::Tls(reason),
+        TlsIoError::Alpn(pg) => Ended::Logged(pg),
+        TlsIoError::PeerClosed => Ended::PeerClosed { partial: true },
+    }
+}
+
+/// Shared PostgreSQL 19 event-loop session driver supporting plaintext TCP, `SSLRequest` TLS
+/// upgrade, and direct TLS with ALPN `postgresql`.
+pub(crate) async fn drive_pg_session<R: Roles>(
+    stream: TcpStream,
+    mut session: Session,
+    roles: &R,
+    budget: &Arc<Budget>,
+    admitted: bool,
+    tls_material: Option<Arc<PgTlsMaterial>>,
+) -> Ended {
+    let mut transport = Some(PgTransport::Plain(stream));
+    let mut input = Vec::new();
+    let mut out = Vec::new();
+    let mut held: Option<Charge> = None;
+    let mut drive = Drive::Step;
+    loop {
+        let step = match drive {
+            Drive::Step => session.step(&input, roles, &mut out),
+            Drive::ResumeWait => session.resume(&mut out),
+            Drive::FinishCommit => session.finish_commit(&mut out),
+        };
+        drive = Drive::Step;
+        let step = match step {
+            Ok(step) => step,
+            Err(error) => return Ended::Unwritable(error),
+        };
+        input.drain(..step.consumed.min(input.len()));
+        match step.next {
+            Next::Continue => {}
+            Next::Flush => {
+                if let Some(conn) = transport.as_mut()
+                    && let Err(error) = conn.flush(&mut out).await
+                {
+                    return map_tls_err(error);
                 }
-                // The end of the transaction it waits for wakes this task (docs/design/postgres.md
-                // section 8); nothing it held is another's, so its other sessions go on meanwhile.
-                Next::Wait => {
-                    if let Err(error) = waited_out(&mut session).await {
-                        return Ended::Socket(error);
-                    }
-                    drive = Drive::ResumeWait;
+            }
+            // The end of the transaction it waits for wakes this task (docs/design/postgres.md
+            // section 8); nothing it held is another's, so its other sessions go on meanwhile.
+            Next::Wait => {
+                if let Err(error) = waited_out(&mut session).await {
+                    return Ended::Socket(error);
                 }
-                // An in-flight durable commit runs off `LocalRuntime` and wakes this task via its
-                // `Waker`; `lock_timeout` and `deadlock_timeout` never apply here.
-                Next::WaitCommit => {
-                    commit_done(&mut session).await;
-                    drive = Drive::FinishCommit;
+                drive = Drive::ResumeWait;
+            }
+            // An in-flight durable commit runs off `LocalRuntime` and wakes this task via its
+            // `Waker`; `lock_timeout` and `deadlock_timeout` never apply here.
+            Next::WaitCommit => {
+                commit_done(&mut session).await;
+                drive = Drive::FinishCommit;
+            }
+            Next::Need(total) => {
+                let Some(conn) = transport.as_mut() else {
+                    return Ended::Tls("missing transport".to_owned());
+                };
+                if let Err(error) = conn.flush(&mut out).await {
+                    return map_tls_err(error);
                 }
-                Next::Need(total) => {
-                    if let Err(error) = flush(stream, &mut out).await {
-                        return Ended::Socket(error);
-                    }
-                    if admitted.is_some() {
-                        drop(held.take());
-                        match self
-                            .budget
-                            .take(Use::Sessions, u64::try_from(total).unwrap_or(u64::MAX))
-                        {
-                            Ok(charge) => held = Some(charge),
-                            Err(refusal) => {
-                                let error =
-                                    PgError::fatal(SqlState::OUT_OF_MEMORY, "out of memory")
-                                        .with_detail(format!("Failed on request of size {total}."));
-                                if let Err(error) = wire::error_response(&mut out, &error) {
-                                    return Ended::Unwritable(error);
-                                }
-                                return match flush(stream, &mut out).await {
-                                    Ok(()) => Ended::Refused(refusal),
-                                    Err(error) => Ended::Socket(error),
-                                };
+                if admitted {
+                    drop(held.take());
+                    match budget.take(Use::Sessions, u64::try_from(total).unwrap_or(u64::MAX)) {
+                        Ok(charge) => held = Some(charge),
+                        Err(refusal) => {
+                            let error = PgError::fatal(SqlState::OUT_OF_MEMORY, "out of memory")
+                                .with_detail(format!("Failed on request of size {total}."));
+                            if let Err(error) = wire::error_response(&mut out, &error) {
+                                return Ended::Unwritable(error);
                             }
-                        }
-                    }
-                    match fill(stream, &mut input, total).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return Ended::PeerClosed {
-                                partial: !input.is_empty(),
+                            return match conn.flush(&mut out).await {
+                                Ok(()) => Ended::Refused(refusal),
+                                Err(error) => map_tls_err(error),
                             };
                         }
-                        Err(error) => return Ended::Socket(error),
                     }
                 }
-                Next::StartTls | Next::StartDirectTls => return Ended::Tls,
-                Next::Cancel { process_id, .. } => return Ended::Cancel { process_id },
-                Next::Close => {
-                    return match flush(stream, &mut out).await {
-                        Ok(()) => Ended::Closed,
-                        Err(error) => Ended::Socket(error),
-                    };
+                match conn.fill(&mut input, total).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Ended::PeerClosed {
+                            partial: !input.is_empty(),
+                        };
+                    }
+                    Err(error) => return map_tls_err(error),
                 }
-                Next::CloseLogged(error) => return Ended::Logged(error),
+            }
+            Next::StartTls | Next::StartDirectTls => {
+                let direct = matches!(step.next, Next::StartDirectTls);
+                let Some(material) = tls_material.as_ref() else {
+                    return Ended::Tls("TLS requested without server credentials".to_owned());
+                };
+                let Some(PgTransport::Plain(plain)) = transport.take() else {
+                    return Ended::Tls(
+                        "TLS upgrade requested on an already-encrypted stream".to_owned(),
+                    );
+                };
+                if !direct && !out.is_empty() {
+                    if let Err(error) = plain.write_all(&out).await {
+                        return Ended::Socket(error);
+                    }
+                    out.clear();
+                }
+                let initial = if direct {
+                    std::mem::take(&mut input)
+                } else {
+                    Vec::new()
+                };
+                match AsyncTlsStream::accept(plain, material, &initial, direct).await {
+                    Ok((tls_stream, trailing)) => {
+                        input.extend_from_slice(&trailing);
+                        transport = Some(PgTransport::Tls(Box::new(tls_stream)));
+                    }
+                    Err(error) => return map_tls_err(error),
+                }
+            }
+            Next::Cancel { process_id, .. } => return Ended::Cancel { process_id },
+            Next::Close => {
+                return match transport.as_mut() {
+                    Some(conn) => match conn.flush(&mut out).await {
+                        Ok(()) => {
+                            let _ = conn.shutdown().await;
+                            Ended::Closed
+                        }
+                        Err(error) => map_tls_err(error),
+                    },
+                    None => Ended::Closed,
+                };
+            }
+            Next::CloseLogged(error) => {
+                if let Some(conn) = transport.as_mut() {
+                    let _ = conn.flush(&mut out).await;
+                    let _ = conn.shutdown().await;
+                }
+                return Ended::Logged(error);
             }
         }
     }
@@ -394,14 +895,14 @@ fn nanos(span: Duration) -> u64 {
 }
 
 /// What a session holds before it reads: its state machine, its executor and its socket.
-fn session_bytes() -> u64 {
+pub(crate) fn session_bytes() -> u64 {
     let bytes = std::mem::size_of::<Session>()
         .saturating_add(std::mem::size_of::<Executor>())
         .saturating_add(std::mem::size_of::<TcpStream>());
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
-fn seed() -> Result<Seed, getrandom::Error> {
+pub(crate) fn pg_seed() -> Result<Seed, getrandom::Error> {
     let mut process_id = [0; 4];
     let mut seed = Seed {
         process_id: 0,
@@ -416,38 +917,8 @@ fn seed() -> Result<Seed, getrandom::Error> {
     Ok(seed)
 }
 
-async fn flush(stream: &TcpStream, out: &mut Vec<u8>) -> Result<(), RtError> {
-    if !out.is_empty() {
-        stream.write_all(out).await?;
-        out.clear();
-    }
-    Ok(())
-}
-
-/// Reads until `input` holds `total` bytes: `false` when the peer closed first.
-async fn fill(stream: &TcpStream, input: &mut Vec<u8>, total: usize) -> Result<bool, RtError> {
-    while input.len() < total {
-        let filled = input.len();
-        input.resize(total, 0);
-        let read = stream
-            .read(input.get_mut(filled..).unwrap_or_default())
-            .await;
-        let n = match read {
-            Ok(n) => n,
-            Err(error) => {
-                input.truncate(filled);
-                return Err(error);
-            }
-        };
-        input.truncate(filled.saturating_add(n));
-        if n == 0 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// `amphora postgres`: the listener on one shard until it fails. `None` for any other command.
+#[cfg(feature = "cli")]
 pub fn command(args: &[String], ready: impl FnOnce(SocketAddr) + 'static) -> Option<crate::Reply> {
     let (first, rest) = args.split_first()?;
     if first != "postgres" {
@@ -467,6 +938,7 @@ pub fn command(args: &[String], ready: impl FnOnce(SocketAddr) + 'static) -> Opt
     })
 }
 
+#[cfg(feature = "cli")]
 fn listen(rest: &[String], ready: impl FnOnce(SocketAddr) + 'static) -> anyhow::Result<()> {
     let flag = |name: &str| {
         rest.iter()
@@ -485,6 +957,15 @@ fn listen(rest: &[String], ready: impl FnOnce(SocketAddr) + 'static) -> anyhow::
         Some(value) => value.parse()?,
         None => MAX_CONNECTIONS_DEFAULT,
     };
+    let tls = match (flag("--cert"), flag("--key")) {
+        (Some(cert), Some(key)) => Some(PgTls::from_pem_files(Path::new(cert), Path::new(key))?),
+        (None, None) => None,
+        _ => {
+            return Err(anyhow!(
+                "--cert and --key must be provided together\n{USAGE}"
+            ));
+        }
+    };
     // PostgreSQL's backlog is twice its connections (`src/backend/libpq/pqcomm.c:644`). The task
     // room is the live sessions, as many refused ones answering 53300 as they finish, and the
     // accept loop.
@@ -493,7 +974,11 @@ fn listen(rest: &[String], ready: impl FnOnce(SocketAddr) + 'static) -> anyhow::
     let budget = crate::memory::process();
     let database = Database::open(path, Arc::new(StorageMemory(Arc::clone(&budget))))
         .with_context(|| format!("opening {path}"))?;
-    let listener = Rc::new(Listener::new(roles, database, budget, max_connections)?);
+    let mut listener = Listener::new(roles, database, budget, max_connections)?;
+    if let Some(pg_tls) = tls {
+        listener = listener.with_tls(pg_tls);
+    }
+    let listener = Rc::new(listener);
     let calibration = Calibration::measure(PROBE_BUDGET, 0)?;
     let constants = calibration
         .constants(&Policy {

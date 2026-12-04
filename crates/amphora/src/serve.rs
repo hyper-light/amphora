@@ -62,12 +62,14 @@
 //! refused when there is none; each peer's queue holds at most the replica's own outgoing bound, past
 //! which records are lost as a congested link loses them, and Raft sends again what it needs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(test)]
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use amphora_api::replication::{
@@ -79,40 +81,36 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+use crate::OutgoingBound;
 use crate::database::{Database, LogDisk};
 use crate::memory::{self, Use};
 use crate::transport::network::{self, Credentials};
 
-/// The records a peer's sender holds and one drain takes: the 4096 that
-/// `replicated::OUTGOING_MESSAGES` was until QB.1 (lanes constants) bounded the outgoing queue by
-/// its learned drain. Still picked: CP-T1.13's to derive from that bound (lane constants-20).
-const OUTGOING_MESSAGES: usize = 4096;
-
-const RECORDS: u8 = b'R';
-const CLIENT: u8 = b'C';
-const SQL: u8 = b'Q';
+pub(crate) const RECORDS: u8 = b'R';
+pub(crate) const CLIENT: u8 = b'C';
+pub(crate) const SQL: u8 = b'Q';
 /// A peer's control records (`Route::Control`), on a connection of their own beside its
 /// `RECORDS` (CP-T1.13, replication.md "Decision (lane P9)"): a heartbeat, a vote and their answers
 /// are never written, read or stepped behind an append. A kind appended; framed as `RECORDS` is.
-const CONTROL: u8 = b'H';
+pub(crate) const CONTROL: u8 = b'H';
 /// The newest version of a `Q` connection's frames this side speaks. A variant appended to
 /// [`SqlRequest`] or [`SqlAnswer`] raises it and is sent only at a version agreed that takes it
 /// (docs/design/client-protocol.md, decision 2). A format value. 3: Refusal gained
 /// Serialization ([`SQL_VERSION_SERIALIZATION`]).
 pub const SQL_VERSION: u32 = 3;
 /// The oldest version of a `Q` connection's frames this side speaks. A format value.
-const SQL_VERSION_MIN: u32 = 1;
+pub(crate) const SQL_VERSION_MIN: u32 = 1;
 /// The first `Q` version whose clients take [`Refusal::Serialization`]; an older one is sent the
 /// `Invalid` it was (local-owner-transport.md, "Version 10").
-const SQL_VERSION_SERIALIZATION: u32 = 3;
+pub(crate) const SQL_VERSION_SERIALIZATION: u32 = 3;
 /// The challenge's length: SHA-256's output length (FIPS 180-4), HMAC-SHA256's block of proof.
-const NONCE: usize = 32;
+pub(crate) const NONCE: usize = 32;
 /// HMAC-SHA256's tag length (RFC 2104 with SHA-256: 32 bytes).
-const TAG: usize = 32;
+pub(crate) const TAG: usize = 32;
 /// The shortest secret taken: RFC 2104 §3 asks a key of at least the hash's output length.
-const SECRET_MIN: usize = 32;
+pub(crate) const SECRET_MIN: usize = 32;
 /// A request or answer line's most bytes: the API's request bound.
-const LINE_MAX: usize = amphora_api::REQUEST_MAX;
+pub(crate) const LINE_MAX: usize = amphora_api::REQUEST_MAX;
 /// The protocol a member's links agree inside mutual TLS (RFC 7301), this one's own name: a peer
 /// that speaks another, the owner transport's included, is refused at the handshake. A format value.
 pub const ALPN: &[u8] = b"amphora-serve";
@@ -317,13 +315,7 @@ impl Config {
         let Some(files) = &self.tls else {
             return Ok(Keys::plain(secret));
         };
-        Ok(Keys {
-            secret,
-            tls: Some(Arc::new(Renewable {
-                now: std::sync::RwLock::new(Arc::new(Tls::read(files)?)),
-                files: files.clone(),
-            })),
-        })
+        Keys::from_tls_files(secret, files)
     }
 
     fn member(&self, node: u64) -> anyhow::Result<&Member> {
@@ -353,6 +345,7 @@ pub struct Keys {
 /// after a reload use what it read; links already made keep the session they agreed.
 struct Renewable {
     files: TlsFiles,
+    generation: AtomicU64,
     now: std::sync::RwLock<Arc<Tls>>,
 }
 
@@ -397,6 +390,34 @@ impl Keys {
         Self { secret, tls: None }
     }
 
+    /// Secret plus mutual TLS loaded and verified immediately from PEM `files`.
+    pub fn from_tls_files(secret: Vec<u8>, files: &TlsFiles) -> anyhow::Result<Self> {
+        Ok(Self {
+            secret,
+            tls: Some(Arc::new(Renewable {
+                files: files.clone(),
+                generation: AtomicU64::new(0),
+                now: std::sync::RwLock::new(Arc::new(Tls::read(files)?)),
+            })),
+        })
+    }
+
+    /// The monotonic TLS reload generation (0 when plain or before the first reload).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.tls
+            .as_ref()
+            .map_or(0, |tls| tls.generation.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn secret_bytes(&self) -> &[u8] {
+        &self.secret
+    }
+
+    pub(crate) fn tls_files(&self) -> Option<&TlsFiles> {
+        self.tls.as_ref().map(|tls| &tls.files)
+    }
+
     /// Reads the TLS files again (CP-T1.13: a certificate renewed, `scripts/cluster.sh renew`):
     /// links made from now on present the new chain and verify under the new roots; links already
     /// made keep theirs. Files that don't read or don't check are refused, and the keys held stay.
@@ -408,6 +429,7 @@ impl Keys {
         };
         let fresh = Arc::new(Tls::read(&tls.files)?);
         *tls.now.write().map_err(|_| anyhow!("TLS keys poisoned"))? = fresh;
+        tls.generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -507,6 +529,86 @@ struct Shared {
     links: Mutex<BTreeMap<(u64, u8), TcpStream>>,
 }
 
+/// Event-driven outbound peer queue dynamically bounded by the replica's learned drain limits
+/// ([`OutgoingBound`]), replacing any fixed message constant.
+#[derive(Default)]
+struct PeerQueueState {
+    messages: VecDeque<Vec<u8>>,
+    bytes: u64,
+    closed: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PeerQueue {
+    state: Mutex<PeerQueueState>,
+    ready: Condvar,
+}
+
+impl PeerQueue {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Enqueues `bytes` if within `bound` (always admitting the first record into an empty queue
+    /// so a large snapshot or first message never stalls). Excess records are shed as a congested
+    /// link drops packets and Raft resends what it needs.
+    pub(crate) fn try_push(&self, bytes: Vec<u8>, bound: OutgoingBound) -> bool {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.closed {
+            return false;
+        }
+        let within_messages = guard.messages.len() < bound.messages.max(1);
+        let within_bytes =
+            guard.messages.is_empty() || guard.bytes.saturating_add(len) <= bound.bytes.max(1);
+        if !within_messages || !within_bytes {
+            return false;
+        }
+        guard.bytes = guard.bytes.saturating_add(len);
+        guard.messages.push_back(bytes);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Waits event-driven for the next record, or `None` once closed and drained.
+    pub(crate) fn pop(&self) -> Option<Vec<u8>> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(bytes) = guard.messages.pop_front() {
+                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                guard.bytes = guard.bytes.saturating_sub(len);
+                return Some(bytes);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.closed = true;
+        self.ready.notify_all();
+    }
+}
+
+/// Divides the replica's learned outgoing bound evenly across active peer route queues.
+pub(crate) fn per_peer_bound(total: OutgoingBound, routes: usize) -> OutgoingBound {
+    let divisor = u64::try_from(routes.max(1)).unwrap_or(1);
+    OutgoingBound {
+        bytes: total
+            .bytes
+            .checked_div(divisor)
+            .unwrap_or(total.bytes)
+            .max(1),
+        messages: total.messages.max(1),
+    }
+}
+
 /// Runs the member `config` describes until its replica stops; `ready` is told its address once
 /// it listens.
 pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
@@ -562,13 +664,14 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
         links: Mutex::new(BTreeMap::new()),
     });
     // Each peer's two paths, one sender each: its log's records and its control records.
-    let mut peers: BTreeMap<(u64, Route), mpsc::SyncSender<Vec<u8>>> = BTreeMap::new();
+    let mut peers: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
     for m in config.members.iter().filter(|m| m.node != config.node) {
         for (route, kind, name) in [
             (Route::Log, RECORDS, "peer"),
             (Route::Control, CONTROL, "peer-control"),
         ] {
-            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(OUTGOING_MESSAGES);
+            let queue = PeerQueue::new();
+            let rx = Arc::clone(&queue);
             let (addr, node, keys, deadline) = (
                 m.addr.clone(),
                 config.node,
@@ -578,7 +681,7 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
             std::thread::Builder::new()
                 .name(format!("amphora-{name}-{}", m.node))
                 .spawn(move || to_peer(node, &addr, &keys, deadline, kind, &rx))?;
-            peers.insert((m.node, route), tx);
+            peers.insert((m.node, route), queue);
         }
     }
     {
@@ -588,20 +691,31 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
             .spawn(move || accept(&shared, &listener))?;
     }
     ready(&me.addr);
+    let route_count = peers.len().max(1);
     // The replica's records to its peers: drain_wait waits for the next, no spinning, no picked sleep.
-    loop {
-        let out = handle
-            .drain_wait(OUTGOING_MESSAGES, after(config.deadline)?)
-            .map_err(|e| anyhow!("member {}'s replica stopped: {e:?}", config.node))?;
+    let result = loop {
+        let learned = match handle.outgoing_limits() {
+            Ok(bounds) => bounds,
+            Err(e) => break Err(anyhow!("member {}'s replica stopped: {e:?}", config.node)),
+        };
+        let out = match handle.drain_wait(learned.messages, after(config.deadline)?) {
+            Ok(records) => records,
+            Err(e) => break Err(anyhow!("member {}'s replica stopped: {e:?}", config.node)),
+        };
+        let peer_limit = per_peer_bound(learned, route_count);
         for record in out {
             if shared.cut.load(Ordering::Relaxed) {
                 continue;
             }
-            if let Some(tx) = peers.get(&(record.to, record.route)) {
-                let _ = tx.try_send(record.bytes);
+            if let Some(queue) = peers.get(&(record.to, record.route)) {
+                let _ = queue.try_push(record.bytes, peer_limit);
             }
         }
+    };
+    for queue in peers.values() {
+        queue.close();
     }
+    result
 }
 
 fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
@@ -747,7 +861,7 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
 /// What a `Q` connection asks (docs/design/client-protocol.md, decision 2). Postcard encodes a
 /// variant by its index: variants are only appended, each with the version that brought it.
 #[derive(Debug, Serialize, Deserialize)]
-enum SqlRequest {
+pub(crate) enum SqlRequest {
     /// The versions the client speaks, oldest and newest: answered [`SqlAnswer::Agreed`], the
     /// newest both speak, before any other request.
     Hello { oldest: u32, newest: u32 },
@@ -769,7 +883,7 @@ fn bounded_columns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>
 
 /// A `Q` connection's answer to one request ([`SqlRequest`]); variants only appended.
 #[derive(Debug, Serialize, Deserialize)]
-enum SqlAnswer {
+pub(crate) enum SqlAnswer {
     Agreed(u32),
     /// Each statement's table, in the order asked: the answer's last frame.
     Tables(#[serde(deserialize_with = "bounded_tables")] Vec<Table>),
@@ -797,6 +911,38 @@ pub struct Table {
     pub rows: Vec<Vec<Value>>,
     pub affected: u64,
     pub last_insert_rowid: i64,
+}
+
+fn value_answer_bytes(v: &Value) -> usize {
+    let heap = match v {
+        Value::Null | Value::Integer(_) | Value::Real(_) => 0,
+        Value::Text(s) => s.capacity(),
+        Value::Blob(b) => b.capacity(),
+    };
+    std::mem::size_of::<Value>().saturating_add(heap)
+}
+
+impl crate::database::AnswerBytes for Table {
+    fn answer_bytes(&self) -> usize {
+        let cols = self.columns.answer_bytes();
+        let rows = self.rows.iter().fold(
+            std::mem::size_of::<Vec<Vec<Value>>>().saturating_add(
+                self.rows
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<Value>>()),
+            ),
+            |acc, row| {
+                let row_bytes = row.iter().fold(
+                    row.capacity().saturating_mul(std::mem::size_of::<Value>()),
+                    |r, v| r.saturating_add(value_answer_bytes(v)),
+                );
+                acc.saturating_add(row_bytes)
+            },
+        );
+        std::mem::size_of::<Self>()
+            .saturating_add(cols)
+            .saturating_add(rows)
+    }
 }
 
 /// A frame read: its bytes, charged to the process's memory budget while they are held, and its
@@ -1631,18 +1777,18 @@ impl<C> PeerSender<C> {
 /// A peer's records of one route, in the order the member sent them, over one connection of
 /// `kind` opened when the first comes and again after a failure: a record that can't be written
 /// is lost, as a network loses it.
-fn to_peer(
+pub(crate) fn to_peer(
     node: u64,
     addr: &str,
     keys: &Keys,
     deadline: Duration,
     kind: u8,
-    records: &mpsc::Receiver<Vec<u8>>,
+    records: &PeerQueue,
 ) {
     let Ok(mut sender) = PeerSender::<BufReader<Link>>::new(deadline) else {
         return;
     };
-    for bytes in records {
+    while let Some(bytes) = records.pop() {
         let _ = sender.send_record(
             &bytes,
             Instant::now,
@@ -2336,6 +2482,7 @@ pub fn check(config: &Config, ledger: &Path, catch_up: Duration) -> anyhow::Resu
     Ok((out, ok))
 }
 
+#[cfg(feature = "cli")]
 pub const USAGE: &str = "usage: amphora serve CONFIG
        amphora health CONFIG
        amphora ask CONFIG NODE REQUEST...
@@ -2346,6 +2493,7 @@ pub const USAGE: &str = "usage: amphora serve CONFIG
 ";
 
 /// Sends a membership request to each voter in turn until the leader executes it.
+#[cfg(feature = "cli")]
 fn send_member_request(config: &str, request: &str) -> anyhow::Result<(String, bool)> {
     let c = Config::load(Path::new(config))?;
     let keys = c.keys()?;
@@ -2360,6 +2508,7 @@ fn send_member_request(config: &str, request: &str) -> anyhow::Result<(String, b
 }
 
 /// The reply to `serve`, `health`, `ask` and `drill`: `None` for any other first argument.
+#[cfg(feature = "cli")]
 pub fn command(args: &[String], ready: impl FnOnce(&str)) -> Option<crate::Reply> {
     let reply = |r: anyhow::Result<(String, bool)>| match r {
         Ok((text, true)) => crate::Reply {

@@ -1,0 +1,1649 @@
+//! Phase 11 (`P2-11A`) deterministic behavioral tests:
+//! - S11.1.1: Simultaneous multi-protocol convergence (PG 19 wire + native Q/C + local owner + Records)
+//! - S11.1.2: Learned session budget enforcement (`53300` / `Refused::Full`) & `O(cores)` threads
+//! - S11.1.3: Embedded <-> Binary interoperability (rows, schemas, OIDs, `amphora sql`)
+//! - S11.1.4: Authenticated local owner handoff over `hyper_rt::local`
+//! - S11.2.2: Live PG TLS (`SSLRequest` + Direct TLS ALPN `postgresql`) & peer mTLS cert rotation
+//! - S11.2.3: Graceful stop (`/readyz` 503, `57P01`, drain, Raft leadership transfer, `SIGTERM` exit 0)
+//!   and abrupt `SIGKILL` recovery drill
+//! - Built-in `/metrics` (Prometheus/OpenMetrics contract), `/healthz`, `/readyz`, and CLI smoke (`bench`, `sql`, `backup`/`restore`, `status`)
+
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream as StdTcpStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use amphora::daemon::{
+    ClusterMode, CoreIngress, Daemon, LocalEndpoint, LocalOwnerClient, ServerSpec, TlsPaths,
+};
+use amphora::database::{AnswerMax, Database};
+use amphora::lifecycle::{LifecycleState, Refused};
+use amphora::memory::{Budget, Reading, Readings};
+use amphora::postgres::listener::{Listener, PgTls, StoredRoles};
+use amphora::postgres::scram;
+use amphora::serve::{self, Client as NativeControlClient, Keys, SqlClient};
+use amphora_api::{Consistency, Records, Refusal, Statement, Tx, Value, Write as RecordWrite};
+use hmac::{Hmac, Mac};
+use hyper_tls::pki_types::{CertificateDer, ServerName};
+use hyper_tls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use sha2::{Digest, Sha256};
+
+const PG_USER: &str = "amphora";
+const PG_PASS: &str = "test-pass-11a";
+
+fn until() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
+fn pg_roles() -> StoredRoles {
+    StoredRoles::single_user(PG_USER, PG_PASS, true).unwrap()
+}
+
+fn secret_bytes() -> Vec<u8> {
+    b"0123456789abcdef0123456789abcdef-p2-11a-secret".to_vec()
+}
+
+fn base_spec(data_dir: &Path) -> ServerSpec {
+    ServerSpec {
+        data_dir: data_dir.to_path_buf(),
+        pg_listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        native_listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        local_owner: Some(LocalEndpoint {
+            path: data_dir.join("amphora.sock"),
+        }),
+        metrics_listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        cluster: ClusterMode::SingleVoterLocal,
+        tls: None,
+        pg_roles: Some(pg_roles()),
+        session_budget_override: None,
+        cluster_secret: Some(secret_bytes()),
+        deadline: Duration::from_secs(10),
+        cores: Some(2),
+        install_signals: false,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Minimal independent PostgreSQL 19 wire client (Plain, SSLRequest TLS, Direct TLS)
+// -----------------------------------------------------------------------------
+
+enum PgWireStream {
+    Plain(StdTcpStream),
+    Tls(Box<StreamOwned<ClientConnection, StdTcpStream, ClientConfig>>),
+}
+
+impl Read for PgWireStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for PgWireStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+type PgQueryRows = (Vec<(String, u32)>, Vec<Vec<Option<String>>>);
+
+struct PgClient {
+    stream: PgWireStream,
+    held: Vec<u8>,
+    server_cert_der: Option<Vec<u8>>,
+}
+
+fn pg_hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
+fn pg_salted_password(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut block = salt.to_vec();
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = pg_hmac(password.as_bytes(), &block);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = pg_hmac(password.as_bytes(), &u);
+        for (o, x) in out.iter_mut().zip(u) {
+            *o ^= x;
+        }
+    }
+    out
+}
+
+fn pg_frontend(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut m = vec![tag];
+    m.extend_from_slice(&i32::try_from(body.len() + 4).unwrap().to_be_bytes());
+    m.extend_from_slice(body);
+    m
+}
+
+fn pg_startup_packet(user: &str) -> Vec<u8> {
+    let mut body = 0x0003_0000u32.to_be_bytes().to_vec();
+    body.extend_from_slice(b"user\0");
+    body.extend_from_slice(user.as_bytes());
+    body.extend_from_slice(b"\0database\0");
+    body.extend_from_slice(user.as_bytes());
+    body.extend_from_slice(b"\0\0");
+    let mut p = u32::try_from(body.len() + 4)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    p.extend_from_slice(&body);
+    p
+}
+
+fn pg_error_fields(body: &[u8]) -> Vec<(u8, String)> {
+    body.split(|&b| b == 0)
+        .filter(|f| !f.is_empty())
+        .map(|f| (f[0], String::from_utf8(f[1..].to_vec()).unwrap()))
+        .collect()
+}
+
+static PG_CLIENT_PROVIDER: LazyLock<hyper_tls::crypto::CryptoProvider> =
+    LazyLock::new(hyper_tls::crypto::aws_lc_rs::default_provider);
+
+fn pg_tls_client_config(ca_pem: &str, alpn: Option<&[u8]>) -> ClientConfig {
+    use hyper_tls::pki_types::pem::PemObject;
+    let mut roots = RootCertStore::empty();
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for cert in certs {
+        roots.add(cert).unwrap();
+    }
+    let mut cfg = ClientConfig::builder_with_provider(&PG_CLIENT_PROVIDER)
+        .with_protocol_versions(hyper_tls::ALL_VERSIONS)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    if let Some(proto) = alpn {
+        cfg.alpn_protocols = vec![proto.to_vec()];
+    }
+    cfg
+}
+
+impl PgClient {
+    fn connect_plain(addr: SocketAddr) -> Self {
+        let stream = StdTcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Self {
+            stream: PgWireStream::Plain(stream),
+            held: Vec::new(),
+            server_cert_der: None,
+        }
+    }
+
+    fn connect_ssl_request(addr: SocketAddr, ca_pem: &str) -> Self {
+        let mut tcp = StdTcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        // SSLRequest: length=8, code=80877103
+        let mut req = 8u32.to_be_bytes().to_vec();
+        req.extend_from_slice(&80_877_103u32.to_be_bytes());
+        tcp.write_all(&req).unwrap();
+        tcp.flush().unwrap();
+        let mut reply = [0u8; 1];
+        tcp.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[0], b'S', "server must accept SSLRequest with 'S'");
+        Self::upgrade_tls(tcp, ca_pem, None)
+    }
+
+    fn connect_direct_tls(addr: SocketAddr, ca_pem: &str) -> Self {
+        let tcp = StdTcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Self::upgrade_tls(tcp, ca_pem, Some(b"postgresql"))
+    }
+
+    fn upgrade_tls(tcp: StdTcpStream, ca_pem: &str, alpn: Option<&[u8]>) -> Self {
+        let mut cfg = pg_tls_client_config(ca_pem, alpn);
+        let server_name = ServerName::try_from("127.0.0.1".to_owned()).unwrap();
+        let conn = ClientConnection::new(&mut cfg, server_name).unwrap();
+        let mut tls = StreamOwned::new(conn, cfg, tcp);
+        while tls.conn.is_handshaking() {
+            tls.conn
+                .complete_io(&mut tls.sock, &mut tls.config)
+                .unwrap();
+        }
+        let server_cert_der = tls
+            .conn
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|c| c.as_ref().to_vec());
+        Self {
+            stream: PgWireStream::Tls(Box::new(tls)),
+            held: Vec::new(),
+            server_cert_der,
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).unwrap();
+        self.stream.flush().unwrap();
+    }
+
+    fn recv(&mut self) -> Option<(u8, Vec<u8>)> {
+        loop {
+            if self.held.len() >= 5 {
+                let len = usize::try_from(u32::from_be_bytes(self.held[1..5].try_into().unwrap()))
+                    .unwrap();
+                if self.held.len() > len {
+                    let msg: Vec<u8> = self.held.drain(..=len).collect();
+                    return Some((msg[0], msg[5..].to_vec()));
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            let n = self.stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                return None;
+            }
+            self.held.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn try_log_in(&mut self, user: &str, pass: &str) -> Result<(), Vec<(u8, String)>> {
+        self.send(&pg_startup_packet(user));
+        let (tag, body) = self.recv().expect("server replied to startup");
+        if tag == b'E' {
+            return Err(pg_error_fields(&body));
+        }
+        assert_eq!((tag, &body[..4]), (b'R', &10i32.to_be_bytes()[..]));
+        let mechs: Vec<&str> = body[4..]
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| std::str::from_utf8(s).unwrap())
+            .collect();
+        let (use_plus, mech, gs2_header, cbind_bytes) = if let Some(cert_der) =
+            &self.server_cert_der
+            && mechs.contains(&scram::MECHANISM_PLUS)
+        {
+            let cert_hash: [u8; 32] = Sha256::digest(cert_der).into();
+            let gs2 = "p=tls-server-end-point,,";
+            let mut cbind = gs2.as_bytes().to_vec();
+            cbind.extend_from_slice(&cert_hash);
+            (true, scram::MECHANISM_PLUS, gs2, cbind)
+        } else {
+            assert!(mechs.contains(&scram::MECHANISM), "mechs: {mechs:?}");
+            (false, scram::MECHANISM, "n,,", b"n,,".to_vec())
+        };
+        let client_first_bare = "n=,r=p211aClientNonce01";
+        let data = format!("{gs2_header}{client_first_bare}");
+        let mut initial = mech.as_bytes().to_vec();
+        initial.push(0);
+        initial.extend_from_slice(&i32::try_from(data.len()).unwrap().to_be_bytes());
+        initial.extend_from_slice(data.as_bytes());
+        self.send(&pg_frontend(b'p', &initial));
+
+        let (tag, body) = self.recv().unwrap();
+        if tag == b'E' {
+            return Err(pg_error_fields(&body));
+        }
+        assert_eq!((tag, &body[..4]), (b'R', &11i32.to_be_bytes()[..]));
+        let server_first = String::from_utf8(body[4..].to_vec()).unwrap();
+        let attr = |name: &str| {
+            server_first
+                .split(',')
+                .find_map(|a| a.strip_prefix(name))
+                .unwrap()
+                .to_owned()
+        };
+        let salted = pg_salted_password(
+            pass,
+            &scram::base64_decode(attr("s=").as_bytes()).unwrap(),
+            attr("i=").parse().unwrap(),
+        );
+        let client_key = pg_hmac(&salted, b"Client Key");
+        let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+        let without_proof = format!("c={},r={}", scram::base64_encode(&cbind_bytes), attr("r="));
+        let auth_message = format!("{client_first_bare},{server_first},{without_proof}");
+        let signature = pg_hmac(&stored_key, auth_message.as_bytes());
+        let proof: Vec<u8> = client_key
+            .iter()
+            .zip(signature)
+            .map(|(k, s)| k ^ s)
+            .collect();
+        self.send(&pg_frontend(
+            b'p',
+            format!("{without_proof},p={}", scram::base64_encode(&proof)).as_bytes(),
+        ));
+
+        let (tag, body) = self.recv().unwrap();
+        if tag == b'E' {
+            return Err(pg_error_fields(&body));
+        }
+        assert_eq!((tag, &body[..4]), (b'R', &12i32.to_be_bytes()[..]));
+        if use_plus {
+            let server_sig = pg_hmac(&pg_hmac(&salted, b"Server Key"), auth_message.as_bytes());
+            assert_eq!(
+                body[4..],
+                format!("v={}", scram::base64_encode(&server_sig)).into_bytes()[..]
+            );
+        }
+        let (tag, body) = self.recv().unwrap();
+        assert_eq!((tag, body), (b'R', 0i32.to_be_bytes().to_vec()));
+        loop {
+            match self.recv().unwrap() {
+                (b'S' | b'K', _) => {}
+                (b'Z', _) => break,
+                (b'E', err) => return Err(pg_error_fields(&err)),
+                other => panic!("unexpected before ReadyForQuery: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn log_in(&mut self) {
+        self.try_log_in(PG_USER, PG_PASS).unwrap();
+    }
+
+    fn query(&mut self, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        let mut body = sql.as_bytes().to_vec();
+        body.push(0);
+        self.send(&pg_frontend(b'Q', &body));
+        let mut answer = Vec::new();
+        loop {
+            let msg = self.recv().expect("server answered query");
+            let done = msg.0 == b'Z';
+            answer.push(msg);
+            if done {
+                return answer;
+            }
+        }
+    }
+
+    fn query_rows(&mut self, sql: &str) -> PgQueryRows {
+        let msgs = self.query(sql);
+        let mut cols = Vec::new();
+        let mut rows = Vec::new();
+        for (tag, body) in msgs {
+            match tag {
+                b'E' => panic!("PG query error: {:?}", pg_error_fields(&body)),
+                b'T' => {
+                    let count = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let mut pos = 2;
+                    for _ in 0..count {
+                        let nul = body[pos..].iter().position(|&b| b == 0).unwrap();
+                        let name = String::from_utf8(body[pos..pos + nul].to_vec()).unwrap();
+                        pos += nul + 1;
+                        // table_oid(4) + attr_num(2) + type_oid(4) + type_size(2) + type_mod(4) + fmt(2)
+                        let type_oid =
+                            u32::from_be_bytes(body[pos + 6..pos + 10].try_into().unwrap());
+                        pos += 18;
+                        cols.push((name, type_oid));
+                    }
+                }
+                b'D' => {
+                    let count = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let mut pos = 2;
+                    let mut row = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+                        pos += 4;
+                        if len < 0 {
+                            row.push(None);
+                        } else {
+                            let len = usize::try_from(len).unwrap();
+                            row.push(Some(
+                                String::from_utf8(body[pos..pos + len].to_vec()).unwrap(),
+                            ));
+                            pos += len;
+                        }
+                    }
+                    rows.push(row);
+                }
+                _ => {}
+            }
+        }
+        (cols, rows)
+    }
+
+    fn close(mut self) {
+        self.send(&pg_frontend(b'X', b""));
+        let _ = self.recv();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Minimal HTTP/1.1 client for `/metrics`, `/healthz`, `/readyz`
+// -----------------------------------------------------------------------------
+
+fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+) -> (u16, BTreeMap<String, String>, String) {
+    let mut stream = StdTcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").expect("valid HTTP response");
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap();
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    (code, headers, body.to_owned())
+}
+
+// -----------------------------------------------------------------------------
+// Certificate Authority helper (via rcgen)
+// -----------------------------------------------------------------------------
+
+struct TestCa {
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    ca_pem: String,
+}
+
+impl TestCa {
+    fn new() -> Self {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let ca_pem = params.self_signed(&key).unwrap().pem();
+        Self {
+            issuer: rcgen::Issuer::new(params, key),
+            ca_pem,
+        }
+    }
+
+    fn issue(&self, dir: &Path, stem: &str) -> (TlsPaths, Vec<u8>) {
+        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        let der = cert.der().to_vec();
+        let cert_path = dir.join(format!("{stem}.pem"));
+        let key_path = dir.join(format!("{stem}.key"));
+        let roots_path = dir.join(format!("{stem}-roots.pem"));
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        std::fs::write(&roots_path, &self.ca_pem).unwrap();
+        (
+            TlsPaths {
+                cert: cert_path,
+                key: key_path,
+                roots: Some(roots_path),
+            },
+            der,
+        )
+    }
+}
+
+fn st(sql: &str, params: Vec<Value>) -> Statement {
+    Statement {
+        sql: sql.to_owned(),
+        params,
+    }
+}
+
+// =============================================================================
+// S11.1.1 — Simultaneous Multi-Protocol Convergence
+// =============================================================================
+
+#[test]
+fn s11_1_1_simultaneous_multi_protocol_convergence() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(base_spec(dir.path())).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+    let native_addr = daemon.native_addr().unwrap();
+    let local_path = daemon.local_path().unwrap().to_path_buf();
+
+    let mut pg = PgClient::connect_plain(pg_addr);
+    pg.log_in();
+    let keys = Keys::plain(secret_bytes());
+    let mut native_sql =
+        SqlClient::connect(&native_addr.to_string(), &keys, Duration::from_secs(10)).unwrap();
+    let mut native_ctl =
+        NativeControlClient::connect(&native_addr.to_string(), &keys, Duration::from_secs(10))
+            .unwrap();
+    let mut local = LocalOwnerClient::connect(&local_path, Duration::from_secs(10)).unwrap();
+
+    // 1. Create table and insert via PG wire; verify immediate RYW on native Q & local owner.
+    let created = pg.query("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT, src TEXT)");
+    assert_eq!(created.last().unwrap().0, b'Z');
+    pg.query("INSERT INTO items (id, val, src) VALUES (1, 'pg-1', 'pg')");
+
+    // Extended query protocol ($1, $2) via PG wire.
+    let mut parse = vec![0];
+    parse.extend_from_slice(b"INSERT INTO items (id, val, src) VALUES ($1, $2, 'pg-ext')\0");
+    parse.extend_from_slice(&[0, 0]);
+    let mut bind = vec![0, 0, 0, 0];
+    bind.extend_from_slice(&2u16.to_be_bytes());
+    for p in ["2", "pg-2"] {
+        bind.extend_from_slice(&u32::try_from(p.len()).unwrap().to_be_bytes());
+        bind.extend_from_slice(p.as_bytes());
+    }
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    let mut ext = pg_frontend(b'P', &parse);
+    ext.extend(pg_frontend(b'B', &bind));
+    ext.extend(pg_frontend(b'E', &[0, 0, 0, 0, 0]));
+    ext.extend(pg_frontend(b'S', b""));
+    pg.send(&ext);
+    loop {
+        let (tag, body) = pg.recv().unwrap();
+        assert_ne!(
+            tag,
+            b'E',
+            "extended PG write failed: {:?}",
+            pg_error_fields(&body)
+        );
+        if tag == b'Z' {
+            break;
+        }
+    }
+
+    let seen_by_native = native_sql
+        .read(st("SELECT id, val, src FROM items ORDER BY id", vec![]))
+        .unwrap();
+    assert_eq!(
+        seen_by_native.rows,
+        vec![
+            vec![
+                Value::Integer(1),
+                Value::Text("pg-1".into()),
+                Value::Text("pg".into()),
+            ],
+            vec![
+                Value::Integer(2),
+                Value::Text("pg-2".into()),
+                Value::Text("pg-ext".into()),
+            ],
+        ]
+    );
+
+    // 2. Update row 1 and insert row 3 via native Q; verify immediate RYW on PG wire.
+    native_sql
+        .write(vec![
+            st(
+                "UPDATE items SET val = ?1, src = 'native' WHERE id = ?2",
+                vec![Value::Text("native-updated-1".into()), Value::Integer(1)],
+            ),
+            st(
+                "INSERT INTO items (id, val, src) VALUES (?1, ?2, 'native')",
+                vec![Value::Integer(3), Value::Text("native-3".into())],
+            ),
+        ])
+        .unwrap();
+
+    let (_, pg_rows) = pg.query_rows("SELECT id, val, src FROM items ORDER BY id");
+    assert_eq!(
+        pg_rows,
+        vec![
+            vec![
+                Some("1".into()),
+                Some("native-updated-1".into()),
+                Some("native".into()),
+            ],
+            vec![Some("2".into()), Some("pg-2".into()), Some("pg-ext".into()),],
+            vec![
+                Some("3".into()),
+                Some("native-3".into()),
+                Some("native".into()),
+            ],
+        ]
+    );
+
+    // 3. Write row 4 via hyper_rt::local owner socket & write a Records entry; verify convergence.
+    local
+        .write(vec![st(
+            "INSERT INTO items (id, val, src) VALUES (4, 'local-4', 'local')",
+            vec![],
+        )])
+        .unwrap();
+    assert_eq!(
+        native_ctl.ask("count SELECT count(*) FROM items").unwrap(),
+        "4"
+    );
+
+    let ns = daemon.database().namespace("conv").unwrap();
+    ns.commit(
+        Tx {
+            conds: vec![],
+            writes: vec![RecordWrite::Put {
+                family: "items".into(),
+                key: b"k1".to_vec(),
+                value: b"v1".to_vec(),
+            }],
+        },
+        until(),
+    )
+    .unwrap();
+    let rec = ns
+        .get("items", b"k1", Consistency::Linearizable, until())
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.value, b"v1");
+
+    // 4. Concurrent interleaved writes across all 3 protocols (60 rows total, 0 anomalies).
+    let pg_t = std::thread::spawn(move || {
+        for i in 100..120 {
+            let ans = pg.query(&format!(
+                "INSERT INTO items (id, val, src) VALUES ({i}, 'p-{i}', 'pg')"
+            ));
+            assert!(
+                ans.iter().all(|(tag, _)| *tag != b'E'),
+                "pg concurrent insert failed: {ans:?}"
+            );
+        }
+        pg.close();
+    });
+    let native_t = std::thread::spawn(move || {
+        for i in 200..220 {
+            native_sql
+                .write(vec![st(
+                    "INSERT INTO items (id, val, src) VALUES (?1, ?2, 'native')",
+                    vec![Value::Integer(i), Value::Text(format!("n-{i}"))],
+                )])
+                .unwrap();
+        }
+    });
+    let local_path_t = local_path.to_path_buf();
+    let local_t = std::thread::spawn(move || {
+        let mut local_conn =
+            LocalOwnerClient::connect(&local_path_t, Duration::from_secs(10)).unwrap();
+        for i in 300..320 {
+            local_conn
+                .write(vec![st(
+                    "INSERT INTO items (id, val, src) VALUES (?1, ?2, 'local')",
+                    vec![Value::Integer(i), Value::Text(format!("l-{i}"))],
+                )])
+                .unwrap();
+        }
+    });
+    pg_t.join().unwrap();
+    native_t.join().unwrap();
+    local_t.join().unwrap();
+    drop(local);
+
+    let mut verify_pg = PgClient::connect_plain(pg_addr);
+    verify_pg.log_in();
+    let (_, count_rows) = verify_pg.query_rows("SELECT count(*) FROM items");
+    assert_eq!(count_rows, vec![vec![Some("64".into())]]);
+    verify_pg.close();
+
+    daemon.shutdown().unwrap();
+}
+
+// =============================================================================
+// S11.1.2 — Session Budget Enforcement (`53300` / `Refused::Full`) & O(cores)
+// =============================================================================
+
+#[test]
+fn s11_1_2_session_budget_enforcement_and_bounded_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    // First verify CoreIngress learns a positive bound from live descriptor + memory budgets.
+    let learned = CoreIngress::learned(0, 2, &amphora::memory::process()).unwrap();
+    assert!(
+        learned.max_sessions() > 0,
+        "learned max_sessions must be positive"
+    );
+
+    let mut spec = base_spec(dir.path());
+    spec.cores = Some(2);
+    spec.session_budget_override = Some(4);
+    let daemon = Daemon::start(spec).unwrap();
+    assert_eq!(daemon.shard_count(), 2);
+
+    let pg_addr = daemon.pg_addr().unwrap();
+    let native_addr = daemon.native_addr().unwrap();
+    let keys = Keys::plain(secret_bytes());
+
+    // Occupy all 4 session slots (2 PG + 2 native Q).
+    let mut pg1 = PgClient::connect_plain(pg_addr);
+    pg1.log_in();
+    let mut pg2 = PgClient::connect_plain(pg_addr);
+    pg2.log_in();
+    let mut n1 =
+        SqlClient::connect(&native_addr.to_string(), &keys, Duration::from_secs(10)).unwrap();
+    let n2 = SqlClient::connect(&native_addr.to_string(), &keys, Duration::from_secs(10)).unwrap();
+
+    // 5th PG connection receives typed FATAL 53300 (too_many_connections).
+    let mut pg_over = PgClient::connect_plain(pg_addr);
+    let err = pg_over
+        .try_log_in(PG_USER, PG_PASS)
+        .expect_err("5th PG connection must be refused 53300");
+    assert!(err.contains(&(b'S', "FATAL".to_owned())), "{err:?}");
+    assert!(err.contains(&(b'C', "53300".to_owned())), "{err:?}");
+
+    // 5th native Q connection receives typed Refusal::Full.
+    let native_over = SqlClient::connect(&native_addr.to_string(), &keys, Duration::from_secs(5));
+    let err = native_over
+        .err()
+        .expect("5th native Q connection must be refused Full");
+    assert!(
+        matches!(err.downcast_ref::<Refusal>(), Some(Refusal::Full { .. })),
+        "expected Refusal::Full, got: {err:#}"
+    );
+
+    // Active sessions keep working cleanly.
+    let (_, rows) = pg1.query_rows("SELECT 42");
+    assert_eq!(rows, vec![vec![Some("42".into())]]);
+    let t = n1.read(st("SELECT 99", vec![])).unwrap();
+    assert_eq!(t.rows, vec![vec![Value::Integer(99)]]);
+
+    // Release 1 slot -> new session is immediately admitted!
+    pg2.close();
+    drop(n2);
+    let mut pg3 = PgClient::connect_plain(pg_addr);
+    pg3.log_in();
+    let (_, rows) = pg3.query_rows("SELECT 7");
+    assert_eq!(rows, vec![vec![Some("7".into())]]);
+
+    // Open and close 32 sessions sequentially without changing shard count (0 thread-per-conn).
+    pg3.close();
+    for _ in 0..32 {
+        let mut c = PgClient::connect_plain(pg_addr);
+        c.log_in();
+        let (_, r) = c.query_rows("SELECT 1");
+        assert_eq!(r, vec![vec![Some("1".into())]]);
+        c.close();
+    }
+    assert_eq!(daemon.shard_count(), 2);
+
+    pg1.close();
+    drop(n1);
+    daemon.shutdown().unwrap();
+}
+
+// =============================================================================
+// S11.1.3 — Embedded <-> Binary Interoperability
+// =============================================================================
+
+#[test]
+fn s11_1_3_embedded_binary_interoperability() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.db");
+
+    // 1. Populate database directly via embedded Rust API (zero daemon).
+    {
+        let db = Database::open(&db_path, until()).unwrap();
+        db.call(until(), AnswerMax::fixed(), |c| {
+            c.execute_batch(
+                "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, balance REAL);
+                 INSERT INTO accounts VALUES (1, 'alice', 100.5);
+                 INSERT INTO accounts VALUES (2, 'bob', 250.25);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // 2. Start unified daemon over the exact same directory.
+    let daemon = Daemon::start(base_spec(dir.path())).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+    let local_path = daemon.local_path().unwrap().to_path_buf();
+
+    // Verify identical rows, schema, and deterministic PG type OIDs over PG wire.
+    let mut pg = PgClient::connect_plain(pg_addr);
+    pg.log_in();
+    let (cols, rows) = pg.query_rows("SELECT id, name, balance FROM accounts ORDER BY id");
+    assert_eq!(
+        cols,
+        vec![
+            ("id".to_owned(), 20),       // INT8OID
+            ("name".to_owned(), 25),     // TEXTOID
+            ("balance".to_owned(), 701)  // FLOAT8OID
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("1".into()), Some("alice".into()), Some("100.5".into())],
+            vec![Some("2".into()), Some("bob".into()), Some("250.25".into())],
+        ]
+    );
+    let (_, schema_rows) = pg.query_rows(
+        "SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name = 'accounts'",
+    );
+    assert_eq!(schema_rows.len(), 1);
+    assert_eq!(schema_rows[0][0].as_deref(), Some("accounts"));
+
+    // Query via `amphora sql` CLI against the running daemon's local socket.
+    let cli_live = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "sql",
+            local_path.to_str().unwrap(),
+            "SELECT id, name FROM accounts ORDER BY id",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli_live.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_live.stderr)
+    );
+    let live_out = String::from_utf8(cli_live.stdout).unwrap();
+    assert!(
+        live_out.contains("alice") && live_out.contains("bob"),
+        "{live_out}"
+    );
+
+    // Write a third row through PG wire, then shut down daemon cleanly.
+    pg.query("INSERT INTO accounts VALUES (3, 'carol', 500.0)");
+    pg.close();
+    daemon.shutdown().unwrap();
+
+    // 3. Query directly via embedded `amphora sql` CLI (no daemon!) and embedded Rust API.
+    let cli_embedded = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "sql",
+            db_path.to_str().unwrap(),
+            "--dialect",
+            "sqlite",
+            "SELECT count(*) FROM accounts",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli_embedded.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_embedded.stderr)
+    );
+    let emb_out = String::from_utf8(cli_embedded.stdout).unwrap();
+    assert!(emb_out.contains('3'), "{emb_out}");
+
+    let reopened = Database::open(&db_path, until()).unwrap();
+    let count: i64 = reopened
+        .query_local(until(), |c| {
+            Ok(c.query_row("SELECT count(*) FROM accounts", [], |r| r.get(0usize))?)
+        })
+        .unwrap();
+    assert_eq!(count, 3);
+}
+
+// =============================================================================
+// S11.1.4 — Local Owner Handoff over `hyper_rt::local`
+// =============================================================================
+
+#[test]
+fn s11_1_4_local_owner_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = base_spec(dir.path());
+    spec.pg_listen = None;
+    spec.native_listen = None;
+    spec.metrics_listen = None;
+    let daemon = Daemon::start(spec).unwrap();
+    let sock_path = daemon.local_path().unwrap().to_path_buf();
+
+    // Owner writes directly on the canonical Database.
+    daemon
+        .database()
+        .call(until(), AnswerMax::fixed(), |c| {
+            c.execute_batch(
+                "CREATE TABLE handoff (id INTEGER PRIMARY KEY, who TEXT);
+                 INSERT INTO handoff VALUES (1, 'owner');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Second client attaches via hyper_rt::local without opening a second conflicting engine.
+    let mut client = LocalOwnerClient::connect(&sock_path, Duration::from_secs(10)).unwrap();
+    let read = client
+        .read(st("SELECT id, who FROM handoff ORDER BY id", vec![]))
+        .unwrap();
+    assert_eq!(
+        read.rows,
+        vec![vec![Value::Integer(1), Value::Text("owner".into())]]
+    );
+
+    // Client writes through the owner; owner immediately observes it.
+    client
+        .write(vec![st(
+            "INSERT INTO handoff VALUES (2, 'local-client')",
+            vec![],
+        )])
+        .unwrap();
+
+    let seen_by_owner: i64 = daemon
+        .database()
+        .query_local(until(), |c| {
+            Ok(c.query_row("SELECT count(*) FROM handoff", [], |r| r.get(0usize))?)
+        })
+        .unwrap();
+    assert_eq!(seen_by_owner, 2);
+
+    // CLI `amphora sql <data_dir>` auto-detects `<data_dir>/amphora.sock` and hands off cleanly!
+    let cli = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "sql",
+            dir.path().to_str().unwrap(),
+            "SELECT who FROM handoff ORDER BY id",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let out = String::from_utf8(cli.stdout).unwrap();
+    assert!(
+        out.contains("owner") && out.contains("local-client"),
+        "{out}"
+    );
+
+    // Connecting to a missing local endpoint returns a clean error, never panics.
+    assert!(
+        LocalOwnerClient::connect(&dir.path().join("missing.sock"), Duration::from_secs(1))
+            .is_err()
+    );
+
+    drop(client);
+    daemon.shutdown().unwrap();
+}
+
+// =============================================================================
+// S11.2.2 — Live PG TLS & Peer/Native mTLS Certificate Rotation
+// =============================================================================
+
+#[test]
+fn s11_2_2_live_pg_and_peer_tls_cert_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new();
+    let (tls1, cert1_der) = ca.issue(dir.path(), "server");
+    let (client_tls, _) = ca.issue(dir.path(), "client");
+
+    let mut spec = base_spec(dir.path());
+    spec.tls = Some(tls1.clone());
+    let daemon = Daemon::start(spec).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+    let native_addr = daemon.native_addr().unwrap();
+    let metrics_addr = daemon.metrics_addr().unwrap();
+
+    // Open active connections BEFORE rotation:
+    // 1. PG SSLRequest + SCRAM-SHA-256-PLUS
+    let mut pg_ssl = PgClient::connect_ssl_request(pg_addr, &ca.ca_pem);
+    assert_eq!(
+        pg_ssl.server_cert_der.as_deref(),
+        Some(cert1_der.as_slice())
+    );
+    pg_ssl.log_in();
+    pg_ssl.query("CREATE TABLE rot (id INTEGER PRIMARY KEY, phase TEXT)");
+    pg_ssl.query("INSERT INTO rot VALUES (1, 'before')");
+
+    // 2. PG Direct TLS (ALPN postgresql) + SCRAM-SHA-256-PLUS
+    let mut pg_direct = PgClient::connect_direct_tls(pg_addr, &ca.ca_pem);
+    assert_eq!(
+        pg_direct.server_cert_der.as_deref(),
+        Some(cert1_der.as_slice())
+    );
+    pg_direct.log_in();
+
+    // 3. Native mTLS connection (ALPN amphora-serve)
+    let client_keys = Keys::from_tls_files(
+        secret_bytes(),
+        &serve::TlsFiles {
+            cert: client_tls.cert.clone(),
+            key: client_tls.key.clone(),
+            roots: client_tls.roots.clone().unwrap(),
+        },
+    )
+    .unwrap();
+    let mut native_active = NativeControlClient::connect(
+        &native_addr.to_string(),
+        &client_keys,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(
+        native_active.ask("count SELECT count(*) FROM rot").unwrap(),
+        "1"
+    );
+
+    // Failed reload (corrupt cert file) must fail closed and keep cert #1 active!
+    let backup_pem = std::fs::read(&tls1.cert).unwrap();
+    std::fs::write(&tls1.cert, b"not a valid PEM certificate").unwrap();
+    assert!(daemon.reload_tls().is_err());
+    std::fs::write(&tls1.cert, &backup_pem).unwrap();
+
+    // Rotate server cert+key files in place to cert #2 (same CA, distinct leaf cert/key).
+    let (tls2_tmp, cert2_der) = ca.issue(dir.path(), "server-next");
+    assert_ne!(cert1_der, cert2_der);
+    std::fs::copy(&tls2_tmp.cert, &tls1.cert).unwrap();
+    std::fs::copy(&tls2_tmp.key, &tls1.key).unwrap();
+
+    // Trigger live zero-downtime reload!
+    daemon.reload_tls().unwrap();
+
+    // Existing active connections stay alive uninterrupted!
+    pg_ssl.query("INSERT INTO rot VALUES (2, 'active-after-rotate')");
+    let (_, direct_rows) = pg_direct.query_rows("SELECT count(*) FROM rot");
+    assert_eq!(direct_rows, vec![vec![Some("2".into())]]);
+    assert_eq!(
+        native_active.ask("count SELECT count(*) FROM rot").unwrap(),
+        "2"
+    );
+
+    // New PG SSLRequest & Direct TLS connections IMMEDIATELY present cert #2 and pass SCRAM-PLUS!
+    let mut pg_new_ssl = PgClient::connect_ssl_request(pg_addr, &ca.ca_pem);
+    assert_eq!(
+        pg_new_ssl.server_cert_der.as_deref(),
+        Some(cert2_der.as_slice()),
+        "new SSLRequest handshake must serve rotated cert #2"
+    );
+    pg_new_ssl.log_in();
+    let (_, rows) = pg_new_ssl.query_rows("SELECT count(*) FROM rot");
+    assert_eq!(rows, vec![vec![Some("2".into())]]);
+
+    let mut pg_new_direct = PgClient::connect_direct_tls(pg_addr, &ca.ca_pem);
+    assert_eq!(
+        pg_new_direct.server_cert_der.as_deref(),
+        Some(cert2_der.as_slice()),
+        "new Direct TLS handshake must serve rotated cert #2"
+    );
+    pg_new_direct.log_in();
+    let (_, rows2) = pg_new_direct.query_rows("SELECT count(*) FROM rot");
+    assert_eq!(rows2, vec![vec![Some("2".into())]]);
+
+    // New native mTLS connection succeeds against rotated server cert too!
+    let mut native_new = NativeControlClient::connect(
+        &native_addr.to_string(),
+        &client_keys,
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(
+        native_new.ask("count SELECT count(*) FROM rot").unwrap(),
+        "2"
+    );
+
+    // Verify /metrics recorded both ok and error reload attempts.
+    let (code, _, body) = http_request(metrics_addr, "GET", "/metrics");
+    assert_eq!(code, 200);
+    assert!(
+        body.contains("amphora_daemon_tls_reloads_total{outcome=\"ok\"} 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("amphora_daemon_tls_reloads_total{outcome=\"error\"} 1"),
+        "{body}"
+    );
+
+    // Also test standalone `postgres::listener::Listener::with_tls` directly with live reload!
+    let standalone_dir = tempfile::tempdir().unwrap();
+    let pg_tls = PgTls::from_pem_files(&tls1.cert, &tls1.key).unwrap();
+    let db = amphora::postgres::execute::Database::open(
+        standalone_dir
+            .path()
+            .join("standalone.db")
+            .to_str()
+            .unwrap(),
+        amphora_engine::storage::versioned::memory::machine(),
+    )
+    .unwrap();
+    struct Unlimited;
+    impl Readings for Unlimited {
+        fn read(&self) -> Reading {
+            Reading {
+                limit: Some(u64::MAX),
+                resident: None,
+            }
+        }
+    }
+    let listener = Listener::new(pg_roles(), db, Budget::new(Box::new(Unlimited)), 4)
+        .unwrap()
+        .with_tls(pg_tls.clone());
+    assert_eq!(pg_tls.generation(), 0);
+    pg_tls.reload().unwrap();
+    assert_eq!(pg_tls.generation(), 1);
+    drop(listener);
+
+    pg_ssl.close();
+    pg_direct.close();
+    pg_new_ssl.close();
+    pg_new_direct.close();
+    drop(native_active);
+    drop(native_new);
+    daemon.shutdown().unwrap();
+}
+
+// =============================================================================
+// S11.2.3 — Graceful Stop, Drain, /readyz 503, Leadership Transfer & Crash Drill
+// =============================================================================
+
+#[test]
+fn s11_2_3_graceful_stop_and_abrupt_kill_recovery() {
+    // Part A: Graceful drain transitions /readyz -> 503 and refuses new sessions with 57P01 / ShuttingDown.
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(base_spec(dir.path())).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+    let native_addr = daemon.native_addr().unwrap();
+    let metrics_addr = daemon.metrics_addr().unwrap();
+
+    let (hz, _, _) = http_request(metrics_addr, "GET", "/healthz");
+    let (rz, _, _) = http_request(metrics_addr, "GET", "/readyz");
+    assert_eq!((hz, rz), (200, 200));
+
+    let mut pg = PgClient::connect_plain(pg_addr);
+    pg.log_in();
+    pg.query("CREATE TABLE durable_t (id INTEGER PRIMARY KEY, v TEXT)");
+    for i in 1..=10 {
+        pg.query(&format!("INSERT INTO durable_t VALUES ({i}, 'row-{i}')"));
+    }
+    pg.close();
+
+    // Hold an explicit in-flight guard and trigger draining.
+    let guard = daemon.lifecycle().enter_in_flight().unwrap();
+    assert!(daemon.lifecycle().begin_shutdown());
+    assert_eq!(daemon.lifecycle().state(), LifecycleState::Draining);
+    assert_eq!(
+        daemon.lifecycle().enter_in_flight().unwrap_err(),
+        Refused::ShuttingDown
+    );
+
+    // During drain: /healthz stays 200, /readyz flips immediately to 503!
+    let (hz_drain, _, _) = http_request(metrics_addr, "GET", "/healthz");
+    let (rz_drain, _, rz_body) = http_request(metrics_addr, "GET", "/readyz");
+    assert_eq!(hz_drain, 200);
+    assert_eq!(rz_drain, 503);
+    assert!(rz_body.contains("draining"), "{rz_body}");
+
+    // New PG connection during drain receives typed FATAL 57P01.
+    let mut refused_pg = PgClient::connect_plain(pg_addr);
+    let err = refused_pg
+        .try_log_in(PG_USER, PG_PASS)
+        .expect_err("draining daemon must refuse new PG login with 57P01");
+    assert!(err.contains(&(b'C', "57P01".to_owned())), "{err:?}");
+
+    // New native Q connection during drain is refused cleanly.
+    let keys = Keys::plain(secret_bytes());
+    let refused_native =
+        SqlClient::connect(&native_addr.to_string(), &keys, Duration::from_secs(5));
+    assert!(refused_native.is_err());
+
+    // Release in-flight guard and finish clean shutdown.
+    drop(guard);
+    daemon.shutdown().unwrap();
+
+    // Reopen embedded and verify all 10 commits survived.
+    {
+        let db = Database::open(&dir.path().join("state.db"), until()).unwrap();
+        let n: i64 = db
+            .query_local(until(), |c| {
+                Ok(c.query_row("SELECT count(*) FROM durable_t", [], |r| r.get(0usize))?)
+            })
+            .unwrap();
+        assert_eq!(n, 10);
+    }
+
+    // Part B: Replicated 3-node graceful leadership transfer via ReplicaHandle::transfer_any
+    // AND learned outgoing_limits() (proving OUTGOING_MESSAGES = 4096 is retired).
+    let cluster_dir = tempfile::tempdir().unwrap();
+    let secret_file = cluster_dir.path().join("secret");
+    std::fs::write(
+        &secret_file,
+        "0123456789abcdef0123456789abcdef-cluster-secret\n",
+    )
+    .unwrap();
+    let free_port = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let members: Vec<serve::Member> = (1..=3)
+        .map(|id| serve::Member {
+            node: id,
+            addr: format!("127.0.0.1:{}", free_port()),
+        })
+        .collect();
+    let mut nodes = Vec::new();
+    for m in &members {
+        let mut s = base_spec(&cluster_dir.path().join(format!("n{}", m.node)));
+        s.pg_listen = None;
+        s.local_owner = None;
+        s.metrics_listen = None;
+        s.native_listen = Some(m.addr.parse().unwrap());
+        s.cluster = ClusterMode::Replicated {
+            node_id: m.node,
+            voters: vec![1, 2, 3],
+            peers: members.clone(),
+            region: None,
+            durability: amphora_api::replication::Durability::Persisted,
+            quorum_guard: false,
+        };
+        s.cores = Some(1);
+        nodes.push(Daemon::start(s).unwrap());
+    }
+    let leader_status = nodes[0]
+        .database()
+        .replica()
+        .unwrap()
+        .wait_leader(0, until())
+        .unwrap();
+    let leader_idx = usize::try_from(leader_status.leader - 1).unwrap();
+    let leader_replica = nodes[leader_idx].database().replica().unwrap();
+    // Learned outgoing_limits() is live and positive.
+    let limits = leader_replica.outgoing_limits().unwrap();
+    assert!(limits.messages >= 1 && limits.bytes > 0, "{limits:?}");
+
+    // Write on leader, then gracefully shut down the leader -> triggers transfer_any!
+    nodes[leader_idx]
+        .database()
+        .call(until(), AnswerMax::fixed(), |c| {
+            c.execute_batch(
+                "CREATE TABLE repl (id INTEGER PRIMARY KEY); INSERT INTO repl VALUES (1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let old_leader = leader_status.leader;
+    let leader_node = nodes.remove(leader_idx);
+    leader_node.shutdown().unwrap();
+
+    // Remaining two nodes elect a new leader != old_leader and hold the committed row.
+    let new_status = nodes[0]
+        .database()
+        .replica()
+        .unwrap()
+        .wait_leader(leader_status.term, until())
+        .unwrap();
+    assert_ne!(new_status.leader, old_leader);
+    let new_leader_idx = nodes
+        .iter()
+        .position(|n| {
+            n.database().replica().unwrap().status().unwrap().node_id == new_status.leader
+        })
+        .unwrap();
+    let survived: i64 = nodes[new_leader_idx]
+        .database()
+        .query(until(), AnswerMax::fixed(), |c| {
+            Ok(c.query_row("SELECT count(*) FROM repl", [], |r| r.get(0usize))?)
+        })
+        .unwrap();
+    assert_eq!(survived, 1);
+    for node in nodes {
+        node.shutdown().unwrap();
+    }
+
+    // Part C: Real binary abrupt kill (`kill -9`) recovery + graceful `SIGTERM` exit 0!
+    let bin_dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "start",
+            "--data",
+            bin_dir.path().to_str().unwrap(),
+            "--pg",
+            "127.0.0.1:0",
+            "--listen",
+            "127.0.0.1:0",
+            "--metrics",
+            "127.0.0.1:0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut ready_line = String::new();
+    stderr.read_line(&mut ready_line).unwrap();
+    assert!(
+        ready_line.contains("amphora: serving"),
+        "expected startup banner, got: {ready_line:?}"
+    );
+    let local_sock = bin_dir.path().join("amphora.sock");
+    let mut local = LocalOwnerClient::connect(&local_sock, Duration::from_secs(10)).unwrap();
+    local
+        .write(vec![
+            st("CREATE TABLE crash_t (id INTEGER PRIMARY KEY)", vec![]),
+            st("INSERT INTO crash_t VALUES (101)", vec![]),
+            st("INSERT INTO crash_t VALUES (102)", vec![]),
+        ])
+        .unwrap();
+    drop(local);
+
+    // Abrupt kill (SIGKILL / TerminateProcess)!
+    child.kill().unwrap();
+    let _ = child.wait().unwrap();
+
+    // Reopen after abrupt kill: every acknowledged commit must survive!
+    {
+        let db = Database::open(&bin_dir.path().join("state.db"), until()).unwrap();
+        let rows: Vec<i64> = db
+            .query_local(until(), |c| {
+                let mut stmt = c.prepare("SELECT id FROM crash_t ORDER BY id")?;
+                let mut out = Vec::new();
+                stmt.each([], |vals| {
+                    if let Some(Value::Integer(id)) = vals.first() {
+                        out.push(*id);
+                    }
+                    Ok(true)
+                })?;
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(rows, vec![101, 102]);
+    }
+
+    // Real binary graceful SIGTERM -> exit code 0 (Unix).
+    #[cfg(unix)]
+    {
+        let mut child2 = Command::new(env!("CARGO_BIN_EXE_amphora"))
+            .args([
+                "start",
+                "--data",
+                bin_dir.path().to_str().unwrap(),
+                "--pg",
+                "127.0.0.1:0",
+                "--listen",
+                "127.0.0.1:0",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr2 = BufReader::new(child2.stderr.take().unwrap());
+        let mut line2 = String::new();
+        stderr2.read_line(&mut line2).unwrap();
+        assert!(line2.contains("amphora: serving"), "{line2:?}");
+        let pid = child2.id();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(kill_status.success());
+        let exit = child2.wait().unwrap();
+        assert_eq!(exit.code(), Some(0), "SIGTERM must exit cleanly with 0");
+    }
+}
+
+// =============================================================================
+// `/metrics`, `/healthz`, `/readyz` Contract + Built-in CLI (`bench`, `backup`/`restore`, `status`)
+// =============================================================================
+
+#[test]
+fn metrics_healthz_readyz_contract_and_cli_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(base_spec(dir.path())).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+    let native_addr = daemon.native_addr().unwrap();
+    let metrics_addr = daemon.metrics_addr().unwrap();
+    let local_path = daemon.local_path().unwrap().to_path_buf();
+
+    // 1. Check /healthz, /readyz, 404, 405.
+    let (code, _, body) = http_request(metrics_addr, "GET", "/healthz");
+    assert_eq!(code, 200);
+    assert_eq!(body.trim(), "ok");
+
+    let (code, _, body) = http_request(metrics_addr, "GET", "/readyz");
+    assert_eq!(code, 200);
+    assert_eq!(body.trim(), "ready");
+
+    let (code, _, _) = http_request(metrics_addr, "GET", "/does-not-exist");
+    assert_eq!(code, 404);
+
+    let (code, _, _) = http_request(metrics_addr, "POST", "/metrics");
+    assert_eq!(code, 405);
+
+    // 2. Drive real PG + native queries and verify counter increments + OpenMetrics contract.
+    let mut pg = PgClient::connect_plain(pg_addr);
+    pg.log_in();
+    let (_, _) = pg.query_rows("SELECT 1");
+    let (_, _) = pg.query_rows("SELECT 2");
+    pg.close();
+
+    let keys = Keys::plain(secret_bytes());
+    let mut native =
+        SqlClient::connect(&native_addr.to_string(), &keys, Duration::from_secs(10)).unwrap();
+    native.read(st("SELECT 3", vec![])).unwrap();
+    drop(native);
+
+    let (code, headers, body) = http_request(metrics_addr, "GET", "/metrics");
+    assert_eq!(code, 200);
+    assert!(
+        headers
+            .get("content-type")
+            .is_some_and(|ct| ct.contains("text/plain")),
+        "{headers:?}"
+    );
+
+    // Independent OpenMetrics / Prometheus validator.
+    let mut help_seen = BTreeSet::new();
+    let mut type_seen = BTreeSet::new();
+    let mut series: BTreeMap<String, f64> = BTreeMap::new();
+    let forbidden_labels = [
+        "user",
+        "client",
+        "ip",
+        "addr",
+        "query",
+        "sql",
+        "session_id",
+        "id",
+    ];
+
+    for line in body.lines().filter(|l| !l.trim().is_empty()) {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let name = rest.split_whitespace().next().unwrap();
+            assert!(name.starts_with("amphora_"), "non-amphora metric: {name}");
+            help_seen.insert(name.to_owned());
+        } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let mut parts = rest.split_whitespace();
+            let name = parts.next().unwrap();
+            let kind = parts.next().unwrap();
+            assert!(matches!(kind, "counter" | "gauge" | "histogram"), "{line}");
+            type_seen.insert(name.to_owned());
+        } else if line.starts_with('#') {
+            panic!("unexpected comment line: {line}");
+        } else {
+            let (metric_part, val_str) = line.rsplit_once(' ').expect("metric value pair");
+            let val: f64 = val_str.parse().expect("numeric sample value");
+            assert!(val.is_finite(), "non-finite metric: {line}");
+            let base_name = metric_part.split('{').next().unwrap();
+            assert!(base_name.starts_with("amphora_"), "{line}");
+            assert!(
+                help_seen.contains(base_name),
+                "missing HELP for {base_name}"
+            );
+            assert!(
+                type_seen.contains(base_name),
+                "missing TYPE for {base_name}"
+            );
+            // Verify zero high-cardinality label keys.
+            if let Some(lbls) = metric_part
+                .strip_prefix(base_name)
+                .and_then(|s| s.strip_prefix('{'))
+                .and_then(|s| s.strip_suffix('}'))
+            {
+                for pair in lbls.split(',') {
+                    let (k, _) = pair.split_once('=').expect("label k=v");
+                    assert!(
+                        !forbidden_labels.contains(&k),
+                        "high-cardinality label {k:?} in {line}"
+                    );
+                }
+            }
+            series.insert(metric_part.to_owned(), val);
+        }
+    }
+
+    assert!(
+        *series
+            .get("amphora_daemon_queries_total{protocol=\"pg\",outcome=\"ok\"}")
+            .unwrap_or(&0.0)
+            >= 2.0,
+        "{body}"
+    );
+    assert!(
+        *series
+            .get("amphora_daemon_queries_total{protocol=\"native\",outcome=\"ok\"}")
+            .unwrap_or(&0.0)
+            >= 1.0,
+        "{body}"
+    );
+    assert_eq!(series.get("amphora_daemon_up"), Some(&1.0));
+    assert_eq!(series.get("amphora_daemon_ready"), Some(&1.0));
+    assert!(series.contains_key("amphora_daemon_memory_held_bytes{use=\"caches\"}"));
+    assert!(series.contains_key("amphora_daemon_query_duration_seconds_total{protocol=\"pg\"}"));
+
+    // 3. CLI `amphora status <local_sock>` works against running daemon!
+    let status_out = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args(["status", local_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        status_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_txt = String::from_utf8(status_out.stdout).unwrap();
+    assert!(status_txt.contains("ready=true"), "{status_txt}");
+
+    daemon.shutdown().unwrap();
+
+    // 4. Built-in `amphora bench` works standalone without `bench/` crate!
+    let bench_dir = tempfile::tempdir().unwrap();
+    let bench_out = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "bench",
+            "--data",
+            bench_dir.path().to_str().unwrap(),
+            "--rows",
+            "64",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bench_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+    let bench_txt = String::from_utf8(bench_out.stdout).unwrap();
+    assert!(bench_txt.contains("verified: 64/64"), "{bench_txt}");
+
+    // 5. CLI `amphora sql --dialect postgres` works embedded without a daemon!
+    let pg_emb_dir = tempfile::tempdir().unwrap();
+    let pg_emb_db = pg_emb_dir.path().join("pg.db");
+    let pg_sql_out = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "sql",
+            pg_emb_db.to_str().unwrap(),
+            "--dialect",
+            "postgres",
+            "SELECT 1 + 2 AS sum",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pg_sql_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&pg_sql_out.stderr)
+    );
+    assert!(String::from_utf8(pg_sql_out.stdout).unwrap().contains('3'));
+
+    // 6. CLI `amphora backup` + `amphora restore` round-trip!
+    let bk_dir = tempfile::tempdir().unwrap();
+    let src_db = bk_dir.path().join("src.db");
+    let archive = bk_dir.path().join("archive");
+    let dst_db = bk_dir.path().join("dst.db");
+    {
+        let db = Database::open(&src_db, until()).unwrap();
+        db.call(until(), AnswerMax::fixed(), |c| {
+            c.execute_batch(
+                "CREATE TABLE bk(k INTEGER PRIMARY KEY); INSERT INTO bk VALUES (777);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let bk_out = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "backup",
+            src_db.to_str().unwrap(),
+            archive.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bk_out.status.code(),
+        Some(0),
+        "backup stderr: {}",
+        String::from_utf8_lossy(&bk_out.stderr)
+    );
+    let rst_out = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            archive.to_str().unwrap(),
+            dst_db.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rst_out.status.code(),
+        Some(0),
+        "restore stderr: {}",
+        String::from_utf8_lossy(&rst_out.stderr)
+    );
+    let restored = Database::open(&dst_db, until()).unwrap();
+    let val: i64 = restored
+        .query_local(until(), |c| {
+            Ok(c.query_row("SELECT k FROM bk", [], |r| r.get(0usize))?)
+        })
+        .unwrap();
+    assert_eq!(val, 777);
+}

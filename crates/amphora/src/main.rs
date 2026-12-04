@@ -8,15 +8,21 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|a| a.into_string().ok())
         .collect();
-    // postgres (docs/design/postgres.md), serve, health, ask and drill (CP-T1.13); anything else is
-    // `reply`'s.
+    // Unified daemon/CLI (`start`, `sql`, `bench`, `backup`, `restore`, `status` — Phase 11),
+    // postgres (docs/design/postgres.md), serve, health, ask, member and drill (CP-T1.13);
+    // anything else is `reply`'s.
     let plain: Option<Vec<String>> = args.iter().cloned().collect();
     let served = plain.and_then(|plain| {
-        amphora::postgres::listener::command(&plain, |addr| {
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "amphora: PostgreSQL listening on {addr}"
-            );
+        amphora::daemon::command(&plain, |summary| {
+            let _ = writeln!(std::io::stderr().lock(), "amphora: serving {summary}");
+        })
+        .or_else(|| {
+            amphora::postgres::listener::command(&plain, |addr| {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "amphora: PostgreSQL listening on {addr}"
+                );
+            })
         })
         .or_else(|| {
             amphora::serve::command(&plain, |addr| {

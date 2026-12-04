@@ -165,6 +165,14 @@ type FloorSession = Box<dyn FnOnce(&mut Db) -> anyhow::Result<()> + Send>;
 type Durable<F = LogDevice> = Replica<GroupStore<F>, crate::replication::Machine, Bytes>;
 type Response<T> = mpsc::SyncSender<Result<T, Refusal>>;
 
+/// Learned outgoing queue bounds (`Outgoing::bound`, QB.1): bytes and messages drained within an
+/// election timeout, bounded by the process memory room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutgoingBound {
+    pub bytes: u64,
+    pub messages: usize,
+}
+
 /// A bounded ingress and egress handle. Clones share one product-owned Raft actor.
 #[derive(Clone)]
 pub struct ReplicaHandle {
@@ -2217,6 +2225,7 @@ fn answer<T>(response: Response<T>, result: Result<T, Refusal>) {
 impl ReplicaHandle {
     /// This member's owner's end, which those that wait for the memory budget's room for its work
     /// hear ([`crate::memory::Budget::take_until`], lane perf-A28).
+    #[cfg(feature = "server")]
     pub(crate) fn ending(&self) -> &crate::memory::Ending {
         &self.shared.room.line.ending
     }
@@ -2346,8 +2355,17 @@ impl ReplicaHandle {
     /// The queue's learned message limit (QB.1). It can fall below the records already
     /// queued. A host draining the entire backlog in one pass uses [`Self::drain_all`].
     pub fn outgoing_bound(&self) -> Result<usize, Refusal> {
-        let messages = locked(&self.shared.outgoing)?.bound.messages;
-        Ok(usize::try_from(messages).unwrap_or(usize::MAX).max(1))
+        Ok(self.outgoing_limits()?.messages)
+    }
+
+    /// The queue's learned byte and message limits (`Outgoing::bound`, QB.1). Hosts size peer
+    /// queues dynamically from these bounds instead of a fixed message constant.
+    pub fn outgoing_limits(&self) -> Result<OutgoingBound, Refusal> {
+        let bound = locked(&self.shared.outgoing)?.bound;
+        Ok(OutgoingBound {
+            bytes: bound.bytes.max(1),
+            messages: usize::try_from(bound.messages).unwrap_or(usize::MAX).max(1),
+        })
     }
 
     /// Takes every record queued when the drain acquires the queue lock. The allocation
@@ -2634,6 +2652,41 @@ impl ReplicaHandle {
                 mpsc::RecvTimeoutError::Timeout => unknown(),
                 mpsc::RecvTimeoutError::Disconnected => unknown(),
             })?
+    }
+
+    /// Gracefully hands off leadership to any other voter in the current configuration before
+    /// `until`. Returns `Ok(None)` immediately when this member is not the leader or is a lone
+    /// voter; otherwise returns the transferred status once another voter takes leadership.
+    pub fn transfer_any(&self, until: Instant) -> Result<Option<ReplicaStatus>, Refusal> {
+        let current = self.status()?;
+        if current.leader != current.node_id {
+            return Ok(None);
+        }
+        let targets: Vec<u64> = current
+            .voters
+            .iter()
+            .copied()
+            .filter(|voter| *voter != current.node_id)
+            .collect();
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        let mut last_err = None;
+        for target in targets {
+            if Instant::now() >= until {
+                return Err(Refusal::Timeout);
+            }
+            match self.transfer(target, until) {
+                Ok(status) => return Ok(Some(status)),
+                Err(Refusal::NotLeader { .. }) => return Ok(None),
+                Err(err @ (Refusal::Timeout | Refusal::Fenced(_))) => return Err(err),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        match last_err {
+            Some(err) => Err(err),
+            None => Ok(None),
+        }
     }
 
     /// The replicated class's counters (`crate::meter::REPLICA_METRICS`), for the host to export:

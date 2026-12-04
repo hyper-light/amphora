@@ -8,9 +8,15 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["server", "cli"]
+server = []
+cli = ["server"]
+
 [[bin]]
 name = "amphora"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 amphora-api = { path = "../api" }
