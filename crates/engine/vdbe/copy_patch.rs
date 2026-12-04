@@ -20,7 +20,7 @@
 
 use crate::vdbe::jit_mem::{CodeArena, CodeArenaError, EpochSlotGuard, ExecPolicy, SlotTicket};
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 /// One pre-assembled operation: its machine code and where its operands go.
@@ -1201,6 +1201,10 @@ impl KernelPlan {
         })
     }
 
+    pub fn agg(&self) -> Option<AggWhere> {
+        self.agg
+    }
+
     pub fn slots(&self) -> usize {
         self.types.len()
     }
@@ -1242,6 +1246,63 @@ impl Batch {
 
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Resizes this batch to hold `rows` rows, reusing existing backing capacity when possible.
+    pub fn prepare_rows(&mut self, rows: usize) -> Result<(), PlanError> {
+        let cells = self
+            .types
+            .len()
+            .checked_mul(rows)
+            .ok_or(PlanError::SizeOverflow)?;
+        self.values.clear();
+        self.nulls.clear();
+        self.values
+            .try_reserve(cells)
+            .map_err(|_| PlanError::SizeOverflow)?;
+        self.nulls
+            .try_reserve(cells)
+            .map_err(|_| PlanError::SizeOverflow)?;
+        self.values.resize(cells, 0);
+        self.nulls.resize(cells, 0);
+        self.rows = rows;
+        Ok(())
+    }
+
+    /// Compacts a partially filled batch from `self.rows` down to `new_rows` (`new_rows <= self.rows`)
+    /// so every input slot stays contiguous in slot-major order without reallocating.
+    pub fn compact_rows(&mut self, new_rows: usize) -> Result<(), PlanError> {
+        if new_rows > self.rows {
+            return Err(PlanError::RowOutOfRange { row: new_rows });
+        }
+        if new_rows == self.rows {
+            return Ok(());
+        }
+        let old_rows = self.rows;
+        for slot in 1..self.inputs {
+            let src = slot.checked_mul(old_rows).ok_or(PlanError::SizeOverflow)?;
+            let src_end = src.checked_add(new_rows).ok_or(PlanError::SizeOverflow)?;
+            let dst = slot.checked_mul(new_rows).ok_or(PlanError::SizeOverflow)?;
+            if src_end > self.values.len() || src_end > self.nulls.len() {
+                return Err(PlanError::SizeOverflow);
+            }
+            self.values.copy_within(src..src_end, dst);
+            self.nulls.copy_within(src..src_end, dst);
+        }
+        let cells = self
+            .types
+            .len()
+            .checked_mul(new_rows)
+            .ok_or(PlanError::SizeOverflow)?;
+        self.values.truncate(cells);
+        self.nulls.truncate(cells);
+        self.rows = new_rows;
+        Ok(())
+    }
+
+    /// Reads the cell at `(slot, row)`.
+    pub fn read_cell(&self, slot: usize, row: usize) -> Cell {
+        self.cell(slot, row)
     }
 
     /// Whether the batch was laid out for `plan`: the same slot types, and as many inputs.
@@ -1502,7 +1563,7 @@ fn kbn_int(kbn: (f64, f64), v: i64) -> (f64, f64) {
     }
 }
 
-fn truthy(cell: Cell) -> bool {
+pub(crate) fn truthy(cell: Cell) -> bool {
     match cell {
         Cell::Null => false,
         Cell::Int(v) => v != 0,
@@ -1705,40 +1766,71 @@ pub fn run_tier0(
     dialect: Dialect,
     agg: &mut AggState,
 ) -> Result<Vec<Cell>, KernelError> {
+    match plan.output() {
+        Some((slot, _)) => run_tier0_slots(plan, batch, dialect, agg, &[slot]),
+        None => run_tier0_slots(plan, batch, dialect, agg, &[]),
+    }
+}
+
+/// Tier 0 over an explicit set of output slots, emitted row-major (`rows * out_slots.len()`).
+pub fn run_tier0_slots(
+    plan: &KernelPlan,
+    batch: &Batch,
+    dialect: Dialect,
+    agg: &mut AggState,
+    out_slots: &[usize],
+) -> Result<Vec<Cell>, KernelError> {
     if !batch.fits(plan) {
         return Err(PlanError::BatchMismatch.into());
     }
-    let mut regs: Vec<Cell> = Vec::with_capacity(plan.slots());
-    let mut out = Vec::with_capacity(batch.rows);
+    let out_len = batch
+        .rows
+        .checked_mul(out_slots.len())
+        .ok_or(PlanError::SizeOverflow)?;
+    let mut regs: Vec<Cell> = Vec::new();
+    regs.try_reserve_exact(plan.slots())
+        .map_err(|_| PlanError::SizeOverflow)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len)
+        .map_err(|_| PlanError::SizeOverflow)?;
     for row in 0..batch.rows {
-        regs.clear();
-        for slot in 0..plan.inputs {
-            regs.push(read(dialect, batch.cell(slot, row)));
-        }
-        for op in &plan.ops {
-            let reg = |slot: u16| regs.get(usize::from(slot)).copied().unwrap_or(Cell::Null);
-            let cell = match *op {
-                Op::Imm(v) => Cell::Int(v),
-                Op::IntArith(op, a, b) | Op::RealArith(op, a, b) => {
-                    arith(dialect, op, reg(a), reg(b))?
-                }
-                Op::IntCmp(op, a, b) | Op::RealCmp(op, a, b) => {
-                    compare(dialect, op, reg(a), reg(b))
-                }
-                Op::Neg(a) => negate(dialect, reg(a))?,
-                Op::And(a, b) => and3(reg(a), reg(b)),
-            };
-            regs.push(cell);
-        }
-        if let Some(AggWhere { pred, val }) = plan.agg {
-            let reg = |slot: u16| regs.get(usize::from(slot)).copied().unwrap_or(Cell::Null);
-            agg.add(dialect, reg(pred), reg(val))?;
-        }
-        if let Some((slot, _)) = plan.output() {
+        eval_tier0_row(plan, batch, row, dialect, agg, &mut regs)?;
+        for &slot in out_slots {
             out.push(regs.get(slot).copied().unwrap_or(Cell::Null));
         }
     }
     Ok(out)
+}
+
+/// Evaluates a single row of `batch` on Tier 0 into `regs`, folding `plan.agg` into `agg`.
+pub(crate) fn eval_tier0_row(
+    plan: &KernelPlan,
+    batch: &Batch,
+    row: usize,
+    dialect: Dialect,
+    agg: &mut AggState,
+    regs: &mut Vec<Cell>,
+) -> Result<(), KernelError> {
+    regs.clear();
+    for slot in 0..plan.inputs {
+        regs.push(read(dialect, batch.cell(slot, row)));
+    }
+    for op in &plan.ops {
+        let reg = |slot: u16| regs.get(usize::from(slot)).copied().unwrap_or(Cell::Null);
+        let cell = match *op {
+            Op::Imm(v) => Cell::Int(v),
+            Op::IntArith(op, a, b) | Op::RealArith(op, a, b) => arith(dialect, op, reg(a), reg(b))?,
+            Op::IntCmp(op, a, b) | Op::RealCmp(op, a, b) => compare(dialect, op, reg(a), reg(b)),
+            Op::Neg(a) => negate(dialect, reg(a))?,
+            Op::And(a, b) => and3(reg(a), reg(b)),
+        };
+        regs.push(cell);
+    }
+    if let Some(AggWhere { pred, val }) = plan.agg {
+        let reg = |slot: u16| regs.get(usize::from(slot)).copied().unwrap_or(Cell::Null);
+        agg.add(dialect, reg(pred), reg(val))?;
+    }
+    Ok(())
 }
 
 /// The kernel's argument; field offsets are the stencils' (`a64.s`, `x64.s`).
@@ -1930,15 +2022,59 @@ pub fn should_promote_to_stencil(cumulative_interp_ns: u64, measured_stitch_ns: 
     measured_stitch_ns > 0 && cumulative_interp_ns >= measured_stitch_ns
 }
 
+/// Execution tier selection policy for [`Executor`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TierPolicy {
+    /// Start on Tier 0 and promote to Tier 1 once cumulative interpreted time reaches the
+    /// measured stitch cost (`should_promote_to_stencil`).
+    #[default]
+    Adaptive,
+    /// Always run on Tier 0; never stitch or call Tier-1 machine code.
+    ForceTier0,
+    /// Compile and invoke Tier 1 immediately on the first batch (still falling back cleanly to
+    /// Tier 0 on deopt or if executable memory is unavailable).
+    ForceTier1,
+}
+
+impl TierPolicy {
+    fn to_u8(self) -> u8 {
+        match self {
+            TierPolicy::Adaptive => 0,
+            TierPolicy::ForceTier0 => 1,
+            TierPolicy::ForceTier1 => 2,
+        }
+    }
+
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => TierPolicy::ForceTier0,
+            2 => TierPolicy::ForceTier1,
+            _ => TierPolicy::Adaptive,
+        }
+    }
+}
+
 /// Non-vacuity counters: what each tier actually did.
 #[derive(Debug, Default)]
 pub struct TierStats {
+    pub tier0_execs: AtomicU64,
     pub tier1_compiled: AtomicU64,
     pub tier1_execs: AtomicU64,
     pub tier0_fallbacks: AtomicU64,
     pub evictions: AtomicU64,
     /// Tier-1 runs that stopped at an overflow, zero divisor or non-finite value.
     pub deopts: AtomicU64,
+}
+
+/// Point-in-time snapshot of [`TierStats`] counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TierStatsSnapshot {
+    pub tier0_execs: u64,
+    pub tier1_compiled: u64,
+    pub tier1_execs: u64,
+    pub tier0_fallbacks: u64,
+    pub evictions: u64,
+    pub deopts: u64,
 }
 
 impl TierStats {
@@ -1948,6 +2084,17 @@ impl TierStats {
 
     pub fn get(counter: &AtomicU64) -> u64 {
         counter.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn snapshot(&self) -> TierStatsSnapshot {
+        TierStatsSnapshot {
+            tier0_execs: Self::get(&self.tier0_execs),
+            tier1_compiled: Self::get(&self.tier1_compiled),
+            tier1_execs: Self::get(&self.tier1_execs),
+            tier0_fallbacks: Self::get(&self.tier0_fallbacks),
+            evictions: Self::get(&self.evictions),
+            deopts: Self::get(&self.deopts),
+        }
     }
 }
 
@@ -1985,6 +2132,7 @@ pub struct Executor {
     isa: Option<Isa>,
     stats: TierStats,
     measured_stitch_ns: AtomicU64,
+    policy: AtomicU8,
 }
 
 /// A compiled kernel pinned against eviction while it runs.
@@ -2002,6 +2150,265 @@ pub struct ScanOutcome {
     pub promoted_at: Option<usize>,
 }
 
+/// Explicit tier state of a streaming [`ScanSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionMode {
+    ForcedTier0,
+    Interpreting { interp_ns: u64 },
+    Compiled(CompiledKernel),
+    Fallback,
+}
+
+/// Stateful streaming driver for running a [`KernelPlan`] batch-by-batch through [`Executor`]
+/// with mid-scan ski-rental promotion (`S9.1.2`) and reusable [`Batch`] buffers.
+pub struct ScanSession<'a> {
+    executor: &'a Executor,
+    plan: &'a KernelPlan,
+    dialect: Dialect,
+    agg: AggState,
+    mode: SessionMode,
+    promoted_at: Option<usize>,
+    batches_run: usize,
+}
+
+impl<'a> ScanSession<'a> {
+    pub fn new(
+        executor: &'a Executor,
+        plan: &'a KernelPlan,
+        dialect: Dialect,
+        calibrate_if_adaptive: bool,
+    ) -> Self {
+        Self::with_carry(executor, plan, dialect, 0, None, calibrate_if_adaptive)
+    }
+
+    /// Starts a streaming session carrying prior interpreted time and/or a cached compiled kernel
+    /// across repeated executions of a prepared statement.
+    pub fn with_carry(
+        executor: &'a Executor,
+        plan: &'a KernelPlan,
+        dialect: Dialect,
+        initial_interp_ns: u64,
+        cached_kernel: Option<CompiledKernel>,
+        calibrate_if_adaptive: bool,
+    ) -> Self {
+        let policy = executor.tier_policy();
+        let mode = match policy {
+            TierPolicy::ForceTier0 => SessionMode::ForcedTier0,
+            TierPolicy::ForceTier1 => {
+                if executor.arena.is_err() || executor.isa.is_none() {
+                    SessionMode::Fallback
+                } else if let Some(k) = cached_kernel.filter(|k| k.plan == plan.id) {
+                    SessionMode::Compiled(k)
+                } else {
+                    match executor.compile(plan) {
+                        Ok(k) => SessionMode::Compiled(k),
+                        Err(_) => SessionMode::Fallback,
+                    }
+                }
+            }
+            TierPolicy::Adaptive => {
+                if executor.arena.is_err() || executor.isa.is_none() {
+                    SessionMode::Fallback
+                } else {
+                    if calibrate_if_adaptive {
+                        let _ = executor.calibrate_stitch_if_unmeasured();
+                    }
+                    if let Some(k) = cached_kernel.filter(|k| k.plan == plan.id) {
+                        SessionMode::Compiled(k)
+                    } else {
+                        SessionMode::Interpreting {
+                            interp_ns: initial_interp_ns,
+                        }
+                    }
+                }
+            }
+        };
+        let promoted_at = match mode {
+            SessionMode::Compiled(_) if policy == TierPolicy::ForceTier1 => Some(0),
+            _ => None,
+        };
+        Self {
+            executor,
+            plan,
+            dialect,
+            agg: AggState::default(),
+            mode,
+            promoted_at,
+            batches_run: 0,
+        }
+    }
+
+    /// Runs `batch`, returning row-major cells for `out_slots` and folding `plan.agg` into `self.agg`.
+    pub fn step_batch_slots(
+        &mut self,
+        batch: &mut Batch,
+        out_slots: &[usize],
+    ) -> Result<Vec<Cell>, KernelError> {
+        let index = self.batches_run;
+        self.batches_run = self.batches_run.saturating_add(1);
+        if let SessionMode::Interpreting { interp_ns } = self.mode {
+            if should_promote_to_stencil(interp_ns, self.executor.measured_stitch_ns()) {
+                match self.executor.compile(self.plan) {
+                    Ok(k) => {
+                        self.mode = SessionMode::Compiled(k);
+                        self.promoted_at = Some(index);
+                    }
+                    Err(_) => {
+                        self.mode = SessionMode::Fallback;
+                    }
+                }
+            }
+        }
+        match self.mode {
+            SessionMode::ForcedTier0 => {
+                TierStats::bump(&self.executor.stats.tier0_execs);
+                run_tier0_slots(self.plan, batch, self.dialect, &mut self.agg, out_slots)
+            }
+            SessionMode::Fallback => {
+                TierStats::bump(&self.executor.stats.tier0_fallbacks);
+                TierStats::bump(&self.executor.stats.tier0_execs);
+                run_tier0_slots(self.plan, batch, self.dialect, &mut self.agg, out_slots)
+            }
+            SessionMode::Interpreting { interp_ns } => {
+                let started = Instant::now();
+                TierStats::bump(&self.executor.stats.tier0_execs);
+                let out =
+                    run_tier0_slots(self.plan, batch, self.dialect, &mut self.agg, out_slots)?;
+                let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                self.mode = SessionMode::Interpreting {
+                    interp_ns: interp_ns.saturating_add(ns.max(1)),
+                };
+                Ok(out)
+            }
+            SessionMode::Compiled(kernel) => {
+                let first = self.executor.pin(&kernel).and_then(|p| {
+                    p.run_slots(self.plan, batch, self.dialect, &mut self.agg, out_slots)
+                });
+                match first {
+                    Ok(Tier1Run::Ran(out)) => Ok(out),
+                    Ok(Tier1Run::Deopt { .. }) => {
+                        TierStats::bump(&self.executor.stats.tier0_execs);
+                        run_tier0_slots(self.plan, batch, self.dialect, &mut self.agg, out_slots)
+                    }
+                    Err(CodeArenaError::Stale) => match self.executor.compile(self.plan) {
+                        Ok(fresh) => {
+                            self.mode = SessionMode::Compiled(fresh);
+                            let retry = self.executor.pin(&fresh).and_then(|p| {
+                                p.run_slots(
+                                    self.plan,
+                                    batch,
+                                    self.dialect,
+                                    &mut self.agg,
+                                    out_slots,
+                                )
+                            });
+                            match retry {
+                                Ok(Tier1Run::Ran(out)) => Ok(out),
+                                Ok(Tier1Run::Deopt { .. }) => {
+                                    TierStats::bump(&self.executor.stats.tier0_execs);
+                                    run_tier0_slots(
+                                        self.plan,
+                                        batch,
+                                        self.dialect,
+                                        &mut self.agg,
+                                        out_slots,
+                                    )
+                                }
+                                Err(_) => {
+                                    TierStats::bump(&self.executor.stats.tier0_fallbacks);
+                                    TierStats::bump(&self.executor.stats.tier0_execs);
+                                    run_tier0_slots(
+                                        self.plan,
+                                        batch,
+                                        self.dialect,
+                                        &mut self.agg,
+                                        out_slots,
+                                    )
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            TierStats::bump(&self.executor.stats.tier0_fallbacks);
+                            TierStats::bump(&self.executor.stats.tier0_execs);
+                            run_tier0_slots(
+                                self.plan,
+                                batch,
+                                self.dialect,
+                                &mut self.agg,
+                                out_slots,
+                            )
+                        }
+                    },
+                    Err(_) => {
+                        TierStats::bump(&self.executor.stats.tier0_fallbacks);
+                        TierStats::bump(&self.executor.stats.tier0_execs);
+                        run_tier0_slots(self.plan, batch, self.dialect, &mut self.agg, out_slots)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs `batch` accumulating `plan.agg` only, allocating no output column buffer.
+    pub fn step_batch_agg(&mut self, batch: &mut Batch) -> Result<(), KernelError> {
+        let _ = self.step_batch_slots(batch, &[])?;
+        Ok(())
+    }
+
+    /// Runs `batch` returning the plan's default output column (`plan.output()`).
+    pub fn step_batch(&mut self, batch: &mut Batch) -> Result<Vec<Cell>, KernelError> {
+        match self.plan.output() {
+            Some((slot, _)) => self.step_batch_slots(batch, &[slot]),
+            None => self.step_batch_slots(batch, &[]),
+        }
+    }
+
+    pub fn finish(&self) -> AggValues {
+        self.agg.finish(self.dialect)
+    }
+
+    pub fn clear_agg(&mut self) {
+        self.agg = AggState::default();
+    }
+
+    pub fn promoted_at(&self) -> Option<usize> {
+        self.promoted_at
+    }
+
+    pub fn cumulative_interp_ns(&self) -> u64 {
+        match self.mode {
+            SessionMode::Interpreting { interp_ns } => interp_ns,
+            _ => 0,
+        }
+    }
+
+    pub fn compiled_kernel(&self) -> Option<CompiledKernel> {
+        match self.mode {
+            SessionMode::Compiled(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn batches_run(&self) -> usize {
+        self.batches_run
+    }
+
+    pub(crate) fn set_batches_run(&mut self, batches_run: usize) {
+        self.batches_run = batches_run;
+    }
+}
+
+impl std::fmt::Debug for Executor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Executor")
+            .field("isa", &self.isa)
+            .field("policy", &self.tier_policy())
+            .field("measured_stitch_ns", &self.measured_stitch_ns())
+            .field("stats", &self.stats.snapshot())
+            .finish()
+    }
+}
+
 impl Executor {
     /// An arena of `arena_budget_bytes` (the caller's code-memory budget); when the OS or
     /// `policy` refuses executable memory, every plan runs on Tier 0.
@@ -2011,7 +2418,55 @@ impl Executor {
             isa: Isa::native(),
             stats: TierStats::default(),
             measured_stitch_ns: AtomicU64::new(0),
+            policy: AtomicU8::new(TierPolicy::Adaptive.to_u8()),
         }
+    }
+
+    /// Hardware-derived W^X code arena budget: fits the machine's L2 cache (or slab alignment),
+    /// guarantees at least one slot per worker core so every core can pin a kernel concurrently,
+    /// stays within one worker's memory share, and aligns to whole OS pages.
+    pub fn default_arena_budget_bytes() -> usize {
+        match crate::storage::machine_profile::MachineProfile::current() {
+            Ok(profile) => {
+                let page = profile.os_page_bytes.max(1);
+                let per_core = profile.worker_slot_count().saturating_mul(page);
+                let target = profile
+                    .l2_bytes
+                    .map(std::num::NonZeroUsize::get)
+                    .unwrap_or_else(|| profile.slab_align_bytes());
+                let share = usize::try_from(profile.worker_memory_bytes()).unwrap_or(usize::MAX);
+                let bounded = target.max(per_core).min(share.max(page));
+                let pages = bounded.checked_div(page).unwrap_or(1).max(1);
+                pages.saturating_mul(page)
+            }
+            Err(_) => crate::storage::versioned::memory::os_page_size().unwrap_or(0),
+        }
+    }
+
+    /// Hardware-derived batch row count: fits one `Batch` (`slots * (u64 + u8)` bytes) inside a
+    /// core's L1 data cache (falling back to one OS page), clamped to at least one row.
+    pub fn l1_batch_rows(slots: usize) -> usize {
+        let cell_bytes = std::mem::size_of::<u64>().saturating_add(std::mem::size_of::<u8>());
+        let row_bytes = slots.max(1).saturating_mul(cell_bytes);
+        let cache_bytes = crate::storage::machine_profile::MachineProfile::current()
+            .ok()
+            .and_then(|p| {
+                p.l1d_bytes
+                    .map(std::num::NonZeroUsize::get)
+                    .or(Some(p.os_page_bytes))
+            })
+            .unwrap_or_else(|| {
+                crate::storage::versioned::memory::os_page_size().unwrap_or(row_bytes)
+            });
+        cache_bytes.checked_div(row_bytes).unwrap_or(1).max(1)
+    }
+
+    pub fn tier_policy(&self) -> TierPolicy {
+        TierPolicy::from_u8(self.policy.load(AtomicOrdering::Relaxed))
+    }
+
+    pub fn set_tier_policy(&self, policy: TierPolicy) {
+        self.policy.store(policy.to_u8(), AtomicOrdering::Relaxed);
     }
 
     pub fn stats(&self) -> &TierStats {
@@ -2026,6 +2481,49 @@ impl Executor {
     /// The last stitch's measured duration, at least 1; 0 before the first.
     pub fn measured_stitch_ns(&self) -> u64 {
         self.measured_stitch_ns.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Measures one real hardware stitch into the arena if `measured_stitch_ns` is still 0,
+    /// without bumping user-visible `tier1_compiled` / `evictions` counters.
+    pub fn calibrate_stitch_if_unmeasured(&self) -> Result<u64, CodeArenaError> {
+        let existing = self.measured_stitch_ns();
+        if existing > 0 {
+            return Ok(existing);
+        }
+        if self.tier_policy() == TierPolicy::ForceTier0 {
+            return Ok(0);
+        }
+        let arena = self.arena.as_ref().map_err(|e| *e)?;
+        let isa = self.isa.ok_or(CodeArenaError::Unsupported)?;
+        let probe = KernelPlan::new(&[ColumnType::Int], vec![Op::Imm(0)], None).map_err(|_| {
+            CodeArenaError::ProgramTooLarge {
+                len: usize::MAX,
+                slot_bytes: arena.slot_bytes(),
+            }
+        })?;
+        let started = Instant::now();
+        let len = stitched_len(&probe, isa).map_err(|_| CodeArenaError::ProgramTooLarge {
+            len: usize::MAX,
+            slot_bytes: arena.slot_bytes(),
+        })?;
+        let _ = arena.install(len, probe.slots(), |slot| {
+            stitch_into(&probe, isa, slot).map(|_| ()).map_err(|_| {
+                CodeArenaError::ProgramTooLarge {
+                    len,
+                    slot_bytes: arena.slot_bytes(),
+                }
+            })
+        })?;
+        let ns = u64::try_from(started.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let _ = self.measured_stitch_ns.compare_exchange(
+            0,
+            ns,
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+        );
+        Ok(self.measured_stitch_ns())
     }
 
     /// Stitches `plan` into an arena slot, evicting the oldest kernel no execution pins.
@@ -2077,6 +2575,10 @@ impl Executor {
         dialect: Dialect,
         agg: &mut AggState,
     ) -> Result<Vec<Cell>, KernelError> {
+        if self.tier_policy() == TierPolicy::ForceTier0 {
+            TierStats::bump(&self.stats.tier0_execs);
+            return run_tier0(plan, batch, dialect, agg);
+        }
         let tier1 = match kernel {
             Some(kernel) => self
                 .pin(kernel)
@@ -2088,6 +2590,7 @@ impl Executor {
             Ok(Tier1Run::Deopt { .. }) => {}
             Err(_) => TierStats::bump(&self.stats.tier0_fallbacks),
         }
+        TierStats::bump(&self.stats.tier0_execs);
         run_tier0(plan, batch, dialect, agg)
     }
 
@@ -2100,44 +2603,16 @@ impl Executor {
         batches: &mut [Batch],
         dialect: Dialect,
     ) -> Result<ScanOutcome, KernelError> {
-        let mut agg = AggState::default();
+        let mut session = ScanSession::new(self, plan, dialect, false);
         let mut column = Vec::new();
-        let mut interp_ns = 0u64;
-        let mut kernel: Option<CompiledKernel> = None;
-        let mut refused = self.arena.is_err() || self.isa.is_none();
-        let mut promoted_at = None;
-        for (index, batch) in batches.iter_mut().enumerate() {
-            if kernel.is_none()
-                && !refused
-                && should_promote_to_stencil(interp_ns, self.measured_stitch_ns())
-            {
-                match self.compile(plan) {
-                    Ok(k) => {
-                        kernel = Some(k);
-                        promoted_at = Some(index);
-                    }
-                    Err(_) => refused = true,
-                }
-            }
-            let out = match &kernel {
-                Some(k) => self.run(plan, Some(k), batch, dialect, &mut agg)?,
-                None => {
-                    if refused {
-                        TierStats::bump(&self.stats.tier0_fallbacks);
-                    }
-                    let started = Instant::now();
-                    let out = run_tier0(plan, batch, dialect, &mut agg)?;
-                    let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    interp_ns = interp_ns.saturating_add(ns);
-                    out
-                }
-            };
+        for batch in batches.iter_mut() {
+            let out = session.step_batch(batch)?;
             column.extend(out);
         }
         Ok(ScanOutcome {
             column,
-            agg: agg.finish(dialect),
-            promoted_at,
+            agg: session.finish(),
+            promoted_at: session.promoted_at(),
         })
     }
 
@@ -2157,6 +2632,21 @@ impl PinnedKernel<'_> {
         batch: &mut Batch,
         dialect: Dialect,
         agg: &mut AggState,
+    ) -> Result<Tier1Run, CodeArenaError> {
+        match plan.output() {
+            Some((slot, _)) => self.run_slots(plan, batch, dialect, agg, &[slot]),
+            None => self.run_slots(plan, batch, dialect, agg, &[]),
+        }
+    }
+
+    /// Runs the pinned kernel on `batch`, collecting row-major cells for `out_slots`.
+    pub fn run_slots(
+        &self,
+        plan: &KernelPlan,
+        batch: &mut Batch,
+        dialect: Dialect,
+        agg: &mut AggState,
+        out_slots: &[usize],
     ) -> Result<Tier1Run, CodeArenaError> {
         if plan.id != self.plan || !batch.fits(plan) {
             return Err(CodeArenaError::WrongPlan);
@@ -2220,11 +2710,2802 @@ impl PinnedKernel<'_> {
                 }
             }
         }
-        let out = match plan.output() {
-            Some((slot, _)) => (0..batch.rows).map(|row| batch.cell(slot, row)).collect(),
-            None => Vec::new(),
-        };
+        if out_slots.is_empty() {
+            return Ok(Tier1Run::Ran(Vec::new()));
+        }
+        let total =
+            batch
+                .rows
+                .checked_mul(out_slots.len())
+                .ok_or(CodeArenaError::FrameTooSmall {
+                    needed: usize::MAX,
+                    given: 0,
+                })?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|_| CodeArenaError::FrameTooSmall {
+                needed: total,
+                given: 0,
+            })?;
+        for row in 0..batch.rows {
+            for &slot in out_slots {
+                out.push(batch.cell(slot, row));
+            }
+        }
         Ok(Tier1Run::Ran(out))
+    }
+}
+
+/// Live VDBE scan-loop lowering & streaming execution onto [`Executor`] (P2-9.1).
+///
+/// Recognizes single-table `Rewind .. Next` loops (filtered/unfiltered projections and
+/// aggregates, covering both SQLite VDBE opcodes and lowered PostgreSQL 19 `pg_proc_*` `int8`
+/// functions) in a single flat pass with zero runtime recursion, executes batches through
+/// [`ScanSession`] with ski-rental promotion across batches and across repeated executions of a
+/// prepared statement, and falls back seamlessly to VDBE on dynamic type mismatches or unsupported
+/// shapes.
+pub(crate) mod vdbe_loop {
+    use super::{
+        eval_tier0_row, truthy, AggState, AggValues, AggWhere, ArithOp, Batch, Cell, CmpOp,
+        ColumnType, CompiledKernel, Dialect, Executor, KernelError, KernelPlan, Op, ScanSession,
+        Sum,
+    };
+    use crate::error::LimboError;
+    use crate::function::{AccumulatorFunc, AggFunc, Func};
+    use crate::numeric::Numeric;
+    use crate::storage::btree::CursorStep;
+    use crate::storage::pager::Pager;
+    use crate::sync::Arc;
+    use crate::translate::collate::CollationSeq;
+    use crate::types::{AggContext, Cursor, IOResult, Value};
+    use crate::vdbe::affinity::Affinity;
+    use crate::vdbe::builder::CursorType;
+    use crate::vdbe::execute::{
+        agg_step_fast, init_agg_payload, op_agg_step_slow, InsnFunctionStepResult, InsnResult,
+    };
+    use crate::vdbe::insn::{CmpInsFlags, Insn};
+    use crate::vdbe::{BranchOffset, Program, ProgramState, Register, Row};
+    use rustc_hash::FxHashMap;
+    use std::collections::VecDeque;
+    use std::num::NonZeroUsize;
+
+    /// Integers representable exactly in IEEE-754 binary64 (`|v| < 2^53`).
+    const DOUBLE_EXACT_INT: u64 = 1u64 << 53;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) enum InputSource {
+        Column {
+            column: usize,
+            default: Option<Value>,
+            real_affinity: bool,
+        },
+        RowId,
+        InvariantReg(usize),
+        Param(NonZeroUsize),
+        ConstReal(f64),
+    }
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct CompiledStage {
+        pub(crate) plan: KernelPlan,
+        pub(crate) inputs: Vec<(InputSource, ColumnType)>,
+        pub(crate) out_slots: Vec<usize>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum AggTargetKind {
+        CountStar,
+        Count,
+        Sum,
+        Min,
+        Max,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct AggTarget {
+        pub(crate) agg_pc: usize,
+        pub(crate) acc_reg: usize,
+        pub(crate) kind: AggTargetKind,
+    }
+
+    #[derive(Debug, Clone)]
+    pub(crate) enum ProjectOutput {
+        Slot(usize),
+        ConstNull,
+        ConstInt(i64),
+        ConstReal(f64),
+    }
+
+    #[derive(Debug, Clone)]
+    pub(crate) enum LoopKind {
+        FusedAgg {
+            targets: Vec<AggTarget>,
+        },
+        ExprAgg {
+            pred_out_idx: Option<usize>,
+            steps: Vec<(usize, Option<usize>)>,
+        },
+        Project {
+            result_start: usize,
+            result_count: usize,
+            pred_out_idx: Option<usize>,
+            outputs: Vec<ProjectOutput>,
+        },
+    }
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct VdbeJitLoop {
+        pub(crate) cursor_id: usize,
+        pub(crate) head_pc: usize,
+        pub(crate) next_pc: usize,
+        pub(crate) fullscan: bool,
+        pub(crate) is_index: bool,
+        pub(crate) dialect: Dialect,
+        pub(crate) filter_stage: Option<CompiledStage>,
+        pub(crate) eval_stage: CompiledStage,
+        pub(crate) kind: LoopKind,
+    }
+
+    /// Cached per-loop analysis and ski-rental progression stored on [`ProgramState`].
+    #[derive(Debug)]
+    pub(crate) enum VdbeJitLoopState {
+        Ineligible,
+        Eligible {
+            loop_plan: Box<VdbeJitLoop>,
+            filter_interp_ns: u64,
+            filter_kernel: Option<CompiledKernel>,
+            eval_interp_ns: u64,
+            eval_kernel: Option<CompiledKernel>,
+        },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ScanPhase {
+        ReadingCurrentRow,
+        AdvancingNextRow,
+        BailedAtCurrentCursor,
+        BailedAtNextPc,
+        Eof,
+    }
+
+    /// In-flight streaming execution state for a [`VdbeJitLoop`].
+    #[derive(Debug)]
+    pub(crate) struct ActiveVdbeJitScan {
+        rewind_pc: usize,
+        loop_plan: VdbeJitLoop,
+        executor: Arc<Executor>,
+        filter_interp_ns: u64,
+        filter_kernel: Option<CompiledKernel>,
+        eval_interp_ns: u64,
+        eval_kernel: Option<CompiledKernel>,
+        filter_batch: Option<Batch>,
+        eval_batch: Batch,
+        batch_rows: usize,
+        fused_agg: AggState,
+        fused_agg_handed_to_vdbe: bool,
+        filter_batches_run: usize,
+        eval_batches_run: usize,
+        phase: ScanPhase,
+        ready_rows: VecDeque<Vec<Value>>,
+        pending_error: Option<LimboError>,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum PgInt8Op {
+        Neg,
+        Arith(ArithOp),
+        Cmp(CmpOp),
+    }
+
+    fn pg_int8_op(name: &str, arg_count: usize) -> Option<PgInt8Op> {
+        let rest = name.strip_prefix(amphora_pg_analysis::lower::PROC_FUNCTION)?;
+        let oid_str = rest.split('_').next()?;
+        let oid = oid_str.parse::<u32>().ok()?;
+        let proc = amphora_pg_catalog::proc_by_oid(oid)?;
+        if proc.args.len() != arg_count {
+            return None;
+        }
+        match proc.src {
+            "int8um" => Some(PgInt8Op::Neg),
+            "int8pl" => Some(PgInt8Op::Arith(ArithOp::Add)),
+            "int8mi" => Some(PgInt8Op::Arith(ArithOp::Sub)),
+            "int8mul" => Some(PgInt8Op::Arith(ArithOp::Mul)),
+            "int8div" => Some(PgInt8Op::Arith(ArithOp::Div)),
+            "int8eq" => Some(PgInt8Op::Cmp(CmpOp::Eq)),
+            "int8ne" => Some(PgInt8Op::Cmp(CmpOp::Ne)),
+            "int8lt" => Some(PgInt8Op::Cmp(CmpOp::Lt)),
+            "int8gt" => Some(PgInt8Op::Cmp(CmpOp::Gt)),
+            "int8le" => Some(PgInt8Op::Cmp(CmpOp::Le)),
+            "int8ge" => Some(PgInt8Op::Cmp(CmpOp::Ge)),
+            _ => None,
+        }
+    }
+
+    fn resolved_offset(offset: &BranchOffset) -> Option<usize> {
+        match offset {
+            BranchOffset::Offset(pc) => usize::try_from(*pc).ok(),
+            BranchOffset::Label(_) | BranchOffset::Placeholder => None,
+        }
+    }
+
+    fn invert_cmp(op: CmpOp) -> CmpOp {
+        match op {
+            CmpOp::Eq => CmpOp::Ne,
+            CmpOp::Ne => CmpOp::Eq,
+            CmpOp::Lt => CmpOp::Ge,
+            CmpOp::Le => CmpOp::Gt,
+            CmpOp::Gt => CmpOp::Le,
+            CmpOp::Ge => CmpOp::Lt,
+        }
+    }
+
+    struct CmpInsnParts<'a> {
+        op: CmpOp,
+        lhs: usize,
+        rhs: usize,
+        target_pc: &'a BranchOffset,
+        flags: CmpInsFlags,
+        collation: Option<CollationSeq>,
+    }
+
+    fn cmp_insn_parts(insn: &Insn) -> Option<CmpInsnParts<'_>> {
+        let (op, lhs, rhs, target_pc, flags, collation) = match insn {
+            Insn::Eq {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation,
+            } => (CmpOp::Eq, *lhs, *rhs, target_pc, *flags, *collation),
+            Insn::Ne {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation,
+            } => (CmpOp::Ne, *lhs, *rhs, target_pc, *flags, *collation),
+            Insn::Lt {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation,
+            } => (CmpOp::Lt, *lhs, *rhs, target_pc, *flags, *collation),
+            Insn::Le {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation,
+            } => (CmpOp::Le, *lhs, *rhs, target_pc, *flags, *collation),
+            Insn::Gt {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation,
+            } => (CmpOp::Gt, *lhs, *rhs, target_pc, *flags, *collation),
+            Insn::Ge {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation,
+            } => (CmpOp::Ge, *lhs, *rhs, target_pc, *flags, *collation),
+            _ => return None,
+        };
+        Some(CmpInsnParts {
+            op,
+            lhs,
+            rhs,
+            target_pc,
+            flags,
+            collation,
+        })
+    }
+
+    fn cmp_flags_supported(flags: CmpInsFlags, collation: Option<CollationSeq>) -> bool {
+        if flags.has_nulleq() || flags.has_array_cmp() {
+            return false;
+        }
+        if !matches!(
+            collation,
+            None | Some(CollationSeq::Binary | CollationSeq::Unset)
+        ) {
+            return false;
+        }
+        // Only TEXT affinity coerces numeric operands to strings (`"10" < "2"`); BLOB/NONE (0x00)
+        // and numeric affinities compare two integers or two floats identically to IntCmp/RealCmp.
+        !matches!(flags.get_affinity(), Affinity::Text)
+    }
+
+    #[derive(Debug, Clone)]
+    enum SymVal {
+        Input(usize, ColumnType),
+        Op(usize, ColumnType),
+        ConstInt(i64),
+        ConstReal(f64),
+        ConstNull,
+        InvariantReg(usize),
+        Param(NonZeroUsize),
+        Invalidated,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum RefSlot {
+        Input(usize),
+        Op(usize),
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum RawOp {
+        Imm(i64),
+        IntArith(ArithOp, RefSlot, RefSlot),
+        RealArith(ArithOp, RefSlot, RefSlot),
+        IntCmp(CmpOp, RefSlot, RefSlot),
+        RealCmp(CmpOp, RefSlot, RefSlot),
+        Neg(RefSlot),
+        And(RefSlot, RefSlot),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PredNode {
+        True,
+        False,
+        Atom(usize), // index into StageBuilder::ops (Int slot)
+        And(usize, usize),
+        Or(usize, usize),
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum BranchCond {
+        Goto {
+            target: usize,
+        },
+        Cond {
+            target: usize,
+            jump_if_null: bool,
+            /// Truthy when the jump's condition holds.
+            when_jump: RefSlot,
+            /// Truthy when the jump's condition does NOT hold (non-null).
+            when_fall: RefSlot,
+        },
+    }
+
+    struct StageBuilder {
+        inputs: Vec<(InputSource, ColumnType)>,
+        ops: Vec<RawOp>,
+        op_types: Vec<ColumnType>,
+        has_faulting_pg_op: bool,
+    }
+
+    impl StageBuilder {
+        fn new() -> Self {
+            Self {
+                inputs: Vec::new(),
+                ops: Vec::new(),
+                op_types: Vec::new(),
+                has_faulting_pg_op: false,
+            }
+        }
+
+        fn add_input(&mut self, source: InputSource, ty: ColumnType) -> usize {
+            for (idx, (existing, existing_ty)) in self.inputs.iter().enumerate() {
+                if *existing_ty == ty && existing == &source {
+                    return idx;
+                }
+            }
+            let idx = self.inputs.len();
+            self.inputs.push((source, ty));
+            idx
+        }
+
+        fn emit(&mut self, op: RawOp, ty: ColumnType) -> RefSlot {
+            let idx = self.ops.len();
+            self.ops.push(op);
+            self.op_types.push(ty);
+            RefSlot::Op(idx)
+        }
+
+        fn emit_imm(&mut self, v: i64) -> RefSlot {
+            self.emit(RawOp::Imm(v), ColumnType::Int)
+        }
+
+        fn emit_not(&mut self, a: RefSlot) -> RefSlot {
+            let zero = self.emit_imm(0);
+            self.emit(RawOp::IntCmp(CmpOp::Eq, a, zero), ColumnType::Int)
+        }
+
+        fn emit_or(&mut self, a: RefSlot, b: RefSlot) -> RefSlot {
+            let zero = self.emit_imm(0);
+            let not_a = self.emit(RawOp::IntCmp(CmpOp::Eq, a, zero), ColumnType::Int);
+            let not_b = self.emit(RawOp::IntCmp(CmpOp::Eq, b, zero), ColumnType::Int);
+            let both_false = self.emit(RawOp::And(not_a, not_b), ColumnType::Int);
+            self.emit(RawOp::IntCmp(CmpOp::Eq, both_false, zero), ColumnType::Int)
+        }
+
+        fn materialize_int(&mut self, val: &SymVal) -> Option<RefSlot> {
+            match val {
+                SymVal::Input(idx, ColumnType::Int) => Some(RefSlot::Input(*idx)),
+                SymVal::Op(idx, ColumnType::Int) => Some(RefSlot::Op(*idx)),
+                SymVal::ConstInt(v) => Some(self.emit_imm(*v)),
+                SymVal::InvariantReg(r) => {
+                    let idx = self.add_input(InputSource::InvariantReg(*r), ColumnType::Int);
+                    Some(RefSlot::Input(idx))
+                }
+                SymVal::Param(p) => {
+                    let idx = self.add_input(InputSource::Param(*p), ColumnType::Int);
+                    Some(RefSlot::Input(idx))
+                }
+                _ => None,
+            }
+        }
+
+        fn materialize_real(&mut self, val: &SymVal) -> Option<RefSlot> {
+            match val {
+                SymVal::Input(idx, ColumnType::Real) => Some(RefSlot::Input(*idx)),
+                SymVal::Op(idx, ColumnType::Real) => Some(RefSlot::Op(*idx)),
+                SymVal::ConstReal(v) => {
+                    let idx = self.add_input(InputSource::ConstReal(*v), ColumnType::Real);
+                    Some(RefSlot::Input(idx))
+                }
+                SymVal::ConstInt(v) if v.unsigned_abs() < DOUBLE_EXACT_INT => {
+                    let idx = self.add_input(InputSource::ConstReal(*v as f64), ColumnType::Real);
+                    Some(RefSlot::Input(idx))
+                }
+                SymVal::InvariantReg(r) => {
+                    let idx = self.add_input(InputSource::InvariantReg(*r), ColumnType::Real);
+                    Some(RefSlot::Input(idx))
+                }
+                SymVal::Param(p) => {
+                    let idx = self.add_input(InputSource::Param(*p), ColumnType::Real);
+                    Some(RefSlot::Input(idx))
+                }
+                _ => None,
+            }
+        }
+
+        fn pair_type(a: &SymVal, b: &SymVal) -> Option<ColumnType> {
+            let known = |v: &SymVal| match v {
+                SymVal::Input(_, ty) | SymVal::Op(_, ty) => Some(*ty),
+                SymVal::ConstReal(_) => Some(ColumnType::Real),
+                SymVal::ConstInt(_) => Some(ColumnType::Int),
+                SymVal::InvariantReg(_) | SymVal::Param(_) => None,
+                SymVal::ConstNull | SymVal::Invalidated => None,
+            };
+            if matches!(a, SymVal::Invalidated | SymVal::ConstNull)
+                || matches!(b, SymVal::Invalidated | SymVal::ConstNull)
+            {
+                return None;
+            }
+            match (known(a), known(b)) {
+                (Some(ColumnType::Real), Some(ColumnType::Real)) => Some(ColumnType::Real),
+                (Some(ColumnType::Real), Some(ColumnType::Int)) if matches!(b, SymVal::ConstInt(v) if v.unsigned_abs() < DOUBLE_EXACT_INT) => {
+                    Some(ColumnType::Real)
+                }
+                (Some(ColumnType::Int), Some(ColumnType::Real)) if matches!(a, SymVal::ConstInt(v) if v.unsigned_abs() < DOUBLE_EXACT_INT) => {
+                    Some(ColumnType::Real)
+                }
+                (Some(ColumnType::Real), None) | (None, Some(ColumnType::Real)) => {
+                    Some(ColumnType::Real)
+                }
+                (Some(ColumnType::Int), Some(ColumnType::Int))
+                | (Some(ColumnType::Int), None)
+                | (None, Some(ColumnType::Int)) => Some(ColumnType::Int),
+                _ => None,
+            }
+        }
+
+        fn resolve_slot(&self, slot: RefSlot) -> Option<u16> {
+            let raw = match slot {
+                RefSlot::Input(idx) => idx,
+                RefSlot::Op(idx) => self.inputs.len().checked_add(idx)?,
+            };
+            u16::try_from(raw).ok()
+        }
+
+        fn build(
+            self,
+            agg: Option<(RefSlot, RefSlot)>,
+            out_refs: &[RefSlot],
+        ) -> Option<CompiledStage> {
+            let input_types: Vec<ColumnType> = self.inputs.iter().map(|(_, ty)| *ty).collect();
+            let mut ops = Vec::new();
+            ops.try_reserve_exact(self.ops.len()).ok()?;
+            for raw in &self.ops {
+                let op = match *raw {
+                    RawOp::Imm(v) => Op::Imm(v),
+                    RawOp::IntArith(op, a, b) => {
+                        Op::IntArith(op, self.resolve_slot(a)?, self.resolve_slot(b)?)
+                    }
+                    RawOp::RealArith(op, a, b) => {
+                        Op::RealArith(op, self.resolve_slot(a)?, self.resolve_slot(b)?)
+                    }
+                    RawOp::IntCmp(op, a, b) => {
+                        Op::IntCmp(op, self.resolve_slot(a)?, self.resolve_slot(b)?)
+                    }
+                    RawOp::RealCmp(op, a, b) => {
+                        Op::RealCmp(op, self.resolve_slot(a)?, self.resolve_slot(b)?)
+                    }
+                    RawOp::Neg(a) => Op::Neg(self.resolve_slot(a)?),
+                    RawOp::And(a, b) => Op::And(self.resolve_slot(a)?, self.resolve_slot(b)?),
+                };
+                ops.push(op);
+            }
+            let agg_where = match agg {
+                Some((pred, val)) => Some(AggWhere {
+                    pred: self.resolve_slot(pred)?,
+                    val: self.resolve_slot(val)?,
+                }),
+                None => None,
+            };
+            let mut out_slots = Vec::new();
+            out_slots.try_reserve_exact(out_refs.len()).ok()?;
+            for &r in out_refs {
+                out_slots.push(usize::from(self.resolve_slot(r)?));
+            }
+            let plan = KernelPlan::new(&input_types, ops, agg_where).ok()?;
+            Some(CompiledStage {
+                plan,
+                inputs: self.inputs,
+                out_slots,
+            })
+        }
+    }
+
+    fn is_zero_or_null_cmp(
+        insns: &[(Insn, usize)],
+        pc: usize,
+        end: usize,
+    ) -> Option<(usize, CmpOp, usize, usize)> {
+        let Some((Insn::Integer { value: 1, dest }, _)) = insns.get(pc) else {
+            return None;
+        };
+        let pc1 = pc.checked_add(1)?;
+        let pc2 = pc.checked_add(2)?;
+        let pc3 = pc.checked_add(3)?;
+        if pc3 > end {
+            return None;
+        }
+        let parts = cmp_insn_parts(&insns.get(pc1)?.0)?;
+        if resolved_offset(parts.target_pc) != Some(pc3)
+            || parts.flags.has_jump_if_null()
+            || !cmp_flags_supported(parts.flags, parts.collation)
+        {
+            return None;
+        }
+        match &insns.get(pc2)?.0 {
+            Insn::ZeroOrNull {
+                rg1,
+                rg2,
+                dest: zdest,
+            } if *zdest == *dest && *rg1 == parts.lhs && *rg2 == parts.rhs => {
+                Some((*dest, parts.op, parts.lhs, parts.rhs))
+            }
+            _ => None,
+        }
+    }
+
+    fn check_post_loop_exit(insns: &[(Insn, usize)], after_next: usize, is_agg: bool) -> bool {
+        let mut pc = after_next;
+        let limit = insns.len();
+        let mut steps = 0usize;
+        while pc < limit && steps < limit {
+            steps = steps.saturating_add(1);
+            let Some((insn, _)) = insns.get(pc) else {
+                return false;
+            };
+            match insn {
+                Insn::Halt { .. } => return true,
+                Insn::Close { .. } | Insn::Noop | Insn::CountRows { .. } => {
+                    pc = pc.saturating_add(1);
+                }
+                Insn::Goto { target_pc } => {
+                    let Some(t) = resolved_offset(target_pc) else {
+                        return false;
+                    };
+                    pc = t;
+                }
+                Insn::AggFinal { .. }
+                | Insn::AggValue { .. }
+                | Insn::Copy { .. }
+                | Insn::ResultRow { .. }
+                    if is_agg =>
+                {
+                    pc = pc.saturating_add(1);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Lowers a single-table `Rewind .. Next` scan loop into a [`VdbeJitLoop`], returning `None`
+    /// whenever any instruction, collation, affinity, or control-flow shape is ineligible.
+    pub(crate) fn analyze_rewind_loop(program: &Program, rewind_pc: usize) -> Option<VdbeJitLoop> {
+        if program.is_subprogram {
+            return None;
+        }
+        let insns = program.insns.as_slice();
+        let (cursor_id, empty_pc) = match &insns.get(rewind_pc)?.0 {
+            Insn::Rewind {
+                cursor_id,
+                pc_if_empty,
+            } => (*cursor_id, resolved_offset(pc_if_empty)?),
+            _ => return None,
+        };
+        let table = match program.cursor_ref.get(cursor_id) {
+            Some((_, CursorType::BTreeTable(table))) => table,
+            _ => return None,
+        };
+        let head = rewind_pc.checked_add(1)?;
+        if empty_pc <= head {
+            return None;
+        }
+        let next_pc = empty_pc.checked_sub(1)?;
+        let (fullscan, is_index) = match &insns.get(next_pc)?.0 {
+            Insn::Next {
+                cursor_id: ncid,
+                pc_if_next,
+                fullscan,
+                is_index,
+            } if *ncid == cursor_id && resolved_offset(pc_if_next) == Some(head) => {
+                (*fullscan, *is_index)
+            }
+            _ => return None,
+        };
+
+        // Ensure no jump outside `head..next_pc` lands inside `head + 1 ..= next_pc`.
+        for (pc, (insn, _)) in insns.iter().enumerate() {
+            if pc >= head && pc <= next_pc {
+                continue;
+            }
+            if let Some(target) = jump_target_of(insn) {
+                if target > head && target <= next_pc {
+                    return None;
+                }
+            }
+        }
+
+        // First scan: classify dialect, verify forward-only jumps, find `body_pc` and tail kind.
+        let is_pg_db = program.connection.dialect().name() == "postgres";
+        let mut saw_pg_proc = false;
+        let mut saw_sqlite_arith = false;
+        let mut last_branch_pc: Option<usize> = None;
+        let mut max_branch_target: usize = head;
+        let mut agg_pcs: Vec<usize> = Vec::new();
+        let mut result_row: Option<(usize, usize, usize)> = None;
+        let mut jump_to_min_src: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut pc = head;
+        while pc < next_pc {
+            if is_zero_or_null_cmp(insns, pc, next_pc).is_some() {
+                pc = pc.checked_add(3)?;
+                continue;
+            }
+            let (insn, _) = insns.get(pc)?;
+            match insn {
+                Insn::Noop
+                | Insn::Column { .. }
+                | Insn::ColumnRange { .. }
+                | Insn::RealAffinity { .. }
+                | Insn::RowId { .. }
+                | Insn::Integer { .. }
+                | Insn::Real { .. }
+                | Insn::Null { .. }
+                | Insn::Variable { .. }
+                | Insn::Copy { .. }
+                | Insn::Move { .. }
+                | Insn::And { .. }
+                | Insn::Or { .. }
+                | Insn::Not { .. } => {}
+                Insn::Add { .. }
+                | Insn::Subtract { .. }
+                | Insn::Multiply { .. }
+                | Insn::Divide { .. } => {
+                    saw_sqlite_arith = true;
+                }
+                Insn::Function { func, .. } => match &func.func {
+                    Func::Dialect(name)
+                        if is_pg_db && pg_int8_op(name, func.arg_count).is_some() =>
+                    {
+                        saw_pg_proc = true;
+                    }
+                    _ => return None,
+                },
+                Insn::AggStep { .. } => {
+                    agg_pcs.push(pc);
+                }
+                Insn::ResultRow { start_reg, count } => {
+                    if result_row.is_some() || pc.checked_add(1)? != next_pc {
+                        return None;
+                    }
+                    result_row = Some((pc, *start_reg, *count));
+                }
+                Insn::Eq {
+                    target_pc,
+                    flags,
+                    collation,
+                    ..
+                }
+                | Insn::Ne {
+                    target_pc,
+                    flags,
+                    collation,
+                    ..
+                }
+                | Insn::Lt {
+                    target_pc,
+                    flags,
+                    collation,
+                    ..
+                }
+                | Insn::Le {
+                    target_pc,
+                    flags,
+                    collation,
+                    ..
+                }
+                | Insn::Gt {
+                    target_pc,
+                    flags,
+                    collation,
+                    ..
+                }
+                | Insn::Ge {
+                    target_pc,
+                    flags,
+                    collation,
+                    ..
+                } => {
+                    if !cmp_flags_supported(*flags, *collation) {
+                        return None;
+                    }
+                    let t = resolved_offset(target_pc)?;
+                    if t <= pc || t > next_pc {
+                        return None;
+                    }
+                    last_branch_pc = Some(pc);
+                    if t < next_pc {
+                        max_branch_target = max_branch_target.max(t);
+                        jump_to_min_src
+                            .entry(t)
+                            .and_modify(|m| *m = (*m).min(pc))
+                            .or_insert(pc);
+                    }
+                }
+                Insn::If { target_pc, .. }
+                | Insn::IfNot { target_pc, .. }
+                | Insn::IsNull { target_pc, .. }
+                | Insn::NotNull { target_pc, .. }
+                | Insn::Goto { target_pc } => {
+                    let t = resolved_offset(target_pc)?;
+                    if t <= pc || t > next_pc {
+                        return None;
+                    }
+                    last_branch_pc = Some(pc);
+                    if t < next_pc {
+                        max_branch_target = max_branch_target.max(t);
+                        jump_to_min_src
+                            .entry(t)
+                            .and_modify(|m| *m = (*m).min(pc))
+                            .or_insert(pc);
+                    }
+                }
+                _ => return None,
+            }
+            pc = pc.checked_add(1)?;
+        }
+
+        if saw_pg_proc && saw_sqlite_arith {
+            return None;
+        }
+        let dialect = if saw_pg_proc {
+            Dialect::Postgres
+        } else {
+            Dialect::Sqlite
+        };
+        let is_agg = !agg_pcs.is_empty();
+        if is_agg && result_row.is_some() {
+            return None;
+        }
+        if !is_agg && result_row.is_none() {
+            return None;
+        }
+        if !check_post_loop_exit(insns, empty_pc, is_agg) {
+            return None;
+        }
+
+        let body_pc = match last_branch_pc {
+            Some(last) => max_branch_target.max(last.checked_add(1)?),
+            None => head,
+        };
+        if body_pc > next_pc {
+            return None;
+        }
+        for &agg_pc in &agg_pcs {
+            if agg_pc < body_pc {
+                return None;
+            }
+        }
+        if let Some((rr_pc, _, _)) = result_row {
+            if rr_pc < body_pc {
+                return None;
+            }
+        }
+
+        // Symbolic lowering of filter region `head..body_pc` and tail `body_pc..next_pc`.
+        let has_filter = body_pc > head;
+        let split_filter = has_filter && dialect == Dialect::Postgres;
+
+        let mut filter_reg_state: FxHashMap<usize, SymVal> = FxHashMap::default();
+        let mut filter_written_at: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut filter_builder = StageBuilder::new();
+        let mut branches: FxHashMap<usize, BranchCond> = FxHashMap::default();
+
+        if has_filter {
+            let filter_ctx = LowerCtx {
+                insns,
+                end: body_pc,
+                cursor_id,
+                table,
+                dialect,
+            };
+            let mut saw_branch = false;
+            let mut pc = head;
+            while pc < body_pc {
+                if let Some(&min_src) = jump_to_min_src.get(&pc) {
+                    for (&reg, &wpc) in &filter_written_at {
+                        if wpc > min_src {
+                            filter_reg_state.insert(reg, SymVal::Invalidated);
+                        }
+                    }
+                }
+                if let Some((dest, op, lhs, rhs)) = is_zero_or_null_cmp(insns, pc, body_pc) {
+                    let sym = lower_cmp_val(&mut filter_builder, &filter_reg_state, op, lhs, rhs)?;
+                    filter_reg_state.insert(dest, sym);
+                    filter_written_at.insert(dest, pc);
+                    pc = pc.checked_add(3)?;
+                    continue;
+                }
+                let (insn, _) = insns.get(pc)?;
+                if let Some(cond) = lower_branch_insn(insn, &mut filter_builder, &filter_reg_state)?
+                {
+                    branches.insert(pc, cond);
+                    saw_branch = true;
+                    pc = pc.checked_add(1)?;
+                    continue;
+                }
+                let prev_fault = filter_builder.has_faulting_pg_op;
+                let step = lower_expr_insn(
+                    &filter_ctx,
+                    pc,
+                    &mut filter_builder,
+                    &mut filter_reg_state,
+                    &mut filter_written_at,
+                )?;
+                if dialect == Dialect::Postgres
+                    && saw_branch
+                    && !prev_fault
+                    && filter_builder.has_faulting_pg_op
+                {
+                    // Guarded faulting PG arithmetic inside WHERE requires exact short-circuiting.
+                    return None;
+                }
+                pc = pc.checked_add(step)?;
+            }
+        }
+
+        let pred_ref_in_filter = if has_filter {
+            let pred =
+                build_filter_predicate(head, body_pc, next_pc, &branches, &mut filter_builder)?;
+            Some(pred)
+        } else {
+            None
+        };
+
+        // Invalidate any register written after a branch jumping to `body_pc` before lowering tail.
+        if let Some(&min_src) = jump_to_min_src.get(&body_pc) {
+            for (&reg, &wpc) in &filter_written_at {
+                if wpc > min_src {
+                    filter_reg_state.insert(reg, SymVal::Invalidated);
+                }
+            }
+        }
+
+        // Now lower the unconditional tail `body_pc..next_pc`.
+        let (filter_stage, mut eval_builder, mut eval_reg_state, mut eval_written_at, fused_pred) =
+            if split_filter {
+                let pred = pred_ref_in_filter?;
+                let f_stage = filter_builder.build(None, &[pred])?;
+                let mut e_builder = StageBuilder::new();
+                let mut e_regs: FxHashMap<usize, SymVal> = FxHashMap::default();
+                for (&reg, sym) in &filter_reg_state {
+                    match sym {
+                        SymVal::Input(idx, ty) => {
+                            let (src, _) = f_stage.inputs.get(*idx)?;
+                            let new_idx = e_builder.add_input(src.clone(), *ty);
+                            e_regs.insert(reg, SymVal::Input(new_idx, *ty));
+                        }
+                        SymVal::ConstInt(v) => {
+                            e_regs.insert(reg, SymVal::ConstInt(*v));
+                        }
+                        SymVal::ConstReal(v) => {
+                            e_regs.insert(reg, SymVal::ConstReal(*v));
+                        }
+                        SymVal::ConstNull => {
+                            e_regs.insert(reg, SymVal::ConstNull);
+                        }
+                        SymVal::InvariantReg(r) => {
+                            e_regs.insert(reg, SymVal::InvariantReg(*r));
+                        }
+                        SymVal::Param(p) => {
+                            e_regs.insert(reg, SymVal::Param(*p));
+                        }
+                        SymVal::Op(_, _) | SymVal::Invalidated => {
+                            e_regs.insert(reg, SymVal::Invalidated);
+                        }
+                    }
+                }
+                (Some(f_stage), e_builder, e_regs, FxHashMap::default(), None)
+            } else {
+                (
+                    None,
+                    filter_builder,
+                    filter_reg_state,
+                    filter_written_at,
+                    pred_ref_in_filter,
+                )
+            };
+
+        let eval_ctx = LowerCtx {
+            insns,
+            end: next_pc,
+            cursor_id,
+            table,
+            dialect,
+        };
+        let mut agg_step_refs: Vec<(usize, &crate::vdbe::insn::AggStepData, Option<SymVal>)> =
+            Vec::new();
+        let mut pc = body_pc;
+        while pc < next_pc {
+            if let Some((dest, op, lhs, rhs)) = is_zero_or_null_cmp(insns, pc, next_pc) {
+                let sym = lower_cmp_val(&mut eval_builder, &eval_reg_state, op, lhs, rhs)?;
+                eval_reg_state.insert(dest, sym);
+                eval_written_at.insert(dest, pc);
+                pc = pc.checked_add(3)?;
+                continue;
+            }
+            let (insn, _) = insns.get(pc)?;
+            match insn {
+                Insn::ResultRow { .. } => {
+                    pc = pc.checked_add(1)?;
+                }
+                Insn::AggStep { data } => {
+                    let arg = match &data.func {
+                        AccumulatorFunc::Agg(AggFunc::Count0) => None,
+                        AccumulatorFunc::Agg(
+                            AggFunc::Count
+                            | AggFunc::Sum
+                            | AggFunc::Total
+                            | AggFunc::Avg
+                            | AggFunc::Min
+                            | AggFunc::Max,
+                        ) => {
+                            if data.comparator.is_some()
+                                || !matches!(
+                                    data.collation,
+                                    None | Some(CollationSeq::Binary | CollationSeq::Unset)
+                                )
+                            {
+                                return None;
+                            }
+                            Some(resolve_reg(&eval_reg_state, data.col)?)
+                        }
+                        _ => return None,
+                    };
+                    agg_step_refs.push((pc, data, arg));
+                    pc = pc.checked_add(1)?;
+                }
+                _ => {
+                    let step = lower_expr_insn(
+                        &eval_ctx,
+                        pc,
+                        &mut eval_builder,
+                        &mut eval_reg_state,
+                        &mut eval_written_at,
+                    )?;
+                    pc = pc.checked_add(step)?;
+                }
+            }
+        }
+
+        // Build final KernelPlan(s) and LoopKind.
+        if let Some((_, result_start, result_count)) = result_row {
+            let mut out_refs: Vec<RefSlot> = Vec::new();
+            let pred_out_idx = match fused_pred {
+                Some(pred) => {
+                    let idx = out_refs.len();
+                    out_refs.push(pred);
+                    Some(idx)
+                }
+                None => None,
+            };
+            let mut outputs = Vec::new();
+            outputs.try_reserve_exact(result_count).ok()?;
+            for offset in 0..result_count {
+                let reg = result_start.checked_add(offset)?;
+                let sym = resolve_reg(&eval_reg_state, reg)?;
+                let item = match sym {
+                    SymVal::Input(idx, _) => {
+                        let out_idx = out_refs.len();
+                        out_refs.push(RefSlot::Input(idx));
+                        ProjectOutput::Slot(out_idx)
+                    }
+                    SymVal::Op(idx, _) => {
+                        let out_idx = out_refs.len();
+                        out_refs.push(RefSlot::Op(idx));
+                        ProjectOutput::Slot(out_idx)
+                    }
+                    SymVal::ConstInt(v) => ProjectOutput::ConstInt(v),
+                    SymVal::ConstReal(v) => ProjectOutput::ConstReal(v),
+                    SymVal::ConstNull => ProjectOutput::ConstNull,
+                    SymVal::InvariantReg(_) | SymVal::Param(_) | SymVal::Invalidated => {
+                        return None;
+                    }
+                };
+                outputs.push(item);
+            }
+            if eval_builder.ops.is_empty() && filter_stage.is_none() {
+                return None;
+            }
+            let eval_stage = eval_builder.build(None, &out_refs)?;
+            return Some(VdbeJitLoop {
+                cursor_id,
+                head_pc: head,
+                next_pc,
+                fullscan,
+                is_index,
+                dialect,
+                filter_stage,
+                eval_stage,
+                kind: LoopKind::Project {
+                    result_start,
+                    result_count,
+                    pred_out_idx,
+                    outputs,
+                },
+            });
+        }
+
+        // Aggregate loop: check whether fused `AggWhere` applies (single integer value slot,
+        // Sqlite dialect, only Count0/Count/Sum/Min/Max).
+        let can_fuse_agg = filter_stage.is_none() && dialect == Dialect::Sqlite && {
+            let mut common_val: Option<RefSlot> = None;
+            let mut ok = !agg_step_refs.is_empty();
+            for (_, data, arg) in &agg_step_refs {
+                match (&data.func, arg) {
+                    (AccumulatorFunc::Agg(AggFunc::Count0), None) => {}
+                    (
+                        AccumulatorFunc::Agg(
+                            AggFunc::Count | AggFunc::Sum | AggFunc::Min | AggFunc::Max,
+                        ),
+                        Some(SymVal::Input(idx, ColumnType::Int)),
+                    ) => {
+                        let r = RefSlot::Input(*idx);
+                        match common_val {
+                            None => common_val = Some(r),
+                            Some(RefSlot::Input(prev)) if prev == *idx => {}
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    (
+                        AccumulatorFunc::Agg(
+                            AggFunc::Count | AggFunc::Sum | AggFunc::Min | AggFunc::Max,
+                        ),
+                        Some(SymVal::Op(idx, ColumnType::Int)),
+                    ) => {
+                        let r = RefSlot::Op(*idx);
+                        match common_val {
+                            None => common_val = Some(r),
+                            Some(RefSlot::Op(prev)) if prev == *idx => {}
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok
+        };
+
+        if can_fuse_agg {
+            let pred_slot = match fused_pred {
+                Some(p) => p,
+                None => eval_builder.emit_imm(1),
+            };
+            let mut val_slot: Option<RefSlot> = None;
+            let mut targets = Vec::new();
+            targets.try_reserve_exact(agg_step_refs.len()).ok()?;
+            for &(agg_pc, data, ref arg) in &agg_step_refs {
+                let kind = match &data.func {
+                    AccumulatorFunc::Agg(AggFunc::Count0) => AggTargetKind::CountStar,
+                    AccumulatorFunc::Agg(AggFunc::Count) => AggTargetKind::Count,
+                    AccumulatorFunc::Agg(AggFunc::Sum) => AggTargetKind::Sum,
+                    AccumulatorFunc::Agg(AggFunc::Min) => AggTargetKind::Min,
+                    AccumulatorFunc::Agg(AggFunc::Max) => AggTargetKind::Max,
+                    _ => return None,
+                };
+                if let Some(sym) = arg {
+                    let slot = match sym {
+                        SymVal::Input(idx, ColumnType::Int) => RefSlot::Input(*idx),
+                        SymVal::Op(idx, ColumnType::Int) => RefSlot::Op(*idx),
+                        _ => return None,
+                    };
+                    val_slot = Some(slot);
+                }
+                targets.push(AggTarget {
+                    agg_pc,
+                    acc_reg: data.acc_reg,
+                    kind,
+                });
+            }
+            let val_slot = val_slot.unwrap_or(pred_slot);
+            let eval_stage = eval_builder.build(Some((pred_slot, val_slot)), &[])?;
+            return Some(VdbeJitLoop {
+                cursor_id,
+                head_pc: head,
+                next_pc,
+                fullscan,
+                is_index,
+                dialect,
+                filter_stage: None,
+                eval_stage,
+                kind: LoopKind::FusedAgg { targets },
+            });
+        }
+
+        // General ExprAgg: Tier-1 computes predicate + aggregate argument expressions, and passing
+        // rows fold directly into VDBE's own `agg_step_fast` / `op_agg_step_slow`.
+        let mut out_refs = Vec::new();
+        let pred_out_idx = match fused_pred {
+            Some(p) => {
+                let idx = out_refs.len();
+                out_refs.push(p);
+                Some(idx)
+            }
+            None => None,
+        };
+        let mut steps = Vec::new();
+        steps.try_reserve_exact(agg_step_refs.len()).ok()?;
+        for (agg_pc, _, arg) in agg_step_refs {
+            let arg_idx = match arg {
+                None => None,
+                Some(SymVal::Input(idx, _)) => {
+                    let out_idx = out_refs.len();
+                    out_refs.push(RefSlot::Input(idx));
+                    Some(out_idx)
+                }
+                Some(SymVal::Op(idx, _)) => {
+                    let out_idx = out_refs.len();
+                    out_refs.push(RefSlot::Op(idx));
+                    Some(out_idx)
+                }
+                Some(SymVal::ConstInt(v)) => {
+                    let slot = eval_builder.emit_imm(v);
+                    let out_idx = out_refs.len();
+                    out_refs.push(slot);
+                    Some(out_idx)
+                }
+                Some(SymVal::ConstReal(v)) => {
+                    let idx = eval_builder.add_input(InputSource::ConstReal(v), ColumnType::Real);
+                    let out_idx = out_refs.len();
+                    out_refs.push(RefSlot::Input(idx));
+                    Some(out_idx)
+                }
+                _ => return None,
+            };
+            steps.push((agg_pc, arg_idx));
+        }
+        if eval_builder.ops.is_empty() && filter_stage.is_none() {
+            return None;
+        }
+        let eval_stage = eval_builder.build(None, &out_refs)?;
+        Some(VdbeJitLoop {
+            cursor_id,
+            head_pc: head,
+            next_pc,
+            fullscan,
+            is_index,
+            dialect,
+            filter_stage,
+            eval_stage,
+            kind: LoopKind::ExprAgg {
+                pred_out_idx,
+                steps,
+            },
+        })
+    }
+
+    fn jump_target_of(insn: &Insn) -> Option<usize> {
+        let off = match insn {
+            Insn::Goto { target_pc }
+            | Insn::Eq { target_pc, .. }
+            | Insn::Ne { target_pc, .. }
+            | Insn::Lt { target_pc, .. }
+            | Insn::Le { target_pc, .. }
+            | Insn::Gt { target_pc, .. }
+            | Insn::Ge { target_pc, .. }
+            | Insn::If { target_pc, .. }
+            | Insn::IfNot { target_pc, .. }
+            | Insn::IsNull { target_pc, .. }
+            | Insn::NotNull { target_pc, .. }
+            | Insn::IfPos { target_pc, .. }
+            | Insn::DecrJumpZero { target_pc, .. } => target_pc,
+            Insn::Rewind { pc_if_empty, .. } | Insn::Last { pc_if_empty, .. } => pc_if_empty,
+            Insn::Next { pc_if_next, .. } => pc_if_next,
+            Insn::Prev { pc_if_prev, .. } => pc_if_prev,
+            Insn::Once {
+                target_pc_when_reentered,
+            } => target_pc_when_reentered,
+            _ => return None,
+        };
+        resolved_offset(off)
+    }
+
+    fn resolve_reg(reg_state: &FxHashMap<usize, SymVal>, reg: usize) -> Option<SymVal> {
+        match reg_state.get(&reg) {
+            Some(SymVal::Invalidated) => None,
+            Some(sym) => Some(sym.clone()),
+            None => Some(SymVal::InvariantReg(reg)),
+        }
+    }
+
+    fn lower_cmp_val(
+        builder: &mut StageBuilder,
+        reg_state: &FxHashMap<usize, SymVal>,
+        op: CmpOp,
+        lhs: usize,
+        rhs: usize,
+    ) -> Option<SymVal> {
+        let l = resolve_reg(reg_state, lhs)?;
+        let r = resolve_reg(reg_state, rhs)?;
+        let slot = match StageBuilder::pair_type(&l, &r)? {
+            ColumnType::Int => {
+                let ls = builder.materialize_int(&l)?;
+                let rs = builder.materialize_int(&r)?;
+                builder.emit(RawOp::IntCmp(op, ls, rs), ColumnType::Int)
+            }
+            ColumnType::Real => {
+                let ls = builder.materialize_real(&l)?;
+                let rs = builder.materialize_real(&r)?;
+                builder.emit(RawOp::RealCmp(op, ls, rs), ColumnType::Int)
+            }
+        };
+        match slot {
+            RefSlot::Op(idx) => Some(SymVal::Op(idx, ColumnType::Int)),
+            RefSlot::Input(idx) => Some(SymVal::Input(idx, ColumnType::Int)),
+        }
+    }
+
+    fn lower_branch_insn(
+        insn: &Insn,
+        builder: &mut StageBuilder,
+        reg_state: &FxHashMap<usize, SymVal>,
+    ) -> Option<Option<BranchCond>> {
+        if let Some(parts) = cmp_insn_parts(insn) {
+            if !cmp_flags_supported(parts.flags, parts.collation) {
+                return None;
+            }
+            let target = resolved_offset(parts.target_pc)?;
+            let l = resolve_reg(reg_state, parts.lhs)?;
+            let r = resolve_reg(reg_state, parts.rhs)?;
+            let (when_jump, when_fall) = match StageBuilder::pair_type(&l, &r)? {
+                ColumnType::Int => {
+                    let ls = builder.materialize_int(&l)?;
+                    let rs = builder.materialize_int(&r)?;
+                    let j = builder.emit(RawOp::IntCmp(parts.op, ls, rs), ColumnType::Int);
+                    let f =
+                        builder.emit(RawOp::IntCmp(invert_cmp(parts.op), ls, rs), ColumnType::Int);
+                    (j, f)
+                }
+                ColumnType::Real => {
+                    let ls = builder.materialize_real(&l)?;
+                    let rs = builder.materialize_real(&r)?;
+                    let j = builder.emit(RawOp::RealCmp(parts.op, ls, rs), ColumnType::Int);
+                    let f = builder.emit(
+                        RawOp::RealCmp(invert_cmp(parts.op), ls, rs),
+                        ColumnType::Int,
+                    );
+                    (j, f)
+                }
+            };
+            return Some(Some(BranchCond::Cond {
+                target,
+                jump_if_null: parts.flags.has_jump_if_null(),
+                when_jump,
+                when_fall,
+            }));
+        }
+        match insn {
+            Insn::Goto { target_pc } => {
+                let target = resolved_offset(target_pc)?;
+                Some(Some(BranchCond::Goto { target }))
+            }
+            Insn::If {
+                reg,
+                target_pc,
+                jump_if_null,
+            } => {
+                let target = resolved_offset(target_pc)?;
+                let v = resolve_reg(reg_state, *reg)?;
+                let s = builder.materialize_int(&v)?;
+                let not_s = builder.emit_not(s);
+                Some(Some(BranchCond::Cond {
+                    target,
+                    jump_if_null: *jump_if_null,
+                    when_jump: s,
+                    when_fall: not_s,
+                }))
+            }
+            Insn::IfNot {
+                reg,
+                target_pc,
+                jump_if_null,
+            } => {
+                let target = resolved_offset(target_pc)?;
+                let v = resolve_reg(reg_state, *reg)?;
+                let s = builder.materialize_int(&v)?;
+                let not_s = builder.emit_not(s);
+                Some(Some(BranchCond::Cond {
+                    target,
+                    jump_if_null: *jump_if_null,
+                    when_jump: not_s,
+                    when_fall: s,
+                }))
+            }
+            Insn::IsNull { reg, target_pc } => {
+                let target = resolved_offset(target_pc)?;
+                let v = resolve_reg(reg_state, *reg)?;
+                let s = builder.materialize_int(&v)?;
+                let non_null = builder.emit(RawOp::IntCmp(CmpOp::Eq, s, s), ColumnType::Int);
+                let false_slot = builder.emit_imm(0);
+                // Jumps on NULL (`jump_if_null = true`), never on non-null (`when_jump = 0`),
+                // falls through iff non-null (`when_fall = (s == s)`).
+                Some(Some(BranchCond::Cond {
+                    target,
+                    jump_if_null: true,
+                    when_jump: false_slot,
+                    when_fall: non_null,
+                }))
+            }
+            Insn::NotNull { reg, target_pc } => {
+                let target = resolved_offset(target_pc)?;
+                let v = resolve_reg(reg_state, *reg)?;
+                let s = builder.materialize_int(&v)?;
+                let non_null = builder.emit(RawOp::IntCmp(CmpOp::Eq, s, s), ColumnType::Int);
+                let false_slot = builder.emit_imm(0);
+                Some(Some(BranchCond::Cond {
+                    target,
+                    jump_if_null: false,
+                    when_jump: non_null,
+                    when_fall: false_slot,
+                }))
+            }
+            _ => Some(None),
+        }
+    }
+
+    struct LowerCtx<'a> {
+        insns: &'a [(Insn, usize)],
+        end: usize,
+        cursor_id: usize,
+        table: &'a crate::schema::BTreeTable,
+        dialect: Dialect,
+    }
+
+    fn lower_expr_insn(
+        ctx: &LowerCtx<'_>,
+        pc: usize,
+        builder: &mut StageBuilder,
+        reg_state: &mut FxHashMap<usize, SymVal>,
+        written_at: &mut FxHashMap<usize, usize>,
+    ) -> Option<usize> {
+        let LowerCtx {
+            insns,
+            end,
+            cursor_id,
+            table,
+            dialect,
+        } = *ctx;
+        let (insn, _) = insns.get(pc)?;
+        match insn {
+            Insn::Noop => Some(1),
+            Insn::Column {
+                cursor_id: c,
+                column,
+                dest,
+                default,
+            } => {
+                if *c != cursor_id {
+                    return None;
+                }
+                let col_aff = table.columns().get(*column)?.affinity();
+                let next_is_real_aff = pc.checked_add(1).is_some_and(|next| {
+                    next < end
+                        && matches!(
+                            insns.get(next),
+                            Some((Insn::RealAffinity { register }, _)) if *register == *dest
+                        )
+                });
+                let (ty, real_affinity) = if next_is_real_aff || col_aff == Affinity::Real {
+                    (ColumnType::Real, true)
+                } else if matches!(
+                    col_aff,
+                    Affinity::Integer | Affinity::Numeric | Affinity::None
+                ) {
+                    (ColumnType::Int, false)
+                } else {
+                    return None;
+                };
+                let idx = builder.add_input(
+                    InputSource::Column {
+                        column: *column,
+                        default: default.clone(),
+                        real_affinity,
+                    },
+                    ty,
+                );
+                reg_state.insert(*dest, SymVal::Input(idx, ty));
+                written_at.insert(*dest, pc);
+                Some(if next_is_real_aff { 2 } else { 1 })
+            }
+            Insn::ColumnRange {
+                cursor_id: c,
+                start_column,
+                dest,
+                defaults,
+            } => {
+                if *c != cursor_id {
+                    return None;
+                }
+                for (offset, default) in defaults.iter().enumerate() {
+                    let column = start_column.checked_add(offset)?;
+                    let reg = dest.checked_add(offset)?;
+                    let col_aff = table.columns().get(column)?.affinity();
+                    let (ty, real_affinity) = if col_aff == Affinity::Real {
+                        (ColumnType::Real, true)
+                    } else if matches!(
+                        col_aff,
+                        Affinity::Integer | Affinity::Numeric | Affinity::None
+                    ) {
+                        (ColumnType::Int, false)
+                    } else {
+                        return None;
+                    };
+                    let idx = builder.add_input(
+                        InputSource::Column {
+                            column,
+                            default: default.clone(),
+                            real_affinity,
+                        },
+                        ty,
+                    );
+                    reg_state.insert(reg, SymVal::Input(idx, ty));
+                    written_at.insert(reg, pc);
+                }
+                Some(1)
+            }
+            Insn::RealAffinity { register } => match reg_state.get(register).cloned() {
+                Some(SymVal::Input(idx, ColumnType::Real)) => {
+                    if let Some((InputSource::Column { real_affinity, .. }, _)) =
+                        builder.inputs.get_mut(idx)
+                    {
+                        *real_affinity = true;
+                    }
+                    Some(1)
+                }
+                Some(SymVal::Input(idx, ColumnType::Int)) => {
+                    let (src, ty) = builder.inputs.get_mut(idx)?;
+                    if let InputSource::Column { real_affinity, .. } = src {
+                        *real_affinity = true;
+                        *ty = ColumnType::Real;
+                        reg_state.insert(*register, SymVal::Input(idx, ColumnType::Real));
+                        Some(1)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            Insn::RowId { cursor_id: c, dest } => {
+                if *c != cursor_id || !table.has_rowid {
+                    return None;
+                }
+                let idx = builder.add_input(InputSource::RowId, ColumnType::Int);
+                reg_state.insert(*dest, SymVal::Input(idx, ColumnType::Int));
+                written_at.insert(*dest, pc);
+                Some(1)
+            }
+            Insn::Integer { value, dest } => {
+                reg_state.insert(*dest, SymVal::ConstInt(*value));
+                written_at.insert(*dest, pc);
+                Some(1)
+            }
+            Insn::Real { value, dest } => {
+                reg_state.insert(*dest, SymVal::ConstReal(*value));
+                written_at.insert(*dest, pc);
+                Some(1)
+            }
+            Insn::Null { dest, dest_end } => {
+                let end_reg = dest_end.unwrap_or(*dest);
+                for reg in *dest..=end_reg {
+                    reg_state.insert(reg, SymVal::ConstNull);
+                    written_at.insert(reg, pc);
+                }
+                Some(1)
+            }
+            Insn::Variable { index, dest } => {
+                reg_state.insert(*dest, SymVal::Param(*index));
+                written_at.insert(*dest, pc);
+                Some(1)
+            }
+            Insn::Copy {
+                src_reg,
+                dst_reg,
+                extra_amount,
+            } => {
+                for k in 0..=*extra_amount {
+                    let s = src_reg.checked_add(k)?;
+                    let d = dst_reg.checked_add(k)?;
+                    let val = resolve_reg(reg_state, s)?;
+                    reg_state.insert(d, val);
+                    written_at.insert(d, pc);
+                }
+                Some(1)
+            }
+            Insn::Move {
+                source_reg,
+                dest_reg,
+                count,
+            } => {
+                for k in 0..*count {
+                    let s = source_reg.checked_add(k)?;
+                    let d = dest_reg.checked_add(k)?;
+                    let val = resolve_reg(reg_state, s)?;
+                    reg_state.insert(d, val);
+                    reg_state.insert(s, SymVal::ConstNull);
+                    written_at.insert(d, pc);
+                    written_at.insert(s, pc);
+                }
+                Some(1)
+            }
+            Insn::Add { lhs, rhs, dest }
+            | Insn::Subtract { lhs, rhs, dest }
+            | Insn::Multiply { lhs, rhs, dest }
+            | Insn::Divide { lhs, rhs, dest } => {
+                let op = match insn {
+                    Insn::Add { .. } => ArithOp::Add,
+                    Insn::Subtract { .. } => ArithOp::Sub,
+                    Insn::Multiply { .. } => ArithOp::Mul,
+                    Insn::Divide { .. } => ArithOp::Div,
+                    _ => return None,
+                };
+                let l = resolve_reg(reg_state, *lhs)?;
+                let r = resolve_reg(reg_state, *rhs)?;
+                if op == ArithOp::Sub && matches!(l, SymVal::ConstInt(0)) {
+                    if let Some(rs) = builder.materialize_int(&r) {
+                        let out = builder.emit(RawOp::Neg(rs), ColumnType::Int);
+                        if dialect == Dialect::Postgres {
+                            builder.has_faulting_pg_op = true;
+                        }
+                        if let RefSlot::Op(idx) = out {
+                            reg_state.insert(*dest, SymVal::Op(idx, ColumnType::Int));
+                            written_at.insert(*dest, pc);
+                            return Some(1);
+                        }
+                    }
+                }
+                let ty = StageBuilder::pair_type(&l, &r)?;
+                let out = match ty {
+                    ColumnType::Int => {
+                        let ls = builder.materialize_int(&l)?;
+                        let rs = builder.materialize_int(&r)?;
+                        if dialect == Dialect::Postgres {
+                            builder.has_faulting_pg_op = true;
+                        }
+                        builder.emit(RawOp::IntArith(op, ls, rs), ColumnType::Int)
+                    }
+                    ColumnType::Real => {
+                        let ls = builder.materialize_real(&l)?;
+                        let rs = builder.materialize_real(&r)?;
+                        if dialect == Dialect::Postgres {
+                            builder.has_faulting_pg_op = true;
+                        }
+                        builder.emit(RawOp::RealArith(op, ls, rs), ColumnType::Real)
+                    }
+                };
+                if let RefSlot::Op(idx) = out {
+                    reg_state.insert(*dest, SymVal::Op(idx, ty));
+                    written_at.insert(*dest, pc);
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            Insn::Function {
+                start_reg,
+                dest,
+                func,
+                ..
+            } => {
+                let Func::Dialect(name) = &func.func else {
+                    return None;
+                };
+                let pg_op = pg_int8_op(name, func.arg_count)?;
+                let out = match pg_op {
+                    PgInt8Op::Neg => {
+                        let a = resolve_reg(reg_state, *start_reg)?;
+                        let sa = builder.materialize_int(&a)?;
+                        builder.has_faulting_pg_op = true;
+                        builder.emit(RawOp::Neg(sa), ColumnType::Int)
+                    }
+                    PgInt8Op::Arith(op) => {
+                        let a = resolve_reg(reg_state, *start_reg)?;
+                        let b = resolve_reg(reg_state, start_reg.checked_add(1)?)?;
+                        let sa = builder.materialize_int(&a)?;
+                        let sb = builder.materialize_int(&b)?;
+                        builder.has_faulting_pg_op = true;
+                        builder.emit(RawOp::IntArith(op, sa, sb), ColumnType::Int)
+                    }
+                    PgInt8Op::Cmp(op) => {
+                        let a = resolve_reg(reg_state, *start_reg)?;
+                        let b = resolve_reg(reg_state, start_reg.checked_add(1)?)?;
+                        let sa = builder.materialize_int(&a)?;
+                        let sb = builder.materialize_int(&b)?;
+                        builder.emit(RawOp::IntCmp(op, sa, sb), ColumnType::Int)
+                    }
+                };
+                if let RefSlot::Op(idx) = out {
+                    reg_state.insert(*dest, SymVal::Op(idx, ColumnType::Int));
+                    written_at.insert(*dest, pc);
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            Insn::And { lhs, rhs, dest } => {
+                let l = resolve_reg(reg_state, *lhs)?;
+                let r = resolve_reg(reg_state, *rhs)?;
+                let ls = builder.materialize_int(&l)?;
+                let rs = builder.materialize_int(&r)?;
+                let RefSlot::Op(idx) = builder.emit(RawOp::And(ls, rs), ColumnType::Int) else {
+                    return None;
+                };
+                reg_state.insert(*dest, SymVal::Op(idx, ColumnType::Int));
+                written_at.insert(*dest, pc);
+                Some(1)
+            }
+            Insn::Or { lhs, rhs, dest } => {
+                let l = resolve_reg(reg_state, *lhs)?;
+                let r = resolve_reg(reg_state, *rhs)?;
+                let ls = builder.materialize_int(&l)?;
+                let rs = builder.materialize_int(&r)?;
+                let RefSlot::Op(idx) = builder.emit_or(ls, rs) else {
+                    return None;
+                };
+                reg_state.insert(*dest, SymVal::Op(idx, ColumnType::Int));
+                written_at.insert(*dest, pc);
+                Some(1)
+            }
+            Insn::Not { reg, dest } => {
+                let v = resolve_reg(reg_state, *reg)?;
+                let sv = builder.materialize_int(&v)?;
+                let RefSlot::Op(idx) = builder.emit_not(sv) else {
+                    return None;
+                };
+                reg_state.insert(*dest, SymVal::Op(idx, ColumnType::Int));
+                written_at.insert(*dest, pc);
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+
+    /// Flat backward CFG-to-predicate synthesis over `head..body_pc` (zero recursion).
+    /// Preserves exact SQL 3-valued logic across arbitrary `AND`/`OR` combinations, declining any
+    /// branch polarity that accepts NULL (e.g. `IS NULL`).
+    fn build_filter_predicate(
+        head: usize,
+        body_pc: usize,
+        next_pc: usize,
+        branches: &FxHashMap<usize, BranchCond>,
+        builder: &mut StageBuilder,
+    ) -> Option<RefSlot> {
+        let mut nodes: Vec<PredNode> = vec![PredNode::True, PredNode::False];
+        let true_id = 0usize;
+        let false_id = 1usize;
+
+        let make_atom = |nodes: &mut Vec<PredNode>, r: RefSlot| -> Option<usize> {
+            let RefSlot::Op(op_idx) = r else {
+                return None;
+            };
+            let id = nodes.len();
+            nodes.push(PredNode::Atom(op_idx));
+            Some(id)
+        };
+        let make_and = |nodes: &mut Vec<PredNode>, a: usize, b: usize| -> usize {
+            if a == false_id || b == false_id {
+                return false_id;
+            }
+            if a == true_id {
+                return b;
+            }
+            if b == true_id {
+                return a;
+            }
+            let id = nodes.len();
+            nodes.push(PredNode::And(a, b));
+            id
+        };
+        let make_or = |nodes: &mut Vec<PredNode>, a: usize, b: usize| -> usize {
+            if a == true_id || b == true_id {
+                return true_id;
+            }
+            if a == false_id {
+                return b;
+            }
+            if b == false_id {
+                return a;
+            }
+            let id = nodes.len();
+            nodes.push(PredNode::Or(a, b));
+            id
+        };
+
+        let len = body_pc.checked_sub(head)?.checked_add(1)?;
+        let mut accept: Vec<usize> = vec![true_id; len];
+        let pc_slot = |pc: usize| -> Option<usize> {
+            if pc == next_pc {
+                return Some(usize::MAX);
+            }
+            pc.checked_sub(head)
+        };
+        let get_accept = |accept: &[usize], pc: usize| -> Option<usize> {
+            let s = pc_slot(pc)?;
+            if s == usize::MAX {
+                Some(false_id)
+            } else {
+                accept.get(s).copied()
+            }
+        };
+
+        for pc in (head..body_pc).rev() {
+            let fall = get_accept(&accept, pc.checked_add(1)?)?;
+            let cur = match branches.get(&pc) {
+                None => fall,
+                Some(BranchCond::Goto { target }) => get_accept(&accept, *target)?,
+                Some(BranchCond::Cond {
+                    target,
+                    jump_if_null,
+                    when_jump,
+                    when_fall,
+                }) => {
+                    let taken = get_accept(&accept, *target)?;
+                    if taken == fall {
+                        fall
+                    } else if *jump_if_null && taken == false_id {
+                        let a = make_atom(&mut nodes, *when_fall)?;
+                        make_and(&mut nodes, a, fall)
+                    } else if !*jump_if_null && taken == true_id {
+                        let a = make_atom(&mut nodes, *when_jump)?;
+                        make_or(&mut nodes, a, fall)
+                    } else if !*jump_if_null && fall == false_id {
+                        let a = make_atom(&mut nodes, *when_jump)?;
+                        make_and(&mut nodes, a, taken)
+                    } else if *jump_if_null {
+                        // Shape `(p1 AND p2) OR (p3 AND p4)`: `fall` is `OR(X, taken)`.
+                        match nodes.get(fall).copied()? {
+                            PredNode::Or(x, y) if y == taken => {
+                                let a = make_atom(&mut nodes, *when_fall)?;
+                                let left = make_and(&mut nodes, a, x);
+                                make_or(&mut nodes, left, taken)
+                            }
+                            PredNode::Or(x, y) if x == taken => {
+                                let a = make_atom(&mut nodes, *when_fall)?;
+                                let right = make_and(&mut nodes, a, y);
+                                make_or(&mut nodes, taken, right)
+                            }
+                            _ => return None,
+                        }
+                    } else {
+                        // Shape `(p1 OR p2) AND p3`: `fall` is `AND(Y, taken)`.
+                        match nodes.get(fall).copied()? {
+                            PredNode::And(x, y) if y == taken => {
+                                let a = make_atom(&mut nodes, *when_jump)?;
+                                let left = make_or(&mut nodes, a, x);
+                                make_and(&mut nodes, left, taken)
+                            }
+                            PredNode::And(x, y) if x == taken => {
+                                let a = make_atom(&mut nodes, *when_jump)?;
+                                let right = make_or(&mut nodes, a, y);
+                                make_and(&mut nodes, taken, right)
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            };
+            let idx = pc.checked_sub(head)?;
+            if let Some(slot) = accept.get_mut(idx) {
+                *slot = cur;
+            }
+        }
+
+        // Materialize the root `PredNode` bottom-up (since children always have smaller indices
+        // than parents in `nodes`, one flat loop in `0..nodes.len()` evaluates every node!).
+        let root = accept.first().copied()?;
+        let mut evaluated: Vec<Option<RefSlot>> = vec![None; nodes.len()];
+        for idx in 0..nodes.len() {
+            let val = match nodes.get(idx).copied()? {
+                PredNode::True => builder.emit_imm(1),
+                PredNode::False => builder.emit_imm(0),
+                PredNode::Atom(op_idx) => RefSlot::Op(op_idx),
+                PredNode::And(a, b) => {
+                    let sa = evaluated.get(a).and_then(|v| *v)?;
+                    let sb = evaluated.get(b).and_then(|v| *v)?;
+                    builder.emit(RawOp::And(sa, sb), ColumnType::Int)
+                }
+                PredNode::Or(a, b) => {
+                    let sa = evaluated.get(a).and_then(|v| *v)?;
+                    let sb = evaluated.get(b).and_then(|v| *v)?;
+                    builder.emit_or(sa, sb)
+                }
+            };
+            if let Some(slot) = evaluated.get_mut(idx) {
+                *slot = Some(val);
+            }
+        }
+        evaluated.get(root).and_then(|v| *v)
+    }
+
+    fn kernel_error_to_limbo(err: KernelError, dialect: Dialect) -> LimboError {
+        match (err, dialect) {
+            (KernelError::IntegerOverflow, _) => LimboError::IntegerOverflow,
+            (KernelError::NumericValueOutOfRange, Dialect::Postgres) => LimboError::Postgres {
+                sqlstate: "22003",
+                message: "bigint out of range".to_string(),
+            },
+            (KernelError::DivisionByZero, Dialect::Postgres) => LimboError::Postgres {
+                sqlstate: "22012",
+                message: "division by zero".to_string(),
+            },
+            (KernelError::NumericValueOutOfRange, Dialect::Sqlite) => LimboError::IntegerOverflow,
+            (KernelError::DivisionByZero, Dialect::Sqlite) => {
+                LimboError::InternalError("unexpected sqlite division error".to_string())
+            }
+            (KernelError::Plan(p), _) => {
+                LimboError::InternalError(format!("jit plan error: {p:?}"))
+            }
+        }
+    }
+
+    fn cell_to_value(cell: Cell) -> Value {
+        match cell {
+            Cell::Null => Value::Null,
+            Cell::Int(i) => Value::from_i64(i),
+            Cell::Real(f) => Value::from_f64(f),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum EncodedCell {
+        Int(Option<i64>),
+        Real(Option<f64>),
+    }
+
+    fn encode_value(val: &Value, ty: ColumnType, real_affinity: bool) -> Option<EncodedCell> {
+        match (ty, val) {
+            (ColumnType::Int, Value::Null) => Some(EncodedCell::Int(None)),
+            (ColumnType::Int, Value::Numeric(Numeric::Integer(i))) => {
+                Some(EncodedCell::Int(Some(*i)))
+            }
+            (ColumnType::Real, Value::Null) => Some(EncodedCell::Real(None)),
+            (ColumnType::Real, Value::Numeric(Numeric::Float(f))) => {
+                Some(EncodedCell::Real(Some(f64::from(*f))))
+            }
+            (ColumnType::Real, Value::Numeric(Numeric::Integer(i))) if real_affinity => {
+                Some(EncodedCell::Real(Some(*i as f64)))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_stage_row(
+        inputs: &[(InputSource, ColumnType)],
+        values: &[Value],
+        rowid: Option<i64>,
+        registers: &[Register],
+        parameters: &[Value],
+        scratch: &mut Vec<EncodedCell>,
+    ) -> bool {
+        scratch.clear();
+        for (source, ty) in inputs {
+            let encoded = match source {
+                InputSource::Column {
+                    column,
+                    default,
+                    real_affinity,
+                } => {
+                    let val = match values.get(*column) {
+                        Some(v) => v,
+                        None => match default {
+                            Some(d) => d,
+                            None => &Value::Null,
+                        },
+                    };
+                    encode_value(val, *ty, *real_affinity)
+                }
+                InputSource::RowId => match (*ty, rowid) {
+                    (ColumnType::Int, Some(id)) => Some(EncodedCell::Int(Some(id))),
+                    (ColumnType::Int, None) => Some(EncodedCell::Int(None)),
+                    _ => None,
+                },
+                InputSource::InvariantReg(reg) => match registers.get(*reg) {
+                    Some(Register::Value(val)) => encode_value(val, *ty, true),
+                    _ => None,
+                },
+                InputSource::Param(index) => {
+                    let val = index
+                        .get()
+                        .checked_sub(1)
+                        .and_then(|i| parameters.get(i))
+                        .unwrap_or(&Value::Null);
+                    encode_value(val, *ty, true)
+                }
+                InputSource::ConstReal(v) => match *ty {
+                    ColumnType::Real => Some(EncodedCell::Real(Some(*v))),
+                    ColumnType::Int => None,
+                },
+            };
+            match encoded {
+                Some(cell) => scratch.push(cell),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    fn write_encoded_row(
+        batch: &mut Batch,
+        row: usize,
+        encoded: &[EncodedCell],
+    ) -> Result<(), LimboError> {
+        for (slot, cell) in encoded.iter().enumerate() {
+            let slot_u16 = u16::try_from(slot)
+                .map_err(|_| LimboError::InternalError("jit slot overflow".to_string()))?;
+            let res = match *cell {
+                EncodedCell::Int(v) => batch.set_int(slot_u16, row, v),
+                EncodedCell::Real(v) => batch.set_real(slot_u16, row, v),
+            };
+            res.map_err(|e| LimboError::InternalError(format!("jit batch write: {e:?}")))?;
+        }
+        Ok(())
+    }
+
+    fn copy_batch_row(
+        src: &Batch,
+        src_row: usize,
+        dst: &mut Batch,
+        dst_row: usize,
+    ) -> Result<(), LimboError> {
+        for slot in 0..src.inputs {
+            let slot_u16 = u16::try_from(slot)
+                .map_err(|_| LimboError::InternalError("jit slot overflow".to_string()))?;
+            let res = match src.read_cell(slot, src_row) {
+                Cell::Null => match src.types.get(slot) {
+                    Some(ColumnType::Int) => dst.set_int(slot_u16, dst_row, None),
+                    Some(ColumnType::Real) => dst.set_real(slot_u16, dst_row, None),
+                    None => Ok(()),
+                },
+                Cell::Int(v) => dst.set_int(slot_u16, dst_row, Some(v)),
+                Cell::Real(v) => dst.set_real(slot_u16, dst_row, Some(v)),
+            };
+            res.map_err(|e| LimboError::InternalError(format!("jit batch copy: {e:?}")))?;
+        }
+        Ok(())
+    }
+
+    fn write_fused_agg_registers(
+        program: &Program,
+        state: &mut ProgramState,
+        targets: &[AggTarget],
+        agg: &AggValues,
+    ) -> Result<(), LimboError> {
+        let exact_sums = program.connection.real_sums() == crate::RealSums::Exact;
+        for target in targets {
+            let reg = state
+                .registers
+                .get_mut(target.acc_reg)
+                .ok_or_else(|| LimboError::InternalError("jit agg register out of range".into()))?;
+            let mut payload = crate::alloc::vec![];
+            match target.kind {
+                AggTargetKind::CountStar => {
+                    let count =
+                        i64::try_from(agg.count_star).map_err(|_| LimboError::IntegerOverflow)?;
+                    payload.try_reserve_exact(1)?;
+                    payload.push(Value::from_i64(count));
+                }
+                AggTargetKind::Count => {
+                    let count =
+                        i64::try_from(agg.count).map_err(|_| LimboError::IntegerOverflow)?;
+                    payload.try_reserve_exact(1)?;
+                    payload.push(Value::from_i64(count));
+                }
+                AggTargetKind::Sum => {
+                    let count =
+                        i64::try_from(agg.count).map_err(|_| LimboError::IntegerOverflow)?;
+                    let acc = match agg.sum {
+                        Sum::Null => Value::Null,
+                        Sum::Int(v) => Value::from_i64(v),
+                        Sum::Real(v) => Value::from_f64(v),
+                        Sum::Numeric(v) => Value::from_i64(
+                            i64::try_from(v).map_err(|_| LimboError::IntegerOverflow)?,
+                        ),
+                    };
+                    let extra = usize::from(exact_sums);
+                    payload.try_reserve_exact(5usize.saturating_add(extra))?;
+                    payload.push(acc);
+                    payload.push(Value::from_f64(0.0));
+                    payload.push(Value::from_i64(0));
+                    payload.push(Value::from_i64(0));
+                    payload.push(Value::from_i64(count));
+                    if exact_sums {
+                        payload.push(Value::from_i64(1));
+                    }
+                }
+                AggTargetKind::Min => {
+                    payload.try_reserve_exact(1)?;
+                    payload.push(cell_to_value(agg.min));
+                }
+                AggTargetKind::Max => {
+                    payload.try_reserve_exact(1)?;
+                    payload.push(cell_to_value(agg.max));
+                }
+            }
+            *reg = Register::Aggregate(AggContext::Builtin(payload));
+        }
+        Ok(())
+    }
+
+    fn init_empty_expr_agg_registers(
+        program: &Program,
+        state: &mut ProgramState,
+        steps: &[(usize, Option<usize>)],
+    ) -> Result<(), LimboError> {
+        let exact_sums = program.connection.real_sums() == crate::RealSums::Exact;
+        for &(agg_pc, _) in steps {
+            let Some((Insn::AggStep { data }, _)) = program.insns.get(agg_pc) else {
+                continue;
+            };
+            let reg = state
+                .registers
+                .get_mut(data.acc_reg)
+                .ok_or_else(|| LimboError::InternalError("jit agg register out of range".into()))?;
+            if matches!(reg, Register::Aggregate(_)) {
+                continue;
+            }
+            if let AccumulatorFunc::Agg(agg_func) = &data.func {
+                let mut payload = crate::alloc::vec![];
+                init_agg_payload(agg_func, &mut payload)?;
+                if exact_sums && matches!(agg_func, AggFunc::Sum) {
+                    payload.try_reserve_exact(1)?;
+                    payload.push(Value::from_i64(1));
+                }
+                *reg = Register::Aggregate(AggContext::Builtin(payload));
+            }
+        }
+        Ok(())
+    }
+
+    /// Entry hook called from [`crate::vdbe::execute::op_rewind`] right after `Rewind` positions
+    /// the cursor on row 0. Returns `Ok(None)` when the loop is ineligible so normal VDBE runs.
+    pub(crate) fn try_enter_rewind_jit(
+        program: &Program,
+        state: &mut ProgramState,
+        cursor_id: usize,
+        pager: &Arc<Pager>,
+    ) -> Result<Option<InsnFunctionStepResult>, Box<LimboError>> {
+        if program.is_subprogram || !state.skip_walks.is_empty() || state.jit_active.is_some() {
+            return Ok(None);
+        }
+        let rewind_pc =
+            usize::try_from(state.pc).map_err(|_| Box::new(LimboError::IntegerOverflow))?;
+        let is_eligible_cursor = matches!(
+            state.cursors.get(cursor_id),
+            Some(Some(Cursor::BTree(..) | Cursor::Dyn(..)))
+        );
+        if !is_eligible_cursor {
+            return Ok(None);
+        }
+
+        // Analyze once per prepared program; cached on `ProgramState` across `reset()`.
+        let entry = state.jit_loops.entry(rewind_pc).or_insert_with(|| {
+            match analyze_rewind_loop(program, rewind_pc) {
+                Some(loop_plan) => VdbeJitLoopState::Eligible {
+                    loop_plan: Box::new(loop_plan),
+                    filter_interp_ns: 0,
+                    filter_kernel: None,
+                    eval_interp_ns: 0,
+                    eval_kernel: None,
+                },
+                None => VdbeJitLoopState::Ineligible,
+            }
+        });
+
+        let (loop_plan, filter_interp_ns, filter_kernel, eval_interp_ns, eval_kernel) = match entry
+        {
+            VdbeJitLoopState::Eligible {
+                loop_plan,
+                filter_interp_ns,
+                filter_kernel,
+                eval_interp_ns,
+                eval_kernel,
+            } => (
+                (**loop_plan).clone(),
+                *filter_interp_ns,
+                *filter_kernel,
+                *eval_interp_ns,
+                *eval_kernel,
+            ),
+            VdbeJitLoopState::Ineligible => return Ok(None),
+        };
+
+        let executor = program.connection.db.jit_executor();
+        let max_slots = loop_plan
+            .filter_stage
+            .as_ref()
+            .map_or(0, |s| s.plan.slots())
+            .max(loop_plan.eval_stage.plan.slots());
+        let batch_rows = Executor::l1_batch_rows(max_slots);
+        let filter_batch =
+            match &loop_plan.filter_stage {
+                Some(stage) => Some(Batch::new(&stage.plan, batch_rows).map_err(|e| {
+                    Box::new(LimboError::InternalError(format!("jit batch: {e:?}")))
+                })?),
+                None => None,
+            };
+        let eval_batch = Batch::new(&loop_plan.eval_stage.plan, batch_rows)
+            .map_err(|e| Box::new(LimboError::InternalError(format!("jit batch: {e:?}"))))?;
+
+        state.jit_active = Some(Box::new(ActiveVdbeJitScan {
+            rewind_pc,
+            loop_plan,
+            executor,
+            filter_interp_ns,
+            filter_kernel,
+            eval_interp_ns,
+            eval_kernel,
+            filter_batch,
+            eval_batch,
+            batch_rows,
+            fused_agg: AggState::default(),
+            fused_agg_handed_to_vdbe: false,
+            filter_batches_run: 0,
+            eval_batches_run: 0,
+            phase: ScanPhase::ReadingCurrentRow,
+            ready_rows: VecDeque::new(),
+            pending_error: None,
+        }));
+
+        step_active_jit(program, state, pager).map(Some)
+    }
+
+    fn save_back_loop_state(state: &mut ProgramState, active: &ActiveVdbeJitScan) {
+        if let Some(VdbeJitLoopState::Eligible {
+            filter_interp_ns,
+            filter_kernel,
+            eval_interp_ns,
+            eval_kernel,
+            ..
+        }) = state.jit_loops.get_mut(&active.rewind_pc)
+        {
+            *filter_interp_ns = active.filter_interp_ns;
+            *filter_kernel = active.filter_kernel;
+            *eval_interp_ns = active.eval_interp_ns;
+            *eval_kernel = active.eval_kernel;
+        }
+    }
+
+    fn emit_ready_row(
+        state: &mut ProgramState,
+        result_start: usize,
+        result_count: usize,
+        row_values: Vec<Value>,
+    ) -> Result<InsnFunctionStepResult, Box<LimboError>> {
+        let end = result_start
+            .checked_add(result_count)
+            .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
+        let regs = state.registers.get_mut(result_start..end).ok_or_else(|| {
+            Box::new(LimboError::InternalError(
+                "jit result registers out of range".into(),
+            ))
+        })?;
+        for (reg, val) in regs.iter_mut().zip(row_values) {
+            *reg = Register::Value(val);
+        }
+        let ptr = state.registers.get(result_start).ok_or_else(|| {
+            Box::new(LimboError::InternalError(
+                "jit result row start out of range".into(),
+            ))
+        })? as *const Register;
+        state.result_row = Some(Row {
+            values: ptr,
+            count: result_count,
+        });
+        Ok(InsnFunctionStepResult::Row)
+    }
+
+    /// Drives an active VDBE JIT scan one step forward (called from `op_rewind` and `normal_step`).
+    pub(crate) fn step_active_jit(
+        program: &Program,
+        state: &mut ProgramState,
+        pager: &Arc<Pager>,
+    ) -> InsnResult {
+        let Some(mut active) = state.jit_active.take() else {
+            return Ok(InsnFunctionStepResult::Step);
+        };
+        let result = pump_active_jit(program, state, &mut active, pager);
+        match result {
+            Ok(PumpOutcome::YieldRow(row_values)) => {
+                let (result_start, result_count) = match active.loop_plan.kind {
+                    LoopKind::Project {
+                        result_start,
+                        result_count,
+                        ..
+                    } => (result_start, result_count),
+                    _ => {
+                        save_back_loop_state(state, &active);
+                        return Err(Box::new(LimboError::InternalError(
+                            "non-projection jit yielded a row".into(),
+                        )));
+                    }
+                };
+                state.jit_active = Some(active);
+                emit_ready_row(state, result_start, result_count, row_values)
+            }
+            Ok(PumpOutcome::SuspendIo) => {
+                state.jit_active = Some(active);
+                Ok(InsnFunctionStepResult::IO)
+            }
+            Ok(PumpOutcome::FinishedToNextPc) => {
+                save_back_loop_state(state, &active);
+                let after = active
+                    .loop_plan
+                    .next_pc
+                    .checked_add(1)
+                    .and_then(|pc| u32::try_from(pc).ok())
+                    .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
+                state.pc = after;
+                Ok(InsnFunctionStepResult::Step)
+            }
+            Ok(PumpOutcome::BailToVdbeHead) => {
+                save_back_loop_state(state, &active);
+                let head = u32::try_from(active.loop_plan.head_pc)
+                    .map_err(|_| Box::new(LimboError::IntegerOverflow))?;
+                state.record_rows_read(1);
+                state.pc = head;
+                Ok(InsnFunctionStepResult::Step)
+            }
+            Ok(PumpOutcome::BailToVdbeNext) => {
+                save_back_loop_state(state, &active);
+                let next = u32::try_from(active.loop_plan.next_pc)
+                    .map_err(|_| Box::new(LimboError::IntegerOverflow))?;
+                state.pc = next;
+                Ok(InsnFunctionStepResult::Step)
+            }
+            Err(err) => {
+                save_back_loop_state(state, &active);
+                Err(err)
+            }
+        }
+    }
+
+    enum PumpOutcome {
+        YieldRow(Vec<Value>),
+        SuspendIo,
+        FinishedToNextPc,
+        BailToVdbeHead,
+        BailToVdbeNext,
+    }
+
+    fn pump_active_jit(
+        program: &Program,
+        state: &mut ProgramState,
+        active: &mut ActiveVdbeJitScan,
+        pager: &Arc<Pager>,
+    ) -> Result<PumpOutcome, Box<LimboError>> {
+        let mut filter_scratch: Vec<EncodedCell> = Vec::new();
+        let mut eval_scratch: Vec<EncodedCell> = Vec::new();
+        loop {
+            if let Some(row) = active.ready_rows.pop_front() {
+                return Ok(PumpOutcome::YieldRow(row));
+            }
+            if let Some(err) = active.pending_error.take() {
+                return Err(Box::new(err));
+            }
+            match active.phase {
+                ScanPhase::BailedAtCurrentCursor => {
+                    if !active.fused_agg_handed_to_vdbe {
+                        if let LoopKind::FusedAgg { targets } = &active.loop_plan.kind {
+                            let finished = active.fused_agg.finish(active.loop_plan.dialect);
+                            write_fused_agg_registers(program, state, targets, &finished)?;
+                        }
+                    }
+                    return Ok(PumpOutcome::BailToVdbeHead);
+                }
+                ScanPhase::BailedAtNextPc => {
+                    return Ok(PumpOutcome::BailToVdbeNext);
+                }
+                ScanPhase::Eof => {
+                    match &active.loop_plan.kind {
+                        LoopKind::FusedAgg { targets } => {
+                            if !active.fused_agg_handed_to_vdbe {
+                                let finished = active.fused_agg.finish(active.loop_plan.dialect);
+                                write_fused_agg_registers(program, state, targets, &finished)?;
+                            }
+                        }
+                        LoopKind::ExprAgg { steps, .. } => {
+                            init_empty_expr_agg_registers(program, state, steps)?;
+                        }
+                        LoopKind::Project { .. } => {}
+                    }
+                    return Ok(PumpOutcome::FinishedToNextPc);
+                }
+                ScanPhase::AdvancingNextRow | ScanPhase::ReadingCurrentRow => {}
+            }
+
+            // Prepare batch buffers (reusing existing capacity).
+            if let Some(fb) = active.filter_batch.as_mut() {
+                fb.prepare_rows(active.batch_rows).map_err(|e| {
+                    Box::new(LimboError::InternalError(format!("jit batch: {e:?}")))
+                })?;
+            }
+            active
+                .eval_batch
+                .prepare_rows(active.batch_rows)
+                .map_err(|e| Box::new(LimboError::InternalError(format!("jit batch: {e:?}"))))?;
+
+            let mut filled = 0usize;
+            let mut suspended_io = false;
+            while filled < active.batch_rows {
+                if active.phase == ScanPhase::AdvancingNextRow {
+                    let cursor = state
+                        .cursors
+                        .get_mut(active.loop_plan.cursor_id)
+                        .and_then(Option::as_mut)
+                        .ok_or_else(|| {
+                            Box::new(LimboError::InternalError("jit cursor missing".into()))
+                        })?;
+                    let step = cursor.as_btree_mut().next_row();
+                    match step {
+                        CursorStep::Row => {
+                            state.metrics.btree_next = state.metrics.btree_next.wrapping_add(1);
+                            state.metrics.search_count = state.metrics.search_count.wrapping_add(1);
+                            state.metrics.fullscan_steps = state
+                                .metrics
+                                .fullscan_steps
+                                .wrapping_add(u64::from(active.loop_plan.fullscan));
+                            state.metrics.index_steps = state
+                                .metrics
+                                .index_steps
+                                .wrapping_add(u64::from(active.loop_plan.is_index));
+                            active.phase = ScanPhase::ReadingCurrentRow;
+                        }
+                        CursorStep::Empty => {
+                            active.phase = ScanPhase::Eof;
+                            break;
+                        }
+                        CursorStep::IO(io) => {
+                            let _ = state.suspend_on_io(io);
+                            suspended_io = true;
+                            break;
+                        }
+                        CursorStep::Error(err) => return Err(err),
+                    }
+                }
+
+                // Read current row's decoded values and rowid directly from cursor (no record clone).
+                let cursor_id = active.loop_plan.cursor_id;
+                let (values_opt, rowid) = {
+                    let cursor = state
+                        .cursors
+                        .get_mut(cursor_id)
+                        .and_then(Option::as_mut)
+                        .ok_or_else(|| {
+                            Box::new(LimboError::InternalError("jit cursor missing".into()))
+                        })?;
+                    let btree = cursor.as_btree_mut();
+                    let values = match btree.record()? {
+                        IOResult::Done(Some(rec)) => Some(rec.get_values_owned()?),
+                        IOResult::Done(None) => None,
+                        IOResult::IO(io) => {
+                            let _ = state.suspend_on_io(io);
+                            suspended_io = true;
+                            break;
+                        }
+                    };
+                    let rowid = match btree.rowid()? {
+                        IOResult::Done(id) => id,
+                        IOResult::IO(io) => {
+                            let _ = state.suspend_on_io(io);
+                            suspended_io = true;
+                            break;
+                        }
+                    };
+                    (values, rowid)
+                };
+
+                let Some(values) = values_opt else {
+                    active.phase = ScanPhase::BailedAtCurrentCursor;
+                    break;
+                };
+
+                let filter_ok = match &active.loop_plan.filter_stage {
+                    Some(stage) => resolve_stage_row(
+                        &stage.inputs,
+                        &values,
+                        rowid,
+                        &state.registers,
+                        &state.parameters,
+                        &mut filter_scratch,
+                    ),
+                    None => true,
+                };
+                let eval_ok = if filter_ok {
+                    resolve_stage_row(
+                        &active.loop_plan.eval_stage.inputs,
+                        &values,
+                        rowid,
+                        &state.registers,
+                        &state.parameters,
+                        &mut eval_scratch,
+                    )
+                } else {
+                    false
+                };
+                if !filter_ok || !eval_ok {
+                    active.phase = ScanPhase::BailedAtCurrentCursor;
+                    break;
+                }
+
+                if let Some(fb) = active.filter_batch.as_mut() {
+                    write_encoded_row(fb, filled, &filter_scratch)?;
+                }
+                write_encoded_row(&mut active.eval_batch, filled, &eval_scratch)?;
+                state.record_rows_read(1);
+                filled = filled.saturating_add(1);
+                active.phase = ScanPhase::AdvancingNextRow;
+            }
+
+            if filled > 0 {
+                if let Some(fb) = active.filter_batch.as_mut() {
+                    fb.compact_rows(filled).map_err(|e| {
+                        Box::new(LimboError::InternalError(format!("jit compact: {e:?}")))
+                    })?;
+                }
+                active.eval_batch.compact_rows(filled).map_err(|e| {
+                    Box::new(LimboError::InternalError(format!("jit compact: {e:?}")))
+                })?;
+                execute_filled_batch(program, state, active, filled, pager)?;
+            }
+
+            if suspended_io {
+                if let Some(row) = active.ready_rows.pop_front() {
+                    // Yield already-computed rows before surfacing IO on next step.
+                    return Ok(PumpOutcome::YieldRow(row));
+                }
+                return Ok(PumpOutcome::SuspendIo);
+            }
+        }
+    }
+
+    fn execute_filled_batch(
+        program: &Program,
+        state: &mut ProgramState,
+        active: &mut ActiveVdbeJitScan,
+        filled: usize,
+        _pager: &Arc<Pager>,
+    ) -> Result<(), Box<LimboError>> {
+        let dialect = active.loop_plan.dialect;
+        // Stage 1 (split filter for Postgres short-circuit safety): compact only passing rows.
+        let active_rows = if let (Some(f_stage), Some(fb)) = (
+            active.loop_plan.filter_stage.as_ref(),
+            active.filter_batch.as_mut(),
+        ) {
+            let mut f_session = ScanSession::with_carry(
+                &active.executor,
+                &f_stage.plan,
+                dialect,
+                active.filter_interp_ns,
+                active.filter_kernel,
+                true,
+            );
+            f_session.batches_run = active.filter_batches_run;
+            let mask = f_session
+                .step_batch_slots(fb, &f_stage.out_slots)
+                .map_err(|e| Box::new(kernel_error_to_limbo(e, dialect)))?;
+            active.filter_interp_ns = f_session.cumulative_interp_ns();
+            active.filter_kernel = f_session.compiled_kernel();
+            active.filter_batches_run = f_session.batches_run;
+
+            let mut kept = 0usize;
+            let mut compacted = Batch::new(&active.loop_plan.eval_stage.plan, filled)
+                .map_err(|e| Box::new(LimboError::InternalError(format!("jit compact: {e:?}"))))?;
+            for (row, &pred) in mask.iter().enumerate() {
+                if truthy(pred) {
+                    copy_batch_row(&active.eval_batch, row, &mut compacted, kept)?;
+                    kept = kept.saturating_add(1);
+                }
+            }
+            if kept == 0 {
+                return Ok(());
+            }
+            compacted
+                .compact_rows(kept)
+                .map_err(|e| Box::new(LimboError::InternalError(format!("jit compact: {e:?}"))))?;
+            active.eval_batch = compacted;
+            kept
+        } else {
+            filled
+        };
+
+        // Stage 2: run eval_stage.
+        let mut e_session = ScanSession::with_carry(
+            &active.executor,
+            &active.loop_plan.eval_stage.plan,
+            dialect,
+            active.eval_interp_ns,
+            active.eval_kernel,
+            true,
+        );
+        e_session.batches_run = active.eval_batches_run;
+        e_session.agg = active.fused_agg;
+
+        match &active.loop_plan.kind {
+            LoopKind::FusedAgg { targets } => {
+                let run_res = e_session.step_batch_agg(&mut active.eval_batch);
+                active.eval_interp_ns = e_session.cumulative_interp_ns();
+                active.eval_kernel = e_session.compiled_kernel();
+                active.eval_batches_run = e_session.batches_run;
+                match run_res {
+                    Ok(()) => {
+                        active.fused_agg = e_session.agg;
+                        Ok(())
+                    }
+                    Err(KernelError::IntegerOverflow) if dialect == Dialect::Sqlite => {
+                        // Preserve exact SQLite SUM overflow semantics (including `[i64::MAX, 1, 0.5]`
+                        // promoting to float if a later row is REAL, or raising IntegerOverflow at
+                        // AggFinal if all rows were integers): flush prior `fused_agg` into VDBE
+                        // registers, replay this batch's rows through VDBE `op_agg_step_slow`, and
+                        // hand remaining rows off to VDBE.
+                        let finished = active.fused_agg.finish(dialect);
+                        write_fused_agg_registers(program, state, targets, &finished)?;
+                        let plan = &active.loop_plan.eval_stage.plan;
+                        let Some(agg_where) = plan.agg else {
+                            return Err(Box::new(LimboError::IntegerOverflow));
+                        };
+                        let mut regs = Vec::new();
+                        for row in 0..active_rows {
+                            let mut dummy_agg = AggState::default();
+                            eval_tier0_row(
+                                plan,
+                                &active.eval_batch,
+                                row,
+                                dialect,
+                                &mut dummy_agg,
+                                &mut regs,
+                            )
+                            .map_err(|e| Box::new(kernel_error_to_limbo(e, dialect)))?;
+                            let pred = regs
+                                .get(usize::from(agg_where.pred))
+                                .copied()
+                                .unwrap_or(Cell::Null);
+                            if !truthy(pred) {
+                                continue;
+                            }
+                            let val = cell_to_value(
+                                regs.get(usize::from(agg_where.val))
+                                    .copied()
+                                    .unwrap_or(Cell::Null),
+                            );
+                            for target in targets {
+                                let Some((Insn::AggStep { data }, _)) =
+                                    program.insns.get(target.agg_pc)
+                                else {
+                                    continue;
+                                };
+                                if let Some(col_reg) = state.registers.get_mut(data.col) {
+                                    *col_reg = Register::Value(val.clone());
+                                }
+                                let _ = op_agg_step_slow(program, state, data)?;
+                            }
+                        }
+                        active.fused_agg_handed_to_vdbe = true;
+                        if active.phase == ScanPhase::AdvancingNextRow {
+                            active.phase = ScanPhase::BailedAtNextPc;
+                        }
+                        Ok(())
+                    }
+                    Err(kerr) => Err(Box::new(kernel_error_to_limbo(kerr, dialect))),
+                }
+            }
+            LoopKind::ExprAgg {
+                pred_out_idx,
+                steps,
+            } => {
+                let run_res = e_session.step_batch_slots(
+                    &mut active.eval_batch,
+                    &active.loop_plan.eval_stage.out_slots,
+                );
+                active.eval_interp_ns = e_session.cumulative_interp_ns();
+                active.eval_kernel = e_session.compiled_kernel();
+                active.eval_batches_run = e_session.batches_run;
+                let cells = run_res.map_err(|e| Box::new(kernel_error_to_limbo(e, dialect)))?;
+                let stride = active.loop_plan.eval_stage.out_slots.len();
+                for row in 0..active_rows {
+                    let base = row
+                        .checked_mul(stride)
+                        .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
+                    if let Some(pidx) = *pred_out_idx {
+                        let p = cells
+                            .get(base.saturating_add(pidx))
+                            .copied()
+                            .unwrap_or(Cell::Null);
+                        if !truthy(p) {
+                            continue;
+                        }
+                    }
+                    for &(agg_pc, arg_idx) in steps {
+                        let Some((Insn::AggStep { data }, _)) = program.insns.get(agg_pc) else {
+                            continue;
+                        };
+                        let val = match arg_idx {
+                            Some(aidx) => cell_to_value(
+                                cells
+                                    .get(base.saturating_add(aidx))
+                                    .copied()
+                                    .unwrap_or(Cell::Null),
+                            ),
+                            None => Value::Null,
+                        };
+                        let num = match &val {
+                            Value::Numeric(n) => Some(*n),
+                            _ => None,
+                        };
+                        let acc_reg = state.registers.get_mut(data.acc_reg).ok_or_else(|| {
+                            Box::new(LimboError::InternalError("jit agg reg out of range".into()))
+                        })?;
+                        if !agg_step_fast(data, num, acc_reg) {
+                            if let Some(col_reg) = state.registers.get_mut(data.col) {
+                                *col_reg = Register::Value(val);
+                            }
+                            let _ = op_agg_step_slow(program, state, data)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            LoopKind::Project {
+                pred_out_idx,
+                outputs,
+                ..
+            } => {
+                let out_slots = &active.loop_plan.eval_stage.out_slots;
+                let run_res = e_session.step_batch_slots(&mut active.eval_batch, out_slots);
+                active.eval_interp_ns = e_session.cumulative_interp_ns();
+                active.eval_kernel = e_session.compiled_kernel();
+                active.eval_batches_run = e_session.batches_run;
+                match run_res {
+                    Ok(cells) => {
+                        let stride = out_slots.len();
+                        for row in 0..active_rows {
+                            let base = row
+                                .checked_mul(stride)
+                                .ok_or_else(|| Box::new(LimboError::IntegerOverflow))?;
+                            if let Some(pidx) = *pred_out_idx {
+                                let p = cells
+                                    .get(base.saturating_add(pidx))
+                                    .copied()
+                                    .unwrap_or(Cell::Null);
+                                if !truthy(p) {
+                                    continue;
+                                }
+                            }
+                            let mut out_row = Vec::new();
+                            out_row
+                                .try_reserve_exact(outputs.len())
+                                .map_err(|_| Box::new(LimboError::OutOfMemory))?;
+                            for item in outputs {
+                                let v = match *item {
+                                    ProjectOutput::Slot(idx) => cell_to_value(
+                                        cells
+                                            .get(base.saturating_add(idx))
+                                            .copied()
+                                            .unwrap_or(Cell::Null),
+                                    ),
+                                    ProjectOutput::ConstNull => Value::Null,
+                                    ProjectOutput::ConstInt(i) => Value::from_i64(i),
+                                    ProjectOutput::ConstReal(f) => Value::from_f64(f),
+                                };
+                                out_row.push(v);
+                            }
+                            active.ready_rows.push_back(out_row);
+                        }
+                        Ok(())
+                    }
+                    Err(_) => {
+                        // Streaming row-before-error fidelity: evaluate row-by-row on Tier 0 so
+                        // every valid row before the faulting row is yielded before the error!
+                        let plan = &active.loop_plan.eval_stage.plan;
+                        let mut regs = Vec::new();
+                        let mut dummy_agg = AggState::default();
+                        for row in 0..active_rows {
+                            match eval_tier0_row(
+                                plan,
+                                &active.eval_batch,
+                                row,
+                                dialect,
+                                &mut dummy_agg,
+                                &mut regs,
+                            ) {
+                                Ok(()) => {
+                                    if let Some(pidx) = *pred_out_idx {
+                                        let slot = out_slots.get(pidx).copied().unwrap_or(0);
+                                        let p = regs.get(slot).copied().unwrap_or(Cell::Null);
+                                        if !truthy(p) {
+                                            continue;
+                                        }
+                                    }
+                                    let mut out_row = Vec::new();
+                                    out_row
+                                        .try_reserve_exact(outputs.len())
+                                        .map_err(|_| Box::new(LimboError::OutOfMemory))?;
+                                    for item in outputs {
+                                        let v = match *item {
+                                            ProjectOutput::Slot(idx) => {
+                                                let slot = out_slots.get(idx).copied().unwrap_or(0);
+                                                cell_to_value(
+                                                    regs.get(slot).copied().unwrap_or(Cell::Null),
+                                                )
+                                            }
+                                            ProjectOutput::ConstNull => Value::Null,
+                                            ProjectOutput::ConstInt(i) => Value::from_i64(i),
+                                            ProjectOutput::ConstReal(f) => Value::from_f64(f),
+                                        };
+                                        out_row.push(v);
+                                    }
+                                    active.ready_rows.push_back(out_row);
+                                }
+                                Err(kerr) => {
+                                    active.pending_error =
+                                        Some(kernel_error_to_limbo(kerr, dialect));
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            }
+        }
     }
 }
 

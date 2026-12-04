@@ -1945,7 +1945,7 @@ pub fn op_rewind(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _pager: &Arc<Pager>,
+    pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         Rewind {
@@ -1995,6 +1995,11 @@ pub fn op_rewind(
                 let on_row = state.pc.checked_add(1).or_overflow()?;
                 return skip_walk_step(program, state, walk, pc_if_empty.as_offset_int(), on_row);
             }
+        }
+        if let Some(step) =
+            super::copy_patch::vdbe_loop::try_enter_rewind_jit(program, state, *cursor_id, pager)?
+        {
+            return Ok(step);
         }
         // Rewind positions to the first row, which is effectively a read
         state.record_rows_read(1);
@@ -23521,12 +23526,13 @@ pub fn op_morsel_aggregate(
     use crate::vdbe::insn::MorselOuter;
     use crate::vdbe::morsel::HashProbe;
     use crate::vdbe::morsel::{
-        MachineCosts, MemoryBudget, MorselError, ParallelMode, Partitioner, Predicate,
-        ScanAggregate,
+        lower_scan_aggregate, MachineCosts, MemoryBudget, MorselError, ParallelMode, Partitioner,
+        Predicate, ScanAggregate,
     };
     use crate::vdbe::morsel_scan::{
-        no_real_outputs, JoinStage, SeekLink, TableAggregate, TableBodyAggregate, TableBodyRows,
-        TableBuild, TableChain, TableJoinAggregate, TableJoinRows, TableOuterJoin, TableSource,
+        no_real_outputs, JitTableAggregate, JoinStage, SeekLink, TableAggregate,
+        TableBodyAggregate, TableBodyRows, TableBuild, TableChain, TableJoinAggregate,
+        TableJoinRows, TableOuterJoin, TableSource,
     };
     load_insn!(MorselAggregate { data }, insn);
     let refused = |error: MorselError| -> Box<LimboError> {
@@ -23647,6 +23653,32 @@ pub fn op_morsel_aggregate(
         table.restrict(lower, upper);
         let budget = MemoryBudget::new(pager.statement_memory_budget());
         if data.joins.is_empty() {
+            let simple_agg =
+                data.body.is_none() || data.body.as_ref().is_some_and(|b| b.simple && !b.rows);
+            if simple_agg {
+                let shape = ScanAggregate {
+                    rows: &[],
+                    filter: &data.filter,
+                    group_by: &data.group_by,
+                    aggregates: &data.aggregates,
+                    sums: connection.real_sums(),
+                };
+                if let Some(lowered) = lower_scan_aggregate(&shape, &data.reals) {
+                    table.read_reals(&data.reals)?;
+                    let executor = connection.db.jit_executor();
+                    let pipeline = JitTableAggregate {
+                        table: &table,
+                        shape: &shape,
+                        lowered: &lowered,
+                        executor: executor.as_ref(),
+                        dialect: crate::vdbe::copy_patch::Dialect::Sqlite,
+                        ran: data.body.as_ref().map(|_| &connection.morsel_body_rows),
+                    };
+                    return pipeline
+                        .run_mode(connection.parallel_mode(), &mut costs, &budget)
+                        .map(|(rows, _)| (rows, false));
+                }
+            }
             // A copy of the serial loop's body, run per row by each worker (lane qs6-7).
             if let Some(body) = &data.body {
                 let shape = ScanAggregate {
@@ -23970,6 +24002,7 @@ pub fn op_morsel_aggregate(
             state.pc = data.target_pc_serial.as_offset_int();
             return Ok(InsnFunctionStepResult::Step);
         }
+        Err(MorselError::IntegerOverflow) => return Err(Box::new(LimboError::IntegerOverflow)),
         Err(error) => return Err(refused(error)),
     };
     morsel_rows(state, data, rows)

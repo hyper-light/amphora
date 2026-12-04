@@ -1122,6 +1122,11 @@ pub struct ProgramState {
     /// Reusable `Insn::BulkInsert` scratch state retained across executions of the same prepared
     /// template statement and dropped on reprepare or statement drop.
     pub(crate) bulk_insert_scratch: Option<Box<crate::storage::bulk_insert::OpBulkInsertState>>,
+    /// Per-`Rewind` copy-and-patch Tier-1 JIT analysis and ski-rental state retained across
+    /// repeated executions of the same prepared statement and cleared on reprepare.
+    pub(crate) jit_loops: HashMap<usize, copy_patch::vdbe_loop::VdbeJitLoopState>,
+    /// Active streaming copy-and-patch JIT scan state (cleared on completion, bailout, or reset).
+    pub(crate) jit_active: Option<Box<copy_patch::vdbe_loop::ActiveVdbeJitScan>>,
 }
 
 /// Intra-statement affected-row set for multi-row PostgreSQL `INSERT ... ON CONFLICT DO UPDATE`.
@@ -1537,6 +1542,8 @@ impl ProgramState {
             new_rowid_fast_path: NewRowidFastPath::Unknown,
             pg_upsert_seen: None,
             bulk_insert_scratch: None,
+            jit_loops: HashMap::default(),
+            jit_active: None,
         }
     }
 
@@ -1753,9 +1760,11 @@ impl ProgramState {
         self.halt_in_progress = false;
         self.pending_cdc_info = None;
         self.subprogram_stmt_cache.clear();
+        self.jit_active = None;
         if max_cursors.is_some() {
             self.pg_upsert_seen = None;
             self.bulk_insert_scratch = None;
+            self.jit_loops.clear();
         } else {
             if let Some(seen) = self.pg_upsert_seen.as_mut() {
                 seen.clear();
@@ -2966,6 +2975,22 @@ impl Program {
                     match program.prepare_pending_fail(state, pager, waker) {
                         Some(result) => return result,
                         None => continue 'io_check,
+                    }
+                }
+                if state.jit_active.is_some() {
+                    state.check_countdown = state.check_countdown.wrapping_sub(1);
+                    if state.check_countdown == 0 {
+                        if let Some(result) = program.periodic_checks(state, pager) {
+                            return result;
+                        }
+                    }
+                    match copy_patch::vdbe_loop::step_active_jit(program, state, pager) {
+                        Ok(InsnFunctionStepResult::Row) => return ProgramStep::Row,
+                        Ok(InsnFunctionStepResult::Step) => {}
+                        other => match dispatch_cold(program, state, pager, waker, other) {
+                            Some(result) => return result,
+                            None => continue 'io_check,
+                        },
                     }
                 }
                 loop {

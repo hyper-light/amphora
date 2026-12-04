@@ -1541,16 +1541,22 @@ impl ScanAggregate<'_> {
         partial: &mut AggregatePartial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
-        let mut passes = true;
         for term in self.filter {
             if !term.holds(row)? {
-                passes = false;
-                break;
+                return Ok(());
             }
         }
-        if !passes {
-            return Ok(());
-        }
+        self.fold_filtered(row, position, partial, budget)
+    }
+
+    /// Folds a row whose filter terms have already been proven true into `partial`.
+    pub(crate) fn fold_filtered(
+        &self,
+        row: &[Value],
+        position: usize,
+        partial: &mut AggregatePartial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
         let mut key = Vec::new();
         key.try_reserve_exact(self.group_by.len())?;
         for at in self.group_by {
@@ -1586,6 +1592,149 @@ impl ScanAggregate<'_> {
             accumulator.step(*aggregate, row, position, budget)?;
         }
         Ok(())
+    }
+
+    /// Merges one ungrouped [`super::copy_patch::AggValues`] batch result produced by the
+    /// copy-and-patch JIT into `partial`, preserving `first_position` ordering and exact
+    /// SQLite/PG accumulator semantics.
+    pub(crate) fn merge_jit_agg(
+        &self,
+        agg: &super::copy_patch::AggValues,
+        first_position: usize,
+        partial: &mut AggregatePartial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        use super::copy_patch::{Cell, Sum};
+        if !self.group_by.is_empty() {
+            return Err(MorselError::Unsupported {
+                kind: "grouped aggregate in fused copy-and-patch merge",
+            });
+        }
+        if agg.count_star == 0 {
+            return Ok(());
+        }
+        let key = Vec::new();
+        let group = match partial.groups.get_mut(&key) {
+            Some(group) => {
+                if first_position < group.first_row {
+                    group.first_row = first_position;
+                }
+                group
+            }
+            None => {
+                budget.charge(self.group_bytes())?;
+                let accumulators = self
+                    .aggregates
+                    .iter()
+                    .map(|a| Accumulator::new(*a, self.sums))
+                    .collect();
+                partial.groups.try_reserve(1)?;
+                partial.groups.entry(key).or_insert(Group {
+                    first_row: first_position,
+                    key: Vec::new(),
+                    accumulators,
+                })
+            }
+        };
+        let cell_to_value = |cell: Cell| -> Option<Value> {
+            match cell {
+                Cell::Null => None,
+                Cell::Int(i) => Some(Value::from_i64(i)),
+                Cell::Real(f) => Some(Value::from_f64(f)),
+            }
+        };
+        for (accumulator, aggregate) in group.accumulators.iter_mut().zip(self.aggregates) {
+            match (accumulator, *aggregate) {
+                (Accumulator::Count(count), Aggregate::CountStar) => {
+                    *count = count.saturating_add(agg.count_star);
+                }
+                (Accumulator::Count(count), Aggregate::Count(_)) => {
+                    *count = count.saturating_add(agg.count);
+                }
+                (
+                    Accumulator::Sum {
+                        integers,
+                        reals,
+                        any_real,
+                        seen,
+                    },
+                    Aggregate::Sum(_),
+                ) => match agg.sum {
+                    Sum::Null => {}
+                    Sum::Int(v) => {
+                        *integers =
+                            integers
+                                .checked_add(i128::from(v))
+                                .ok_or(MorselError::Overflow {
+                                    what: "an integer sum",
+                                })?;
+                        *seen = true;
+                    }
+                    Sum::Numeric(v) => {
+                        *integers = integers.checked_add(v).ok_or(MorselError::Overflow {
+                            what: "an integer sum",
+                        })?;
+                        *seen = true;
+                    }
+                    Sum::Real(f) => {
+                        reals.add(f)?;
+                        *any_real = true;
+                        *seen = true;
+                    }
+                },
+                (
+                    acc @ Accumulator::Extreme {
+                        greatest: false, ..
+                    },
+                    Aggregate::Min(_),
+                ) => {
+                    if let Some(val) = cell_to_value(agg.min) {
+                        acc.merge(Accumulator::Extreme {
+                            best: Some((val, first_position)),
+                            greatest: false,
+                        })?;
+                    }
+                }
+                (acc @ Accumulator::Extreme { greatest: true, .. }, Aggregate::Max(_)) => {
+                    if let Some(val) = cell_to_value(agg.max) {
+                        acc.merge(Accumulator::Extreme {
+                            best: Some((val, first_position)),
+                            greatest: true,
+                        })?;
+                    }
+                }
+                _ => {
+                    return Err(MorselError::Unsupported {
+                        kind: "aggregate mismatch in fused copy-and-patch merge",
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs this in-memory [`ScanAggregate`] through the copy-and-patch Tier-1 JIT when eligible,
+    /// falling back to [`Self::fold`] when ineligible or on dynamic type mismatches.
+    pub fn run_with_jit(
+        &self,
+        executor: &super::copy_patch::Executor,
+        dialect: super::copy_patch::Dialect,
+        reals: &[usize],
+        budget: &MemoryBudget,
+    ) -> Result<Vec<Vec<Value>>, MorselError> {
+        let mut partial = self.empty();
+        if let Some(lowered) = lower_scan_aggregate(self, reals) {
+            let mut driver = JitMorselDriver::new(&lowered, self, executor, dialect)?;
+            for (pos, row) in self.rows.iter().enumerate() {
+                driver.push_row(row, pos, &mut partial, budget)?;
+            }
+            driver.flush(&mut partial, budget)?;
+        } else {
+            for (pos, row) in self.rows.iter().enumerate() {
+                self.fold(row, pos, &mut partial, budget)?;
+            }
+        }
+        self.finish(partial)
     }
 
     fn group_bytes(&self) -> usize {
@@ -1648,6 +1797,531 @@ impl Pipeline for ScanAggregate<'_> {
                     for (accumulator, other) in mine.accumulators.iter_mut().zip(group.accumulators)
                     {
                         accumulator.merge(other)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One input slot of a [`LoweredScanAggregate`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MorselInput {
+    Column {
+        column: usize,
+        ty: super::copy_patch::ColumnType,
+    },
+    ConstReal(f64),
+}
+
+/// Execution mode of a [`LoweredScanAggregate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoweredMorselMode {
+    /// Filter and ungrouped aggregates execute together inside the kernel's `AggWhere`.
+    FusedAgg,
+    /// Filter executes in the kernel; passing rows fold into grouped or non-fused aggregates.
+    FilterOnly { pred_slot: usize },
+}
+
+/// A [`ScanAggregate`] lowered into a copy-and-patch [`super::copy_patch::KernelPlan`].
+#[derive(Clone, Debug)]
+pub struct LoweredScanAggregate {
+    pub plan: super::copy_patch::KernelPlan,
+    pub inputs: Vec<MorselInput>,
+    pub mode: LoweredMorselMode,
+}
+
+fn map_morsel_cmp(op: CmpOp) -> super::copy_patch::CmpOp {
+    match op {
+        CmpOp::Lt => super::copy_patch::CmpOp::Lt,
+        CmpOp::Le => super::copy_patch::CmpOp::Le,
+        CmpOp::Eq => super::copy_patch::CmpOp::Eq,
+        CmpOp::Ne => super::copy_patch::CmpOp::Ne,
+        CmpOp::Gt => super::copy_patch::CmpOp::Gt,
+        CmpOp::Ge => super::copy_patch::CmpOp::Ge,
+    }
+}
+
+/// Lowers an eligible [`ScanAggregate`] into a [`LoweredScanAggregate`], returning `None` when
+/// the filter or aggregate shape should run through [`ScanAggregate::fold`] directly.
+pub fn lower_scan_aggregate(
+    shape: &ScanAggregate<'_>,
+    reals: &[usize],
+) -> Option<LoweredScanAggregate> {
+    use super::copy_patch::{AggWhere, ColumnType, KernelPlan, Op};
+
+    const DOUBLE_EXACT_INT: u64 = 1u64 << 53;
+
+    let mut inputs: Vec<MorselInput> = Vec::new();
+    let mut input_types: Vec<ColumnType> = Vec::new();
+    let mut raw_ops: Vec<RawMorselOp> = Vec::new();
+
+    #[derive(Clone, Copy)]
+    enum RefSlot {
+        Input(usize),
+        Op(usize),
+    }
+
+    #[derive(Clone, Copy)]
+    enum RawMorselOp {
+        Imm(i64),
+        IntCmp(super::copy_patch::CmpOp, RefSlot, RefSlot),
+        RealCmp(super::copy_patch::CmpOp, RefSlot, RefSlot),
+        And(RefSlot, RefSlot),
+    }
+
+    let add_input = |inputs: &mut Vec<MorselInput>,
+                     input_types: &mut Vec<ColumnType>,
+                     src: MorselInput,
+                     ty: ColumnType|
+     -> RefSlot {
+        for (idx, existing) in inputs.iter().enumerate() {
+            if *existing == src {
+                return RefSlot::Input(idx);
+            }
+        }
+        let idx = inputs.len();
+        inputs.push(src);
+        input_types.push(ty);
+        RefSlot::Input(idx)
+    };
+    let emit = |raw_ops: &mut Vec<RawMorselOp>, op: RawMorselOp| -> RefSlot {
+        let idx = raw_ops.len();
+        raw_ops.push(op);
+        RefSlot::Op(idx)
+    };
+
+    let mut pred_slot: Option<RefSlot> = None;
+    for term in shape.filter {
+        let term_slot = match term {
+            Predicate::Compare { column, op, value } => {
+                let cmp_op = map_morsel_cmp(*op);
+                let is_real_col = reals.contains(column);
+                match value {
+                    Value::Null => emit(&mut raw_ops, RawMorselOp::Imm(0)),
+                    Value::Numeric(Numeric::Integer(i)) if !is_real_col => {
+                        let c = add_input(
+                            &mut inputs,
+                            &mut input_types,
+                            MorselInput::Column {
+                                column: *column,
+                                ty: ColumnType::Int,
+                            },
+                            ColumnType::Int,
+                        );
+                        let imm = emit(&mut raw_ops, RawMorselOp::Imm(*i));
+                        emit(&mut raw_ops, RawMorselOp::IntCmp(cmp_op, c, imm))
+                    }
+                    Value::Numeric(Numeric::Integer(i))
+                        if is_real_col && i.unsigned_abs() < DOUBLE_EXACT_INT =>
+                    {
+                        let c = add_input(
+                            &mut inputs,
+                            &mut input_types,
+                            MorselInput::Column {
+                                column: *column,
+                                ty: ColumnType::Real,
+                            },
+                            ColumnType::Real,
+                        );
+                        let rhs = add_input(
+                            &mut inputs,
+                            &mut input_types,
+                            MorselInput::ConstReal(*i as f64),
+                            ColumnType::Real,
+                        );
+                        emit(&mut raw_ops, RawMorselOp::RealCmp(cmp_op, c, rhs))
+                    }
+                    Value::Numeric(Numeric::Float(f)) if is_real_col => {
+                        let c = add_input(
+                            &mut inputs,
+                            &mut input_types,
+                            MorselInput::Column {
+                                column: *column,
+                                ty: ColumnType::Real,
+                            },
+                            ColumnType::Real,
+                        );
+                        let rhs = add_input(
+                            &mut inputs,
+                            &mut input_types,
+                            MorselInput::ConstReal(f64::from(*f)),
+                            ColumnType::Real,
+                        );
+                        emit(&mut raw_ops, RawMorselOp::RealCmp(cmp_op, c, rhs))
+                    }
+                    _ => return None,
+                }
+            }
+            Predicate::NotNull { column } if !reals.contains(column) => {
+                let c = add_input(
+                    &mut inputs,
+                    &mut input_types,
+                    MorselInput::Column {
+                        column: *column,
+                        ty: ColumnType::Int,
+                    },
+                    ColumnType::Int,
+                );
+                emit(
+                    &mut raw_ops,
+                    RawMorselOp::IntCmp(super::copy_patch::CmpOp::Eq, c, c),
+                )
+            }
+            Predicate::NotNull { .. } | Predicate::IsNull { .. } | Predicate::Parameter { .. } => {
+                return None
+            }
+        };
+        pred_slot = Some(match pred_slot {
+            None => term_slot,
+            Some(prev) => emit(&mut raw_ops, RawMorselOp::And(prev, term_slot)),
+        });
+    }
+
+    let mut fused_col: Option<usize> = None;
+    let can_fuse = shape.group_by.is_empty()
+        && !shape.aggregates.is_empty()
+        && shape.aggregates.iter().all(|agg| match *agg {
+            Aggregate::CountStar => true,
+            Aggregate::Count(c) | Aggregate::Min(c) | Aggregate::Max(c) => {
+                if reals.contains(&c) {
+                    return false;
+                }
+                match fused_col {
+                    None => {
+                        fused_col = Some(c);
+                        true
+                    }
+                    Some(prev) => prev == c,
+                }
+            }
+            Aggregate::Sum(c) => {
+                if shape.sums == RealSums::RowOrder || reals.contains(&c) {
+                    return false;
+                }
+                match fused_col {
+                    None => {
+                        fused_col = Some(c);
+                        true
+                    }
+                    Some(prev) => prev == c,
+                }
+            }
+            Aggregate::Avg(_) | Aggregate::Total(_) | Aggregate::SumCase(_) => false,
+        });
+
+    let (agg_refs, mode_ref) = if can_fuse {
+        let p = match pred_slot {
+            Some(p) => p,
+            None => emit(&mut raw_ops, RawMorselOp::Imm(1)),
+        };
+        let v = match fused_col {
+            Some(c) => add_input(
+                &mut inputs,
+                &mut input_types,
+                MorselInput::Column {
+                    column: c,
+                    ty: ColumnType::Int,
+                },
+                ColumnType::Int,
+            ),
+            None => p,
+        };
+        (Some((p, v)), None)
+    } else {
+        let p = pred_slot?;
+        (None, Some(p))
+    };
+
+    let n_inputs = inputs.len();
+    let resolve = |slot: RefSlot| -> Option<u16> {
+        let raw = match slot {
+            RefSlot::Input(i) => i,
+            RefSlot::Op(i) => n_inputs.checked_add(i)?,
+        };
+        u16::try_from(raw).ok()
+    };
+
+    let mut ops = Vec::new();
+    ops.try_reserve_exact(raw_ops.len()).ok()?;
+    for raw in raw_ops {
+        let op = match raw {
+            RawMorselOp::Imm(v) => Op::Imm(v),
+            RawMorselOp::IntCmp(c, a, b) => Op::IntCmp(c, resolve(a)?, resolve(b)?),
+            RawMorselOp::RealCmp(c, a, b) => Op::RealCmp(c, resolve(a)?, resolve(b)?),
+            RawMorselOp::And(a, b) => Op::And(resolve(a)?, resolve(b)?),
+        };
+        ops.push(op);
+    }
+
+    let agg_where = match agg_refs {
+        Some((p, v)) => Some(AggWhere {
+            pred: resolve(p)?,
+            val: resolve(v)?,
+        }),
+        None => None,
+    };
+    let mode = match mode_ref {
+        None => LoweredMorselMode::FusedAgg,
+        Some(p) => LoweredMorselMode::FilterOnly {
+            pred_slot: usize::from(resolve(p)?),
+        },
+    };
+    let plan = KernelPlan::new(&input_types, ops, agg_where).ok()?;
+    Some(LoweredScanAggregate { plan, inputs, mode })
+}
+
+/// Per-worker copy-and-patch batch driver shared by [`ScanAggregate::run_with_jit`] and
+/// [`super::morsel_scan::JitTableAggregate`]. Holds no shared mutable state across workers.
+pub(crate) struct JitMorselDriver<'a> {
+    lowered: &'a LoweredScanAggregate,
+    shape: &'a ScanAggregate<'a>,
+    executor: &'a super::copy_patch::Executor,
+    dialect: super::copy_patch::Dialect,
+    batch: super::copy_patch::Batch,
+    batch_rows: usize,
+    buffered: usize,
+    first_position: usize,
+    staged_rows: Vec<(usize, Vec<Value>)>,
+    interp_ns: u64,
+    compiled_kernel: Option<super::copy_patch::CompiledKernel>,
+    batches_run: usize,
+}
+
+impl<'a> JitMorselDriver<'a> {
+    pub(crate) fn new(
+        lowered: &'a LoweredScanAggregate,
+        shape: &'a ScanAggregate<'a>,
+        executor: &'a super::copy_patch::Executor,
+        dialect: super::copy_patch::Dialect,
+    ) -> Result<Self, MorselError> {
+        let batch_rows = super::copy_patch::Executor::l1_batch_rows(lowered.plan.slots());
+        let batch = super::copy_patch::Batch::new(&lowered.plan, batch_rows)
+            .map_err(|_| MorselError::Alloc)?;
+        Ok(Self {
+            lowered,
+            shape,
+            executor,
+            dialect,
+            batch,
+            batch_rows,
+            buffered: 0,
+            first_position: usize::MAX,
+            staged_rows: Vec::new(),
+            interp_ns: 0,
+            compiled_kernel: None,
+            batches_run: 0,
+        })
+    }
+
+    /// Pushes one row into the batch; flushes automatically when full or on a dynamic type
+    /// mismatch (in which case the prefix is flushed first and this row folds via `shape.fold`).
+    pub(crate) fn push_row(
+        &mut self,
+        row: &[Value],
+        position: usize,
+        partial: &mut AggregatePartial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        use super::copy_patch::ColumnType;
+
+        if self.buffered == 0 {
+            self.batch
+                .prepare_rows(self.batch_rows)
+                .map_err(|_| MorselError::Alloc)?;
+            self.first_position = position;
+        }
+
+        // Validate every input column's dynamic type before writing into the batch slot.
+        let mut can_encode = true;
+        for input in &self.lowered.inputs {
+            match *input {
+                MorselInput::Column { column: at, ty } => {
+                    let val = column(row, at)?;
+                    let ok = matches!(
+                        (ty, val),
+                        (
+                            ColumnType::Int,
+                            Value::Null | Value::Numeric(Numeric::Integer(_))
+                        ) | (
+                            ColumnType::Real,
+                            Value::Null | Value::Numeric(Numeric::Float(_))
+                        )
+                    );
+                    if !ok {
+                        can_encode = false;
+                        break;
+                    }
+                }
+                MorselInput::ConstReal(_) => {}
+            }
+        }
+
+        if !can_encode {
+            self.flush(partial, budget)?;
+            return self.shape.fold(row, position, partial, budget);
+        }
+
+        let row_idx = self.buffered;
+        for (slot, input) in self.lowered.inputs.iter().enumerate() {
+            let slot_u16 = u16::try_from(slot).map_err(|_| MorselError::Overflow {
+                what: "a jit batch slot",
+            })?;
+            match *input {
+                MorselInput::Column { column: at, ty } => {
+                    let val = column(row, at)?;
+                    let res = match (ty, val) {
+                        (ColumnType::Int, Value::Null) => {
+                            self.batch.set_int(slot_u16, row_idx, None)
+                        }
+                        (ColumnType::Int, Value::Numeric(Numeric::Integer(i))) => {
+                            self.batch.set_int(slot_u16, row_idx, Some(*i))
+                        }
+                        (ColumnType::Real, Value::Null) => {
+                            self.batch.set_real(slot_u16, row_idx, None)
+                        }
+                        (ColumnType::Real, Value::Numeric(Numeric::Float(f))) => {
+                            self.batch.set_real(slot_u16, row_idx, Some(f64::from(*f)))
+                        }
+                        _ => return Err(MorselError::Corrupt("validated jit input changed")),
+                    };
+                    res.map_err(|_| MorselError::Corrupt("jit batch slot write failed"))?;
+                }
+                MorselInput::ConstReal(v) => {
+                    self.batch
+                        .set_real(slot_u16, row_idx, Some(v))
+                        .map_err(|_| MorselError::Corrupt("jit batch const write failed"))?;
+                }
+            }
+        }
+
+        if matches!(self.lowered.mode, LoweredMorselMode::FilterOnly { .. }) {
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(row.len())?;
+            for value in row {
+                owned.push(value.try_clone().map_err(|_| MorselError::Alloc)?);
+            }
+            self.staged_rows.try_reserve(1)?;
+            self.staged_rows.push((position, owned));
+        }
+
+        if position < self.first_position {
+            self.first_position = position;
+        }
+        self.buffered = self.buffered.saturating_add(1);
+        if self.buffered >= self.batch_rows {
+            self.flush(partial, budget)?;
+        }
+        Ok(())
+    }
+
+    /// Executes any buffered rows through [`super::copy_patch::ScanSession`] and merges their
+    /// results into `partial`.
+    pub(crate) fn flush(
+        &mut self,
+        partial: &mut AggregatePartial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        use super::copy_patch::{
+            eval_tier0_row, truthy, AggState, AggValues, Cell, KernelError, ScanSession, Sum,
+        };
+
+        let count = self.buffered;
+        if count == 0 {
+            return Ok(());
+        }
+        let first_pos = self.first_position;
+        self.buffered = 0;
+        self.first_position = usize::MAX;
+
+        self.batch
+            .compact_rows(count)
+            .map_err(|_| MorselError::Corrupt("jit batch compact failed"))?;
+
+        let mut session = ScanSession::with_carry(
+            self.executor,
+            &self.lowered.plan,
+            self.dialect,
+            self.interp_ns,
+            self.compiled_kernel,
+            true,
+        );
+        session.set_batches_run(self.batches_run);
+
+        match self.lowered.mode {
+            LoweredMorselMode::FusedAgg => {
+                let run_res = session.step_batch_agg(&mut self.batch);
+                self.interp_ns = session.cumulative_interp_ns();
+                self.compiled_kernel = session.compiled_kernel();
+                self.batches_run = session.batches_run();
+                match run_res {
+                    Ok(()) => {
+                        let finished = session.finish();
+                        self.shape
+                            .merge_jit_agg(&finished, first_pos, partial, budget)?;
+                    }
+                    Err(KernelError::IntegerOverflow) => {
+                        // Replay into 128-bit `Accumulator::Sum` so `[i64::MAX, 1, 0.5]` preserves
+                        // SQLite float promotion while all-int `[i64::MAX, 1]` fails at `finish()`.
+                        let agg_where = self
+                            .lowered
+                            .plan
+                            .agg()
+                            .ok_or(MorselError::Corrupt("fused jit plan missing agg"))?;
+                        let mut regs = Vec::new();
+                        for row in 0..count {
+                            let mut single_agg = AggState::default();
+                            eval_tier0_row(
+                                &self.lowered.plan,
+                                &self.batch,
+                                row,
+                                self.dialect,
+                                &mut single_agg,
+                                &mut regs,
+                            )
+                            .map_err(|_| MorselError::IntegerOverflow)?;
+                            let pred = regs
+                                .get(usize::from(agg_where.pred))
+                                .copied()
+                                .unwrap_or(Cell::Null);
+                            if !truthy(pred) {
+                                continue;
+                            }
+                            let val = regs
+                                .get(usize::from(agg_where.val))
+                                .copied()
+                                .unwrap_or(Cell::Null);
+                            let single = AggValues {
+                                count_star: 1,
+                                count: u64::from(val != Cell::Null),
+                                sum: match val {
+                                    Cell::Null => Sum::Null,
+                                    Cell::Int(i) => Sum::Int(i),
+                                    Cell::Real(f) => Sum::Real(f),
+                                },
+                                min: val,
+                                max: val,
+                            };
+                            self.shape
+                                .merge_jit_agg(&single, first_pos, partial, budget)?;
+                        }
+                    }
+                    Err(_) => {
+                        return Err(MorselError::Corrupt("unexpected jit aggregate error"));
+                    }
+                }
+            }
+            LoweredMorselMode::FilterOnly { pred_slot } => {
+                let preds = session
+                    .step_batch_slots(&mut self.batch, &[pred_slot])
+                    .map_err(|_| MorselError::Corrupt("unexpected jit filter error"))?;
+                self.interp_ns = session.cumulative_interp_ns();
+                self.compiled_kernel = session.compiled_kernel();
+                self.batches_run = session.batches_run();
+                for ((pos, row), &pred) in self.staged_rows.drain(..).zip(preds.iter()) {
+                    if truthy(pred) {
+                        self.shape.fold_filtered(&row, pos, partial, budget)?;
                     }
                 }
             }
@@ -2404,5 +3078,109 @@ mod tests {
         let (parallel, stats) = execute(&pipeline, ParallelMode::On, &mut costs, &budget).unwrap();
         assert!(same(&serial, &pipeline.finish(parallel).unwrap()));
         assert!(stats.pilot_rows >= 1 && stats.workers <= costs.cores().get());
+    }
+
+    #[test]
+    fn jit_morsel_fused_and_filter_match_fold_across_policies_and_overflow() {
+        use crate::vdbe::copy_patch::{Dialect, Executor, TierPolicy};
+        use crate::vdbe::jit_mem::ExecPolicy;
+
+        let mut rows = Vec::new();
+        for i in 0..10_000i64 {
+            let val = if i % 11 == 0 {
+                Value::Null
+            } else {
+                Value::from_i64((i * 7) - 5_000)
+            };
+            rows.push(vec![Value::from_i64(i), val, Value::from_i64(i % 5)]);
+        }
+        let filter = [
+            Predicate::Compare {
+                column: 0,
+                op: CmpOp::Ge,
+                value: Value::from_i64(100),
+            },
+            Predicate::NotNull { column: 1 },
+        ];
+        let aggs = [
+            Aggregate::CountStar,
+            Aggregate::Count(1),
+            Aggregate::Sum(1),
+            Aggregate::Min(1),
+            Aggregate::Max(1),
+        ];
+        let shape = ScanAggregate {
+            rows: &rows,
+            filter: &filter,
+            group_by: &[],
+            aggregates: &aggs,
+            sums: RealSums::Serial,
+        };
+        let budget = MemoryBudget::new(BIG);
+        let mut ref_partial = shape.empty();
+        for (pos, row) in rows.iter().enumerate() {
+            shape.fold(row, pos, &mut ref_partial, &budget).unwrap();
+        }
+        let expected = shape.finish(ref_partial).unwrap();
+
+        let exec_t0 = Executor::new(Executor::default_arena_budget_bytes(), ExecPolicy::Os);
+        exec_t0.set_tier_policy(TierPolicy::ForceTier0);
+        let got_t0 = shape
+            .run_with_jit(&exec_t0, Dialect::Sqlite, &[], &budget)
+            .unwrap();
+        assert_eq!(got_t0, expected);
+        assert_eq!(exec_t0.stats().snapshot().tier1_execs, 0);
+
+        let exec_t1 = Executor::new(Executor::default_arena_budget_bytes(), ExecPolicy::Os);
+        exec_t1.set_tier_policy(TierPolicy::ForceTier1);
+        let got_t1 = shape
+            .run_with_jit(&exec_t1, Dialect::Sqlite, &[], &budget)
+            .unwrap();
+        assert_eq!(got_t1, expected);
+        assert!(exec_t1.stats().snapshot().tier1_execs > 0);
+
+        let exec_deny = Executor::new(
+            Executor::default_arena_budget_bytes(),
+            ExecPolicy::NoExecSandbox,
+        );
+        let got_deny = shape
+            .run_with_jit(&exec_deny, Dialect::Sqlite, &[], &budget)
+            .unwrap();
+        assert_eq!(got_deny, expected);
+        assert_eq!(exec_deny.stats().snapshot().tier1_execs, 0);
+
+        // SQLite SUM overflow: `[i64::MAX, 1]` -> IntegerOverflow; `[i64::MAX, 1, 0.5]` -> float.
+        let ovf_rows = vec![vec![Value::from_i64(i64::MAX)], vec![Value::from_i64(1)]];
+        let sum_agg = [Aggregate::Sum(0)];
+        let ovf_shape = ScanAggregate {
+            rows: &ovf_rows,
+            filter: &[],
+            group_by: &[],
+            aggregates: &sum_agg,
+            sums: RealSums::Serial,
+        };
+        let err = ovf_shape.run_with_jit(&exec_t1, Dialect::Sqlite, &[], &budget);
+        assert!(matches!(err, Err(MorselError::IntegerOverflow)), "{err:?}");
+
+        let mixed_rows = vec![
+            vec![Value::from_i64(i64::MAX)],
+            vec![Value::from_i64(1)],
+            vec![Value::from_f64(0.5)],
+        ];
+        let mixed_shape = ScanAggregate {
+            rows: &mixed_rows,
+            filter: &[],
+            group_by: &[],
+            aggregates: &sum_agg,
+            sums: RealSums::Exact,
+        };
+        let mixed = mixed_shape
+            .run_with_jit(&exec_t1, Dialect::Sqlite, &[], &budget)
+            .unwrap();
+        let mut mixed_ref = mixed_shape.empty();
+        for (pos, row) in mixed_rows.iter().enumerate() {
+            mixed_shape.fold(row, pos, &mut mixed_ref, &budget).unwrap();
+        }
+        assert_eq!(mixed, mixed_shape.finish(mixed_ref).unwrap());
     }
 }

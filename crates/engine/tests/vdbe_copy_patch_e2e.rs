@@ -1,0 +1,820 @@
+//! Live end-to-end Tier-1 copy-and-patch JIT integration & differential parity suite
+//! (CONCURRENCY_DESIGN_PT2.md §9.1: S9.1.1, S9.1.2, S9.1.3, plus prepared OLTP repeat promotion
+//! and bounded arena eviction).
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
+
+use amphora_engine::copy_patch::{Executor, Isa, TierPolicy};
+use amphora_engine::jit_mem::{CodeArenaError, ExecPolicy};
+use amphora_engine::morsel::ParallelMode;
+use amphora_engine::{
+    ConnectOpts, Connection, Database, LimboError, MemoryIO, Numeric, OpenOptions, PostgresDialect,
+    SqliteDialect, Statement, StepResult, Value, IO,
+};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq)]
+enum ExactValue {
+    Null,
+    Int(i64),
+    FloatBits(u64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl From<&Value> for ExactValue {
+    fn from(v: &Value) -> Self {
+        match v {
+            Value::Null => ExactValue::Null,
+            Value::Numeric(Numeric::Integer(i)) => ExactValue::Int(*i),
+            Value::Numeric(Numeric::Float(f)) => ExactValue::FloatBits(f64::from(*f).to_bits()),
+            Value::Text(t) => ExactValue::Text(t.as_str().to_owned()),
+            Value::Blob(b) => ExactValue::Blob(b.to_vec()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExactError {
+    IntegerOverflow,
+    Postgres { sqlstate: &'static str },
+    Other(String),
+}
+
+impl From<LimboError> for ExactError {
+    fn from(e: LimboError) -> Self {
+        match e {
+            LimboError::IntegerOverflow => ExactError::IntegerOverflow,
+            LimboError::Postgres { sqlstate, .. } => ExactError::Postgres { sqlstate },
+            other => ExactError::Other(other.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct StreamResult {
+    rows: Vec<Vec<ExactValue>>,
+    error: Option<ExactError>,
+}
+
+fn open_sqlite_mem() -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open(io, ":memory:", OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    (db, conn)
+}
+
+fn open_postgres_mem() -> (Arc<Database>, Arc<Connection>) {
+    let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+    let db = Database::open(
+        io,
+        ":memory:",
+        OpenOptions::new(Arc::new(PostgresDialect::new())),
+    )
+    .unwrap();
+    let conn = db.connect(ConnectOpts::new()).unwrap();
+    (db, conn)
+}
+
+fn exec_all(conn: &Arc<Connection>, sql: &str) {
+    conn.execute(sql).unwrap();
+}
+
+fn run_stmt_stream(stmt: &mut Statement) -> StreamResult {
+    let mut rows = Vec::new();
+    loop {
+        match stmt.step() {
+            Ok(StepResult::Row) => {
+                let row = stmt.row().expect("StepResult::Row must carry a row");
+                let values: Vec<ExactValue> = row.get_values().map(ExactValue::from).collect();
+                rows.push(values);
+            }
+            Ok(StepResult::Done) => {
+                return StreamResult { rows, error: None };
+            }
+            Ok(StepResult::IO) => {
+                stmt._io().step().unwrap();
+            }
+            Ok(StepResult::Yield) => {}
+            Ok(other) => panic!("unexpected step result: {other:?}"),
+            Err(err) => {
+                return StreamResult {
+                    rows,
+                    error: Some(ExactError::from(err)),
+                };
+            }
+        }
+    }
+}
+
+fn query_stream(conn: &Arc<Connection>, sql: &str) -> StreamResult {
+    let mut stmt = match conn.prepare(sql) {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            return StreamResult {
+                rows: Vec::new(),
+                error: Some(ExactError::from(err)),
+            };
+        }
+    };
+    run_stmt_stream(&mut stmt)
+}
+
+fn pg_proc_name(src: &str, arity: usize) -> String {
+    let proc = amphora_pg_catalog::procs_named(src)
+        .find(|p| p.src == src && p.args.len() == arity)
+        .unwrap_or_else(|| panic!("missing pg_proc {src}/{arity}"));
+    format!("pg_proc_{}", proc.oid)
+}
+
+fn seed_sqlite_corpus(conn: &Arc<Connection>) {
+    exec_all(
+        conn,
+        "CREATE TABLE nums (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER)",
+    );
+    exec_all(
+        conn,
+        "INSERT INTO nums VALUES
+            (1, 10, 3, 1),
+            (2, -25, 5, 2),
+            (3, 0, 7, 0),
+            (4, 100, -4, 3),
+            (5, NULL, 9, 1),
+            (6, 42, NULL, 2),
+            (7, NULL, NULL, NULL),
+            (8, 9223372036854775807, 1, 1),
+            (9, -9223372036854775808, 1, 2),
+            (10, -9223372036854775808, -1, 3),
+            (11, 50, 0, 4),
+            (12, -1, 0, 5),
+            (13, 3037000500, 3037000500, 6)",
+    );
+    exec_all(
+        conn,
+        "CREATE TABLE tame_nums (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+    );
+    exec_all(
+        conn,
+        "INSERT INTO tame_nums VALUES
+            (1, 15, 4),
+            (2, -8, 12),
+            (3, 42, 7),
+            (4, NULL, 3),
+            (5, 100, 20),
+            (6, 5, NULL),
+            (7, -30, -5),
+            (8, 25, 10)",
+    );
+    exec_all(
+        conn,
+        "CREATE TABLE reals (id INTEGER PRIMARY KEY, x REAL, y REAL)",
+    );
+    exec_all(
+        conn,
+        "INSERT INTO reals VALUES
+            (1, 1.5, 0.25),
+            (2, -0.0, -0.0),
+            (3, 0.0, -0.0),
+            (4, 1.0, 0.0),
+            (5, 1e308, 10.0),
+            (6, -1e308, 10.0),
+            (7, 9e999, -9e999),
+            (8, NULL, 2.5),
+            (9, 3.5, NULL),
+            (10, 1e-308, 1e308),
+            (11, -12.75, 4.5),
+            (12, -1.0, 0.0)",
+    );
+    exec_all(
+        conn,
+        "CREATE TABLE empty_t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+    );
+    exec_all(
+        conn,
+        "CREATE TABLE all_null (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+    );
+    exec_all(
+        conn,
+        "INSERT INTO all_null VALUES (1, NULL, NULL), (2, NULL, NULL), (3, NULL, NULL)",
+    );
+    exec_all(
+        conn,
+        "CREATE TABLE sum_ovf (id INTEGER PRIMARY KEY, a INTEGER)",
+    );
+    exec_all(
+        conn,
+        "INSERT INTO sum_ovf VALUES (1, 9223372036854775807), (2, 10)",
+    );
+    exec_all(
+        conn,
+        "CREATE TABLE mixed_dyn (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+    );
+    exec_all(
+        conn,
+        "INSERT INTO mixed_dyn VALUES (1, 10, 2), (2, 20, 3), (3, 'hello', 4), (4, 30, 5)",
+    );
+}
+
+/// S9.1.1 (SQLite): live SQL differential parity between forced Tier-0 and forced Tier-1 across
+/// arithmetic, comparisons, compound AND/OR, SUM/COUNT/MIN/MAX, NULLs, signed i64::MIN/MAX
+/// overflow, div-by-zero, negative zero, Inf/NaN floats, empty tables, all-NULL columns, and
+/// dynamic-type bailout, across both serial VDBE and MorselAggregate paths.
+#[test]
+fn s9_1_1_sqlite_differential_tier0_vs_tier1_parity() {
+    let (db0, conn0) = open_sqlite_mem();
+    let (db1, conn1) = open_sqlite_mem();
+    seed_sqlite_corpus(&conn0);
+    seed_sqlite_corpus(&conn1);
+
+    db0.set_jit_tier_policy(TierPolicy::ForceTier0);
+    db1.set_jit_tier_policy(TierPolicy::ForceTier1);
+
+    let queries = [
+        // Integer arithmetic (+, -, *, /, unary -) including overflow promotion & div-by-zero
+        "SELECT a + b, a - b, a * b, a / b, -a FROM nums",
+        "SELECT a + b, a - b, a * b, a / b, -a FROM tame_nums",
+        // Integer comparisons (=, !=, <, <=, >, >=) as projected values and filters
+        "SELECT a = b, a != b, a < b, a <= b, a > b, a >= b FROM nums",
+        "SELECT a, b FROM nums WHERE a > 0 AND b != 0",
+        "SELECT a, b FROM nums WHERE a > 10 OR b < 0",
+        "SELECT a, b FROM nums WHERE (a > 0 AND b <= 5) OR (a < -10 AND c >= 2)",
+        "SELECT a, b FROM nums WHERE (a > 10 OR b > 5) AND c != 0",
+        "SELECT a + b FROM tame_nums WHERE a >= 5 AND b <= 20",
+        "SELECT a * 2 - b FROM tame_nums WHERE a > 10 OR b < 0",
+        // Real arithmetic & comparisons (including -0.0, 1.0/0.0 -> NULL, 1e308*10 -> Inf, Inf + -Inf -> NULL)
+        "SELECT x + y, x - y, x * y, x / y FROM reals",
+        "SELECT x = y, x != y, x < y, x <= y, x > y, x >= y FROM reals",
+        "SELECT x + y FROM reals WHERE x > 0.0 AND y > 0.0",
+        "SELECT x - y FROM reals WHERE x < 0.0 OR y > 5.0",
+        // Aggregates: SUM, COUNT(*), COUNT(a), MIN(a), MAX(a)
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM tame_nums",
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM tame_nums WHERE a > 0 AND b <= 20",
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM tame_nums WHERE a > 20 OR b < 0",
+        "SELECT SUM(a + b), COUNT(*), MIN(a), MAX(b) FROM tame_nums WHERE a > 0",
+        // Empty table & all-NULL column
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM empty_t",
+        "SELECT a + b FROM empty_t WHERE a > 0",
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM all_null",
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM all_null WHERE a > 0",
+        // SQLite SUM integer overflow
+        "SELECT SUM(a) FROM sum_ovf",
+        // Dynamic-type bailout (TEXT in INTEGER column)
+        "SELECT a + b FROM mixed_dyn WHERE b > 0",
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM mixed_dyn WHERE b > 0",
+    ];
+
+    let mut off_t1 = 0u64;
+    let mut on_t1 = 0u64;
+    for parallel in [ParallelMode::Off, ParallelMode::On] {
+        conn0.set_parallel_mode(parallel);
+        conn1.set_parallel_mode(parallel);
+        let before = db1.jit_stats();
+        for sql in &queries {
+            let r0 = query_stream(&conn0, sql);
+            let r1 = query_stream(&conn1, sql);
+            assert_eq!(r1, r0, "SQLite mismatch (parallel={parallel:?}) for: {sql}");
+        }
+        let delta = db1
+            .jit_stats()
+            .tier1_execs
+            .saturating_sub(before.tier1_execs);
+        match parallel {
+            ParallelMode::Off => off_t1 = delta,
+            ParallelMode::On => on_t1 = delta,
+        }
+    }
+
+    // Verify expected SQLite edge semantics explicitly against independent hand-computed values
+    let ovf = query_stream(&conn1, "SELECT SUM(a) FROM sum_ovf");
+    assert_eq!(ovf.error, Some(ExactError::IntegerOverflow));
+
+    let neg_zero = query_stream(&conn1, "SELECT x * y FROM reals WHERE x < 0.0 AND y = 0.0");
+    assert_eq!(
+        neg_zero,
+        query_stream(&conn0, "SELECT x * y FROM reals WHERE x < 0.0 AND y = 0.0")
+    );
+    assert_eq!(
+        neg_zero.rows,
+        vec![vec![ExactValue::FloatBits((-0.0f64).to_bits())]]
+    );
+
+    let div_zero = query_stream(&conn1, "SELECT a / b FROM nums WHERE id = 11");
+    assert_eq!(div_zero.rows, vec![vec![ExactValue::Null]]);
+
+    let s0 = db0.jit_stats();
+    let s1 = db1.jit_stats();
+    println!("S9.1.1 SQLite stats: tier0={s0:?}, tier1={s1:?}, off_t1={off_t1}, on_t1={on_t1}");
+    assert_eq!(s0.tier1_execs, 0, "ForceTier0 must never execute Tier 1");
+    assert_eq!(s0.tier1_compiled, 0, "ForceTier0 must never compile Tier 1");
+    assert!(s0.tier0_execs > 0, "ForceTier0 must execute Tier 0 batches");
+    if Isa::native().is_some() {
+        assert!(off_t1 > 0, "SQLite VDBE path must execute Tier-1 stencils");
+        assert!(
+            on_t1 > 0,
+            "SQLite MorselAggregate path must execute Tier-1 stencils"
+        );
+        assert!(
+            s1.tier1_execs > 0,
+            "ForceTier1 must execute Tier-1 stencils on native ISA, got {s1:?}"
+        );
+        assert!(
+            s1.tier1_compiled > 0,
+            "ForceTier1 must compile Tier-1 stencils on native ISA, got {s1:?}"
+        );
+    }
+}
+
+/// S9.1.1 (PostgreSQL 19): live SQL differential parity between forced Tier-0 and forced Tier-1
+/// including lowered PG 19 `int8` arithmetic (`pg_proc_*`: `int8pl`, `int8mi`, `int8mul`,
+/// `int8div`, `int8um`, `int8eq..int8ge`), exact SQLSTATE `22003` (bigint out of range) and
+/// `22012` (division by zero), streaming error after valid rows, filtered-out div-by-zero
+/// short-circuiting, compound AND/OR, aggregates, empty tables, and all-NULL columns.
+#[test]
+fn s9_1_1_postgres19_differential_tier0_vs_tier1_parity() {
+    let (db0, conn0) = open_postgres_mem();
+    let (db1, conn1) = open_postgres_mem();
+
+    let setup = |conn: &Arc<Connection>| {
+        exec_all(
+            conn,
+            "CREATE TABLE pg_tame (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+        );
+        exec_all(
+            conn,
+            "INSERT INTO pg_tame VALUES
+                (1, 10, 3),
+                (2, -25, 5),
+                (3, 100, -4),
+                (4, NULL, 9),
+                (5, 42, NULL),
+                (6, NULL, NULL),
+                (7, 0, 7),
+                (8, -12, -3)",
+        );
+        exec_all(
+            conn,
+            "CREATE TABLE pg_div0 (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+        );
+        exec_all(
+            conn,
+            "INSERT INTO pg_div0 VALUES (1, 10, 2), (2, 20, 0), (3, 30, 5)",
+        );
+        exec_all(
+            conn,
+            "CREATE TABLE pg_ovf_add (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+        );
+        exec_all(
+            conn,
+            "INSERT INTO pg_ovf_add VALUES (1, 10, 2), (2, 9223372036854775807, 1)",
+        );
+        exec_all(
+            conn,
+            "CREATE TABLE pg_ovf_sub (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+        );
+        exec_all(
+            conn,
+            "INSERT INTO pg_ovf_sub VALUES (1, -9223372036854775808, 1)",
+        );
+        exec_all(
+            conn,
+            "CREATE TABLE pg_ovf_mul (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+        );
+        exec_all(
+            conn,
+            "INSERT INTO pg_ovf_mul VALUES (1, 3037000500, 3037000500)",
+        );
+        exec_all(
+            conn,
+            "CREATE TABLE pg_ovf_div (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+        );
+        exec_all(
+            conn,
+            "INSERT INTO pg_ovf_div VALUES (1, -9223372036854775808, -1)",
+        );
+        exec_all(
+            conn,
+            "CREATE TABLE pg_ovf_neg (id BIGINT PRIMARY KEY, a BIGINT)",
+        );
+        exec_all(
+            conn,
+            "INSERT INTO pg_ovf_neg VALUES (1, 5), (2, -9223372036854775808)",
+        );
+        exec_all(
+            conn,
+            "CREATE TABLE pg_reals (id BIGINT PRIMARY KEY, x DOUBLE PRECISION, y DOUBLE PRECISION)",
+        );
+        exec_all(
+            conn,
+            "INSERT INTO pg_reals VALUES
+                (1, 1.5, 0.25),
+                (2, -0.0, -0.0),
+                (3, 12.5, -3.5),
+                (4, NULL, 1.0),
+                (5, 2.0, NULL)",
+        );
+        exec_all(
+            conn,
+            "CREATE TABLE pg_empty (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+        );
+        exec_all(
+            conn,
+            "CREATE TABLE pg_nulls (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+        );
+        exec_all(
+            conn,
+            "INSERT INTO pg_nulls VALUES (1, NULL, NULL), (2, NULL, NULL)",
+        );
+    };
+
+    setup(&conn0);
+    setup(&conn1);
+    db0.set_jit_tier_policy(TierPolicy::ForceTier0);
+    db1.set_jit_tier_policy(TierPolicy::ForceTier1);
+
+    let int8pl = pg_proc_name("int8pl", 2);
+    let int8mi = pg_proc_name("int8mi", 2);
+    let int8mul = pg_proc_name("int8mul", 2);
+    let int8div = pg_proc_name("int8div", 2);
+    let int8um = pg_proc_name("int8um", 1);
+    let int8eq = pg_proc_name("int8eq", 2);
+    let int8ne = pg_proc_name("int8ne", 2);
+    let int8lt = pg_proc_name("int8lt", 2);
+    let int8le = pg_proc_name("int8le", 2);
+    let int8gt = pg_proc_name("int8gt", 2);
+    let int8ge = pg_proc_name("int8ge", 2);
+
+    let queries = [
+        format!(
+            "SELECT {int8pl}(a, b), {int8mi}(a, b), {int8mul}(a, b), {int8div}(a, b), {int8um}(a) FROM pg_tame"
+        ),
+        format!(
+            "SELECT {int8eq}(a, b), {int8ne}(a, b), {int8lt}(a, b), {int8le}(a, b), {int8gt}(a, b), {int8ge}(a, b) FROM pg_tame"
+        ),
+        format!(
+            "SELECT {int8pl}(a, b) FROM pg_tame WHERE a > 0 AND b != 0"
+        ),
+        format!(
+            "SELECT {int8mi}(a, b) FROM pg_tame WHERE a > 10 OR b < 0"
+        ),
+        // Filtered-out division by zero must NOT fault!
+        format!("SELECT {int8div}(a, b) FROM pg_div0 WHERE b != 0"),
+        // Unfiltered division by zero must yield row 1 ([5]) then raise SQLSTATE 22012!
+        format!("SELECT {int8div}(a, b) FROM pg_div0"),
+        // Overflow cases must raise exact SQLSTATE 22003 (and yield preceding valid rows first)!
+        format!("SELECT {int8pl}(a, b) FROM pg_ovf_add"),
+        format!("SELECT {int8mi}(a, b) FROM pg_ovf_sub"),
+        format!("SELECT {int8mul}(a, b) FROM pg_ovf_mul"),
+        format!("SELECT {int8div}(a, b) FROM pg_ovf_div"),
+        format!("SELECT {int8um}(a) FROM pg_ovf_neg"),
+        // Aggregates + real arithmetic + empty + all-NULL
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM pg_tame WHERE a > -20 AND b <= 10"
+            .to_string(),
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM pg_tame WHERE a > 20 OR b < 0"
+            .to_string(),
+        "SELECT x + y, x - y, x * y, x / y FROM pg_reals WHERE x >= 0.0 OR y < 0.0".to_string(),
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM pg_empty".to_string(),
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM pg_nulls".to_string(),
+    ];
+
+    for sql in &queries {
+        let r0 = query_stream(&conn0, sql);
+        let r1 = query_stream(&conn1, sql);
+        assert_eq!(r1, r0, "PostgreSQL 19 mismatch for: {sql}");
+    }
+
+    // Independently verify exact SQLSTATEs and streaming row-before-error fidelity on Tier 1
+    let div0_res = query_stream(&conn1, &format!("SELECT {int8div}(a, b) FROM pg_div0"));
+    assert_eq!(div0_res.rows, vec![vec![ExactValue::Int(5)]]);
+    assert_eq!(
+        div0_res.error,
+        Some(ExactError::Postgres { sqlstate: "22012" })
+    );
+
+    let div0_guarded = query_stream(
+        &conn1,
+        &format!("SELECT {int8div}(a, b) FROM pg_div0 WHERE b != 0"),
+    );
+    assert_eq!(div0_guarded.error, None);
+    assert_eq!(
+        div0_guarded.rows,
+        vec![vec![ExactValue::Int(5)], vec![ExactValue::Int(6)]]
+    );
+
+    let ovf_add_res = query_stream(&conn1, &format!("SELECT {int8pl}(a, b) FROM pg_ovf_add"));
+    assert_eq!(ovf_add_res.rows, vec![vec![ExactValue::Int(12)]]);
+    assert_eq!(
+        ovf_add_res.error,
+        Some(ExactError::Postgres { sqlstate: "22003" })
+    );
+
+    let ovf_neg_res = query_stream(&conn1, &format!("SELECT {int8um}(a) FROM pg_ovf_neg"));
+    assert_eq!(ovf_neg_res.rows, vec![vec![ExactValue::Int(-5)]]);
+    assert_eq!(
+        ovf_neg_res.error,
+        Some(ExactError::Postgres { sqlstate: "22003" })
+    );
+
+    let s0 = db0.jit_stats();
+    let s1 = db1.jit_stats();
+    println!("S9.1.1 PG19 stats: tier0={s0:?}, tier1={s1:?}");
+    assert_eq!(s0.tier1_execs, 0);
+    assert_eq!(s0.tier1_compiled, 0);
+    if Isa::native().is_some() {
+        assert!(
+            s1.tier1_execs > 0,
+            "PG ForceTier1 must execute Tier-1 stencils, got {s1:?}"
+        );
+        assert!(
+            s1.tier1_compiled > 0,
+            "PG ForceTier1 must compile Tier-1 stencils, got {s1:?}"
+        );
+    }
+}
+
+/// S9.1.2: a single large live SQL scan starts on Tier 0, crosses `should_promote_to_stencil`
+/// mid-scan, and finishes on Tier 1 (`tier0_execs > 0 && tier1_execs > 0` within the SAME query)
+/// with bit-identical output vs forced Tier 0 — verified on BOTH VDBE (`ParallelMode::Off`) and
+/// `MorselAggregate` (`ParallelMode::On`) paths.
+#[test]
+fn s9_1_2_mid_scan_ski_rental_promotion_vdbe_and_morsel() {
+    const ROWS: i64 = 50_000;
+    let populate = |conn: &Arc<Connection>| {
+        exec_all(
+            conn,
+            "CREATE TABLE big (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+        );
+        exec_all(conn, "BEGIN");
+        let mut ins = conn.prepare("INSERT INTO big VALUES (?1, ?2, ?3)").unwrap();
+        for i in 0..ROWS {
+            ins.reset().unwrap();
+            let a = (i * 7919) % 1000 - 300;
+            let b = i % 13;
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            if i % 97 == 0 {
+                ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::Null)
+                    .unwrap();
+            } else {
+                ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(a))
+                    .unwrap();
+            }
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::from_i64(b))
+                .unwrap();
+            assert_eq!(run_stmt_stream(&mut ins).error, None);
+        }
+        exec_all(conn, "COMMIT");
+    };
+
+    let sql = "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM big WHERE a > 100 AND b <= 7";
+
+    // Oracle under ForceTier0
+    let (db_oracle, conn_oracle) = open_sqlite_mem();
+    populate(&conn_oracle);
+    db_oracle.set_jit_tier_policy(TierPolicy::ForceTier0);
+    let expected = query_stream(&conn_oracle, sql);
+    assert_eq!(expected.error, None);
+    assert_eq!(expected.rows.len(), 1);
+
+    for parallel in [ParallelMode::Off, ParallelMode::On] {
+        let (db, conn) = open_sqlite_mem();
+        populate(&conn);
+        conn.set_parallel_mode(parallel);
+        assert_eq!(db.jit_tier_policy(), TierPolicy::Adaptive);
+
+        let before = db.jit_stats();
+        let got = query_stream(&conn, sql);
+        let after = db.jit_stats();
+
+        assert_eq!(
+            got, expected,
+            "mid-scan promotion mismatch (parallel={parallel:?})"
+        );
+        let d_t0 = after.tier0_execs.saturating_sub(before.tier0_execs);
+        let d_t1 = after.tier1_execs.saturating_sub(before.tier1_execs);
+        let d_comp = after.tier1_compiled.saturating_sub(before.tier1_compiled);
+        println!(
+            "S9.1.2 mid-scan (parallel={parallel:?}): d_t0={d_t0}, d_t1={d_t1}, d_comp={d_comp}"
+        );
+        assert!(
+            d_t0 > 0,
+            "S9.1.2 scan must begin on Tier 0 (parallel={parallel:?}): before={before:?}, after={after:?}"
+        );
+        if Isa::native().is_some() {
+            assert!(
+                d_t1 > 0 && d_comp > 0,
+                "S9.1.2 scan must promote mid-scan to Tier 1 within the same query (parallel={parallel:?}): before={before:?}, after={after:?}"
+            );
+        }
+    }
+
+    // Ad-hoc 1-row query on a fresh Adaptive DB must stay on Tier 0 and never stitch.
+    let (db_tiny, conn_tiny) = open_sqlite_mem();
+    exec_all(
+        &conn_tiny,
+        "CREATE TABLE tiny (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+    );
+    exec_all(&conn_tiny, "INSERT INTO tiny VALUES (1, 200, 3)");
+    let tiny_res = query_stream(
+        &conn_tiny,
+        "SELECT SUM(a), COUNT(*) FROM tiny WHERE a > 100 AND b <= 7",
+    );
+    assert_eq!(
+        tiny_res.rows,
+        vec![vec![ExactValue::Int(200), ExactValue::Int(1)]]
+    );
+    let tiny_stats = db_tiny.jit_stats();
+    assert_eq!(tiny_stats.tier1_compiled, 0);
+    assert_eq!(tiny_stats.tier1_execs, 0);
+}
+
+/// S9.1.3: running live SQL queries against a `Database` whose `CodeArena` denies executable
+/// mappings (`ExecPolicy::NoExecSandbox` / simulated `EACCES`) produces zero panics, bit-identical
+/// results to forced Tier-0, `tier1_execs == 0`, `tier1_compiled == 0`, and `tier0_fallbacks > 0`.
+#[test]
+fn s9_1_3_exec_denied_sandbox_falls_back_to_tier0_with_zero_panics() {
+    let (db_ref, conn_ref) = open_sqlite_mem();
+    let (db_deny, conn_deny) = open_sqlite_mem();
+    seed_sqlite_corpus(&conn_ref);
+    seed_sqlite_corpus(&conn_deny);
+
+    db_ref.set_jit_tier_policy(TierPolicy::ForceTier0);
+    let denied_exec = Arc::new(Executor::new(
+        Executor::default_arena_budget_bytes(),
+        ExecPolicy::NoExecSandbox,
+    ));
+    assert_eq!(
+        denied_exec.arena_error(),
+        Some(CodeArenaError::ExecDenied { os_error: None })
+    );
+    denied_exec.set_tier_policy(TierPolicy::ForceTier1);
+    db_deny.set_jit_executor(denied_exec);
+
+    let sqls = [
+        "SELECT a + b, a - b, a * b, a / b, -a FROM tame_nums WHERE a > 0",
+        "SELECT SUM(a), COUNT(*), COUNT(a), MIN(a), MAX(a) FROM tame_nums WHERE a > 0 AND b <= 20",
+        "SELECT x + y, x * y FROM reals WHERE x > 0.0",
+    ];
+    for parallel in [ParallelMode::Off, ParallelMode::On] {
+        conn_ref.set_parallel_mode(parallel);
+        conn_deny.set_parallel_mode(parallel);
+        for sql in &sqls {
+            assert_eq!(
+                query_stream(&conn_deny, sql),
+                query_stream(&conn_ref, sql),
+                "S9.1.3 fallback mismatch (parallel={parallel:?}): {sql}"
+            );
+        }
+    }
+
+    let stats = db_deny.jit_stats();
+    println!("S9.1.3 denied sandbox stats: {stats:?}");
+    assert_eq!(stats.tier1_execs, 0, "denied sandbox must never run Tier 1");
+    assert_eq!(
+        stats.tier1_compiled, 0,
+        "denied sandbox must never compile Tier 1"
+    );
+    assert!(
+        stats.tier0_fallbacks > 0,
+        "denied sandbox must record Tier-0 fallbacks: {stats:?}"
+    );
+}
+
+/// Prepared OLTP repeat-execution promotion: preparing a parameterized query once and executing it
+/// repeatedly across varying bound parameters promotes it via ski-rental to Tier 1 and reuses the
+/// compiled stencil with identical results vs forced Tier 0.
+#[test]
+fn prepared_oltp_repeat_execution_promotes_to_tier1_with_bound_params() {
+    let setup = |conn: &Arc<Connection>| {
+        exec_all(
+            conn,
+            "CREATE TABLE oltp (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+        );
+        exec_all(conn, "BEGIN");
+        let mut ins = conn
+            .prepare("INSERT INTO oltp VALUES (?1, ?2, ?3)")
+            .unwrap();
+        for i in 0..256i64 {
+            ins.reset().unwrap();
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(i * 3 - 100))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::from_i64(i % 29))
+                .unwrap();
+            assert_eq!(run_stmt_stream(&mut ins).error, None);
+        }
+        exec_all(conn, "COMMIT");
+    };
+
+    let (db_oracle, conn_oracle) = open_sqlite_mem();
+    let (db_live, conn_live) = open_sqlite_mem();
+    setup(&conn_oracle);
+    setup(&conn_live);
+    db_oracle.set_jit_tier_policy(TierPolicy::ForceTier0);
+    assert_eq!(db_live.jit_tier_policy(), TierPolicy::Adaptive);
+
+    let sql = "SELECT a + b * 2 FROM oltp WHERE a > ?1 AND b <= ?2";
+    let mut stmt_oracle = conn_oracle.prepare(sql).unwrap();
+    let mut stmt_live = conn_live.prepare(sql).unwrap();
+
+    let mut promoted_round = None;
+    let mut compiled_at_promotion = 0u64;
+    for round in 0..400i64 {
+        let lo = (round % 50) * 5 - 50;
+        let hi = 10 + (round % 19);
+        for stmt in [&mut stmt_oracle, &mut stmt_live] {
+            stmt.reset().unwrap();
+            stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(lo))
+                .unwrap();
+            stmt.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(hi))
+                .unwrap();
+        }
+        let expected = run_stmt_stream(&mut stmt_oracle);
+        let got = run_stmt_stream(&mut stmt_live);
+        assert_eq!(got, expected, "OLTP mismatch at round {round}");
+
+        let stats = db_live.jit_stats();
+        if round == 0 {
+            assert_eq!(
+                stats.tier1_execs, 0,
+                "first small OLTP run should stay on Tier 0"
+            );
+            assert!(stats.tier0_execs > 0);
+        }
+        if promoted_round.is_none() && stats.tier1_execs > 0 {
+            promoted_round = Some(round);
+            compiled_at_promotion = stats.tier1_compiled;
+        }
+    }
+
+    let final_stats = db_live.jit_stats();
+    println!("Prepared OLTP stats: promoted_round={promoted_round:?}, stats={final_stats:?}");
+    if Isa::native().is_some() {
+        let round = promoted_round.expect("prepared OLTP query never promoted to Tier 1");
+        assert!(round >= 1, "promotion happened before round 1");
+        assert!(
+            final_stats.tier1_execs > 10,
+            "promoted prepared statement must keep executing on Tier 1: {final_stats:?}"
+        );
+        assert_eq!(
+            final_stats.tier1_compiled, compiled_at_promotion,
+            "promoted prepared statement must reuse its compiled stencil without recompiling every run: {final_stats:?}"
+        );
+    }
+}
+
+/// Bounded arena eviction under live SQL: alternating two distinct compiled queries through a
+/// single-slot `CodeArena` evicts cleanly without stale-code execution and returns exact results.
+#[test]
+fn bounded_arena_eviction_and_recompilation_under_live_sql() {
+    let (db_ref, conn_ref) = open_sqlite_mem();
+    let (db_small, conn_small) = open_sqlite_mem();
+    seed_sqlite_corpus(&conn_ref);
+    seed_sqlite_corpus(&conn_small);
+
+    db_ref.set_jit_tier_policy(TierPolicy::ForceTier0);
+    let slot_bytes = match Executor::new(1, ExecPolicy::Os).arena_error() {
+        Some(CodeArenaError::BudgetTooSmall { slot_bytes, .. }) => slot_bytes,
+        other => panic!("expected BudgetTooSmall for 1-byte arena, got {other:?}"),
+    };
+    let small_exec = Arc::new(Executor::new(slot_bytes, ExecPolicy::Os));
+    small_exec.set_tier_policy(TierPolicy::ForceTier1);
+    db_small.set_jit_executor(small_exec);
+
+    let q1 = "SELECT a + b FROM tame_nums WHERE a > 0";
+    let q2 = "SELECT a * b - 7 FROM tame_nums WHERE b > 0";
+    let exp1 = query_stream(&conn_ref, q1);
+    let exp2 = query_stream(&conn_ref, q2);
+
+    let mut s1 = conn_small.prepare(q1).unwrap();
+    let mut s2 = conn_small.prepare(q2).unwrap();
+    for _ in 0..8 {
+        s1.reset().unwrap();
+        assert_eq!(run_stmt_stream(&mut s1), exp1);
+        s2.reset().unwrap();
+        assert_eq!(run_stmt_stream(&mut s2), exp2);
+    }
+
+    let stats = db_small.jit_stats();
+    println!("Bounded eviction stats: {stats:?}");
+    if Isa::native().is_some() {
+        assert!(
+            stats.evictions > 0,
+            "1-slot arena alternating 2 queries must evict: {stats:?}"
+        );
+        assert!(
+            stats.tier1_execs >= 16,
+            "both queries must run on Tier 1: {stats:?}"
+        );
+    }
+}

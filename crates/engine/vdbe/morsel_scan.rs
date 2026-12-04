@@ -467,6 +467,114 @@ impl TableAggregate<'_> {
     }
 }
 
+/// Per-worker partial state for [`JitTableAggregate`]: its partial aggregates and lazily
+/// initialized copy-and-patch batch driver (zero shared writes across workers).
+pub struct JitMorselPartial<'a> {
+    aggregate: super::morsel::AggregatePartial,
+    driver: Option<Box<super::morsel::JitMorselDriver<'a>>>,
+}
+
+/// A scan with its lowered filter/aggregates over a table's leaves executed through the shared
+/// copy-and-patch Tier-1 JIT [`super::copy_patch::Executor`] (P2-9.1).
+pub struct JitTableAggregate<'a> {
+    pub table: &'a TableSource,
+    pub shape: &'a ScanAggregate<'a>,
+    pub lowered: &'a super::morsel::LoweredScanAggregate,
+    pub executor: &'a super::copy_patch::Executor,
+    pub dialect: super::copy_patch::Dialect,
+    /// Optional row counter incremented once per morsel (matching `TableBodyAggregate::ran`).
+    pub ran: Option<&'a std::sync::atomic::AtomicU64>,
+}
+
+impl<'a> Pipeline for JitTableAggregate<'a> {
+    type Partial = JitMorselPartial<'a>;
+
+    fn rows(&self) -> usize {
+        self.table.leaves()
+    }
+
+    fn empty(&self) -> Self::Partial {
+        JitMorselPartial {
+            aggregate: self.shape.empty(),
+            driver: None,
+        }
+    }
+
+    fn run(
+        &self,
+        leaves: Range<usize>,
+        partial: &mut Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        let driver = match partial.driver.as_mut() {
+            Some(driver) => driver,
+            None => {
+                let created = Box::new(super::morsel::JitMorselDriver::new(
+                    self.lowered,
+                    self.shape,
+                    self.executor,
+                    self.dialect,
+                )?);
+                partial.driver.insert(created)
+            }
+        };
+        let checker = TableAggregate {
+            table: self.table,
+            shape: self.shape,
+        };
+        let mut scanned = 0u64;
+        self.table.scan(leaves, |rowid, row| {
+            scanned = scanned.saturating_add(1);
+            if checker.sums_a_real(row)? {
+                return Err(MorselError::Unsupported {
+                    kind: "a REAL to sum under RealSums::Serial",
+                });
+            }
+            driver.push_row(row, position(rowid)?, &mut partial.aggregate, budget)
+        })?;
+        driver.flush(&mut partial.aggregate, budget)?;
+        if let Some(ran) = self.ran {
+            if scanned > 0 {
+                ran.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        into: &mut Self::Partial,
+        from: Self::Partial,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        self.shape
+            .merge(&mut into.aggregate, from.aggregate, budget)
+    }
+}
+
+impl JitTableAggregate<'_> {
+    /// The answer as the switch and the measured costs pick the degree.
+    pub fn run_mode(
+        &self,
+        mode: ParallelMode,
+        costs: &mut MachineCosts,
+        budget: &MemoryBudget,
+    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
+        let (partial, stats) = execute(self, mode, costs, budget)?;
+        Ok((self.shape.finish(partial.aggregate)?, stats))
+    }
+
+    /// The answer at a stated degree, its morsels counted in leaf pages.
+    pub fn run_at(
+        &self,
+        degree: Degree,
+        budget: &MemoryBudget,
+    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
+        let (partial, stats) = execute_at(self, 0, degree, None, budget)?;
+        Ok((self.shape.finish(partial.aggregate)?, stats))
+    }
+}
+
 /// A one-table scan whose filter, GROUP BY values and aggregate inputs are a copy of the serial
 /// loop's body (`MorselBody`, lane qs6-7): each worker runs that range of the statement's program
 /// per row, with registers and cursor of its own, and folds the rows it keeps into its partial

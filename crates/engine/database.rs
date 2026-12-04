@@ -864,6 +864,10 @@ pub struct Database<
     /// Amphora: told each time a flush of the log ends, a file of it comes to refuse writes, or the
     /// log starts again, for the flushes waiting to settle ([`Database::flush_wal`]).
     wal_flushes_moved: parking_lot::Condvar,
+    /// Shared bounded copy-and-patch Tier-1 JIT executor (P2-9.1), lazily initialized once per
+    /// database so compiled stencils are shared across connections within a bounded W^X arena.
+    jit_executor: ArcSwapOption<crate::vdbe::copy_patch::Executor>,
+    jit_init_lock: parking_lot::Mutex<()>,
     // Last: release this Database's I/O fields before its scoped registry entry.
     registry_registration: std::sync::OnceLock<ScopedRegistration>,
 }
@@ -929,6 +933,59 @@ impl Database {
     /// Returns true if this database is backed by MemoryIO.
     pub fn is_in_memory_db(&self) -> bool {
         is_memory_like(&self.path)
+    }
+
+    /// Returns this database's shared copy-and-patch Tier-1 JIT executor, initializing it lazily
+    /// on first use within the hardware-derived W^X code budget.
+    pub fn jit_executor(&self) -> Arc<crate::vdbe::copy_patch::Executor> {
+        if let Some(existing) = self.jit_executor.load_full() {
+            return existing;
+        }
+        let _guard = self.jit_init_lock.lock();
+        if let Some(existing) = self.jit_executor.load_full() {
+            return existing;
+        }
+        let budget = crate::vdbe::copy_patch::Executor::default_arena_budget_bytes();
+        let executor = Arc::new(crate::vdbe::copy_patch::Executor::new(
+            budget,
+            crate::vdbe::jit_mem::ExecPolicy::Os,
+        ));
+        let _ = executor.calibrate_stitch_if_unmeasured();
+        self.jit_executor.store(Some(Arc::clone(&executor)));
+        executor
+    }
+
+    /// Snapshot of Tier-0 / Tier-1 copy-and-patch JIT counters for this database.
+    pub fn jit_stats(&self) -> crate::vdbe::copy_patch::TierStatsSnapshot {
+        match self.jit_executor.load_full() {
+            Some(executor) => executor.stats().snapshot(),
+            None => crate::vdbe::copy_patch::TierStatsSnapshot::default(),
+        }
+    }
+
+    /// Overrides tier selection (`Adaptive`, `ForceTier0`, `ForceTier1`) on this database's JIT
+    /// executor.
+    pub fn set_jit_tier_policy(&self, policy: crate::vdbe::copy_patch::TierPolicy) {
+        let executor = self.jit_executor();
+        executor.set_tier_policy(policy);
+        if policy != crate::vdbe::copy_patch::TierPolicy::ForceTier0 {
+            let _ = executor.calibrate_stitch_if_unmeasured();
+        }
+    }
+
+    /// Returns the active tier policy on this database's JIT executor.
+    pub fn jit_tier_policy(&self) -> crate::vdbe::copy_patch::TierPolicy {
+        match self.jit_executor.load_full() {
+            Some(executor) => executor.tier_policy(),
+            None => crate::vdbe::copy_patch::TierPolicy::Adaptive,
+        }
+    }
+
+    /// Replaces this database's JIT executor (for example with a custom arena budget or
+    /// [`crate::vdbe::jit_mem::ExecPolicy::NoExecSandbox`]).
+    pub fn set_jit_executor(&self, executor: Arc<crate::vdbe::copy_patch::Executor>) {
+        let _guard = self.jit_init_lock.lock();
+        self.jit_executor.store(Some(executor));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1049,6 +1106,8 @@ impl Database {
             versioned: Mutex::new(None),
             wal_flushes: parking_lot::Mutex::new(storage::write_back::Flushes::default()),
             wal_flushes_moved: parking_lot::Condvar::new(),
+            jit_executor: ArcSwapOption::empty(),
+            jit_init_lock: parking_lot::Mutex::new(()),
             registry_registration: std::sync::OnceLock::new(),
         };
 
