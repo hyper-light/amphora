@@ -24,6 +24,7 @@ pub mod columns_sql;
 pub mod commit_envelope;
 #[cfg(test)]
 mod conformance;
+pub mod coro_sched;
 pub mod credit_lease;
 pub mod cursor;
 pub mod disk;
@@ -44,6 +45,7 @@ pub mod memory;
 pub mod overflow;
 pub mod page;
 pub mod pool;
+pub mod prefetch;
 pub mod redo;
 pub mod resolver;
 pub mod row_locks;
