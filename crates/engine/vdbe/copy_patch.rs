@@ -878,12 +878,11 @@ const X64_ICMP: StencilMeta = StencilMeta {
         0x48, 0x49, 0x01, 0xc5, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x0f, 0xaf, 0xc0, 0x4d, 0x8d,
         0x0c, 0xc4, 0x4c, 0x8b, 0x57, 0x48, 0x49, 0x01, 0xc2, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x49,
         0x0f, 0xaf, 0xc0, 0x4d, 0x8d, 0x1c, 0xc4, 0x48, 0x8b, 0x5f, 0x48, 0x48, 0x01, 0xc3, 0x31,
-        0xc9, 0x4c, 0x39, 0xc1, 0x0f, 0x83, 0x2d, 0x00, 0x00, 0x00, 0x41, 0x0f, 0xb6, 0x04, 0x0a,
-        0x0a, 0x04, 0x0b, 0x0f, 0x85, 0x17, 0x00, 0x00, 0x00, 0x49, 0x8b, 0x04, 0xc9, 0x49, 0x3b,
-        0x04, 0xcb, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0x48, 0x89, 0x04, 0xce, 0x41, 0xc6, 0x44,
-        0x0d, 0x00, 0x00, 0x48, 0xff, 0xc1, 0xe9, 0x15, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x04, 0xce,
-        0x00, 0x00, 0x00, 0x00, 0x41, 0xc6, 0x44, 0x0d, 0x00, 0x01, 0x48, 0xff, 0xc1, 0xe9, 0x15,
-        0x00, 0x00, 0x00, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b,
+        0xc9, 0x4c, 0x39, 0xc1, 0x73, 0x3a, 0x41, 0x0f, 0xb6, 0x04, 0x0a, 0x0a, 0x04, 0x0b, 0x75,
+        0x1d, 0x49, 0x8b, 0x04, 0xc9, 0x49, 0x3b, 0x04, 0xcb, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0,
+        0x48, 0x89, 0x04, 0xce, 0x41, 0xc6, 0x44, 0x0d, 0x00, 0x00, 0x48, 0xff, 0xc1, 0xeb, 0xd4,
+        0x48, 0xc7, 0x04, 0xce, 0x00, 0x00, 0x00, 0x00, 0x41, 0xc6, 0x44, 0x0d, 0x00, 0x01, 0x48,
+        0xff, 0xc1, 0xeb, 0xc1, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b,
     ],
     holes: &[
         PatchHole {
@@ -902,7 +901,7 @@ const X64_ICMP: StencilMeta = StencilMeta {
             operand_slot: 2,
         },
         PatchHole {
-            offset: 108,
+            offset: 100,
             kind: HoleKind::X64Cond,
             operand_slot: 3,
         },
@@ -915,14 +914,13 @@ const X64_FCMP: StencilMeta = StencilMeta {
         0x48, 0x49, 0x01, 0xc5, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x0f, 0xaf, 0xc0, 0x4d, 0x8d,
         0x0c, 0xc4, 0x4c, 0x8b, 0x57, 0x48, 0x49, 0x01, 0xc2, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x49,
         0x0f, 0xaf, 0xc0, 0x4d, 0x8d, 0x1c, 0xc4, 0x48, 0x8b, 0x5f, 0x48, 0x48, 0x01, 0xc3, 0x31,
-        0xc9, 0x4c, 0x39, 0xc1, 0x0f, 0x83, 0x41, 0x00, 0x00, 0x00, 0x41, 0x0f, 0xb6, 0x04, 0x0a,
-        0x0a, 0x04, 0x0b, 0x0f, 0x85, 0x17, 0x00, 0x00, 0x00, 0xf2, 0x41, 0x0f, 0x10, 0x04, 0xc9,
-        0x66, 0x41, 0x0f, 0x2e, 0x04, 0xcb, 0x0f, 0x8a, 0x2d, 0x00, 0x00, 0x00, 0x0f, 0x94, 0xc0,
-        0x0f, 0xb6, 0xc0, 0x48, 0x89, 0x04, 0xce, 0x41, 0xc6, 0x44, 0x0d, 0x00, 0x00, 0x48, 0xff,
-        0xc1, 0xe9, 0x15, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x04, 0xce, 0x00, 0x00, 0x00, 0x00, 0x41,
-        0xc6, 0x44, 0x0d, 0x00, 0x01, 0x48, 0xff, 0xc1, 0xe9, 0x15, 0x00, 0x00, 0x00, 0x48, 0xc7,
-        0x47, 0x08, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0x4f, 0x10, 0x41, 0x5e, 0x41, 0x5d, 0x41,
-        0x5c, 0x5b, 0xc3, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b,
+        0xc9, 0x4c, 0x39, 0xc1, 0x73, 0x54, 0x41, 0x0f, 0xb6, 0x04, 0x0a, 0x0a, 0x04, 0x0b, 0x75,
+        0x23, 0xf2, 0x41, 0x0f, 0x10, 0x04, 0xc9, 0x66, 0x41, 0x0f, 0x2e, 0x04, 0xcb, 0x7a, 0x28,
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0x48, 0x89, 0x04, 0xce, 0x41, 0xc6, 0x44, 0x0d, 0x00,
+        0x00, 0x48, 0xff, 0xc1, 0xeb, 0xce, 0x48, 0xc7, 0x04, 0xce, 0x00, 0x00, 0x00, 0x00, 0x41,
+        0xc6, 0x44, 0x0d, 0x00, 0x01, 0x48, 0xff, 0xc1, 0xeb, 0xbb, 0x48, 0xc7, 0x47, 0x08, 0x01,
+        0x00, 0x00, 0x00, 0x48, 0x89, 0x4f, 0x10, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3,
+        0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b,
     ],
     holes: &[
         PatchHole {
@@ -941,7 +939,7 @@ const X64_FCMP: StencilMeta = StencilMeta {
             operand_slot: 2,
         },
         PatchHole {
-            offset: 118,
+            offset: 106,
             kind: HoleKind::X64Cond,
             operand_slot: 3,
         },
@@ -1114,11 +1112,20 @@ pub enum PlanError {
     },
     /// The batch's size overflows `usize`.
     SizeOverflow,
+    /// The batch was made for a plan with other slots.
+    BatchMismatch,
+    /// Every plan id has been issued.
+    IdsExhausted,
 }
 
-/// A validated plan: input types, operations and the slot type each writes.
+/// The next `KernelPlan::id`; ids are never reused within a process.
+static NEXT_PLAN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A validated plan: input types, operations and the slot type each writes. Its `id` names it to
+/// the kernel compiled from it, so no other plan runs that kernel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KernelPlan {
+    id: u64,
     inputs: usize,
     ops: Vec<Op>,
     agg: Option<AggWhere>,
@@ -1131,6 +1138,11 @@ impl KernelPlan {
         ops: Vec<Op>,
         agg: Option<AggWhere>,
     ) -> Result<Self, PlanError> {
+        inputs
+            .len()
+            .checked_add(ops.len())
+            .filter(|&slots| slots <= usize::from(u16::MAX))
+            .ok_or(PlanError::TooManySlots)?;
         let mut types = inputs.to_vec();
         let typed = |types: &[ColumnType], slot: u16, want: ColumnType| match types
             .get(usize::from(slot))
@@ -1169,14 +1181,17 @@ impl KernelPlan {
             };
             types.push(out);
         }
-        if types.len() > usize::from(u16::MAX) {
-            return Err(PlanError::TooManySlots);
-        }
         if let Some(AggWhere { pred, val }) = agg {
             typed(&types, pred, ColumnType::Int)?;
             typed(&types, val, ColumnType::Int)?;
         }
+        let id = NEXT_PLAN_ID
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |id| {
+                id.checked_add(1)
+            })
+            .map_err(|_| PlanError::IdsExhausted)?;
         Ok(Self {
+            id,
             inputs: inputs.len(),
             ops,
             agg,
@@ -1225,6 +1240,11 @@ impl Batch {
 
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Whether the batch was laid out for `plan`: the same slot types, and as many inputs.
+    fn fits(&self, plan: &KernelPlan) -> bool {
+        self.inputs == plan.inputs && self.types == plan.types
     }
 
     fn input_cell(&mut self, slot: u16, want: ColumnType, row: usize) -> Result<usize, PlanError> {
@@ -1446,9 +1466,13 @@ impl AggState {
     }
 }
 
-/// SQLite func.c `kahanBabuskaNeumaierStep`.
+/// SQLite func.c `kahanBabuskaNeumaierStep`. Once the sum is infinite or NaN its error term is
+/// left as it was, as `sumFinalize` leaves out an overflowed one: `inf - inf` would make it NaN.
 fn kbn_step((sum, err): (f64, f64), r: f64) -> (f64, f64) {
     let t = sum + r;
+    if !t.is_finite() {
+        return (t, err);
+    }
     let err = if sum.abs() > r.abs() {
         err + ((sum - t) + r)
     } else {
@@ -1477,10 +1501,16 @@ fn truthy(cell: Cell) -> bool {
     }
 }
 
-/// The exact value of an integral double, by its bits.
+/// The exact value of an integral double, by its bits: zero for either zero, `None` for a
+/// subnormal (a fraction), an infinity or a NaN.
 fn integral_to_i128(f: f64) -> Option<i128> {
+    if f == 0.0 {
+        return Some(0);
+    }
     let bits = f.to_bits();
-    let exponent = i32::try_from(bits.checked_shr(52)? & 0x7ff).ok()?;
+    let exponent = i32::try_from(bits.checked_shr(52)? & 0x7ff)
+        .ok()
+        .filter(|&e| e != 0)?;
     let mantissa = i128::from((bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000);
     let shift = exponent.checked_sub(1075)?;
     let magnitude = if shift >= 0 {
@@ -1495,15 +1525,11 @@ fn integral_to_i128(f: f64) -> Option<i128> {
     })
 }
 
-/// SQLite's exact integer-to-real comparison; `None` for a NaN.
+/// SQLite's exact integer-to-real comparison; `None` for a NaN. Where `i` rounds to `f`, `f` is
+/// an integer in `[-2^63, 2^63]` and both compare exactly as `i128`.
 fn int_real_cmp(i: i64, f: f64) -> Option<Ordering> {
     let rounded = i as f64;
     match rounded.partial_cmp(&f)? {
-        Ordering::Equal if f.abs() >= 9_223_372_036_854_775_808.0 => Some(if f > 0.0 {
-            Ordering::Less
-        } else {
-            Ordering::Equal
-        }),
         Ordering::Equal => integral_to_i128(f).map(|exact| i128::from(i).cmp(&exact)),
         unequal => Some(unequal),
     }
@@ -1663,12 +1689,16 @@ fn and3(a: Cell, b: Cell) -> Cell {
 
 /// Tier 0: interprets `plan` over `batch`, returning the output column and folding the filtered
 /// aggregates into `agg`. It reads only input slots, so it can rerun a batch Tier 1 left.
+/// Refuses a batch made for a plan with other slots.
 pub fn run_tier0(
     plan: &KernelPlan,
     batch: &Batch,
     dialect: Dialect,
     agg: &mut AggState,
 ) -> Result<Vec<Cell>, KernelError> {
+    if !batch.fits(plan) {
+        return Err(PlanError::BatchMismatch.into());
+    }
     let mut regs: Vec<Cell> = Vec::with_capacity(plan.slots());
     let mut out = Vec::with_capacity(batch.rows);
     for row in 0..batch.rows {
@@ -1885,9 +1915,10 @@ pub fn stitch_into(plan: &KernelPlan, isa: Isa, dst: &mut [u8]) -> Result<usize,
 
 /// Ski-rental break-even (Karlin et al., "Competitive Randomized Algorithms for Nonuniform
 /// Problems", 1994): stitch once the time spent interpreting has reached the cost of stitching.
+/// An unmeasured cost (`0`) is never reached, so a query is not stitched on a guess.
 #[inline]
 pub fn should_promote_to_stencil(cumulative_interp_ns: u64, measured_stitch_ns: u64) -> bool {
-    cumulative_interp_ns >= measured_stitch_ns
+    measured_stitch_ns > 0 && cumulative_interp_ns >= measured_stitch_ns
 }
 
 /// Non-vacuity counters: what each tier actually did.
@@ -1911,10 +1942,11 @@ impl TierStats {
     }
 }
 
-/// A plan stitched into an arena slot.
+/// A plan stitched into an arena slot; it runs only with the plan whose `id` it carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompiledKernel {
     ticket: SlotTicket,
+    plan: u64,
     len: usize,
 }
 
@@ -1949,6 +1981,7 @@ pub struct Executor {
 /// A compiled kernel pinned against eviction while it runs.
 pub struct PinnedKernel<'a> {
     guard: EpochSlotGuard<'a>,
+    plan: u64,
     executor: &'a Executor,
 }
 
@@ -1981,7 +2014,7 @@ impl Executor {
         self.arena.as_ref().err().copied()
     }
 
-    /// The last stitch's measured duration (0 before the first).
+    /// The last stitch's measured duration, at least 1; 0 before the first.
     pub fn measured_stitch_ns(&self) -> u64 {
         self.measured_stitch_ns.load(AtomicOrdering::Relaxed)
     }
@@ -2004,13 +2037,15 @@ impl Executor {
                 })
         })?;
         let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.measured_stitch_ns.store(ns, AtomicOrdering::Relaxed);
+        self.measured_stitch_ns
+            .store(ns.max(1), AtomicOrdering::Relaxed);
         TierStats::bump(&self.stats.tier1_compiled);
         if installed.evicted {
             TierStats::bump(&self.stats.evictions);
         }
         Ok(CompiledKernel {
             ticket: installed.ticket,
+            plan: plan.id,
             len,
         })
     }
@@ -2019,6 +2054,7 @@ impl Executor {
         let arena = self.arena.as_ref().map_err(|e| *e)?;
         Ok(PinnedKernel {
             guard: arena.pin(kernel.ticket)?,
+            plan: kernel.plan,
             executor: self,
         })
     }
@@ -2047,7 +2083,8 @@ impl Executor {
     }
 
     /// Scans `batches`, starting on Tier 0 and stitching once the interpreted time reaches the
-    /// measured stitch time.
+    /// measured stitch time. An executor that has never stitched (`measure_stitch`) has no
+    /// measured time, and interprets the whole scan.
     pub fn run_scan(
         &self,
         plan: &KernelPlan,
@@ -2058,7 +2095,7 @@ impl Executor {
         let mut column = Vec::new();
         let mut interp_ns = 0u64;
         let mut kernel: Option<CompiledKernel> = None;
-        let mut refused = false;
+        let mut refused = self.arena.is_err() || self.isa.is_none();
         let mut promoted_at = None;
         for (index, batch) in batches.iter_mut().enumerate() {
             if kernel.is_none()
@@ -2104,6 +2141,7 @@ impl Executor {
 
 impl PinnedKernel<'_> {
     /// Runs the pinned kernel on `batch`; a deopt leaves `agg` untouched for Tier 0 to redo.
+    /// Refuses `WrongPlan` unless the kernel was compiled from `plan` and `batch` was made for it.
     pub fn run(
         &self,
         plan: &KernelPlan,
@@ -2111,6 +2149,9 @@ impl PinnedKernel<'_> {
         dialect: Dialect,
         agg: &mut AggState,
     ) -> Result<Tier1Run, CodeArenaError> {
+        if plan.id != self.plan || !batch.fits(plan) {
+            return Err(CodeArenaError::WrongPlan);
+        }
         let stats = &self.executor.stats;
         let carried = match dialect {
             Dialect::Sqlite => i64::try_from(agg.int_sum).ok(),
@@ -2175,5 +2216,84 @@ impl PinnedKernel<'_> {
             None => Vec::new(),
         };
         Ok(Tier1Run::Ran(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SQLite `sum()` of an infinity is that infinity (func.c `sumFinalize` drops an overflowed
+    /// error term), never the NaN that `inf - inf` in the compensation would make.
+    #[test]
+    fn sqlite_sum_of_an_infinity_is_that_infinity() {
+        for inf in [f64::INFINITY, f64::NEG_INFINITY] {
+            let mut agg = AggState::default();
+            for val in [Cell::Real(inf), Cell::Int(5), Cell::Real(2.5)] {
+                agg.add(Dialect::Sqlite, Cell::Int(1), val).unwrap();
+            }
+            assert_eq!(agg.finish(Dialect::Sqlite).sum, Sum::Real(inf));
+        }
+    }
+
+    fn executor_of(slots: usize) -> Executor {
+        let slot_bytes = match Executor::new(1, ExecPolicy::Os).arena_error() {
+            Some(CodeArenaError::BudgetTooSmall { slot_bytes, .. }) => slot_bytes,
+            other => panic!("a 1-byte budget gave {other:?}"),
+        };
+        Executor::new(slots * slot_bytes, ExecPolicy::Os)
+    }
+
+    fn imm_kernel_runs(executor: &Executor, plan: &KernelPlan, kernel: &CompiledKernel) {
+        let mut batch = Batch::new(plan, 2).unwrap();
+        let out = executor
+            .pin(kernel)
+            .unwrap()
+            .run(plan, &mut batch, Dialect::Sqlite, &mut AggState::default())
+            .unwrap();
+        assert_eq!(out, Tier1Run::Ran(vec![Cell::Int(7), Cell::Int(7)]));
+    }
+
+    fn panic_mid_stitch(executor: &Executor) {
+        let arena = executor.arena.as_ref().unwrap();
+        let unwound = std::panic::catch_unwind(|| {
+            arena.install(4, 1, |_| -> Result<(), CodeArenaError> {
+                panic!("a stitch panicked mid-write")
+            })
+        });
+        assert!(unwound.is_err());
+    }
+
+    /// A program of no bytes is refused before a slot is claimed.
+    #[test]
+    fn an_empty_program_is_refused() {
+        let executor = executor_of(1);
+        let arena = executor.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.install(0, 1, |_| Ok(())),
+            Err(CodeArenaError::EmptyProgram)
+        );
+    }
+
+    /// A stitch that panics mid-write gives its slot back: the next stitch into the one-slot
+    /// arena is installed and runs.
+    #[test]
+    fn a_panicking_stitch_leaves_its_slot_installable() {
+        let executor = executor_of(1);
+        panic_mid_stitch(&executor);
+        let plan = KernelPlan::new(&[ColumnType::Int], vec![Op::Imm(7)], None).unwrap();
+        let kernel = executor.compile(&plan).unwrap();
+        imm_kernel_runs(&executor, &plan, &kernel);
+    }
+
+    /// A stitch that panics mid-write gives the thread back its execute view of the arena: a
+    /// kernel stitched before it runs on the same thread right after, with no stitch between.
+    #[test]
+    fn a_panicking_stitch_restores_the_threads_execute_view() {
+        let executor = executor_of(2);
+        let plan = KernelPlan::new(&[ColumnType::Int], vec![Op::Imm(7)], None).unwrap();
+        let kernel = executor.compile(&plan).unwrap();
+        panic_mid_stitch(&executor);
+        imm_kernel_runs(&executor, &plan, &kernel);
     }
 }

@@ -13,8 +13,8 @@
 
 use amphora_engine::copy_patch::{
     run_tier0, stitch_into, stitched_len, AggState, AggValues, AggWhere, ArithOp, Batch, Cell,
-    CmpOp, ColumnType, Dialect, Executor, Isa, KernelError, KernelPlan, Op, Sum, Tier1Run,
-    TierStats,
+    CmpOp, ColumnType, CompiledKernel, Dialect, Executor, Isa, KernelError, KernelPlan, Op,
+    PlanError, Sum, Tier1Run, TierStats,
 };
 use amphora_engine::jit_mem::{CodeArenaError, ExecPolicy};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -346,7 +346,7 @@ fn s9_1_1_sum_overflow_errors_on_sqlite_and_widens_on_postgres() {
 }
 
 /// S9.1.1: the stitcher's relocations, byte for byte, against the assembler listing: x86_64's
-/// `movabs` immediate at stencil offset 0x24, slot at 0x0f, `setl` (0x9c) at the compare's 0x6c;
+/// `movabs` immediate at stencil offset 0x24, slot at 0x0f, `setl` (0x9c) at the compare's 0x64;
 /// aarch64's `movz`/`movk` chunks of the immediate at offset 0x1c.
 #[test]
 fn s9_1_1_x86_64_and_aarch64_relocations_patch_the_listed_bytes() {
@@ -369,7 +369,7 @@ fn s9_1_1_x86_64_and_aarch64_relocations_patch_the_listed_bytes() {
     assert_eq!(&code[icmp + 0x0f..icmp + 0x13], &[0x03, 0x00, 0x00, 0x00]);
     assert_eq!(&code[icmp + 0x23..icmp + 0x27], &[0x00, 0x00, 0x00, 0x00]);
     assert_eq!(&code[icmp + 0x37..icmp + 0x3b], &[0x02, 0x00, 0x00, 0x00]);
-    assert_eq!(&code[icmp + 0x6b..icmp + 0x6e], &[0x0f, 0x9c, 0xc0]);
+    assert_eq!(&code[icmp + 0x63..icmp + 0x66], &[0x0f, 0x9c, 0xc0]);
     assert_eq!(code[len - 1], 0xc3);
 
     let len = stitched_len(&plan, Isa::Aarch64).unwrap();
@@ -613,4 +613,431 @@ fn s9_1_4_a_pinned_slot_is_never_evicted_and_a_full_arena_refuses() {
         Tier1Run::Ran(plus_expected(22))
     );
     assert_eq!(TierStats::get(&executor.stats().evictions), 1);
+}
+
+/// Intel SDM vol. 2 ch. 2 lengths of the instructions `x64.s` assembles, and each relative
+/// branch's displacement; `None` for any other opcode, so a stencil using one fails here until
+/// the decoder learns it.
+fn x64_insn(code: &[u8]) -> Option<(usize, Option<i64>)> {
+    let mut at = 0;
+    while matches!(code.get(at)?, 0x66 | 0xf2 | 0xf3) {
+        at += 1;
+    }
+    let rex_w = match *code.get(at)? {
+        rex @ 0x40..=0x4f => {
+            at += 1;
+            rex & 8 != 0
+        }
+        _ => false,
+    };
+    let modrm = |at: usize| -> Option<usize> {
+        let m = *code.get(at)?;
+        let (md, rm) = (m >> 6, m & 7);
+        let sib = if md != 3 && rm == 4 {
+            Some(*code.get(at + 1)?)
+        } else {
+            None
+        };
+        let disp = match (md, rm, sib) {
+            (0, _, Some(s)) if s & 7 == 5 => 4,
+            (0, 5, None) | (2, _, _) => 4,
+            (1, _, _) => 1,
+            _ => 0,
+        };
+        Some(1 + usize::from(sib.is_some()) + disp)
+    };
+    let rel8 = |at: usize| Some(i64::from(*code.get(at)? as i8));
+    let rel32 = |at: usize| {
+        Some(i64::from(i32::from_le_bytes(
+            code.get(at..at + 4)?.try_into().ok()?,
+        )))
+    };
+    let op = *code.get(at)?;
+    at += 1;
+    Some(match op {
+        0x50..=0x5f | 0x99 | 0xc3 => (at, None),
+        0x70..=0x7f | 0xeb => (at + 1, Some(rel8(at)?)),
+        0xe9 => (at + 4, Some(rel32(at)?)),
+        0xb8..=0xbf => (at + if rex_w { 8 } else { 4 }, None),
+        0x01 | 0x03 | 0x09 | 0x0a | 0x0b | 0x21 | 0x23 | 0x29 | 0x2b | 0x31 | 0x33 | 0x39
+        | 0x3b | 0x85 | 0x88 | 0x89 | 0x8b | 0x8d | 0xff => (at + modrm(at)?, None),
+        0x80 | 0x83 | 0xc6 => (at + modrm(at)? + 1, None),
+        0x81 | 0xc7 => (at + modrm(at)? + 4, None),
+        0xf7 => {
+            let test = (*code.get(at)? >> 3) & 7 <= 1;
+            (at + modrm(at)? + if test { 4 } else { 0 }, None)
+        }
+        0x0f => {
+            let op2 = *code.get(at)?;
+            at += 1;
+            match op2 {
+                0x80..=0x8f => (at + 4, Some(rel32(at)?)),
+                0x10
+                | 0x11
+                | 0x2e
+                | 0x40..=0x4f
+                | 0x58
+                | 0x59
+                | 0x5c
+                | 0x5e
+                | 0x7e
+                | 0x90..=0x9f
+                | 0xaf
+                | 0xb6 => (at + modrm(at)?, None),
+                0xba => (at + modrm(at)? + 1, None),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// S9.1.1: every x86_64 stencil decodes into whole instructions, and every relative branch in it
+/// (`7x`/`eb` rel8, `0f 8x`/`e9` rel32) lands on one of its own instruction boundaries; a stencil
+/// is copied without a linker, so an unresolved relocation's displacement would jump into the
+/// middle of an instruction or out of the stencil.
+#[test]
+fn s9_1_1_every_x86_64_branch_lands_on_an_instruction_boundary_inside_its_stencil() {
+    let ins = int_pair();
+    let mut plans: Vec<(&str, KernelPlan)> = vec![
+        (
+            "imm",
+            KernelPlan::new(&ins, vec![Op::Imm(-3)], None).unwrap(),
+        ),
+        (
+            "ineg",
+            KernelPlan::new(&ins, vec![Op::Neg(0)], None).unwrap(),
+        ),
+        (
+            "and",
+            KernelPlan::new(&ins, vec![Op::And(0, 1)], None).unwrap(),
+        ),
+        (
+            "agg",
+            KernelPlan::new(&ins, vec![], Some(AggWhere { pred: 0, val: 1 })).unwrap(),
+        ),
+    ];
+    for op in [ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div] {
+        plans.push((
+            "iarith",
+            KernelPlan::new(&ins, vec![Op::IntArith(op, 0, 1)], None).unwrap(),
+        ));
+        plans.push((
+            "farith",
+            KernelPlan::new(&ins, vec![Op::RealArith(op, 2, 3)], None).unwrap(),
+        ));
+    }
+    for op in [
+        CmpOp::Eq,
+        CmpOp::Ne,
+        CmpOp::Lt,
+        CmpOp::Le,
+        CmpOp::Gt,
+        CmpOp::Ge,
+    ] {
+        plans.push((
+            "icmp",
+            KernelPlan::new(&ins, vec![Op::IntCmp(op, 0, 1)], None).unwrap(),
+        ));
+        plans.push((
+            "fcmp",
+            KernelPlan::new(&ins, vec![Op::RealCmp(op, 2, 3)], None).unwrap(),
+        ));
+    }
+    let mut branches = 0;
+    for (name, plan) in &plans {
+        let len = stitched_len(plan, Isa::X86_64).unwrap();
+        let mut code = vec![0u8; len];
+        stitch_into(plan, Isa::X86_64, &mut code).unwrap();
+        assert_eq!(code.pop(), Some(0xc3), "{name}: the program ends in ret");
+        let mut starts = Vec::new();
+        let mut targets = Vec::new();
+        let mut at = 0;
+        while at < code.len() {
+            let (n, disp) = x64_insn(&code[at..])
+                .unwrap_or_else(|| panic!("{name}: undecodable instruction at {at:#x}"));
+            starts.push(at);
+            at += n;
+            if let Some(disp) = disp {
+                targets.push((at - n, at as i64 + disp));
+            }
+        }
+        assert_eq!(
+            at,
+            code.len(),
+            "{name}: the last instruction overruns the stencil"
+        );
+        for (from, to) in targets {
+            assert!(
+                usize::try_from(to).is_ok_and(|to| starts.binary_search(&to).is_ok()),
+                "{name}: the branch at {from:#x} lands at {to:#x}, not on an instruction of the \
+                 {}-byte stencil",
+                code.len()
+            );
+            branches += 1;
+        }
+    }
+    assert!(branches > 0, "no branch was checked");
+}
+
+/// SQLite's exact comparison of an integer with a real (vdbe.c `sqlite3IntFloatCompare`): the
+/// reals here are integer results SQLite promoted on overflow, so `IntCmp` meets them.
+fn sqlite_int_real(ops: Vec<Op>, inputs: [i64; 4]) -> Cell {
+    let plan = KernelPlan::new(&[ColumnType::Int; 4], ops, None).unwrap();
+    let mut batch = Batch::new(&plan, 1).unwrap();
+    for (slot, v) in inputs.into_iter().enumerate() {
+        batch.set_int(slot as u16, 0, Some(v)).unwrap();
+    }
+    let out = run_tier0(&plan, &batch, Dialect::Sqlite, &mut AggState::default()).unwrap();
+    out[0]
+}
+
+/// S9.1.1: `0 = 0.0` and `0 = -0.0` are true, and `-9223372036854775807 > -9223372036854775808.0`
+/// is true, where the real is `i64::MIN - 1` promoted by SQLite.
+#[test]
+fn s9_1_1_sqlite_compares_integers_with_reals_exactly() {
+    // `i64::MAX + 1` and `i64::MIN - 1` promote to `2^63` and `-2^63`; times 0 they are `±0.0`.
+    let int_zero_vs = |a: i64, promote: ArithOp| {
+        sqlite_int_real(
+            vec![
+                Op::IntArith(promote, 0, 1),
+                Op::IntArith(ArithOp::Mul, 4, 2),
+                Op::IntCmp(CmpOp::Eq, 3, 5),
+            ],
+            [a, 1, 0, 0],
+        )
+    };
+    assert_eq!(int_zero_vs(i64::MAX, ArithOp::Add), Cell::Int(1), "0 = 0.0");
+    assert_eq!(
+        int_zero_vs(i64::MIN, ArithOp::Sub),
+        Cell::Int(1),
+        "0 = -0.0"
+    );
+    let min_real = |op: CmpOp, int: i64| {
+        sqlite_int_real(
+            vec![Op::IntArith(ArithOp::Sub, 0, 1), Op::IntCmp(op, 3, 4)],
+            [i64::MIN, 1, 0, int],
+        )
+    };
+    assert_eq!(min_real(CmpOp::Gt, i64::MIN + 1), Cell::Int(1));
+    assert_eq!(min_real(CmpOp::Eq, i64::MIN + 1), Cell::Int(0));
+    assert_eq!(min_real(CmpOp::Gt, i64::MIN + 512), Cell::Int(1));
+    assert_eq!(min_real(CmpOp::Eq, i64::MIN), Cell::Int(1));
+    assert_eq!(min_real(CmpOp::Lt, i64::MIN), Cell::Int(0));
+}
+
+/// S9.1.1: SQLite `max()` over `-9223372036854775808.0` then `-9223372036854775807` is the
+/// integer, the larger value; `min()` is the real.
+#[test]
+fn s9_1_1_sqlite_max_orders_an_integer_above_the_real_just_below_it() {
+    let plan = KernelPlan::new(
+        &[ColumnType::Int, ColumnType::Int],
+        vec![Op::IntArith(ArithOp::Sub, 0, 1), Op::Imm(1)],
+        Some(AggWhere { pred: 3, val: 2 }),
+    )
+    .unwrap();
+    let mut batch = Batch::new(&plan, 2).unwrap();
+    for (row, a) in [i64::MIN, i64::MIN + 2].into_iter().enumerate() {
+        batch.set_int(0, row, Some(a)).unwrap();
+        batch.set_int(1, row, Some(1)).unwrap();
+    }
+    let mut agg = AggState::default();
+    run_tier0(&plan, &batch, Dialect::Sqlite, &mut agg).unwrap();
+    let got = agg.finish(Dialect::Sqlite);
+    assert_eq!(got.max, Cell::Int(i64::MIN + 1));
+    assert_eq!(got.min, Cell::Real(-9_223_372_036_854_775_808.0));
+}
+
+/// S9.1.2: a one-row ad-hoc scan on an executor that has never stitched interprets its batch and
+/// compiles nothing: no stitch cost has been measured, so nothing has been paid for yet.
+#[test]
+fn s9_1_2_a_one_row_ad_hoc_scan_on_a_fresh_executor_never_stitches() {
+    let plan = scan_plan();
+    for dialect in DIALECTS {
+        let executor = Executor::new(ARENA_BUDGET, ExecPolicy::Os);
+        let mut batches = scan_batches(&plan, 1, 1024);
+        let expected = tier0_scan(&plan, &batches, dialect);
+        let outcome = executor.run_scan(&plan, &mut batches, dialect).unwrap();
+        assert_eq!(outcome.promoted_at, None, "{dialect:?}");
+        assert_eq!((outcome.column, outcome.agg), expected);
+        assert_eq!(TierStats::get(&executor.stats().tier1_compiled), 0);
+        assert_eq!(TierStats::get(&executor.stats().tier1_execs), 0);
+    }
+}
+
+/// S9.1.1: a batch made for a plan with other slot types is refused on both tiers instead of
+/// reading an integer's bits as a real.
+#[test]
+fn s9_1_1_a_batch_made_for_another_plan_is_refused_on_both_tiers() {
+    let int_plan = KernelPlan::new(
+        &[ColumnType::Int, ColumnType::Int],
+        vec![Op::IntArith(ArithOp::Add, 0, 1)],
+        None,
+    )
+    .unwrap();
+    let real_plan = KernelPlan::new(
+        &[ColumnType::Real, ColumnType::Real],
+        vec![Op::RealArith(ArithOp::Add, 0, 1)],
+        None,
+    )
+    .unwrap();
+    let mut int_batch = Batch::new(&int_plan, 1).unwrap();
+    int_batch.set_int(0, 0, Some(1)).unwrap();
+    int_batch.set_int(1, 0, Some(2)).unwrap();
+    let got = run_tier0(
+        &real_plan,
+        &int_batch,
+        Dialect::Sqlite,
+        &mut AggState::default(),
+    );
+    assert_eq!(got, Err(KernelError::Plan(PlanError::BatchMismatch)));
+    let executor = Executor::new(ARENA_BUDGET, ExecPolicy::Os);
+    let kernel = executor.compile(&real_plan).unwrap();
+    let pinned = executor.pin(&kernel).unwrap();
+    let got = pinned.run(
+        &real_plan,
+        &mut int_batch,
+        Dialect::Sqlite,
+        &mut AggState::default(),
+    );
+    assert_eq!(got, Err(CodeArenaError::WrongPlan));
+    drop(pinned);
+    let got = executor.run(
+        &real_plan,
+        Some(&kernel),
+        &mut int_batch,
+        Dialect::Sqlite,
+        &mut AggState::default(),
+    );
+    assert_eq!(got, Err(KernelError::Plan(PlanError::BatchMismatch)));
+}
+
+/// S9.1.1: a kernel compiled for one plan, handed to `run` with another, is not run: `run`
+/// answers from Tier 0 and `PinnedKernel::run` refuses it.
+#[test]
+fn s9_1_1_a_kernel_compiled_for_another_plan_is_never_run() {
+    let ins = [ColumnType::Int, ColumnType::Int];
+    let add = KernelPlan::new(&ins, vec![Op::IntArith(ArithOp::Add, 0, 1)], None).unwrap();
+    let sub = KernelPlan::new(&ins, vec![Op::IntArith(ArithOp::Sub, 0, 1)], None).unwrap();
+    let executor = Executor::new(ARENA_BUDGET, ExecPolicy::Os);
+    let add_kernel = executor.compile(&add).unwrap();
+    let mut batch = Batch::new(&sub, 1).unwrap();
+    batch.set_int(0, 0, Some(10)).unwrap();
+    batch.set_int(1, 0, Some(3)).unwrap();
+    let got = executor.run(
+        &sub,
+        Some(&add_kernel),
+        &mut batch,
+        Dialect::Sqlite,
+        &mut AggState::default(),
+    );
+    assert_eq!(got, Ok(vec![Cell::Int(7)]));
+    assert_eq!(TierStats::get(&executor.stats().tier0_fallbacks), 1);
+    let got = executor.pin(&add_kernel).unwrap().run(
+        &sub,
+        &mut batch,
+        Dialect::Sqlite,
+        &mut AggState::default(),
+    );
+    assert_eq!(got, Err(CodeArenaError::WrongPlan));
+}
+
+/// S9.1.4: a kernel compiled by one executor is refused as stale by another, whose arena may
+/// hold other code at the same slot and generation.
+#[test]
+fn s9_1_4_a_kernel_from_another_executor_is_refused_as_stale() {
+    let ins = [ColumnType::Int, ColumnType::Int];
+    let add = KernelPlan::new(&ins, vec![Op::IntArith(ArithOp::Add, 0, 1)], None).unwrap();
+    let sub = KernelPlan::new(&ins, vec![Op::IntArith(ArithOp::Sub, 0, 1)], None).unwrap();
+    let (first, second) = (
+        Executor::new(ARENA_BUDGET, ExecPolicy::Os),
+        Executor::new(ARENA_BUDGET, ExecPolicy::Os),
+    );
+    let add_kernel = first.compile(&add).unwrap();
+    second.compile(&sub).unwrap();
+    assert_eq!(second.pin(&add_kernel).err(), Some(CodeArenaError::Stale));
+    let mut batch = Batch::new(&add, 1).unwrap();
+    batch.set_int(0, 0, Some(10)).unwrap();
+    batch.set_int(1, 0, Some(3)).unwrap();
+    let got = second.run(
+        &add,
+        Some(&add_kernel),
+        &mut batch,
+        Dialect::Sqlite,
+        &mut AggState::default(),
+    );
+    assert_eq!(got, Ok(vec![Cell::Int(13)]));
+}
+
+/// S9.1.4: writers recycle the slots of a small arena as fast as they stitch while readers on
+/// other threads pin and run each freshly written kernel: every run returns its own patched
+/// immediate (the reader's instruction fetch sees the new bytes), or its ticket is refused as
+/// stale because the slot moved on.
+#[test]
+fn s9_1_4_readers_on_other_threads_run_freshly_recycled_slots_exactly() {
+    const PAIRS: usize = 3;
+    const PLANS_PER_WRITER: i64 = 4_000;
+    let slot_bytes = match Executor::new(1, ExecPolicy::Os).arena_error() {
+        Some(CodeArenaError::BudgetTooSmall { slot_bytes, .. }) => slot_bytes,
+        other => panic!("a 1-byte budget gave {other:?}"),
+    };
+    let executor = Executor::new((2 * PAIRS + 1) * slot_bytes, ExecPolicy::Os);
+    let (runs, stale, refused, mismatches) = (
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    );
+    std::thread::scope(|scope| {
+        for writer in 0..PAIRS {
+            let (send, receive) =
+                std::sync::mpsc::sync_channel::<(CompiledKernel, KernelPlan, i64)>(0);
+            let (executor, runs, stale, refused, mismatches) =
+                (&executor, &runs, &stale, &refused, &mismatches);
+            scope.spawn(move || {
+                for (kernel, plan, k) in receive {
+                    match executor.pin(&kernel) {
+                        Ok(guard) => {
+                            let mut batch = plus_batch(&plan);
+                            let mut agg = AggState::default();
+                            match guard.run(&plan, &mut batch, Dialect::Sqlite, &mut agg) {
+                                Ok(Tier1Run::Ran(out)) if out == plus_expected(k) => {
+                                    runs.fetch_add(1, Ordering::Relaxed);
+                                }
+                                _ => {
+                                    mismatches.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Err(CodeArenaError::Stale) => {
+                            stale.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            mismatches.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+            scope.spawn(move || {
+                for i in 0..PLANS_PER_WRITER {
+                    let k = writer as i64 * 1_000_000_007 + i * 7;
+                    let plan = plus_plan(k);
+                    match executor.compile(&plan) {
+                        Ok(kernel) => send.send((kernel, plan, k)).unwrap(),
+                        Err(CodeArenaError::AllSlotsPinned { .. }) => {
+                            refused.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => panic!("compile failed: {e:?}"),
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(mismatches.load(Ordering::Relaxed), 0);
+    let ran = runs.load(Ordering::Relaxed);
+    assert!(ran > 0, "no reader ran a fresh kernel");
+    assert_eq!(
+        ran + stale.load(Ordering::Relaxed) + refused.load(Ordering::Relaxed),
+        (PAIRS as u64) * PLANS_PER_WRITER as u64
+    );
 }

@@ -8,7 +8,8 @@
 //! OS page: the unit `mprotect(2)` and `VirtualProtect` change protection at, so making one slot
 //! executable never touches a neighbour another thread runs in. A slot is reused by a FIFO hand,
 //! and only when no execution pins it (`EpochSlotGuard`); every reuse bumps the slot's generation,
-//! so a ticket to evicted code is refused as `Stale` instead of running whatever replaced it.
+//! and every arena has its own id, so a ticket to evicted code, or to another arena's, is refused
+//! as `Stale` instead of running whatever the slot holds now.
 
 use crate::vdbe::copy_patch::KernelFrame;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,13 +27,17 @@ pub enum CodeArenaError {
     },
     /// The stitched program is longer than a slot.
     ProgramTooLarge { len: usize, slot_bytes: usize },
+    /// The stitched program has no bytes to run.
+    EmptyProgram,
     /// Every slot is pinned by a running execution; nothing may be evicted.
     AllSlotsPinned { slots: usize },
-    /// The ticket's slot was reused since the ticket was issued.
+    /// The ticket was issued by another arena, or its slot was reused since.
     Stale,
     /// The kernel's buffers are smaller than the columns its code addresses.
     FrameTooSmall { needed: usize, given: usize },
-    /// A slot's generation counter is exhausted.
+    /// The kernel, or the batch, was made for another plan than the one it was run with.
+    WrongPlan,
+    /// A slot's generation counter, or the arenas' id counter, is exhausted.
     GenerationExhausted,
     /// This target has no executable-memory path.
     Unsupported,
@@ -63,12 +68,34 @@ pub enum ExecPolicy {
 /// A slot's claim on the code it was given; `pin` turns it into a running guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotTicket {
+    arena: u64,
     index: usize,
     generation: u64,
 }
 
 /// The pin-count bit an evicting writer holds while it owns a slot exclusively.
 const RECLAIMING: u64 = 0x8000_0000_0000_0000;
+
+/// The next `CodeArena::id`; ids are never reused within a process.
+static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A writer's exclusive claim on a slot no execution pins. Dropping it, also while unwinding
+/// from a panicking `write`, gives the slot back.
+struct Reclaim<'a>(&'a AtomicU64);
+
+impl<'a> Reclaim<'a> {
+    fn claim(pins: &'a AtomicU64) -> Option<Self> {
+        pins.compare_exchange(0, RECLAIMING, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(pins))
+    }
+}
+
+impl Drop for Reclaim<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(RECLAIMING, Ordering::Release);
+    }
+}
 
 struct Slot {
     /// Executions inside the slot, plus `RECLAIMING` while a writer owns it.
@@ -81,6 +108,7 @@ struct Slot {
 
 /// The fixed, budget-sized executable arena.
 pub struct CodeArena {
+    id: u64,
     region: platform::Region,
     slot_bytes: usize,
     slots: Box<[Slot]>,
@@ -139,7 +167,11 @@ impl CodeArena {
                 columns: AtomicUsize::new(0),
             })
             .collect();
+        let id = NEXT_ARENA_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| CodeArenaError::GenerationExhausted)?;
         Ok(Self {
+            id,
             region,
             slot_bytes,
             slots,
@@ -157,13 +189,17 @@ impl CodeArena {
 
     /// Claims the slot under the FIFO hand that no execution pins, lets `write` stitch `len`
     /// bytes straight into it, then makes it executable and invalidates the instruction cache.
-    /// Sweeps each slot at most once; refuses `AllSlotsPinned` when every slot is running.
+    /// Sweeps every slot once from where the hand stood, so concurrent writers moving the hand
+    /// can't make it skip one; refuses `AllSlotsPinned` only when every slot is running.
     pub(crate) fn install(
         &self,
         len: usize,
         columns: usize,
         write: impl FnOnce(&mut [u8]) -> Result<(), CodeArenaError>,
     ) -> Result<Installed, CodeArenaError> {
+        if len == 0 {
+            return Err(CodeArenaError::EmptyProgram);
+        }
         if len > self.slot_bytes {
             return Err(CodeArenaError::ProgramTooLarge {
                 len,
@@ -171,25 +207,20 @@ impl CodeArena {
             });
         }
         let count = self.slots.len();
-        for _ in 0..count {
-            let index = self
-                .hand
-                .fetch_add(1, Ordering::Relaxed)
+        let start = self.hand.fetch_add(1, Ordering::Relaxed);
+        for step in 0..count {
+            let at = start.wrapping_add(step);
+            let index = at
                 .checked_rem(count)
                 .ok_or(CodeArenaError::AllSlotsPinned { slots: count })?;
             let Some(slot) = self.slots.get(index) else {
                 continue;
             };
-            if slot
-                .pins
-                .compare_exchange(0, RECLAIMING, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
+            let Some(_claim) = Reclaim::claim(&slot.pins) else {
                 continue;
-            }
-            let outcome = self.fill(slot, index, len, columns, write);
-            slot.pins.fetch_sub(RECLAIMING, Ordering::Release);
-            return outcome;
+            };
+            self.hand.fetch_max(at.wrapping_add(1), Ordering::Relaxed);
+            return self.fill(slot, index, len, columns, write);
         }
         Err(CodeArenaError::AllSlotsPinned { slots: count })
     }
@@ -214,13 +245,20 @@ impl CodeArena {
             .write_slot(offset, self.slot_bytes, len, write)?;
         slot.columns.store(columns, Ordering::Relaxed);
         Ok(Installed {
-            ticket: SlotTicket { index, generation },
+            ticket: SlotTicket {
+                arena: self.id,
+                index,
+                generation,
+            },
             evicted: old != 0,
         })
     }
 
     /// Pins the ticket's slot so no writer can reuse it while the guard lives.
     pub fn pin(&self, ticket: SlotTicket) -> Result<EpochSlotGuard<'_>, CodeArenaError> {
+        if ticket.arena != self.id {
+            return Err(CodeArenaError::Stale);
+        }
         let slot = self.slots.get(ticket.index).ok_or(CodeArenaError::Stale)?;
         let before = slot.pins.fetch_add(1, Ordering::Acquire);
         let guard = EpochSlotGuard {
@@ -400,20 +438,14 @@ mod platform {
             let ptr = self.base.as_ptr().wrapping_add(offset);
             #[cfg(target_os = "linux")]
             self.protect(offset, slot_bytes, libc::PROT_READ | libc::PROT_WRITE)?;
-            #[cfg(target_os = "macos")]
-            // SAFETY: toggles this thread's view of MAP_JIT memory to writable; restored below.
-            unsafe {
-                libc::pthread_jit_write_protect_np(0);
-            }
-            // SAFETY: the caller holds the slot exclusively (`RECLAIMING`, no pins), the range is
-            // inside the mapping (checked above), and it is writable to this thread.
-            let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            let written = write(bytes);
-            #[cfg(target_os = "macos")]
-            // SAFETY: restores this thread's executable view of MAP_JIT memory.
-            unsafe {
-                libc::pthread_jit_write_protect_np(1);
-            }
+            let written = {
+                #[cfg(target_os = "macos")]
+                let _writable = JitWritable::new();
+                // SAFETY: the caller holds the slot exclusively (`RECLAIMING`, no pins), the range
+                // is inside the mapping (checked above), and it is writable to this thread.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+                write(bytes)
+            };
             written?;
             #[cfg(target_os = "linux")]
             self.protect(offset, slot_bytes, libc::PROT_READ | libc::PROT_EXEC)?;
@@ -431,8 +463,10 @@ mod platform {
             }
             let entry = self.base.as_ptr().wrapping_add(offset);
             // Arm ARM B2.2.5: a thread other than the writer synchronizes its context before it
-            // fetches newly written instructions.
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            // fetches newly written instructions; the writer's cache maintenance
+            // (`sys_icache_invalidate` on macOS, `dc cvau`/`ic ivau` on Linux) doesn't do it for
+            // other cores.
+            #[cfg(target_arch = "aarch64")]
             // SAFETY: barrier only.
             unsafe {
                 std::arch::asm!("isb", options(nostack));
@@ -447,6 +481,28 @@ mod platform {
             // SAFETY: as above.
             unsafe { kernel(frame) };
             Ok(())
+        }
+    }
+
+    /// This thread's writable view of MAP_JIT memory. Dropping it, also while unwinding from a
+    /// panicking `write`, gives the thread back its executable view.
+    #[cfg(target_os = "macos")]
+    struct JitWritable;
+
+    #[cfg(target_os = "macos")]
+    impl JitWritable {
+        fn new() -> Self {
+            // SAFETY: toggles only this thread's view of MAP_JIT memory to writable.
+            unsafe { libc::pthread_jit_write_protect_np(0) };
+            Self
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for JitWritable {
+        fn drop(&mut self) {
+            // SAFETY: restores only this thread's executable view of MAP_JIT memory.
+            unsafe { libc::pthread_jit_write_protect_np(1) };
         }
     }
 
@@ -524,10 +580,15 @@ mod platform {
 
     /// winerror.h: the arbitrary code guard refused dynamic code.
     const ERROR_DYNAMIC_CODE_BLOCKED: i32 = 1655;
+    /// winerror.h: a policy refused the protection (`VirtualProtect` to `PAGE_EXECUTE_READ`).
+    const ERROR_ACCESS_DENIED: i32 = 5;
 
     fn last_error(call: &'static str) -> CodeArenaError {
         let os_error = std::io::Error::last_os_error().raw_os_error();
-        if os_error == Some(ERROR_DYNAMIC_CODE_BLOCKED) {
+        if matches!(
+            os_error,
+            Some(ERROR_DYNAMIC_CODE_BLOCKED | ERROR_ACCESS_DENIED)
+        ) {
             CodeArenaError::ExecDenied { os_error }
         } else {
             CodeArenaError::Os { call, os_error }
@@ -625,6 +686,13 @@ mod platform {
                 return Err(CodeArenaError::Stale);
             }
             let entry = self.base.as_ptr().wrapping_add(offset);
+            // Arm ARM B2.2.5, as for the Unix `call`: `FlushInstructionCache` synchronizes only
+            // the writer.
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: barrier only.
+            unsafe {
+                std::arch::asm!("isb", options(nostack));
+            }
             // SAFETY: see the Unix `call`; the slot holds verified, executable, pinned code.
             let kernel = unsafe {
                 std::mem::transmute::<*mut u8, unsafe extern "C" fn(*mut KernelFrame)>(entry)
