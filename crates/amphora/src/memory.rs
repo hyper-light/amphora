@@ -97,31 +97,38 @@ pub fn ancestors(path: &str) -> Vec<String> {
     out
 }
 
+/// The smaller of two optional limits, or whichever one is present.
+fn min_limit(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 /// The memory this process may use, in bytes: the smallest of what the platform says (the module's
 /// head lists the readings). None where nothing can be read.
 #[must_use]
 pub fn limit() -> Option<u64> {
-    let mut limits = platform_limits();
-    limits.extend(process_limits());
-    limits.into_iter().min()
+    min_limit(platform_limit(), process_limit())
 }
 
-/// Linux: the limits of every control group above this process (v2 and v1) and the machine's
-/// memory (`/proc/meminfo`).
+/// Linux: the smallest limit of every control group above this process (v2 and v1) and the
+/// machine's memory (`/proc/meminfo`).
 #[cfg(target_os = "linux")]
-fn platform_limits() -> Vec<u64> {
+fn platform_limit() -> Option<u64> {
     let read = |path: &str| std::fs::read_to_string(path).ok();
     let cgroup = read("/proc/self/cgroup").unwrap_or_default();
-    let mut limits: Vec<u64> = Vec::new();
+    let mut bound: Option<u64> = None;
     if let Some(group) = v2_group(&cgroup) {
         for at in ancestors(group) {
             let dir = format!("/sys/fs/cgroup{}", if at == "/" { "" } else { at.as_str() });
-            if let Some(n) = read(&format!("{dir}/memory.max"))
-                .as_deref()
-                .and_then(group_limit)
-            {
-                limits.push(n);
-            }
+            bound = min_limit(
+                bound,
+                read(&format!("{dir}/memory.max"))
+                    .as_deref()
+                    .and_then(group_limit),
+            );
         }
     }
     if let Some(group) = v1_group(&cgroup) {
@@ -130,45 +137,41 @@ fn platform_limits() -> Vec<u64> {
                 "/sys/fs/cgroup/memory{}",
                 if at == "/" { "" } else { at.as_str() }
             );
-            if let Some(n) = read(&format!("{dir}/memory.limit_in_bytes"))
-                .as_deref()
-                .and_then(group_limit)
-            {
-                limits.push(n);
-            }
+            bound = min_limit(
+                bound,
+                read(&format!("{dir}/memory.limit_in_bytes"))
+                    .as_deref()
+                    .and_then(group_limit),
+            );
         }
     }
-    if let Some(n) = read("/proc/meminfo").as_deref().and_then(mem_total) {
-        limits.push(n);
-    }
-    limits
+    min_limit(bound, read("/proc/meminfo").as_deref().and_then(mem_total))
 }
 
 /// macOS and Windows: the machine's physical memory as the platform reports it (the engine makes
-/// the call: this crate denies `unsafe`). A Windows job object's memory limit isn't read (it needs
-/// `QueryInformationJobObject`): the machine's memory bounds such a process from above.
+/// the call: this crate denies `unsafe`), read again at every ask (`AC-MB.1.1`). A Windows job
+/// object's memory limit isn't read (it needs `QueryInformationJobObject`): the machine's memory
+/// bounds such a process from above.
 #[cfg(not(target_os = "linux"))]
-fn platform_limits() -> Vec<u64> {
+fn platform_limit() -> Option<u64> {
     amphora_engine::io::system_memory::physical_memory()
-        .into_iter()
-        .collect()
 }
 
-/// The process's own soft limits on what it may map (POSIX `getrlimit`: `RLIMIT_AS`,
-/// `RLIMIT_DATA`, and `RLIMIT_RSS` where the system enforces it), each where one is set.
+/// The smallest of the process's own soft limits on what it may map (POSIX `getrlimit`:
+/// `RLIMIT_AS`, `RLIMIT_DATA`, and `RLIMIT_RSS` where the system enforces it), where any is set.
 #[cfg(unix)]
-fn process_limits() -> Vec<u64> {
+fn process_limit() -> Option<u64> {
     use rustix::process::{Resource, getrlimit};
     [Resource::As, Resource::Data, Resource::Rss]
         .into_iter()
         .filter_map(|resource| getrlimit(resource).current)
-        .collect()
+        .min()
 }
 
 /// Windows has no per-process soft limit of this kind (its job objects aside, above).
-#[cfg(windows)]
-fn process_limits() -> Vec<u64> {
-    Vec::new()
+#[cfg(not(unix))]
+fn process_limit() -> Option<u64> {
+    None
 }
 
 /// The bytes this process holds resident now (Linux `/proc/self/statm`, macOS `task_info`,
@@ -382,12 +385,12 @@ impl Opened {
         let mut buf = [0u8; IN_PLACE];
         let machine = rustix::system::sysinfo();
         let machine = u64::from(machine.mem_unit.max(1)).checked_mul(machine.totalram);
-        let mut limit = machine.into_iter().chain(process_limits()).min();
+        let mut limit = min_limit(machine, process_limit());
         for file in &self.limits {
             let n = read_at(file, &mut buf)?;
             let text = std::str::from_utf8(buf.get(..n)?).ok()?;
             if let Some(group) = read_group_limit(text).ok()? {
-                limit = Some(limit.map_or(group, |bound| bound.min(group)));
+                limit = min_limit(limit, Some(group));
             }
         }
         limit
@@ -1246,5 +1249,87 @@ pub(crate) mod tests {
         let got = limit();
         assert!(got.is_some());
         assert!(got <= machine);
+    }
+
+    /// Do: fold pairs and sequences of optional limits through `min_limit`. Expect: the exact
+    /// minimum across all present values, and `None` when none are present (MB.1, AC-MB.1.1).
+    #[test]
+    fn clamber_b_min_limit_folds_all_optional_combinations() {
+        let cases = [
+            (None, None, None),
+            (Some(0), None, Some(0)),
+            (None, Some(0), Some(0)),
+            (Some(u64::MAX), None, Some(u64::MAX)),
+            (None, Some(u64::MAX), Some(u64::MAX)),
+            (Some(1024), Some(2048), Some(1024)),
+            (Some(2048), Some(1024), Some(1024)),
+            (Some(4096), Some(4096), Some(4096)),
+            (Some(0), Some(u64::MAX), Some(0)),
+        ];
+        for (a, b, expected) in cases {
+            assert_eq!(min_limit(a, b), expected);
+        }
+
+        let sequences: &[&[Option<u64>]] = &[
+            &[],
+            &[None, None, None],
+            &[Some(64 << 30), None, Some(8 << 30), Some(16 << 30)],
+            &[None, Some(4096), Some(4096), Some(1024)],
+        ];
+        for seq in sequences {
+            let folded = seq.iter().copied().fold(None, min_limit);
+            let oracle = seq.iter().copied().flatten().min();
+            assert_eq!(folded, oracle);
+        }
+    }
+
+    /// Do: compare `platform_limit()`, `limit()`, and `System::read()` against live OS readings
+    /// and verify `Budget` tracks dynamic host limit changes across shrink and growth via `Fed`
+    /// readings (MB.1, AC-MB.1.1).
+    #[test]
+    fn clamber_b_limit_matches_platform_and_process_oracles() {
+        let fed = Fed::new(Some(16 << 20), Some(0));
+        let budget = Budget::new(Box::new(Fed(Arc::clone(&fed.0))));
+        assert_eq!(budget.room(Use::Caches), Ok(16 << 20));
+
+        // Simulate a host/VM shrinking available memory at runtime: room drops immediately and
+        // takes past the new limit are refused as TooLarge.
+        fed.set(Some(8 << 20), Some(0));
+        assert_eq!(budget.room(Use::Caches), Ok(8 << 20));
+        assert!(matches!(
+            budget.take(Use::Caches, (8 << 20) + 1),
+            Err(Refusal::TooLarge { limit, .. }) if limit == (8 << 20)
+        ));
+
+        // Simulate a host/VM adding memory at runtime: room expands on the very next ask.
+        fed.set(Some(32 << 20), Some(0));
+        assert_eq!(budget.room(Use::Caches), Ok(32 << 20));
+        let hold = budget.take(Use::Caches, 24 << 20).unwrap();
+        assert_eq!(hold.bytes(), 24 << 20);
+        drop(hold);
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let physical = amphora_engine::io::system_memory::physical_memory();
+            assert!(physical.is_some_and(|bytes| bytes > 0));
+            assert_eq!(platform_limit(), physical);
+            let live = limit();
+            assert!(live.is_some_and(|bytes| bytes > 0));
+            assert!(live <= physical);
+            if let Some(proc_cap) = process_limit() {
+                assert!(live <= Some(proc_cap));
+            }
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let physical = amphora_engine::io::system_memory::physical_memory();
+            let system = System::new();
+            let reading = system.read();
+            assert!(reading.limit.is_some_and(|bytes| bytes > 0));
+            assert!(reading.limit <= physical);
+            assert!(reading.resident.is_some_and(|bytes| bytes > 0));
+            assert!(reading.resident <= reading.limit);
+        }
     }
 }
