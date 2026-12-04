@@ -29,6 +29,7 @@
 
 use super::blink::{Comparator, Descender};
 use super::columns::Feed;
+use super::coro_sched::CoreCoroScheduler;
 use super::disk::{Disk, File};
 use super::memory::{self, ReclaimGuard, Source};
 use super::overflow;
@@ -1314,6 +1315,56 @@ impl Database {
         };
         self.join(d, snap, tree, key, &mut value)?;
         Ok(Some(value))
+    }
+
+    /// [`Database::get`] of each key of `keys`, by its place in `keys`, the keys' descents
+    /// interleaved on one core's `sched` ([`super::blink::Tree::read_many`], which takes
+    /// `interrupted` and frees every slot however the batch ends). A cell with no older versions
+    /// is the row every snapshot sees, read where the probe finds it; a key whose cell has older
+    /// versions, or that has none, is read as [`Database::get`] reads it.
+    pub fn get_many(
+        &self,
+        d: &mut Descender,
+        sched: &mut CoreCoroScheduler<usize>,
+        snap: &Snapshot,
+        tree: u64,
+        keys: &[&[u8]],
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        let tree = self.user_tree(tree)?;
+        let mut rows: Vec<Option<Vec<u8>>> = Vec::new();
+        rows.try_reserve_exact(keys.len())?;
+        rows.resize(keys.len(), None);
+        let mut by_snapshot: Vec<usize> = Vec::new();
+        let past = || corrupt("a probe of a key past its batch");
+        self.v.with_tree(tree, |t| {
+            t.tree()
+                .read_many(&self.v.pool, d, sched, keys, interrupted, |i, cell| {
+                    match cell {
+                        Some(c) if !c.flags.versioned => {
+                            *rows.get_mut(i).ok_or_else(past)? =
+                                (!c.flags.removed).then(|| c.value.to_vec());
+                        }
+                        Some(_) | None => {
+                            by_snapshot.try_reserve(1)?;
+                            by_snapshot.push(i);
+                        }
+                    }
+                    Ok(())
+                })?;
+            for &i in &by_snapshot {
+                let key = keys.get(i).ok_or_else(past)?;
+                *rows.get_mut(i).ok_or_else(past)? =
+                    t.get(&self.v.pool, d, &self.v.clock, snap, key)?;
+            }
+            Ok(())
+        })?;
+        for (row, key) in rows.iter_mut().zip(keys) {
+            if let Some(value) = row {
+                self.join(d, snap, tree, key, value)?;
+            }
+        }
+        Ok(rows)
     }
 
     /// Appends to `value`, a cell's value of the row under `key` in `tree`, the chunks `snap`

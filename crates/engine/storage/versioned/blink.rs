@@ -13,6 +13,9 @@
 //! Every loop over pages is bounded: by the tree's height going down, and by the pages handed out
 //! moving right.
 
+use super::coro_sched::{
+    Cancelled, CoreCoroScheduler, CoroProbeBackend, FailedIo, Frame, Inspected, ProbeTicket,
+};
 use super::page::{self, Compare, Kind, Tail};
 use super::pool::{DirectPageWrite, Pool};
 use super::seqlock_pool::{ReadRefused, ReadSnapshot};
@@ -333,6 +336,41 @@ fn optimistic_inner_step(
     Ok(InnerStep::Child {
         child,
         level: hdr.level,
+    })
+}
+
+/// One look at page `page` for `key` on the way down: its kept copy while the frame's version
+/// hasn't moved, else targeted seqlock words, else a fresh copy.
+fn inner_step(
+    pool: &Pool,
+    d: &mut Descender,
+    page: u64,
+    key: &[u8],
+    cmp: Compare<'_>,
+) -> Result<InnerStep> {
+    if let Some(image) = d.cached(pool, page)? {
+        return image_step(image, key, cmp);
+    }
+    if let Some((step, _)) =
+        pool.try_read_optimistic(page, |snap| optimistic_inner_step(snap, key, cmp))?
+    {
+        return Ok(step);
+    }
+    image_step(d.image(pool, page)?, key, cmp)
+}
+
+/// [`optimistic_inner_step`] on a page's copy.
+fn image_step(image: &[u8], key: &[u8], cmp: Compare<'_>) -> Result<InnerStep> {
+    if page::beyond(image, key, cmp)? {
+        return Ok(InnerStep::MoveRight(page::right(image)?));
+    }
+    let level = page::level(image)?;
+    if level == 0 {
+        return Ok(InnerStep::AtLeaf);
+    }
+    Ok(InnerStep::Child {
+        child: page::route(image, key, cmp)?,
+        level,
     })
 }
 
@@ -672,47 +710,18 @@ impl Tree {
         let mut path = Path::new();
         for _ in 0..MAX_LEVELS {
             let mut moves = 0u64;
-            let next_child = loop {
-                if let Some(image) = d.cached(pool, page)? {
-                    if page::beyond(image, key, cmp)? {
-                        page = step_right(pool, &mut moves, page, page::right(image)?)?;
-                        continue;
+            let (child, level) = loop {
+                match inner_step(pool, d, page, key, cmp)? {
+                    InnerStep::MoveRight(next) => {
+                        page = step_right(pool, &mut moves, page, next)?;
                     }
-                    let level = page::level(image)?;
-                    if level == 0 {
+                    InnerStep::AtLeaf => {
                         path.reverse();
                         return Ok((page, path));
                     }
-                    break (page::route(image, key, cmp)?, level);
+                    InnerStep::Child { child, level } => break (child, level),
                 }
-                if let Some((step, _)) =
-                    pool.try_read_optimistic(page, |snap| optimistic_inner_step(snap, key, cmp))?
-                {
-                    match step {
-                        InnerStep::MoveRight(next) => {
-                            page = step_right(pool, &mut moves, page, next)?;
-                            continue;
-                        }
-                        InnerStep::AtLeaf => {
-                            path.reverse();
-                            return Ok((page, path));
-                        }
-                        InnerStep::Child { child, level } => break (child, level),
-                    }
-                }
-                let image = d.image(pool, page)?;
-                if page::beyond(image, key, cmp)? {
-                    page = step_right(pool, &mut moves, page, page::right(image)?)?;
-                    continue;
-                }
-                let level = page::level(image)?;
-                if level == 0 {
-                    path.reverse();
-                    return Ok((page, path));
-                }
-                break (page::route(image, key, cmp)?, level);
             };
-            let (child, level) = next_child;
             path.push(page)?;
             if level == 1 {
                 path.reverse();
@@ -743,8 +752,19 @@ impl Tree {
         key: &[u8],
         f: impl FnOnce(Option<Cell<'_>>) -> Result<R>,
     ) -> Result<R> {
+        let (leaf, _) = self.descend(pool, d, key)?;
+        self.read_leaf_with(pool, leaf, key, f)
+    }
+
+    /// [`Tree::read_with`] from leaf `leaf` on, moving right while `key` is past a leaf's bound.
+    fn read_leaf_with<R>(
+        &self,
+        pool: &Pool,
+        mut leaf: u64,
+        key: &[u8],
+        f: impl FnOnce(Option<Cell<'_>>) -> Result<R>,
+    ) -> Result<R> {
         let cmp = self.compare();
-        let (mut leaf, _) = self.descend(pool, d, key)?;
         let mut moves = 0u64;
         let mut val_buf = [0u8; page::MAX_CELL];
         loop {
@@ -911,6 +931,71 @@ impl Tree {
     /// The value under `key`, if any.
     pub fn get(&self, pool: &Pool, d: &mut Descender, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.read_with(pool, d, key, |cell| Ok(cell.map(|c| c.value.to_vec())))
+    }
+
+    /// `f` on each key of `keys` and its cell (None: no cell), as [`Tree::read_with`] calls it for
+    /// one key, the keys' descents interleaved on one core's `sched`
+    /// (`docs/CONCURRENCY_DESIGN_PT2.md` Phase 6, Item 6.1): `f` is called with the key's index
+    /// in `keys`, in the order the probes reach their leaves. A lone runnable probe runs straight
+    /// through (the scheduler's bypass). A page not resident is read between sweeps while its
+    /// probe is parked; a read that fails ends the batch with its error
+    /// ([`CoreCoroScheduler::fail_io`]), as does a step `f` or a page refuses. `interrupted`, asked
+    /// before each sweep, ends the batch with [`LimboError::Interrupt`] (a cancel, or an expired
+    /// statement timeout: [`Cancelled::refusal`]). However the batch ends, every slot of `sched`
+    /// is free after it; a `sched` holding probes it didn't start is refused ([`LimboError::Busy`]).
+    pub fn read_many<F>(
+        &self,
+        pool: &Pool,
+        d: &mut Descender,
+        sched: &mut CoreCoroScheduler<usize>,
+        keys: &[&[u8]],
+        interrupted: &dyn Fn() -> bool,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, Option<Cell<'_>>) -> Result<()>,
+    {
+        let slots = sched.capacity();
+        if sched.vacant() != slots {
+            return Err(LimboError::Busy);
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut tickets = Vec::new();
+        tickets.try_reserve_exact(slots)?;
+        tickets.resize(slots, None);
+        let mut moves = Vec::new();
+        moves.try_reserve_exact(keys.len())?;
+        moves.resize(keys.len(), 0u64);
+        let mut reads = Vec::new();
+        reads.try_reserve_exact(slots)?;
+        let mut fetched = Vec::new();
+        fetched.try_reserve_exact(slots)?;
+        let root = self.root();
+        let root_level = page::level(d.image(pool, root)?)?;
+        let mut probes = Probes {
+            tree: self,
+            pool,
+            d,
+            keys,
+            slots,
+            moves,
+            reads,
+            fetched,
+            on_cell: f,
+        };
+        let ended = drive(
+            sched,
+            &mut probes,
+            &mut tickets,
+            root,
+            root_level,
+            interrupted,
+        );
+        let freed = free_slots(sched, &mut tickets);
+        ended?;
+        freed
     }
 
     /// Puts `value` under `key`: the value it replaced, if any. A row too large for a page is
@@ -1418,6 +1503,205 @@ pub struct Leaf<'a> {
     /// How many of its cells come before the point it was read for.
     pub split: usize,
     pub page: &'a [u8],
+}
+
+/// A batch of point probes as a [`CoroProbeBackend`] on a tree's pool. The pool keeps its frames
+/// to itself, so a resident page is found again by its number, and the line a probe asks for
+/// before it yields is the descender's copy of the inner page its next turn reads.
+struct Probes<'b, 'k, F> {
+    tree: &'b Tree,
+    pool: &'b Pool,
+    d: &'b mut Descender,
+    keys: &'b [&'k [u8]],
+    /// The scheduler's slots: the most probes in flight, and so the most reads outstanding, as a
+    /// parked probe issues no other.
+    slots: usize,
+    /// Each probe's moves right on inner pages, by key ([`step_right`]).
+    moves: Vec<u64>,
+    /// The reads handed to the ring during a sweep, done after it.
+    reads: Vec<(u64, u32)>,
+    /// The pages read in after the last sweep: resident to the next one's probes even if evicted
+    /// since, so a probe parked on a read reads its page on its next turn.
+    fetched: Vec<u64>,
+    on_cell: F,
+}
+
+impl<F> CoroProbeBackend for Probes<'_, '_, F>
+where
+    F: FnMut(usize, Option<Cell<'_>>) -> Result<()>,
+{
+    type Request = usize;
+
+    fn locate(&mut self, page_id: u64) -> Result<Frame> {
+        let now = self.pool.version(page_id)?;
+        if now == u64::MAX && !self.fetched.contains(&page_id) {
+            return Ok(Frame::Missing);
+        }
+        let line = self
+            .d
+            .copies
+            .get(&page_id)
+            .filter(|(v, _)| *v == now)
+            .map_or(std::ptr::null(), |(_, image)| image.as_ptr());
+        Ok(Frame::Resident { frame_idx: 0, line })
+    }
+
+    fn inspect(
+        &mut self,
+        probe: &usize,
+        _frame_idx: u32,
+        page_id: u64,
+        level: u8,
+    ) -> Result<Inspected> {
+        let (probe, tree, pool) = (*probe, self.tree, self.pool);
+        let key = *self.keys.get(probe).ok_or_else(|| past_batch(probe))?;
+        let cmp = tree.compare();
+        if level > 0 {
+            match inner_step(pool, self.d, page_id, key, cmp)? {
+                InnerStep::MoveRight(next) => {
+                    let moves = self.moves.get_mut(probe).ok_or_else(|| past_batch(probe))?;
+                    let next = step_right(pool, moves, page_id, next)?;
+                    return Ok(Inspected::Descend {
+                        page_id: next,
+                        level,
+                    });
+                }
+                InnerStep::Child { child, level } => {
+                    let below = level.checked_sub(1).ok_or(LimboError::IntegerOverflow)?;
+                    return Ok(Inspected::Descend {
+                        page_id: child,
+                        level: below,
+                    });
+                }
+                InnerStep::AtLeaf => {}
+            }
+        }
+        let on_cell = &mut self.on_cell;
+        let found = tree.read_leaf_with(pool, page_id, key, |cell| {
+            let found = cell.is_some();
+            on_cell(probe, cell)?;
+            Ok(found)
+        })?;
+        Ok(Inspected::Done { found })
+    }
+
+    fn submit_read(&mut self, page_id: u64, ring_token: u32) -> Result<()> {
+        if self.reads.len() >= self.slots {
+            return Err(LimboError::Busy);
+        }
+        self.reads.push((page_id, ring_token));
+        Ok(())
+    }
+}
+
+fn past_batch(probe: usize) -> LimboError {
+    LimboError::InternalError(format!(
+        "versioned storage: probe {probe} past its batch's keys"
+    ))
+}
+
+/// Runs `probes`' batch on `sched` to its end: probes submitted as slots free up, swept, their
+/// answers taken, and the reads they handed the ring done between sweeps.
+fn drive<F>(
+    sched: &mut CoreCoroScheduler<usize>,
+    probes: &mut Probes<'_, '_, F>,
+    tickets: &mut [Option<ProbeTicket>],
+    root: u64,
+    root_level: u8,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<()>
+where
+    F: FnMut(usize, Option<Cell<'_>>) -> Result<()>,
+{
+    let keys = probes.keys.len();
+    // A probe visits a page a level and one a move right, which the pages handed out bound; a
+    // visit takes a step to locate its page, one to read it, and one to locate it again after a
+    // read. Every round with a probe in flight takes a step or ends a read, a probe's reads
+    // bounded by its steps.
+    let allocated =
+        usize::try_from(probes.pool.allocated()).map_err(|_| LimboError::IntegerOverflow)?;
+    let per_probe = MAX_LEVELS
+        .checked_add(allocated)
+        .and_then(|visits| visits.checked_mul(3))
+        .ok_or(LimboError::IntegerOverflow)?;
+    let budget = per_probe
+        .checked_mul(probes.slots)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let rounds = per_probe
+        .checked_mul(keys)
+        .and_then(|steps| steps.checked_mul(2))
+        .and_then(|rounds| rounds.checked_add(1))
+        .ok_or(LimboError::IntegerOverflow)?;
+    let mut next = 0usize;
+    for _ in 0..rounds {
+        if interrupted() {
+            return Err(LimboError::Interrupt);
+        }
+        while next < keys && sched.vacant() > 0 {
+            let ticket = sched.submit(next, root, root_level)?;
+            let held = tickets
+                .get_mut(ticket.slot())
+                .ok_or_else(|| past_batch(next))?;
+            *held = Some(ticket);
+            next = next.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        }
+        if next == keys && tickets.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        if let Err(failure) = sched.run(probes, budget) {
+            forget(tickets, failure.ticket);
+            return Err(failure.error);
+        }
+        for held in tickets.iter_mut() {
+            if let Some(ticket) = *held {
+                if sched.take(ticket)?.is_some() {
+                    *held = None;
+                }
+            }
+        }
+        probes.fetched.clear();
+        while let Some((page, ring_token)) = probes.reads.pop() {
+            match probes.pool.read(page) {
+                Ok(_resident) => {
+                    probes.fetched.push(page);
+                    sched.complete_io(ring_token)?;
+                }
+                Err(error) => match sched.fail_io(ring_token, error)? {
+                    FailedIo::Failed(failure) => {
+                        forget(tickets, failure.ticket);
+                        return Err(failure.error);
+                    }
+                    FailedIo::Drained => {}
+                },
+            }
+        }
+    }
+    Err(LimboError::InternalError(
+        "versioned storage: a probe batch that doesn't end".into(),
+    ))
+}
+
+/// Drops `ticket`, whose probe the scheduler ended and whose slot it freed.
+fn forget(tickets: &mut [Option<ProbeTicket>], ticket: ProbeTicket) {
+    if let Some(held) = tickets.get_mut(ticket.slot()) {
+        *held = None;
+    }
+}
+
+/// Ends every probe `tickets` still holds, a parked one's slot drained at once: a batch does the
+/// reads its probes hand the ring between its sweeps, so none is under way.
+fn free_slots(
+    sched: &mut CoreCoroScheduler<usize>,
+    tickets: &mut [Option<ProbeTicket>],
+) -> Result<()> {
+    for held in tickets.iter_mut() {
+        if let Some(ticket) = held.take() {
+            if let Cancelled::Draining { ring_token } = sched.cancel(ticket)? {
+                sched.complete_io(ring_token)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A split: the page that split, the page it split into, the key dividing them and their level.
