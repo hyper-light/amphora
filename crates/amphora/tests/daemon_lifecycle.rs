@@ -1,5 +1,6 @@
 //! Phase 11 (`P2-11A`) deterministic behavioral tests:
-//! - S11.1.1: Simultaneous multi-protocol convergence (PG 19 wire + native Q/C + local owner + Records)
+//! - S11.1.1: Simultaneous multi-protocol per-dialect convergence (PG 19 wire on `postgres.db`;
+//!   native Q/C, local owner & Records on `state.db`)
 //! - S11.1.2: Learned session budget enforcement (`53300` / `Refused::Full`) & `O(cores)` threads
 //! - S11.1.3: Embedded <-> Binary interoperability (rows, schemas, OIDs, `amphora sql`)
 //! - S11.1.4: Authenticated local owner handoff over `hyper_rt::local`
@@ -29,8 +30,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use amphora::daemon::{
-    ClusterMode, CoreIngress, Daemon, LocalEndpoint, LocalOwnerClient, PgTlsMode, ServerSpec,
-    TlsPaths,
+    ClusterMode, CoreIngress, Daemon, DaemonStartError, LocalEndpoint, LocalOwnerClient, PgTlsMode,
+    ServerSpec, TlsPaths,
 };
 use amphora::database::{AnswerMax, Database};
 use amphora::lifecycle::{LifecycleState, Refused};
@@ -536,7 +537,7 @@ fn st(sql: &str, params: Vec<Value>) -> Statement {
 }
 
 // =============================================================================
-// S11.1.1 — Simultaneous Multi-Protocol Convergence
+// S11.1.1 — Simultaneous Multi-Protocol Per-Dialect Convergence
 // =============================================================================
 
 #[test]
@@ -1933,9 +1934,9 @@ fn daemon_pg_real_executor_semantics_and_extended_protocol() {
         "{cli_out}"
     );
 
-    // 6. `amphora backup` on versioned postgres.db refuses cleanly instead of silently backing up an empty stub.
-    let pg_backup_archive = dir.path().join("pg-backup-refused");
-    let bk_refused = Command::new(env!("CARGO_BIN_EXE_amphora"))
+    // 6. `amphora backup` + `amphora restore` round-trip versioned `postgres.db` cleanly.
+    let pg_backup_archive = dir.path().join("pg-backup-archive");
+    let bk_ok = Command::new(env!("CARGO_BIN_EXE_amphora"))
         .args([
             "backup",
             pg_db_path.to_str().unwrap(),
@@ -1943,15 +1944,49 @@ fn daemon_pg_real_executor_semantics_and_extended_protocol() {
         ])
         .output()
         .unwrap();
-    assert_ne!(
-        bk_refused.status.code(),
+    assert_eq!(
+        bk_ok.status.code(),
         Some(0),
-        "backup of versioned postgres.db must refuse cleanly"
+        "backup of versioned postgres.db failed: {}",
+        String::from_utf8_lossy(&bk_ok.stderr)
+    );
+    let restored_pg_db = dir.path().join("pg-restored/postgres.db");
+    let rst_ok = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            pg_backup_archive.to_str().unwrap(),
+            restored_pg_db.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rst_ok.status.code(),
+        Some(0),
+        "restore of versioned postgres.db failed: {}",
+        String::from_utf8_lossy(&rst_ok.stderr)
+    );
+    let restored_check = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "sql",
+            restored_pg_db.to_str().unwrap(),
+            "--dialect",
+            "postgres",
+            "SELECT count(*) FROM tx_t",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        restored_check.status.code(),
+        Some(0),
+        "restored PG query failed: {}",
+        String::from_utf8_lossy(&restored_check.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&bk_refused.stderr).contains("versioned"),
-        "stderr: {}",
-        String::from_utf8_lossy(&bk_refused.stderr)
+        String::from_utf8(restored_check.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line.trim() == "0"),
+        "expected restored tx_t count 0"
     );
 }
 
@@ -1970,6 +2005,13 @@ fn daemon_hardening_metrics_timeout_exclusive_lock_preauth_and_non_loopback() {
     let err = Daemon::start(non_loopback)
         .err()
         .expect("non-loopback PG listener without roles must be refused");
+    assert!(
+        matches!(
+            err.downcast_ref::<DaemonStartError>(),
+            Some(DaemonStartError::NonLoopbackPostgresWithoutRoles { .. })
+        ),
+        "unexpected error type: {err:#}"
+    );
     assert!(
         format!("{err:#}").contains("--roles"),
         "unexpected error: {err:#}"
@@ -2062,4 +2104,571 @@ fn daemon_hardening_metrics_timeout_exclusive_lock_preauth_and_non_loopback() {
     daemon.shutdown().unwrap();
     let restarted = Daemon::start(base_spec(&data_dir)).unwrap();
     restarted.shutdown().unwrap();
+}
+
+// =============================================================================
+// Wave-2 P1: Fail Closed on PG Listener in Replicated Mode (No Split-Brain)
+// =============================================================================
+
+#[test]
+fn replicated_mode_refuses_pg_listener_and_cli_peers_defaults_pg_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let free_port = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+
+    // (a) Library boundary: `Daemon::start` refuses `ClusterMode::Replicated` + `pg_listen: Some(_)`
+    // BEFORE creating DB files or binding sockets.
+    let repl_dir = dir.path().join("repl-with-pg");
+    let p1 = free_port();
+    let p2 = free_port();
+    let members = vec![
+        serve::Member {
+            node: 1,
+            addr: format!("127.0.0.1:{p1}"),
+        },
+        serve::Member {
+            node: 2,
+            addr: format!("127.0.0.1:{p2}"),
+        },
+    ];
+    let mut bad_spec = base_spec(&repl_dir);
+    bad_spec.pg_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    bad_spec.native_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, p1)));
+    bad_spec.local_owner = None;
+    bad_spec.metrics_listen = None;
+    bad_spec.cluster = ClusterMode::Replicated {
+        node_id: 1,
+        voters: vec![1, 2],
+        peers: members,
+        region: None,
+        durability: amphora_api::replication::Durability::Persisted,
+        quorum_guard: false,
+    };
+    let err = Daemon::start(bad_spec)
+        .err()
+        .expect("replicated mode with pg_listen enabled must fail closed");
+    assert_eq!(
+        err.downcast_ref::<DaemonStartError>(),
+        Some(&DaemonStartError::ReplicatedPostgresUnsupported),
+        "expected typed ReplicatedPostgresUnsupported error, got: {err:#}"
+    );
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("replicated") && msg.contains("postgres.db"),
+        "expected replicated PG refusal error, got: {msg}"
+    );
+    assert!(
+        !repl_dir.join("state.db").exists()
+            && !repl_dir.join("postgres.db").exists()
+            && !repl_dir.join("postgres.db-versioned").exists()
+            && !repl_dir.join("raft.log").exists(),
+        "boundary refusal must not create state/postgres/raft files"
+    );
+
+    // (b) CLI explicit `--peers` + `--pg <addr>` fails closed with exit status 2.
+    let cli_bad_dir = dir.path().join("cli-bad");
+    let bp1 = free_port();
+    let bp2 = free_port();
+    let bad_peers = format!("1@127.0.0.1:{bp1},2@127.0.0.1:{bp2}");
+    let bad_cli = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "start",
+            "--data",
+            cli_bad_dir.to_str().unwrap(),
+            "--peers",
+            &bad_peers,
+            "--node",
+            "1",
+            "--listen",
+            &format!("127.0.0.1:{bp1}"),
+            "--pg",
+            "127.0.0.1:0",
+            "--local",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_cli.status.code(),
+        Some(2),
+        "explicit --peers + --pg must fail closed; stdout={} stderr={}",
+        String::from_utf8_lossy(&bad_cli.stdout),
+        String::from_utf8_lossy(&bad_cli.stderr)
+    );
+    assert!(
+        !cli_bad_dir.join("postgres.db").exists()
+            && !cli_bad_dir.join("postgres.db-versioned").exists(),
+        "refused CLI start must not create postgres.db"
+    );
+
+    // (c) CLI `--peers` WITHOUT `--pg` defaults `pg_listen = None` and starts cleanly.
+    let cli_ok_dir = dir.path().join("cli-ok-default");
+    let ok_port = free_port();
+    let ok_peers = format!("1@127.0.0.1:{ok_port}");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "start",
+            "--data",
+            cli_ok_dir.to_str().unwrap(),
+            "--peers",
+            &ok_peers,
+            "--node",
+            "1",
+            "--listen",
+            &format!("127.0.0.1:{ok_port}"),
+            "--local",
+            "off",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut banner = String::new();
+    stderr.read_line(&mut banner).unwrap();
+    assert!(
+        banner.contains("amphora: serving") && banner.contains("native="),
+        "expected clean serving banner for --peers without --pg, got: {banner:?}"
+    );
+    assert!(
+        !banner.contains("pg="),
+        "CLI --peers without --pg must default pg_listen=None, got: {banner:?}"
+    );
+    assert!(
+        !cli_ok_dir.join("postgres.db").exists()
+            && !cli_ok_dir.join("postgres.db-versioned").exists(),
+        "replicated node without PG must not create postgres.db"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // (d) CLI `--peers` WITH explicit `--pg off` also starts cleanly without PG.
+    let cli_off_dir = dir.path().join("cli-ok-off");
+    let off_port = free_port();
+    let off_peers = format!("1@127.0.0.1:{off_port}");
+    let mut child_off = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "start",
+            "--data",
+            cli_off_dir.to_str().unwrap(),
+            "--peers",
+            &off_peers,
+            "--node",
+            "1",
+            "--listen",
+            &format!("127.0.0.1:{off_port}"),
+            "--pg",
+            "off",
+            "--local",
+            "off",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr_off = BufReader::new(child_off.stderr.take().unwrap());
+    let mut banner_off = String::new();
+    stderr_off.read_line(&mut banner_off).unwrap();
+    assert!(
+        banner_off.contains("amphora: serving")
+            && banner_off.contains("native=")
+            && !banner_off.contains("pg="),
+        "expected clean serving banner for --peers --pg off, got: {banner_off:?}"
+    );
+    let _ = child_off.kill();
+    let _ = child_off.wait();
+}
+
+// =============================================================================
+// Wave-2 P2: Crash-Consistent Checksummed Backup & Restore of Versioned `postgres.db`
+// =============================================================================
+
+fn copy_dir_iterative(src: &Path, dst: &Path) {
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((from, to)) = stack.pop() {
+        std::fs::create_dir_all(&to).unwrap();
+        for entry in std::fs::read_dir(&from).unwrap() {
+            let entry = entry.unwrap();
+            let src_path = entry.path();
+            let dst_path = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                stack.push((src_path, dst_path));
+            } else {
+                std::fs::copy(&src_path, &dst_path).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn versioned_pg_backup_and_restore_roundtrip_integrity_and_state_db_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("live-data");
+    let daemon = Daemon::start(base_spec(&data_dir)).unwrap();
+    let pg_addr = daemon.pg_addr().unwrap();
+    let native_addr = daemon.native_addr().unwrap();
+
+    // Populate real PG tables over PG wire (autocommit + explicit transaction + index).
+    let mut pg = PgClient::connect_plain(pg_addr);
+    pg.log_in();
+    let assert_pg_ok = |pg: &mut PgClient, sql: &str| {
+        let msgs = pg.query(sql);
+        assert!(
+            msgs.iter().all(|(tag, _)| *tag != b'E'),
+            "PG statement {sql:?} failed: {:?}",
+            msgs.iter()
+                .filter(|(t, _)| *t == b'E')
+                .map(|(_, b)| pg_error_fields(b))
+                .collect::<Vec<_>>()
+        );
+    };
+    assert_pg_ok(
+        &mut pg,
+        "CREATE TABLE orders (id bigint not null, customer text not null, amount bigint not null)",
+    );
+    assert_pg_ok(
+        &mut pg,
+        "CREATE TABLE notes (k int not null, body text not null)",
+    );
+    assert_pg_ok(
+        &mut pg,
+        "INSERT INTO orders (id, customer, amount) VALUES (42, 'alice', 9900)",
+    );
+    assert_pg_ok(&mut pg, "BEGIN");
+    assert_pg_ok(
+        &mut pg,
+        "INSERT INTO orders (id, customer, amount) VALUES (43, 'bob', 1200)",
+    );
+    assert_pg_ok(
+        &mut pg,
+        "INSERT INTO notes (k, body) VALUES (7, 'pg-backup-sentinel')",
+    );
+    assert_pg_ok(&mut pg, "COMMIT");
+    let (_, pre_rows) = pg.query_rows("SELECT id, customer, amount FROM orders ORDER BY id");
+    assert_eq!(
+        pre_rows,
+        vec![
+            vec![Some("42".into()), Some("alice".into()), Some("9900".into())],
+            vec![Some("43".into()), Some("bob".into()), Some("1200".into())],
+        ]
+    );
+    pg.close();
+
+    // Populate a native table in `state.db` too.
+    let keys = Keys::plain(secret_bytes());
+    let mut native =
+        SqlClient::connect(&native_addr.to_string(), &keys, Duration::from_secs(10)).unwrap();
+    native
+        .write(vec![
+            st("CREATE TABLE native_only (id INTEGER PRIMARY KEY)", vec![]),
+            st("INSERT INTO native_only VALUES (99)", vec![]),
+        ])
+        .unwrap();
+    drop(native);
+
+    let pg_db_path = data_dir.join("postgres.db");
+    let state_db_path = data_dir.join("state.db");
+
+    // 1. Live backup while daemon holds `postgres.db` must fail closed (respect exclusive lock)
+    // and never emit a valid manifest.json.
+    let live_archive = dir.path().join("live-locked-archive");
+    let live_bk = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "backup",
+            pg_db_path.to_str().unwrap(),
+            live_archive.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(
+        live_bk.status.code(),
+        Some(0),
+        "backing up a live daemon-locked postgres.db must fail closed"
+    );
+    assert!(
+        !live_archive.join("manifest.json").exists(),
+        "failed backup must not write manifest.json"
+    );
+
+    daemon.shutdown().unwrap();
+
+    // 2. Backing up `state.db` beside sibling `postgres.db-versioned` emits a clear notice.
+    let state_archive = dir.path().join("state-archive");
+    let state_bk = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "backup",
+            state_db_path.to_str().unwrap(),
+            state_archive.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        state_bk.status.code(),
+        Some(0),
+        "state.db backup stderr: {}",
+        String::from_utf8_lossy(&state_bk.stderr)
+    );
+    let state_stdout = String::from_utf8(state_bk.stdout).unwrap();
+    assert!(
+        state_stdout.contains("backup complete:") && state_stdout.contains("postgres.db"),
+        "backing up state.db beside postgres.db-versioned must warn operator: {state_stdout:?}"
+    );
+
+    // 3. Backing up `postgres.db` produces an atomic checksummed `versioned-pg` archive.
+    let pg_archive = dir.path().join("pg-archive");
+    let pg_bk = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "backup",
+            pg_db_path.to_str().unwrap(),
+            pg_archive.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pg_bk.status.code(),
+        Some(0),
+        "postgres.db backup stderr: {}",
+        String::from_utf8_lossy(&pg_bk.stderr)
+    );
+    let pg_bk_out = String::from_utf8(pg_bk.stdout).unwrap();
+    assert!(
+        pg_bk_out.contains("versioned-pg"),
+        "expected versioned-pg summary, got: {pg_bk_out:?}"
+    );
+    let manifest_text = std::fs::read_to_string(pg_archive.join("manifest.json")).unwrap();
+    assert!(
+        manifest_text.contains("\"kind\": \"versioned-pg\"")
+            && manifest_text.contains("\"sha256\""),
+        "unexpected manifest: {manifest_text}"
+    );
+
+    // Re-running backup onto an already-finalized archive refuses without clobbering it.
+    let dup_bk = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "backup",
+            pg_db_path.to_str().unwrap(),
+            pg_archive.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(dup_bk.status.code(), Some(0));
+
+    // 4. Restore `pg-archive` to a fresh data dir and verify EVERY table/row via CLI AND live Daemon!
+    let restored_dir = dir.path().join("restored-data");
+    let restored_pg = restored_dir.join("postgres.db");
+    let pg_rst = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            pg_archive.to_str().unwrap(),
+            restored_pg.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pg_rst.status.code(),
+        Some(0),
+        "postgres.db restore stderr: {}",
+        String::from_utf8_lossy(&pg_rst.stderr)
+    );
+
+    let sql_orders = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "sql",
+            "--dialect",
+            "postgres",
+            restored_pg.to_str().unwrap(),
+            "SELECT id, customer, amount FROM orders ORDER BY id",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sql_orders.status.code(),
+        Some(0),
+        "restored sql stderr: {}",
+        String::from_utf8_lossy(&sql_orders.stderr)
+    );
+    let orders_out = String::from_utf8(sql_orders.stdout).unwrap();
+    assert!(
+        orders_out.contains("42\talice\t9900") && orders_out.contains("43\tbob\t1200"),
+        "restored orders mismatch: {orders_out:?}"
+    );
+
+    // Boot a live Daemon on the restored directory and verify PG wire reads + new writes work!
+    let restored_daemon = Daemon::start(base_spec(&restored_dir)).unwrap();
+    let mut rpg = PgClient::connect_plain(restored_daemon.pg_addr().unwrap());
+    rpg.log_in();
+    let (_, live_orders) = rpg.query_rows("SELECT id, customer, amount FROM orders ORDER BY id");
+    assert_eq!(
+        live_orders,
+        vec![
+            vec![Some("42".into()), Some("alice".into()), Some("9900".into())],
+            vec![Some("43".into()), Some("bob".into()), Some("1200".into())],
+        ]
+    );
+    let (_, live_notes) = rpg.query_rows("SELECT k, body FROM notes ORDER BY k");
+    assert_eq!(
+        live_notes,
+        vec![vec![Some("7".into()), Some("pg-backup-sentinel".into())]]
+    );
+    let _ = rpg.query("INSERT INTO orders (id, customer, amount) VALUES (44, 'carol', 500)");
+    let (_, after_insert) = rpg.query_rows("SELECT count(*) FROM orders");
+    assert_eq!(after_insert, vec![vec![Some("3".into())]]);
+    rpg.close();
+    restored_daemon.shutdown().unwrap();
+
+    // 5. Restore refuses existing destination OR non-empty existing `<dest>-versioned`.
+    let existing_rst = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            pg_archive.to_str().unwrap(),
+            restored_pg.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(existing_rst.status.code(), Some(0));
+
+    let nonempty_dir = dir.path().join("nonempty-dest");
+    let nonempty_dest = nonempty_dir.join("postgres.db");
+    let nonempty_ver = nonempty_dir.join("postgres.db-versioned");
+    std::fs::create_dir_all(&nonempty_ver).unwrap();
+    std::fs::write(nonempty_ver.join("stray"), b"occupied").unwrap();
+    let nonempty_rst = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            pg_archive.to_str().unwrap(),
+            nonempty_dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(nonempty_rst.status.code(), Some(0));
+    assert!(!nonempty_dest.exists());
+
+    // 6. Corrupt archive refusal: bit-flip in `pg-files/versioned/data`, missing file, bad manifest,
+    // incomplete archive (no manifest), and path-traversal manifest all fail closed with dest untouched!
+    let corrupt_archive = dir.path().join("corrupt-data-archive");
+    copy_dir_iterative(&pg_archive, &corrupt_archive);
+    let corrupt_data = corrupt_archive.join("pg-files/versioned/data");
+    let mut bytes = std::fs::read(&corrupt_data).unwrap();
+    assert!(!bytes.is_empty());
+    bytes[0] ^= 0xff;
+    std::fs::write(&corrupt_data, &bytes).unwrap();
+    let corrupt_dest = dir.path().join("corrupt-out/postgres.db");
+    let corrupt_rst = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            corrupt_archive.to_str().unwrap(),
+            corrupt_dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(corrupt_rst.status.code(), Some(0));
+    assert!(
+        !corrupt_dest.exists()
+            && !dir
+                .path()
+                .join("corrupt-out/postgres.db-versioned")
+                .exists(),
+        "corrupt restore must not leave destination files behind"
+    );
+
+    let missing_archive = dir.path().join("missing-file-archive");
+    copy_dir_iterative(&pg_archive, &missing_archive);
+    std::fs::remove_file(missing_archive.join("pg-files/versioned/journal")).unwrap();
+    let missing_dest = dir.path().join("missing-out/postgres.db");
+    let missing_rst = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            missing_archive.to_str().unwrap(),
+            missing_dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(missing_rst.status.code(), Some(0));
+    assert!(!missing_dest.exists());
+
+    let partial_archive = dir.path().join("partial-no-manifest");
+    copy_dir_iterative(&pg_archive, &partial_archive);
+    std::fs::remove_file(partial_archive.join("manifest.json")).unwrap();
+    let partial_dest = dir.path().join("partial-out/postgres.db");
+    let partial_rst = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            partial_archive.to_str().unwrap(),
+            partial_dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(partial_rst.status.code(), Some(0));
+    assert!(!partial_dest.exists());
+
+    let trav_archive = dir.path().join("traversal-archive");
+    copy_dir_iterative(&pg_archive, &trav_archive);
+    let bad_manifest = manifest_text.replace("\"name\": \"data\"", "\"name\": \"../escape\"");
+    std::fs::write(trav_archive.join("manifest.json"), bad_manifest).unwrap();
+    let trav_dest = dir.path().join("trav-out/postgres.db");
+    let trav_rst = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            trav_archive.to_str().unwrap(),
+            trav_dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(trav_rst.status.code(), Some(0));
+    assert!(!trav_dest.exists());
+
+    let wrong_sec_dest = dir.path().join("wrong-sec/postgres.db");
+    let wrong_sec_rst = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            pg_archive.to_str().unwrap(),
+            wrong_sec_dest.to_str().unwrap(),
+            "--at-second",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(wrong_sec_rst.status.code(), Some(0));
+    assert!(!wrong_sec_dest.exists());
+
+    // 7. Crash-rerun idempotency: leftover `.stage-*` / `.manifest-*.tmp` without `manifest.json`
+    // is cleaned and replaced cleanly by a fresh backup run.
+    let rerun_archive = dir.path().join("rerun-after-crash");
+    std::fs::create_dir_all(rerun_archive.join(".stage-deadbeef")).unwrap();
+    std::fs::write(rerun_archive.join(".stage-deadbeef/partial"), b"junk").unwrap();
+    std::fs::write(rerun_archive.join(".manifest-deadbeef.tmp"), b"{broken").unwrap();
+    let rerun_bk = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "backup",
+            pg_db_path.to_str().unwrap(),
+            rerun_archive.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rerun_bk.status.code(),
+        Some(0),
+        "rerun backup stderr: {}",
+        String::from_utf8_lossy(&rerun_bk.stderr)
+    );
+    let rerun_dest = dir.path().join("rerun-restored/postgres.db");
+    let rerun_rst = Command::new(env!("CARGO_BIN_EXE_amphora"))
+        .args([
+            "restore",
+            rerun_archive.to_str().unwrap(),
+            rerun_dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rerun_rst.status.code(),
+        Some(0),
+        "rerun restore stderr: {}",
+        String::from_utf8_lossy(&rerun_rst.stderr)
+    );
 }

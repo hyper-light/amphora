@@ -6,12 +6,17 @@
 //! `AF_UNIX` local owner handoff (`hyper_rt::local`), and lock-free `/metrics` + `/healthz` +
 //! `/readyz` on one shared `hyper-rt` multi-shard runtime and shared process memory budget.
 //!
-//! Dialect isolation (`s0_3_2_a_second_dialect_on_an_open_database_is_refused`):
-//! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs PostgreSQL 19
-//!   wire sessions through the real [`crate::postgres::execute::Executor`] + [`Committer`] +
-//!   [`Coalescer`] stack (the exact same code path as `amphora postgres`).
+//! Storage & dialect separation (`s0_3_2_a_second_dialect_on_an_open_database_is_refused`):
 //! - `<data_dir>/state.db` (`SqliteDialect`) backs native `Q`/`C`, `AF_UNIX` local owner handoff,
-//!   Records, embedded `Database::open`, and Raft replication.
+//!   Records, embedded `Database::open`, and Raft replication (`ClusterMode::Replicated`).
+//! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs single-node
+//!   PostgreSQL 19 wire sessions through the real [`crate::postgres::execute::Executor`] +
+//!   [`Committer`] + [`Coalescer`] stack (the exact same code path as `amphora postgres`), and is
+//!   backed up and restored atomically via `amphora backup` / `amphora restore`.
+//! - Because `<data_dir>/postgres.db` is node-local and not yet Raft-replicated, [`Daemon::start`]
+//!   fails closed with [`DaemonStartError::ReplicatedPostgresUnsupported`] whenever `pg_listen` is
+//!   enabled under [`ClusterMode::Replicated`] (CLI `amphora start --peers ...` defaults `--pg` to
+//!   `off` until Raft-replicated PostgreSQL storage lands).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -23,7 +28,7 @@ use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
@@ -87,6 +92,28 @@ const PROBE_BUDGET: Duration = Duration::from_millis(40);
 
 /// RFC 8446 §5.1 maximum TLS plaintext record payload (16 KiB).
 const TLS_RECORD_CHUNK: usize = 16_384;
+
+/// Startup database open/recovery hang guard matching `crate::transport::HANG` (20x the slowest
+/// measured 5,856 ms open/run across 200 runs at host loads 19–39 on `adacachy`, 2026-10-31).
+/// Keeps `Database::open` from timing out spuriously when parallel builds saturate APFS
+/// `F_FULLFSYNC` without slowing down normal startup or loosening per-request `spec.deadline`.
+const STARTUP_OPEN_BUDGET: Duration = Duration::from_secs(120);
+
+/// Typed startup configuration refusal returned by [`Daemon::start`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DaemonStartError {
+    /// PostgreSQL wire listener requested in [`ClusterMode::Replicated`], where
+    /// `<data>/postgres.db` is node-local and not yet Raft-replicated.
+    #[error(
+        "PostgreSQL wire listener is not supported in replicated mode: <data>/postgres.db is node-local and not yet Raft-replicated; omit --pg (or pass --pg off / pg_listen: None) when running with --peers"
+    )]
+    ReplicatedPostgresUnsupported,
+    /// Non-loopback PostgreSQL listener requested without explicit `--roles` credentials.
+    #[error(
+        "refusing to bind PostgreSQL listener on non-loopback address {addr} without --roles credentials"
+    )]
+    NonLoopbackPostgresWithoutRoles { addr: SocketAddr },
+}
 
 /// Default PG role name for zero-config loopback `amphora start`.
 pub const DEFAULT_PG_USER: &str = "amphora";
@@ -1113,7 +1140,6 @@ struct DaemonContext {
     deadline: Duration,
     mock_nonce: [u8; 32],
     time_zone: String,
-    cut: AtomicBool,
 }
 
 impl DaemonContext {
@@ -1674,9 +1700,6 @@ async fn run_peer_records_loop(
         let Some(bytes) = read_u32_frame(stream, wire_max).await? else {
             return Ok(());
         };
-        if ctx.cut.load(Ordering::Relaxed) {
-            continue;
-        }
         let replica_clone = replica.clone();
         let deadline = ctx.deadline;
         let Ok(rx) = ctx.pool.run_async(move || {
@@ -1901,20 +1924,22 @@ pub struct Daemon {
 impl Daemon {
     /// Starts all enabled protocol listeners over one shared `hyper-rt` multi-shard runtime.
     pub fn start(spec: ServerSpec) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(&spec.data_dir)
-            .with_context(|| format!("creating data directory {}", spec.data_dir.display()))?;
-        let daemon_lock = DaemonLock::acquire(&spec.data_dir)?;
+        if matches!(spec.cluster, ClusterMode::Replicated { .. }) && spec.pg_listen.is_some() {
+            return Err(DaemonStartError::ReplicatedPostgresUnsupported.into());
+        }
         if let Some(pg_addr) = spec.pg_listen
             && !pg_addr.ip().is_loopback()
             && spec.pg_roles.is_none()
         {
-            bail!(
-                "refusing to bind PostgreSQL listener on non-loopback address {pg_addr} without --roles credentials"
-            );
+            return Err(DaemonStartError::NonLoopbackPostgresWithoutRoles { addr: pg_addr }.into());
         }
 
+        std::fs::create_dir_all(&spec.data_dir)
+            .with_context(|| format!("creating data directory {}", spec.data_dir.display()))?;
+        let daemon_lock = DaemonLock::acquire(&spec.data_dir)?;
+
         let until = Instant::now()
-            .checked_add(spec.deadline.max(Duration::from_secs(10)))
+            .checked_add(spec.deadline.max(STARTUP_OPEN_BUDGET))
             .unwrap_or_else(Instant::now);
         let state_db = spec.data_dir.join("state.db");
         let raft_log = spec.data_dir.join("raft.log");
@@ -2110,7 +2135,6 @@ impl Daemon {
             deadline: spec.deadline,
             mock_nonce,
             time_zone: std::env::var("TZ").unwrap_or_else(|_| "UTC".to_owned()),
-            cut: AtomicBool::new(false),
         });
 
         let conn_budget_cap = u64::try_from(
@@ -2304,9 +2328,6 @@ impl Daemon {
                         };
                         let peer_limit = per_peer_bound(learned, route_count);
                         for record in out {
-                            if relay_ctx.cut.load(Ordering::Relaxed) {
-                                continue;
-                            }
                             if let Some(q) = routes.get(&(record.to, record.route))
                                 && !q.try_push(record.bytes, peer_limit)
                             {
@@ -2738,7 +2759,13 @@ fn parse_peers(spec: &str) -> anyhow::Result<Vec<Member>> {
 fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String> {
     let data_dir = PathBuf::from(flag_value(rest, "--data")?.unwrap_or("./amphora-data"));
     let mut spec = ServerSpec::local(data_dir.clone());
-    spec.pg_listen = parse_opt_addr(flag_value(rest, "--pg")?, spec.pg_listen)?;
+    let peers_flag = flag_value(rest, "--peers")?;
+    let default_pg = if peers_flag.is_some() {
+        None
+    } else {
+        spec.pg_listen
+    };
+    spec.pg_listen = parse_opt_addr(flag_value(rest, "--pg")?, default_pg)?;
     spec.native_listen = parse_opt_addr(flag_value(rest, "--listen")?, spec.native_listen)?;
     spec.metrics_listen = parse_opt_addr(flag_value(rest, "--metrics")?, None)?;
     if let Some(local) = flag_value(rest, "--local")? {
@@ -2750,7 +2777,7 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
             })
         };
     }
-    if let Some(peers_str) = flag_value(rest, "--peers")? {
+    if let Some(peers_str) = peers_flag {
         let peers = parse_peers(peers_str)?;
         let node_id: u64 = flag_value(rest, "--node")?
             .map(str::parse)
@@ -3412,19 +3439,1065 @@ fn cli_bench(rest: &[String]) -> anyhow::Result<String> {
 }
 
 #[cfg(feature = "cli")]
+mod pg_backup {
+    use std::collections::BTreeSet;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use amphora_engine::storage::versioned::page::PAGE_SIZE;
+    use amphora_engine::{CheckpointMode, ConnectOpts, PlatformIO, PostgresDialect};
+    use anyhow::{Context as _, anyhow, bail, ensure};
+    use sha2::{Digest as _, Sha256};
+
+    use crate::memory::StorageMemory;
+
+    pub(super) const MANIFEST_FILE: &str = "manifest.json";
+    const FILES_DIR: &str = "pg-files";
+    const VERSIONED_SUBDIR: &str = "versioned";
+    const MAIN_DB_NAME: &str = "main.db";
+    const WAL_DB_NAME: &str = "main.db-wal";
+    const FORMAT_VERSION: u64 = 1;
+    const KIND: &str = "versioned-pg";
+    /// FIPS 180-4 SHA-256 produces 32 bytes = 64 lowercase hexadecimal characters.
+    const SHA256_HEX_LEN: usize = 64;
+    /// 128-bit staging nonce (16 bytes) matching UUID v4 collision resistance for temp paths.
+    const NONCE_BYTES: usize = 16;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Role {
+        Main,
+        Wal,
+        Versioned,
+    }
+
+    impl Role {
+        const fn as_str(self) -> &'static str {
+            match self {
+                Self::Main => "main",
+                Self::Wal => "wal",
+                Self::Versioned => "versioned",
+            }
+        }
+
+        fn parse(raw: &str) -> anyhow::Result<Self> {
+            match raw {
+                "main" => Ok(Self::Main),
+                "wal" => Ok(Self::Wal),
+                "versioned" => Ok(Self::Versioned),
+                other => bail!("unsupported backup entry role {other:?}"),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Entry {
+        role: Role,
+        name: String,
+        bytes: u64,
+        sha256: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Manifest {
+        format: u64,
+        created_second: u64,
+        files: Vec<Entry>,
+    }
+
+    pub(super) fn parent_dir(path: &Path) -> &Path {
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        }
+    }
+
+    fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            File::open(dir)
+                .and_then(|d| d.sync_all())
+                .with_context(|| format!("syncing directory {}", dir.display()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(())
+        }
+    }
+
+    fn encode_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+        for &b in bytes {
+            let hi = HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
+            let lo = HEX.get(usize::from(b & 0x0f)).copied().unwrap_or(b'0');
+            out.push(char::from(hi));
+            out.push(char::from(lo));
+        }
+        out
+    }
+
+    fn random_hex_nonce() -> anyhow::Result<String> {
+        let mut raw = [0u8; NONCE_BYTES];
+        getrandom::fill(&mut raw).map_err(|e| anyhow!("generating backup staging nonce: {e}"))?;
+        Ok(encode_hex(&raw))
+    }
+
+    fn is_valid_versioned_file_name(name: &str) -> bool {
+        if matches!(name, "data" | "journal" | "journal-next") {
+            return true;
+        }
+        let Some(rest) = name.strip_prefix("redo-") else {
+            return false;
+        };
+        let Some((lane, turn)) = rest.split_once('-') else {
+            return false;
+        };
+        !lane.is_empty()
+            && lane.bytes().all(|b| b.is_ascii_digit())
+            && lane.parse::<u32>().is_ok()
+            && matches!(turn, "0" | "1")
+    }
+
+    fn is_valid_sha256_hex(hex: &str) -> bool {
+        hex.len() == SHA256_HEX_LEN
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    }
+
+    fn validate_entry_name(role: Role, name: &str) -> anyhow::Result<()> {
+        let valid = match role {
+            Role::Main => name == MAIN_DB_NAME,
+            Role::Wal => name == WAL_DB_NAME,
+            Role::Versioned => is_valid_versioned_file_name(name),
+        };
+        ensure!(
+            valid,
+            "invalid backup manifest file name {name:?} for role {:?}",
+            role.as_str()
+        );
+        Ok(())
+    }
+
+    impl Manifest {
+        fn validate(&self) -> anyhow::Result<()> {
+            ensure!(
+                self.format == FORMAT_VERSION,
+                "unsupported versioned-pg backup format version {}",
+                self.format
+            );
+            let mut seen = BTreeSet::new();
+            let mut main_count: usize = 0;
+            let mut wal_count: usize = 0;
+            let mut has_data = false;
+            let mut has_journal = false;
+            let mut has_journal_next = false;
+            for entry in &self.files {
+                validate_entry_name(entry.role, &entry.name)?;
+                ensure!(
+                    is_valid_sha256_hex(&entry.sha256),
+                    "invalid SHA-256 digest for backup entry {}",
+                    entry.name
+                );
+                ensure!(
+                    seen.insert((entry.role, entry.name.clone())),
+                    "duplicate backup manifest entry ({}, {})",
+                    entry.role.as_str(),
+                    entry.name
+                );
+                match entry.role {
+                    Role::Main => {
+                        main_count = main_count.saturating_add(1);
+                    }
+                    Role::Wal => {
+                        wal_count = wal_count.saturating_add(1);
+                    }
+                    Role::Versioned => match entry.name.as_str() {
+                        "data" => has_data = true,
+                        "journal" => has_journal = true,
+                        "journal-next" => has_journal_next = true,
+                        _ => {}
+                    },
+                }
+            }
+            ensure!(
+                main_count == 1,
+                "versioned-pg backup manifest must list exactly one main database file"
+            );
+            ensure!(
+                wal_count <= 1,
+                "versioned-pg backup manifest must list at most one WAL file"
+            );
+            ensure!(
+                has_data && has_journal && has_journal_next,
+                "versioned-pg backup manifest is missing required versioned storage files (data, journal, journal-next)"
+            );
+            Ok(())
+        }
+
+        fn to_json(&self) -> anyhow::Result<String> {
+            self.validate()?;
+            use std::fmt::Write as _;
+            let mut out = String::new();
+            let _ = writeln!(out, "{{");
+            let _ = writeln!(out, "  \"format\": {},", self.format);
+            let _ = writeln!(out, "  \"kind\": \"{KIND}\",");
+            let _ = writeln!(out, "  \"created_second\": {},", self.created_second);
+            let _ = writeln!(out, "  \"files\": [");
+            let last = self.files.len().saturating_sub(1);
+            for (idx, entry) in self.files.iter().enumerate() {
+                let comma = if idx < last { "," } else { "" };
+                let _ = writeln!(
+                    out,
+                    "    {{\"role\": \"{}\", \"name\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}}{comma}",
+                    entry.role.as_str(),
+                    entry.name,
+                    entry.bytes,
+                    entry.sha256
+                );
+            }
+            let _ = writeln!(out, "  ]");
+            let _ = writeln!(out, "}}");
+            Ok(out)
+        }
+
+        fn from_json(text: &str) -> anyhow::Result<Self> {
+            let mut cur = JsonCursor {
+                bytes: text.as_bytes(),
+                pos: 0,
+            };
+            cur.skip_ws();
+            cur.expect_byte(b'{')?;
+            let mut format: Option<u64> = None;
+            let mut kind: Option<String> = None;
+            let mut created_second: Option<u64> = None;
+            let mut files: Option<Vec<Entry>> = None;
+
+            cur.skip_ws();
+            if cur.peek() != Some(b'}') {
+                loop {
+                    cur.skip_ws();
+                    let key = cur.parse_plain_string()?;
+                    cur.skip_ws();
+                    cur.expect_byte(b':')?;
+                    cur.skip_ws();
+                    match key.as_str() {
+                        "format" => {
+                            ensure!(format.is_none(), "duplicate \"format\" field in manifest");
+                            format = Some(cur.parse_u64()?);
+                        }
+                        "kind" => {
+                            ensure!(kind.is_none(), "duplicate \"kind\" field in manifest");
+                            kind = Some(cur.parse_plain_string()?);
+                        }
+                        "created_second" => {
+                            ensure!(
+                                created_second.is_none(),
+                                "duplicate \"created_second\" field in manifest"
+                            );
+                            created_second = Some(cur.parse_u64()?);
+                        }
+                        "files" => {
+                            ensure!(files.is_none(), "duplicate \"files\" field in manifest");
+                            files = Some(cur.parse_entries()?);
+                        }
+                        other => bail!("unknown field {other:?} in backup manifest"),
+                    }
+                    cur.skip_ws();
+                    match cur.peek() {
+                        Some(b',') => {
+                            cur.advance(1)?;
+                        }
+                        Some(b'}') => break,
+                        _ => bail!("expected ',' or '}}' in backup manifest"),
+                    }
+                }
+            }
+            cur.expect_byte(b'}')?;
+            cur.skip_ws();
+            ensure!(
+                cur.pos == cur.bytes.len(),
+                "unexpected trailing bytes in backup manifest"
+            );
+
+            let kind = kind.ok_or_else(|| anyhow!("backup manifest missing \"kind\""))?;
+            ensure!(
+                kind == KIND,
+                "unsupported backup manifest kind {kind:?} (expected {KIND:?})"
+            );
+            let manifest = Self {
+                format: format.ok_or_else(|| anyhow!("backup manifest missing \"format\""))?,
+                created_second: created_second
+                    .ok_or_else(|| anyhow!("backup manifest missing \"created_second\""))?,
+                files: files.ok_or_else(|| anyhow!("backup manifest missing \"files\""))?,
+            };
+            manifest.validate()?;
+            Ok(manifest)
+        }
+    }
+
+    struct JsonCursor<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl JsonCursor<'_> {
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn advance(&mut self, n: usize) -> anyhow::Result<()> {
+            let next = self
+                .pos
+                .checked_add(n)
+                .ok_or_else(|| anyhow!("manifest parser offset overflow"))?;
+            ensure!(
+                next <= self.bytes.len(),
+                "unexpected end of backup manifest"
+            );
+            self.pos = next;
+            Ok(())
+        }
+
+        fn skip_ws(&mut self) {
+            while let Some(b) = self.peek() {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos = self.pos.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn expect_byte(&mut self, expected: u8) -> anyhow::Result<()> {
+            match self.peek() {
+                Some(b) if b == expected => self.advance(1),
+                Some(other) => bail!(
+                    "expected {:?} in backup manifest, found {:?}",
+                    char::from(expected),
+                    char::from(other)
+                ),
+                None => bail!("unexpected end of backup manifest"),
+            }
+        }
+
+        fn parse_plain_string(&mut self) -> anyhow::Result<String> {
+            self.expect_byte(b'"')?;
+            let start = self.pos;
+            while let Some(b) = self.peek() {
+                if b == b'"' {
+                    let slice = self
+                        .bytes
+                        .get(start..self.pos)
+                        .ok_or_else(|| anyhow!("invalid manifest string slice"))?;
+                    let text = std::str::from_utf8(slice)
+                        .context("manifest string is not valid UTF-8")?
+                        .to_owned();
+                    self.advance(1)?;
+                    return Ok(text);
+                }
+                ensure!(
+                    b >= 0x20 && b != b'\\' && b.is_ascii(),
+                    "unsupported character in backup manifest string"
+                );
+                self.advance(1)?;
+            }
+            bail!("unterminated string in backup manifest")
+        }
+
+        fn parse_u64(&mut self) -> anyhow::Result<u64> {
+            let first = self
+                .peek()
+                .ok_or_else(|| anyhow!("expected integer in backup manifest"))?;
+            ensure!(
+                first.is_ascii_digit(),
+                "expected unsigned integer in backup manifest"
+            );
+            if first == b'0' {
+                self.advance(1)?;
+                if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    bail!("invalid leading zero in backup manifest integer");
+                }
+                return Ok(0);
+            }
+            let mut val: u64 = 0;
+            while let Some(b) = self.peek() {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                let digit = u64::from(b.saturating_sub(b'0'));
+                val = val
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(digit))
+                    .ok_or_else(|| anyhow!("integer overflow in backup manifest"))?;
+                self.advance(1)?;
+            }
+            Ok(val)
+        }
+
+        fn parse_entries(&mut self) -> anyhow::Result<Vec<Entry>> {
+            self.expect_byte(b'[')?;
+            let mut entries = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.advance(1)?;
+                return Ok(entries);
+            }
+            loop {
+                self.skip_ws();
+                entries.push(self.parse_entry()?);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.advance(1)?,
+                    Some(b']') => {
+                        self.advance(1)?;
+                        return Ok(entries);
+                    }
+                    _ => bail!("expected ',' or ']' in backup manifest files array"),
+                }
+            }
+        }
+
+        fn parse_entry(&mut self) -> anyhow::Result<Entry> {
+            self.expect_byte(b'{')?;
+            let mut role: Option<Role> = None;
+            let mut name: Option<String> = None;
+            let mut bytes: Option<u64> = None;
+            let mut sha256: Option<String> = None;
+            self.skip_ws();
+            if self.peek() != Some(b'}') {
+                loop {
+                    self.skip_ws();
+                    let key = self.parse_plain_string()?;
+                    self.skip_ws();
+                    self.expect_byte(b':')?;
+                    self.skip_ws();
+                    match key.as_str() {
+                        "role" => {
+                            ensure!(role.is_none(), "duplicate \"role\" in manifest entry");
+                            role = Some(Role::parse(&self.parse_plain_string()?)?);
+                        }
+                        "name" => {
+                            ensure!(name.is_none(), "duplicate \"name\" in manifest entry");
+                            name = Some(self.parse_plain_string()?);
+                        }
+                        "bytes" => {
+                            ensure!(bytes.is_none(), "duplicate \"bytes\" in manifest entry");
+                            bytes = Some(self.parse_u64()?);
+                        }
+                        "sha256" => {
+                            ensure!(sha256.is_none(), "duplicate \"sha256\" in manifest entry");
+                            sha256 = Some(self.parse_plain_string()?);
+                        }
+                        other => bail!("unknown field {other:?} in manifest file entry"),
+                    }
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.advance(1)?,
+                        Some(b'}') => break,
+                        _ => bail!("expected ',' or '}}' in manifest file entry"),
+                    }
+                }
+            }
+            self.expect_byte(b'}')?;
+            Ok(Entry {
+                role: role.ok_or_else(|| anyhow!("manifest entry missing \"role\""))?,
+                name: name.ok_or_else(|| anyhow!("manifest entry missing \"name\""))?,
+                bytes: bytes.ok_or_else(|| anyhow!("manifest entry missing \"bytes\""))?,
+                sha256: sha256.ok_or_else(|| anyhow!("manifest entry missing \"sha256\""))?,
+            })
+        }
+    }
+
+    fn copy_and_hash_reader(
+        reader: &mut impl Read,
+        dst_path: &Path,
+    ) -> anyhow::Result<(u64, String)> {
+        let mut dst = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst_path)
+            .with_context(|| format!("creating {}", dst_path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; PAGE_SIZE];
+        let mut total: u64 = 0;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .with_context(|| format!("reading source stream for {}", dst_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            let chunk = buf
+                .get(..n)
+                .ok_or_else(|| anyhow!("short buffer slice while hashing backup stream"))?;
+            hasher.update(chunk);
+            dst.write_all(chunk)
+                .with_context(|| format!("writing {}", dst_path.display()))?;
+            let n_u64 = u64::try_from(n)?;
+            total = total
+                .checked_add(n_u64)
+                .ok_or_else(|| anyhow!("backup file size overflow"))?;
+        }
+        dst.sync_all()
+            .with_context(|| format!("syncing {}", dst_path.display()))?;
+        let digest = encode_hex(&hasher.finalize());
+        Ok((total, digest))
+    }
+
+    fn copy_and_hash_regular_file(
+        src_path: &Path,
+        dst_path: &Path,
+    ) -> anyhow::Result<(u64, String)> {
+        let meta = fs::symlink_metadata(src_path)
+            .with_context(|| format!("stat {}", src_path.display()))?;
+        ensure!(
+            meta.file_type().is_file(),
+            "refusing non-regular file {}",
+            src_path.display()
+        );
+        let mut src =
+            File::open(src_path).with_context(|| format!("opening {}", src_path.display()))?;
+        copy_and_hash_reader(&mut src, dst_path)
+    }
+
+    fn lock_db_file_exclusive(file: &File, path: &Path) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            rustix::fs::fcntl_lock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                .map_err(|err| {
+                    if err == rustix::io::Errno::AGAIN || err == rustix::io::Errno::ACCESS {
+                        anyhow!(
+                            "database {} is locked by another process; stop the owner before backing up",
+                            path.display()
+                        )
+                    } else {
+                        anyhow!("locking {}: {err}", path.display())
+                    }
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            match file.try_lock() {
+                Ok(()) => Ok(()),
+                Err(fs::TryLockError::WouldBlock) => bail!(
+                    "database {} is locked by another process; stop the owner before backing up",
+                    path.display()
+                ),
+                Err(fs::TryLockError::Error(err)) => {
+                    Err(err).with_context(|| format!("locking {}", path.display()))
+                }
+            }
+        }
+    }
+
+    fn open_and_checkpoint_pg(db_path: &Path) -> anyhow::Result<()> {
+        let path_str = db_path
+            .to_str()
+            .ok_or_else(|| anyhow!("non-UTF-8 postgres database path {}", db_path.display()))?;
+        let budget = crate::memory::process();
+        let io = Arc::new(
+            PlatformIO::new().map_err(|e| anyhow!("initializing platform I/O for backup: {e}"))?,
+        );
+        let engine =
+            amphora_engine::Database::open_file(io, path_str, Arc::new(PostgresDialect::new()))
+                .with_context(|| format!("opening postgres database {}", db_path.display()))?;
+        let conn = engine
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(Arc::new(StorageMemory(budget))),
+            )
+            .with_context(|| format!("recovering versioned storage for {}", db_path.display()))?;
+        conn.checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .with_context(|| format!("checkpointing {}", db_path.display()))?;
+        conn.close()
+            .with_context(|| format!("closing {}", db_path.display()))?;
+        drop(conn);
+        drop(engine);
+        Ok(())
+    }
+
+    fn is_pg_staging_entry(name: &str) -> bool {
+        name == FILES_DIR
+            || name.starts_with(".stage-")
+            || (name.starts_with(".manifest-") && name.ends_with(".tmp"))
+    }
+
+    pub(super) fn looks_like_incomplete_archive(archive_path: &Path) -> anyhow::Result<bool> {
+        if !archive_path.is_dir() {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(archive_path)
+            .with_context(|| format!("reading archive directory {}", archive_path.display()))?
+        {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(is_pg_staging_entry) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn prepare_archive_dir(archive_path: &Path) -> anyhow::Result<()> {
+        if archive_path.exists() {
+            ensure!(
+                archive_path.is_dir(),
+                "backup archive {} exists and is not a directory",
+                archive_path.display()
+            );
+            ensure!(
+                !archive_path.join(MANIFEST_FILE).exists(),
+                "backup archive {} already contains a completed snapshot",
+                archive_path.display()
+            );
+            let mut stale = Vec::new();
+            for entry in fs::read_dir(archive_path)
+                .with_context(|| format!("reading archive directory {}", archive_path.display()))?
+            {
+                let entry = entry?;
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    bail!(
+                        "backup archive {} is not empty and contains non-UTF-8 entries",
+                        archive_path.display()
+                    );
+                };
+                ensure!(
+                    is_pg_staging_entry(&name),
+                    "backup archive {} is not empty (found unexpected entry {name:?})",
+                    archive_path.display()
+                );
+                stale.push(entry.path());
+            }
+            for leftover in stale {
+                let meta = fs::symlink_metadata(&leftover)?;
+                if meta.file_type().is_dir() {
+                    fs::remove_dir_all(&leftover).with_context(|| {
+                        format!("removing stale staging {}", leftover.display())
+                    })?;
+                } else {
+                    fs::remove_file(&leftover)
+                        .with_context(|| format!("removing stale temp {}", leftover.display()))?;
+                }
+            }
+        } else {
+            fs::create_dir_all(archive_path).with_context(|| {
+                format!("creating archive directory {}", archive_path.display())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn backup(
+        db_path: &Path,
+        versioned_dir: &Path,
+        archive_path: &Path,
+    ) -> anyhow::Result<String> {
+        let db_meta = fs::symlink_metadata(db_path)
+            .with_context(|| format!("stat source database {}", db_path.display()))?;
+        ensure!(
+            db_meta.file_type().is_file(),
+            "source database {} is not a regular file",
+            db_path.display()
+        );
+        let ver_meta = fs::symlink_metadata(versioned_dir)
+            .with_context(|| format!("stat versioned directory {}", versioned_dir.display()))?;
+        ensure!(
+            ver_meta.file_type().is_dir(),
+            "versioned storage {} is not a directory",
+            versioned_dir.display()
+        );
+
+        // 1. Replay pending redo, verify PG dialect, and checkpoint cleanly while respecting
+        // the engine's exclusive file lock (refuses live running daemons immediately).
+        open_and_checkpoint_pg(db_path)?;
+
+        // 2. Hold the OS-compatible exclusive lock on `db_path` across the entire file copy,
+        // reading `db_path` directly through the locked handle (5-target safe, including Windows
+        // mandatory byte-range locks and Unix POSIX F_SETLK per-inode close semantics).
+        let mut db_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(db_path)
+            .with_context(|| format!("opening {} for locked backup", db_path.display()))?;
+        lock_db_file_exclusive(&db_file, db_path)?;
+        db_file
+            .seek(SeekFrom::Start(0))
+            .with_context(|| format!("seeking {}", db_path.display()))?;
+
+        // 3. Prepare archive dir and stage all files + SHA-256 checksums before atomic commit.
+        prepare_archive_dir(archive_path)?;
+        let nonce = random_hex_nonce()?;
+        let stage_dir = archive_path.join(format!(".stage-{nonce}"));
+        let stage_versioned = stage_dir.join(VERSIONED_SUBDIR);
+        let manifest_tmp = archive_path.join(format!(".manifest-{nonce}.tmp"));
+        let files_dir = archive_path.join(FILES_DIR);
+        let manifest_final = archive_path.join(MANIFEST_FILE);
+
+        let result = (|| -> anyhow::Result<(usize, u64, u64)> {
+            fs::create_dir_all(&stage_versioned)
+                .with_context(|| format!("creating {}", stage_versioned.display()))?;
+            let mut entries = Vec::new();
+            let mut total_bytes: u64 = 0;
+
+            let (main_bytes, main_sha) =
+                copy_and_hash_reader(&mut db_file, &stage_dir.join(MAIN_DB_NAME))?;
+            total_bytes = total_bytes
+                .checked_add(main_bytes)
+                .ok_or_else(|| anyhow!("backup byte total overflow"))?;
+            entries.push(Entry {
+                role: Role::Main,
+                name: MAIN_DB_NAME.to_owned(),
+                bytes: main_bytes,
+                sha256: main_sha,
+            });
+
+            let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+            if let Ok(wal_meta) = fs::symlink_metadata(&wal_path)
+                && wal_meta.file_type().is_file()
+                && wal_meta.len() > 0
+            {
+                let (wal_bytes, wal_sha) =
+                    copy_and_hash_regular_file(&wal_path, &stage_dir.join(WAL_DB_NAME))?;
+                total_bytes = total_bytes
+                    .checked_add(wal_bytes)
+                    .ok_or_else(|| anyhow!("backup byte total overflow"))?;
+                entries.push(Entry {
+                    role: Role::Wal,
+                    name: WAL_DB_NAME.to_owned(),
+                    bytes: wal_bytes,
+                    sha256: wal_sha,
+                });
+            }
+
+            let mut versioned_names = BTreeSet::new();
+            for entry in fs::read_dir(versioned_dir)
+                .with_context(|| format!("listing {}", versioned_dir.display()))?
+            {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str()
+                    && is_valid_versioned_file_name(name)
+                {
+                    versioned_names.insert(name.to_owned());
+                }
+            }
+            for name in versioned_names {
+                let (bytes, sha256) = copy_and_hash_regular_file(
+                    &versioned_dir.join(&name),
+                    &stage_versioned.join(&name),
+                )?;
+                total_bytes = total_bytes
+                    .checked_add(bytes)
+                    .ok_or_else(|| anyhow!("backup byte total overflow"))?;
+                entries.push(Entry {
+                    role: Role::Versioned,
+                    name,
+                    bytes,
+                    sha256,
+                });
+            }
+
+            sync_dir(&stage_versioned)?;
+            sync_dir(&stage_dir)?;
+            fs::rename(&stage_dir, &files_dir).with_context(|| {
+                format!(
+                    "committing staged payload {} -> {}",
+                    stage_dir.display(),
+                    files_dir.display()
+                )
+            })?;
+            sync_dir(archive_path)?;
+
+            let created_second = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let manifest = Manifest {
+                format: FORMAT_VERSION,
+                created_second,
+                files: entries,
+            };
+            let manifest_json = manifest.to_json()?;
+            let mut mf = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&manifest_tmp)
+                .with_context(|| format!("creating {}", manifest_tmp.display()))?;
+            mf.write_all(manifest_json.as_bytes())
+                .with_context(|| format!("writing {}", manifest_tmp.display()))?;
+            mf.sync_all()
+                .with_context(|| format!("syncing {}", manifest_tmp.display()))?;
+            drop(mf);
+            fs::rename(&manifest_tmp, &manifest_final).with_context(|| {
+                format!(
+                    "committing manifest {} -> {}",
+                    manifest_tmp.display(),
+                    manifest_final.display()
+                )
+            })?;
+            sync_dir(archive_path)?;
+            Ok((manifest.files.len(), total_bytes, created_second))
+        })();
+
+        drop(db_file);
+        match result {
+            Ok((file_count, total_bytes, second)) => Ok(format!(
+                "backup complete: kind={KIND} archive={} files={file_count} bytes={total_bytes} second={second}\n",
+                archive_path.display()
+            )),
+            Err(err) => {
+                let _ = fs::remove_file(&manifest_tmp);
+                let _ = fs::remove_dir_all(&stage_dir);
+                if !manifest_final.exists() {
+                    let _ = fs::remove_dir_all(&files_dir);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn restore(
+        archive_path: &Path,
+        dest_path: &Path,
+        at_second: Option<u64>,
+    ) -> anyhow::Result<String> {
+        let _ = dest_path
+            .to_str()
+            .ok_or_else(|| anyhow!("non-UTF-8 restore destination path {}", dest_path.display()))?;
+        let dest_versioned = PathBuf::from(format!("{}-versioned", dest_path.display()));
+        let dest_wal = PathBuf::from(format!("{}-wal", dest_path.display()));
+
+        // Pre-flight destination checks before touching disk.
+        ensure!(
+            fs::symlink_metadata(dest_path).is_err(),
+            "{} exists: a restore makes a new database",
+            dest_path.display()
+        );
+        ensure!(
+            fs::symlink_metadata(&dest_wal).is_err(),
+            "{} exists: a restore makes a new database",
+            dest_wal.display()
+        );
+        let mut remove_empty_dest_versioned = false;
+        if let Ok(meta) = fs::symlink_metadata(&dest_versioned) {
+            ensure!(
+                meta.file_type().is_dir(),
+                "{} exists and is not a directory",
+                dest_versioned.display()
+            );
+            let mut iter = fs::read_dir(&dest_versioned)
+                .with_context(|| format!("reading {}", dest_versioned.display()))?;
+            ensure!(
+                iter.next().is_none(),
+                "{} already exists and is non-empty: restore requires an absent or empty versioned directory",
+                dest_versioned.display()
+            );
+            remove_empty_dest_versioned = true;
+        }
+
+        // Read, bound, and validate manifest before staging any destination files.
+        let manifest_path = archive_path.join(MANIFEST_FILE);
+        let manifest_meta = fs::symlink_metadata(&manifest_path)
+            .with_context(|| format!("reading {}", manifest_path.display()))?;
+        ensure!(
+            manifest_meta.file_type().is_file(),
+            "{} is not a regular file",
+            manifest_path.display()
+        );
+        let max_manifest_bytes = u64::try_from(amphora_api::RESULT_MAX).unwrap_or(u64::MAX);
+        ensure!(
+            manifest_meta.len() <= max_manifest_bytes,
+            "backup manifest {} exceeds maximum size ({} bytes)",
+            manifest_path.display(),
+            max_manifest_bytes
+        );
+        let manifest_text = fs::read_to_string(&manifest_path)
+            .with_context(|| format!("reading {}", manifest_path.display()))?;
+        let manifest = Manifest::from_json(&manifest_text)
+            .with_context(|| format!("parsing backup manifest {}", manifest_path.display()))?;
+        if let Some(requested) = at_second {
+            ensure!(
+                requested == manifest.created_second,
+                "versioned-pg archive {} holds checkpoint snapshot second {}, not --at-second {requested}",
+                archive_path.display(),
+                manifest.created_second
+            );
+        }
+
+        let files_root = archive_path.join(FILES_DIR);
+        let files_meta = fs::symlink_metadata(&files_root).with_context(|| {
+            format!(
+                "corrupt backup archive {}: missing {FILES_DIR} directory",
+                archive_path.display()
+            )
+        })?;
+        ensure!(
+            files_meta.file_type().is_dir(),
+            "corrupt backup archive {}: {FILES_DIR} is not a real directory",
+            archive_path.display()
+        );
+        let versioned_root = files_root.join(VERSIONED_SUBDIR);
+        let ver_root_meta = fs::symlink_metadata(&versioned_root).with_context(|| {
+            format!(
+                "corrupt backup archive {}: missing {FILES_DIR}/{VERSIONED_SUBDIR} directory",
+                archive_path.display()
+            )
+        })?;
+        ensure!(
+            ver_root_meta.file_type().is_dir(),
+            "corrupt backup archive {}: {FILES_DIR}/{VERSIONED_SUBDIR} is not a real directory",
+            archive_path.display()
+        );
+
+        let dest_parent = parent_dir(dest_path);
+        let created_parent = !dest_parent.exists();
+        fs::create_dir_all(dest_parent)
+            .with_context(|| format!("creating destination parent {}", dest_parent.display()))?;
+        let nonce = random_hex_nonce()?;
+        let stage_dir = dest_parent.join(format!(".amphora-restore-{nonce}"));
+        let stage_db = stage_dir.join("restored.db");
+        let stage_wal = stage_dir.join("restored.db-wal");
+        let stage_versioned = stage_dir.join("restored.db-versioned");
+
+        let outcome = (|| -> anyhow::Result<u64> {
+            fs::create_dir_all(&stage_versioned)
+                .with_context(|| format!("creating {}", stage_versioned.display()))?;
+            let mut total_bytes: u64 = 0;
+            for entry in &manifest.files {
+                let (src, dst) = match entry.role {
+                    Role::Main => (files_root.join(MAIN_DB_NAME), stage_db.clone()),
+                    Role::Wal => (files_root.join(WAL_DB_NAME), stage_wal.clone()),
+                    Role::Versioned => (
+                        files_root.join(VERSIONED_SUBDIR).join(&entry.name),
+                        stage_versioned.join(&entry.name),
+                    ),
+                };
+                let (actual_bytes, actual_sha) = copy_and_hash_regular_file(&src, &dst)
+                    .with_context(|| {
+                        format!(
+                            "corrupt backup archive {}: failed reading {}",
+                            archive_path.display(),
+                            entry.name
+                        )
+                    })?;
+                ensure!(
+                    actual_bytes == entry.bytes,
+                    "corrupt backup archive {}: size mismatch for {} (expected {}, got {})",
+                    archive_path.display(),
+                    entry.name,
+                    entry.bytes,
+                    actual_bytes
+                );
+                ensure!(
+                    actual_sha == entry.sha256,
+                    "corrupt backup archive {}: SHA-256 checksum mismatch for {}",
+                    archive_path.display(),
+                    entry.name
+                );
+                total_bytes = total_bytes
+                    .checked_add(actual_bytes)
+                    .ok_or_else(|| anyhow!("restored byte count overflow"))?;
+            }
+
+            // Verify the staged database opens and checkpoints cleanly under PostgresDialect
+            // + versioned storage before exposing it at `dest_path`.
+            open_and_checkpoint_pg(&stage_db).with_context(|| {
+                format!(
+                    "verifying restored versioned PostgreSQL database from {}",
+                    archive_path.display()
+                )
+            })?;
+            let move_wal = match fs::symlink_metadata(&stage_wal) {
+                Ok(meta) if meta.file_type().is_file() && meta.len() > 0 => true,
+                Ok(_) => {
+                    let _ = fs::remove_file(&stage_wal);
+                    false
+                }
+                Err(_) => false,
+            };
+
+            sync_dir(&stage_versioned)?;
+            sync_dir(&stage_dir)?;
+
+            ensure!(
+                fs::symlink_metadata(dest_path).is_err(),
+                "{} appeared concurrently during restore",
+                dest_path.display()
+            );
+            if remove_empty_dest_versioned {
+                fs::remove_dir(&dest_versioned)
+                    .with_context(|| format!("replacing empty {}", dest_versioned.display()))?;
+            }
+            fs::rename(&stage_versioned, &dest_versioned).with_context(|| {
+                format!(
+                    "committing {} -> {}",
+                    stage_versioned.display(),
+                    dest_versioned.display()
+                )
+            })?;
+            if move_wal && let Err(err) = fs::rename(&stage_wal, &dest_wal) {
+                let _ = fs::rename(&dest_versioned, &stage_versioned);
+                return Err(err).with_context(|| {
+                    format!(
+                        "committing {} -> {}",
+                        stage_wal.display(),
+                        dest_wal.display()
+                    )
+                });
+            }
+            if let Err(err) = fs::rename(&stage_db, dest_path) {
+                if move_wal {
+                    let _ = fs::rename(&dest_wal, &stage_wal);
+                }
+                let _ = fs::rename(&dest_versioned, &stage_versioned);
+                return Err(err).with_context(|| {
+                    format!(
+                        "committing {} -> {}",
+                        stage_db.display(),
+                        dest_path.display()
+                    )
+                });
+            }
+            sync_dir(dest_parent)?;
+            Ok(total_bytes)
+        })();
+
+        let _ = fs::remove_dir_all(&stage_dir);
+        let total_bytes = match outcome {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if created_parent {
+                    let _ = fs::remove_dir(dest_parent);
+                }
+                return Err(err);
+            }
+        };
+        Ok(format!(
+            "restore complete: kind={KIND} dest={} files={} bytes={} second={}\n",
+            dest_path.display(),
+            manifest.files.len(),
+            total_bytes,
+            manifest.created_second
+        ))
+    }
+}
+
+#[cfg(feature = "cli")]
 fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
     let [db_arg, archive_arg] = rest else {
         bail!("usage: amphora backup DB ARCHIVE_DIR");
     };
     let db_path = Path::new(db_arg);
-    let versioned_dir = PathBuf::from(format!("{}-versioned", db_path.display()));
-    ensure!(
-        !versioned_dir.is_dir(),
-        "{} uses versioned PostgreSQL storage ({}); amphora backup archives WAL-backed SQLite databases such as state.db",
-        db_path.display(),
-        versioned_dir.display()
-    );
     let archive_path = Path::new(archive_arg);
+    let versioned_dir = PathBuf::from(format!("{}-versioned", db_path.display()));
+    if versioned_dir.is_dir() {
+        return pg_backup::backup(db_path, &versioned_dir, archive_path);
+    }
     let until = Instant::now()
         .checked_add(Duration::from_secs(60))
         .unwrap_or_else(Instant::now);
@@ -3468,10 +4541,23 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
     }
     let second = crate::backup::newest_second(&blobs, "amphora", until)?
         .ok_or_else(|| anyhow!("backup archive produced no restorable second"))?;
-    Ok(format!(
+    let mut out = format!(
         "backup complete: archive={} through_second={second}\n",
         archive_path.display()
-    ))
+    );
+    let sibling_pg = pg_backup::parent_dir(db_path).join("postgres.db");
+    let sibling_pg_versioned = PathBuf::from(format!("{}-versioned", sibling_pg.display()));
+    if sibling_pg_versioned.is_dir() {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "note: only {} was archived; sibling versioned PostgreSQL database {} must be backed up separately via `amphora backup {} <pg_archive>`",
+            db_path.display(),
+            sibling_pg.display(),
+            sibling_pg.display(),
+        );
+    }
+    Ok(out)
 }
 
 #[cfg(feature = "cli")]
@@ -3486,6 +4572,16 @@ fn cli_restore(rest: &[String]) -> anyhow::Result<String> {
         .context("--at-second")?;
     let archive_path = Path::new(archive_arg);
     let dest_path = Path::new(dest_arg);
+    if archive_path.join(pg_backup::MANIFEST_FILE).exists() {
+        return pg_backup::restore(archive_path, dest_path, at_second);
+    }
+    if pg_backup::looks_like_incomplete_archive(archive_path)? {
+        bail!(
+            "backup archive {} is incomplete (missing {})",
+            archive_path.display(),
+            pg_backup::MANIFEST_FILE
+        );
+    }
     let until = Instant::now()
         .checked_add(Duration::from_secs(60))
         .unwrap_or_else(Instant::now);
