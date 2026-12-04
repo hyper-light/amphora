@@ -36,6 +36,7 @@ pub mod epoch_slots;
 pub mod escrow_bamboo;
 #[cfg(test)]
 mod evict;
+pub mod hdcc_caracal;
 pub mod log_overlay;
 #[cfg(test)]
 mod many_writers;
