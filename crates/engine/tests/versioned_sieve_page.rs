@@ -1499,7 +1499,23 @@ fn from_bytes_refuses_every_corrupt_image() {
         text.insert(format!("key-0{n}").as_bytes(), b"v", CellFlags::empty())
             .unwrap();
     }
-    for (page, order) in [(&leaf, binary), (&inner, binary), (&text, utf8)] {
+    let fences = LeanPage::new(LeanKind::Leaf, 0, Some(b"k100"), Some(b"k200"), 0, binary).unwrap();
+    let text_fences = LeanPage::new(
+        LeanKind::Leaf,
+        0,
+        Some("aé".as_bytes()),
+        Some(b"b"),
+        0,
+        utf8,
+    )
+    .unwrap();
+    for (page, order) in [
+        (&leaf, binary),
+        (&inner, binary),
+        (&text, utf8),
+        (&fences, binary),
+        (&text_fences, utf8),
+    ] {
         LeanPage::from_bytes(page.as_bytes(), order).unwrap();
     }
 
@@ -1581,10 +1597,21 @@ fn from_bytes_refuses_every_corrupt_image() {
         let at = cell_of(b, 8) + 4 + 5;
         b[at] = 0xFF;
     })];
+    let on_fences: &[Mutation] = &[("an upper fence below the lower", |b| {
+        let at = usize::from(get16(b, offset_of!(LeanPageHeader, upper_fence_off))) + 1;
+        b[at] = b'0';
+    })];
+    let on_text_fences: &[Mutation] = &[("a fence that is not UTF-8", |b| {
+        let off = usize::from(get16(b, offset_of!(LeanPageHeader, lower_fence_off)));
+        let len = usize::from(get16(b, offset_of!(LeanPageHeader, lower_fence_len)));
+        b[off + len - 1] = 0xFF;
+    })];
     for (page, order, mutations) in [
         (&leaf, binary, on_leaf),
         (&inner, binary, on_inner),
         (&text, utf8, on_text),
+        (&fences, binary, on_fences),
+        (&text_fences, utf8, on_text_fences),
     ] {
         for (what, mutate) in mutations {
             let mut b = page.as_bytes().to_vec();
