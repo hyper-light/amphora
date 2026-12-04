@@ -1,7 +1,7 @@
 //! `docs/CONCURRENCY_DESIGN.md` Phase 1 Item 1.4 (`storage::versioned::seqlock_pool`): frames read
 //! under a sequence check without a lock (S1.4.1, S1.4.2), in segments grown on demand within a
-//! byte budget, under CAR replacement that keeps pinned and twice-used pages and refuses a new
-//! page with `LimboError::MemoryBudget` once every frame is pinned (S1.4.3).
+//! byte budget, under SIEVE/S3-FIFO replacement that keeps pinned and twice-used pages and refuses
+//! a new page with `LimboError::MemoryBudget` once every frame is pinned (S1.4.3).
 
 use amphora_engine::storage::machine_profile::{DurabilityKind, MachineProfile};
 use amphora_engine::storage::versioned::blink::{Change, Descender, Tree};
@@ -884,8 +884,9 @@ fn seeded_disk(pages: u64) -> Arc<dyn Disk> {
     sim
 }
 
-/// Phase 1 Item 1.4 (`AC-T1.3.1`): a backed `Pool` under CAR eviction keeps twice-used hot pages
-/// resident across a one-pass cold scan 20x the pool's capacity (plain CLOCK evicts them all).
+/// Phase 1 Item 1.4 (`AC-T1.3.1`): a backed `Pool` under SIEVE/S3-FIFO eviction keeps twice-used
+/// hot pages resident across a one-pass cold scan 20x the pool's capacity (plain CLOCK evicts them
+/// all).
 #[test]
 fn s1_4_4_b_pool_car_eviction_keeps_hot_working_set_across_cold_scan() {
     const FRAMES: usize = 32;
@@ -894,7 +895,7 @@ fn s1_4_4_b_pool_car_eviction_keeps_hot_working_set_across_cold_scan() {
     let pool = Pool::backed(FRAMES, seeded_disk(TOTAL_PAGES), TOTAL_PAGES).unwrap();
     pool.set_read_ahead(false);
 
-    // Touch hot pages twice: first loads into T1, second marks referenced for T2 promotion.
+    // Touch hot pages twice so replacement metadata marks them hot before the cold scan arrives.
     for _ in 0..2 {
         for p in 1..=HOT {
             let r = pool.read(p).unwrap();
@@ -1071,7 +1072,7 @@ fn verify_crc_value(key: u64, bytes: &[u8]) -> Option<u64> {
 
 /// Phase 1 Item 1.4 (`AC-T1.3.1`, S1.4.1/S1.4.3): concurrent B-link writers triggering leaf/inner/
 /// root splits beside optimistic readers (both in-memory and on a small backed pool under heavy
-/// CAR eviction and spilling) observe 0 torn reads and 0 lost updates.
+/// SIEVE/S3-FIFO eviction and spilling) observe 0 torn reads and 0 lost updates.
 #[test]
 fn s1_4_4_d_concurrent_blink_splits_eviction_and_optimistic_readers_zero_torn_reads() {
     // Part 1: in-memory Pool with heavy concurrent inserts, overwrites, and splits.
@@ -1167,8 +1168,8 @@ fn s1_4_4_d_concurrent_blink_splits_eviction_and_optimistic_readers_zero_torn_re
         assert!(all.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
-    // Part 2: backed Pool with tight frame cap forcing heavy CAR eviction, spills, and B-link
-    // splits beside concurrent optimistic readers.
+    // Part 2: backed Pool with tight frame cap forcing heavy SIEVE/S3-FIFO eviction, spills, and
+    // B-link splits beside concurrent optimistic readers.
     {
         const FRAMES: usize = 24;
         const WRITERS: u64 = 6;

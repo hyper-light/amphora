@@ -340,6 +340,137 @@ impl RingChannel {
     }
 }
 
+/// Lazily opened single-file [`RingChannel`] used for `File::Spill` and per-shard Windows
+/// `File::Data` read channels so unused files/shards hold zero extra worker threads or ring fds.
+enum LazyFileRing {
+    Unopened {
+        path: std::path::PathBuf,
+        probe: ProbeOverride,
+    },
+    Active(RingChannel),
+}
+
+impl LazyFileRing {
+    fn unopened_len(path: &std::path::Path) -> Result<Option<u64>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io("a length", e)),
+        }
+    }
+
+    fn ensure_active(&mut self) -> Result<&mut RingChannel> {
+        if let Self::Unopened { path, probe } = self {
+            let file = io_ring::open_ring_file(path, true)?;
+            let ch = RingChannel::open(vec![file], *probe)?;
+            *self = Self::Active(ch);
+        }
+        match self {
+            Self::Active(ch) => Ok(ch),
+            Self::Unopened { .. } => Err(LimboError::InternalError(
+                "versioned storage: file ring channel failed to activate".into(),
+            )),
+        }
+    }
+}
+
+/// Lock-free positional read handles for the four base database files on Unix (`pread` / `preadv`
+/// / `fstat` take `&std::fs::File` with zero userspace locks and zero kernel offset locks).
+#[cfg(unix)]
+struct BaseReadFiles {
+    data: std::fs::File,
+    journal: std::fs::File,
+    journal_next: std::fs::File,
+    spill: std::fs::File,
+}
+
+#[cfg(unix)]
+impl BaseReadFiles {
+    fn get(&self, file: File) -> Option<&std::fs::File> {
+        match file {
+            File::Data => Some(&self.data),
+            File::Journal => Some(&self.journal),
+            File::JournalNext => Some(&self.journal_next),
+            File::Spill => Some(&self.spill),
+            File::Redo { .. } => None,
+        }
+    }
+}
+
+/// Stable per-thread home shard index for non-Unix (`Windows`) concurrent `File::Data` reads.
+#[cfg(not(unix))]
+fn thread_read_shard() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(1);
+    thread_local! {
+        static HOME: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    HOME.with(|cell| {
+        let raw = cell.get();
+        if let Some(idx) = raw.checked_sub(1) {
+            return idx;
+        }
+        let assigned = NEXT_SHARD.fetch_add(1, Ordering::Relaxed);
+        let stored = assigned.max(1);
+        cell.set(stored);
+        stored.saturating_sub(1)
+    })
+}
+
+/// Hardware-parallelism-sized lazy sharded [`RingChannel`] pool for concurrent `File::Data` reads
+/// on non-Unix (`Windows`) hosts so N reader threads never serialize on `Files::base_ring`.
+#[cfg(not(unix))]
+struct ShardedReadRings {
+    shards: Box<[Mutex<LazyFileRing>]>,
+}
+
+#[cfg(not(unix))]
+impl ShardedReadRings {
+    fn new(path: std::path::PathBuf, probe: ProbeOverride) -> Result<Self> {
+        let count = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let mut shards = Vec::new();
+        shards
+            .try_reserve_exact(count)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for _ in 0..count {
+            shards.push(Mutex::new(LazyFileRing::Unopened {
+                path: path.clone(),
+                probe,
+            }));
+        }
+        Ok(Self {
+            shards: shards.into_boxed_slice(),
+        })
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let n = self.shards.len();
+        if n == 0 {
+            return Err(LimboError::InternalError(
+                "versioned storage: missing data read shard".into(),
+            ));
+        }
+        let start = thread_read_shard().checked_rem(n).unwrap_or(0);
+        for step in 0..n {
+            let idx = start.wrapping_add(step).checked_rem(n).unwrap_or(0);
+            if let Some(mu) = self.shards.get(idx) {
+                if let Some(mut guard) = mu.try_lock() {
+                    let ch = guard.ensure_active()?;
+                    return ch.slot.read_at(&mut *ch.backend, 0, offset, buf);
+                }
+            }
+        }
+        let mu = self.shards.get(start).ok_or_else(|| {
+            LimboError::InternalError("versioned storage: missing data read shard".into())
+        })?;
+        let mut guard = mu.lock();
+        let ch = guard.ensure_active()?;
+        ch.slot.read_at(&mut *ch.backend, 0, offset, buf)
+    }
+}
+
 /// Per-lane redo ring channel opened lazily on first active I/O so unused lanes hold zero file
 /// descriptors, zero kernel ring descriptors, and zero worker threads on high-core-count hosts.
 enum LaneChannel {
@@ -395,10 +526,18 @@ fn lane_of(name: &str) -> Option<usize> {
 }
 
 /// The files in a directory: `data`, `journal`, `journal-next`, each lane's `redo-<lane>-0`
-/// and `redo-<lane>-1`, and `spill`, executing reads, writes, and linked flushes through
-/// registered-buffer [`IoRingBackend`] channels with zero duplicate file descriptors.
+/// and `redo-<lane>-1`, and `spill`. Writes, flushes, and truncates execute through
+/// registered-buffer [`IoRingBackend`] channels (`base_ring` for `data`/`journal`/`journal-next`,
+/// lazy `spill_ring` for `spill`, lazy per-lane `lane_rings` for redo); concurrent reads on
+/// `File::Data` never serialize behind `base_ring` (lock-free `pread`/`preadv` on Unix; per-core
+/// lazy sharded ring channels on Windows).
 pub struct Files {
     base_ring: Mutex<RingChannel>,
+    spill_ring: Mutex<LazyFileRing>,
+    #[cfg(unix)]
+    base_read_files: BaseReadFiles,
+    #[cfg(not(unix))]
+    data_read_rings: ShardedReadRings,
     lane_rings: Vec<Mutex<LaneChannel>>,
     caps: BackendCapabilities,
     lanes: usize,
@@ -428,10 +567,22 @@ impl Files {
         }
         let open = |name: &str| io_ring::open_ring_file(&dir.join(name), true);
 
-        let mut base_files = Vec::with_capacity(FIXED.saturating_add(1));
-        for name in ["data", "journal", "journal-next", "spill"] {
-            base_files.push(open(name)?);
-        }
+        let data_file = open("data")?;
+        let journal_file = open("journal")?;
+        let journal_next_file = open("journal-next")?;
+        let spill_file = open("spill")?;
+        #[cfg(unix)]
+        let base_read_files = BaseReadFiles {
+            data: data_file.try_clone().map_err(|e| io("data", e))?,
+            journal: journal_file.try_clone().map_err(|e| io("journal", e))?,
+            journal_next: journal_next_file
+                .try_clone()
+                .map_err(|e| io("journal-next", e))?,
+            spill: spill_file.try_clone().map_err(|e| io("spill", e))?,
+        };
+        drop(spill_file);
+
+        let base_files = vec![data_file, journal_file, journal_next_file];
 
         let dir_buf = dir.to_path_buf();
         let mut lane_rings = Vec::with_capacity(held);
@@ -445,8 +596,19 @@ impl Files {
 
         let base_channel = RingChannel::open(base_files, probe)?;
         let caps = base_channel.backend.capabilities();
+        let spill_ring = Mutex::new(LazyFileRing::Unopened {
+            path: dir.join("spill"),
+            probe,
+        });
+        #[cfg(not(unix))]
+        let data_read_rings = ShardedReadRings::new(dir.join("data"), probe)?;
         Ok(Self {
             base_ring: Mutex::new(base_channel),
+            spill_ring,
+            #[cfg(unix)]
+            base_read_files,
+            #[cfg(not(unix))]
+            data_read_rings,
             lane_rings,
             caps,
             lanes: held,
@@ -482,7 +644,11 @@ impl Files {
             File::Data => f(&mut self.base_ring.lock(), 0),
             File::Journal => f(&mut self.base_ring.lock(), 1),
             File::JournalNext => f(&mut self.base_ring.lock(), 2),
-            File::Spill => f(&mut self.base_ring.lock(), 3),
+            File::Spill => {
+                let mut guard = self.spill_ring.lock();
+                let ch = guard.ensure_active()?;
+                f(ch, 0)
+            }
             File::Redo { lane, turn } => {
                 let (mu, local) = self.lane_ring(lane, turn)?;
                 let mut guard = mu.lock();
@@ -491,6 +657,31 @@ impl Files {
             }
         }
     }
+}
+
+/// Lock-free positional read (`pread(2)`) handling `EINTR` and short reads with zero allocations.
+#[cfg(unix)]
+fn pread(f: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut done = 0usize;
+    while done < buf.len() {
+        let Some(at) = u64::try_from(done).ok().and_then(|d| offset.checked_add(d)) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "offset overflow",
+            ));
+        };
+        let Some(rest) = buf.get_mut(done..) else {
+            break;
+        };
+        match f.read_at(rest, at) {
+            Ok(0) => break,
+            Ok(n) => done = done.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
 }
 
 /// `bufs` read back to back from `offset` with `preadv`: one call, again for what a call left
@@ -546,6 +737,25 @@ impl Disk for Files {
     }
 
     fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        #[cfg(unix)]
+        if let Some(f) = self.base_read_files.get(file) {
+            return pread(f, offset, buf).map_err(|e| io("a read", e));
+        }
+        #[cfg(not(unix))]
+        if file == File::Data {
+            return self.data_read_rings.read_at(offset, buf);
+        }
+        #[cfg(not(unix))]
+        if file == File::Spill {
+            let mut guard = self.spill_ring.lock();
+            if let LazyFileRing::Unopened { path, .. } = &*guard {
+                if LazyFileRing::unopened_len(path)?.unwrap_or(0) == 0 {
+                    return Ok(0);
+                }
+            }
+            let ch = guard.ensure_active()?;
+            return ch.slot.read_at(&mut *ch.backend, 0, offset, buf);
+        }
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let mut guard = mu.lock();
@@ -579,9 +789,12 @@ impl Disk for Files {
         cfg!(unix)
     }
 
-    /// One `preadv` (Unix): the kernel scatters the run into the buffers.
+    /// One `preadv` (Unix): the kernel scatters the run into the buffers without taking `base_ring`.
     #[cfg(unix)]
     fn read_run(&self, file: File, offset: u64, bufs: &mut [&mut [u8]]) -> Result<usize> {
+        if let Some(f) = self.base_read_files.get(file) {
+            return preadv(f, offset, bufs).map_err(|e| io("a read of a run", e));
+        }
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let mut guard = mu.lock();
@@ -638,6 +851,22 @@ impl Disk for Files {
     }
 
     fn len(&self, file: File) -> Result<u64> {
+        #[cfg(unix)]
+        if let Some(f) = self.base_read_files.get(file) {
+            return Ok(f.metadata().map_err(|e| io("a length", e))?.len());
+        }
+        #[cfg(not(unix))]
+        if file == File::Spill {
+            let guard = self.spill_ring.lock();
+            return match &*guard {
+                LazyFileRing::Unopened { path, .. } => {
+                    Ok(LazyFileRing::unopened_len(path)?.unwrap_or(0))
+                }
+                LazyFileRing::Active(ch) => {
+                    Ok(ch.file(0)?.metadata().map_err(|e| io("a length", e))?.len())
+                }
+            };
+        }
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let guard = mu.lock();
@@ -662,6 +891,16 @@ impl Disk for Files {
     }
 
     fn truncate(&self, file: File, len: u64) -> Result<()> {
+        if file == File::Spill {
+            let mut guard = self.spill_ring.lock();
+            if let LazyFileRing::Unopened { path, .. } = &*guard {
+                if len == 0 && LazyFileRing::unopened_len(path)?.unwrap_or(0) == 0 {
+                    return Ok(());
+                }
+            }
+            let ch = guard.ensure_active()?;
+            return ch.file(0)?.set_len(len).map_err(|e| io("a cut", e));
+        }
         if let File::Redo { lane, turn } = file {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let mut guard = mu.lock();
@@ -996,5 +1235,90 @@ mod tests {
             .write_at(File::Redo { lane: 2, turn: 0 }, 0, b"x")
             .is_err());
         assert!(Simulated::new(1, 0).is_err() && Files::open(dir.path(), 0).is_err());
+    }
+
+    /// Do: hold `Files::base_ring` lock (simulating an in-flight checkpoint `Journal`/`Data`
+    /// sync) while 4 concurrent worker threads read `File::Data` (and on Unix `read_run`, `len`,
+    /// and `File::Spill`). Expect: every concurrent read completes without blocking on `base_ring`.
+    #[test]
+    fn files_data_reads_never_block_on_base_ring_lock() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = Arc::new(Files::open(dir.path(), 1).unwrap());
+        let page0 = vec![0x42u8; PAGE_SIZE];
+        let page1 = vec![0x24u8; PAGE_SIZE];
+        let spill_page = vec![0x99u8; PAGE_SIZE];
+        files.write_at(File::Data, 0, &page0).unwrap();
+        files
+            .write_sync(File::Data, PAGE_SIZE as u64, &page1)
+            .unwrap();
+        files.write_sync(File::Spill, 0, &spill_page).unwrap();
+
+        let held = files.base_ring.lock();
+        let (tx, rx) = mpsc::channel();
+        let mut readers = Vec::new();
+        for tid in 0..4usize {
+            let f_read = Arc::clone(&files);
+            let tx_t = tx.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut buf = vec![0u8; PAGE_SIZE];
+                let off = if tid % 2 == 0 { 0 } else { PAGE_SIZE as u64 };
+                let res = f_read
+                    .read_at(File::Data, off, &mut buf)
+                    .map(|n| (tid, n, buf));
+                #[cfg(unix)]
+                let res = res.and_then(|v| {
+                    let len = f_read.len(File::Data)?;
+                    if len != (PAGE_SIZE as u64) * 2 {
+                        return Err(LimboError::InternalError(format!("unexpected len {len}")));
+                    }
+                    let mut a = vec![0u8; PAGE_SIZE];
+                    let mut b = vec![0u8; PAGE_SIZE];
+                    let mut slices = [&mut a[..], &mut b[..]];
+                    let got = f_read.read_run(File::Data, 0, &mut slices)?;
+                    if got != PAGE_SIZE * 2 || a[0] != 0x42 || b[0] != 0x24 {
+                        return Err(LimboError::InternalError(format!("bad read_run {got}")));
+                    }
+                    let mut sp = vec![0u8; PAGE_SIZE];
+                    let sg = f_read.read_at(File::Spill, 0, &mut sp)?;
+                    if sg != PAGE_SIZE || sp[0] != 0x99 {
+                        return Err(LimboError::InternalError(format!("bad spill read {sg}")));
+                    }
+                    Ok(v)
+                });
+                let _ = tx_t.send(res);
+            }));
+        }
+        drop(tx);
+
+        let mut results = Vec::new();
+        for _ in 0..4 {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(r) => results.push(r),
+                Err(e) => {
+                    drop(held);
+                    for r in readers {
+                        let _ = r.join();
+                    }
+                    panic!("File::Data read must not serialize on Files::base_ring mutex: {e}");
+                }
+            }
+        }
+        drop(held);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(results.len(), 4);
+        for r in results {
+            let (tid, n, buf) = r.unwrap();
+            assert_eq!(n, PAGE_SIZE);
+            if tid % 2 == 0 {
+                assert_eq!(buf, page0);
+            } else {
+                assert_eq!(buf, page1);
+            }
+        }
     }
 }

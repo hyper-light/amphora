@@ -4133,15 +4133,39 @@ mod windows_ioring {
                     .into(),
                 ));
             }
+            // RAII guard ensures `ring` is closed on every error, fallback, or unwind path
+            // until ownership transfers into `Self`.
+            struct RingHandleGuard<'a> {
+                api: &'a WinIoRingApi,
+                ring: HIORING,
+            }
+            impl RingHandleGuard<'_> {
+                fn handle(&self) -> HIORING {
+                    self.ring
+                }
+                fn take(mut self) -> HIORING {
+                    let h = self.ring;
+                    self.ring = std::ptr::null_mut();
+                    h
+                }
+            }
+            impl Drop for RingHandleGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.ring.is_null() {
+                        // SAFETY: `self.ring` was created by `CreateIoRing` and is owned solely here.
+                        let _ = unsafe { (self.api.close_io_ring)(self.ring) };
+                    }
+                }
+            }
+            let ring_guard = RingHandleGuard { api: &api, ring };
+
             // SAFETY: `ring` is live and valid; verify required opcodes are supported.
             let ops_ok = unsafe {
-                (api.is_op_supported)(ring, IORING_OP_READ) != 0
-                    && (api.is_op_supported)(ring, IORING_OP_WRITE) != 0
-                    && (api.is_op_supported)(ring, IORING_OP_FLUSH) != 0
+                (api.is_op_supported)(ring_guard.handle(), IORING_OP_READ) != 0
+                    && (api.is_op_supported)(ring_guard.handle(), IORING_OP_WRITE) != 0
+                    && (api.is_op_supported)(ring_guard.handle(), IORING_OP_FLUSH) != 0
             };
             if !ops_ok {
-                // SAFETY: Close `ring` on unsupported-op fallback exit.
-                let _ = unsafe { (api.close_io_ring)(ring) };
                 return Err(super::NativeOpenError::Fallback {
                     files,
                     failure: NativeProbeFailure::WindowsNotSupported,
@@ -4157,7 +4181,7 @@ mod windows_ioring {
                     // before returning so the stack slice outlives registration.
                     let reg_hr = unsafe {
                         (api.build_register_files)(
-                            ring,
+                            ring_guard.handle(),
                             count,
                             raw_handles.as_ptr(),
                             encode_ud(0, PHASE_REGISTER),
@@ -4167,14 +4191,17 @@ mod windows_ioring {
                         sq_pending = sq_pending.saturating_add(1);
                         let mut submitted = 0u32;
                         // SAFETY: Wait for the single registration CQE synchronously at open.
-                        let submit_hr =
-                            unsafe { (api.submit_io_ring)(ring, 1, INFINITE, &raw mut submitted) };
+                        let submit_hr = unsafe {
+                            (api.submit_io_ring)(
+                                ring_guard.handle(),
+                                1,
+                                INFINITE,
+                                &raw mut submitted,
+                            )
+                        };
                         if submit_hr < 0 || submitted == 0 {
-                            // The registration entry may still sit in the queue pointing at
-                            // `raw_handles`, which drops on return: closing the ring discards it
-                            // before any later submit could hand it to the kernel.
-                            // SAFETY: `ring` was created above and is held by nothing else.
-                            let _ = unsafe { (api.close_io_ring)(ring) };
+                            // Dropping `ring_guard` closes the ring, discarding any pending
+                            // registration SQE before `raw_handles` drops.
                             return Err(super::NativeOpenError::Fallback {
                                 files,
                                 failure: NativeProbeFailure::WindowsRegistrationFailed,
@@ -4183,7 +4210,8 @@ mod windows_ioring {
                         sq_pending = sq_pending.saturating_sub(submitted);
                         let mut cqe = IORING_CQE::default();
                         // SAFETY: `cqe` is valid writable output storage.
-                        if unsafe { (api.pop_completion)(ring, &raw mut cqe) } == S_OK
+                        if unsafe { (api.pop_completion)(ring_guard.handle(), &raw mut cqe) }
+                            == S_OK
                             && cqe.ResultCode >= 0
                         {
                             files_registered = true;
@@ -4215,6 +4243,7 @@ mod windows_ioring {
                 .try_reserve_exact(qcap)
                 .map_err(|_| super::NativeOpenError::Fatal(LimboError::OutOfMemory))?;
 
+            let ring = ring_guard.take();
             Ok(Self {
                 ring,
                 api,
@@ -4836,20 +4865,42 @@ mod windows_ioring {
                     Some(fallback_reason),
                 )?));
             }
+            struct IocpHandleGuard {
+                iocp: HANDLE,
+            }
+            impl IocpHandleGuard {
+                fn handle(&self) -> HANDLE {
+                    self.iocp
+                }
+                fn take(mut self) -> HANDLE {
+                    let h = self.iocp;
+                    self.iocp = std::ptr::null_mut();
+                    h
+                }
+            }
+            impl Drop for IocpHandleGuard {
+                fn drop(&mut self) {
+                    if !self.iocp.is_null() && self.iocp != INVALID_HANDLE_VALUE {
+                        // SAFETY: `self.iocp` was created by `CreateIoCompletionPort` and owned solely here.
+                        let _ = unsafe { CloseHandle(self.iocp) };
+                    }
+                }
+            }
+            let iocp_guard = IocpHandleGuard { iocp };
             let mut all_attached = true;
             for (idx, file) in files.iter().enumerate() {
                 // SAFETY: Associates `file`'s Win32 handle with `iocp`; fails cleanly if the
                 // caller opened the handle without `FILE_FLAG_OVERLAPPED`.
-                let attached =
-                    unsafe { CreateIoCompletionPort(file.as_raw_handle(), iocp, idx, 0) };
+                let attached = unsafe {
+                    CreateIoCompletionPort(file.as_raw_handle(), iocp_guard.handle(), idx, 0)
+                };
                 if attached.is_null() {
                     all_attached = false;
                     break;
                 }
             }
             if !all_attached {
-                // SAFETY: Release `iocp` before falling back to synchronous `seek_read`/`FlushFileBuffers`.
-                let _ = unsafe { CloseHandle(iocp) };
+                drop(iocp_guard);
                 return Ok(Box::new(PosixRingBackend::open(
                     files,
                     config,
@@ -4893,7 +4944,7 @@ mod windows_ioring {
                 .map_err(|_| LimboError::OutOfMemory)?;
 
             Ok(Box::new(Self {
-                iocp,
+                iocp: iocp_guard.take(),
                 files: files.into_boxed_slice(),
                 slabs,
                 config,

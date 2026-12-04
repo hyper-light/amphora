@@ -290,7 +290,12 @@ impl OptimisticFrame {
     }
 
     pub(crate) fn set_dirty(&self, dirty: bool) {
-        self.dirty.store(dirty, Ordering::Release);
+        self.dirty.store(dirty, Ordering::SeqCst);
+    }
+
+    /// Atomically clears the dirty flag with `SeqCst` ordering and returns its prior state.
+    pub(crate) fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::SeqCst)
     }
 
     fn is_pinned(&self) -> bool {
@@ -1162,6 +1167,21 @@ struct Residency {
     grown: u32,
 }
 
+/// RAII guard restoring a frame's dirty flag if writeback returns `Err`, unwinds via panic, or
+/// observes a concurrent generation change before completion.
+struct DirtyWritebackGuard<'a> {
+    frame: &'a OptimisticFrame,
+    restore: bool,
+}
+
+impl Drop for DirtyWritebackGuard<'_> {
+    fn drop(&mut self) {
+        if self.restore {
+            self.frame.set_dirty(true);
+        }
+    }
+}
+
 /// RAII cleanup guard for an in-flight [`SlabPool::fix`] load running outside `residency`.
 struct LoadingFlight<'p> {
     pool: &'p SlabPool,
@@ -1361,7 +1381,8 @@ impl SlabPool {
         }
 
         let mut dirty_kicks = 0u32;
-        let max_kicks = self.segments.capacity().max(1);
+        // Bound writeback retries to one two-pass ring cycle (2 * capacity, matching EvictionRing).
+        let max_kicks = self.segments.capacity().saturating_mul(2).max(2);
         let flight = loop {
             let mut guard = self.residency.lock();
             self.eviction_locks.fetch_add(1, Ordering::Relaxed);
@@ -1421,11 +1442,33 @@ impl SlabPool {
                             continue;
                         };
                         drop(guard);
+                        // Clear `dirty` atomically BEFORE reading/writing page contents so any
+                        // concurrent writer modifying bytes and setting `dirty = true` either
+                        // happened-before `seq_before` or leaves `dirty == true` / advances `seq`.
+                        if !dirty_pin.frame().take_dirty() {
+                            drop(dirty_pin);
+                            continue;
+                        }
+                        let mut dirty_guard = DirtyWritebackGuard {
+                            frame: dirty_pin.frame(),
+                            restore: true,
+                        };
+                        let Some(seq_before) = dirty_pin.frame().consistent_generation(victim_page)
+                        else {
+                            drop(dirty_guard);
+                            drop(dirty_pin);
+                            continue;
+                        };
                         if let Err(err) = writeback(victim_page, dirty_pin.frame()) {
+                            drop(dirty_guard);
                             drop(dirty_pin);
                             return Err(err);
                         }
-                        dirty_pin.mark_clean();
+                        if dirty_pin.frame().consistent_generation(victim_page) == Some(seq_before)
+                        {
+                            dirty_guard.restore = false;
+                        }
+                        drop(dirty_guard);
                         drop(dirty_pin);
 
                         let mut guard2 = self.residency.lock();
@@ -1435,12 +1478,20 @@ impl SlabPool {
                                 if guard2.pages.get(&victim_page)
                                     == Some(&PageState::Resident(victim_frame))
                                     && !frame2.is_dirty()
+                                    && frame2.consistent_generation(victim_page) == Some(seq_before)
                                     && frame2.try_claim()
                                 {
-                                    let _ = guard2.ring.remove_kicked(frame_idx)?;
-                                    let ready =
-                                        self.finish_evicted_frame(&mut guard2, victim_frame)?;
-                                    guard2.free.push(ready);
+                                    if frame2.is_dirty()
+                                        || frame2.consistent_generation(victim_page)
+                                            != Some(seq_before)
+                                    {
+                                        frame2.release_claim();
+                                    } else {
+                                        let _ = guard2.ring.remove_kicked(frame_idx)?;
+                                        let ready =
+                                            self.finish_evicted_frame(&mut guard2, victim_frame)?;
+                                        guard2.free.push(ready);
+                                    }
                                 }
                             }
                         }

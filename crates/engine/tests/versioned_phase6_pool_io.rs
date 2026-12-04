@@ -1091,3 +1091,363 @@ fn p6_simulated_io_ring_disk_crash_injection_zero_lost_commits_zero_corrupt_page
         "non-vacuity: power cuts across crash sweeps must inject >= 1 torn sector write"
     );
 }
+
+/// Regression (`AC-T1.1.1`, `AC-T1.3.1`): `SlabPool::fix_with_writeback` never drops a concurrent
+/// write made while writeback is in flight, and restores the frame's dirty bit if `writeback`
+/// returns `Err` or unwinds via panic, under BOTH `EvictionPolicy::Sieve` and `S3Fifo`.
+#[test]
+fn p6_slab_writeback_preserves_concurrent_write_and_restores_dirty_on_error_or_panic() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    fn write_word0(pool: &SlabPool, page: PageId, value: u64) {
+        let pinned = pool
+            .fix(page, |_| {
+                panic!("page {} must already be resident", page.get())
+            })
+            .unwrap();
+        let latch = pinned.try_write_lock().unwrap();
+        latch.write_words(0, &[value]).unwrap();
+        drop(latch);
+        pinned.mark_dirty();
+    }
+
+    for policy in [EvictionPolicy::Sieve, EvictionPolicy::S3Fifo] {
+        // Part A: concurrent write B while writeback is persisting A must never be lost.
+        {
+            let pool = slab_pool(1, policy);
+            assert_eq!(pool.stats().capacity_frames, 1);
+            let disk: Mutex<HashMap<u64, Vec<u64>>> = Mutex::new(HashMap::new());
+
+            drop(pool.fix(page_id(1), |_| Ok(())).unwrap());
+            write_word0(&pool, page_id(1), 0xA0A0);
+
+            let (copied_tx, copied_rx) = mpsc::channel::<()>();
+            let (written_tx, written_rx) = mpsc::channel::<()>();
+            let writebacks = Mutex::new(0u32);
+            std::thread::scope(|s| {
+                let pool_ref = &pool;
+                let writer = s.spawn(move || {
+                    copied_rx.recv().unwrap();
+                    write_word0(pool_ref, page_id(1), 0xB0B0);
+                    written_tx.send(()).unwrap();
+                });
+                let mut first = true;
+                let loaded = pool.fix_with_writeback(
+                    page_id(2),
+                    |_| Ok(()),
+                    |victim, frame| {
+                        let mut words = [0u64; PAGE_WORDS];
+                        frame
+                            .try_read_page_words(victim, &mut words)
+                            .map_err(|e| LimboError::InternalError(format!("{e:?}")))?;
+                        disk.lock().unwrap().insert(victim.get(), words.to_vec());
+                        *writebacks.lock().unwrap() += 1;
+                        if first {
+                            first = false;
+                            copied_tx.send(()).unwrap();
+                            written_rx.recv().unwrap();
+                        }
+                        Ok(())
+                    },
+                );
+                match loaded {
+                    Ok(p2) => drop(p2),
+                    Err(LimboError::Busy) => {}
+                    Err(other) => panic!("{policy:?}: unexpected error {other:?}"),
+                }
+                writer.join().unwrap();
+            });
+            assert!(*writebacks.lock().unwrap() >= 1);
+
+            let p1 = pool
+                .fix_with_writeback(
+                    page_id(1),
+                    |latch| {
+                        let words = disk.lock().unwrap().get(&1).cloned().ok_or_else(|| {
+                            LimboError::InternalError("page 1 missing from disk".into())
+                        })?;
+                        latch
+                            .write_words(0, &words)
+                            .map_err(|e| LimboError::InternalError(format!("{e:?}")))
+                    },
+                    |victim, frame| {
+                        let mut words = [0u64; PAGE_WORDS];
+                        frame
+                            .try_read_page_words(victim, &mut words)
+                            .map_err(|e| LimboError::InternalError(format!("{e:?}")))?;
+                        disk.lock().unwrap().insert(victim.get(), words.to_vec());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let mut words = [0u64; PAGE_WORDS];
+            p1.frame()
+                .try_read_page_words(page_id(1), &mut words)
+                .unwrap();
+            assert_eq!(words[0], 0xB0B0, "{policy:?}: concurrent write 0xB0B0 lost");
+            drop(p1);
+
+            // Evicting page 1 cleanly now must leave 0xB0B0 on disk.
+            let p3 = pool
+                .fix_with_writeback(
+                    page_id(3),
+                    |_| Ok(()),
+                    |victim, frame| {
+                        let mut words = [0u64; PAGE_WORDS];
+                        frame
+                            .try_read_page_words(victim, &mut words)
+                            .map_err(|e| LimboError::InternalError(format!("{e:?}")))?;
+                        disk.lock().unwrap().insert(victim.get(), words.to_vec());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            drop(p3);
+            assert_eq!(
+                disk.lock().unwrap().get(&1).map(|w| w[0]),
+                Some(0xB0B0),
+                "{policy:?}: disk must hold 0xB0B0 after clean eviction"
+            );
+        }
+
+        // Part B: writeback returning `Err` must restore `dirty = true`.
+        {
+            let pool = slab_pool(1, policy);
+            drop(pool.fix(page_id(1), |_| Ok(())).unwrap());
+            write_word0(&pool, page_id(1), 0xC0C0);
+
+            let err = pool.fix_with_writeback(
+                page_id(2),
+                |_| Ok(()),
+                |_, _| Err(LimboError::InternalError("simulated io failure".into())),
+            );
+            assert!(err.is_err(), "{policy:?}: writeback error must propagate");
+            assert!(
+                matches!(pool.fix(page_id(2), |_| Ok(())), Err(LimboError::Busy)),
+                "{policy:?}: dirty bit must stay set after failed writeback"
+            );
+            let mut persisted = None;
+            let p2 = pool
+                .fix_with_writeback(
+                    page_id(2),
+                    |_| Ok(()),
+                    |victim, frame| {
+                        let mut w = [0u64; 1];
+                        frame
+                            .try_read_cell_words(victim, 0..1, &mut w)
+                            .map_err(|_| LimboError::Busy)?;
+                        persisted = Some((victim, w[0]));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            drop(p2);
+            assert_eq!(persisted, Some((page_id(1), 0xC0C0)));
+        }
+
+        // Part C: writeback panicking must unwind cleanly, restoring `dirty = true` and unpinning.
+        {
+            let pool = slab_pool(1, policy);
+            drop(pool.fix(page_id(1), |_| Ok(())).unwrap());
+            write_word0(&pool, page_id(1), 0xD0D0);
+
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = pool.fix_with_writeback(
+                    page_id(2),
+                    |_| Ok(()),
+                    |_, _| panic!("simulated writeback panic"),
+                );
+            }));
+            assert!(unwound.is_err(), "{policy:?}: expected simulated panic");
+            assert!(
+                matches!(pool.fix(page_id(2), |_| Ok(())), Err(LimboError::Busy)),
+                "{policy:?}: panicked writeback must restore dirty bit and release pin"
+            );
+            let mut persisted = None;
+            let p2 = pool
+                .fix_with_writeback(
+                    page_id(2),
+                    |_| Ok(()),
+                    |victim, frame| {
+                        let mut w = [0u64; 1];
+                        frame
+                            .try_read_cell_words(victim, 0..1, &mut w)
+                            .map_err(|_| LimboError::Busy)?;
+                        persisted = Some((victim, w[0]));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            drop(p2);
+            assert_eq!(persisted, Some((page_id(1), 0xD0D0)));
+        }
+    }
+}
+
+/// Regression (`AC-T1.3.1`, `§13.1 Risk #5`): `SlabPool::fix` succeeds under BOTH `Sieve` and
+/// `S3Fifo` whenever any clean evictable frame exists (unvisited or visited) beside dirty frames,
+/// and refuses with `LimboError::Busy` only when no clean evictable frame remains.
+#[test]
+fn p6_slab_fix_evicts_clean_frame_before_kicking_dirty_under_both_policies() {
+    for policy in [EvictionPolicy::Sieve, EvictionPolicy::S3Fifo] {
+        // Case 1: dirty unvisited page 1 at tail, clean unvisited page 2 behind it.
+        {
+            let pool = slab_pool(2, policy);
+            assert_eq!(pool.stats().capacity_frames, 2);
+            {
+                let p1 = pool.fix(page_id(1), |_| Ok(())).unwrap();
+                let wl = p1.try_write_lock().unwrap();
+                wl.write_words(0, &[0x1111]).unwrap();
+                drop(wl);
+                p1.mark_dirty();
+            }
+            drop(pool.fix(page_id(2), |_| Ok(())).unwrap());
+
+            let p3 = pool
+                .fix(page_id(3), |_| Ok(()))
+                .unwrap_or_else(|e| panic!("{policy:?} case 1 refused with {e:?}"));
+            assert_eq!(pool.resident(page_id(2)), None);
+            assert!(pool.resident(page_id(1)).is_some());
+            assert!(pool.eviction_stats().max_scan_steps <= 4);
+
+            // Case 3: once page 3 is also marked dirty (dirty-only pool), plain `fix` refuses Busy.
+            p3.mark_dirty();
+            drop(p3);
+            assert!(
+                matches!(pool.fix(page_id(4), |_| Ok(())), Err(LimboError::Busy)),
+                "{policy:?}: dirty-only pool must refuse plain fix with Busy"
+            );
+            assert!(pool.resident(page_id(1)).is_some());
+            assert!(pool.resident(page_id(3)).is_some());
+        }
+
+        // Case 2: dirty unvisited page 1 at tail, clean VISITED page 2 behind it.
+        {
+            let pool = slab_pool(2, policy);
+            {
+                let p1 = pool.fix(page_id(1), |_| Ok(())).unwrap();
+                let wl = p1.try_write_lock().unwrap();
+                wl.write_words(0, &[0x2222]).unwrap();
+                drop(wl);
+                p1.mark_dirty();
+            }
+            // Load page 2 and touch it again so visited=true / freq>=1.
+            drop(pool.fix(page_id(2), |_| Ok(())).unwrap());
+            drop(pool.fix(page_id(2), |_| panic!("page 2 must hit")).unwrap());
+
+            let p3 = pool
+                .fix(page_id(3), |_| Ok(()))
+                .unwrap_or_else(|e| panic!("{policy:?} case 2 refused with {e:?}"));
+            drop(p3);
+            assert_eq!(pool.resident(page_id(2)), None);
+            assert!(pool.resident(page_id(1)).is_some());
+            assert!(pool.eviction_stats().max_scan_steps <= 4);
+        }
+    }
+}
+
+/// Regression (`AC-T1.1.1`, `AC-T1.4.4`): concurrent `disk::Files::read_at` / `read_run` on
+/// `File::Data` execute cleanly in parallel alongside `Journal` syncs and `Spill` writes with 0
+/// steady-state heap allocations on `File::Data` reads.
+#[test]
+fn p6_live_disk_files_concurrent_data_reads_and_zero_allocs() {
+    const PAGES: u64 = 64;
+    const READERS: usize = 8;
+    const READS_PER_THREAD: usize = 256;
+
+    let dir = tempfile::tempdir().unwrap();
+    let files = Arc::new(Files::open(dir.path(), 2).unwrap());
+    let mut page_buf = [0u8; PAGE_SIZE];
+    for p in 0..PAGES {
+        fill_pattern(p + 1, 3, &mut page_buf);
+        files
+            .write_at(File::Data, p * (PAGE_SIZE as u64), &page_buf)
+            .unwrap();
+    }
+    files.sync(File::Data).unwrap();
+
+    // Prime one Data read so any lazy per-thread read shard (Windows) is active, then verify 0 allocs.
+    let mut probe = [0u8; PAGE_SIZE];
+    assert_eq!(files.read_at(File::Data, 0, &mut probe).unwrap(), PAGE_SIZE);
+    assert!(matches_pattern(1, 3, &probe));
+    let data_read_allocs = count_allocs(|| {
+        for p in 0..PAGES {
+            let n = files
+                .read_at(File::Data, p * (PAGE_SIZE as u64), &mut probe)
+                .unwrap();
+            assert_eq!(n, PAGE_SIZE);
+        }
+    });
+    assert_eq!(
+        data_read_allocs, 0,
+        "steady-state Files::read_at(File::Data) must perform 0 heap allocations"
+    );
+
+    let start = Barrier::new(READERS + 1);
+    let readers_done = AtomicBool::new(false);
+    let completed = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        let f_writer = Arc::clone(&files);
+        let start_w = &start;
+        let done_w = &readers_done;
+        let writer = s.spawn(move || {
+            let mut jbuf = [0x5Au8; PAGE_SIZE];
+            let mut sbuf = [0xC3u8; PAGE_SIZE];
+            start_w.wait();
+            let mut step = 0u64;
+            while !done_w.load(Ordering::Acquire) || step < 4 {
+                jbuf[0] = (step & 0xFF) as u8;
+                sbuf[0] = ((step >> 1) & 0xFF) as u8;
+                f_writer.write_sync(File::Journal, 0, &jbuf).unwrap();
+                f_writer
+                    .write_at(File::Spill, (step % 8) * (PAGE_SIZE as u64), &sbuf)
+                    .unwrap();
+                step += 1;
+            }
+            step
+        });
+
+        let handles: Vec<_> = (0..READERS)
+            .map(|tid| {
+                let f = Arc::clone(&files);
+                let start_r = &start;
+                let completed_r = &completed;
+                s.spawn(move || {
+                    let mut buf = [0u8; PAGE_SIZE];
+                    let mut run_a = [0u8; PAGE_SIZE];
+                    let mut run_b = [0u8; PAGE_SIZE];
+                    start_r.wait();
+                    for iter in 0..READS_PER_THREAD {
+                        let p = ((tid * 17 + iter * 7) as u64) % PAGES;
+                        let n = f
+                            .read_at(File::Data, p * (PAGE_SIZE as u64), &mut buf)
+                            .unwrap();
+                        assert_eq!(n, PAGE_SIZE);
+                        assert!(matches_pattern(p + 1, 3, &buf), "corrupt Data page {p}");
+                        if f.reads_runs() && p + 1 < PAGES && iter % 8 == 0 {
+                            let mut slices = [&mut run_a[..], &mut run_b[..]];
+                            let got = f
+                                .read_run(File::Data, p * (PAGE_SIZE as u64), &mut slices)
+                                .unwrap();
+                            assert_eq!(got, PAGE_SIZE * 2);
+                            assert!(matches_pattern(p + 1, 3, &run_a));
+                            assert!(matches_pattern(p + 2, 3, &run_b));
+                        }
+                        completed_r.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        readers_done.store(true, Ordering::Release);
+        assert!(writer.join().unwrap() >= 4);
+    });
+    assert_eq!(
+        completed.load(Ordering::Relaxed),
+        (READERS * READS_PER_THREAD) as u64
+    );
+}

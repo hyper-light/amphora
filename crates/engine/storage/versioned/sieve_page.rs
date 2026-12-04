@@ -707,6 +707,15 @@ impl EvictionRing {
         Ok(Some(link.page))
     }
 
+    /// Whether `frame_idx` currently resides in any eviction queue (not `Queue::Free`).
+    #[must_use]
+    pub(crate) fn is_resident(&self, frame_idx: u32) -> bool {
+        usize::try_from(frame_idx)
+            .ok()
+            .and_then(|at| self.links.get(at))
+            .is_some_and(|link| link.queue != Queue::Free)
+    }
+
     /// Completes eviction of a dirty frame returned by [`EvictDecision::KickDirtyWriteback`]
     /// once its caller has written it back clean.
     pub(crate) fn remove_kicked(&mut self, frame_idx: u32) -> Result<Option<u64>> {
@@ -812,6 +821,7 @@ impl EvictionRing {
         let resident = u64::from(self.sieve.len);
         let budget = resident.saturating_mul(2);
         let mut cursor = self.hand.or(self.sieve.tail);
+        let mut first_dirty: Option<(u32, Option<u32>)> = None;
         while *steps < budget {
             let Some(frame) = cursor else {
                 break;
@@ -834,12 +844,17 @@ impl EvictionRing {
             }
             if frames.is_dirty(frame)? {
                 frames.release_claim(frame)?;
-                self.hand = next;
-                return Ok(EvictDecision::KickDirtyWriteback { frame_idx: frame });
+                first_dirty.get_or_insert((frame, next));
+                cursor = next;
+                continue;
             }
             self.hand = next.filter(|next| *next != frame);
             self.unlink(frame)?;
             return Ok(EvictDecision::Evict { frame_idx: frame });
+        }
+        if let Some((frame_idx, hand_next)) = first_dirty {
+            self.hand = hand_next;
+            return Ok(EvictDecision::KickDirtyWriteback { frame_idx });
         }
         self.hand = cursor;
         Err(LimboError::Busy)
@@ -847,9 +862,9 @@ impl EvictionRing {
 
     /// The first pass follows `S3-FIFO` for at most as many steps as there are resident frames,
     /// looking at each frame of the small FIFO at most once; a frame it cannot take (pinned,
-    /// dirty, or pinned in a race with the claim) goes to its queue's head. It names the first
-    /// dirty victim only when it found no clean one; failing both, the second pass takes the
-    /// coldest frame no one pins.
+    /// dirty, or pinned in a race with the claim) goes to its queue's head. When the first pass
+    /// finds no clean victim, the second pass takes the coldest clean unpinned frame, naming a
+    /// dirty victim only when no clean unpinned frame exists.
     fn evict_s3fifo(
         &mut self,
         frames: &mut impl FrameMetaView,
@@ -857,7 +872,6 @@ impl EvictionRing {
     ) -> Result<EvictDecision> {
         let resident = u64::from(self.small.len.saturating_add(self.main.len));
         let mut small_looks = self.small.len;
-        let mut first_dirty = None;
         while *steps < resident {
             let from_small =
                 small_looks > 0 && (self.small.len >= self.small_target || self.main.len == 0);
@@ -889,15 +903,8 @@ impl EvictionRing {
             }
             match self.take(frames, queue, frame)? {
                 Taken::Evicted => return Ok(EvictDecision::Evict { frame_idx: frame }),
-                Taken::Dirty => {
-                    first_dirty.get_or_insert(frame);
-                    self.requeue(queue, queue, frame)?;
-                }
-                Taken::Pinned => self.requeue(queue, queue, frame)?,
+                Taken::Dirty | Taken::Pinned => self.requeue(queue, queue, frame)?,
             }
-        }
-        if let Some(frame_idx) = first_dirty {
-            return Ok(EvictDecision::KickDirtyWriteback { frame_idx });
         }
         self.evict_coldest(frames, steps, resident)
     }

@@ -1712,26 +1712,28 @@ impl Pool {
             .ok_or(LimboError::IntegerOverflow)
     }
 
-    /// Re-admits `fr`'s still-resident page into `EvictionRing` if `evict` failed (e.g., disk
-    /// spill error) after the frame had already been popped from the eviction ring.
-    fn restore_eviction_if_resident(&self, i: usize, fr: &Frame) {
+    /// Re-admits `fr`'s still-resident page into `EvictionRing` if `evict` failed after the frame
+    /// had already been popped from the eviction ring, returning any error instead of silently
+    /// orphaning a resident frame outside eviction tracking.
+    fn restore_eviction_if_resident(&self, i: usize, fr: &Frame) -> Result<()> {
         let page = fr.tag.load(Ordering::Acquire);
-        let Ok(idx) = u32::try_from(i) else {
-            return;
-        };
         if page == 0 {
-            return;
+            return Ok(());
         }
+        let idx = u32::try_from(i).map_err(|_| LimboError::IntegerOverflow)?;
         let mut ring = self.eviction.lock();
         self.eviction_locks.fetch_add(1, Ordering::Relaxed);
-        let Ok(made) = u32::try_from(self.frames_made()) else {
-            return;
-        };
-        let need = idx.saturating_add(1).max(made);
-        if ring.grow_to(need).is_ok() {
-            let mut view = PoolFrameView::new(self, ring.frame_count());
-            let _ = ring.admit_with(&mut view, idx, page);
+        if ring.is_resident(idx) {
+            return Ok(());
         }
+        let made = u32::try_from(self.frames_made()).map_err(|_| LimboError::IntegerOverflow)?;
+        let need = idx
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?
+            .max(made);
+        ring.grow_to(need)?;
+        let mut view = PoolFrameView::new(self, ring.frame_count());
+        ring.admit_with(&mut view, idx, page)
     }
 
     /// Page `page` put in a frame unless one holds it by now: zeroed and dirty if `zero` (a new
@@ -1751,7 +1753,7 @@ impl Pool {
         let fr = self.frame(i)?;
         if let Err(err) = self.evict(i, fr, &g, already_unlinked) {
             if already_unlinked {
-                self.restore_eviction_if_resident(i, fr);
+                self.restore_eviction_if_resident(i, fr)?;
             }
             return Err(err);
         }
@@ -1832,6 +1834,12 @@ impl Pool {
         })?;
         let opt = self.slab_frame(fid)?;
         self.spill_frame(fr, held)?;
+        let wl = opt.try_write_lock().ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "versioned storage: evicting latched slab frame {}",
+                fid.index()
+            ))
+        })?;
         if !already_unlinked {
             if let Ok(idx) = u32::try_from(i) {
                 let mut ring = self.eviction.lock();
@@ -1839,12 +1847,6 @@ impl Pool {
                 let _ = ring.remove(idx, true)?;
             }
         }
-        let wl = opt.try_write_lock().ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "versioned storage: evicting latched slab frame {}",
-                fid.index()
-            ))
-        })?;
         let evicted_ver = wl.unlock_seq() >> 1;
         wl.retag_page(None);
         drop(wl);
@@ -2020,10 +2022,11 @@ impl Pool {
             };
             let fj = self.frame(j)?;
             if let Err(err) = self.evict(j, fj, &gj, false) {
-                self.restore_eviction_if_resident(j, fj);
+                let restore = self.restore_eviction_if_resident(j, fj);
                 for (.., idx, frame, guard) in run {
                     self.release_unused_frame(idx, frame, guard);
                 }
+                restore?;
                 return Err(err);
             }
             run.push((q, s, j, fj, gj));
@@ -4078,5 +4081,53 @@ mod tests {
 
         drop(pool2);
         assert_eq!(src2.inner.held(), 0);
+    }
+
+    /// Do: (1) unlink a resident frame from `EvictionRing` and call `restore_eviction_if_resident`
+    /// twice; (2) fill a 1-frame pool with a dirty page, fail its `File::Spill` write during
+    /// eviction, then clear the fault and evict again.
+    /// Expect: `restore_eviction_if_resident` re-admits cleanly and returns `Ok(())` when already
+    /// resident; the failed spill never orphans the dirty frame outside the eviction ring.
+    #[test]
+    fn restore_eviction_if_resident_never_orphans_frame_on_failed_spill() {
+        let disk = Arc::new(Simulated::new(19, 1).unwrap());
+        let mut page1 = [0u8; PAGE_SIZE];
+        page1[0] = 0x11;
+        let mut page2 = [0u8; PAGE_SIZE];
+        page2[0] = 0x7E;
+        disk.write_at(File::Data, PAGE_SIZE as u64, &page1).unwrap();
+        disk.write_sync(File::Data, 2 * (PAGE_SIZE as u64), &page2)
+            .unwrap();
+        let pool = Pool::backed(1, disk.clone(), 2).unwrap();
+        pool.set_read_ahead(false);
+
+        {
+            let mut w = pool.write(1).unwrap();
+            w[0] = 0x55;
+        }
+        assert!(pool.eviction.lock().is_resident(0));
+
+        // Direct test of `restore_eviction_if_resident`: idempotent when resident, re-admits when unlinked.
+        let fr0 = pool.frame(0).unwrap();
+        pool.restore_eviction_if_resident(0, fr0).unwrap();
+        assert!(pool.eviction.lock().is_resident(0));
+        let _ = pool.eviction.lock().remove(0, false).unwrap();
+        assert!(!pool.eviction.lock().is_resident(0));
+        pool.restore_eviction_if_resident(0, fr0).unwrap();
+        assert!(pool.eviction.lock().is_resident(0));
+
+        // Fail the next disk operation (spill write for page 1) during eviction for page 2.
+        disk.crash_after(0);
+        assert!(pool.read(2).is_err());
+        assert!(
+            pool.eviction.lock().is_resident(0),
+            "failed spill must keep frame 0 in EvictionRing"
+        );
+        assert_eq!(pool.read(1).unwrap()[0], 0x55);
+
+        // Once disk recovers, frame 0 is still tracked and evicts cleanly for page 2.
+        disk.restart_process();
+        assert_eq!(pool.read(2).unwrap()[0], 0x7E);
+        assert_eq!(pool.read(1).unwrap()[0], 0x55);
     }
 }
