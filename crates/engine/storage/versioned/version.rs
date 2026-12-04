@@ -45,8 +45,8 @@
 use super::blink::{Cell, Change, Descender, LeafBatchOutcome, Tree};
 use super::credit_lease::{CreditLease, HierarchicalBudget};
 use super::epoch_slots::{
-    EpochGuard, TreeTable, TxnStatus, TxnStatusTable, WorkerTable, STATUS_ABORTED, STATUS_OPEN,
-    STATUS_PENDING_BIT,
+    EpochGuard, TreeSlotState, TreeTable, TxnStatus, TxnStatusTable, WorkerTable, STATUS_ABORTED,
+    STATUS_OPEN, STATUS_PENDING_BIT,
 };
 use super::escrow_bamboo::{EscrowReservation, EscrowSlot, EscrowSlotId, EscrowTable};
 use super::hdcc_caracal::{HotKeyController, HotKeySketch};
@@ -1636,6 +1636,15 @@ impl Snapshot {
             own: None,
         }
     }
+
+    /// This snapshot seeing only committed rows at `self.start` (excluding uncommitted own writes).
+    #[inline]
+    pub(super) const fn committed_only(self) -> Self {
+        Self {
+            start: self.start,
+            own: None,
+        }
+    }
 }
 
 /// Reusable per-connection transaction scratch bundle holding a warm [`TxnArena`], [`CreditLease`],
@@ -1664,6 +1673,10 @@ pub struct TxnScratch {
     ewma_trees_len: u64,
     ewma_locked_len: u64,
     ewma_reads_len: u64,
+    /// Weak handle to the owning [`Versioned::trees`] table carried across transactions so
+    /// [`Txn::drop`] can release any remaining `RowidAllocator` active-user registrations with
+    /// zero steady-state refcount traffic.
+    rowid_table: Option<Weak<TreeTable<TreeSlotEntry>>>,
 }
 
 struct TxnScratchParts {
@@ -1685,6 +1698,7 @@ struct TxnScratchParts {
     ewma_trees_len: u64,
     ewma_locked_len: u64,
     ewma_reads_len: u64,
+    rowid_table: Option<Weak<TreeTable<TreeSlotEntry>>>,
 }
 
 impl TxnScratch {
@@ -1712,6 +1726,7 @@ impl TxnScratch {
             ewma_trees_len: 0,
             ewma_locked_len: 0,
             ewma_reads_len: 0,
+            rowid_table: None,
         }
     }
 
@@ -1729,6 +1744,7 @@ impl TxnScratch {
         let locked = std::mem::take(&mut self.locked);
         let reads = std::mem::take(&mut self.reads);
         let retained_charged = std::mem::take(&mut self.retained_charged);
+        let rowid_table = self.rowid_table.take();
         TxnScratchParts {
             arena,
             lease,
@@ -1748,6 +1764,7 @@ impl TxnScratch {
             ewma_trees_len: self.ewma_trees_len,
             ewma_locked_len: self.ewma_locked_len,
             ewma_reads_len: self.ewma_reads_len,
+            rowid_table,
         }
     }
 
@@ -1898,19 +1915,68 @@ pub struct Txn {
     /// point read; `rollback_to` restores point reads for `sp.changed..fww_subsumed_end` before
     /// truncating writes so FWW-subsumed reads stay intact across subtransaction rollback.
     fww_subsumed_end: usize,
-    /// Monotonic per-tree `RowidAllocator` bumps made by this transaction, coalesced when
-    /// contiguous, so statement/transaction rollback can CAS-rewind unused trailing rowids while
-    /// commit raises `committed_max` atomically.
-    rowid_bumps: SmallVec<[RowidBump; 4]>,
+    /// Per-tree `RowidAllocator` active-user tracking (at most one entry per distinct table tree
+    /// touched in this transaction). Each entry owns one `+1` count in that tree's
+    /// `RowidAllocator::state` until released on commit, abort, savepoint rollback, or drop.
+    rowid_trees: SmallVec<[RowidTreeTrack; ROWID_INLINE_TREES]>,
+    /// Weak reference to [`Versioned::trees`] used only by [`Txn::drop`] if the transaction is
+    /// dropped without passing through `commit`, `abort`, or `end_unwritten`.
+    rowid_table: Option<Weak<TreeTable<TreeSlotEntry>>>,
 }
 
-/// One coalesced contiguous advance (or explicit-rowid observation when `before == after`) of a
-/// table tree's lock-free `RowidAllocator`.
+/// Inline capacity for per-transaction touched table-tree rowid tracking and savepoint marks.
+const ROWID_INLINE_TREES: usize = 4;
+
+/// Allocator baseline observed when a transaction first registered on a table tree.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RowidBaseline {
+    /// The allocator was not yet seeded (`initialized == false`) when this transaction entered.
+    Uninitialized,
+    /// The allocator was seeded with `max_rowid == max` when this transaction entered.
+    Initialized(i64),
+}
+
+/// O(1)-per-tree tracking entry for one table tree whose `RowidAllocator` this transaction
+/// registered on. Owns exactly one active-user count in `RowidAllocator::state`.
 #[derive(Clone, Copy, Debug)]
-struct RowidBump {
-    tree: u64,
-    before: i64,
-    after: i64,
+struct RowidTreeTrack {
+    tree_id: u64,
+    baseline: RowidBaseline,
+    max_touched: Option<i64>,
+    has_bump: bool,
+}
+
+impl RowidTreeTrack {
+    #[inline]
+    fn record(&mut self, rowid: i64, bumped: bool) {
+        self.max_touched = Some(self.max_touched.map_or(rowid, |m| m.max(rowid)));
+        if bumped {
+            self.has_bump = true;
+        }
+    }
+
+    #[inline]
+    fn has_bump_at(baseline: RowidBaseline, saved_max: Option<i64>) -> bool {
+        match (baseline, saved_max) {
+            (RowidBaseline::Initialized(init), Some(saved)) => saved > init,
+            (RowidBaseline::Uninitialized, Some(saved)) => saved > 0,
+            (_, None) => false,
+        }
+    }
+}
+
+/// Per-tree savepoint snapshot for the first [`ROWID_INLINE_TREES`] tracked trees.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RowidTreeMark {
+    tree_id: u64,
+    max_touched: Option<i64>,
+}
+
+impl RowidTreeMark {
+    const EMPTY: Self = Self {
+        tree_id: 0,
+        max_touched: None,
+    };
 }
 
 /// How a transaction is isolated where it is not the database's default (docs/design/postgres.md
@@ -2598,48 +2664,57 @@ impl Txn {
         self.fww_subsumed_end = self.fww_subsumed_end.max(self.changed.len());
     }
 
-    /// Records a monotonic advance (`before < after`) or explicit observation (`before == after`)
-    /// of `tree`'s per-tree `RowidAllocator`, coalescing contiguous advances on the same tree.
-    pub(crate) fn note_rowid_bump(&mut self, tree: u64, before: i64, after: i64) {
-        if before == after {
-            if self
-                .rowid_bumps
-                .iter()
-                .any(|b| b.tree == tree && b.after >= after)
-            {
-                return;
-            }
-            self.rowid_bumps.push(RowidBump {
-                tree,
-                before,
-                after,
-            });
-            return;
+    #[inline]
+    fn rowid_tree_index(&self, tree_id: u64) -> Option<usize> {
+        self.rowid_trees
+            .iter()
+            .position(|track| track.tree_id == tree_id)
+    }
+
+    #[inline]
+    fn attach_rowid_table(&mut self, trees: &Arc<TreeTable<TreeSlotEntry>>) {
+        #[cfg(not(shuttle))]
+        let same = self
+            .rowid_table
+            .as_ref()
+            .is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(trees)));
+        #[cfg(shuttle)]
+        let same = self
+            .rowid_table
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|t| Arc::ptr_eq(&t, trees));
+        if !same {
+            self.rowid_table = Some(Arc::downgrade(trees));
         }
-        if let Some(last) = self.rowid_bumps.last_mut() {
-            if last.tree == tree && last.before < last.after && last.after == before {
-                last.after = after;
-                return;
-            }
-        }
-        self.rowid_bumps.push(RowidBump {
-            tree,
-            before,
-            after,
-        });
+    }
+
+    /// Number of distinct table trees currently tracked on this transaction's `RowidAllocator`
+    /// set (exposed to tests to verify O(1)-per-tree scaling).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn rowid_trees_len(&self) -> usize {
+        self.rowid_trees.len()
     }
 
     /// A savepoint here: [`Versioned::rollback_to`] puts the transaction's rows and buffered arena
     /// writes back as they are now.
     pub fn savepoint(&self) -> Savepoint {
+        let mut rowid_marks = [RowidTreeMark::EMPTY; ROWID_INLINE_TREES];
+        for (dst, track) in rowid_marks.iter_mut().zip(self.rowid_trees.iter()) {
+            *dst = RowidTreeMark {
+                tree_id: track.tree_id,
+                max_touched: track.max_touched,
+            };
+        }
         Savepoint {
             txn: self.id,
             ops_bytes: self.redo.len(),
             ops_count: self.redo.op_count(),
             changed: self.changed.len(),
             arena_mark: self.arena.as_ref().map(TxnArena::mark),
-            rowid_bumps_len: self.rowid_bumps.len(),
-            rowid_bumps_last_after: self.rowid_bumps.last().map(|b| b.after),
+            rowid_trees_len: self.rowid_trees.len(),
+            rowid_marks,
         }
     }
 
@@ -3132,6 +3207,7 @@ impl Txn {
             let trees = std::mem::take(&mut self.trees);
             let locked = std::mem::take(&mut self.locked);
             let reads = std::mem::take(&mut self.reads);
+            let rowid_table = self.rowid_table.take();
             // Ownership of `redo.charged + changed_cap_charged` moved into `TxnScratch`.
             self.charged = 0;
 
@@ -3155,6 +3231,7 @@ impl Txn {
                 ewma_trees_len: self.ewma_trees_len,
                 ewma_locked_len: self.ewma_locked_len,
                 ewma_reads_len: self.ewma_reads_len,
+                rowid_table,
             });
         }
 
@@ -3172,6 +3249,7 @@ impl Txn {
         let locked = std::mem::take(&mut self.locked);
         let trees = std::mem::take(&mut self.trees);
         let arena = self.arena.take();
+        self.rowid_table = None;
         drop(changed);
         drop(key_pool);
         drop(redo_bytes);
@@ -3211,6 +3289,19 @@ impl Txn {
 
 impl Drop for Txn {
     fn drop(&mut self) {
+        if !self.rowid_trees.is_empty() {
+            if let Some(table) = self.rowid_table.as_ref().and_then(Weak::upgrade) {
+                for track in self.rowid_trees.drain(..) {
+                    if let Some(slot_id) = track.tree_id.checked_add(1) {
+                        if let Some(entry) = table.get_initialized_unpinned(slot_id) {
+                            entry.with_vtree(VTree::rowid_leave_user);
+                        }
+                    }
+                }
+            } else {
+                self.rowid_trees.clear();
+            }
+        }
         if !self.finalized {
             let raw = self.id ^ TX;
             if let Some(overflow) = self.overflow.take() {
@@ -3240,8 +3331,8 @@ pub struct Savepoint {
     ops_count: u32,
     changed: usize,
     arena_mark: Option<SavepointMark>,
-    rowid_bumps_len: usize,
-    rowid_bumps_last_after: Option<i64>,
+    rowid_trees_len: usize,
+    rowid_marks: [RowidTreeMark; ROWID_INLINE_TREES],
 }
 
 fn no_tree(id: u64) -> LimboError {
@@ -3578,6 +3669,7 @@ impl Clock {
             ewma_trees_len,
             ewma_locked_len,
             ewma_reads_len,
+            rowid_table,
         ) = match scratch {
             Some(s) => {
                 let mut parts = s.into_parts();
@@ -3605,6 +3697,7 @@ impl Clock {
                     parts.ewma_trees_len,
                     parts.ewma_locked_len,
                     parts.ewma_reads_len,
+                    parts.rowid_table,
                 )
             }
             None => (
@@ -3626,6 +3719,7 @@ impl Clock {
                 0,
                 0,
                 0,
+                None,
             ),
         };
 
@@ -3676,7 +3770,8 @@ impl Clock {
             reading: None,
             locked,
             fww_subsumed_end: 0,
-            rowid_bumps: SmallVec::new(),
+            rowid_trees: SmallVec::new(),
+            rowid_table,
         })
     }
 
@@ -4270,24 +4365,51 @@ pub enum BatchInsertOutcome {
     ConflictAt { pos: usize, inserted: usize },
 }
 
-/// Result of [`VTree::try_next_rowid_after`] / [`VTree::init_and_next_rowid_after`]: any
-/// `max_rowid` bump from observing an explicit `after` rowid alongside the newly allocated rowid.
+/// Outcome of a fast-path rowid allocation attempt before falling back to lazy committed seeding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RowidAllocResult {
-    pub(crate) observed: Option<(i64, i64)>,
-    pub(crate) allocated: Option<(i64, Option<i64>)>,
+pub(crate) enum RowidTryAlloc<T> {
+    /// Allocator is not yet seeded; caller must read the committed max rowid and call `init_and_*`.
+    Uninitialized,
+    /// Allocator is seeded (`None` only at `i64::MAX` overflow for random fallback).
+    Ready(Option<T>),
 }
 
-/// Lock-free per-tree monotonic rowid allocator (lazily seeded once from `largest_rowid()` without
+/// Exclusive sole-user rewind bit in [`RowidAllocator::state`] (bit 63). Acquired ONLY via
+/// `compare_exchange(1, 1 | ROWID_REWINDING)` when `active_users == 1`.
+const ROWID_REWINDING: u64 = 1u64 << 63;
+
+/// RAII guard for [`ROWID_REWINDING`], ensuring bit 63 is always cleared (releasing to `0` when
+/// unregistering or `1` when staying registered) even if unwinding occurs.
+struct RewindGuard<'a> {
+    state: &'a AtomicU64,
+    release_state: u64,
+}
+
+impl Drop for RewindGuard<'_> {
+    fn drop(&mut self) {
+        self.state.store(self.release_state, Ordering::Release);
+    }
+}
+
+/// Lock-free per-tree monotonic rowid allocator (lazily seeded once from committed rows without
 /// recording an SSI tail span), eliminating multi-writer `OP_NewRowid` retry storms (`AC-NS.2.1`).
+///
+/// Exclusive sole-user rewind protocol:
+/// - Each transaction registers once per touched tree (`enter_user`) before initializing,
+///   allocating, or observing any rowid on that tree.
+/// - Rewind acquires `ROWID_REWINDING` ONLY when `active_users == 1`, proving zero other live
+///   users exist, zero new users can enter, and zero commits can race.
+/// - Commits raise `committed_max` and `max_rowid` BEFORE decrementing `active_users` (`AcqRel`),
+///   so any subsequent sole-user `AcqRel` CAS sees every committed floor.
 #[repr(align(128))]
 struct RowidAllocator {
     init_lock: Mutex<()>,
     initialized: AtomicBool,
     has_observed: AtomicBool,
+    /// Low 63 bits = `active_users`; bit 63 = [`ROWID_REWINDING`].
+    state: AtomicU64,
     max_rowid: AtomicI64,
-    /// Monotonic floor of the highest committed (or pre-existing seeded) rowid on this tree so
-    /// rollback CAS rewinds never step below a concurrently committed rowid.
+    /// Monotonic floor of the highest committed (or pre-existing seeded) rowid on this tree.
     committed_max: AtomicI64,
 }
 
@@ -4297,43 +4419,63 @@ impl RowidAllocator {
             init_lock: Mutex::new(()),
             initialized: AtomicBool::new(false),
             has_observed: AtomicBool::new(false),
+            state: AtomicU64::new(0),
             max_rowid: AtomicI64::new(0),
             committed_max: AtomicI64::new(i64::MIN),
         }
     }
 
-    /// Fast lock-free allocation when already initialized (`None` if uninitialized), optionally
-    /// observing an explicit `after` rowid first.
     #[inline]
-    fn try_next_rowid_after(&self, after: Option<i64>) -> Option<RowidAllocResult> {
-        if !self.initialized.load(Ordering::Acquire) {
-            return None;
-        }
-        let observed = after.and_then(|seen| self.observe_rowid(seen));
-        Some(RowidAllocResult {
-            observed,
-            allocated: self.allocate_cas(),
-        })
+    fn is_initialized(&self) -> bool {
+        self.initialized.load(Ordering::Acquire)
     }
 
-    /// Fast lock-free block reservation when already initialized (`None` if uninitialized).
-    /// Returns `Some(Some(base_max))` reserving strictly disjoint rowids
-    /// `(base_max + 1)..=(base_max + count)`, or `Some(None)` on `i64::MAX` overflow.
+    /// Registers one live transaction as an active user of this allocator, spinning only during
+    /// the nanosecond exclusive window when a lone transaction is rewinding `max_rowid`.
     #[inline]
-    fn try_next_rowid_block(&self, count: i64) -> Option<Option<i64>> {
-        if !self.initialized.load(Ordering::Acquire) {
-            return None;
+    fn enter_user(&self) -> Result<()> {
+        loop {
+            let s = self.state.load(Ordering::Acquire);
+            if (s & ROWID_REWINDING) != 0 {
+                #[cfg(shuttle)]
+                shuttle::thread::yield_now();
+                #[cfg(not(shuttle))]
+                std::hint::spin_loop();
+                continue;
+            }
+            let next = s
+                .checked_add(1)
+                .filter(|&n| (n & ROWID_REWINDING) == 0)
+                .ok_or(LimboError::IntegerOverflow)?;
+            if self
+                .state
+                .compare_exchange_weak(s, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(());
+            }
         }
-        Some(self.allocate_block_cas(count))
     }
 
-    /// One-time lazy initialization from `seed` followed by lock-free block reservation of
-    /// `(base_max + 1)..=(base_max + count)`.
-    fn init_and_next_rowid_block(&self, seed: Option<i64>, count: i64) -> Option<i64> {
-        self.ensure_initialized(seed);
-        self.allocate_block_cas(count)
+    /// Releases one active-user registration without rewinding `max_rowid`.
+    #[inline]
+    fn leave_user(&self) {
+        self.state.fetch_sub(1, Ordering::AcqRel);
     }
 
+    /// Captures the allocator's baseline while the caller holds an active-user registration.
+    #[inline]
+    fn capture_baseline(&self) -> RowidBaseline {
+        if self.initialized.load(Ordering::Acquire) {
+            RowidBaseline::Initialized(self.max_rowid.load(Ordering::Acquire))
+        } else {
+            RowidBaseline::Uninitialized
+        }
+    }
+
+    /// One-time lazy initialization from committed `seed`. Must be called ONLY while the caller
+    /// holds an active-user registration (`active_users >= 1`) so no concurrent exclusive rewind
+    /// can race initialization.
     fn ensure_initialized(&self, seed: Option<i64>) {
         if !self.initialized.load(Ordering::Acquire) {
             let _guard = self.init_lock.lock();
@@ -4361,17 +4503,6 @@ impl RowidAllocator {
                 }
                 self.initialized.store(true, Ordering::Release);
             }
-        }
-    }
-
-    /// One-time lazy initialization from committed `seed`, optional explicit `after` observation,
-    /// and lock-free allocation.
-    fn init_and_next_rowid_after(&self, seed: Option<i64>, after: Option<i64>) -> RowidAllocResult {
-        self.ensure_initialized(seed);
-        let observed = after.and_then(|seen| self.observe_rowid(seen));
-        RowidAllocResult {
-            observed,
-            allocated: self.allocate_cas(),
         }
     }
 
@@ -4409,21 +4540,16 @@ impl RowidAllocator {
         }
     }
 
-    /// Observes an explicitly inserted table rowid so subsequent auto-generated rowids remain
-    /// strictly greater (SQLite rowid monotonicity). Returns `Some((before, rowid))` if `rowid`
-    /// advanced `max_rowid`, `Some((rowid, rowid))` if `rowid > committed_max` while `<= max_rowid`
-    /// (requiring a `note_committed_rowid` floor raise on commit), or `None` if already below
-    /// `committed_max`.
+    /// Observes an explicitly inserted table rowid while the caller holds an active-user
+    /// registration. Returns `true` iff `max_rowid` was advanced to `rowid`.
     #[inline]
-    fn observe_rowid(&self, rowid: i64) -> Option<(i64, i64)> {
-        if rowid <= self.committed_max.load(Ordering::Acquire) {
-            return None;
+    fn observe_rowid_registered(&self, rowid: i64) -> bool {
+        if !self.initialized.load(Ordering::Acquire) {
+            // Prevent a subsequent negative-seed `ensure_initialized` from lowering `max_rowid`
+            // from `0` below an already-observed negative rowid.
+            self.has_observed.store(true, Ordering::Release);
         }
         let mut cur = self.max_rowid.load(Ordering::Acquire);
-        if rowid <= cur {
-            return Some((rowid, rowid));
-        }
-        self.has_observed.store(true, Ordering::Release);
         while rowid > cur {
             match self.max_rowid.compare_exchange_weak(
                 cur,
@@ -4431,15 +4557,14 @@ impl RowidAllocator {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some((cur, rowid)),
+                Ok(_) => return true,
                 Err(actual) => cur = actual,
             }
         }
-        Some((rowid, rowid))
+        false
     }
 
-    /// Permanently raises the committed rowid floor on commit so no concurrent rollback can rewind
-    /// `max_rowid` below `rowid`.
+    /// Permanently raises the committed rowid floor on commit before releasing `active_users`.
     #[inline]
     fn note_committed_rowid(&self, rowid: i64) {
         if self.committed_max.load(Ordering::Acquire) < rowid {
@@ -4450,22 +4575,102 @@ impl RowidAllocator {
         }
     }
 
-    /// Best-effort lock-free CAS rewind of an unused reserved interval `(before, after]` on
-    /// statement or transaction rollback, clamped above `committed_max` and skipped immediately
-    /// if a concurrent writer has already advanced `max_rowid` past `after`.
+    /// Attempts an exclusive sole-user rewind back to `baseline` (clamped at `committed_max`) and
+    /// releases this transaction's active-user registration atomically. If another transaction is
+    /// active (`active_users > 1`) or `has_bump == false`, leaves `max_rowid` untouched and only
+    /// decrements `active_users`.
     #[inline]
-    fn rewind_rowid(&self, before: i64, after: i64) {
-        if before >= after {
+    fn try_exclusive_rewind_and_leave(&self, baseline: RowidBaseline, has_bump: bool) {
+        if !has_bump {
+            self.leave_user();
             return;
         }
-        let floor = self.committed_max.load(Ordering::Acquire);
-        let target = before.max(floor);
-        if target >= after {
+        if self
+            .state
+            .compare_exchange(1, 1 | ROWID_REWINDING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.leave_user();
             return;
         }
-        let _ = self
-            .max_rowid
-            .compare_exchange(after, target, Ordering::AcqRel, Ordering::Acquire);
+        let _guard = RewindGuard {
+            state: &self.state,
+            release_state: 0,
+        };
+        let committed = self.committed_max.load(Ordering::Acquire);
+        match baseline {
+            RowidBaseline::Initialized(init_max) => {
+                let target = init_max.max(committed);
+                let cur = self.max_rowid.load(Ordering::Acquire);
+                if target < cur {
+                    self.max_rowid.store(target, Ordering::Release);
+                }
+            }
+            RowidBaseline::Uninitialized => {
+                let target = if committed != i64::MIN { committed } else { 0 };
+                let cur = self.max_rowid.load(Ordering::Acquire);
+                if target < cur {
+                    self.max_rowid.store(target, Ordering::Release);
+                }
+                if committed == i64::MIN && !self.initialized.load(Ordering::Acquire) {
+                    self.has_observed.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// Attempts an exclusive sole-user rewind for `ROLLBACK TO` while keeping this transaction
+    /// registered (`state` returns to `1`). Returns `true` iff the exclusive rewind executed.
+    #[inline]
+    fn try_exclusive_rewind_staying(
+        &self,
+        baseline: RowidBaseline,
+        saved_max_touched: Option<i64>,
+    ) -> bool {
+        if self
+            .state
+            .compare_exchange(1, 1 | ROWID_REWINDING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let _guard = RewindGuard {
+            state: &self.state,
+            release_state: 1,
+        };
+        let committed = self.committed_max.load(Ordering::Acquire);
+        let target = match (baseline, saved_max_touched) {
+            (RowidBaseline::Initialized(init_max), Some(saved)) => {
+                init_max.max(saved).max(committed)
+            }
+            (RowidBaseline::Initialized(init_max), None) => init_max.max(committed),
+            (RowidBaseline::Uninitialized, Some(saved)) => {
+                if committed != i64::MIN {
+                    saved.max(committed)
+                } else {
+                    saved.max(0)
+                }
+            }
+            (RowidBaseline::Uninitialized, None) => {
+                if committed != i64::MIN {
+                    committed
+                } else {
+                    0
+                }
+            }
+        };
+        let cur = self.max_rowid.load(Ordering::Acquire);
+        if target < cur {
+            self.max_rowid.store(target, Ordering::Release);
+        }
+        if matches!(baseline, RowidBaseline::Uninitialized)
+            && committed == i64::MIN
+            && saved_max_touched.is_none()
+            && !self.initialized.load(Ordering::Acquire)
+        {
+            self.has_observed.store(false, Ordering::Release);
+        }
+        true
     }
 }
 
@@ -4515,50 +4720,64 @@ impl VTree {
         }
     }
 
-    /// Lock-free next rowid fast path when already seeded (`None` if not yet initialized).
     #[inline]
-    pub(crate) fn try_next_rowid_after(&self, after: Option<i64>) -> Option<RowidAllocResult> {
-        self.rowid_alloc.try_next_rowid_after(after)
+    fn rowid_is_initialized(&self) -> bool {
+        self.rowid_alloc.is_initialized()
     }
 
-    /// Lazily seeds the per-tree rowid allocator from committed `seed`, optionally observes an
-    /// explicit `after` rowid, and allocates the next rowid.
-    pub(crate) fn init_and_next_rowid_after(
-        &self,
-        seed: Option<i64>,
-        after: Option<i64>,
-    ) -> RowidAllocResult {
-        self.rowid_alloc.init_and_next_rowid_after(seed, after)
-    }
-
-    /// Lock-free contiguous rowid block reservation when already seeded (`None` if uninitialized).
     #[inline]
-    pub(crate) fn try_next_rowid_block(&self, count: i64) -> Option<Option<i64>> {
-        self.rowid_alloc.try_next_rowid_block(count)
+    fn rowid_enter_user(&self) -> Result<()> {
+        self.rowid_alloc.enter_user()
     }
 
-    /// Lazily seeds the per-tree rowid allocator from `seed` and reserves `count` contiguous
-    /// disjoint rowids `(base_max + 1)..=(base_max + count)`.
-    pub(crate) fn init_and_next_rowid_block(&self, seed: Option<i64>, count: i64) -> Option<i64> {
-        self.rowid_alloc.init_and_next_rowid_block(seed, count)
-    }
-
-    /// Records an explicitly inserted table rowid so auto-generated rowids stay strictly larger.
     #[inline]
-    pub(crate) fn observe_rowid(&self, rowid: i64) -> Option<(i64, i64)> {
-        self.rowid_alloc.observe_rowid(rowid)
+    fn rowid_leave_user(&self) {
+        self.rowid_alloc.leave_user();
     }
 
-    /// Permanently raises the committed rowid floor after a transaction commits `rowid`.
     #[inline]
-    pub(crate) fn note_committed_rowid(&self, rowid: i64) {
+    fn rowid_capture_baseline(&self) -> RowidBaseline {
+        self.rowid_alloc.capture_baseline()
+    }
+
+    fn rowid_ensure_initialized(&self, seed: Option<i64>) {
+        self.rowid_alloc.ensure_initialized(seed);
+    }
+
+    #[inline]
+    fn rowid_allocate_cas(&self) -> Option<(i64, Option<i64>)> {
+        self.rowid_alloc.allocate_cas()
+    }
+
+    #[inline]
+    fn rowid_allocate_block_cas(&self, count: i64) -> Option<i64> {
+        self.rowid_alloc.allocate_block_cas(count)
+    }
+
+    #[inline]
+    fn rowid_observe_registered(&self, rowid: i64) -> bool {
+        self.rowid_alloc.observe_rowid_registered(rowid)
+    }
+
+    #[inline]
+    fn note_committed_rowid(&self, rowid: i64) {
         self.rowid_alloc.note_committed_rowid(rowid);
     }
 
-    /// CAS-rewinds an unused reserved rowid range `(before, after]` on rollback.
     #[inline]
-    pub(crate) fn rewind_rowid(&self, before: i64, after: i64) {
-        self.rowid_alloc.rewind_rowid(before, after);
+    fn rowid_try_exclusive_rewind_and_leave(&self, baseline: RowidBaseline, has_bump: bool) {
+        self.rowid_alloc
+            .try_exclusive_rewind_and_leave(baseline, has_bump);
+    }
+
+    #[inline]
+    fn rowid_try_exclusive_rewind_staying(
+        &self,
+        baseline: RowidBaseline,
+        saved_max_touched: Option<i64>,
+    ) -> bool {
+        self.rowid_alloc
+            .try_exclusive_rewind_staying(baseline, saved_max_touched)
     }
 
     #[inline]
@@ -6403,6 +6622,28 @@ impl TreeSlotEntry {
     }
 
     #[inline]
+    fn with_vtree(&self, f: impl FnOnce(&VTree)) -> bool {
+        #[cfg(not(shuttle))]
+        {
+            let guard = self.tree.load();
+            if let Some(vt) = guard.as_deref() {
+                f(vt);
+                true
+            } else {
+                false
+            }
+        }
+        #[cfg(shuttle)]
+        {
+            let Some(tree) = self.tree.lock().clone() else {
+                return false;
+            };
+            f(&tree);
+            true
+        }
+    }
+
+    #[inline]
     fn clone_arc(&self) -> Option<Arc<VTree>> {
         #[cfg(not(shuttle))]
         {
@@ -6516,7 +6757,7 @@ pub struct Versioned {
     pub clock: Clock,
     /// Lock-free epoch-pinned segmented tree directory (`epoch_slots::TreeTable`, 1-based slot
     /// IDs `id + 1`). Hot lookups run with zero `RwLock` and zero `Arc::clone`.
-    trees: TreeTable<TreeSlotEntry>,
+    trees: Arc<TreeTable<TreeSlotEntry>>,
     /// Total allocated 0-based tree IDs (including dropped trees whose IDs are never reused).
     tree_slots: AtomicUsize,
     /// Cold DDL serializer guarding `make_tree`, `remake_tree`, and `drop_tree` (never taken by
@@ -6607,7 +6848,7 @@ impl Versioned {
         Ok(Self {
             pool,
             clock: Clock::within(budget),
-            trees: table,
+            trees: Arc::new(table),
             tree_slots: AtomicUsize::new(trees),
             tree_ddl: Mutex::new(()),
             catalog_epoch: AtomicU64::new(0),
@@ -6693,7 +6934,7 @@ impl Versioned {
         Ok(Self {
             pool,
             clock: Clock::within(budget),
-            trees: table,
+            trees: Arc::new(table),
             tree_slots: AtomicUsize::new(roots.len()),
             tree_ddl: Mutex::new(()),
             catalog_epoch: AtomicU64::new(0),
@@ -6822,6 +7063,170 @@ impl Versioned {
         let slot_id = id.checked_add(1)?;
         let entry = self.trees.get_initialized_unpinned(slot_id)?;
         entry.with_ref(f)
+    }
+
+    /// Invokes `f` on tree `id`'s `VTree` if still present, returning `Ok(())` only if the tree
+    /// was explicitly dropped (`Dropping | Dropped | Reclaimed`, whose IDs are never reused) and
+    /// `Err(no_tree(id))` if a non-dropped slot is unexpectedly missing.
+    #[inline]
+    fn with_tree_or_dropped_unpinned(&self, id: u64, f: impl FnOnce(&VTree)) -> Result<()> {
+        let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
+        if let Some(entry) = self.trees.get_initialized_unpinned(slot_id) {
+            if entry.with_vtree(f) {
+                return Ok(());
+            }
+        }
+        match self.trees.state(slot_id) {
+            Some(
+                TreeSlotState::Dropping | TreeSlotState::Dropped { .. } | TreeSlotState::Reclaimed,
+            ) => Ok(()),
+            _ => Err(no_tree(id)),
+        }
+    }
+
+    /// Registers `txn` as an active user of `vt`'s `RowidAllocator` at most once per `(txn, tree)`,
+    /// optionally initializing the allocator from `seed` strictly while `active_users >= 1`.
+    fn ensure_txn_rowid_tree<'a>(
+        txn: &'a mut Txn,
+        trees: &Arc<TreeTable<TreeSlotEntry>>,
+        vt: &VTree,
+        seed: Option<Option<i64>>,
+    ) -> Result<&'a mut RowidTreeTrack> {
+        if let Some(idx) = txn.rowid_tree_index(vt.id) {
+            if let Some(seed) = seed {
+                vt.rowid_ensure_initialized(seed);
+            }
+            return txn.rowid_trees.get_mut(idx).ok_or_else(|| {
+                LimboError::InternalError(
+                    "versioned storage: rowid tree track index invalid".into(),
+                )
+            });
+        }
+        vt.rowid_enter_user()?;
+        if let Some(seed) = seed {
+            vt.rowid_ensure_initialized(seed);
+        }
+        let baseline = vt.rowid_capture_baseline();
+        txn.attach_rowid_table(trees);
+        txn.rowid_trees.push(RowidTreeTrack {
+            tree_id: vt.id,
+            baseline,
+            max_touched: None,
+            has_bump: false,
+        });
+        txn.rowid_trees.last_mut().ok_or_else(|| {
+            LimboError::InternalError(
+                "versioned storage: rowid tree track missing after push".into(),
+            )
+        })
+    }
+
+    /// Fast lock-free auto-rowid allocation for `txn` on `tree_id` when already seeded, optionally
+    /// observing an explicit `after` rowid first.
+    pub(crate) fn try_next_rowid_after_for_txn(
+        &self,
+        txn: &mut Txn,
+        tree_id: u64,
+        after: Option<i64>,
+    ) -> Result<RowidTryAlloc<(i64, Option<i64>)>> {
+        self.with_tree(tree_id, |vt| {
+            if !vt.rowid_is_initialized() {
+                return Ok(RowidTryAlloc::Uninitialized);
+            }
+            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, None)?;
+            if let Some(seen) = after {
+                let bumped = vt.rowid_observe_registered(seen);
+                track.record(seen, bumped);
+            }
+            let allocated = vt.rowid_allocate_cas();
+            if let Some((next, _)) = allocated {
+                track.record(next, true);
+            }
+            Ok(RowidTryAlloc::Ready(allocated))
+        })
+    }
+
+    /// Lazily seeds `tree_id`'s `RowidAllocator` from committed `seed`, optionally observes
+    /// `after`, and allocates the next rowid for `txn`.
+    pub(crate) fn init_and_next_rowid_after_for_txn(
+        &self,
+        txn: &mut Txn,
+        tree_id: u64,
+        seed: Option<i64>,
+        after: Option<i64>,
+    ) -> Result<Option<(i64, Option<i64>)>> {
+        self.with_tree(tree_id, |vt| {
+            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, Some(seed))?;
+            if let Some(seen) = after {
+                let bumped = vt.rowid_observe_registered(seen);
+                track.record(seen, bumped);
+            }
+            let allocated = vt.rowid_allocate_cas();
+            if let Some((next, _)) = allocated {
+                track.record(next, true);
+            }
+            Ok(allocated)
+        })
+    }
+
+    /// Fast lock-free contiguous block reservation of `count` auto-generated rowids for `txn` on
+    /// `tree_id` when already seeded.
+    pub(crate) fn try_next_rowid_block_for_txn(
+        &self,
+        txn: &mut Txn,
+        tree_id: u64,
+        count: i64,
+    ) -> Result<RowidTryAlloc<i64>> {
+        self.with_tree(tree_id, |vt| {
+            if !vt.rowid_is_initialized() {
+                return Ok(RowidTryAlloc::Uninitialized);
+            }
+            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, None)?;
+            let base_max = vt.rowid_allocate_block_cas(count);
+            if count > 0 {
+                if let Some(end) = base_max.and_then(|base| base.checked_add(count)) {
+                    track.record(end, true);
+                }
+            }
+            Ok(RowidTryAlloc::Ready(base_max))
+        })
+    }
+
+    /// Lazily seeds `tree_id`'s `RowidAllocator` from committed `seed` and reserves `count`
+    /// contiguous auto-generated rowids for `txn`.
+    pub(crate) fn init_and_next_rowid_block_for_txn(
+        &self,
+        txn: &mut Txn,
+        tree_id: u64,
+        seed: Option<i64>,
+        count: i64,
+    ) -> Result<Option<i64>> {
+        self.with_tree(tree_id, |vt| {
+            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, Some(seed))?;
+            let base_max = vt.rowid_allocate_block_cas(count);
+            if count > 0 {
+                if let Some(end) = base_max.and_then(|base| base.checked_add(count)) {
+                    track.record(end, true);
+                }
+            }
+            Ok(base_max)
+        })
+    }
+
+    /// Registers `txn` on `tree_id`'s `RowidAllocator` (once per txn) and observes an explicitly
+    /// inserted table `rowid` in O(1) per tree.
+    pub(crate) fn observe_rowid_for_txn(
+        &self,
+        txn: &mut Txn,
+        tree_id: u64,
+        rowid: i64,
+    ) -> Result<()> {
+        self.with_tree(tree_id, |vt| {
+            let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt, None)?;
+            let bumped = vt.rowid_observe_registered(rowid);
+            track.record(rowid, bumped);
+            Ok(())
+        })
     }
 
     /// Makes an empty tree ordered by `cmp` under the next id, which it returns (`AC-NS.2.5`).
@@ -7182,6 +7587,11 @@ impl Versioned {
                 }
             };
             self.let_go(&mut recent);
+            if txn.wrote() && !txn.rowid_trees.is_empty() {
+                for track in &txn.rowid_trees {
+                    self.with_tree_or_dropped_unpinned(track.tree_id, |_| {})?;
+                }
+            }
             let kept = self.kept(
                 &txn,
                 &mut reads,
@@ -7211,27 +7621,28 @@ impl Versioned {
             if self.changes_catalog(&txn) {
                 self.catalog.changed_at.store(ts, Ordering::Release);
             }
-            if txn.wrote() && !txn.rowid_bumps.is_empty() {
-                for bump in &txn.rowid_bumps {
-                    let _ = self.with_tree_slot_unpinned(bump.tree, |t| {
-                        t.note_committed_rowid(bump.after);
-                        Ok(())
-                    });
+            if txn.wrote() && !txn.rowid_trees.is_empty() {
+                for track in &txn.rowid_trees {
+                    if let Some(max_touched) = track.max_touched {
+                        self.with_tree_or_dropped_unpinned(track.tree_id, |t| {
+                            t.note_committed_rowid(max_touched);
+                        })?;
+                    }
                 }
             }
             Ok(())
         });
         drop(prepared_writes);
         txn.reads = reads;
-        let ts = match published {
+        let (ts, rowid_released) = match published {
             Ok(ts) => {
                 txn.finalized = true;
-                if !txn.wrote() {
-                    self.rewind_rowid_bumps(&mut txn.rowid_bumps, 0, None);
+                let rowid_released = if txn.wrote() {
+                    self.leave_rowid_trees(&mut txn.rowid_trees)
                 } else {
-                    txn.rowid_bumps.clear();
-                }
-                ts
+                    self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees)
+                };
+                (ts, rowid_released)
             }
             Err(e) => {
                 if !reached {
@@ -7290,6 +7701,7 @@ impl Versioned {
             Ok(())
         };
         let forgotten = self.clock.forget(&mut txn, keep_scratch, stamped_all);
+        rowid_released?;
         stamping?;
         released?;
         Ok((ts, forgotten?))
@@ -7399,8 +7811,9 @@ impl Versioned {
         if txn.wrote() || validate_reads {
             return Ok((Some(txn), None));
         }
-        self.rewind_rowid_bumps(&mut txn.rowid_bumps, 0, None);
+        let rowid_rewound = self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees);
         let scratch = self.clock.forget(&mut txn, keep_scratch, true)?;
+        rowid_rewound?;
         Ok((None, scratch))
     }
 
@@ -7823,36 +8236,96 @@ impl Versioned {
         self.abort_inner(txn, d, true)
     }
 
-    /// Best-effort reverse CAS rewind of `bumps[keep_len..]` (plus any trailing coalesced suffix
-    /// past `saved_last_after`) on rollback or abort, always invoked AFTER rolled-back rows are
-    /// restored from B-trees and `heads`.
-    fn rewind_rowid_bumps(
+    /// Releases every active-user `RowidAllocator` registration held by `tracks` without rewinding
+    /// (used after a committed transaction has already raised `committed_max` under publish).
+    fn leave_rowid_trees(
         &self,
-        bumps: &mut SmallVec<[RowidBump; 4]>,
-        keep_len: usize,
-        saved_last_after: Option<i64>,
-    ) {
-        if let Some(tail) = bumps.get(keep_len..) {
-            for bump in tail.iter().rev() {
-                if bump.before < bump.after {
-                    let _ = self.with_tree_slot_unpinned(bump.tree, |t| {
-                        t.rewind_rowid(bump.before, bump.after);
-                        Ok(())
-                    });
+        tracks: &mut SmallVec<[RowidTreeTrack; ROWID_INLINE_TREES]>,
+    ) -> Result<()> {
+        let mut first_err: Option<LimboError> = None;
+        for track in tracks.drain(..) {
+            if let Err(e) =
+                self.with_tree_or_dropped_unpinned(track.tree_id, VTree::rowid_leave_user)
+            {
+                if first_err.is_none() {
+                    first_err = Some(e);
                 }
             }
         }
-        bumps.truncate(keep_len);
-        if let (Some(saved_after), Some(last)) = (saved_last_after, bumps.last_mut()) {
-            if last.before < last.after && last.after > saved_after {
-                let tree = last.tree;
-                let after = last.after;
-                let _ = self.with_tree_slot_unpinned(tree, |t| {
-                    t.rewind_rowid(saved_after, after);
-                    Ok(())
-                });
-                last.after = saved_after;
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Attempts exclusive sole-user rewind back to each tree's baseline and releases every
+    /// registration in `tracks`, always invoked AFTER rolled-back rows are restored from B-trees
+    /// and `heads`.
+    fn rewind_and_leave_rowid_trees(
+        &self,
+        tracks: &mut SmallVec<[RowidTreeTrack; ROWID_INLINE_TREES]>,
+    ) -> Result<()> {
+        let mut first_err: Option<LimboError> = None;
+        for track in tracks.drain(..).rev() {
+            if let Err(e) = self.with_tree_or_dropped_unpinned(track.tree_id, |t| {
+                t.rowid_try_exclusive_rewind_and_leave(track.baseline, track.has_bump);
+            }) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
             }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Rolls `tracks` back to a savepoint: trees first touched after the savepoint (`keep_len..`)
+    /// attempt exclusive rewind and release `active_users`; surviving inline-marked trees attempt
+    /// exclusive rewind to their saved `max_touched` while staying registered.
+    fn rollback_rowid_trees_to(
+        &self,
+        tracks: &mut SmallVec<[RowidTreeTrack; ROWID_INLINE_TREES]>,
+        keep_len: usize,
+        marks: &[RowidTreeMark; ROWID_INLINE_TREES],
+    ) -> Result<()> {
+        let mut first_err: Option<LimboError> = None;
+        while tracks.len() > keep_len {
+            if let Some(track) = tracks.pop() {
+                if let Err(e) = self.with_tree_or_dropped_unpinned(track.tree_id, |t| {
+                    t.rowid_try_exclusive_rewind_and_leave(track.baseline, track.has_bump);
+                }) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        let marked_len = keep_len.min(ROWID_INLINE_TREES);
+        for idx in 0..marked_len {
+            let (Some(track), Some(mark)) = (tracks.get_mut(idx), marks.get(idx)) else {
+                continue;
+            };
+            if track.has_bump && track.max_touched != mark.max_touched {
+                let mut rewound = false;
+                if let Err(e) = self.with_tree_or_dropped_unpinned(track.tree_id, |t| {
+                    rewound =
+                        t.rowid_try_exclusive_rewind_staying(track.baseline, mark.max_touched);
+                }) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                if rewound {
+                    track.has_bump = RowidTreeTrack::has_bump_at(track.baseline, mark.max_touched);
+                }
+            }
+            track.max_touched = mark.max_touched;
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -7872,9 +8345,11 @@ impl Versioned {
                 restored?;
             }
         }
-        self.rewind_rowid_bumps(&mut txn.rowid_bumps, 0, None);
+        let rowid_rewound = self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees);
         self.clock.set_aborted(&mut txn)?;
-        self.clock.forget(&mut txn, keep_scratch, true)
+        let scratch = self.clock.forget(&mut txn, keep_scratch, true)?;
+        rowid_rewound?;
+        Ok(scratch)
     }
 
     /// Rolls `txn` back to `sp`, which stays good (SQLite's `ROLLBACK TO` keeps its savepoint):
@@ -7883,19 +8358,19 @@ impl Versioned {
     /// to its `sp` value. Monotonic `pg_next_oid_high_water` is preserved across rollback.
     pub fn rollback_to(&self, txn: &mut Txn, sp: Savepoint, d: &mut Descender) -> Result<()> {
         txn.check_budget(&self.clock.budget)?;
-        let rowid_mark_invalid = match sp.rowid_bumps_last_after {
-            Some(saved_after) => sp
-                .rowid_bumps_len
-                .checked_sub(1)
-                .and_then(|idx| txn.rowid_bumps.get(idx))
-                .is_none_or(|b| b.after < saved_after),
-            None => sp.rowid_bumps_len != 0,
-        };
+        let marked_len = sp.rowid_trees_len.min(ROWID_INLINE_TREES);
+        let rowid_mark_invalid = (0..marked_len).any(|idx| {
+            let (Some(track), Some(mark)) = (txn.rowid_trees.get(idx), sp.rowid_marks.get(idx))
+            else {
+                return true;
+            };
+            track.tree_id != mark.tree_id || track.max_touched < mark.max_touched
+        });
         if sp.txn != txn.id
             || sp.ops_bytes > txn.redo.len()
             || sp.ops_count > txn.redo.op_count()
             || sp.changed > txn.changed.len()
-            || sp.rowid_bumps_len > txn.rowid_bumps.len()
+            || sp.rowid_trees_len > txn.rowid_trees.len()
             || rowid_mark_invalid
         {
             return Err(LimboError::InternalError(
@@ -8049,11 +8524,7 @@ impl Versioned {
         txn.redo.op_count = sp.ops_count;
         txn.changed.truncate(sp.changed);
         txn.fww_subsumed_end = txn.fww_subsumed_end.min(sp.changed);
-        self.rewind_rowid_bumps(
-            &mut txn.rowid_bumps,
-            sp.rowid_bumps_len,
-            sp.rowid_bumps_last_after,
-        );
+        self.rollback_rowid_trees_to(&mut txn.rowid_trees, sp.rowid_trees_len, &sp.rowid_marks)?;
 
         let after_keys = txn.charged.checked_sub(removed_keys).ok_or_else(|| {
             LimboError::InternalError("versioned storage: transaction charge underflow".into())

@@ -34,7 +34,7 @@ use super::blink::{Comparator, Descender, Leaf};
 use super::durable::Database;
 use super::durable::RowLock;
 use super::overflow;
-use super::version::{LeafSlice, Snapshot, Txn, VTree};
+use super::version::{LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree};
 use crate::error::LimboError;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::cursor::CursorYieldPoint;
@@ -939,26 +939,28 @@ impl VersionedCursor {
         rowid
     }
 
-    fn note_rowid_bumps(&self, obs: Option<(i64, i64)>, alloc: Option<(i64, i64)>) {
-        if obs.is_none() && alloc.is_none() {
-            return;
-        }
-        if let Some(shared) = &self.txn {
-            let mut guard = shared.lock();
-            if let Some(txn) = guard.as_mut() {
-                if let Some((before, after)) = obs {
-                    txn.note_rowid_bump(self.tree, before, after);
-                }
-                if let Some((before, after)) = alloc {
-                    txn.note_rowid_bump(self.tree, before, after);
-                }
-            }
-        }
+    /// The largest committed rowid visible at `self.snap.start` (ignoring this transaction's own
+    /// uncommitted writes) without recording an SSI tail span, so `RowidAllocator` lazy seeding
+    /// never populates `committed_max` with an uncommitted rowid.
+    fn largest_committed_rowid(&mut self) -> Result<Option<i64>> {
+        let txn = self.txn.take();
+        let saved_snap = self.snap;
+        self.snap = saved_snap.committed_only();
+        let rowid = match self.last_before(&Point::Last) {
+            Ok(true) => self.rowid_now(),
+            Ok(false) => Ok(None),
+            Err(error) => Err(error),
+        };
+        self.snap = saved_snap;
+        self.txn = txn;
+        self.record_stale();
+        self.at = At::Nowhere;
+        rowid
     }
 
     /// Lock-free monotonic rowid allocation backed by the table tree's per-tree `RowidAllocator`,
-    /// lazily seeded once from [`VersionedCursor::largest_rowid`] without recording an SSI tail
-    /// range read (`AC-NS.2.1`). Returns `Ok(None)` only at `i64::MAX` for random fallback.
+    /// lazily seeded once from committed rows without recording an SSI tail range read
+    /// (`AC-NS.2.1`). Returns `Ok(None)` only at `i64::MAX` for random fallback.
     pub(crate) fn next_rowid(&mut self) -> Result<Option<(i64, Option<i64>)>> {
         self.next_rowid_after(None)
     }
@@ -969,54 +971,52 @@ impl VersionedCursor {
         &mut self,
         after: Option<i64>,
     ) -> Result<Option<(i64, Option<i64>)>> {
-        if let Some(res) = self
-            .db
-            .v
-            .with_tree(self.tree, |vt| Ok(vt.try_next_rowid_after(after)))?
+        let shared = self.txn()?;
         {
-            let alloc_bump = res.allocated.map(|(next, prev)| (prev.unwrap_or(0), next));
-            self.note_rowid_bumps(res.observed, alloc_bump);
-            return Ok(res.allocated);
+            let mut guard = shared.lock();
+            let txn = guard.as_mut().ok_or_else(ended)?;
+            if let RowidTryAlloc::Ready(allocated) = self
+                .db
+                .v
+                .try_next_rowid_after_for_txn(txn, self.tree, after)?
+            {
+                return Ok(allocated);
+            }
         }
-        let seed = self.largest_rowid()?;
-        let res =
-            self.db.v.with_tree(
-                self.tree,
-                |vt| Ok(vt.init_and_next_rowid_after(seed, after)),
-            )?;
-        let alloc_bump = res.allocated.map(|(next, prev)| (prev.unwrap_or(0), next));
-        self.note_rowid_bumps(res.observed, alloc_bump);
-        Ok(res.allocated)
+        let seed = self.largest_committed_rowid()?;
+        let mut guard = shared.lock();
+        let txn = guard.as_mut().ok_or_else(ended)?;
+        self.db
+            .v
+            .init_and_next_rowid_after_for_txn(txn, self.tree, seed, after)
     }
 
     /// Lock-free contiguous block reservation of `count` strictly disjoint auto-generated rowids
     /// `(base_max + 1)..=(base_max + count)` backed by the table tree's `RowidAllocator` (lazily
-    /// seeded once from [`VersionedCursor::largest_rowid`] without recording an SSI tail-of-table
-    /// range read, `AC-NS.2.1`). Returns `Ok(None)` if `count` would overflow `i64::MAX`.
+    /// seeded once from committed rows without recording an SSI tail-of-table range read,
+    /// `AC-NS.2.1`). Returns `Ok(None)` if `count` would overflow `i64::MAX`.
     pub(crate) fn next_rowid_block(&mut self, count: usize) -> Result<Option<i64>> {
         let Ok(count_i64) = i64::try_from(count) else {
             return Ok(None);
         };
-        let base_max = if let Some(base_max) = self
-            .db
-            .v
-            .with_tree(self.tree, |vt| Ok(vt.try_next_rowid_block(count_i64)))?
+        let shared = self.txn()?;
         {
-            base_max
-        } else {
-            let seed = self.largest_rowid()?;
-            self.db.v.with_tree(self.tree, |vt| {
-                Ok(vt.init_and_next_rowid_block(seed, count_i64))
-            })?
-        };
-        if count_i64 > 0 {
-            if let Some(base) = base_max {
-                if let Some(end) = base.checked_add(count_i64) {
-                    self.note_rowid_bumps(None, Some((base, end)));
-                }
+            let mut guard = shared.lock();
+            let txn = guard.as_mut().ok_or_else(ended)?;
+            if let RowidTryAlloc::Ready(base_max) = self
+                .db
+                .v
+                .try_next_rowid_block_for_txn(txn, self.tree, count_i64)?
+            {
+                return Ok(base_max);
             }
         }
-        Ok(base_max)
+        let seed = self.largest_committed_rowid()?;
+        let mut guard = shared.lock();
+        let txn = guard.as_mut().ok_or_else(ended)?;
+        self.db
+            .v
+            .init_and_next_rowid_block_for_txn(txn, self.tree, seed, count_i64)
     }
 
     /// Keeps, for the transaction's commit's validation, that the cursor read the keys from
@@ -1825,12 +1825,12 @@ impl VersionedCursor {
         self.txn.clone().ok_or(LimboError::ReadOnly)
     }
 
-    fn put(&mut self, key: &[u8], value: &[u8], rowid_bump: Option<(i64, i64)>) -> Result<()> {
+    fn put(&mut self, key: &[u8], value: &[u8], table_rowid: Option<i64>) -> Result<()> {
         let txn = self.txn()?;
         let mut txn = txn.lock();
         let txn = txn.as_mut().ok_or_else(ended)?;
-        if let Some((before, after)) = rowid_bump {
-            txn.note_rowid_bump(self.tree, before, after);
+        if let Some(rowid) = table_rowid {
+            self.db.v.observe_rowid_for_txn(txn, self.tree, rowid)?;
         }
         self.db.put(&mut self.d, txn, self.tree, key, value)?;
         self.order.check()
@@ -1919,17 +1919,11 @@ impl VersionedCursor {
             return Ok(super::version::BatchInsertOutcome::AllInserted);
         }
         self.leave();
-        let obs_bump = self
-            .db
-            .v
-            .with_tree(self.tree, |vt| Ok(vt.observe_rowid(max_rowid)))?;
         let shared = self.txn()?;
         let outcome = {
             let mut guard = shared.lock();
             let txn = guard.as_mut().ok_or_else(ended)?;
-            if let Some((before, after)) = obs_bump {
-                txn.note_rowid_bump(self.tree, before, after);
-            }
+            self.db.v.observe_rowid_for_txn(txn, self.tree, max_rowid)?;
             self.db
                 .put_sorted_fresh_rowid_batch(&mut self.d, txn, self.tree, rows)?
         };
@@ -1950,7 +1944,7 @@ impl VersionedCursor {
 
     fn insert_key(&mut self, key: &BTreeKey<'_>) -> Result<()> {
         self.leave();
-        let (k, value, obs_bump): (Vec<u8>, &[u8], Option<(i64, i64)>) =
+        let (k, value, table_rowid): (Vec<u8>, &[u8], Option<i64>) =
             match (key, self.order.index.clone()) {
                 (BTreeKey::TableRowId((rowid, record)), None) => {
                     let record = record.ok_or_else(|| {
@@ -1958,11 +1952,11 @@ impl VersionedCursor {
                             "a table's row inserted without its record".into(),
                         )
                     })?;
-                    let obs_bump = self
-                        .db
-                        .v
-                        .with_tree(self.tree, |vt| Ok(vt.observe_rowid(*rowid)))?;
-                    (rowid_key(*rowid).to_vec(), record.get_payload(), obs_bump)
+                    (
+                        rowid_key(*rowid).to_vec(),
+                        record.get_payload(),
+                        Some(*rowid),
+                    )
                 }
                 (BTreeKey::IndexKey(record), Some(info)) => {
                     let new = record.get_payload();
@@ -1986,7 +1980,7 @@ impl VersionedCursor {
                     ))
                 }
             };
-        self.put(&k, value, obs_bump)?;
+        self.put(&k, value, table_rowid)?;
         self.at = At::Put(k);
         Ok(())
     }

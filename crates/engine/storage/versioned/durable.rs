@@ -6068,23 +6068,416 @@ mod tests {
                 vec![vec![crate::Value::from_i64(11)]]
             );
 
-            // Direct `RowidAllocator` floor check when a concurrent commit lands strictly inside
-            // another transaction's uncommitted reservation `(1, 4]`: rewind must stop at 3.
-            let disk = Arc::new(Simulated::new(11, 1).unwrap());
-            let vdb = Database::open(disk, 2_000, 1, cmp).unwrap();
-            vdb.v
-                .with_tree(0, |vt| {
-                    assert_eq!(vt.init_and_next_rowid_block(Some(1), 3), Some(1));
-                    // Concurrent writer explicitly observes and commits rowid 3 inside (1, 4].
-                    assert_eq!(vt.observe_rowid(3), Some((3, 3)));
-                    vt.note_committed_rowid(3);
-                    // First writer rolls back its reservation (1, 4]: must clamp at floor 3.
-                    vt.rewind_rowid(1, 4);
-                    let res = vt.try_next_rowid_after(None).unwrap();
-                    assert_eq!(res.allocated, Some((4, Some(3))));
-                    Ok(())
-                })
+            // Concurrent explicit-rowid commit landing strictly inside another transaction's
+            // uncommitted range `(11, 1000]`: when `c1` rolls back alone afterwards, `max_rowid`
+            // clamps at `c2`'s committed rowid `20` (never rewinding below `20`).
+            c1.execute("BEGIN").unwrap();
+            c1.execute("INSERT INTO r VALUES (1000, 1000)").unwrap();
+            c2.execute("INSERT INTO r VALUES (20, 200)").unwrap();
+            c1.execute("ROLLBACK").unwrap();
+            c1.execute("INSERT INTO r(u) VALUES (210)").unwrap();
+            assert_eq!(
+                sql_rows(&c1, "SELECT id FROM r WHERE u = 210"),
+                vec![vec![crate::Value::from_i64(21)]]
+            );
+            assert_eq!(
+                sql_rows(&c1, "SELECT id, u FROM r WHERE id = 20"),
+                vec![vec![
+                    crate::Value::from_i64(20),
+                    crate::Value::from_i64(200),
+                ]]
+            );
+        }
+    }
+
+    /// AC-NS.2.1: exclusive sole-user `RowidAllocator` rewind prevents P1 self-overwrite of an
+    /// acknowledged INSERT, prevents P2 plain-INSERT livelock across `ROLLBACK` and `ROLLBACK TO`,
+    /// preserves nested savepoint floors, handles uninitialized negative-rowid tables, scales O(1)
+    /// per touched tree across 10,000 explicit rowids, releases `active_users` on bare `Txn::drop`,
+    /// and stays race-free under multi-threaded concurrent commits and rollbacks.
+    #[test]
+    fn rowid_allocator_exclusive_sole_user_rewind_prevents_overwrite_livelock_and_commit_races() {
+        let sql_rows = |c: &Arc<crate::Connection>, sql: &str| -> Vec<Vec<crate::Value>> {
+            let mut stmt = c.prepare(sql).unwrap();
+            stmt.run_collect_rows().unwrap()
+        };
+
+        // 1. P1 regression: C1(1000) + C2(explicit 3) + C1 ROLLBACK + C2(auto) -> BOTH of C2's
+        //    rows survive with distinct rowids (no silent self-overwrite).
+        {
+            let io: Arc<dyn crate::io::IO> = Arc::new(crate::MemoryIO::new());
+            let db =
+                crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+            let setup = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
                 .unwrap();
+            setup
+                .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            setup.execute("INSERT INTO t VALUES (1, 'seed')").unwrap();
+            setup
+                .execute("INSERT INTO t(v) VALUES ('seed-auto')")
+                .unwrap();
+
+            let c1 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let c2 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            c1.execute("BEGIN").unwrap();
+            c1.execute("INSERT INTO t VALUES (1000, 'c1 far')").unwrap();
+            c2.execute("BEGIN").unwrap();
+            c2.execute("INSERT INTO t VALUES (3, 'c2 explicit 3')")
+                .unwrap();
+            c1.execute("ROLLBACK").unwrap();
+            c2.execute("INSERT INTO t(v) VALUES ('c2 auto')").unwrap();
+            c2.execute("COMMIT").unwrap();
+
+            let fin = sql_rows(&setup, "SELECT id, v FROM t ORDER BY id");
+            assert_eq!(fin.len(), 4, "all 4 rows must survive: {fin:?}");
+            assert_eq!(fin[2][0], crate::Value::from_i64(3));
+            assert_eq!(fin[2][1], crate::Value::build_text("c2 explicit 3"));
+            let auto_id = match fin[3][0] {
+                crate::Value::Numeric(crate::Numeric::Integer(id)) => id,
+                ref other => panic!("expected integer auto rowid, got {other:?}"),
+            };
+            assert!(auto_id > 3, "auto rowid must be > 3, got {auto_id}");
+            assert_eq!(fin[3][1], crate::Value::build_text("c2 auto"));
+        }
+
+        // 2. P2 regression (both ROLLBACK and ROLLBACK TO): while C2 stays open holding explicit
+        //    rowid 3, C1's rollback must not rewind below 3, and all subsequent single-row and
+        //    multi-row auto-rowid INSERTs on C3/C4 must succeed cleanly.
+        for use_savepoint in [false, true] {
+            let io: Arc<dyn crate::io::IO> = Arc::new(crate::MemoryIO::new());
+            let db =
+                crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+            let setup = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            setup
+                .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            setup.execute("INSERT INTO t VALUES (1, 'seed')").unwrap();
+            setup
+                .execute("INSERT INTO t(v) VALUES ('seed-auto')")
+                .unwrap();
+
+            let c1 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let c2 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let c3 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let c4 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+
+            c1.execute("BEGIN").unwrap();
+            if use_savepoint {
+                c1.execute("SAVEPOINT s").unwrap();
+            }
+            c1.execute("INSERT INTO t VALUES (1000, 'c1 far')").unwrap();
+            c2.execute("BEGIN").unwrap();
+            c2.execute("INSERT INTO t VALUES (3, 'c2 explicit 3')")
+                .unwrap();
+            if use_savepoint {
+                c1.execute("ROLLBACK TO s").unwrap();
+                c1.execute("RELEASE s").unwrap();
+                c1.execute("COMMIT").unwrap();
+            } else {
+                c1.execute("ROLLBACK").unwrap();
+            }
+
+            c3.execute("BEGIN").unwrap();
+            c3.execute("INSERT INTO t(v) VALUES ('c3 auto')").unwrap();
+            c3.execute("COMMIT").unwrap();
+
+            for i in 0..5 {
+                c4.execute(format!("INSERT INTO t(v) VALUES ('c4 single {i}')"))
+                    .unwrap();
+            }
+            c4.execute("INSERT INTO t(v) VALUES ('c4 multi a'), ('c4 multi b')")
+                .unwrap();
+            c2.execute("COMMIT").unwrap();
+
+            let fin = sql_rows(&setup, "SELECT id, v FROM t ORDER BY id");
+            assert_eq!(
+                fin.len(),
+                11,
+                "use_savepoint={use_savepoint}: expected 11 surviving rows, got {fin:?}"
+            );
+            assert_eq!(fin[2][0], crate::Value::from_i64(3));
+            assert_eq!(fin[2][1], crate::Value::build_text("c2 explicit 3"));
+            for row in &fin[3..] {
+                let id = match row[0] {
+                    crate::Value::Numeric(crate::Numeric::Integer(id)) => id,
+                    ref other => panic!("expected integer id, got {other:?}"),
+                };
+                assert!(id > 3, "auto-rowid must stay > 3, got {id}");
+            }
+        }
+
+        // 3. Nested savepoints + repeated `ROLLBACK TO` + sole-user rewind preserves pre-savepoint
+        //    rowids while reclaiming post-savepoint gaps.
+        {
+            let io: Arc<dyn crate::io::IO> = Arc::new(crate::MemoryIO::new());
+            let db =
+                crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+            let c = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            c.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+                .unwrap();
+
+            c.execute("BEGIN").unwrap();
+            c.execute("INSERT INTO t VALUES (10, 'pre')").unwrap();
+            c.execute("SAVEPOINT s").unwrap();
+            c.execute("INSERT INTO t VALUES (1000, 'post')").unwrap();
+            c.execute("ROLLBACK TO s").unwrap();
+            c.execute("INSERT INTO t(v) VALUES ('auto1')").unwrap();
+            assert_eq!(
+                sql_rows(&c, "SELECT id FROM t WHERE v = 'auto1'"),
+                vec![vec![crate::Value::from_i64(11)]]
+            );
+            // Second ROLLBACK TO the same savepoint `s` must stay valid and rewind 11 -> 10.
+            c.execute("ROLLBACK TO s").unwrap();
+            c.execute("INSERT INTO t(v) VALUES ('auto2')").unwrap();
+            assert_eq!(
+                sql_rows(&c, "SELECT id FROM t WHERE v = 'auto2'"),
+                vec![vec![crate::Value::from_i64(11)]]
+            );
+            // Full ROLLBACK must rewind past 10 back to committed 2.
+            c.execute("ROLLBACK").unwrap();
+            c.execute("INSERT INTO t(v) VALUES ('after-rb')").unwrap();
+            assert_eq!(
+                sql_rows(&c, "SELECT id FROM t WHERE v = 'after-rb'"),
+                vec![vec![crate::Value::from_i64(3)]]
+            );
+        }
+
+        // 4. Negative-rowid uninitialized allocator safety: explicit negative rowid observed
+        //    before lazy seeding must never collide with subsequent auto-rowid allocations.
+        {
+            let io: Arc<dyn crate::io::IO> = Arc::new(crate::MemoryIO::new());
+            let db =
+                crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+            let c1 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let c2 = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            c1.execute("CREATE TABLE neg(id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            c1.execute("INSERT INTO neg VALUES (-5, 'seed-neg')")
+                .unwrap();
+            c1.execute("BEGIN").unwrap();
+            c1.execute("INSERT INTO neg VALUES (-3, 'c1-neg')").unwrap();
+            c2.execute("INSERT INTO neg(v) VALUES ('c2-auto-a'), ('c2-auto-b')")
+                .unwrap();
+            c1.execute("INSERT INTO neg(v) VALUES ('c1-auto')").unwrap();
+            c1.execute("COMMIT").unwrap();
+            let fin = sql_rows(&c1, "SELECT id, v FROM neg ORDER BY id");
+            assert_eq!(fin.len(), 5, "all 5 rows must survive: {fin:?}");
+            assert_eq!(fin[1][0], crate::Value::from_i64(-3));
+            assert_eq!(fin[1][1], crate::Value::build_text("c1-neg"));
+        }
+
+        // 5. O(1)-per-tree scaling & bare `Txn::drop` release: 10,000 explicit rowid observations
+        //    on one table keep `txn.rowid_trees_len() == 1`, and dropping a `Txn` without calling
+        //    `commit`/`abort` releases `active_users` so a subsequent lone rollback still rewinds.
+        {
+            let disk = Arc::new(Simulated::new(17, 1).unwrap());
+            let vdb = Database::open(disk, 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+
+            // Seed committed rowid 2 and keep allocator initialized.
+            let mut seed_txn = vdb.begin().unwrap();
+            let _ = vdb
+                .v
+                .init_and_next_rowid_block_for_txn(&mut seed_txn, 0, Some(2), 0)
+                .unwrap();
+            vdb.v.observe_rowid_for_txn(&mut seed_txn, 0, 2).unwrap();
+            vdb.put(
+                &mut d,
+                &mut seed_txn,
+                0,
+                &super::super::cursor::rowid_key(2),
+                b"s",
+            )
+            .unwrap();
+            let lane = vdb.lane();
+            vdb.commit(seed_txn, &mut d, lane, false).unwrap();
+
+            // Hold a far bump in `holder` so all 10,000 inserts in `obs` stay below `max_rowid`.
+            let mut holder = vdb.begin().unwrap();
+            vdb.v
+                .observe_rowid_for_txn(&mut holder, 0, 100_000)
+                .unwrap();
+
+            let mut obs = vdb.begin().unwrap();
+            for r in 3..=10_002_i64 {
+                vdb.v.observe_rowid_for_txn(&mut obs, 0, r).unwrap();
+            }
+            assert_eq!(
+                obs.rowid_trees_len(),
+                1,
+                "10,000 explicit rowid observations on one tree must stay O(1) (1 tracked tree)"
+            );
+            // Bare drop of BOTH `obs` and `holder` (no commit/abort): must release active_users!
+            drop(obs);
+            drop(holder);
+
+            // Verify active_users returned to 0: a fresh lone txn that allocates and aborts must
+            // successfully rewind its own trailing allocation.
+            let mut lone = vdb.begin().unwrap();
+            let first = match vdb
+                .v
+                .try_next_rowid_after_for_txn(&mut lone, 0, None)
+                .unwrap()
+            {
+                super::super::version::RowidTryAlloc::Ready(Some((id, _))) => id,
+                other => panic!("expected Ready(Some(_)), got {other:?}"),
+            };
+            vdb.abort(lone, &mut d).unwrap();
+
+            let mut after = vdb.begin().unwrap();
+            let second = match vdb
+                .v
+                .try_next_rowid_after_for_txn(&mut after, 0, None)
+                .unwrap()
+            {
+                super::super::version::RowidTryAlloc::Ready(Some((id, _))) => id,
+                other => panic!("expected Ready(Some(_)), got {other:?}"),
+            };
+            vdb.abort(after, &mut d).unwrap();
+            assert_eq!(
+                second, first,
+                "after bare Txn::drop, lone rollback must rewind trailing auto rowid"
+            );
+        }
+
+        // 6. Multi-threaded concurrent explicit-rowid commits, auto-rowid inserts, and rollbacks:
+        //    zero duplicate rowids, zero lost committed rows, and clean sole-user rewind afterward.
+        {
+            let io: Arc<dyn crate::io::IO> = Arc::new(crate::MemoryIO::new());
+            let db =
+                crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+            let setup = db
+                .connect(crate::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            setup
+                .execute("CREATE TABLE mt(id INTEGER PRIMARY KEY, tag TEXT)")
+                .unwrap();
+            setup.execute("INSERT INTO mt VALUES (1, 'seed')").unwrap();
+
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for tid in 0..4_i64 {
+                let db_c = Arc::clone(&db);
+                let b_c = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || -> Vec<String> {
+                    let conn = db_c
+                        .connect(crate::ConnectOpts::new().with_versioned_storage())
+                        .unwrap();
+                    let mut committed_tags = Vec::new();
+                    b_c.wait();
+                    for iter in 0..40_i64 {
+                        match (tid + iter) % 3 {
+                            0 => {
+                                // Rollback a far explicit rowid to exercise exclusive rewind races.
+                                conn.execute("BEGIN").unwrap();
+                                let far = 10_000 + tid * 1_000 + iter;
+                                if conn
+                                    .execute(format!(
+                                        "INSERT INTO mt VALUES ({far}, 'rb-{tid}-{iter}')"
+                                    ))
+                                    .is_ok()
+                                {
+                                    conn.execute("ROLLBACK").unwrap();
+                                } else {
+                                    let _ = conn.execute("ROLLBACK");
+                                }
+                            }
+                            1 => {
+                                // Explicit committed rowid inside the rolled-back range.
+                                let explicit = 100 + tid * 200 + iter;
+                                let tag = format!("exp-{tid}-{iter}");
+                                if conn
+                                    .execute(format!("INSERT INTO mt VALUES ({explicit}, '{tag}')"))
+                                    .is_ok()
+                                {
+                                    committed_tags.push(tag);
+                                }
+                            }
+                            _ => {
+                                // Auto-rowid commit (must never collide or silently overwrite).
+                                let tag = format!("auto-{tid}-{iter}");
+                                if conn
+                                    .execute(format!("INSERT INTO mt(tag) VALUES ('{tag}')"))
+                                    .is_ok()
+                                {
+                                    committed_tags.push(tag);
+                                }
+                            }
+                        }
+                    }
+                    committed_tags
+                }));
+            }
+
+            let mut expected_tags: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            expected_tags.insert("seed".to_string());
+            for h in handles {
+                for tag in h.join().unwrap() {
+                    expected_tags.insert(tag);
+                }
+            }
+
+            let fin = sql_rows(&setup, "SELECT id, tag FROM mt ORDER BY id");
+            let actual_tags: std::collections::BTreeSet<String> = fin
+                .iter()
+                .map(|r| match &r[1] {
+                    crate::Value::Text(t) => t.as_str().to_string(),
+                    other => panic!("expected text tag, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                actual_tags, expected_tags,
+                "every acknowledged committed insert must survive without loss or overwrite"
+            );
+
+            // All threads done -> active_users == 0: verify sole-user rewind still works!
+            setup.execute("BEGIN").unwrap();
+            setup
+                .execute("INSERT INTO mt(tag) VALUES ('probe-rb')")
+                .unwrap();
+            let probe_id = match sql_rows(&setup, "SELECT id FROM mt WHERE tag = 'probe-rb'")[0][0]
+            {
+                crate::Value::Numeric(crate::Numeric::Integer(id)) => id,
+                ref other => panic!("expected integer id, got {other:?}"),
+            };
+            setup.execute("ROLLBACK").unwrap();
+            setup
+                .execute("INSERT INTO mt(tag) VALUES ('probe-commit')")
+                .unwrap();
+            let commit_id =
+                match sql_rows(&setup, "SELECT id FROM mt WHERE tag = 'probe-commit'")[0][0] {
+                    crate::Value::Numeric(crate::Numeric::Integer(id)) => id,
+                    ref other => panic!("expected integer id, got {other:?}"),
+                };
+            assert_eq!(
+                commit_id, probe_id,
+                "after concurrent workload finishes, lone rollback must still rewind cleanly"
+            );
         }
     }
 }
