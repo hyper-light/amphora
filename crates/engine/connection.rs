@@ -2402,6 +2402,16 @@ impl Connection {
         self.versioned.as_ref().map(|s| s.storage().clone())
     }
 
+    /// Enables or disables internal deferred group-commit mode on this connection's versioned
+    /// storage switch (`Store` / `Db` / multi-writer flusher). Callers in deferred mode must wait
+    /// for [`Storage::sync_through`](crate::storage::versioned::switch::Storage::sync_through)
+    /// before acknowledging writes externally.
+    pub fn set_versioned_deferred_sync(&self, deferred: bool) {
+        if let Some(switch) = self.versioned.as_ref() {
+            switch.set_deferred_sync(deferred);
+        }
+    }
+
     pub(crate) fn sorted_fetches(&self) -> bool {
         self.sorted_fetches.load(Ordering::Acquire)
     }

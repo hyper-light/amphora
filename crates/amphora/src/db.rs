@@ -544,9 +544,11 @@ impl Db {
         );
         // On versioned storage, `PRAGMA synchronous = NORMAL` still syncs every commit inline;
         // defer durability to `Db::flusher` / `Db::settled_flusher` (which flush versioned redo
-        // via `Database::flush_wal`), matching row-store `PRAGMA synchronous = NORMAL`.
+        // via `Database::flush_wal` before settling tickets) via internal deferred sync mode so
+        // concurrent `FULL` readers (`Db::reader` / `Db::opener`) stay strictly linearizable with
+        // zero flushes and never expose un-durable rows across a power cut.
         if d.conn.versioned_storage().is_some() {
-            d.exec("PRAGMA synchronous = OFF")?;
+            d.conn.set_versioned_deferred_sync(true);
         } else {
             d.exec("PRAGMA synchronous = NORMAL")?;
         }
@@ -598,9 +600,6 @@ impl Db {
         };
         let keep = pages.unwrap_or_else(|| reader_cache_pages(&peer.conn));
         peer.keep_pages(keep)?;
-        if peer.conn.versioned_storage().is_some() {
-            peer.exec("PRAGMA synchronous = OFF")?;
-        }
         Ok(peer)
     }
 
@@ -668,9 +667,6 @@ impl Db {
             };
             let keep = fixed_pages.unwrap_or_else(|| reader_cache_pages(&r.conn));
             r.keep_pages(keep)?;
-            if r.conn.versioned_storage().is_some() {
-                r.exec("PRAGMA synchronous = OFF")?;
-            }
             Ok(r)
         })
     }
@@ -3565,7 +3561,7 @@ mod tests {
                 Arc::new(crate::memory::StorageMemory(crate::memory::process())),
             );
             assert!(d.conn.versioned_storage().is_some());
-            d.exec("PRAGMA synchronous = OFF").unwrap();
+            d.conn.set_versioned_deferred_sync(true);
             d.exec("PRAGMA foreign_keys = ON").unwrap();
             d.exec("PRAGMA wal_autocheckpoint = 0").unwrap();
             d
@@ -3588,6 +3584,25 @@ mod tests {
                 after_writes, before_counters,
                 "versioned Store writer must not sync inline on every commit"
             );
+            // A FULL Db::reader() opened beside buffered deferred writes must do zero redo
+            // flushes and never expose un-flushed rows across a power cut.
+            let reader = db.reader().unwrap();
+            let mut seen_before_flush = -1i64;
+            reader
+                .query("SELECT COUNT(*) FROM kv", [], |row| {
+                    seen_before_flush = row.get::<i64>(0).map_err(fail)?;
+                    Ok(false)
+                })
+                .unwrap();
+            assert_eq!(
+                seen_before_flush, 0,
+                "FULL Db::reader() exposed un-flushed deferred rows before flusher barrier"
+            );
+            assert_eq!(
+                before.log_counters(),
+                before_counters,
+                "FULL Db::reader() triggered a redo flush beside deferred writes"
+            );
             db.flusher()().unwrap();
             let after_flush = before.log_counters();
             assert_eq!(
@@ -3600,6 +3615,23 @@ mod tests {
                 before_counters.records + 10,
                 "Db::flusher() must persist all 10 redo records"
             );
+            let mut seen_after_flush = -1i64;
+            reader
+                .query("SELECT COUNT(*) FROM kv", [], |row| {
+                    seen_after_flush = row.get::<i64>(0).map_err(fail)?;
+                    Ok(false)
+                })
+                .unwrap();
+            assert_eq!(
+                seen_after_flush, 10,
+                "FULL Db::reader() must see all 10 durable rows immediately after flusher barrier"
+            );
+            assert_eq!(
+                before.log_counters(),
+                after_flush,
+                "FULL Db::reader() triggered a redo flush after barrier"
+            );
+            drop(reader);
 
             // Part 2: Store async group-commit through settled_flusher on versioned storage.
             let store = crate::store::Store::start(KvEngine(db), Config::default()).unwrap();

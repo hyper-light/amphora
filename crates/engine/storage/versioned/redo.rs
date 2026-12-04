@@ -33,9 +33,10 @@ use super::disk::{Disk, File};
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use crate::error::LimboError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use crate::sync::{Arc, Mutex, OnceLock};
+use crate::sync::{Arc, Mutex, OnceLock, Weak};
 use crate::Result;
 use smallvec::SmallVec;
+use std::collections::VecDeque;
 use std::time::Instant;
 
 /// Native `MAGIC_V2` redo record magic (`b"ARD2"` LE; `docs/design/engine.md §16.1`).
@@ -1827,12 +1828,14 @@ impl Adaptive {
                     }
                     ArmCloseAction::Finish { spec, pos, neg } => {
                         let n = pos.saturating_add(neg);
+                        let mut promoted_up = false;
                         match spec.direction {
                             ProbeDirection::Up => {
                                 let retry_shift = spec.retry_index.saturating_add(1);
                                 if binomial_tail_le_alpha(n, pos, self.k_steps, retry_shift) {
                                     state.active_lanes = spec.w_cand;
                                     state.promotions = state.promotions.saturating_add(1);
+                                    promoted_up = true;
                                 } else {
                                     let step =
                                         usize::try_from(spec.w_ctrl.trailing_zeros()).unwrap_or(0);
@@ -1852,7 +1855,12 @@ impl Adaptive {
                         state.prior_epoch_waves = 0;
                         state.phase = Phase::Steady;
                         routing_lanes.store(state.active_lanes, Ordering::Release);
-                        self.window_peak_syncs.store(cur, Ordering::Release);
+                        let seed_peak = if promoted_up {
+                            cur.max(state.active_lanes)
+                        } else {
+                            cur
+                        };
+                        self.window_peak_syncs.store(seed_peak, Ordering::Release);
                         state.transition_gen = state.transition_gen.wrapping_add(1);
                         self.probe_cv.notify_all();
                     }
@@ -1924,6 +1932,162 @@ impl LaneId {
     }
 }
 
+struct SyncBatch {
+    remaining: AtomicUsize,
+    first_err: parking_lot::Mutex<Option<LimboError>>,
+    done_lock: parking_lot::Mutex<()>,
+    done_cv: parking_lot::Condvar,
+}
+
+impl SyncBatch {
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(count),
+            first_err: parking_lot::Mutex::new(None),
+            done_lock: parking_lot::Mutex::new(()),
+            done_cv: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn finish_one(&self, res: Result<()>) {
+        if let Err(e) = res {
+            let mut slot = self.first_err.lock();
+            if slot.is_none() {
+                *slot = Some(e);
+            }
+        }
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self.done_lock.lock();
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn wait_and_take_err(&self) -> Option<LimboError> {
+        let mut guard = self.done_lock.lock();
+        while self.remaining.load(Ordering::Acquire) > 0 {
+            self.done_cv.wait(&mut guard);
+        }
+        drop(guard);
+        self.first_err.lock().take()
+    }
+}
+
+struct SyncTask {
+    redo: Weak<Redo>,
+    disk: Arc<dyn Disk>,
+    lane: usize,
+    ts: u64,
+    batch: Arc<SyncBatch>,
+}
+
+struct SyncPoolState {
+    queue: VecDeque<SyncTask>,
+    closed: bool,
+}
+
+struct SyncPoolInner {
+    state: parking_lot::Mutex<SyncPoolState>,
+    cv: parking_lot::Condvar,
+}
+
+/// Lazily-initialized reusable Condvar-driven worker pool for multi-lane parallel redo flushes,
+/// eliminating per-flush OS thread creation (`event-driven`). Zero threads are spawned while only
+/// one redo lane is active (`routing_lanes == 1`).
+struct SyncPool {
+    inner: Arc<SyncPoolInner>,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl SyncPool {
+    fn start(worker_count: usize) -> Self {
+        let inner = Arc::new(SyncPoolInner {
+            state: parking_lot::Mutex::new(SyncPoolState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            cv: parking_lot::Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let shared = Arc::clone(&inner);
+            let spawned = std::thread::Builder::new()
+                .name(format!("amphora-redo-{idx}"))
+                .spawn(move || loop {
+                    let task = {
+                        let mut state = shared.state.lock();
+                        while state.queue.is_empty() && !state.closed {
+                            shared.cv.wait(&mut state);
+                        }
+                        match state.queue.pop_front() {
+                            Some(t) => t,
+                            None if state.closed => return,
+                            None => continue,
+                        }
+                    };
+                    let res = match task.redo.upgrade() {
+                        Some(redo) => redo.flush_through(&*task.disk, task.lane, task.ts),
+                        None => Ok(()),
+                    };
+                    task.batch.finish_one(res);
+                });
+            if let Ok(handle) = spawned {
+                workers.push(handle);
+            }
+        }
+        Self {
+            inner,
+            workers: Mutex::new(workers),
+        }
+    }
+
+    fn worker_count(&self) -> usize {
+        self.workers.lock().len()
+    }
+
+    fn dispatch(&self, tasks: impl IntoIterator<Item = SyncTask>) {
+        let mut state = self.inner.state.lock();
+        if state.closed {
+            return;
+        }
+        let mut pushed = 0usize;
+        for task in tasks {
+            state.queue.push_back(task);
+            pushed = pushed.saturating_add(1);
+        }
+        if pushed == 1 {
+            self.inner.cv.notify_one();
+        } else if pushed > 1 {
+            self.inner.cv.notify_all();
+        }
+    }
+}
+
+impl Drop for SyncPool {
+    fn drop(&mut self) {
+        {
+            let mut state = self.inner.state.lock();
+            state.closed = true;
+            while let Some(task) = state.queue.pop_front() {
+                task.batch.finish_one(Ok(()));
+            }
+            self.inner.cv.notify_all();
+        }
+        let handles = std::mem::take(&mut *self.workers.lock());
+        for handle in handles {
+            if handle.thread().id() != std::thread::current().id() {
+                if let Err(payload) = handle.join() {
+                    tracing::error!(
+                        target: "amphora.versioned",
+                        event = "redo_sync_worker_panicked",
+                        "redo sync pool worker thread panicked"
+                    );
+                    let _ = payload;
+                }
+            }
+        }
+    }
+}
+
 /// The redo log over a disk's lanes (`docs/design/engine.md §16.2`).
 pub struct Redo {
     lanes: Vec<Lane>,
@@ -1938,6 +2102,9 @@ pub struct Redo {
     routing_lanes: AtomicUsize,
     /// Optional online demand-driven lane-adaptation controller (`W4-C2b`, zero overhead when unset).
     adaptive: OnceLock<Adaptive>,
+    /// Lazily-created reusable thread pool for multi-lane parallel flushes (never initialized while
+    /// only one lane is dirty).
+    sync_pool: OnceLock<SyncPool>,
     /// Lanes handed to fixed-lane writers so far, round the lanes.
     handed: AtomicUsize,
     flushes: AtomicU64,
@@ -2018,6 +2185,7 @@ impl Redo {
             appended: AtomicU64::new(redo_durable),
             routing_lanes: AtomicUsize::new(lane_count),
             adaptive: OnceLock::new(),
+            sync_pool: OnceLock::new(),
             handed: AtomicUsize::new(0),
             flushes: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
@@ -2299,6 +2467,106 @@ impl Redo {
         self.sync_lanes(disk, None, ts)
     }
 
+    /// [`Redo::sync`] backed by a shared `Arc<Redo>` + `Arc<dyn Disk>`, dispatching multi-lane
+    /// flushes to the lazily-initialized reusable [`SyncPool`] with zero per-flush OS thread
+    /// spawns (and zero threads spawned while only one lane is dirty).
+    pub fn sync_arc(self: &Arc<Self>, disk: &Arc<dyn Disk>, lane: LaneId, ts: u64) -> Result<()> {
+        let _demand = self.adaptive.get().map(SyncDemandGuard::enter);
+        self.sync_lanes_arc(disk, Some(lane.0), ts)
+    }
+
+    /// [`Redo::sync_all`] backed by a shared `Arc<Redo>` + `Arc<dyn Disk>` with zero per-flush OS
+    /// thread spawns.
+    pub fn sync_all_arc(self: &Arc<Self>, disk: &Arc<dyn Disk>, ts: u64) -> Result<()> {
+        self.sync_lanes_arc(disk, None, ts)
+    }
+
+    fn sync_lanes_arc(
+        self: &Arc<Self>,
+        disk: &Arc<dyn Disk>,
+        own_lane: Option<usize>,
+        ts: u64,
+    ) -> Result<()> {
+        self.usable()?;
+        if let Some(own) = own_lane {
+            self.get(own)?;
+        }
+        let mut own_is_dirty = false;
+        let mut first_dirty: Option<usize> = None;
+        let mut extra_dirty: SmallVec<[usize; 16]> = SmallVec::new();
+        for (i, lane) in self.lanes.iter().enumerate() {
+            if self.is_clean_for(lane, ts) {
+                continue;
+            }
+            if own_lane == Some(i) {
+                own_is_dirty = true;
+            } else if first_dirty.is_none() {
+                first_dirty = Some(i);
+            } else {
+                extra_dirty.push(i);
+            }
+        }
+        match (own_is_dirty, first_dirty, extra_dirty.is_empty()) {
+            (false, None, true) => Ok(()),
+            (true, None, true) => {
+                if let Some(own) = own_lane {
+                    self.flush_through(&**disk, own, ts)
+                } else {
+                    Ok(())
+                }
+            }
+            (false, Some(only), true) => self.flush_through(&**disk, only, ts),
+            _ => {
+                let (inline_lane, parallel_lanes): (usize, SmallVec<[usize; 16]>) = if own_is_dirty
+                {
+                    let mut others: SmallVec<[usize; 16]> = SmallVec::new();
+                    if let Some(first) = first_dirty {
+                        others.push(first);
+                    }
+                    others.extend(extra_dirty);
+                    (own_lane.ok_or_else(missing)?, others)
+                } else {
+                    (first_dirty.ok_or_else(missing)?, extra_dirty)
+                };
+                let max_workers = self.lanes.len().saturating_sub(1).max(1);
+                let pool = self.sync_pool.get_or_init(|| SyncPool::start(max_workers));
+                if pool.worker_count() == 0 {
+                    let mut first_err = self.flush_through(&**disk, inline_lane, ts).err();
+                    for lane_idx in parallel_lanes {
+                        if let Err(e) = self.flush_through(&**disk, lane_idx, ts) {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                    return match first_err {
+                        Some(e) => Err(e),
+                        None => Ok(()),
+                    };
+                }
+                let batch = Arc::new(SyncBatch::new(parallel_lanes.len()));
+                let weak = Arc::downgrade(self);
+                pool.dispatch(parallel_lanes.into_iter().map(|lane_idx| SyncTask {
+                    redo: Weak::clone(&weak),
+                    disk: Arc::clone(disk),
+                    lane: lane_idx,
+                    ts,
+                    batch: Arc::clone(&batch),
+                }));
+                let mut first_err = self.flush_through(&**disk, inline_lane, ts).err();
+                if let Some(worker_err) = batch.wait_and_take_err() {
+                    if first_err.is_none() {
+                        first_err = Some(worker_err);
+                    }
+                }
+                match first_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
     fn sync_lanes(&self, disk: &dyn Disk, own_lane: Option<usize>, ts: u64) -> Result<()> {
         self.usable()?;
         if let Some(own) = own_lane {
@@ -2481,6 +2749,13 @@ impl Redo {
                 self.flushes.fetch_add(1, Ordering::Relaxed);
                 self.flushed.fetch_add(records, Ordering::Relaxed);
             }
+            // Complete the adaptive ticket BEFORE publishing `lane.durable` (lock order `ends ->
+            // probe`, matching `try_acquire_ticket`) so any concurrent sync caller that returns on
+            // `is_clean_for` is happens-before guaranteed to observe the updated `active_lanes` and
+            // `routing_lanes`, and still contributes to `concurrent_syncs` during arm close.
+            if let Some(ticket) = ticket {
+                ticket.complete(records);
+            }
             {
                 // Update `dirty_since_ts` BEFORE publishing `lane.durable` under `pending` lock so
                 // any caller whose lock-free `is_clean_for` observes the new `durable` is
@@ -2492,9 +2767,6 @@ impl Redo {
                 lane.durable.fetch_max(through_t, Ordering::AcqRel);
             }
             drop(ends);
-            if let Some(ticket) = ticket {
-                ticket.complete(records);
-            }
         }
     }
 
@@ -2574,9 +2846,22 @@ impl Redo {
                 }
             }
             let file = File::Redo { lane: i, turn };
-            if let Err(e) = disk.truncate(file, 0).and_then(|()| disk.sync(file)) {
-                self.poison();
-                return Err(e);
+            let had_bytes = if ends.offsets.get(turn).copied().unwrap_or(0) > 0 {
+                true
+            } else {
+                match disk.len(file) {
+                    Ok(n) => n > 0,
+                    Err(e) => {
+                        self.poison();
+                        return Err(e);
+                    }
+                }
+            };
+            if had_bytes {
+                if let Err(e) = disk.truncate(file, 0).and_then(|()| disk.sync(file)) {
+                    self.poison();
+                    return Err(e);
+                }
             }
             if let Some(e) = ends.offsets.get_mut(turn) {
                 *e = 0;

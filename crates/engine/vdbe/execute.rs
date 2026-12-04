@@ -1434,6 +1434,7 @@ pub fn op_open_read(
             cursor_type,
             *root_page,
             &pager,
+            !program.is_readonly(),
         )? {
             replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
             state.pc += 1;
@@ -15689,20 +15690,22 @@ fn new_rowid_inner(
     loop {
         match *state.active_op_state.new_rowid() {
             OpNewRowidState::Start => {
-                // Amphora (docs/design/postgres.md section 2, T-PG.9.3): a dialect may number a
-                // versioned table's rows itself.
+                // Amphora (docs/design/postgres.md section 2, T-PG.9.3; AC-NS.2.1): a dialect may
+                // number a versioned table's rows itself, else use the table tree's lock-free
+                // monotonic per-tree rowid allocator (seeded lazily without recording an SSI tail
+                // span) to eliminate multi-writer `OP_NewRowid` retry storms.
                 let cursor_ref = state.get_cursor(*cursor).as_btree_mut() as &mut dyn Any;
                 if let Some(versioned) =
                     cursor_ref.downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>()
                 {
                     let root_page = versioned.root_page();
+                    let missing =
+                        || LimboError::InternalError("NewRowid has no such register".into());
                     let numbered = program
                         .connection
                         .dialect()
                         .next_rowid(root_page, &mut || versioned.largest_rowid())?;
                     if let Some(rowid) = numbered {
-                        let missing =
-                            || LimboError::InternalError("NewRowid has no such register".into());
                         let registers = &mut state.registers;
                         registers
                             .get_mut(*rowid_reg)
@@ -15717,6 +15720,36 @@ fn new_rowid_inner(
                         state.active_op_state.clear();
                         state.pc = state.pc.checked_add(1).or_overflow()?;
                         return Ok(InsnFunctionStepResult::Step);
+                    }
+                    match versioned.next_rowid()? {
+                        Some((new_rowid, prev_rowid)) => {
+                            let registers = &mut state.registers;
+                            registers
+                                .get_mut(*rowid_reg)
+                                .ok_or_else(missing)?
+                                .set_int(new_rowid);
+                            if *prev_largest_reg > 0 {
+                                registers
+                                    .get_mut(*prev_largest_reg)
+                                    .ok_or_else(missing)?
+                                    .set_int(prev_rowid.unwrap_or(0));
+                            }
+                            state.active_op_state.clear();
+                            state.pc = state.pc.checked_add(1).or_overflow()?;
+                            return Ok(InsnFunctionStepResult::Step);
+                        }
+                        None => {
+                            if *prev_largest_reg > 0 {
+                                state
+                                    .registers
+                                    .get_mut(*prev_largest_reg)
+                                    .ok_or_else(missing)?
+                                    .set_int(MAX_ROWID);
+                            }
+                            *state.active_op_state.new_rowid() =
+                                OpNewRowidState::GeneratingRandom { attempts: 0 };
+                            continue;
+                        }
                     }
                 }
                 if has_mv_store {
@@ -16188,6 +16221,7 @@ fn versioned_cursor(
     cursor_type: &CursorType,
     root_page: i64,
     pager: &Arc<Pager>,
+    for_write: bool,
 ) -> Result<Option<Cursor>> {
     let index = match cursor_type {
         CursorType::BTreeTable(table) if table.has_rowid => None,
@@ -16204,7 +16238,7 @@ fn versioned_cursor(
         _ => return Ok(None),
     };
     let cursor = switch
-        .cursor(root_page, index, pager.clone())?
+        .cursor_with_access(root_page, index, pager.clone(), for_write)?
         .watched_by(conn);
     Ok(Some(Cursor::new_btree_dyn(Box::new(cursor))))
 }
@@ -16306,9 +16340,14 @@ pub fn op_open_write(
     if !can_reuse_cursor {
         // By database, as in `op_open_read`.
         if let Some(switch) = program.connection.versioned_for(*db) {
-            if let Some(cursor) =
-                versioned_cursor(&program.connection, &switch, cursor_type, root_page, &pager)?
-            {
+            if let Some(cursor) = versioned_cursor(
+                &program.connection,
+                &switch,
+                cursor_type,
+                root_page,
+                &pager,
+                true,
+            )? {
                 replace_cursor(cursors, *cursor_id, cursor)?;
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);

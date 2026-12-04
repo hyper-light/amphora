@@ -24,7 +24,7 @@ use super::pool::Room;
 use super::txn_arena::HeaderMetadata;
 use super::version::{Rules, Savepoint, Ts, TxnScratch, UnwrittenRefusal, Validation};
 use crate::error::LimboError;
-use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::translate::collate::CollationSeq;
 use crate::types::{IndexInfo, KeyInfo};
@@ -497,10 +497,34 @@ struct SwitchState {
     failed: Option<LimboError>,
     level: Option<Level>,
     header_at: Option<Ts>,
-    /// Connection-local cache of resolved index tree orders (`tree_id -> KeyOrder`). Tree IDs are
-    /// monotonic and never reused after drop, so resolved entries avoid the shared `Storage::orders`
-    /// lock on every steady-state cursor open.
+    /// Connection-local cache of resolved index tree orders (`tree_id -> KeyOrder`), pruned
+    /// whenever the storage's `catalog_epoch` advances so dropped trees never accumulate
+    /// (`CLAUDE.md §2`).
     local_orders: FxHashMap<u64, KeyOrder>,
+    local_orders_epoch: u64,
+}
+
+/// Explicit durability mode for a connection's versioned switch (`no-implicit-states`):
+/// distinguishes user-visible `PRAGMA synchronous = OFF` (which exposes undurable state externally
+/// and must advance `unflushed_external_ts` for strict linearizability) from internal group-commit
+/// `Deferred` mode (where a dedicated flusher calls `Storage::sync_through` before acknowledging
+/// callers, letting concurrent `Full` readers snapshot at `durable_visible` with zero flushes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum SyncMode {
+    Full = 0,
+    Off = 1,
+    Deferred = 2,
+}
+
+impl SyncMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Off,
+            2 => Self::Deferred,
+            _ => Self::Full,
+        }
+    }
 }
 
 impl SwitchState {
@@ -527,16 +551,15 @@ pub struct Switch {
     /// Warmed per-connection transaction scratch bundle (`TxnArena` + `CreditLease`) recycled
     /// across consecutive transactions to eliminate steady-state slab/lease reallocations.
     scratch: Mutex<Option<TxnScratch>>,
-    /// Whether a transaction's end is durable before it returns ([`Switch::set_durable`]): false
-    /// while the connection's `PRAGMA synchronous` is OFF for this database, whose commits are
-    /// then durable once a later durable commit or sync returns.
-    durable: AtomicBool,
-    /// Highest commit timestamp made here while `durable` was false (`0` = owes nothing): what
+    /// Connection durability mode ([`SyncMode`]: `Full`, `Off`, or internal `Deferred` group
+    /// commit).
+    sync_mode: AtomicU8,
+    /// Highest commit timestamp made here while not in `SyncMode::Full` (`0` = owes nothing): what
     /// [`Switch::sync`] ensures is durable on `DETACH`, `close()`, or `Drop`.
     owes: AtomicU64,
-    /// Published timestamp observed by [`Switch::await_published`] when a pager schema cookie
-    /// changed (`0` = no pending schema reparse). Forces the next transaction to snapshot at
-    /// `visible` so `sqlite_schema` matches the newly read cookie even before `redo.sync` finishes.
+    /// Monotonic floor of published timestamps observed by [`Switch::await_published`] when a
+    /// pager schema cookie changed (`0` = no schema reparse yet). Kept monotonically so subsequent
+    /// transactions never snapshot below the parsed schema until durability reaches it.
     reparse_at: AtomicU64,
 }
 
@@ -556,18 +579,54 @@ impl Switch {
             state: Mutex::new(SwitchState::default()),
             d: Mutex::new(Descender::new()),
             scratch: Mutex::new(None),
-            durable: AtomicBool::new(true),
+            sync_mode: AtomicU8::new(SyncMode::Full as u8),
             owes: AtomicU64::new(0),
             reparse_at: AtomicU64::new(0),
         }
     }
 
+    #[inline]
+    fn sync_mode(&self) -> SyncMode {
+        SyncMode::from_u8(self.sync_mode.load(Ordering::Acquire))
+    }
+
     /// Makes the ends of the connection's transactions durable before they return, or not (the
     /// connection's `PRAGMA synchronous = OFF`): at OFF, versioned storage buffers redo records in
-    /// process memory and flushes them on the next durable commit or read, checkpoint, `DETACH`,
-    /// `close()`, or `Drop`.
+    /// process memory, marks them externally visible in `unflushed_external_ts` so later `FULL`
+    /// connections preserve strict serializability, and flushes them on the next durable commit or
+    /// read, checkpoint, `DETACH`, `close()`, or `Drop`.
     pub fn set_durable(&self, durable: bool) {
-        self.durable.store(durable, Ordering::Release);
+        let mode = if durable {
+            SyncMode::Full
+        } else {
+            SyncMode::Off
+        };
+        self.sync_mode.store(mode as u8, Ordering::Release);
+    }
+
+    /// Enables or disables internal deferred group-commit mode (used by `Store` / `Db` and
+    /// `MultiWriterVersioned`, where a dedicated flusher calls [`Storage::sync_through`] before
+    /// acknowledging external callers). Unlike `PRAGMA synchronous = OFF`, commits made in
+    /// deferred mode are not externally acknowledged yet and therefore do not force concurrent
+    /// `FULL` readers to flush.
+    pub fn set_deferred_sync(&self, deferred: bool) {
+        let mode = if deferred {
+            SyncMode::Deferred
+        } else {
+            SyncMode::Full
+        };
+        self.sync_mode.store(mode as u8, Ordering::Release);
+    }
+
+    #[inline]
+    fn needs_latest_snapshot(&self, durable_ts: Ts, for_write: bool) -> bool {
+        for_write
+            || self.sync_mode() != SyncMode::Full
+            || self.owes.load(Ordering::Acquire) > durable_ts
+            || self.reparse_at.load(Ordering::Acquire) > durable_ts
+            || self.db.unflushed_external_ts() > durable_ts
+            || self.db.v.catalog_changed_at() > durable_ts
+            || self.db.header_content_ts() > durable_ts
     }
 
     /// Clears `owes` when every unsynced commit this connection made is covered by `durable_ts`,
@@ -644,19 +703,23 @@ impl Switch {
                 None => return Ok(()),
             }
         };
-        let durable = self.durable.load(Ordering::Acquire);
+        let mode = self.sync_mode();
         let durable_ts = self.db.durable_published();
-        let reparse = if self.reparse_at.load(Ordering::Relaxed) != 0 {
-            self.reparse_at.swap(0, Ordering::AcqRel)
-        } else {
-            0
-        };
-        let needs_latest =
-            !durable || self.owes.load(Ordering::Acquire) > durable_ts || reparse > durable_ts;
         let mut guard = shared.lock();
         match guard.as_mut() {
-            Some(txn) if needs_latest => self.db.v.clock.renew(txn),
-            Some(txn) => self.db.v.clock.renew_durable(txn),
+            Some(txn) => {
+                let needs_latest =
+                    self.needs_latest_snapshot(durable_ts, false) || txn.max_seen_ts() > durable_ts;
+                if needs_latest {
+                    self.db.v.clock.renew(txn)?;
+                } else {
+                    self.db.v.clock.renew_durable(txn)?;
+                }
+                if mode == SyncMode::Off {
+                    self.db.record_unflushed_external(txn.start);
+                }
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -954,8 +1017,10 @@ impl Switch {
     }
 
     /// The connection's transaction, begun if none is open (reusing a spare `SharedTxn` shell
-    /// when available to avoid per-statement `Arc<Mutex<_>>` heap allocations).
-    fn txn_locked(&self, state: &mut SwitchState) -> Result<SharedTxn> {
+    /// when available to avoid per-statement `Arc<Mutex<_>>` heap allocations). Write statements
+    /// (`for_write == true`) always begin at `visible`; clean read-only `FULL` statements begin at
+    /// `durable_visible` whenever no external undurable state or schema change exists.
+    fn txn_locked(&self, state: &mut SwitchState, for_write: bool) -> Result<SharedTxn> {
         if let Some(txn) = state.txn.as_ref() {
             return Ok(txn.clone());
         }
@@ -967,20 +1032,17 @@ impl Switch {
             .lock()
             .take()
             .unwrap_or_else(|| TxnScratch::new(self.db.v.clock.budget()));
-        let durable = self.durable.load(Ordering::Acquire);
+        let mode = self.sync_mode();
         let durable_ts = self.db.durable_published();
-        let reparse = if self.reparse_at.load(Ordering::Relaxed) != 0 {
-            self.reparse_at.swap(0, Ordering::AcqRel)
-        } else {
-            0
-        };
-        let needs_latest =
-            !durable || self.owes.load(Ordering::Acquire) > durable_ts || reparse > durable_ts;
+        let needs_latest = self.needs_latest_snapshot(durable_ts, for_write);
         let mut began = if needs_latest {
             self.db.begin_with_scratch(scratch)?
         } else {
             self.db.begin_durable_with_scratch(scratch)?
         };
+        if mode == SyncMode::Off && !for_write {
+            self.db.record_unflushed_external(began.start);
+        }
         if let Some(level) = state.level {
             began.isolate(level.rules());
         }
@@ -1002,7 +1064,7 @@ impl Switch {
 
     fn txn(&self) -> Result<SharedTxn> {
         let mut state = self.state.lock();
-        self.txn_locked(&mut state)
+        self.txn_locked(&mut state, true)
     }
 
     /// A cursor on the tree at `root_page`, in the connection's transaction: keyed by rowid, or by
@@ -1013,9 +1075,27 @@ impl Switch {
         index: Option<Arc<IndexInfo>>,
         pager: Arc<Pager>,
     ) -> Result<VersionedCursor> {
+        self.cursor_with_access(root_page, index, pager, true)
+    }
+
+    /// [`Switch::cursor`], passing whether the statement may write (`for_write`): read-only `FULL`
+    /// statements pin cleanly at `durable_visible` with zero flushes when no external undurable
+    /// state exists, whereas write statements always begin at `visible`.
+    pub fn cursor_with_access(
+        &self,
+        root_page: i64,
+        index: Option<Arc<IndexInfo>>,
+        pager: Arc<Pager>,
+        for_write: bool,
+    ) -> Result<VersionedCursor> {
         let tree = tree_of(root_page)?;
         let (order, txn) = {
             let mut state = self.state.lock();
+            let catalog_epoch = self.db.v.catalog_epoch();
+            if state.local_orders_epoch != catalog_epoch {
+                state.local_orders.clear();
+                state.local_orders_epoch = catalog_epoch;
+            }
             let order = match index {
                 Some(info) => {
                     if let Some(cached) = state.local_orders.get(&tree) {
@@ -1044,7 +1124,7 @@ impl Switch {
                 }
                 None => KeyOrder::rowid(),
             };
-            let txn = self.txn_locked(&mut state)?;
+            let txn = self.txn_locked(&mut state, for_write)?;
             (order, txn)
         };
         VersionedCursor::new(self.db.clone(), tree, order, Access::Write(txn), pager)
@@ -1170,7 +1250,7 @@ impl Switch {
     /// journal), so the statement can be undone alone (`AC-NS.2.3`'s savepoints).
     pub fn begin_statement(&self) -> Result<()> {
         let mut state = self.state.lock();
-        let shared = self.txn_locked(&mut state)?;
+        let shared = self.txn_locked(&mut state, true)?;
         let sp = shared
             .lock()
             .as_ref()
@@ -1184,7 +1264,7 @@ impl Switch {
     /// Opens SQL's savepoint `name` (`SAVEPOINT name`) in the connection's transaction.
     pub fn push_named(&self, name: &str) -> Result<()> {
         let mut state = self.state.lock();
-        let shared = self.txn_locked(&mut state)?;
+        let shared = self.txn_locked(&mut state, true)?;
         let sp = shared
             .lock()
             .as_ref()
@@ -1286,7 +1366,8 @@ impl Switch {
     /// [`Database::end_unwritten`](super::durable::Database::end_unwritten)): what it saw is
     /// durable before it returns, as a commit is, unless [`Switch::set_durable`] made it not.
     fn end(&self, rollback: bool, with: Option<impl FnOnce() -> Result<()>>) -> Result<()> {
-        let durable = self.durable.load(Ordering::Acquire);
+        let mode = self.sync_mode();
+        let durable = mode == SyncMode::Full;
         let (made, dropped, mut gone, shared) = {
             let mut state = self.state.lock();
             state.statements.clear();
@@ -1319,6 +1400,7 @@ impl Switch {
                         Err(e) => Err(e),
                     }
                 } else {
+                    let seen_ts = txn.max_seen_ts();
                     let unwritten = match with {
                         Some(_) => Ok((Some(txn), None)),
                         None => self.db.end_unwritten_durable_if(txn, durable),
@@ -1332,16 +1414,23 @@ impl Switch {
                                 })
                                 .map(|(ts, _, scratch)| {
                                     returned_scratch = scratch;
-                                    if durable {
-                                        self.clear_owed_through(ts);
-                                    } else {
-                                        self.owes.fetch_max(ts, Ordering::Release);
+                                    match mode {
+                                        SyncMode::Full => self.clear_owed_through(ts),
+                                        SyncMode::Off => {
+                                            self.owes.fetch_max(ts, Ordering::Release);
+                                            self.db.record_unflushed_external(ts);
+                                        }
+                                        SyncMode::Deferred => {
+                                            self.owes.fetch_max(ts, Ordering::Release);
+                                        }
                                     }
                                 })
                         }
                         Ok((None, scratch)) => {
                             returned_scratch = scratch;
-                            if durable && self.owes.load(Ordering::Acquire) != 0 {
+                            if mode == SyncMode::Off {
+                                self.db.record_unflushed_external(seen_ts);
+                            } else if durable && self.owes.load(Ordering::Acquire) != 0 {
                                 self.clear_owed_through(self.db.durable());
                             }
                             Ok(())
@@ -2029,9 +2118,10 @@ mod tests {
             "FULL read flushed when everything was already durable"
         );
 
-        // Concurrent writer publishes an un-flushed commit (row 2) — simulating a concurrent
-        // writer whose F_FULLFSYNC is still in flight.
-        writer.execute("PRAGMA synchronous = OFF").unwrap();
+        // Concurrent group-commit writer publishes an un-flushed commit (row 2) in internal
+        // deferred-sync mode — simulating a concurrent writer whose F_FULLFSYNC is still in flight
+        // and not yet acknowledged to any caller.
+        writer.set_versioned_deferred_sync(true);
         writer.execute("INSERT INTO t VALUES (2)").unwrap();
         assert!(switch_r.db.durable() < switch_r.db.v.clock.published());
 
@@ -2041,7 +2131,7 @@ mod tests {
         assert_eq!(
             switch_r.db.log_counters(),
             before_r2,
-            "FULL read-only SELECT stalled and flushed behind an un-durable writer"
+            "FULL read-only SELECT stalled and flushed behind an in-flight deferred writer"
         );
         assert_eq!(
             seen,
@@ -2051,7 +2141,7 @@ mod tests {
 
         // Once writer commits durably (row 3, syncing 2 and 3), FULL reader sees [1, 2, 3]
         // immediately with zero flushes.
-        writer.execute("PRAGMA synchronous = FULL").unwrap();
+        writer.set_versioned_deferred_sync(false);
         writer.execute("INSERT INTO t VALUES (3)").unwrap();
         let before_r3 = switch_r.db.log_counters();
         assert_eq!(
@@ -2067,5 +2157,264 @@ mod tests {
             before_r3,
             "FULL read flushed after prior durable commit"
         );
+    }
+
+    /// AC-NS.2.1 (`p0-fast-rw-rev` S1): after another connection runs `CREATE INDEX` under
+    /// `PRAGMA synchronous = OFF`, a `FULL` reader MUST NOT evaluate the new index against an
+    /// older durable snapshot (whether reparse happens in autocommit or a rolled-back `BEGIN`).
+    #[test]
+    fn p0_w2a_s1_off_create_index_visible_to_full_reader() {
+        for rollback_first in [false, true] {
+            let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+            let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+            let w = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let r = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            w.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)")
+                .unwrap();
+            for i in 0..50 {
+                w.execute(format!("INSERT INTO t VALUES ({i}, {i})"))
+                    .unwrap();
+            }
+            let warm = r
+                .prepare("SELECT x FROM t WHERE x = 7")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(warm, vec![vec![crate::Value::from_i64(7)]]);
+
+            w.execute("PRAGMA synchronous = OFF").unwrap();
+            w.execute("CREATE INDEX tx ON t(x)").unwrap();
+
+            if rollback_first {
+                r.execute("BEGIN").unwrap();
+                let inside = r
+                    .prepare("SELECT x FROM t WHERE x = 7")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                assert_eq!(inside, vec![vec![crate::Value::from_i64(7)]]);
+                r.execute("ROLLBACK").unwrap();
+            } else {
+                let first = r
+                    .prepare("SELECT x FROM t WHERE x = 7")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                assert_eq!(first, vec![vec![crate::Value::from_i64(7)]]);
+            }
+
+            let second = r
+                .prepare("SELECT x FROM t WHERE x = 7")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            let cnt = r
+                .prepare("SELECT count(*) FROM t WHERE x >= 0")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(
+                second,
+                vec![vec![crate::Value::from_i64(7)]],
+                "rollback_first={rollback_first}: FULL indexed lookup missed row 7"
+            );
+            assert_eq!(
+                cnt,
+                vec![vec![crate::Value::from_i64(50)]],
+                "rollback_first={rollback_first}: FULL indexed count missed rows"
+            );
+        }
+    }
+
+    /// AC-NS.2.1 (`p0-fast-rw-rev` S2): cross-connection real-time linearizability across mixed
+    /// `PRAGMA synchronous = OFF` and `FULL` connections (`W(OFF) -> R_off(2) -> R_full(2)`).
+    #[test]
+    fn p0_w2a_s2_off_commit_and_reader_preserve_full_reader_realtime_order() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r_off = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r_full = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)").unwrap();
+        w.execute("INSERT INTO t VALUES (1)").unwrap();
+        let _ = r_full
+            .prepare("SELECT x FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("INSERT INTO t VALUES (2)").unwrap();
+        r_off.execute("PRAGMA synchronous = OFF").unwrap();
+        let seen_off = r_off
+            .prepare("SELECT count(*) FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let seen_full = r_full
+            .prepare("SELECT count(*) FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(seen_off, vec![vec![crate::Value::from_i64(2)]]);
+        assert_eq!(
+            seen_full, seen_off,
+            "later FULL reader missed a commit already returned by OFF writer and reader"
+        );
+    }
+
+    /// AC-NS.2.1 (`p0-fast-rw-rev` S4): a READ COMMITTED transaction's statement snapshot must
+    /// never move backwards when durability advances only partway through prior commits.
+    #[test]
+    fn p0_w2a_s4_read_committed_renew_snapshot_never_moves_backwards() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)").unwrap();
+        w.execute("INSERT INTO t VALUES (1)").unwrap();
+        let st = r.versioned_storage().unwrap();
+        r.execute("PRAGMA synchronous = OFF").unwrap();
+        r.execute("INSERT INTO t VALUES (2)").unwrap();
+        let ts_r = st.newest();
+        r.execute("PRAGMA synchronous = FULL").unwrap();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        for v in 3..=5 {
+            w.execute(format!("INSERT INTO t VALUES ({v})")).unwrap();
+        }
+        r.set_isolation(super::Level::ReadCommitted);
+        r.execute("BEGIN").unwrap();
+        let first = r
+            .prepare("SELECT count(*) FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        st.sync_through(ts_r).unwrap();
+        r.renew_snapshot().unwrap();
+        let second = r
+            .prepare("SELECT count(*) FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        r.execute("COMMIT").unwrap();
+        assert_eq!(first, vec![vec![crate::Value::from_i64(5)]]);
+        assert_eq!(
+            second, first,
+            "READ COMMITTED renew_snapshot moved backwards from {first:?} to {second:?}"
+        );
+    }
+
+    /// AC-NS.2.1 (`p0-fast-rw-rev` S5): a `FULL` writer must cleanly update a row last modified by
+    /// a returned `OFF` commit without starving in `WriteWriteConflict`.
+    #[test]
+    fn p0_w2a_s5_full_writer_updates_row_after_off_commit() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let x = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        w.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+        let _ = x
+            .prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("UPDATE t SET v = 'w' WHERE id = 1").unwrap();
+        for _ in 0..3 {
+            x.execute("UPDATE t SET v = 'x' WHERE id = 1").unwrap();
+        }
+        let after = x
+            .prepare("SELECT v FROM t WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(after, vec![vec![crate::Value::build_text("x".to_string())]]);
+    }
+
+    /// AC-NS.2.1 (W2A 1A + 1B): two concurrent writers inserting disjoint `(session, id)` keys
+    /// into a table with `PRIMARY KEY (session, id)` incur ZERO SSI/rowid conflicts, while two
+    /// concurrent writers inserting the exact same `(session, id)` key still properly conflict.
+    #[test]
+    fn p0_w2a_concurrent_disjoint_unique_inserts_zero_ssi_conflicts_and_same_key_conflicts() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let c1 = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let c2 = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        c1.execute(
+            "CREATE TABLE events (session TEXT NOT NULL, id TEXT NOT NULL, val TEXT NOT NULL, PRIMARY KEY (session, id))",
+        )
+        .unwrap();
+        // Seed boundary keys so both inserts fall inside the same B-link index leaf gap.
+        c1.execute("INSERT INTO events VALUES ('s0', 'e0', 'seed0')")
+            .unwrap();
+        c1.execute("INSERT INTO events VALUES ('s0', 'e9', 'seed9')")
+            .unwrap();
+
+        // 1. Disjoint keys in the exact same leaf gap under concurrent explicit transactions:
+        //    ZERO rowid collision AND ZERO SSI gap collision.
+        c1.execute("BEGIN").unwrap();
+        c2.execute("BEGIN").unwrap();
+        c1.execute(
+            "INSERT INTO events VALUES ('s0', 'e1', 'v1') ON CONFLICT (session, id) DO UPDATE SET val = excluded.val",
+        )
+        .unwrap();
+        c2.execute(
+            "INSERT INTO events VALUES ('s0', 'e2', 'v2') ON CONFLICT (session, id) DO UPDATE SET val = excluded.val",
+        )
+        .unwrap();
+        c1.execute("COMMIT").unwrap();
+        c2.execute("COMMIT").unwrap();
+
+        let rows = c1
+            .prepare("SELECT id, val FROM events ORDER BY id")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+
+        // 2. Identical `(session, id)` key under concurrent transactions MUST still conflict!
+        c1.execute("BEGIN").unwrap();
+        c2.execute("BEGIN").unwrap();
+        c1.execute(
+            "INSERT INTO events VALUES ('s0', 'e5', 'a') ON CONFLICT (session, id) DO UPDATE SET val = excluded.val",
+        )
+        .unwrap();
+        c2.execute(
+            "INSERT INTO events VALUES ('s0', 'e5', 'b') ON CONFLICT (session, id) DO UPDATE SET val = excluded.val",
+        )
+        .unwrap();
+        c1.execute("COMMIT").unwrap();
+        let conflict = c2.execute("COMMIT");
+        assert!(
+            matches!(
+                conflict,
+                Err(LimboError::SerializationFailure | LimboError::WriteWriteConflict)
+            ),
+            "concurrent inserts of identical PRIMARY KEY (session, id) must conflict, got: {conflict:?}"
+        );
+        let _ = c2.execute("ROLLBACK");
     }
 }

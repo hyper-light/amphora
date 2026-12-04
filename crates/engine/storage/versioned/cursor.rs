@@ -40,15 +40,17 @@ use crate::error::LimboError;
 use crate::mvcc::cursor::CursorYieldPoint;
 use crate::numeric::Numeric;
 use crate::storage::btree::{BTreeKey, CursorTrait};
-use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use crate::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use crate::sync::{Arc, Mutex, Weak};
 use crate::types::{
     compare_immutable_iter, find_compare, get_tie_breaker_from_seek_op, AsValueRef, IOResult,
-    IOResultOr, ImmutableRecord, ImmutableRecordRef, IndexInfo, RecordCompare, SeekKey, SeekOp,
-    SeekResult, Value, ValueRef,
+    IOResultOr, ImmutableRecord, ImmutableRecordRef, IndexInfo, RecordBuf, RecordCompare, SeekKey,
+    SeekOp, SeekResult, Value, ValueRef,
 };
 use crate::vdbe::Register;
 use crate::{Connection, Pager, Result};
+use amphora_engine_parser::ast::SortOrder;
+use std::cell::Cell as LocalCell;
 use std::cmp::Ordering;
 
 /// A table's key for `rowid`: big-endian with the sign bit flipped, so the bytes order as the
@@ -192,12 +194,29 @@ enum Point<'a> {
     },
 }
 
+// Per-thread cursor epoch counter giving each `VersionedCursor` a disjoint 32-bit copy-ID
+// namespace with zero cross-core atomic cache-line bouncing (`no-shared-writes`).
+thread_local! {
+    static CURSOR_EPOCH: LocalCell<u64> = const { LocalCell::new(1) };
+}
+
+fn next_cursor_copy_base() -> u64 {
+    CURSOR_EPOCH.with(|cell| {
+        let epoch = cell.get();
+        let next = epoch.wrapping_add(1).max(1);
+        cell.set(next);
+        epoch.wrapping_shl(32)
+    })
+}
+
 /// The rows of one leaf a cursor copied, as its snapshot sees them, in key order.
 #[derive(Default)]
 struct Rows {
-    /// Amphora (QT.7 on the versioned storage): this copy among every copy the process made, so
-    /// a column batch decoded from it is known for it alone (`vdbe/leaf_batch.rs`).
+    /// Amphora (QT.7 on the versioned storage): this copy's unique number within this cursor's
+    /// namespace, so a column batch decoded from it is known for it alone (`vdbe/leaf_batch.rs`).
     copy: u64,
+    /// Per-cursor local counter incremented on every leaf copy / exact lookup (zero atomics).
+    next_copy: u64,
     leaf: u64,
     version: u64,
     low: Option<Vec<u8>>,
@@ -267,6 +286,33 @@ fn keep(slot: &mut Option<Vec<u8>>, from: Option<&[u8]>) {
 }
 
 impl Rows {
+    fn with_cursor_epoch() -> Self {
+        Self {
+            next_copy: next_cursor_copy_base(),
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn bump_copy(&mut self) {
+        self.next_copy = self.next_copy.wrapping_add(1);
+        self.copy = self.next_copy;
+    }
+
+    /// Releases or clears the joined overflow buffer when leaving a row/leaf copy (`AC-NS.2.4`):
+    /// preserves capacity for reuse only when the previous copy joined an overflow value AND the
+    /// new row/leaf also contains an overflow cell; otherwise releases the allocation immediately.
+    #[inline]
+    fn release_joined(&mut self, used_last_copy: bool, has_overflow: bool) {
+        if self.joined.value.capacity() > 0 {
+            if used_last_copy && has_overflow {
+                self.joined.value.clear();
+            } else {
+                self.joined.value = Vec::new();
+            }
+        }
+    }
+
     fn len(&self) -> usize {
         self.at.len()
     }
@@ -355,7 +401,7 @@ impl Rows {
         let used_last_copy = self.joined.row.take().is_some();
         let had_joined_cap = self.joined.value.capacity() > 0;
         let mut has_overflow = false;
-        self.copy = COPIES.fetch_add(1, AtomicOrdering::Relaxed);
+        self.bump_copy();
         self.exact = false;
         self.leaf = leaf.no;
         self.version = leaf.version;
@@ -400,13 +446,7 @@ impl Rows {
                 bytes.extend_from_slice(value);
                 Ok(true)
             })?;
-        if had_joined_cap {
-            if used_last_copy && has_overflow {
-                self.joined.value.clear();
-            } else {
-                self.joined.value = Vec::new();
-            }
-        }
+        self.release_joined(used_last_copy, has_overflow);
         Ok(())
     }
 }
@@ -464,6 +504,10 @@ pub struct VersionedCursor {
     /// Whether the blob handle's row was written by another cursor or removed: refused for good
     /// (SQLite's expired handle, `SQLITE_ABORT`).
     blob_expired: bool,
+    /// Recycled record buffers for tight SSI prefix-bound serialization in
+    /// [`VersionedCursor::seek_values_unique_exact`] (zero steady-state allocations).
+    prefix_lo_buf: Option<RecordBuf>,
+    prefix_hi_buf: Option<RecordBuf>,
     /// Amphora (G7 step 2, `AC-NS.2.7`): the connection whose statement steps this cursor. A walk
     /// over many leaves (a count, a clear, a skip past rows the snapshot can't see) asks it at
     /// each leaf whether the statement was interrupted, so it stops there, not at the tree's end.
@@ -481,9 +525,6 @@ pub(crate) enum RowLocked {
     Moved,
     Gone,
 }
-
-/// The leaf copies the process has made: each copy's number (`Rows::copy`).
-static COPIES: AtomicU64 = AtomicU64::new(1);
 
 /// Amphora (QT.7 on the versioned storage, G7 step 2): the copy of the table leaf a cursor stands
 /// on, for the executor's column batches (`vdbe/leaf_batch.rs`): the copy's number, the row the
@@ -555,13 +596,15 @@ impl VersionedCursor {
             txn,
             pager,
             d: Descender::new(),
-            rows: Rows::default(),
+            rows: Rows::with_cursor_epoch(),
             at: At::Nowhere,
             null_flag: false,
             record: None,
             moved: None,
             blob: None,
             blob_expired: false,
+            prefix_lo_buf: None,
+            prefix_hi_buf: None,
             conn: Weak::new(),
             #[cfg(any(test, injected_yields))]
             yield_instance: 0,
@@ -791,6 +834,23 @@ impl VersionedCursor {
         rowid
     }
 
+    /// Lock-free monotonic rowid allocation backed by the table tree's per-tree `RowidAllocator`,
+    /// lazily seeded once from [`VersionedCursor::largest_rowid`] without recording an SSI tail
+    /// range read (`AC-NS.2.1`). Returns `Ok(None)` only at `i64::MAX` for random fallback.
+    pub(crate) fn next_rowid(&mut self) -> Result<Option<(i64, Option<i64>)>> {
+        if let Some(allocated) = self
+            .db
+            .v
+            .with_tree(self.tree, |vt| Ok(vt.try_next_rowid()))?
+        {
+            return Ok(allocated);
+        }
+        let seed = self.largest_rowid()?;
+        self.db
+            .v
+            .with_tree(self.tree, |vt| Ok(vt.init_and_next_rowid(seed)))
+    }
+
     /// Keeps, for the transaction's commit's validation, that the cursor read the keys from
     /// `from` to `to` (none: from the least, to the greatest): `Versioned::keep_read`. A reading
     /// cursor keeps none (a snapshot never validates), nor one whose transaction has ended.
@@ -941,11 +1001,12 @@ impl VersionedCursor {
 
     /// Optimistic lock-free exact rowid lookup (`SeekRowid` / `eq_only: true`): fetches only the
     /// single matching cell directly into `self.rows.bytes` via `VTree::get_into`, avoiding page
-    /// latches and whole-leaf copies of unrelated rows.
+    /// latches and whole-leaf copies of unrelated rows while releasing the joined overflow buffer
+    /// whenever moving off overflow rows (`AC-NS.2.4`).
     fn seek_rowid_exact(&mut self, key: [u8; 8]) -> Result<SeekResult> {
         self.null_flag = false;
         self.leave();
-        self.rows.joined.row = None;
+        let used_last_copy = self.rows.joined.row.take().is_some();
         self.rows.bytes.clear();
         self.rows.at.clear();
         self.rows.exact = false;
@@ -973,14 +1034,18 @@ impl VersionedCursor {
             }
         };
         if found {
-            let val_len = self.rows.bytes.len().saturating_sub(key.len());
+            let val_slice = self.rows.bytes.get(key.len()..).unwrap_or_default();
+            let val_len = val_slice.len();
+            let has_overflow = overflow::continues(&key, val_slice);
+            self.rows.release_joined(used_last_copy, has_overflow);
             self.rows.at.push((0, key.len(), val_len));
             self.rows.exact = true;
             self.rows.mutation_seq = mutation_seq;
-            self.rows.copy = COPIES.fetch_add(1, AtomicOrdering::Relaxed);
+            self.rows.bump_copy();
             self.at = At::Row(0);
             Ok(SeekResult::Found)
         } else {
+            self.rows.release_joined(used_last_copy, false);
             self.rows.bytes.clear();
             self.at = At::Nowhere;
             Ok(SeekResult::NotFound)
@@ -1016,6 +1081,194 @@ impl VersionedCursor {
         })
     }
 
+    /// Zero-leaf-copy exact lookup for a unique rowid-backed index (`SeekOp::GE { eq_only: true }`
+    /// with all indexed columns supplied). Probes only matching prefix cells without copying
+    /// unrelated leaf rows and records the exact tight prefix SSI span
+    /// `[encode(values, NULL), encode(values, Blob(&[]))]` (`Null < Integer(rowid) < Blob`),
+    /// eliminating false neighbor-key gap conflicts between disjoint unique keys (`AC-NS.2.1`).
+    fn seek_values_unique_exact(
+        &mut self,
+        values: &[ValueRef<'_>],
+        info: &IndexInfo,
+        compare: RecordCompare,
+    ) -> Result<SeekResult> {
+        self.null_flag = false;
+        self.leave();
+        let used_last_copy = self.rows.joined.row.take().is_some();
+        self.rows.bytes.clear();
+        self.rows.at.clear();
+        self.rows.exact = false;
+
+        let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
+        let point = Point::Probe {
+            values,
+            compare,
+            tie: Ordering::Less,
+        };
+        enum ProbeStep {
+            Found,
+            NotFound,
+            Right(u64, Option<Vec<u8>>),
+        }
+        let found = {
+            let Self {
+                db,
+                tree,
+                order,
+                snap,
+                d,
+                rows,
+                conn,
+                ..
+            } = self;
+            let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
+            let pool = &db.v.pool;
+            db.v.with_tree(*tree, |vt| {
+                let mut before = |key: &[u8]| order.before(&point, key);
+                let (mut leaf, mut low) = vt.tree().leaf_for(pool, d, &mut before)?;
+                let mut leaves = 0u64;
+                loop {
+                    let step = vt.tree().read_leaf(pool, leaf, low, &mut before, |l| {
+                        let count = super::page::count(l.page)?;
+                        let high = super::page::high(l.page)?;
+                        let right = super::page::right(l.page)?;
+                        let mut passed_prefix = false;
+                        for i in l.split..count {
+                            let cell_key = super::page::key(l.page, i)?;
+                            if compare.compare_payload(
+                                cell_key,
+                                values.iter(),
+                                info,
+                                Ordering::Equal,
+                            )? != Ordering::Equal
+                            {
+                                passed_prefix = true;
+                                break;
+                            }
+                            let cell = super::blink::Cell {
+                                flags: super::page::flags(l.page, i)?,
+                                value: super::page::value(l.page, i)?,
+                            };
+                            if vt.is_cell_visible(&db.v.clock, snap, cell_key, cell)? {
+                                rows.bytes.extend_from_slice(cell_key);
+                                rows.bytes.extend_from_slice(cell.value);
+                                rows.at.push((0, cell_key.len(), cell.value.len()));
+                                return Ok(ProbeStep::Found);
+                            }
+                        }
+                        if vt.needs_graveyard(snap.start) {
+                            if let Some(gk) = vt.has_visible_graveyard_match(snap.start, |gk| {
+                                if compare.compare_payload(
+                                    gk,
+                                    values.iter(),
+                                    info,
+                                    Ordering::Equal,
+                                )? != Ordering::Equal
+                                {
+                                    return Ok(false);
+                                }
+                                let in_low = match l.low {
+                                    None => true,
+                                    Some(lo) => order.order(gk, lo)? != Ordering::Less,
+                                };
+                                let in_high = match high {
+                                    None => true,
+                                    Some(hi) => order.order(gk, hi)? == Ordering::Less,
+                                };
+                                Ok(in_low && in_high)
+                            })? {
+                                rows.bytes.extend_from_slice(&gk);
+                                rows.at.push((0, gk.len(), 0));
+                                return Ok(ProbeStep::Found);
+                            }
+                        }
+                        if passed_prefix {
+                            return Ok(ProbeStep::NotFound);
+                        }
+                        let may_continue = match (right, high) {
+                            (Some(r), Some(h))
+                                if compare.compare_payload(
+                                    h,
+                                    values.iter(),
+                                    info,
+                                    Ordering::Equal,
+                                )? == Ordering::Equal =>
+                            {
+                                Some((r, Some(h.to_vec())))
+                            }
+                            _ => None,
+                        };
+                        Ok(match may_continue {
+                            Some((r, next_low)) => ProbeStep::Right(r, next_low),
+                            None => ProbeStep::NotFound,
+                        })
+                    })?;
+                    match step {
+                        ProbeStep::Found => return Ok(true),
+                        ProbeStep::NotFound => return Ok(false),
+                        ProbeStep::Right(r, next_low) => {
+                            leaves = leaves.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                            if leaves > pool.allocated() {
+                                return Err(corrupt("right links that don't end"));
+                            }
+                            leaf = r;
+                            low = next_low;
+                            stop_if_interrupted(conn)?;
+                        }
+                    }
+                }
+            })?
+        };
+
+        // Record the exact tight prefix span `[values + NULL, values + Blob(&[])]` when this
+        // cursor belongs to a transaction that tracks reads for validation.
+        if let Some(shared) = &self.txn {
+            let needs_note = {
+                let guard = shared.lock();
+                guard.as_ref().is_some_and(|txn| txn.tracks_reads())
+            };
+            if needs_note {
+                let lo_buf = self.prefix_lo_buf.take().unwrap_or_else(RecordBuf::alloc);
+                let hi_buf = self.prefix_hi_buf.take().unwrap_or_else(RecordBuf::alloc);
+                let lo_rec = ImmutableRecord::build(
+                    values
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(ValueRef::Null)),
+                    lo_buf,
+                )?;
+                let hi_rec = ImmutableRecord::build(
+                    values
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(ValueRef::Blob(&[]))),
+                    hi_buf,
+                )?;
+                let noted = self.note(Some(lo_rec.get_payload()), Some(hi_rec.get_payload()));
+                self.prefix_lo_buf = Some(lo_rec.retire());
+                self.prefix_hi_buf = Some(hi_rec.retire());
+                noted?;
+            }
+        }
+
+        if found {
+            let has_overflow = self
+                .rows
+                .row(0)
+                .is_ok_and(|(k, v)| overflow::continues(k, v));
+            self.rows.release_joined(used_last_copy, has_overflow);
+            self.rows.exact = true;
+            self.rows.mutation_seq = mutation_seq;
+            self.rows.bump_copy();
+            self.at = At::Row(0);
+            Ok(SeekResult::Found)
+        } else {
+            self.rows.release_joined(used_last_copy, false);
+            self.at = At::Nowhere;
+            Ok(SeekResult::NotFound)
+        }
+    }
+
     fn seek_values(&mut self, values: &[ValueRef<'_>], op: SeekOp) -> Result<SeekResult> {
         let info = self
             .order
@@ -1023,6 +1276,17 @@ impl VersionedCursor {
             .clone()
             .ok_or_else(|| corrupt("a record's seek on a table's tree"))?;
         let compare = find_compare(values.iter().peekable(), &info);
+        if matches!(op, SeekOp::GE { eq_only: true })
+            && info.is_unique
+            && info.has_rowid
+            && values.len().checked_add(1) == Some(info.key_info.len())
+            && info
+                .key_info
+                .last()
+                .is_some_and(|k| k.sort_order == SortOrder::Asc && k.nulls_order.is_none())
+        {
+            return self.seek_values_unique_exact(values, &info, compare);
+        }
         // An exact seek is placed as its inexact kind is (the first record at least the key, the
         // last at most it), then asked whether that record equals the key.
         let placing = match op {
@@ -1121,6 +1385,10 @@ impl VersionedCursor {
             (BTreeKey::TableRowId((rowid, record)), None) => {
                 let record = record.ok_or_else(|| {
                     LimboError::InternalError("a table's row inserted without its record".into())
+                })?;
+                self.db.v.with_tree(self.tree, |vt| {
+                    vt.observe_rowid(*rowid);
+                    Ok(())
                 })?;
                 (rowid_key(*rowid).to_vec(), record.get_payload())
             }

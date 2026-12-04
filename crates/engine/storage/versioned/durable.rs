@@ -768,7 +768,14 @@ impl BgCheckpointer {
         }
         if let Some(handle) = self.handle.lock().take() {
             if handle.thread().id() != std::thread::current().id() {
-                let _ = handle.join();
+                if let Err(payload) = handle.join() {
+                    tracing::error!(
+                        target: "amphora.versioned",
+                        event = "background_checkpoint_panicked",
+                        "background checkpointer thread panicked"
+                    );
+                    let _ = payload;
+                }
             }
         }
     }
@@ -778,7 +785,7 @@ impl BgCheckpointer {
 pub struct Database {
     disk: Arc<dyn Disk>,
     pub v: Versioned,
-    redo: Redo,
+    redo: Arc<Redo>,
     /// Budget-charged reusable LZ4 scratch pool (`docs/design/engine.md §16.1`).
     lz4_scratch: Arc<Lz4ScratchInner>,
     /// Row changes hold it shared for their page changes; a checkpoint holds it exclusive to take
@@ -1030,7 +1037,7 @@ impl Database {
         // and [`Redo::new`] counts what each holds, for the next checkpoints to cut
         // ([`Redo::switch`]).
         let turn = usize::from(!stamp.seq.is_multiple_of(2));
-        let redo = Redo::new(replay.ends, turn, stamp.ts, replay.newest)?;
+        let redo = Arc::new(Redo::new(replay.ends, turn, stamp.ts, replay.newest)?);
         let lz4_scratch = Lz4ScratchInner::new(
             v.pool.source().map(|_| v.clock.budget().credit_source()),
             redo.lane_count(),
@@ -1172,7 +1179,7 @@ impl Database {
         Journal::apply(&*disk, &stamp, &pages)?;
         v.pool.settle(epoch, allocated)?;
         v.clock.enable_durable_snapshots(0);
-        let redo = Redo::new(ends, 0, 0, 0)?;
+        let redo = Arc::new(Redo::new(ends, 0, 0, 0)?);
         let lz4_scratch = Lz4ScratchInner::new(
             v.pool.source().map(|_| v.clock.budget().credit_source()),
             redo.lane_count(),
@@ -1289,7 +1296,7 @@ impl Database {
             },
         )?;
         drop(compressed);
-        self.redo.sync(&*self.disk, lane, ts)?;
+        self.redo.sync_arc(&self.disk, lane, ts)?;
         self.v.clock.advance_durable(ts);
         Ok(())
     }
@@ -1346,7 +1353,7 @@ impl Database {
         if next_oid <= cur_oid {
             let oid_ts = self.header_oid_ts.load(Ordering::Acquire);
             if oid_ts > 0 && self.redo.durable() < oid_ts {
-                self.redo.sync_all(&*self.disk, oid_ts)?;
+                self.redo.sync_all_arc(&self.disk, oid_ts)?;
                 self.v.clock.advance_durable(oid_ts);
             }
             return Ok(self.committed_pg_next_oid.load(Ordering::Acquire));
@@ -1404,6 +1411,26 @@ impl Database {
     #[must_use]
     pub fn durable_published(&self) -> Ts {
         self.v.clock.durable_published()
+    }
+
+    /// Highest commit timestamp exposed externally without a durability barrier (`PRAGMA synchronous = OFF`).
+    #[inline]
+    #[must_use]
+    pub fn unflushed_external_ts(&self) -> Ts {
+        self.v.clock.unflushed_external()
+    }
+
+    /// Records that commit timestamp `ts` was exposed externally without a durability barrier.
+    #[inline]
+    pub fn record_unflushed_external(&self, ts: Ts) {
+        self.v.clock.record_unflushed_external(ts);
+    }
+
+    /// Timestamp of the newest committed database header content update (`Op::Header`).
+    #[inline]
+    #[must_use]
+    pub fn header_content_ts(&self) -> Ts {
+        self.header_content_ts.load(Ordering::Acquire)
     }
 
     /// Refuses once the redo log or a checkpoint has poisoned durability until reopen.
@@ -2039,7 +2066,7 @@ impl Database {
             }
         };
         if opts.durable {
-            self.redo.sync(&*self.disk, chosen_lane, ts)?;
+            self.redo.sync_arc(&self.disk, chosen_lane, ts)?;
             self.v.clock.advance_durable(ts);
         } else if self.redo.durable() >= ts {
             self.v.clock.advance_durable(ts);
@@ -2270,7 +2297,7 @@ impl Database {
         } else {
             self.v.clock.published()
         };
-        self.redo.sync_all(&*self.disk, target)?;
+        self.redo.sync_all_arc(&self.disk, target)?;
         self.v.clock.advance_durable(target);
         Ok(None)
     }
@@ -2311,7 +2338,7 @@ impl Database {
                 seen_ts
             };
             if target > self.v.clock.durable_published() {
-                self.redo.sync_all(&*self.disk, target)?;
+                self.redo.sync_all_arc(&self.disk, target)?;
                 self.v.clock.advance_durable(target);
             }
         }
@@ -2462,7 +2489,7 @@ impl Database {
     /// Makes every commit through `ts` durable across all dirty lanes and advances the durable
     /// published snapshot watermark.
     pub fn sync_through(&self, ts: Ts) -> Result<()> {
-        self.redo.sync_all(&*self.disk, ts)?;
+        self.redo.sync_all_arc(&self.disk, ts)?;
         self.v.clock.advance_durable(ts);
         Ok(())
     }
@@ -5392,16 +5419,19 @@ mod tests {
                 let start = round * 150;
                 commit_rows(&db, &mut d, &mut want, start..start + 150, round as u8);
             }
-            // Wait deterministically via explicit checkpoint synchronization / stop so the
-            // background worker completes any in-flight cycle and joins cleanly.
+            // Wait deterministically on the worker's condition variable until at least one
+            // background checkpoint completes, then stop and join cleanly.
+            if let Some(bg) = db.bg_checkpoint.get() {
+                bg.wait_one_cycle(|| db.background_checkpoints() == 0);
+            }
             db.stop_background_checkpoint();
             assert!(
-                db.background_checkpoints() >= 1 || *db.last.lock() >= 1,
+                db.background_checkpoints() >= 1,
                 "expected at least one background checkpoint to run under redo load"
             );
             assert!(
-                db.redo.logged() <= db.checkpoint_threshold().saturating_mul(2) + 64 * 1024,
-                "redo log exceeded bounded ceiling: logged={} threshold={}",
+                db.redo.logged() <= db.checkpoint_threshold().saturating_mul(2),
+                "redo log exceeded bounded 2x checkpoint threshold: logged={} threshold={}",
                 db.redo.logged(),
                 db.checkpoint_threshold()
             );

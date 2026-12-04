@@ -429,7 +429,7 @@ fn versioned_connect_opts() -> ConnectOpts {
 fn open_versioned_conn(
     db: &Arc<Database>,
     io: &dyn IO,
-    synchronous_off: bool,
+    deferred_sync: bool,
     cache_pages: Option<i64>,
 ) -> anyhow::Result<Arc<Connection>> {
     let conn = db
@@ -437,12 +437,11 @@ fn open_versioned_conn(
         .map_err(|e| anyhow::anyhow!("connecting versioned database: {e}"))?;
     conn.set_statement_journals(false);
     conn.set_busy_timeout(Duration::MAX);
-    if synchronous_off {
-        let mut s = conn
-            .prepare("PRAGMA synchronous = OFF")
-            .map_err(|e| anyhow::anyhow!("PRAGMA synchronous = OFF: {e}"))?;
-        step_versioned_stmt(io, &mut s, [], |_| Ok(true))
-            .map_err(|e| anyhow::anyhow!("PRAGMA synchronous = OFF: {e}"))?;
+    if deferred_sync {
+        // Internal deferred group-commit mode: flusher syncs every wave via `Storage::sync_through`
+        // before acknowledging callers, keeping concurrent `FULL` readers strictly linearizable
+        // with zero `F_FULLFSYNC`s.
+        conn.set_versioned_deferred_sync(true);
     }
     let mut fk = conn
         .prepare("PRAGMA foreign_keys = ON")
@@ -808,7 +807,10 @@ struct WriterStmts {
     commit: Statement,
     rollback: Statement,
     batch_sql: Option<(usize, String)>,
-    batch_stmt: Option<(usize, Statement)>,
+    /// Multi-row `EVENT_UPSERT` statements cached by row count (bounded by
+    /// `schema::MAX_EVENT_UPSERT_ROWS`, derived from `SQLITE_MAX_VARIABLE_NUMBER`) so varying
+    /// coalesced wave sizes never recompile SQL inside `run_wave`.
+    batch_stmts: std::collections::HashMap<usize, Statement>,
 }
 
 impl WriterStmts {
@@ -837,7 +839,7 @@ impl WriterStmts {
             commit,
             rollback,
             batch_sql: None,
-            batch_stmt: None,
+            batch_stmts: std::collections::HashMap::new(),
         })
     }
 
@@ -845,14 +847,16 @@ impl WriterStmts {
         if rows <= 1 {
             return Ok(&mut self.event_one);
         }
-        let rebuild = !matches!(self.batch_stmt, Some((n, _)) if n == rows);
-        if rebuild {
+        if !self.batch_stmts.contains_key(&rows) {
+            if self.batch_stmts.len() >= schema::MAX_EVENT_UPSERT_ROWS {
+                self.batch_stmts.clear();
+            }
             let sql = event_upsert_sql(&mut self.batch_sql, rows);
             let stmt = self.conn.prepare(sql)?;
-            self.batch_stmt = Some((rows, stmt));
+            self.batch_stmts.insert(rows, stmt);
         }
-        match self.batch_stmt.as_mut() {
-            Some((_, stmt)) => Ok(stmt),
+        match self.batch_stmts.get_mut(&rows) {
+            Some(stmt) => Ok(stmt),
             None => Ok(&mut self.event_one),
         }
     }
@@ -996,11 +1000,15 @@ fn writer_loop(shard: &Arc<VersionedShard>, worker_count: usize, writer_pages: O
             wave_event_count = wave_events.len();
 
             let began = Instant::now();
+            let deadline = began.checked_add(WAIT);
             let res = loop {
                 match stmts.run_wave(shard.io.as_ref(), &shard.rev, &wave_sessions, &wave_events) {
                     Ok(()) => break Ok(()),
-                    Err(ref e) if is_retryable_mvcc(e) => {
+                    Err(e) if is_retryable_mvcc(&e) => {
                         shard.stats.retries.fetch_add(1, Ordering::Relaxed);
+                        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                            break Err(e);
+                        }
                         if matches!(e, LimboError::SchemaUpdated | LimboError::SchemaConflict)
                             && let Ok(rebuilt) =
                                 WriterStmts::open(&shard.db, shard.io.as_ref(), writer_pages)

@@ -149,18 +149,37 @@ fn event_key(session: u64, seq: u64) -> [u8; 16] {
     ix(session, seq)
 }
 
+/// Machine memory available for `--cc` pool sizing: `/proc/meminfo` `MemAvailable` on Linux,
+/// falling back portably to [`amphora_engine::io::system_memory::physical_memory`] on macOS and
+/// Windows.
+fn available_memory_bytes() -> anyhow::Result<u64> {
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+        && let Some(kib) = meminfo
+            .lines()
+            .find_map(|l| l.strip_prefix("MemAvailable:"))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+    {
+        return kib
+            .checked_mul(1024)
+            .ok_or_else(|| anyhow::anyhow!("/proc/meminfo MemAvailable overflow"));
+    }
+    amphora_engine::io::system_memory::physical_memory()
+        .ok_or_else(|| anyhow::anyhow!("--cc could not determine machine memory on this platform"))
+}
+
 /// A database of `trees` trees in a pool of as many pages as the memory this machine has
 /// available now holds (the storage keeps every page in memory until eviction comes: a frame's
 /// page costs memory once it is used). A run that fills it ends there, and says so.
 fn database(validation: Validation, trees: usize) -> anyhow::Result<Versioned> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo")
-        .map_err(|err| anyhow::anyhow!("--cc sizes its pool by /proc/meminfo (Linux): {err}"))?;
-    let kib: u64 = meminfo
-        .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))
-        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("/proc/meminfo has no MemAvailable"))?;
-    let frames = usize::try_from(kib * 1024 / PAGE_SIZE as u64)?;
+    let bytes = available_memory_bytes()?;
+    let page_bytes = u64::try_from(PAGE_SIZE)?;
+    let frames = usize::try_from(bytes / page_bytes)?;
     Ok(
         Versioned::new(frames, trees, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
             .map_err(e)?

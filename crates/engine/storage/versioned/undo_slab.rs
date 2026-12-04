@@ -228,6 +228,14 @@ impl<'a> UndoPayload<'a> {
         Ok(out)
     }
 
+    /// Appends payload bytes onto `dst` using fallible capacity reservation.
+    pub fn append_to(&self, dst: &mut Vec<u8>) -> Result<()> {
+        dst.try_reserve(self.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        self.extend_into(dst);
+        Ok(())
+    }
+
     /// Appends payload bytes onto `dst` assuming `dst` already has sufficient capacity.
     fn extend_into(&self, dst: &mut Vec<u8>) {
         match self {
