@@ -1,0 +1,349 @@
+//! Speculative copy-on-write database branching seam (`CLAUDE.md §9`,
+//! `docs/CONCURRENCY_DESIGN_PT2.md` §10.1).
+//!
+//! Aligned with `crates/engine/storage/versioned/branching.rs`: a fork allocates a branch
+//! descriptor with an empty overlay (`0` bytes of base data copied), reads fall through an
+//! iterative ancestor chain bounded by [`MAX_BRANCH_DEPTH`] (zero runtime recursion,
+//! `CLAUDE.md §11`), and merges check write-write conflicts against the parent's post-fork writes
+//! returning either an atomic commit revision or exact three-way conflict witnesses.
+
+use std::fmt;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{FAMILY_MAX, Refusal, Rev, Row, Tx, Write, bound, invalid};
+
+/// Canonical root branch name (aligned with `branching::BranchRegistry`).
+pub const MAIN_BRANCH: &str = "main";
+
+/// Maximum branch name length in bytes (matches [`FAMILY_MAX`]).
+pub const BRANCH_NAME_MAX: usize = FAMILY_MAX;
+
+/// Maximum nesting depth below `main` (`branching::MAX_BRANCH_DEPTH`, stored in a `u8`).
+pub const MAX_BRANCH_DEPTH: u8 = u8::MAX;
+
+/// Validated branch name parsed once at the API boundary.
+///
+/// Accepts 1 to [`BRANCH_NAME_MAX`] ASCII bytes from `a-z`, `A-Z`, `0-9`, `_`, `-`, `.`, `/` with
+/// no leading/trailing `/`, no empty `//` segment, and no `..` traversal sequence.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BranchName(String);
+
+impl BranchName {
+    /// Parses and validates a raw branch name at the boundary.
+    pub fn parse(raw: &str) -> Result<Self, Refusal> {
+        if raw.is_empty() {
+            return Err(invalid("branch name", "empty"));
+        }
+        bound("branch name", raw.len(), BRANCH_NAME_MAX)?;
+        if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") || raw.contains("..") {
+            return Err(invalid(
+                "branch name",
+                "must not start or end with '/' or contain '//' or '..'",
+            ));
+        }
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+        {
+            return Err(invalid(
+                "branch name",
+                "use 1 to 64 ASCII bytes of a-z, A-Z, 0-9, _, -, ., /",
+            ));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns the canonical root branch name (`"main"`).
+    #[must_use]
+    pub fn main() -> Self {
+        Self(MAIN_BRANCH.to_owned())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_main(&self) -> bool {
+        self.0 == MAIN_BRANCH
+    }
+}
+
+impl AsRef<str> for BranchName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for BranchName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<&str> for BranchName {
+    type Error = Refusal;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for BranchName {
+    type Error = Refusal;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)?;
+        Ok(Self(value))
+    }
+}
+
+impl From<BranchName> for String {
+    fn from(name: BranchName) -> Self {
+        name.0
+    }
+}
+
+impl PartialEq<str> for BranchName {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for BranchName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for BranchName {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Generational branch identifier packed as `(slot << 32) | generation`
+/// (aligned with `branching::BranchId::as_u64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct BranchId(pub u64);
+
+impl BranchId {
+    /// Identifier of the root `main` branch (`slot = 0, generation = 0`).
+    pub const MAIN: Self = Self(0);
+
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub const fn from_parts(slot: u32, generation: u32) -> Self {
+        let [s0, s1, s2, s3] = slot.to_be_bytes();
+        let [g0, g1, g2, g3] = generation.to_be_bytes();
+        Self(u64::from_be_bytes([s0, s1, s2, s3, g0, g1, g2, g3]))
+    }
+
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn slot(self) -> u32 {
+        let [s0, s1, s2, s3, _, _, _, _] = self.0.to_be_bytes();
+        u32::from_be_bytes([s0, s1, s2, s3])
+    }
+
+    #[must_use]
+    pub const fn generation(self) -> u32 {
+        let [_, _, _, _, g0, g1, g2, g3] = self.0.to_be_bytes();
+        u32::from_be_bytes([g0, g1, g2, g3])
+    }
+}
+
+/// Snapshot metadata describing one live branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchInfo {
+    pub id: BranchId,
+    pub name: BranchName,
+    pub parent: Option<BranchName>,
+    pub fork_rev: Rev,
+    pub created_at_ms: u64,
+    pub overlay_bytes: u64,
+    pub ttl_ms: Option<u64>,
+}
+
+/// Classification of one key's difference between two branch states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum BranchDiffKind {
+    Added,
+    Modified,
+    Removed,
+}
+
+/// One differing key returned by [`Branches::diff_branch`], ordered by `(family, key)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchDiffEntry {
+    pub family: String,
+    pub key: Vec<u8>,
+    pub kind: BranchDiffKind,
+}
+
+/// Conflict-handling policy for [`Branches::merge_branch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MergeStrategy {
+    /// Abort the merge without mutating either branch and return exact conflict witnesses.
+    FailOnConflict,
+    /// Overwrite conflicting target keys with the source branch's values.
+    PreferBranch,
+    /// Keep the target branch's newer values on conflicting keys and apply only non-conflicting
+    /// writes from the source branch.
+    PreferTarget,
+}
+
+/// Three-way conflict witness for one key written concurrently on both branch and parent since
+/// `fork_rev`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeConflict {
+    pub family: String,
+    pub key: Vec<u8>,
+    /// Value at the common ancestor (`parent @ fork_rev`), `None` if absent.
+    pub base_value: Option<Vec<u8>>,
+    /// Value written on the branch being merged, `None` if deleted.
+    pub branch_value: Option<Vec<u8>>,
+    /// Current value on the merge target (parent), `None` if deleted.
+    pub target_value: Option<Vec<u8>>,
+}
+
+/// Result of [`Branches::merge_branch`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeOutcome {
+    /// Branch merged atomically into its parent at `rev` applying `applied` key mutations; the
+    /// source branch is dropped and its overlay memory reclaimed.
+    Merged { rev: Rev, applied: usize },
+    /// `MergeStrategy::FailOnConflict` detected concurrent writes on the target; neither branch
+    /// nor target was modified.
+    Conflicted { conflicts: Vec<MergeConflict> },
+}
+
+/// Lifecycle seam for copy-on-write speculative branches (`CLAUDE.md §9`).
+pub trait Branches: Send + Sync {
+    /// Creates a speculative branch named `name` forked off `parent` (`"main"` when `None`).
+    ///
+    /// Refuses invalid or duplicate names, unknown parents, zero `ttl_ms`, depth past
+    /// [`MAX_BRANCH_DEPTH`], or exhausted branch budgets.
+    fn create_branch(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        ttl_ms: Option<u64>,
+        deadline: Instant,
+    ) -> Result<BranchInfo, Refusal>;
+
+    /// Lists all live branches in deterministic order (`"main"` first, then child branches by
+    /// name).
+    fn list_branches(&self, deadline: Instant) -> Result<Vec<BranchInfo>, Refusal>;
+
+    /// Computes up to `limit` (clamped at [`crate::SCAN_MAX`], `0` refused) net key differences in
+    /// `(family, key)` order.
+    ///
+    /// When `against` is `None`, compares `branch` against its fork baseline (`parent @ fork_rev`,
+    /// or empty for `"main"`). When `against` is `Some(other)`, compares `branch`'s current
+    /// logical state against `other`'s current logical state.
+    fn diff_branch(
+        &self,
+        branch: &str,
+        against: Option<&str>,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Vec<BranchDiffEntry>, Refusal>;
+
+    /// Atomically merges leaf branch `branch` into its parent under `strategy`.
+    ///
+    /// Refuses `"main"`, unknown branches, and branches with live children.
+    fn merge_branch(
+        &self,
+        branch: &str,
+        strategy: MergeStrategy,
+        deadline: Instant,
+    ) -> Result<MergeOutcome, Refusal>;
+
+    /// Drops leaf branch `branch` and reclaims 100% of its overlay bytes.
+    ///
+    /// Refuses `"main"`, unknown or already-dropped branches, and branches with live children.
+    fn drop_branch(&self, branch: &str, deadline: Instant) -> Result<(), Refusal>;
+}
+
+/// Branch-scoped record reads and atomic commits, enabling branch isolation, diff, and three-way
+/// merge conformance testing across both simulators and live database backends (`CLAUDE.md §9`).
+pub trait BranchStore: Branches {
+    /// Reads `(family, key)` as visible on `branch` (consulting the branch's overlay and falling
+    /// through ancestors at each `fork_rev`).
+    fn branch_get(
+        &self,
+        branch: &str,
+        family: &str,
+        key: &[u8],
+        deadline: Instant,
+    ) -> Result<Option<Row>, Refusal>;
+
+    /// Commits a conditional record transaction scoped strictly to `branch`.
+    fn branch_commit(&self, branch: &str, tx: Tx, deadline: Instant) -> Result<Rev, Refusal>;
+
+    /// Convenience helper putting one `(family, key, value)` on `branch`.
+    fn branch_put(
+        &self,
+        branch: &str,
+        family: &str,
+        key: &[u8],
+        value: &[u8],
+        deadline: Instant,
+    ) -> Result<Rev, Refusal> {
+        self.branch_commit(
+            branch,
+            Tx {
+                conds: Vec::new(),
+                writes: vec![Write::Put {
+                    family: family.to_owned(),
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                }],
+            },
+            deadline,
+        )
+    }
+
+    /// Convenience helper deleting one `(family, key)` on `branch`.
+    fn branch_delete(
+        &self,
+        branch: &str,
+        family: &str,
+        key: &[u8],
+        deadline: Instant,
+    ) -> Result<Rev, Refusal> {
+        self.branch_commit(
+            branch,
+            Tx {
+                conds: Vec::new(),
+                writes: vec![Write::Delete {
+                    family: family.to_owned(),
+                    key: key.to_vec(),
+                }],
+            },
+            deadline,
+        )
+    }
+}
+
+/// Validates a branch TTL argument (`Some(0)` is refused).
+pub fn check_ttl_ms(ttl_ms: Option<u64>) -> Result<(), Refusal> {
+    if ttl_ms == Some(0) {
+        return Err(invalid("branch ttl_ms", "must be nonzero"));
+    }
+    Ok(())
+}

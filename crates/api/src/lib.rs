@@ -23,7 +23,9 @@
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
+pub mod arrow;
 pub mod blobs;
+pub mod branch;
 pub mod conformance;
 pub mod counter;
 pub mod import;
@@ -32,6 +34,7 @@ pub mod replication;
 pub mod restore;
 pub mod sim;
 pub mod sql;
+pub mod views;
 
 pub type Rev = u64;
 pub const FAMILY_MAX: usize = 64;

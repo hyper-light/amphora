@@ -12,7 +12,10 @@
 //! The cases after them are Amphora's own: the feed's atomic pages, index families and counters;
 //! then the tables (`table.rs`), one case per input the contract names an edge for.
 
+pub mod arrow;
+pub mod branches;
 mod table;
+pub mod views;
 
 use std::time::{Duration, Instant};
 
